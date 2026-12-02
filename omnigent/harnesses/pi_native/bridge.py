@@ -14,16 +14,17 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from omnigent.native import native_bridge_common
-from omnigent.permission_tiers import PermissionTier, plan_visible_tool_names
+from omnigent.permission_tiers import PI_BUILTIN_TOOLS, PermissionTier, plan_visible_tool_names
 from omnigent.permission_tiers.host import HOST_PERMISSION_STATE_FILE, read_host_permission_state
 from omnigent.permission_tiers.pi_tools import pi_permission_control_path
+from omnigent.tools.exposure import CORE_TOOLS
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -624,6 +625,17 @@ def sync_terminal_access_state(session_id: str, *, allow_terminals: bool) -> Non
     )
 
 
+def pi_has_deferred_tools(tool_names: Iterable[object]) -> bool:
+    """Return ``True`` when *tool_names* contains any non-core, non-builtin tool."""
+    return any(
+        isinstance(name, str)
+        and bool(name)
+        and name not in CORE_TOOLS
+        and name not in PI_BUILTIN_TOOLS
+        for name in tool_names
+    )
+
+
 def write_extension_files(
     bridge_dir: Path,
     *,
@@ -635,6 +647,7 @@ def write_extension_files(
     startup_instructions: str | None = None,
     usage_baseline: dict[str, int | float] | None = None,
     allow_terminals: bool = True,
+    deferred_exposure: bool = False,
 ) -> tuple[Path, Path]:
     """
     Write the Pi extension and config used by a native Pi terminal.
@@ -656,9 +669,27 @@ def write_extension_files(
         Pi's native system prompt at every agent start.
     :param usage_baseline: Server-recorded own-session cumulative usage,
         excluding child sessions; ``None`` retains local-only restoration.
+    :param deferred_exposure: Enable ``exposure: "deferred"`` for non-core
+        Omnigent tools and add ``tool_search`` to ``planVisibleTools`` when
+        any non-core bridged tools are present.
     :returns: ``(extension_path, config_path)``.
     """
     bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tool_names: list[str] = []
+    for tool in tools or []:
+        raw_name = tool.get("name")
+        if isinstance(raw_name, str) and raw_name:
+            tool_names.append(raw_name)
+    defer_non_core = bool(deferred_exposure and pi_has_deferred_tools(tool_names))
+    plan_candidates = [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "manage_todo_list",
+        *(["tool_search"] if defer_non_core else ()),
+        *tool_names,
+    ]
     payload: _JsonObject = {
         "sessionId": session_id,
         "serverUrl": server_url.rstrip("/"),
@@ -669,23 +700,11 @@ def write_extension_files(
         "authHeaders": auth_headers or {},
         "tools": tools or [],
         "allowTerminals": bool(allow_terminals),
-        "planVisibleTools": list(
-            plan_visible_tool_names(
-                [
-                    "read",
-                    "grep",
-                    "find",
-                    "ls",
-                    "manage_todo_list",
-                    *(
-                        tool.get("name")
-                        for tool in tools or []
-                        if isinstance(tool.get("name"), str)
-                    ),
-                ]
-            )
-        ),
+        "planVisibleTools": list(plan_visible_tool_names(plan_candidates)),
     }
+    if defer_non_core:
+        payload["deferNonCoreTools"] = True
+        payload["coreTools"] = sorted(CORE_TOOLS)
     if startup_instructions and startup_instructions.strip():
         payload["startupInstructions"] = startup_instructions
     # A failed rotation can outlive its Pi process. Keep the successor identity

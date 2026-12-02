@@ -1228,6 +1228,217 @@ async function testStrictSteerWritesConfirmationAndRefusalAcks() {
   );
 }
 
+async function testDeferredExposureRegistrationAndPlanVisibility() {
+  // 1. Deferred mode enabled: non-core tools get exposure="deferred" and omit promptSnippet;
+  // core tools keep exposure="direct" and promptSnippet; plan tier retains tool_search.
+  const bridgeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-defer-"));
+  const inboxDir = path.join(bridgeDir, "inbox");
+  fs.mkdirSync(inboxDir);
+  const configPath = path.join(bridgeDir, "config.json");
+  const registeredTools = {};
+  const handlers = {};
+  let activeTools = [
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "tool_search",
+    "ask_user_async",
+    "sys_read_inbox",
+  ];
+  const pi = {
+    on: (name, fn) => {
+      handlers[name] = fn;
+    },
+    registerCommand: () => {},
+    registerTool: (tool) => {
+      registeredTools[tool.name] = tool;
+    },
+    getAllTools: () => [
+      { name: "read", sourceInfo: { source: "builtin", path: "builtin:read" } },
+      { name: "tool_search", sourceInfo: { source: "builtin", path: "builtin:tool-search" } },
+      ...Object.values(registeredTools).map((tool) => ({
+        name: tool.name,
+        sourceInfo: { path: EXT_PATH },
+      })),
+    ],
+    getActiveTools: () => activeTools,
+    setActiveTools: (names) => {
+      activeTools = names;
+    },
+    sendUserMessage: () => {},
+  };
+  const h = { pi, handlers, bridgeDir, inboxDir, configPath, registeredTools };
+  harnesses.push(h);
+
+  const installId = "inst-defer-plan-1";
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      inboxDir,
+      bridgeDir,
+      serverUrl: "http://mock",
+      sessionId: "conv_defer",
+      deferNonCoreTools: true,
+      coreTools: ["ask_user_async", "sys_read_inbox"],
+      permissionInstallationId: installId,
+      planVisibleTools: [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "manage_todo_list",
+        "tool_search",
+        "ask_user_async",
+        "sys_host_load",
+      ],
+      tools: [
+        {
+          name: "ask_user_async",
+          description: "Ask user a question",
+          parameters: { type: "object", properties: {} },
+        },
+        {
+          name: "sys_read_inbox",
+          description: "Read subagent inbox",
+          parameters: { type: "object", properties: {} },
+        },
+        {
+          name: "sys_host_load",
+          description: "Read host CPU and memory metrics",
+          parameters: { type: "object", properties: {} },
+        },
+        {
+          name: "sys_os_write",
+          description: "Write a workspace file",
+          parameters: { type: "object", properties: {} },
+        },
+      ],
+    }),
+  );
+  fs.writeFileSync(
+    path.join(bridgeDir, "permission_state.json"),
+    JSON.stringify({
+      session_id: "conv_defer",
+      host_id: "test-host",
+      workspace: bridgeDir,
+      tier: "plan",
+      revision: 1,
+      status: "ready",
+    }),
+  );
+  fs.writeFileSync(
+    path.join(bridgeDir, "permission_expected.json"),
+    JSON.stringify({
+      version: 1,
+      installation_id: installId,
+      session_id: "conv_defer",
+      harness: "pi-native",
+      extension_path: EXT_PATH,
+    }),
+  );
+
+  const prevInline = process.env.OMNIGENT_PI_PERMISSION_INLINE;
+  const prevCfg = process.env.OMNIGENT_PI_NATIVE_CONFIG;
+  process.env.OMNIGENT_PI_PERMISSION_INLINE = EXT_PATH;
+  process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ result: "POLICY_ACTION_ALLOW" }),
+  });
+
+  try {
+    delete require.cache[EXT_PATH];
+    require(EXT_PATH)(pi);
+
+    assert(
+      "core tool registers direct with promptSnippet",
+      registeredTools.ask_user_async.exposure === "direct" &&
+        registeredTools.ask_user_async.promptSnippet === "Ask user a question" &&
+        registeredTools.sys_read_inbox.exposure === "direct" &&
+        registeredTools.sys_read_inbox.promptSnippet === "Read subagent inbox",
+      JSON.stringify({
+        ask: registeredTools.ask_user_async,
+        inbox: registeredTools.sys_read_inbox,
+      }),
+    );
+    assert(
+      "deferred tool registers exposure=deferred and omits promptSnippet",
+      registeredTools.sys_host_load.exposure === "deferred" &&
+        !Object.hasOwn(registeredTools.sys_host_load, "promptSnippet") &&
+        registeredTools.sys_os_write.exposure === "deferred" &&
+        !Object.hasOwn(registeredTools.sys_os_write, "promptSnippet"),
+      JSON.stringify({
+        hostLoad: registeredTools.sys_host_load,
+        osWrite: registeredTools.sys_os_write,
+      }),
+    );
+
+    const ctx = makeCtx({ idle: true });
+    await handlers.session_start({}, ctx);
+    const installed = JSON.parse(
+      fs.readFileSync(path.join(bridgeDir, "permission_installation.json"), "utf8"),
+    );
+    assert(
+      "plan tier active_tools retains tool_search and plan-visible core tools",
+      activeTools.includes("tool_search") &&
+        activeTools.includes("ask_user_async") &&
+        !activeTools.includes("sys_read_inbox") &&
+        !activeTools.includes("sys_os_write") &&
+        installed.active_tools.includes("tool_search"),
+      JSON.stringify({ activeTools, installed }),
+    );
+
+    // 2. Legacy / old-Pi mode (deferNonCoreTools unset): tools keep promptSnippet and omit exposure.
+    const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-legacy-"));
+    const legacyInbox = path.join(legacyDir, "inbox");
+    fs.mkdirSync(legacyInbox);
+    const legacyConfigPath = path.join(legacyDir, "config.json");
+    const legacyRegistered = {};
+    const legacyPi = {
+      on: () => {},
+      registerCommand: () => {},
+      registerTool: (tool) => {
+        legacyRegistered[tool.name] = tool;
+      },
+      getAllTools: () => [],
+      sendUserMessage: () => {},
+    };
+    harnesses.push({ pi: legacyPi, bridgeDir: legacyDir });
+    fs.writeFileSync(
+      legacyConfigPath,
+      JSON.stringify({
+        inboxDir: legacyInbox,
+        bridgeDir: legacyDir,
+        serverUrl: "http://mock",
+        sessionId: "conv_legacy",
+        tools: [
+          {
+            name: "sys_host_load",
+            description: "Read host CPU and memory metrics",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+      }),
+    );
+    process.env.OMNIGENT_PI_NATIVE_CONFIG = legacyConfigPath;
+    delete require.cache[EXT_PATH];
+    require(EXT_PATH)(legacyPi);
+    assert(
+      "legacy mode registers tools directly without exposure and keeps promptSnippet",
+      !Object.hasOwn(legacyRegistered.sys_host_load, "exposure") &&
+        legacyRegistered.sys_host_load.promptSnippet === "Read host CPU and memory metrics",
+      JSON.stringify(legacyRegistered.sys_host_load),
+    );
+  } finally {
+    if (prevInline === undefined) delete process.env.OMNIGENT_PI_PERMISSION_INLINE;
+    else process.env.OMNIGENT_PI_PERMISSION_INLINE = prevInline;
+    if (prevCfg === undefined) delete process.env.OMNIGENT_PI_NATIVE_CONFIG;
+    else process.env.OMNIGENT_PI_NATIVE_CONFIG = prevCfg;
+  }
+}
+
 (async () => {
   try {
     for (const window of [128000, 550000]) await testModelChangePrecedesItsUsage(window);
@@ -1261,6 +1472,7 @@ async function testStrictSteerWritesConfirmationAndRefusalAcks() {
     await testPartialUiStillInitializes();
     await testActiveDialogCancellation();
     await testRpcModeDoesNotWrapUi();
+    await testDeferredExposureRegistrationAndPlanVisibility();
   } finally {
     for (const h of harnesses) {
       if (h.pi.__omnigentInboxPoller) clearInterval(h.pi.__omnigentInboxPoller);

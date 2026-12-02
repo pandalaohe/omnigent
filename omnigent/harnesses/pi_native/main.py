@@ -176,8 +176,15 @@ def resolve_pi_executable(
 
 # Pi 0.79.0 added ``--approve``; 0.80.4 added the ``agent_settled`` RPC event
 # that marks a prompt's run as fully finished (after retries and compaction).
+# Pi 1.0.0 added ``exposure: "deferred"`` and built-in ``tool_search``.
 PI_APPROVE_MIN_VERSION = (0, 79, 0)
 PI_AGENT_SETTLED_MIN_VERSION = (0, 80, 4)
+PI_DEFERRED_EXPOSURE_MIN_VERSION = (1, 0, 0)
+
+
+def pi_supports_deferred_exposure(version: tuple[int, int, int] | None) -> bool:
+    """Return ``True`` when the Pi CLI version supports deferred tools and ``tool_search``."""
+    return version is not None and version >= PI_DEFERRED_EXPOSURE_MIN_VERSION
 
 
 def pi_version(

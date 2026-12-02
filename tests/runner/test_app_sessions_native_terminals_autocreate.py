@@ -9358,3 +9358,124 @@ async def test_launch_opencode_overwrites_stale_instructions_file(
     assert instructions_file.read_text(encoding="utf-8") == (
         f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}\n"
     )
+
+
+def test_build_pi_native_args_adds_and_merges_tool_search(tmp_path: Path) -> None:
+    """``tool_search=True`` adds ``--tools +tool_search`` or merges into user ``--tools``."""
+    from omnigent.runner.native.orchestration import _build_pi_native_args
+
+    ext = tmp_path / "ext.js"
+    sdir = tmp_path / "sessions"
+    ws = tmp_path / "workspace"
+    adir = tmp_path / "agent"
+
+    default_args = _build_pi_native_args(
+        terminal_launch_args=None,
+        extension_path=ext,
+        session_dir=sdir,
+        external_session_id=None,
+        tool_search=True,
+        workspace=ws,
+        agent_dir=adir,
+    )
+    assert default_args[default_args.index("--tools") + 1] == "+tool_search"
+
+    legacy_args = _build_pi_native_args(
+        terminal_launch_args=None,
+        extension_path=ext,
+        session_dir=sdir,
+        external_session_id=None,
+        tool_search=False,
+        workspace=ws,
+        agent_dir=adir,
+    )
+    assert "--tools" not in legacy_args
+
+    merged_modifiers = _build_pi_native_args(
+        terminal_launch_args=["--tools", "+read,-bash"],
+        extension_path=ext,
+        session_dir=sdir,
+        external_session_id=None,
+        tool_search=True,
+        workspace=ws,
+        agent_dir=adir,
+    )
+    assert merged_modifiers.count("--tools") == 1
+    assert merged_modifiers[merged_modifiers.index("--tools") + 1] == "+read,-bash,+tool_search"
+
+    merged_allowlist = _build_pi_native_args(
+        terminal_launch_args=["-t", "read,grep"],
+        extension_path=ext,
+        session_dir=sdir,
+        external_session_id=None,
+        tool_search=True,
+        workspace=ws,
+        agent_dir=adir,
+    )
+    assert "--tools" not in merged_allowlist
+    assert merged_allowlist[merged_allowlist.index("-t") + 1] == "read,grep,tool_search"
+
+    explicit_no_tools = _build_pi_native_args(
+        terminal_launch_args=["--no-tools"],
+        extension_path=ext,
+        session_dir=sdir,
+        external_session_id=None,
+        tool_search=True,
+        workspace=ws,
+        agent_dir=adir,
+    )
+    assert "--tools" not in explicit_no_tools
+    assert "--no-tools" in explicit_no_tools
+
+    no_ext_args = _build_pi_native_args(
+        terminal_launch_args=["--no-extensions"],
+        extension_path=ext,
+        session_dir=sdir,
+        external_session_id=None,
+        tool_search=True,
+        workspace=ws,
+        agent_dir=adir,
+    )
+    ext_values = [
+        no_ext_args[i + 1] for i, flag in enumerate(no_ext_args[:-1]) if flag == "--extension"
+    ]
+    assert ext_values == ["builtin:tool-search", str(ext)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probed_version", "expect_deferred"),
+    [((1, 7, 0), True), ((0, 84, 2), False), ((0, 99, 9), False), (None, False)],
+)
+async def test_auto_create_pi_terminal_deferred_exposure_version_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probed_version: tuple[int, int, int] | None,
+    expect_deferred: bool,
+) -> None:
+    """Pi >= 1.0 enables deferred loading and ``--tools +tool_search``."""
+    import omnigent.harnesses.pi_native.bridge as pi_native_bridge
+
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, probed_version)
+    seed_pi_permission_state(tmp_path, _PI_SESSION_ID, "full")
+
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured["registry"],  # type: ignore[arg-type]
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    spec = captured["spec"]
+    config = json.loads(
+        Path(spec.env[pi_native_bridge.PI_NATIVE_CONFIG_ENV_VAR]).read_text(encoding="utf-8")
+    )
+    if expect_deferred:
+        assert config.get("deferNonCoreTools") is True
+        assert "tool_search" in config["planVisibleTools"]
+        assert spec.args[spec.args.index("--tools") + 1] == "+tool_search"
+    else:
+        assert "deferNonCoreTools" not in config
+        assert "coreTools" not in config
+        assert "tool_search" not in config["planVisibleTools"]
+        assert "--tools" not in spec.args

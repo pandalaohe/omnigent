@@ -3578,6 +3578,28 @@ def _pi_args_have_provider(args: list[str]) -> bool:
     return False
 
 
+def _apply_pi_tool_search_args(user_args: list[str]) -> tuple[list[str], bool]:
+    """Ensure ``tool_search`` stays active when user args set ``--tools``."""
+    merged = list(user_args)
+    last_tools_idx: int | None = None
+    has_no_tools = False
+    for idx, arg in enumerate(merged):
+        if arg in ("--no-tools", "-nt"):
+            has_no_tools = True
+        elif arg in ("--tools", "-t") and idx + 1 < len(merged):
+            last_tools_idx = idx + 1
+    if last_tools_idx is None:
+        return merged, not has_no_tools
+    entries = [item.strip() for item in merged[last_tools_idx].split(",") if item.strip()]
+    if not entries:
+        return merged, False
+    is_modifier_list = any(item.startswith(("+", "-")) for item in entries)
+    if not any(item.lstrip("+-") == "tool_search" for item in entries):
+        entries.append("+tool_search" if is_modifier_list else "tool_search")
+        merged[last_tools_idx] = ",".join(entries)
+    return merged, False
+
+
 def _build_pi_native_args(
     *,
     terminal_launch_args: list[str] | None,
@@ -3585,6 +3607,7 @@ def _build_pi_native_args(
     session_dir: Path,
     external_session_id: str | None,
     approve: bool = False,
+    tool_search: bool = False,
     instructions_path: Path | None = None,
     context_files: bool = True,
     system_prompt_mode: str = "append",
@@ -3600,6 +3623,9 @@ def _build_pi_native_args(
     :param external_session_id: Captured Pi session id, if any.
     :param approve: When ``True``, pass ``--approve`` to pre-accept Pi's
         project-folder trust dialog (supported from Pi 0.79+).
+    :param tool_search: When ``True``, ensure built-in ``tool_search`` is
+        enabled via ``--tools +tool_search`` (or merged into user ``--tools``)
+        so deferred Omnigent tools can be discovered on demand.
     :param instructions_path: Session-local file containing authored instructions.
     :param context_files: Allow Pi to discover workspace and global context files.
     :param system_prompt_mode: Append to Pi’s base prompt, or replace it.
@@ -3608,14 +3634,27 @@ def _build_pi_native_args(
     :returns: Complete Pi arg vector excluding the executable.
     """
     user_args = list(terminal_launch_args or [])
-    args = ["--extension", str(extension_path)]
+    merged_user_args, add_tool_search_flag = (
+        _apply_pi_tool_search_args(user_args) if tool_search else (user_args, False)
+    )
+    args: list[str] = []
+    if (
+        tool_search
+        and any(arg in ("--no-extensions", "-ne") for arg in merged_user_args)
+        and "builtin:tool-search" not in merged_user_args
+    ):
+        # ``--no-extensions`` suppresses Pi's built-in extensions too; load
+        # ``builtin:tool-search`` before our extension so ``lastExtension``
+        # still identifies Omnigent's extension for permission provenance.
+        args.extend(["--extension", "builtin:tool-search"])
+    args.extend(["--extension", str(extension_path)])
     if (
         instructions_path is not None
         and system_prompt_mode == "append"
-        and "--append-system-prompt" not in user_args
+        and "--append-system-prompt" not in merged_user_args
     ):
         project_trusted = approve
-        for arg in user_args:
+        for arg in merged_user_args:
             if arg in ("--approve", "-a"):
                 project_trusted = True
             elif arg in ("--no-approve", "-na"):
@@ -3645,11 +3684,13 @@ def _build_pi_native_args(
         # resources. In a web-UI-driven session there is nobody at the
         # terminal to answer it — mirroring ensure_claude_workspace_trusted.
         args.append("--approve")
-    if not _pi_args_have_session_control(user_args):
+    if add_tool_search_flag:
+        args.extend(["--tools", "+tool_search"])
+    if not _pi_args_have_session_control(merged_user_args):
         args.extend(["--session-dir", str(session_dir)])
         if external_session_id:
             args.extend(["--session", external_session_id])
-    args.extend(user_args)
+    args.extend(merged_user_args)
     return args
 
 
@@ -3860,6 +3901,7 @@ async def _auto_create_pi_terminal(
     from omnigent.harnesses.pi_native.bridge import (
         PI_NATIVE_CONFIG_ENV_VAR,
         clear_inbox,
+        pi_has_deferred_tools,
         pi_native_env_unset,
         pi_session_dir,
         prepare_bridge_dir,
@@ -3999,6 +4041,24 @@ async def _auto_create_pi_terminal(
         startup_instructions = "\n\n".join(
             part for part in (startup_instructions, memory_guidance) if part
         )
+    pi_command = resolve_pi_executable()
+    # One ``pi --version`` probe feeds the floor gate, the --approve check, and
+    # the deferred tool-loading gate. An unknown version fails open, as before.
+    from omnigent.harnesses.pi_native.main import (
+        PI_APPROVE_MIN_VERSION,
+        check_pi_cli_version_floor,
+        pi_supports_deferred_exposure,
+        pi_version,
+    )
+
+    pi_cli_version = await asyncio.to_thread(pi_version, pi_command)
+    if pi_cli_version is not None:
+        check_pi_cli_version_floor(pi_cli_version)
+    deferred_exposure = pi_supports_deferred_exposure(pi_cli_version) and pi_has_deferred_tools(
+        tool["name"]
+        for tool in pi_tools
+        if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+    )
     _extension, config = write_extension_files(
         bridge_dir,
         session_id=session_id,
@@ -4009,19 +4069,8 @@ async def _auto_create_pi_terminal(
         startup_instructions=startup_instructions,
         usage_baseline=launch_config.native_usage_baseline,
         allow_terminals=pi_allow_terminals,
+        deferred_exposure=deferred_exposure,
     )
-    pi_command = resolve_pi_executable()
-    # One ``pi --version`` probe feeds both the floor gate and the --approve
-    # feature check below. An unknown version fails open, as before.
-    from omnigent.harnesses.pi_native.main import (
-        PI_APPROVE_MIN_VERSION,
-        check_pi_cli_version_floor,
-        pi_version,
-    )
-
-    pi_cli_version = await asyncio.to_thread(pi_version, pi_command)
-    if pi_cli_version is not None:
-        check_pi_cli_version_floor(pi_cli_version)
     # Rebuild the local Pi session JSONL from committed Omnigent items so a
     # cold-resume or fork opens with prior conversation context (parity with
     # claude-native / codex-native). Returns the id to launch with via
@@ -4132,6 +4181,7 @@ async def _auto_create_pi_terminal(
         session_dir=session_dir,
         external_session_id=resume_session_id,
         approve=pi_cli_version is not None and pi_cli_version >= PI_APPROVE_MIN_VERSION,
+        tool_search=deferred_exposure,
         workspace=launch_config.workspace,
         agent_dir=agent_dir,
     )

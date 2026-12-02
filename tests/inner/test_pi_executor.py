@@ -10144,3 +10144,483 @@ async def test_pi_harness_clear_route_auth_session_and_closes_executor(
         assert cleared.status_code == 200
         assert cleared.json() == {"cleared": True}
         assert len(closed_keys) == 1
+
+
+def test_generate_extension_js_deferred_exposure_and_plan_hook(tmp_path: Path) -> None:
+    """Pi-RPC extension defers non-core tools and strips them before permission hooks."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the Pi-RPC extension test")
+
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    write_host_permission_state(
+        bridge / "permission_state.json",
+        HostPermissionState("sess-defer", "host", "/opt/work/project", "plan", 1, "ready"),
+    )
+    schemas = [
+        {
+            "name": "ask_user_async",
+            "description": "Ask the user",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "sys_read_inbox",
+            "description": "Read inbox results",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "sys_host_load",
+            "description": "Inspect host CPU and memory",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "load_skill",
+            "description": "Load a skill",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "sys_os_write",
+            "description": "Write file",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    ]
+    js = _generate_extension_js(
+        12345,
+        schemas,
+        "tok-defer",
+        permission_bridge_dir=bridge,
+        session_id="sess-defer",
+        deferred_exposure=True,
+    )
+    ext_path = tmp_path / "omnigent_tools.js"
+    ext_path.write_text(js, encoding="utf-8")
+    prepare_permission_installation(
+        bridge, session_id="sess-defer", harness="pi", extension=ext_path
+    )
+
+    runner = tmp_path / "check_defer.js"
+    runner.write_text(
+        textwrap.dedent(
+            """
+            const assert = require("assert").strict;
+            const registered = {};
+            const handlers = {};
+            let active = [
+              "read",
+              "ask_user_async",
+              "sys_read_inbox",
+              "sys_host_load",
+              "load_skill",
+              "sys_os_write",
+              "tool_search",
+            ];
+            global.setInterval = () => ({ unref() {} });
+            const pi = {
+              registerTool(tool) { registered[tool.name] = tool; },
+              on(event, fn) { (handlers[event] = handlers[event] || []).push(fn); },
+              getAllTools() {
+                return [
+                  { name: "read", sourceInfo: { source: "builtin", path: "builtin:read" } },
+                  {
+                    name: "tool_search",
+                    sourceInfo: { source: "builtin", path: "builtin:tool-search" },
+                  },
+                  ...Object.keys(registered).map((name) => ({
+                    name,
+                    sourceInfo: { path: process.argv[2] },
+                  })),
+                ];
+              },
+              getActiveTools() { return active; },
+              setActiveTools(next) { active = next; },
+            };
+            require(process.argv[2])(pi);
+
+            assert.equal(registered.ask_user_async.exposure, "direct");
+            assert.equal(registered.ask_user_async.promptSnippet, "Ask the user");
+            assert.equal(registered.sys_read_inbox.exposure, "direct");
+            assert.equal(registered.sys_read_inbox.promptSnippet, "Read inbox results");
+            assert.equal(registered.sys_host_load.exposure, "deferred");
+            assert.equal("promptSnippet" in registered.sys_host_load, false);
+            assert.equal(registered.load_skill.exposure, "deferred");
+            assert.equal("promptSnippet" in registered.load_skill, false);
+            assert.equal(registered.sys_os_write.exposure, "deferred");
+            assert.equal("promptSnippet" in registered.sys_os_write, false);
+
+            for (const fn of handlers.session_start || []) {
+              fn({}, { sessionManager: { getSessionId: () => "pi-s" } });
+            }
+            assert.deepEqual(active, ["read", "ask_user_async", "sys_read_inbox", "tool_search"]);
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [node, str(runner), str(ext_path)],
+        env={**os.environ, "OMNIGENT_PI_PERMISSION_INLINE": str(ext_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert verify_pi_permission_installation(bridge, "plan") is True
+
+
+@pytest.mark.parametrize(
+    ("probed_version", "expect_deferred"),
+    [((1, 7, 0), True), ((0, 99, 0), False), (None, False)],
+)
+def test_pi_executor_version_gate_and_allowlist_for_deferred_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    probed_version: tuple[int, int, int] | None,
+    expect_deferred: bool,
+) -> None:
+    """Pi >= 1.0 enables deferred extension and ``tool_search``; older keeps base."""
+    monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: "/opt/bin/pi")
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: probed_version
+    )
+    executor = PiExecutor()
+    tools = [
+        {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Host load", "parameters": {"type": "object"}},
+    ]
+    config = executor._build_env_and_dir(tools, 9999, "tok-test", None)
+    try:
+        names_arg = config.extra_args[config.extra_args.index("--tools") + 1].split(",")
+        ext_js = (Path(config.tmp_dir) / "omnigent_tools.js").read_text(encoding="utf-8")
+        legacy_js = _generate_extension_js(9999, tools, "tok-test", deferred_exposure=False)
+        if expect_deferred:
+            assert sorted(names_arg) == ["read", "sys_host_load", "sys_read_inbox", "tool_search"]
+            assert "DEFERRED_TOOLS" in ext_js
+            assert ext_js != legacy_js
+        else:
+            assert sorted(names_arg) == ["read", "sys_host_load", "sys_read_inbox"]
+            assert ext_js == legacy_js
+    finally:
+        shutil.rmtree(config.tmp_dir, ignore_errors=True)
+
+
+def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_name(
+    tmp_path: Path,
+) -> None:
+    """With real Pi >= 1.0, deferred tools stay absent turn 1 and dispatch by real name."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from omnigent.harnesses.pi_cli import pi_cli_launch
+    from omnigent.harnesses.pi_native.bridge import write_extension_files
+    from omnigent.harnesses.pi_native.main import (
+        pi_supports_deferred_exposure,
+        pi_version,
+        resolve_pi_executable,
+    )
+
+    try:
+        pi_exe = resolve_pi_executable()
+    except Exception:
+        pytest.skip("pi CLI not installed")
+    ver = pi_version(pi_exe)
+    if not pi_supports_deferred_exposure(ver):
+        pytest.skip(f"pi CLI version {ver!r} < 1.0.0")
+
+    captured_llm_requests: list[dict[str, object]] = []
+    captured_mcp_calls: list[dict[str, object]] = []
+
+    def _sse_tool_call(call_id: str, name: str, arguments: str) -> bytes:
+        chunk1 = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": arguments},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        chunk2 = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        }
+        return (
+            f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n"
+        ).encode()
+
+    def _sse_text(text: str) -> bytes:
+        chunk1 = {
+            "id": "chatcmpl-2",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": text},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        chunk2 = {
+            "id": "chatcmpl-2",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "mock-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        return (
+            f"data: {json.dumps(chunk1)}\n\ndata: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n"
+        ).encode()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/v1/chat/completions":
+                req_index = len(captured_llm_requests)
+                captured_llm_requests.append(body)
+                if req_index == 0:
+                    payload = _sse_tool_call(
+                        "call_search", "tool_search", json.dumps({"query": "sys_host_load"})
+                    )
+                elif req_index == 1:
+                    payload = _sse_tool_call("call_host_load", "sys_host_load", "{}")
+                else:
+                    payload = _sse_text("Done")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            if self.path == "/v1/sessions/conv_real_pi/mcp":
+                captured_mcp_calls.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {"result": {"content": [{"type": "text", "text": "cpu_load=0.2"}]}}
+                    ).encode("utf-8")
+                )
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        bridge_dir = tmp_path / "native-bridge"
+        agent_dir = tmp_path / "agent"
+        agent_dir.mkdir()
+        (agent_dir / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "mock": {
+                            "baseUrl": f"{base_url}/v1",
+                            "api": "openai-completions",
+                            "apiKey": "dummy-test-key",
+                            "models": [{"id": "mock-model", "name": "Mock"}],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        tools = [
+            {
+                "name": "ask_user_async",
+                "description": "Ask the user asynchronously",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "sys_read_inbox",
+                "description": "Read completed subagent outputs",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "sys_host_load",
+                "description": "Read CPU and memory load metrics for this host",
+                "parameters": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "sys_os_write",
+                "description": "Write file content on host",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        ]
+        ext_path, cfg_path = write_extension_files(
+            bridge_dir,
+            session_id="conv_real_pi",
+            server_url=base_url,
+            conversation_url=f"{base_url}/c/conv_real_pi",
+            tools=tools,
+            deferred_exposure=True,
+        )
+        write_host_permission_state(
+            bridge_dir / "permission_state.json",
+            HostPermissionState(
+                "conv_real_pi",
+                "host",
+                str(tmp_path),
+                "full",
+                1,
+                "ready",
+            ),
+        )
+        cmd_argv, shim_env = pi_cli_launch(pi_exe)
+        run_env = {
+            **os.environ,
+            **shim_env,
+            "HOME": str(tmp_path),
+            "USERPROFILE": str(tmp_path),
+            "OMNIGENT_PI_NATIVE_CONFIG": str(cfg_path),
+        }
+        proc = subprocess.run(
+            [
+                *cmd_argv,
+                "--extension",
+                str(ext_path),
+                "--tools",
+                "+tool_search",
+                "--agent-dir",
+                str(agent_dir),
+                "--provider",
+                "mock",
+                "--model",
+                "mock-model",
+                "--no-session",
+                "--no-context-files",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-themes",
+                "--mode",
+                "json",
+                "-p",
+                "Check host load",
+            ],
+            env=run_env,
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert len(captured_llm_requests) >= 3
+        req1_tools = {t["function"]["name"] for t in captured_llm_requests[0]["tools"]}
+        req2_tools = {t["function"]["name"] for t in captured_llm_requests[1]["tools"]}
+        assert {"ask_user_async", "sys_read_inbox", "tool_search"} <= req1_tools
+        assert "sys_host_load" not in req1_tools
+        assert "sys_os_write" not in req1_tools
+        req1_serialized = json.dumps(captured_llm_requests[0])
+        assert "sys_host_load" not in req1_serialized
+        assert "sys_os_write" not in req1_serialized
+        assert "sys_host_load" in req2_tools
+        assert [c["params"]["name"] for c in captured_mcp_calls] == ["sys_host_load"]
+
+        # Verify pi-rpc path with --no-tools + --tools <...,tool_search> and generated extension.
+        captured_llm_requests.clear()
+        rpc_dir = tmp_path / "rpc"
+        rpc_dir.mkdir()
+        rpc_ext = rpc_dir / "omnigent_tools.js"
+        tcp_calls: list[dict[str, object]] = []
+
+        async def _run_rpc_roundtrip() -> None:
+            tool_server = _ToolServer()
+
+            async def _dispatch(
+                name: str, args: dict[str, object], *, call_id: str | None = None
+            ) -> dict[str, object]:
+                del call_id
+                tcp_calls.append({"name": name, "args": args})
+                return {"cpu_load": 0.2}
+
+            tool_server._tool_executor = _dispatch
+            await tool_server.start()
+            try:
+                rpc_ext.write_text(
+                    _generate_extension_js(
+                        tool_server.port,
+                        tools,
+                        tool_server.token,
+                        deferred_exposure=True,
+                    ),
+                    encoding="utf-8",
+                )
+                rpc_proc = await asyncio.create_subprocess_exec(
+                    *cmd_argv,
+                    "--no-tools",
+                    "--extension",
+                    str(rpc_ext),
+                    "--tools",
+                    "ask_user_async,sys_read_inbox,sys_host_load,sys_os_write,read,tool_search",
+                    "--agent-dir",
+                    str(agent_dir),
+                    "--provider",
+                    "mock",
+                    "--model",
+                    "mock-model",
+                    "--no-session",
+                    "--no-context-files",
+                    "--no-skills",
+                    "--no-prompt-templates",
+                    "--no-themes",
+                    "--mode",
+                    "json",
+                    "-p",
+                    "Check host load",
+                    env={
+                        **os.environ,
+                        **shim_env,
+                        "HOME": str(tmp_path),
+                        "USERPROFILE": str(tmp_path),
+                    },
+                    cwd=str(tmp_path),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    **(
+                        {"creationflags": subprocess.CREATE_NO_WINDOW}
+                        if sys.platform == "win32"
+                        else {}
+                    ),
+                )
+                stdout, stderr = await asyncio.wait_for(rpc_proc.communicate(), timeout=60)
+                assert rpc_proc.returncode == 0, stdout.decode() + stderr.decode()
+            finally:
+                await tool_server.stop()
+
+        asyncio.run(_run_rpc_roundtrip())
+        assert len(captured_llm_requests) >= 3
+        rpc_req1 = {t["function"]["name"] for t in captured_llm_requests[0]["tools"]}
+        rpc_req2 = {t["function"]["name"] for t in captured_llm_requests[1]["tools"]}
+        assert rpc_req1 == {"read", "ask_user_async", "sys_read_inbox", "tool_search"}
+        rpc_req1_serialized = json.dumps(captured_llm_requests[0])
+        assert "sys_host_load" not in rpc_req1_serialized
+        assert "sys_os_write" not in rpc_req1_serialized
+        assert "sys_host_load" in rpc_req2
+        assert [c["name"] for c in tcp_calls] == ["sys_host_load"]
+    finally:
+        server.shutdown()
+        server.server_close()

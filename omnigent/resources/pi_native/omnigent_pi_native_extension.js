@@ -2560,6 +2560,19 @@ module.exports = function (pi) {
   const piNativeTools = new Set(["read", "bash", "powershell", "write", "edit", "grep", "find", "ls", "tool_search"]);
   let baselineActiveTools = null;
   let lastAppliedAllowTerminals = null;
+  const deferNonCoreTools = Boolean(config && config.deferNonCoreTools);
+  const defaultCoreTools = [
+    "ask_user_async",
+    "sys_approval_answer",
+    "sys_read_inbox",
+    "sys_session_rename",
+  ];
+  const coreToolSet = new Set(
+    Array.isArray(config && config.coreTools) &&
+      config.coreTools.every((item) => typeof item === "string")
+      ? config.coreTools
+      : defaultCoreTools,
+  );
   if (config && Array.isArray(config.tools)) {
     for (const tool of config.tools) {
       if (!tool || typeof tool !== "object") continue;
@@ -2575,11 +2588,11 @@ module.exports = function (pi) {
       // Omnigent schema is usable as-is. execute() round-trips the call to the
       // Omnigent server's MCP proxy and returns the result to Pi.
       if (typeof pi.registerTool === "function") {
-        pi.registerTool({
+        const isCore = coreToolSet.has(name);
+        const toolDef = {
           name,
           label: name,
           description,
-          promptSnippet: description ? description.slice(0, 120) : name,
           parameters,
           async execute(toolCallId, params, _signal, _onUpdate, ctx) {
             if (nativeSupport.hasScopedEvaluator(ctx)) {
@@ -2610,7 +2623,14 @@ module.exports = function (pi) {
             }
             return callOmnigentTool(config, name, params || {}, toolCallId);
           },
-        });
+        };
+        if (!deferNonCoreTools || isCore) {
+          toolDef.promptSnippet = description ? description.slice(0, 120) : name;
+        }
+        if (deferNonCoreTools) {
+          toolDef.exposure = isCore ? "direct" : "deferred";
+        }
+        pi.registerTool(toolDef);
         bridgedTools.add(name);
       }
     }

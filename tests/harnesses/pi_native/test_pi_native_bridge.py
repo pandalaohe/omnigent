@@ -807,3 +807,142 @@ def test_write_agent_instructions_replaces_symlink_and_clears_stale_text(tmp_pat
     assert pi_native_bridge.write_agent_instructions(tmp_path, None) is None
     assert not path.exists()
     assert pi_native_bridge.write_agent_instructions(tmp_path, None) is None
+
+
+def test_pi_supports_deferred_exposure_version_gate() -> None:
+    """Deferred exposure activates only on Pi >= 1.0.0."""
+    from omnigent.harnesses.pi_native.main import (
+        PI_DEFERRED_EXPOSURE_MIN_VERSION,
+        pi_supports_deferred_exposure,
+    )
+
+    assert PI_DEFERRED_EXPOSURE_MIN_VERSION == (1, 0, 0)
+    assert pi_supports_deferred_exposure(None) is False
+    assert pi_supports_deferred_exposure((0, 84, 0)) is False
+    assert pi_supports_deferred_exposure((0, 99, 9)) is False
+    assert pi_supports_deferred_exposure((1, 0, 0)) is True
+    assert pi_supports_deferred_exposure((1, 7, 0)) is True
+
+
+def test_write_extension_files_deferred_exposure_and_plan_verification(tmp_path: Path) -> None:
+    """Deferred mode writes coreTools/deferNonCoreTools and verifies plan tier with tool_search."""
+    from omnigent.tools.exposure import CORE_TOOLS
+
+    bridge_dir = tmp_path / "bridge"
+    tools = [
+        {"name": "ask_user_async", "description": "Ask user", "parameters": {"type": "object"}},
+        {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Host metrics", "parameters": {"type": "object"}},
+        {"name": "sys_os_write", "description": "Write file", "parameters": {"type": "object"}},
+    ]
+
+    ext, cfg = pi_native_bridge.write_extension_files(
+        bridge_dir,
+        session_id="conv_defer",
+        server_url="http://omnigent.test/",
+        conversation_url="http://omnigent.test/c/conv_defer",
+        auth_headers={"Authorization": "Bearer t"},
+        tools=tools,
+        deferred_exposure=True,
+    )
+    payload = json.loads(cfg.read_text(encoding="utf-8"))
+    assert payload["deferNonCoreTools"] is True
+    assert payload["coreTools"] == sorted(CORE_TOOLS)
+    assert payload["planVisibleTools"] == [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "manage_todo_list",
+        "tool_search",
+        "ask_user_async",
+        "sys_read_inbox",
+        "sys_host_load",
+    ]
+
+    # Exact-set plan tier verification succeeds when active_tools includes tool_search.
+    import hashlib
+
+    install_id = payload["permissionInstallationId"]
+    write_host_permission_state(
+        bridge_dir / "permission_state.json",
+        HostPermissionState("conv_defer", "host", "/opt/work/project", "plan", 1, "ready"),
+    )
+    (bridge_dir / "permission_installation.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "installation_id": install_id,
+                "session_id": "conv_defer",
+                "harness": "pi-native",
+                "extension_sha256": hashlib.sha256(ext.read_bytes()).hexdigest(),
+                "tier": "plan",
+                "revision": 1,
+                "tools_verified": True,
+                "active_tools": [
+                    "read",
+                    "grep",
+                    "find",
+                    "ls",
+                    "manage_todo_list",
+                    "tool_search",
+                    "ask_user_async",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert pi_native_bridge.verify_pi_permission_installation(bridge_dir, "plan") is True
+    assert pi_native_bridge._pi_permission_ack_matches(
+        {
+            "id": "chg-1",
+            "ok": True,
+            "session_id": "conv_defer",
+            "target_tier": "plan",
+            "expected_revision": 1,
+            "revision": 2,
+            "installation_id": install_id,
+            "active_tools": ["read", "tool_search", "ask_user_async"],
+        },
+        change_id="chg-1",
+        session_id="conv_defer",
+        target_tier="plan",
+        revision=1,
+        result_revision=2,
+        installation_id=install_id,
+    )
+
+
+def test_write_extension_files_old_pi_and_core_only_omit_deferral_fields(tmp_path: Path) -> None:
+    """When deferred_exposure=False or only core tools exist, config omits deferral keys."""
+    mixed_tools = [
+        {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Host metrics", "parameters": {"type": "object"}},
+    ]
+    _, old_cfg = pi_native_bridge.write_extension_files(
+        tmp_path / "old",
+        session_id="conv_old",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/conv_old",
+        tools=mixed_tools,
+        deferred_exposure=False,
+    )
+    old_payload = json.loads(old_cfg.read_text(encoding="utf-8"))
+    assert "deferNonCoreTools" not in old_payload
+    assert "coreTools" not in old_payload
+    assert "tool_search" not in old_payload["planVisibleTools"]
+
+    core_only = [
+        {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
+    ]
+    _, core_cfg = pi_native_bridge.write_extension_files(
+        tmp_path / "core",
+        session_id="conv_core",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/conv_core",
+        tools=core_only,
+        deferred_exposure=True,
+    )
+    core_payload = json.loads(core_cfg.read_text(encoding="utf-8"))
+    assert "deferNonCoreTools" not in core_payload
+    assert "tool_search" not in core_payload["planVisibleTools"]

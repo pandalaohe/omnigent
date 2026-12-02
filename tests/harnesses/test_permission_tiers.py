@@ -1932,12 +1932,24 @@ def test_pi_builtin_read_tools_follow_read_tier_and_plan_visibility(
     for host in (pi_host(), windows_pi):
         assert adapt_tool_call(name, args, host).kind == ToolKind.READ
         for tier in PERMISSION_TIERS:
-            expected = Verdict.DENY if name == "tool_search" and tier == "plan" else Verdict.ALLOW
             result = decision(tier, name, args, host)
-            assert result.action == expected, (name, tier, result.reason)
+            assert result.action == Verdict.ALLOW, (name, tier, result.reason)
     assert plan_visible_tool_names(
         ("grep", "find", "ls", "tool_search", "read", "write", "edit", "bash", "powershell")
-    ) == ("grep", "find", "ls", "read")
+    ) == ("grep", "find", "ls", "tool_search", "read")
+
+    # Deferred Omnigent tools activated by tool_search are still checked by their real tool name.
+    assert decision("plan", "sys_host_load", {}, host=pi_host()).action == Verdict.ALLOW
+    assert (
+        decision(
+            "plan", "sys_os_write", {"path": "out.txt", "content": "x"}, host=pi_host()
+        ).action
+        == Verdict.DENY
+    )
+    assert (
+        decision("ask", "sys_os_write", {"path": "out.txt", "content": "x"}, host=pi_host()).action
+        == Verdict.ASK
+    )
 
 
 def test_pi_tool_search_extension_and_non_local_do_not_inherit_builtin_read() -> None:

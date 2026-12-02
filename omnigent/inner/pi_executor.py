@@ -75,6 +75,7 @@ from omnigent.harnesses.pi_native.bridge import (
     bridge_dir_for_session_id,
     clear_inbox,
     permission_tool_registry_source,
+    pi_has_deferred_tools,
     pi_permission_installation_failure,
     prepare_bridge_dir,
     prepare_permission_installation,
@@ -136,6 +137,7 @@ from omnigent.startup_protocol import (
     unknown_context_evidence_v2,
 )
 from omnigent.telemetry.surface import harness_client_surface
+from omnigent.tools.exposure import CORE_TOOLS
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.json_types import JsonValue
 from omnigent.util.reasoning_effort import (
@@ -1559,6 +1561,7 @@ def _generate_extension_js(
     usage_session_id: str | None = None,
     usage_token: str | None = None,
     scoped_bootstrap: bool = False,
+    deferred_exposure: bool = False,
 ) -> str:
     """Generate a JavaScript Pi extension that registers Omnigent tools.
 
@@ -1571,6 +1574,14 @@ def _generate_extension_js(
         (:attr:`_ToolServer.token`), embedded in the extension and sent
         on every request so the server can authenticate this Pi process.
     """
+    defer_non_core = bool(
+        deferred_exposure
+        and pi_has_deferred_tools(
+            s["name"]
+            for s in tool_schemas
+            if isinstance(s, dict) and isinstance(s.get("name"), str)
+        )
+    )
     # Build tool descriptors for the JS code. ``ToolSpec`` is the
     # same JSON-shaped ``dict[str, Any]`` we consume.
     descriptors: list[ToolSpec] = []
@@ -1584,28 +1595,44 @@ def _generate_extension_js(
         # Description is optional; Pi's JS bridge expects ``str`` on
         # both ``description`` and ``promptSnippet``.
         desc: str = raw_desc if isinstance(raw_desc, str) else ""
-        descriptors.append(
-            {
-                "name": raw_name,
-                "description": desc,
-                "promptSnippet": desc[:120],
-                "parameters": _sanitize_schema(
-                    s.get("parameters", {"type": "object", "properties": {}})
-                ),
-            }
-        )
+        parameters = _sanitize_schema(s.get("parameters", {"type": "object", "properties": {}}))
+        if not defer_non_core:
+            descriptors.append(
+                {
+                    "name": raw_name,
+                    "description": desc,
+                    "promptSnippet": desc[:120],
+                    "parameters": parameters,
+                }
+            )
+            continue
+        descriptor: ToolSpec = {
+            "name": raw_name,
+            "description": desc,
+            "parameters": parameters,
+        }
+        if raw_name in CORE_TOOLS:
+            descriptor["promptSnippet"] = desc[:120]
+            descriptor["exposure"] = "direct"
+        else:
+            descriptor["exposure"] = "deferred"
+        descriptors.append(descriptor)
     tools_json = json.dumps(descriptors, indent=2)
     # json.dumps so the secret is correctly JS-string-escaped.
     token_json = json.dumps(token)
+    plan_candidates = [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        *(["tool_search"] if defer_non_core else ()),
+        *(tool["name"] for tool in descriptors),
+    ]
     permission_setup = (
         _rpc_permission_extension_setup(
             permission_bridge_dir,
             session_id,
-            list(
-                plan_visible_tool_names(
-                    ["read", "grep", "find", "ls", *(tool["name"] for tool in descriptors)]
-                )
-            ),
+            list(plan_visible_tool_names(plan_candidates)),
         )
         if permission_bridge_dir is not None and session_id is not None
         else ""
@@ -1626,6 +1653,31 @@ def _generate_extension_js(
         else ""
     )
     usage_hook = "installUsageHooks(pi);" if usage_setup else ""
+    defer_prelude = (
+        ""
+        if not defer_non_core
+        else """
+const DEFERRED_TOOLS = new Set(
+  TOOLS.filter((tool) => !PI_NATIVE_TOOLS.has(tool.name) && tool.exposure === "deferred")
+    .map((tool) => tool.name),
+);
+function installDeferredToolFilter(pi) {
+  if (DEFERRED_TOOLS.size === 0 || typeof pi.on !== "function") return;
+  pi.on("session_start", () => {
+    const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
+    if (!Array.isArray(active) || typeof pi.setActiveTools !== "function") return;
+    const filtered = active.filter((name) => !DEFERRED_TOOLS.has(name));
+    if (filtered.length !== active.length) pi.setActiveTools(filtered);
+  });
+}"""
+    )
+    defer_hook = "installDeferredToolFilter(pi);\n  " if defer_non_core else ""
+    register_exposure_and_snippet = (
+        """      exposure: tool.exposure || "deferred",
+      ...(tool.promptSnippet ? { promptSnippet: tool.promptSnippet } : {}),"""
+        if defer_non_core
+        else "      promptSnippet: tool.promptSnippet || tool.description,"
+    )
 
     scoped_support = (
         pathlib.Path(__file__).resolve().parent.parent / "resources/pi_native/native_support.cjs"
@@ -1644,7 +1696,7 @@ const PORT = {port};
 const TOKEN = {token_json};
 const SCOPED_BOOTSTRAP = {json.dumps(scoped_bootstrap)};
 {permission_setup}
-{usage_setup}
+{usage_setup}{defer_prelude}
 
 /** Send a tool call request over TCP and return the result. */
 function callTool(toolName, args, callId, ctx) {{
@@ -1774,7 +1826,7 @@ function evalNativePolicy(toolName, args, callId) {{
 }}
 
 module.exports = function(pi) {{
-  {permission_hook}
+  {defer_hook}{permission_hook}
   {usage_hook}
   // Gate native (non-bridged) tool calls through Omnigent policy. Pi's
   // native tools (e.g. ``read``, enabled for skill loading) run in-process
@@ -1812,7 +1864,7 @@ module.exports = function(pi) {{
       name: tool.name,
       label: tool.name,
       description: tool.description,
-      promptSnippet: tool.promptSnippet || tool.description,
+{register_exposure_and_snippet}
       parameters: tool.parameters || {{ type: "object", properties: {{}} }},
       async execute(toolCallId, _params, _signal, _onUpdate, _ctx) {{
         return callTool(tool.name, _params, toolCallId, _ctx);
@@ -3711,12 +3763,14 @@ class PiExecutor(Executor):
         from omnigent.harnesses.pi_native.main import (
             PI_AGENT_SETTLED_MIN_VERSION,
             PI_APPROVE_MIN_VERSION,
+            pi_supports_deferred_exposure,
             pi_version,
         )
 
         self._pi_version = pi_version(
             self._pi_launch_path, *self._pi_launcher_args, env=self._env, cwd=self._cwd
         )
+        self._supports_deferred_exposure = pi_supports_deferred_exposure(self._pi_version)
         # Pi >= 0.80.4 reports ``agent_settled`` once a prompt's run is fully
         # finished; older builds only emit ``agent_end`` per run.
         self._settled_turn_boundary = (
@@ -4602,6 +4656,12 @@ class PiExecutor(Executor):
             )
             if permission_bridge_dir is not None:
                 clear_inbox(permission_bridge_dir)
+            tool_names = [
+                name for name in (s.get("name") for s in tools) if isinstance(name, str) and name
+            ]
+            deferred_exposure = self._supports_deferred_exposure and pi_has_deferred_tools(
+                tool_names
+            )
             with open(ext_path, "w") as f:
                 f.write(
                     _generate_extension_js(
@@ -4613,6 +4673,7 @@ class PiExecutor(Executor):
                         usage_session_id=usage_session_id,
                         usage_token=usage_token,
                         scoped_bootstrap=permission_session_id in self._scoped_handoffs,
+                        deferred_exposure=deferred_exposure,
                     )
                 )
             if permission_bridge_dir is not None and permission_session_id is not None:
@@ -4622,6 +4683,12 @@ class PiExecutor(Executor):
                     harness="pi",
                     extension=pathlib.Path(ext_path),
                 )
+            if (
+                deferred_exposure
+                and any(arg in ("--no-extensions", "-ne") for arg in extra_args)
+                and "builtin:tool-search" not in extra_args
+            ):
+                extra_args.extend(["--extension", "builtin:tool-search"])
             extra_args.extend(["--extension", ext_path])
             # Allowlist the bridged tool names. ``--no-tools`` (set in
             # __init__) disables every tool by default in pi 0.68+;
@@ -4629,9 +4696,6 @@ class PiExecutor(Executor):
             # the bridge extension's tools register but pi never
             # exposes them to the LLM — symptom: model replies "I
             # don't have a calculate tool available."
-            tool_names = [
-                name for name in (s.get("name") for s in tools) if isinstance(name, str) and name
-            ]
             # Pi's ``formatSkillsForPrompt`` (system-prompt.js:33,112)
             # gates skill-index injection on ``selectedTools`` including
             # ``"read"``. Pi's native ``read`` is a local filesystem read
@@ -4645,6 +4709,8 @@ class PiExecutor(Executor):
             # :meth:`PiExecutor._gate_native_tool`.
             if self._skills_filter != "none":
                 tool_names.append("read")
+            if deferred_exposure and "tool_search" not in tool_names:
+                tool_names.append("tool_search")
             if tool_names:
                 extra_args.extend(["--tools", ",".join(tool_names)])
 

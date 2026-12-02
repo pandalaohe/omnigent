@@ -211,6 +211,7 @@ _PI_PATH_TOOLS = frozenset(("read", "write", "edit", "grep", "find", "ls"))
 _PI_BUILTIN_TOOLS = frozenset(
     ("read", "write", "edit", "bash", "powershell", "grep", "find", "ls", "tool_search")
 )
+PI_BUILTIN_TOOLS = _PI_BUILTIN_TOOLS
 _PI_UNICODE_SPACES = re.compile(r"[\u00A0\u2000-\u200A\u202F\u205F\u3000]")
 _PI_WINDOWS_SHELL_PATH = re.compile(r"^/(?:mnt/|cygdrive/)?([a-z])(?:/(.*))?$", re.IGNORECASE)
 _PI_AM_PM_SPACE = re.compile(r" (AM|PM)\.", re.IGNORECASE)
@@ -554,6 +555,7 @@ def plan_visible_tool_names(names: Iterable[str]) -> tuple[str, ...]:
         *_READ_PATH,
         *_PI_OPTIONAL_READ_PATH,
         *_READ_NO_PATH,
+        "tool_search",
         *_QUESTION_TOOLS,
         *_CONTROL_TOOLS,
         "sys_child_cap",
@@ -4427,8 +4429,6 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                     explanation = _explanation(intent.command, context.platform, rules.signatures)
                     return TierDecision(Verdict.ASK, f"{name}: {explanation or reason}", rule_id)
         # User-chosen plan tier: reads/delegates/framework questions allowed; mutations denied.
-        if intent.detail == "tool-search" and tier == "plan":
-            return TierDecision(Verdict.DENY, "Plan tier cannot activate deferred tools")
         if intent.kind in (ToolKind.READ, ToolKind.DELEGATE) or intent.detail in (
             "framework-question",
             "framework-control",
@@ -4553,6 +4553,7 @@ __all__ = [
     "NON_FULL_TIERS",
     "PERMISSION_TIERS",
     "PERMISSION_TIERS_CAPABILITY",
+    "PI_BUILTIN_TOOLS",
     "PI_PERMISSION_TIER_LABEL_KEY",
     "DenialSource",
     "NativeCallBinding",
