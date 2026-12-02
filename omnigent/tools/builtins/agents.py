@@ -234,16 +234,6 @@ class SysAgentListTool(Tool):
             "agent never needs its bundle downloaded or re-uploaded. "
             "Builtins include available_on_host (true, false, or null for unknown) "
             "and unavailable_reason; do not launch entries marked false. "
-            "Builtins may include quota {state, reason, pace_pct, deciding_window, windows} "
-            "(and pool / pools when quota depends on the model route). "
-            "Quota ok: ignore quota; tight: prefer a fitting agent that is ok; "
-            "low: avoid while a fitting agent is ok or tight, else choose the highest pace; "
-            "exhausted: do not launch. Unknown (including no_report, stale_report "
-            "or empty_report) "
-            "or null (quota unavailable): treat as ok. If no fitting agent remains, ask the user. "
-            "The result also includes session_choice {enabled, work_types, pools}; "
-            "when enabled, use work_type and let the app choose "
-            "instead of the quota advice above. "
             "Use sys_agent_get with a session_agents row's session_id for "
             "metadata. Use sys_agent_download to inspect its config; "
             "READ access yields a redacted archive. Calls without "
@@ -251,6 +241,11 @@ class SysAgentListTool(Tool):
             "result while it fits the tool-output budget; larger results "
             "return a page with has_more metadata and an opaque "
             "next_cursor. Pass that cursor to continue."
+            " Builtins may include quota {state, reason, pace_pct, "
+            "deciding_window, windows} and pool/pools. With session_choice "
+            "enabled, use work_type and let the app choose. Otherwise: ok or "
+            "unknown may launch; tight prefers a fitting ok agent; low avoids "
+            "while a fitting agent remains; exhausted must not launch."
         )
 
     def get_schema(self) -> dict[str, Any]:

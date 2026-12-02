@@ -334,12 +334,32 @@ def create_global_instructions_router(
             )
         if session_id:
             conv, route = await session_context(user_id, session_id)
+            quota_service = getattr(request.app.state, "agent_quota_service", None)
+            approval_service = getattr(request.app.state, "standing_approval_service", None)
+            choice_line = (
+                await asyncio.to_thread(quota_service.session_choice_line, conv)
+                if quota_service is not None
+                and route.may_create_children(conv.parent_conversation_id is not None)
+                else ""
+            )
             text = await asyncio.to_thread(
                 route_session_text,
                 store,
                 route,
                 has_parent=conv.parent_conversation_id is not None,
                 quota_line=await current_quota(request, user_id, route.host_id, conv),
+                choice_line=choice_line,
+            )
+            pass_line = (
+                await asyncio.to_thread(approval_service.line, conv)
+                if approval_service is not None
+                else ""
+            )
+            text = compose_session_text(
+                "\n\n".join(part for part in (text, pass_line) if part),
+                has_parent=False,
+                spawn=False,
+                session_text=conv.session_prompt or "",
             )
             result = _to_response(None)
             result["text"] = text or ""
@@ -513,6 +533,8 @@ def create_global_instructions_router(
             name, harness, spec = await built_in_subject(agent_key)
             spawn = bool(spec and spec.spawn) if spawn is None else spawn
             layers = await visible_layers(user_id)
+        quota_service = getattr(request.app.state, "agent_quota_service", None)
+        approval_service = getattr(request.app.state, "standing_approval_service", None)
         result = preview_instructions(
             layers,
             host_id=host_id,
@@ -528,6 +550,17 @@ def create_global_instructions_router(
                 if not child and spawn
                 else ""
             ),
+            choice_line=(
+                await asyncio.to_thread(quota_service.session_choice_line, conv)
+                if conv is not None and quota_service is not None and not child and spawn
+                else ""
+            ),
+            standing_approval_line=(
+                await asyncio.to_thread(approval_service.line, conv)
+                if conv is not None and approval_service is not None
+                else ""
+            ),
+            session_prompt=conv.session_prompt or "" if conv is not None else "",
         )
         result["route"] = {
             "host_id": host_id,

@@ -12058,6 +12058,27 @@ def create_runner_app(
         if not _turn_allow_terminals:
             _client_tools = filter_terminal_tool_schemas(_client_tools, enabled=False)
         merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
+        if cached_spec is not None and not is_native_harness(harness_name):
+            # ACP/SDK startup text must follow the tools advertised for this
+            # turn, including renderer-driven browser availability.
+            composer = (
+                build_instructions_nullable
+                if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES
+                else build_instructions
+            )
+            instructions = composer(
+                cached_spec,
+                _raw_per_request_instructions,
+                _spec_tools,
+                has_parent=_session_has_parent.get(conv, False),
+                framework_instructions=_global_framework_instructions(
+                    _session_global_instructions.get(conv)
+                ),
+            )
+            if instructions:
+                harness_body["instructions"] = instructions
+            else:
+                harness_body.pop("instructions", None)
         if merged_tools:
             harness_body["tools"] = merged_tools
         _spec_names = {
@@ -12711,7 +12732,9 @@ def create_runner_app(
                             composed=build_instructions_nullable(
                                 _instr_spec_ds,
                                 _per_req_instr,
-                                [],
+                                []
+                                if is_native_harness(harness_name)
+                                else cast(list[_JsonObject], body.get("tools") or []),
                                 has_parent=_session_has_parent.get(conv_id, False),
                                 framework_instructions=_global_framework_instructions(
                                     _session_global_instructions.get(conv_id)
@@ -12729,7 +12752,9 @@ def create_runner_app(
                                 "instructions": build_instructions(
                                     _instr_spec_ds,
                                     _per_req_instr,
-                                    [],
+                                    []
+                                    if is_native_harness(harness_name)
+                                    else cast(list[_JsonObject], body.get("tools") or []),
                                     has_parent=_session_has_parent.get(conv_id, False),
                                     framework_instructions=_global_framework_instructions(
                                         _session_global_instructions.get(conv_id)

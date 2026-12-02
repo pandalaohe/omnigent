@@ -160,8 +160,11 @@ async def test_admitted_drain_survives_state_restart_and_preview_is_read_only(
     assert (await client.get(CHOICE_URL)).json()["runtime"] == runtime
     assert state_for(env.app).cooldowns == {}
     line = env.app.state.agent_quota_service.session_choice_line(env.parent)
-    assert "Draining: test-model (work) until it closes." in line
-    assert "Use up: pool-1." in line
+    assert "Session choice:" in line
+    assert "Draining:" not in line
+    assert "Use up:" not in line
+    assert "Scoped limits:" not in line
+    assert "Quota:" not in line
     next_child = await create(env)
     assert next_child.status_code == 201, next_child.text
     assert next_child.json()["session_choice"]["pool"] == "pool-1"

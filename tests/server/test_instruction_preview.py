@@ -135,6 +135,33 @@ def test_preview_matches_composer_with_untrimmed_inner_layers(harness: str, quot
     )
 
 
+def test_preview_matches_init_dynamic_lines_and_child_choice_gate() -> None:
+    spec = AgentSpec(spec_version=1, spawn=True)
+    layers = [_revision("shared", "Route"), _revision("child", "Child")]
+    common = {
+        "host_id": None,
+        "agent_key": None,
+        "spec": spec,
+        "name": "Test",
+        "harness": "claude-sdk",
+        "spawn": True,
+        "peer": False,
+        "choice_line": "Choice",
+        "standing_approval_line": "Pass",
+        "session_prompt": "Prompt",
+    }
+    parent = preview_instructions(layers, has_parent=False, **common)
+    child = preview_instructions(layers, has_parent=True, **common)
+    assert parent["text"].endswith("Route\n\nChoice\n\nPass\n\nPrompt")
+    assert "Route\n\nChild\n\nPass\n\nPrompt" in child["text"]
+    assert "Choice" not in child["text"]
+    assert [part["kind"] for part in parent["parts"][-4:-1]] == [
+        "session_choice",
+        "standing_approval",
+        "session_prompt",
+    ]
+
+
 def test_independent_replaced_layers_are_visible_but_not_sent() -> None:
     spec = AgentSpec(spec_version=1)
     preview = preview_instructions(

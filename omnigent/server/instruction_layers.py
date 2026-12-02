@@ -36,6 +36,10 @@ class InstructionRoute:
     def spawn(self) -> bool:
         return bool(self.spec is not None and self.spec.spawn)
 
+    def may_create_children(self, has_parent: bool) -> bool:
+        """Match create-tool advertisement and the server's child-create refusal."""
+        return self.spawn and not has_parent
+
 
 def _session_spec(conversation: Conversation) -> AgentSpec | None:
     if conversation.agent_id is None:
@@ -97,6 +101,8 @@ def route_session_text(
 ) -> str | None:
     """Compose user layers and the exclusive role without changing the runner envelope."""
     role = "child" if has_parent else "parent" if route.spawn else None
+    if not route.may_create_children(has_parent):
+        choice_line = ""
     layers = store.latest_layers(route.host_id, route.agent_key, role=role)
     text = compose_route(layers).text
     role_text = (
@@ -134,7 +140,9 @@ async def session_instructions_text(
     )
     choice_line = (
         await asyncio.to_thread(session_choice_resolver, conversation)
-        if route and route.spawn and session_choice_resolver
+        if route
+        and route.may_create_children(conversation.parent_conversation_id is not None)
+        and session_choice_resolver
         else ""
     )
     if store is not None:

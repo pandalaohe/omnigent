@@ -37,6 +37,7 @@ _DEFAULT_FRAMEWORK_INSTRUCTIONS = (
     f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
 )
 _SAMPLE_FRAMEWORK_INSTRUCTION = "Framework instruction for testing build_instructions_nullable."
+_BROWSER_TOOLS = [{"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}]
 
 
 def _spec(
@@ -285,7 +286,7 @@ def test_framework_instructions_append_after_custom_prompts() -> None:
     result = build_instructions(
         spec,
         "Request prompt",
-        [],
+        _BROWSER_TOOLS,
         framework_instructions=("  Framework prompt  ",),
     )
 
@@ -297,7 +298,7 @@ def test_framework_instructions_append_after_custom_prompts() -> None:
 def test_empty_framework_instructions_do_not_change_default() -> None:
     spec = _spec(None)
 
-    assert build_instructions(spec, None, [], framework_instructions=("", "   ")) == (
+    assert build_instructions(spec, None, _BROWSER_TOOLS, framework_instructions=("", "   ")) == (
         f"You are a helpful assistant.\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
 
@@ -311,7 +312,7 @@ def test_build_instructions_nullable_unauthored_never_fabricates_fallback() -> N
     fabricated fallback (and never ``None``, since workspace-image
     guidance applies to every agent)."""
     spec = _spec(None)
-    result = build_instructions_nullable(spec, None, [])
+    result = build_instructions_nullable(spec, None, _BROWSER_TOOLS)
     assert result == _DEFAULT_FRAMEWORK_INSTRUCTIONS
     assert "You are a helpful assistant." not in result
 
@@ -321,9 +322,11 @@ def test_build_instructions_nullable_whitespace_only_treated_as_absent() -> None
     raw_author_instructions' non-empty/non-whitespace gate, so authored_present
     and composed agree on what counts as "authored"."""
     spec = _spec("   \n  ")
-    assert build_instructions_nullable(spec, None, []) == _DEFAULT_FRAMEWORK_INSTRUCTIONS
+    assert (
+        build_instructions_nullable(spec, None, _BROWSER_TOOLS) == _DEFAULT_FRAMEWORK_INSTRUCTIONS
+    )
     result = build_instructions_nullable(
-        spec, None, [], framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
+        spec, None, _BROWSER_TOOLS, framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
     )
     assert result == (f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}")
 
@@ -333,9 +336,12 @@ def test_build_instructions_nullable_whitespace_only_per_request_treated_as_abse
     the same non-empty/non-whitespace gate applies to both instruction
     sources, not just spec.instructions."""
     spec = _spec(None)
-    assert build_instructions_nullable(spec, "   \n  ", []) == _DEFAULT_FRAMEWORK_INSTRUCTIONS
+    assert (
+        build_instructions_nullable(spec, "   \n  ", _BROWSER_TOOLS)
+        == _DEFAULT_FRAMEWORK_INSTRUCTIONS
+    )
     result = build_instructions_nullable(
-        spec, "   \n  ", [], framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
+        spec, "   \n  ", _BROWSER_TOOLS, framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
     )
     assert result == (f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}")
 
@@ -344,7 +350,7 @@ def test_build_instructions_nullable_authored_present() -> None:
     """Author text present → fully composed authored + framework string."""
     spec = _spec("Agent prompt")
     result = build_instructions_nullable(
-        spec, "Request prompt", [], framework_instructions=("Framework prompt",)
+        spec, "Request prompt", _BROWSER_TOOLS, framework_instructions=("Framework prompt",)
     )
     assert result == (
         f"Agent prompt\n\nRequest prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\nFramework prompt"
@@ -363,7 +369,7 @@ def test_build_instructions_nullable_framework_only_omits_fallback() -> None:
     """
     spec = _spec(None)
     result = build_instructions_nullable(
-        spec, None, [], framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
+        spec, None, _BROWSER_TOOLS, framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
     )
     assert result == (f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}")
     assert "You are a helpful assistant." not in (result or "")
@@ -372,7 +378,7 @@ def test_build_instructions_nullable_framework_only_omits_fallback() -> None:
     # framework-only case: build_instructions()'s actual output IS fused
     # with the fallback literal, confirming the unsafe-comparison rationale.
     fused = build_instructions(
-        spec, None, [], framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
+        spec, None, _BROWSER_TOOLS, framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
     )
     assert fused.startswith("You are a helpful assistant.")
     assert _SAMPLE_FRAMEWORK_INSTRUCTION in fused
@@ -395,14 +401,16 @@ def test_subagent_wake_instruction_added_for_dispatching_agents(
     drags in the fabricated fallback.
     """
     dispatching = _spec("Agent prompt", agents=agents, spawn=spawn, builtins=builtins)
-    result = build_instructions(dispatching, None, [], framework_instructions=("Turn note",))
+    result = build_instructions(
+        dispatching, None, _BROWSER_TOOLS, framework_instructions=("Turn note",)
+    )
     assert result == (
         f"Agent prompt\n\n{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n"
         f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\nTurn note"
     )
 
     unauthored = _spec(None, agents=agents, spawn=spawn, builtins=builtins)
-    assert build_instructions_nullable(unauthored, None, []) == (
+    assert build_instructions_nullable(unauthored, None, _BROWSER_TOOLS) == (
         f"{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
 
@@ -410,16 +418,33 @@ def test_subagent_wake_instruction_added_for_dispatching_agents(
 def test_embedded_browser_guidance_included_for_every_agent() -> None:
     """Every agent receives the browser routing guidance."""
     authored = _spec("Agent prompt")
-    assert build_instructions(authored, None, []) == (
+    assert build_instructions(authored, None, _BROWSER_TOOLS) == (
         f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
+
+
+def test_browser_guidance_requires_an_advertised_browser_tool() -> None:
+    spec = _spec("Agent prompt")
+    without_tools = build_instructions(spec, None, [])
+    with_flat_acp_schema = build_instructions(
+        spec, None, [{"name": "browser_snapshot", "parameters": {}}]
+    )
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in without_tools
+    assert WORKSPACE_IMAGE_INSTRUCTION in without_tools
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in with_flat_acp_schema
+    disabled = build_instructions(_spec("Agent prompt", browser=False), None, _BROWSER_TOOLS)
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in disabled
 
 
 @pytest.mark.parametrize("native", [False, True])
 def test_browser_guidance_routes_work_and_review_surfaces(native: bool) -> None:
     """Native startup and per-turn prompts carry the same browser routing."""
     spec = _spec("Agent prompt")
-    result = native_startup_instructions(spec) if native else build_instructions(spec, None, [])
+    result = (
+        native_startup_instructions(spec)
+        if native
+        else build_instructions(spec, None, _BROWSER_TOOLS)
+    )
 
     assert result is not None
     assert "prefer these embedded-browser tools over your own web tooling" in result
@@ -858,11 +883,11 @@ def test_browser_guidance_omitted_when_browser_group_disabled() -> None:
     the model toward them; workspace-image guidance still applies.
     """
     spec = _spec("You are a helpful assistant.", browser=False)
-    assert build_instructions_nullable(spec, None, []) == (
+    assert build_instructions_nullable(spec, None, _BROWSER_TOOLS) == (
         f"You are a helpful assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )
     assert (
-        build_instructions_nullable(_spec(None, browser=False), None, [])
+        build_instructions_nullable(_spec(None, browser=False), None, _BROWSER_TOOLS)
         == WORKSPACE_IMAGE_INSTRUCTION
     )
 
@@ -871,7 +896,7 @@ def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
     """Only the browser guidance follows the browser gate; the sub-agent
     wake notice still rides its own dispatch gate."""
     spec = _spec(None, spawn=True, browser=False)
-    result = build_instructions_nullable(spec, None, [])
+    result = build_instructions_nullable(spec, None, _BROWSER_TOOLS)
     assert result == f"{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
 

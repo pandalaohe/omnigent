@@ -3975,20 +3975,9 @@ class AgentQuotaService:
         return quota_line(line_quotas, tiers, now=now, source_rejections=line_rejections) or ""
 
     def session_choice_line(self, conversation: Conversation) -> str:
-        from omnigent.models.model_reference import canonical_pool
         from omnigent.runner.routing import routing_host_id
-        from omnigent.server.model_resolution import read_provider_groups
-        from omnigent.server.session_choice import (
-            active_on,
-            choice_document,
-            choice_revision,
-            floor_off_active,
-            generated_line,
-            ordered_links,
-            rule_limits,
-        )
+        from omnigent.server.session_choice import active_on, generated_line
 
-        text = ""
         try:
             context = self.context(conversation)
             collab = read_collab_settings(self.preferences, context.owner_id)
@@ -4001,109 +3990,12 @@ class AgentQuotaService:
                 return "Scoped limits unavailable: host identity unresolved."
             if not active_on(settings, context.host_id or ""):
                 return ""
-            text = generated_line(settings)
-            now = time.time()
-            readings = self.pool_readings(context, now=now)
-            rejected_pools = {}
-            if observations := self._fresh_source_rejections(context, now):
-                groups = read_provider_groups(self.preferences, context.owner_id)
-                rejected_pools = {
-                    canonical_pool(account, groups): observation
-                    for account, (_, observation) in observations.items()
-                }
-            pools = dict.fromkeys(link.meter for link in ordered_links(settings) if link.meter)
-            floors = (
-                self.preferences.choice_floor_off(context.owner_id) if self.preferences else {}
-            )
-            quota = []
-            released = []
-            use_up = []
-            for pool in pools:
-                reading = readings.get(pool)
-                rejection = rejected_pools.get(pool)
-                if rejection is not None:
-                    quota.append(f"{pool} {_source_rejection_text(rejection)}")
-                elif (
-                    reading is not None
-                    and reading.freshness == "fresh"
-                    and reading.state not in {"ok", "unknown"}
-                ):
-                    window = next(
-                        (item for item in reading.windows if item.id == reading.deciding_window),
-                        None,
-                    )
-                    remaining = (
-                        f" {window.remaining_pct:g}%"
-                        if window and window.remaining_pct is not None
-                        else ""
-                    )
-                    detail = f"{reading.deciding_window or ''}{remaining}".strip()
-                    quota.append(f"{pool} {reading.state} {detail}".strip())
-                entry = floors.get(pool)
-                if entry is not None and floor_off_active(entry, reading, now):
-                    (use_up if entry.until == "manual" else released).append(pool)
-            parts = [text]
-            if settings.schema_version == 2 and conversation.agent_id is not None:
-                from omnigent.server.routes._sessions.helpers import _resolve_llm_model
-
-                model = (
-                    conversation.reported_model
-                    or conversation.model_override
-                    or _resolve_llm_model(
-                        conversation,
-                        agent_store=self.agent_store,
-                        agent_cache=self.agent_cache,
-                    )
-                )
-                if model is None and any(
-                    rule.unresolved_for_missing_model(conversation.agent_id, context.host_id)
-                    for rule in settings.limit_rules
-                ):
-                    parts.append("Scoped limits unavailable: model identity unresolved.")
-                else:
-                    _, fields = rule_limits(
-                        settings, conversation.agent_id, context.host_id, model
-                    )
-                    details = {
-                        name: field.payload() for name, field in fields.items() if field.defined
-                    }
-                    parts.append(
-                        "Scoped limits: "
-                        + json.dumps(
-                            {
-                                "revision": choice_revision(choice_document(settings)),
-                                "agent": conversation.agent_id,
-                                "host": context.host_id,
-                                "model": model,
-                                "fields": details,
-                                "legacyPoolLimitsRemain": bool(settings.limits),
-                            },
-                            separators=(",", ":"),
-                        )
-                        + "."
-                    )
-            if quota:
-                parts.append("Quota: " + "; ".join(quota) + ".")
-            if use_up:
-                parts.append("Use up: " + ", ".join(use_up) + ".")
-            if released:
-                parts.append("Floor off: " + ", ".join(released) + " until reset.")
-            if self.preferences is not None:
-                snapshot = self.preferences.session_choice_snapshot(context.owner_id)
-                if snapshot.revision == choice_revision(choice_document(settings)):
-                    draining = dict.fromkeys(
-                        f"{lock.saved_link.model or lock.saved_link.agent_id} ({lock.work_type})"
-                        for key, lock in sorted(snapshot.locks.items())
-                        if lock.host_id == host
-                    )
-                    if draining:
-                        parts.append("Draining: " + ", ".join(draining) + " until it closes.")
-            return " ".join(parts)
+            return generated_line(settings)
         except Exception:
             _logger.warning(
                 "Session choice instructions unavailable for %s", conversation.id, exc_info=True
             )
-            return text
+            return ""
 
     def line(self, conversation: Conversation, owner_hint: str | None = None) -> str:
         """An advisory-source failure must leave the user's instruction text intact."""

@@ -73,6 +73,9 @@ def preview_instructions(
     spawn: bool,
     peer: bool,
     quota_line: str = "",
+    choice_line: str = "",
+    standing_approval_line: str = "",
+    session_prompt: str = "",
 ) -> dict[str, Any]:
     """Render known delivery bytes and label every visible revision."""
     candidates = _route_layers(revisions, host_id, agent_key)
@@ -89,9 +92,26 @@ def preview_instructions(
         child_text=role_text if role == "child" else "",
         quota_line=quota_line,
     )
+    if has_parent or not spawn:
+        choice_line = ""
+    global_text = "\n\n".join(part for part in (global_text, choice_line) if part)
+    global_text = compose_session_text(
+        global_text,
+        has_parent=False,
+        spawn=False,
+        session_text=session_prompt,
+    )
     sent_user_parts = [_layer_part(r, sent=True) for r in sent_layers]
     if role == "parent" and role_layers and quota_line:
         sent_user_parts.append(_framework_part(InstructionPart("quota_line", quota_line)))
+    if choice_line:
+        sent_user_parts.append(_framework_part(InstructionPart("session_choice", choice_line)))
+    if standing_approval_line:
+        sent_user_parts.append(
+            _framework_part(InstructionPart("standing_approval", standing_approval_line))
+        )
+    if session_prompt:
+        sent_user_parts.append(_framework_part(InstructionPart("session_prompt", session_prompt)))
     replaced = [_layer_part(r, sent=False) for r in candidates if r not in sent_layers]
     if spec is None:
         return {

@@ -19703,7 +19703,10 @@ async def _create_session_from_existing_agent_impl(
         for index, item in enumerate(body.initial_items):
             if item.type == "message" and item.data.get("role", "user") == "user":
                 body.initial_items[index] = await asyncio.to_thread(
-                    request.app.state.standing_approval_service.first_message, conv, item
+                    request.app.state.standing_approval_service.first_message,
+                    conv,
+                    item,
+                    startup_harness=selected_harness,
                 )
                 break
     choice_held = choice_admission is not None and choice_admission.choice.outcome == "hold"

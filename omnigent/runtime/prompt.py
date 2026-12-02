@@ -149,7 +149,20 @@ WORKSPACE_IMAGE_INSTRUCTION = (
 )
 
 
-def _framework_instructions_for(spec: AgentSpec, *, has_parent: bool = False) -> list[str]:
+def _browser_tools_advertised(tool_schemas: Sequence[dict[str, Any]]) -> bool:
+    for schema in tool_schemas:
+        function = schema.get("function", {})
+        name = function.get("name") if isinstance(function, dict) else None
+        if name is None:
+            name = schema.get("name")
+        if isinstance(name, str) and name.startswith("browser_"):
+            return True
+    return False
+
+
+def _framework_instructions_for(
+    spec: AgentSpec, *, has_parent: bool = False, browser_tools_advertised: bool = False
+) -> list[str]:
     """
     Framework instructions that apply to every turn of ``spec``.
 
@@ -177,7 +190,7 @@ def _framework_instructions_for(spec: AgentSpec, *, has_parent: bool = False) ->
     )
     if spec_dispatches_subagents(spec) and not spawn_only_child:
         instructions.append(SUBAGENT_WAKE_NOTICE_INSTRUCTION)
-    if spec.tool_groups.browser:
+    if spec.tool_groups.browser and browser_tools_advertised:
         instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
     instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
     return instructions
@@ -250,7 +263,11 @@ def instruction_parts(
     for part in [
         *(
             InstructionPart("framework", text)
-            for text in _framework_instructions_for(spec, has_parent=has_parent)
+            for text in _framework_instructions_for(
+                spec,
+                has_parent=has_parent,
+                browser_tools_advertised=_browser_tools_advertised(tool_schemas),
+            )
         ),
         *(
             part if isinstance(part, InstructionPart) else InstructionPart("framework", part)
@@ -496,6 +513,7 @@ def native_startup_instruction_parts(
     *,
     has_parent: bool = False,
     peer_messaging_enabled: bool = False,
+    browser_tools_advertised: bool | None = None,
 ) -> list[InstructionPart]:
     """Keep native startup whitespace and framework ordering for delivery and preview."""
     parts: list[InstructionPart] = []
@@ -505,7 +523,15 @@ def native_startup_instruction_parts(
             parts.append(InstructionPart("author", author))
         parts.extend(
             InstructionPart("framework", text)
-            for text in _framework_instructions_for(spec, has_parent=has_parent)
+            for text in _framework_instructions_for(
+                spec,
+                has_parent=has_parent,
+                browser_tools_advertised=(
+                    spec.tool_groups.browser
+                    if browser_tools_advertised is None
+                    else browser_tools_advertised
+                ),
+            )
         )
     else:
         parts.append(InstructionPart("framework", WORKSPACE_IMAGE_INSTRUCTION))
@@ -525,6 +551,7 @@ def native_startup_instructions(
     global_instructions: str | None = None,
     has_parent: bool = False,
     peer_messaging_enabled: bool = False,
+    browser_tools_advertised: bool | None = None,
 ) -> str | None:
     """Compose the text a native harness's startup channel carries for ``spec``.
 
@@ -550,6 +577,7 @@ def native_startup_instructions(
                 [InstructionPart("user_layers", global_instructions)],
                 has_parent=has_parent,
                 peer_messaging_enabled=peer_messaging_enabled,
+                browser_tools_advertised=browser_tools_advertised,
             )
             if part.text is not None
         )

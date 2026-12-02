@@ -571,7 +571,9 @@ async def test_selection_preview_keeps_get_contract_and_adds_effective_source(pr
     summary = env.app.state.agent_quota_service.session_choice_line(
         replace(session, host_id=HOST, model_override="model-x")
     )
-    assert '"sourceRuleId":"base"' in summary and '"value":3' in summary
+    assert "Session choice:" in summary
+    assert '"sourceRuleId":"base"' not in summary
+    assert "Scoped limits:" not in summary
 
 
 @pytest.mark.asyncio
@@ -638,8 +640,9 @@ async def test_summary_uses_side_chat_routing_host_and_reports_unknown(preview_e
         env.app.state.permission_store.grant(OWNER, row.id, 4)
     service = env.app.state.agent_quota_service
     summary = service.session_choice_line(side)
-    assert '"host":"' + HOST + '"' in summary
-    assert '"sourceRuleId":"host"' in summary and '"value":2' in summary
+    assert "Session choice:" in summary
+    assert "Scoped limits:" not in summary
+    assert '"sourceRuleId":"host"' not in summary
     unresolved = service.session_choice_line(unknown)
     assert "host identity unresolved" in unresolved.lower()
     assert '"sourceRuleId":"host"' not in unresolved

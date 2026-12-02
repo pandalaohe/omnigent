@@ -94,14 +94,72 @@ async def test_session_choice_line_is_injected_with_blank_parent_layer(instructi
     route = InstructionRoute(
         "host-a", "codex", "codex-native", AgentSpec(spec_version=1, spawn=True)
     )
-    text = route_session_text(
-        instructions, route, has_parent=False, choice_line=line + " Quota: account-a low 7d 4%."
-    )
-    assert text.count("Session choice is on:") == 1
+    text = route_session_text(instructions, route, has_parent=False, choice_line=line)
+    assert text.count("Session choice:") == 1
     assert "work_type=<design|implementation>" in text
-    assert "design: Visual work." in text
-    assert "implementation:" not in text
-    assert "Quota: account-a low 7d 4%." in text
+    assert "Design: design=new direction." in text
+    assert "Build: implementation=approved work." in text
+    assert "Visual work." not in text
+    assert "Scoped limits:" not in text
+    assert "Quota:" not in text
+
+
+def test_generated_choice_hint_covers_nine_live_ids_within_budget():
+    from omnigent.server.session_choice import generated_line, parse_session_choice
+
+    ids = [
+        "design",
+        "small-design",
+        "implementation",
+        "debug",
+        "review",
+        "research",
+        "mechanical",
+        "security",
+        "writing",
+    ]
+    settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [
+                {"id": work_id, "label": work_id, "definition": "verbose routing prose"}
+                for work_id in ids
+            ],
+        }
+    )
+    line = generated_line(settings)
+    assert len(line) == 592
+    assert "|".join(ids) in line
+    assert "verbose routing prose" not in line
+    for fragment in (
+        "Design: design=new direction, small-design=one slice.",
+        "Build: implementation=approved work, mechanical=specified fix.",
+        "Investigate: debug=unknown defect, research=open investigation/audit.",
+        "Review: review=code.",
+        "Create: writing=prose.",
+        "Security: security=audits/testing.",
+    ):
+        assert fragment in line
+
+
+@pytest.mark.asyncio
+async def test_child_create_refusal_suppresses_choice_even_with_spawn_spec(instructions):
+    from omnigent.server.instruction_layers import InstructionRoute, route_session_text
+
+    resolver = Mock(return_value="Session choice: should not be sent")
+    child = conversation(parent_conversation_id="parent")
+    text = await session_instructions_text(child, session_choice_resolver=resolver)
+    assert text == "S\n\nA\n\nH\n\nChild"
+    resolver.assert_not_called()
+    route = InstructionRoute(
+        "host-a", "codex", "codex-native", AgentSpec(spec_version=1, spawn=True)
+    )
+    assert (
+        route_session_text(
+            instructions, route, has_parent=True, choice_line="Session choice: should not be sent"
+        )
+        == "S\n\nA\n\nH\n\nChild"
+    )
 
 
 @pytest.mark.asyncio

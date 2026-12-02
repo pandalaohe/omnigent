@@ -518,6 +518,41 @@ async def test_initial_items_seed_gets_pass_and_later_messages_do_not(app, clien
     assert service.first_message(child, later) == later
 
 
+@pytest.mark.parametrize(
+    "harness,suppress",
+    [
+        ("claude-native", True),
+        ("native-codex", True),
+        ("pi", True),
+        ("pi-native", True),
+        ("antigravity-native", True),
+        ("ag-acp", True),
+        ("codex", False),
+        ("claude-sdk", False),
+        ("acp:neutral", False),
+        (None, False),
+    ],
+)
+def test_first_message_copy_is_unique_only_on_proven_startup_paths(passes, harness, suppress):
+    from omnigent.server.schemas import SessionEventInput
+
+    root = passes.store.create_conversation()
+    passes.change(root, "grant", ["install"], "approval:fixture")
+    child = passes.store.create_conversation(parent_conversation_id=root.id, kind="sub_agent")
+    body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "Task"}]},
+    )
+    result = passes.first_message(child, body, startup_harness=harness)
+    if suppress:
+        assert result == body
+    else:
+        assert result.data["content"][0]["text"].startswith(
+            "Standing approval (this parent session"
+        )
+        assert result.data["content"][1]["text"] == "Task"
+
+
 def test_succession_started_before_cas_blocks_late_mutation(passes, monkeypatch):
     from omnigent.errors import OmnigentError
     from omnigent.stores.conversation_store import SUCCEEDED_BY_LABEL_KEY

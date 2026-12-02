@@ -18,6 +18,7 @@ from cachetools import TTLCache
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN, current_workspace_id
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harness_aliases import canonicalize_harness, native_terminal_name
 from omnigent.server.session_collab import collab_owner_for
 from omnigent.server.user_preferences_store import (
     SqlAlchemyUserPreferencesStore,
@@ -186,6 +187,24 @@ def mutate_standing_approval(
     raise StandingApprovalConflict("standing approval changed during all 5 mutation attempts")
 
 
+_STARTUP_APPROVAL_HARNESSES = frozenset(
+    {"claude-native", "codex-native", "pi", "pi-native", "antigravity-native", "ag-acp"}
+)
+
+
+def standing_approval_startup_delivered(harness: str | None) -> bool:
+    """Whether this harness delivers init text through its proven startup channel.
+
+    Native CLI adapters use their startup instruction channel. Batch 59's
+    ag-acp path appends the same init snapshot through ACP's native
+    ``_meta.antigravity.systemPrompt.append``; generic ACP/SDK paths do not
+    share that proof and keep the first-input compatibility copy.
+    """
+    return canonicalize_harness(harness) in _STARTUP_APPROVAL_HARNESSES or (
+        native_terminal_name(harness) in {"claude", "codex", "pi", "antigravity"}
+    )
+
+
 def standing_approval_line(record: StandingApproval) -> str:
     revoked = sorted(
         {kind for event in record["events"] if event["op"] == "revoke" for kind in event["kinds"]}
@@ -335,7 +354,11 @@ class StandingApprovalService:
         return standing_approval_line(self.resolve(conversation))
 
     def first_message(
-        self, conversation: Conversation, body: SessionEventInput
+        self,
+        conversation: Conversation,
+        body: SessionEventInput,
+        *,
+        startup_harness: str | None = None,
     ) -> SessionEventInput:
         if (
             conversation.parent_conversation_id is None
@@ -343,6 +366,8 @@ class StandingApprovalService:
             or body.data.get("role", "user") != "user"
             or self.store.list_items(conversation.id, type="message", limit=1).data
         ):
+            return body
+        if standing_approval_startup_delivered(startup_harness):
             return body
         line = self.line(conversation)
         content = body.data.get("content", [])

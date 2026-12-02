@@ -1919,18 +1919,34 @@ def active_on(settings: SessionChoice, host: str) -> bool:
     return settings.enabled and bool(settings.work_types) and bool(settings.hosts.get(host))
 
 
+_WORK_TYPE_HINT_GROUPS = (
+    ("Design", (("design", "new direction"), ("small-design", "one slice"))),
+    ("Build", (("implementation", "approved work"), ("mechanical", "specified fix"))),
+    (
+        "Investigate",
+        (("debug", "unknown defect"), ("research", "open investigation/audit")),
+    ),
+    ("Review", (("review", "code"),)),
+    ("Create", (("writing", "prose"),)),
+    ("Security", (("security", "audits/testing"),)),
+)
+
+
 def generated_line(settings: SessionChoice) -> str:
+    """Render intent-only launch guidance; live routing diagnostics stay on demand."""
+    enabled = {work.id for work in settings.work_types}
     ids = "|".join(work.id for work in settings.work_types)
-    definitions = " ".join(
-        f"{work.id}: {work.definition}" for work in settings.work_types if work.definition
-    )
-    text = (
-        f"Session choice is on: open sessions with sys_session_create(work_type=<{ids}>); "
-        "the app picks agent, model and effort and returns why. Do not read quota to choose. "
-        "Name agent_id only if the user did (user_named=true) or with choice_reason; "
-        "otherwise it is ignored."
-    )
-    return f"{text} {definitions}" if definitions else text
+    parts = [
+        f"Session choice: use sys_session_create(work_type=<{ids}>); "
+        "the server picks agent/model/effort. Do not read quota to choose. "
+        "Name agent_id only for user_named=true or with choice_reason."
+    ]
+    for label, hints in _WORK_TYPE_HINT_GROUPS:
+        present = [f"{work_id}={hint}" for work_id, hint in hints if work_id in enabled]
+        if present:
+            parts.append(f"{label}: {', '.join(present)}.")
+    parts.append("Read sys_session_choice_read/sys_agent_list for diagnostics.")
+    return " ".join(parts)
 
 
 def resolve_work_type(

@@ -19,6 +19,8 @@ from omnigent.runtime.prompt import (
 )
 from omnigent.spec import AgentSpec, BuiltinToolConfig, ToolsConfig
 
+_BROWSER_TOOLS = [{"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}]
+
 
 def test_native_parts_follow_received_order_without_stripping_user_text():
     spec = AgentSpec(spec_version=1, instructions="  Author\n", spawn=True)
@@ -58,7 +60,9 @@ def test_native_parts_follow_received_order_without_stripping_user_text():
 
 def test_per_turn_parts_strip_framework_but_preserve_author_and_request():
     spec = AgentSpec(spec_version=1, instructions=" Author ")
-    parts = instruction_parts(spec, " Request ", [], framework_instructions=[" Route ", " \n"])
+    parts = instruction_parts(
+        spec, " Request ", _BROWSER_TOOLS, framework_instructions=[" Route ", " \n"]
+    )
     assert [part.kind for part in parts] == [
         "author",
         "per_request",
@@ -77,7 +81,9 @@ def test_per_turn_parts_strip_framework_but_preserve_author_and_request():
     )
     assert "\n\n".join(part.text for part in parts) == expected
     assert (
-        build_instructions(spec, " Request ", [], framework_instructions=[" Route ", " \n"])
+        build_instructions(
+            spec, " Request ", _BROWSER_TOOLS, framework_instructions=[" Route ", " \n"]
+        )
         == expected
     )
 
@@ -85,8 +91,12 @@ def test_per_turn_parts_strip_framework_but_preserve_author_and_request():
 def test_regular_and_nullable_fallbacks_stay_distinct():
     spec = AgentSpec(spec_version=1)
     framework = "\n\n".join((EMBEDDED_BROWSER_PRIORITY_INSTRUCTION, WORKSPACE_IMAGE_INSTRUCTION))
-    assert build_instructions(spec, None, []) == f"You are a helpful assistant.\n\n{framework}"
-    assert build_instructions_nullable(spec, None, []) == framework
+    assert (
+        build_instructions(spec, None, _BROWSER_TOOLS)
+        == f"You are a helpful assistant.\n\n{framework}"
+    )
+    assert build_instructions_nullable(spec, None, _BROWSER_TOOLS) == framework
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in build_instructions(spec, None, [])
 
 
 def test_explicit_host_side_placeholders_keep_their_position():

@@ -3419,6 +3419,8 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         "sys_advise_models",
         "sys_child_cap",
         "sys_child_checkin",
+        "sys_session_choice_read",
+        "sys_agent_list",
         "browser_navigate",
         "browser_snapshot",
         "browser_click",
@@ -3433,6 +3435,13 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         assert len(fitted_by_name[name]["description"]) >= min(
             len(source_by_name[name]["description"]), 230
         )
+        source_desc = source_by_name[name]["description"]
+        fitted_desc = fitted_by_name[name]["description"]
+        if fitted_desc != source_desc and fitted_desc:
+            assert not (
+                fitted_desc[-1:].isalnum()
+                and source_desc[len(fitted_desc) : len(fitted_desc) + 1].isalnum()
+            ), f"mid-word clip: {name}"
 
     # Lowest-value redundant groups drop first when full catalog overflows after trimming.
     for low_value in (
@@ -3484,6 +3493,8 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         "sys_list_models",
         "sys_child_cap",
         "sys_child_checkin",
+        "sys_session_choice_read",
+        "sys_agent_list",
     ):
         assert child_by_name[name]["description"] == source_by_name[name]["description"]
         assert set(child_by_name[name]["parameters"].get("properties", {})) == set(
@@ -3497,12 +3508,13 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         source_by_name["imagegen__generate_image"]["description"]
     )
     assert "sys_agent_list" in child_by_name
+    assert "sys_session_choice_read" in child_by_name
     assert child_by_name["sys_os_read"]["description"] == ""
     child_delivery_desc = child_by_name["sys_session_send"]["parameters"]["properties"][
         "delivery"
     ]["description"]
     assert child_delivery_desc.startswith("Optional delivery mode. 'queue':")
-    assert len(child_delivery_desc) >= 100
+    assert len(child_delivery_desc) >= 80
 
     # Per-turn relay sync + bridge alias refresh stay consistent when tools drop or arrive.
     ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
@@ -3569,6 +3581,19 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         )
     finally:
         ex._mcp.close()
+
+
+def test_agy_description_trim_never_cuts_a_word() -> None:
+    from omnigent.inner._acp_omnigent_mcp import _trim_description
+
+    text = "Keep complete words and long_identifier_names intact"
+    for limit in range(len(text) + 1):
+        clipped = _trim_description(text, limit)
+        assert clipped == text[: len(clipped)].rstrip()
+        assert not (
+            clipped and clipped[-1:].isalnum() and text[len(clipped) : len(clipped) + 1].isalnum()
+        )
+    assert _trim_description("abcdefghijklmnopqrstuvwxyz", 8) == ""
 
 
 def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixture) -> None:
@@ -3830,6 +3855,8 @@ def test_agy_catalog_fitter_keeps_server_required_tools_over_external_mcp(
         "sys_list_models",
         "sys_child_cap",
         "sys_child_checkin",
+        "sys_session_choice_read",
+        "sys_agent_list",
     }
     assert expected_required <= set(fitted_by_name)
     assert len(fitted_by_name["ext_0__tool_0"]["description"]) < len(
@@ -3947,12 +3974,23 @@ def test_agy_catalog_fitter_restores_survivors_and_deep_trims_external(
         "name": "load_skill",
         "description": "x" * (_AGY_MCP_CATALOG_BUDGET_BYTES - empty_base - 60),
     }
-    ext_tool = {"name": "ext__op", "description": "y" * 200}
+    ext_tool = {"name": "ext__op", "description": "word " * 40}
     os_read_tool = {"name": "sys_os_read", "description": "z" * 100}
     deep_trimmed = _fit_agy_mcp_catalog([load_skill_tool, ext_tool, os_read_tool])
     assert [tool["name"] for tool in deep_trimmed] == ["load_skill", "ext__op", "sys_os_read"]
-    assert len(deep_trimmed[1]["description"]) == 60
+    assert 0 < len(deep_trimmed[1]["description"]) <= 60
+    assert not deep_trimmed[1]["description"].endswith("wor")
     assert len(deep_trimmed[2]["description"]) == 0
+
+
+def test_acp_native_system_prompt_append_is_a_proven_startup_channel() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    ex._native_system_prompt_append = True
+    assert ex._session_system_prompt_meta("Standing approval line") == {
+        "antigravity": {"systemPrompt": {"append": "Standing approval line"}}
+    }
+    ex._native_system_prompt_append = False
+    assert ex._session_system_prompt_meta("Standing approval line") is None
 
 
 @pytest.mark.asyncio

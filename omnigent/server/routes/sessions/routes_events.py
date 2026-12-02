@@ -6703,8 +6703,23 @@ def register_events_routes(
                 "item_id": dispatch.item_id,
                 "forwarded": dispatch.forwarded,
             }
+        startup_harness = None
+        if (
+            conv.parent_conversation_id is not None
+            and body.type == "message"
+            and body.data.get("role", "user") == "user"
+            and not await asyncio.to_thread(
+                lambda: conversation_store.list_items(conv.id, type="message", limit=1).data
+            )
+        ):
+            from omnigent.server.instruction_layers import resolve_instruction_route
+
+            startup_harness = (await resolve_instruction_route(conv)).harness
         body = await asyncio.to_thread(
-            request.app.state.standing_approval_service.first_message, conv, body
+            request.app.state.standing_approval_service.first_message,
+            conv,
+            body,
+            startup_harness=startup_harness,
         )
         comment_ids = body.data.pop("omnigent_comment_ids", None)
         comment_store = None

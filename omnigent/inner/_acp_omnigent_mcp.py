@@ -125,6 +125,8 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
             "sys_advise_models",
             "sys_child_cap",
             "sys_child_checkin",
+            "sys_session_choice_read",
+            "sys_agent_list",
         ),
         core=True,
     ),
@@ -139,7 +141,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         core=True,
     ),
     _CatalogTier(("sys_session_open", "sys_session_share")),
-    _CatalogTier(("sys_agent_list", "sys_agent_get", "sys_agent_download")),
+    _CatalogTier(("sys_agent_get", "sys_agent_download")),
     _CatalogTier(("*__*",)),
     _CatalogTier(("*",)),
     _CatalogTier(("sys_flow_*",)),
@@ -269,6 +271,11 @@ def _trim_description(text: str, limit: int, *, list_boundary: bool = False) -> 
             if not text[limit:].startswith(", "):
                 sep = text.rfind(", ", list_start, limit + 1)
                 clipped = text[:sep] if sep != -1 else text[:list_start]
+    elif clipped and clipped[-1:].isalnum() and text[limit : limit + 1].isalnum():
+        # Never advertise a truncated word or half an identifier. When no
+        # complete word fits, an empty description is safer than a corrupt one.
+        boundary = clipped.rfind(" ")
+        clipped = clipped[:boundary] if boundary >= 0 else ""
     return clipped.rstrip()
 
 
