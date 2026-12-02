@@ -206,12 +206,21 @@ def _agent_cfg_for_harness(agents_map: Any, harness: str) -> tuple[Mapping[str, 
     return None, canon
 
 
+def _model_identity(model_id: str, groups: Mapping[str, frozenset[str]] | None) -> str:
+    if not groups:
+        return model_id
+    from omnigent.models.model_reference import canonical_model
+
+    return canonical_model(model_id, groups)
+
+
 def _extract_valid_model_map(
     raw_model: object,
     *,
     harness: str,
     warnings: list[str] | None,
     strict: bool,
+    provider_groups: Mapping[str, frozenset[str]] | None = None,
 ) -> dict[str, str]:
     from omnigent.models.model_override import validate_model_override
 
@@ -295,30 +304,57 @@ def _extract_valid_model_map(
             continue
         if clean_target != clean_requested:
             clean_map[clean_requested] = clean_target
-    chained = [
-        (requested, target) for requested, target in clean_map.items() if target in clean_map
-    ]
+    sources_by_identity: dict[str, list[str]] = {}
+    for requested in clean_map:
+        sources_by_identity.setdefault(_model_identity(requested, provider_groups), []).append(
+            requested
+        )
+
+    def _next_mapped_source(candidate: str, current_requested: str) -> str | None:
+        if candidate in clean_map:
+            return candidate
+        if not provider_groups:
+            return None
+        matches = [
+            src
+            for src in sources_by_identity.get(_model_identity(candidate, provider_groups), ())
+            if src != current_requested
+        ]
+        return matches[0] if matches else None
+
+    chained = []
+    for requested, target in clean_map.items():
+        next_source = _next_mapped_source(target, requested)
+        if next_source is not None:
+            chained.append((requested, target, next_source))
     if chained:
         if strict:
-            requested, target = chained[0]
-            seen = {requested, target}
-            cursor = clean_map.get(target)
+            requested, target, next_source = chained[0]
+            seen = {requested, next_source}
+            cursor_source: str | None = next_source
             is_cycle = False
-            while cursor is not None:
-                if cursor in seen:
+            while cursor_source is not None:
+                cursor_target = clean_map.get(cursor_source)
+                if cursor_target is None:
+                    break
+                hop_source = _next_mapped_source(cursor_target, cursor_source)
+                if hop_source is None:
+                    break
+                if hop_source in seen:
                     is_cycle = True
                     break
-                seen.add(cursor)
-                cursor = clean_map.get(cursor)
+                seen.add(hop_source)
+                cursor_source = hop_source
+            subject = f"{target} (alias of {next_source})" if next_source != target else target
             if is_cycle:
                 raise ValueError(
-                    f"{target} is itself mapped and forms a cycle with {requested}; "
+                    f"{subject} is itself mapped and forms a cycle with {requested}; "
                     f"map {requested} straight to the final model"
                 )
             raise ValueError(
-                f"{target} is itself mapped; map {requested} straight to the final model"
+                f"{subject} is itself mapped; map {requested} straight to the final model"
             )
-        for requested, target in chained:
+        for requested, target, _next_source in chained:
             clean_map.pop(requested, None)
             if warnings is not None:
                 warnings.append(
@@ -328,8 +364,19 @@ def _extract_valid_model_map(
     return clean_map
 
 
-def _validate_agent_model_section(harness: str, raw_model: object) -> dict[str, Any]:
-    clean_map = _extract_valid_model_map(raw_model, harness=harness, warnings=None, strict=True)
+def _validate_agent_model_section(
+    harness: str,
+    raw_model: object,
+    *,
+    provider_groups: Mapping[str, frozenset[str]] | None = None,
+) -> dict[str, Any]:
+    clean_map = _extract_valid_model_map(
+        raw_model,
+        harness=harness,
+        warnings=None,
+        strict=True,
+        provider_groups=provider_groups,
+    )
     return {"map": clean_map} if clean_map else {}
 
 
@@ -369,7 +416,11 @@ def _known_builtin_entries_for_validation(harness: str) -> set[str]:
     return set()
 
 
-def validate_agent_controls(document: object) -> dict[str, Any]:
+def validate_agent_controls(
+    document: object,
+    *,
+    provider_groups: Mapping[str, frozenset[str]] | None = None,
+) -> dict[str, Any]:
     """Strictly validate an ``agent_controls`` document before saving.
 
     Raises ``ValueError`` naming the offending key on structural violations.
@@ -454,7 +505,9 @@ def validate_agent_controls(document: object) -> dict[str, Any]:
             clean_agent: dict[str, Any] = {}
             raw_model = agent_cfg.get("model")
             if raw_model is not None:
-                clean_model = _validate_agent_model_section(harness, raw_model)
+                clean_model = _validate_agent_model_section(
+                    harness, raw_model, provider_groups=provider_groups
+                )
                 if clean_model:
                     clean_agent["model"] = clean_model
             if "allow_terminals" in agent_cfg:
@@ -636,7 +689,11 @@ def validate_agent_controls(document: object) -> dict[str, Any]:
     return validated
 
 
-def parse_agent_controls_lenient(raw: object) -> tuple[dict[str, Any], list[str]]:
+def parse_agent_controls_lenient(
+    raw: object,
+    *,
+    provider_groups: Mapping[str, frozenset[str]] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
     """Parse a stored ``agent_controls`` document, ignoring malformed keys with one warning."""
     empty: dict[str, Any] = {
         "version": AGENT_CONTROLS_VERSION,
@@ -750,7 +807,11 @@ def parse_agent_controls_lenient(raw: object) -> tuple[dict[str, Any], list[str]
                         parsed_agent["permission"] = parsed_perm
                 if "model" in cfg:
                     parsed_model_map = _extract_valid_model_map(
-                        cfg.get("model"), harness=harness, warnings=warnings, strict=False
+                        cfg.get("model"),
+                        harness=harness,
+                        warnings=warnings,
+                        strict=False,
+                        provider_groups=provider_groups,
                     )
                     if parsed_model_map:
                         parsed_agent["model"] = {"map": parsed_model_map}
@@ -1485,6 +1546,7 @@ def effective_controls(
     *,
     acp_options: Sequence[Mapping[str, str]] | None = None,
     builtin_only: bool = False,
+    provider_groups: Mapping[str, frozenset[str]] | None = None,
 ) -> EffectiveControls:
     """Resolve effective permission entries for *harness* by overlaying *document* on built-ins."""
     if builtin_only:
@@ -1495,7 +1557,7 @@ def effective_controls(
             "failures": {},
         }
     else:
-        parsed, _ = parse_agent_controls_lenient(document)
+        parsed, _ = parse_agent_controls_lenient(document, provider_groups=provider_groups)
     return _effective_controls_from_parsed(harness, parsed, acp_options=acp_options)
 
 
@@ -1865,9 +1927,13 @@ def agent_controls_snapshot(
     document: Mapping[str, Any] | None,
     *,
     unreadable: bool = False,
+    provider_groups: Mapping[str, frozenset[str]] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON response payload for ``GET /v1/agent-controls``."""
-    parsed, warnings = parse_agent_controls_lenient(None if unreadable else document)
+    parsed, warnings = parse_agent_controls_lenient(
+        None if unreadable else document,
+        provider_groups=provider_groups,
+    )
     tiers = _effective_tiers_from_parsed(parsed)
     target_harnesses = [
         "antigravity-native",

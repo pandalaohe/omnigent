@@ -252,9 +252,12 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     model = requestedCallingModel(resolution);
     modelFromResolution = true;
   }
-  // Effort and speed belong to the concrete catalog row, while the visible
-  // and submitted model remains the requested id resolved above.
-  const catalogSelectionModel = modelFromResolution ? resolution.model : effectiveModelFor(model);
+  // Effort and speed belong to the concrete catalog row (including resolved
+  // catalog defaults), while the submitted model remains the requested id or Default.
+  const defaultCatalogModelId = catalog?.models.find((row) => row.isDefault)?.id ?? null;
+  const catalogSelectionModel = modelFromResolution
+    ? (resolution.model ?? effectiveModelFor(defaultCatalogModelId))
+    : effectiveModelFor(model ?? defaultCatalogModelId);
 
   let effort: string | null;
   let effortFromResolution = false;

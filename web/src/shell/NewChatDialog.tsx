@@ -5384,10 +5384,16 @@ function NewChatLandingContent({
           : selectedNativeHarness === "devin-native"
             ? devinModelOptions
             : codexModelOptions;
-  const pickerEffortModel =
-    (pickedModel
-      ? effectiveCatalogModelFor(pickerEffortRows, agentControls, selectionHarness, pickedModel)
-      : "") || pickerEffortRows.find((option) => option.isDefault)?.id;
+  const effectiveSelectionModel = (
+    rows: readonly NativeModelOption[],
+    candidate: string | null | undefined,
+    harness: string | null | undefined = selectionHarness,
+  ): string | undefined => {
+    const raw = candidate || rows.find((option) => option.isDefault)?.id;
+    if (!raw) return undefined;
+    return effectiveCatalogModelFor(rows, agentControls, harness, raw) || raw;
+  };
+  const pickerEffortModel = effectiveSelectionModel(pickerEffortRows, pickedModel);
   const pickerEffortOptions = (
     sandboxHasModelCatalog
       ? sandboxEffortLevels(pickerEffortRows, pickerEffortModel)
@@ -5402,14 +5408,13 @@ function NewChatLandingContent({
     null;
   const speedHarness = selectionHarness === "codex" || selectionHarness === "codex-native";
   const leadMember = selectedAgent?.members?.find((member) => member.lead);
-  const presetSpeedModel =
-    (pickedModel
-      ? effectiveCatalogModelFor(pickerModelOptions, agentControls, selectionHarness, pickedModel)
-      : "") ||
+  const defaultSpeedRaw =
     (leadMember?.harness === selectionHarness ? leadMember.model : null) ||
     (effectiveAgentId === PENDING_AGENT_ID && pendingAgent?.harness === selectionHarness
       ? pendingAgent.model
       : null);
+  const presetSpeedModel =
+    effectiveSelectionModel(pickerModelOptions, pickedModel || defaultSpeedRaw) ?? null;
   const pickerSpeedOptions = speedHarness
     ? speedOptionsForModel(pickerModelOptions, presetSpeedModel)
     : [];
@@ -5479,7 +5484,18 @@ function NewChatLandingContent({
     // Gateway catalogs carry no default row, so Default keeps no effort.
     const effortModel = sandboxDefaultModelsEnabled
       ? picked
-      : picked || codexModelOptions.find((option) => option.isDefault)?.id;
+        ? effectiveCatalogModelFor(
+            pickerModelOptions,
+            agentControls,
+            modelSelectionHarness,
+            picked,
+          ) || picked
+        : ""
+      : (effectiveSelectionModel(
+          pickerEffortRows,
+          picked || codexModelOptions.find((option) => option.isDefault)?.id,
+          modelSelectionHarness,
+        ) ?? "");
     const effort = sandboxDefaultModelsEnabled
       ? sandboxEffortLevels(pickerModelOptions, effortModel).includes(pickedEffort)
         ? pickedEffort
@@ -5487,12 +5503,22 @@ function NewChatLandingContent({
       : (reconcileStartEffortOnModelChange(
           modelSelectionHarness,
           pickerEffortRows,
-          effortModel || pickerEffortRows.find((option) => option.isDefault)?.id,
+          effortModel,
           pickedEffort,
         ) ?? "");
     setPickedModel(picked);
     setPickedEffort(effort);
-    const nextSpeed = speedHarness ? reconcileSpeed(pickedSpeed, pickerModelOptions, picked) : null;
+    const nextSpeed = speedHarness
+      ? reconcileSpeed(
+          pickedSpeed,
+          pickerModelOptions,
+          effectiveSelectionModel(
+            pickerModelOptions,
+            picked || defaultSpeedRaw,
+            modelSelectionHarness,
+          ) ?? null,
+        )
+      : null;
     if (speedHarness) {
       if (nextSpeed !== pickedSpeed) setPickedSpeed(nextSpeed ?? "");
     }
@@ -6040,6 +6066,15 @@ function NewChatLandingContent({
       const mapped = effectiveFor(rows, candidate);
       return rows.some((row) => row.id === candidate || row.id === mapped);
     };
+    const effectiveOrDefault = (
+      rows: readonly NativeModelOption[],
+      candidate: string | null | undefined,
+    ) => {
+      const raw = candidate || rows.find((row) => row.isDefault)?.id;
+      if (!raw) return undefined;
+      return effectiveFor(rows, raw) || raw;
+    };
+    const storedRoutingOn = stored.routing === "on";
     if (sdkHarness === "codex" || selectedNativeHarness === "codex-native") {
       const rows = sdkHarness === "codex" ? sdkModelOptions : codexModelOptions;
       if (!projectVisit) {
@@ -6049,11 +6084,22 @@ function NewChatLandingContent({
           callingSpeedSeedRef.current.harness === selectionHarness
             ? callingSpeedSeedRef.current.speed
             : null;
+        const rememberedModel =
+          sdkHarness === "codex"
+            ? stored.model != null &&
+              (hostSdkModelOptions === undefined || hasCatalogModel(sdkModelOptions, stored.model))
+              ? stored.model
+              : ""
+            : !storedRoutingOn &&
+                stored.model != null &&
+                hasCatalogModel(codexModelOptions, stored.model)
+              ? stored.model
+              : "";
         setPickedSpeed(
           reconcileSpeed(
             seededSpeed ?? stored.speed,
             rows,
-            effectiveFor(rows, seededSpeed ? pickedModel : stored.model),
+            effectiveOrDefault(rows, seededSpeed ? pickedModel : rememberedModel),
           ) ?? "",
         );
       }
@@ -6080,7 +6126,6 @@ function NewChatLandingContent({
     // session as model-pinned and never route. Read from storage (not state) so
     // this holds on every run of this effect — including the re-run when the
     // model catalog resolves.
-    const storedRoutingOn = stored.routing === "on";
     if (sdkHarness !== null) {
       const sdkModes = sdkPermissionOptions(sdkHarness);
       const initialMode = sdkInitialPermissionMode(sdkHarness);
@@ -6102,8 +6147,7 @@ function NewChatLandingContent({
               effortLevelsFor(
                 sdkHarness,
                 sdkModelOptions,
-                (model ? effectiveFor(sdkModelOptions, model) : "") ||
-                  sdkModelOptions.find((row) => row.isDefault)?.id,
+                effectiveOrDefault(sdkModelOptions, model),
               )?.includes(stored.effort))
             ? stored.effort
             : "",
@@ -6180,8 +6224,7 @@ function NewChatLandingContent({
             stored.effort != null &&
             codexEffortLevelsForModel(
               codexModelOptions,
-              (seededCodexModel ? effectiveFor(codexModelOptions, seededCodexModel) : "") ||
-                (codexModelOptions.find((m) => m.isDefault)?.id ?? null),
+              effectiveOrDefault(codexModelOptions, seededCodexModel) ?? null,
             ).includes(stored.effort)
             ? stored.effort
             : "",
@@ -6213,8 +6256,7 @@ function NewChatLandingContent({
             effortLevelsFor(
               "antigravity-native",
               agyModelOptions,
-              (model ? effectiveFor(agyModelOptions, model) : "") ||
-                agyModelOptions.find((row) => row.isDefault)?.id,
+              effectiveOrDefault(agyModelOptions, model),
             )?.includes(stored.effort)
             ? stored.effort
             : "",
@@ -6239,8 +6281,7 @@ function NewChatLandingContent({
           startEffortLevelsFor(
             genericModelHarness,
             genericModelOptions,
-            (model ? effectiveFor(genericModelOptions, model) : "") ||
-              genericModelOptions.find((row) => row.isDefault)?.id,
+            effectiveOrDefault(genericModelOptions, model),
           )?.includes(stored.effort)
           ? stored.effort
           : "",
@@ -6281,7 +6322,17 @@ function NewChatLandingContent({
       ? rows.find((row) => row.id === candidate || row.id === effective)
       : undefined;
     setPickedModel(model && candidate ? candidate : "");
-    const effortLevels = sandboxEffortLevels(rows, model?.id);
+    const effectiveEffortTarget = model
+      ? model.id
+      : (() => {
+          const defaultRowId = rows.find((row) => row.isDefault)?.id;
+          if (!defaultRowId) return undefined;
+          return (
+            effectiveCatalogModelFor(rows, agentControls, previewHarness, defaultRowId) ||
+            defaultRowId
+          );
+        })();
+    const effortLevels = sandboxEffortLevels(rows, effectiveEffortTarget);
     const effortCandidate = saved.effort;
     setPickedEffort(
       effortCandidate && effortLevels.includes(effortCandidate) ? effortCandidate : "",

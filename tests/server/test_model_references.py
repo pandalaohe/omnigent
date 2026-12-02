@@ -720,6 +720,56 @@ async def test_member_mapping_that_exceeds_snapshot_cap_keeps_original(reference
     )
 
 
+async def test_member_alias_rename_that_exceeds_snapshot_cap_raises_invalid_input(
+    references_env, db_uri
+):
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.member_snapshot import encode_member_entry, member_label_key
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.model_resolution import resolve_session_model
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = references_env
+    tail = "x" * 145
+    old_id = f"old/{tail}"
+    new_id = f"longernewprovider/{tail}"
+    env.catalogs.upsert(HOST, "codex", [{"id": "old/x"}, {"id": new_id}], 3)
+    env.prefs.patch_namespace(OWNER, ALIASES_NAMESPACE, {"pairs": [["old", "longernewprovider"]]})
+    key = member_label_key("worker")
+    conv = env.app.state.conversation_store.create_conversation(
+        agent_id=env.agent,
+        host_id=HOST,
+        workspace="/opt/work/example",
+        model_override="old/x",
+        labels={
+            key: encode_member_entry(
+                {
+                    "host": HOST,
+                    "harness": "codex",
+                    "model": old_id,
+                    "effort": "high",
+                    "lead": False,
+                }
+            )
+        },
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(OWNER)
+    permissions.grant(OWNER, conv.id, LEVEL_OWNER)
+
+    with pytest.raises(OmnigentError) as exc_info:
+        await resolve_session_model(
+            conv,
+            conversations=env.app.state.conversation_store,
+            permissions=permissions,
+            agents=env.app.state.agent_store,
+            agent_cache=env.app.state.agent_cache,
+            preferences=env.prefs,
+            catalogs=env.catalogs,
+        )
+    assert exc_info.value.code == ErrorCode.INVALID_INPUT
+
+
 async def test_live_patch_uses_shared_mapping_before_provider_rename(
     references_env, db_uri, monkeypatch
 ):
@@ -1082,5 +1132,132 @@ async def test_resolved_model_stays_idempotent_across_fork_joint_and_calling_dis
     assert forked.json()["requested"] == "requested/a"
     assert any(
         n["saved"] == "requested/a" and n["model"] == "resolved/b" and n["outcome"] == "mapped"
+        for n in notes_from_labels(forked.json()["labels"])
+    )
+
+
+async def test_provider_alias_provenance_prevents_second_map_across_resume_and_fork(
+    references_env, db_uri
+):
+    from omnigent.member_snapshot import (
+        MEMBER_LABEL_PREFIX,
+        encode_member_entry,
+        parse_member_entry,
+    )
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.model_resolution import (
+        notes_from_labels,
+        resolution_context,
+        resolution_labels,
+        resolve_session_model,
+    )
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = references_env
+    conversations = env.app.state.conversation_store
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(OWNER)
+    env.catalogs.upsert(
+        HOST, "codex", [{"id": "requested/a"}, {"id": "new/b"}, {"id": "final/c"}], 7
+    )
+    env.prefs.patch_namespace(OWNER, ALIASES_NAMESPACE, {"pairs": [["old", "new"]]})
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"requested/a": "old/b"}}}}},
+    )
+
+    context = await resolution_context(
+        host=HOST,
+        owner=OWNER,
+        preferences=env.prefs,
+        catalogs=env.catalogs,
+    )
+    resolved = context.resolve("codex", "requested/a", "session")
+    assert resolved.saved == "requested/a"
+    assert resolved.target == "old/b"
+    assert resolved.model == "new/b"
+    assert resolved.outcome == "mapped"
+    payload = context.notes[0].payload()
+    assert payload["target"] == "old/b"
+    assert payload["model"] == "new/b"
+
+    # Later replacing A->old/b with new/b->final/c must not double-map an existing session.
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"new/b": "final/c"}}}}},
+    )
+    member_ctx = await resolution_context(
+        host=HOST,
+        owner=OWNER,
+        preferences=env.prefs,
+        catalogs=env.catalogs,
+        prior_labels={
+            **resolution_labels(
+                [
+                    {
+                        "setting": "member:worker",
+                        "saved": "requested/a",
+                        "model": "new/b",
+                        "target": "old/b",
+                        "outcome": "mapped",
+                        "host": HOST,
+                    }
+                ]
+            )
+        },
+    )
+    assert member_ctx.resolve("codex", "old/b", "member:worker").model == "new/b"
+    assert member_ctx.resolve("codex", "new/b", "member:worker").model == "new/b"
+
+    source = conversations.create_conversation(
+        agent_id=env.agent,
+        host_id=HOST,
+        workspace="/opt/work/example",
+        model_override="new/b",
+        labels={
+            **resolution_labels(
+                [
+                    payload,
+                    {
+                        "setting": "member:worker",
+                        "saved": "requested/a",
+                        "model": "new/b",
+                        "target": "old/b",
+                        "outcome": "mapped",
+                        "host": HOST,
+                    },
+                ]
+            ),
+            f"{MEMBER_LABEL_PREFIX}worker": encode_member_entry(
+                {"harness": "codex", "host": HOST, "model": "new/b", "lead": False}
+            ),
+        },
+    )
+    permissions.grant(OWNER, source.id, LEVEL_OWNER)
+
+    await resolve_session_model(
+        source,
+        conversations=conversations,
+        permissions=permissions,
+        agents=env.app.state.agent_store,
+        agent_cache=env.app.state.agent_cache,
+        preferences=env.prefs,
+        catalogs=env.catalogs,
+    )
+    refreshed = conversations.get_conversation(source.id)
+    assert refreshed is not None and refreshed.model_override == "new/b"
+    assert parse_member_entry(refreshed.labels[f"{MEMBER_LABEL_PREFIX}worker"])["model"] == "new/b"
+
+    forked = await env.client.post(f"/v1/sessions/{source.id}/fork", json={})
+    assert forked.status_code == 201, forked.text
+    assert forked.json()["model_override"] == "new/b"
+    assert forked.json()["requested"] == "requested/a"
+    assert any(
+        n["saved"] == "requested/a"
+        and n["model"] == "new/b"
+        and n.get("target") == "old/b"
+        and n["outcome"] == "mapped"
         for n in notes_from_labels(forked.json()["labels"])
     )

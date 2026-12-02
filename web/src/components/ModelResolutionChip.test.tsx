@@ -196,4 +196,32 @@ describe("ModelResolutionChip", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText("Resolved automatically for this host.")).toBeNull();
   });
+
+  it("renders raw mapping target and launched id when alias rewrite also applied", () => {
+    render(
+      <ModelResolutionChip
+        session={{
+          harness: "codex",
+          requested: "requested/a",
+          launched: "new/b",
+          running: "new/b",
+          labels: {
+            "omnigent.model_resolution": JSON.stringify([
+              {
+                setting: "session",
+                saved: "requested/a",
+                target: "old/b",
+                model: "new/b",
+                outcome: "mapped",
+                host: "host-a",
+              },
+            ]),
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("model-resolution-warning"));
+    expect(screen.getByText("requested/a → old/b (launched new/b)")).toBeInTheDocument();
+  });
 });

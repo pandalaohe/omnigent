@@ -4914,41 +4914,6 @@ def create_runner_app(
         if process_manager is not None:
             await process_manager.release(session_id)
 
-    async def _record_session_model_fallback(
-        session_id: str,
-        restored_model: str,
-        updated_labels: Mapping[str, str],
-    ) -> None:
-        cached = _session_init_envelopes.get(session_id)
-        if cached is not None:
-            cached_at, envelope = cached
-            merged_labels = {
-                key: value
-                for key, value in envelope.snapshot.labels.items()
-                if key != "omnigent.model_resolution"
-                and not key.startswith("omnigent.model_resolution.")
-            }
-            merged_labels.update(updated_labels)
-            snapshot = envelope.snapshot.model_copy(
-                update={"model_override": restored_model, "labels": merged_labels}
-            )
-            _session_init_envelopes[session_id] = (
-                cached_at,
-                envelope.model_copy(update={"snapshot": snapshot}),
-            )
-        cached_snap = _session_snapshot_cache.get(session_id)
-        if cached_snap is not None and cached_snap.labels is not None:
-            merged_snap_labels = {
-                key: value
-                for key, value in cached_snap.labels.items()
-                if key != "omnigent.model_resolution"
-                and not key.startswith("omnigent.model_resolution.")
-            }
-            merged_snap_labels.update(updated_labels)
-            _session_snapshot_cache[session_id] = dataclasses.replace(
-                cached_snap, labels=merged_snap_labels
-            )
-
     async def _load_session_init_context(
         body: _JsonObject,
         *,
@@ -5665,7 +5630,6 @@ def create_runner_app(
                 startup_required=startup_admission.required(session_id),
                 admit_cold=startup_admission.native_admitter(session_id),
                 settle_empty=startup_admission.empty_settler(session_id),
-                on_model_fallback=_record_session_model_fallback,
             )
             _launch_pre: Callable[[bool], Awaitable[PreLaunchResult]] | None = None
             _launch_build: (
@@ -12258,7 +12222,6 @@ def create_runner_app(
                         startup_required=startup_admission.required(conv_id),
                         admit_cold=startup_admission.native_admitter(conv_id),
                         settle_empty=startup_admission.empty_settler(conv_id),
-                        on_model_fallback=_record_session_model_fallback,
                     ),
                     ensure_locks=_opencode_terminal_ensure_locks,
                     resolve_agent_spec=(
@@ -17563,7 +17526,6 @@ def create_runner_app(
         _publish_event=_publish_event,
         _qwen_terminal_ensure_locks=_qwen_terminal_ensure_locks,
         _rebind_claude_bridge=_rebind_claude_bridge,
-        _record_session_model_fallback=_record_session_model_fallback,
         _record_session_claude_launch_config=_record_session_claude_launch_config,
         _repl_terminal_ensure_locks=_repl_terminal_ensure_locks,
         _repop_pending_cost_popup_on_attach=_repop_pending_cost_popup_on_attach,

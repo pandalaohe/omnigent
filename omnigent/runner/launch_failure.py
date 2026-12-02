@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from omnigent.cli_invocation import cli_invocation
-from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode
+from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory
 from omnigent.llms.errors import (
     REQUEST_SIZE_OVERFLOW_GUIDANCE,
     detect_request_size_overflow,
@@ -40,7 +40,6 @@ __all__ = [
     "diagnose_content_policy_refusal",
     "diagnose_model_unavailable",
     "is_codex_provider_auth_failure",
-    "is_native_model_rejection_error_parts",
 ]
 
 # A Codex turn failed while compacting on the thread's previous model, not the selected one.
@@ -673,57 +672,6 @@ def _is_model_unavailable(message: str) -> bool:
     if _OPENAI_MODEL_NOT_FOUND.search(message):
         return True
     return bool(_NOT_FOUND_STATUS.search(message) and _ANTHROPIC_MODEL_NOT_FOUND.search(message))
-
-
-_NATIVE_MODEL_REJECTION_CODES = frozenset(
-    {
-        "model_not_found",
-        "unsupported_model",
-        "model_not_allowed",
-        "invalid_model",
-        "claude_native_model_unsupported",
-    }
-)
-_NATIVE_NON_MODEL_ERROR_CODES = frozenset(
-    {
-        ErrorCode.WORKSPACE_MISSING.lower(),
-        ErrorCode.SESSION_AGENT_MISSING.lower(),
-        ErrorCode.NOT_FOUND.lower(),
-        ErrorCode.RUNNER_UNAVAILABLE.lower(),
-        ErrorCode.HOST_OFFLINE.lower(),
-        ErrorCode.UNAUTHORIZED.lower(),
-        ErrorCode.FORBIDDEN.lower(),
-        ErrorCode.RUNNER_CAPABILITY_MISMATCH.lower(),
-        "native_terminal_ensure_failed",
-    }
-)
-_NATIVE_MODEL_REJECTION_RE = re.compile(
-    r"\bmodel\b[^\n]{0,120}\b(?:rejected|unsupported|"
-    r"not\s+(?:supported|offered|available|found|allowed|in\s+the\s+configured)|"
-    r"unknown|invalid|unavailable|denied)\b"
-    r"|\b(?:rejected|unsupported|unknown|invalid|unavailable|unrecognized|cannot\s+use)\b"
-    r"[^\n]{0,120}\bmodel\b"
-    r"|claude_native_model_unsupported",
-    re.IGNORECASE,
-)
-
-
-def is_native_model_rejection_error_parts(code: str | None, message: str | None) -> bool:
-    """Return True only when a native launch or ensure failure is a model rejection."""
-    normalized_code = (code or "").strip().lower()
-    if normalized_code in _NATIVE_NON_MODEL_ERROR_CODES:
-        return False
-    if normalized_code in _NATIVE_MODEL_REJECTION_CODES:
-        return True
-    cleaned = (message or "").strip()
-    if not cleaned:
-        return False
-    lowered = cleaned.lower()
-    if "is not in the configured model list" in lowered or "does not offer model" in lowered:
-        return True
-    if _is_model_unavailable(cleaned) or diagnose_codex_model_rejection(cleaned) is not None:
-        return True
-    return bool(_NATIVE_MODEL_REJECTION_RE.search(cleaned))
 
 
 def diagnose_model_unavailable(message: str) -> FailureDiagnosis | None:

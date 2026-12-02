@@ -126,4 +126,87 @@ describe("calling-defaults model mapping seed", () => {
     expect(seed.effort).toBe("xhigh");
     expect(seed.speed).toBe("fast");
   });
+
+  it("resolves the concrete catalog Default through model_map for effort and speed while keeping Default", async () => {
+    resolveCallingDefaultsMock.mockResolvedValue({
+      agent_id: "ag_codex",
+      harness: "codex",
+      model: null,
+      effort: null,
+      speed: null,
+      permission: null,
+      sources: { agent: "master", model: "none", effort: "none" },
+      problems: [],
+      notes: [],
+    });
+    listCatalogsMock.mockResolvedValue([
+      {
+        host_id: "host-a",
+        harness: "codex",
+        fetched_at: 10,
+        error: null,
+        stale: false,
+        models: [
+          {
+            id: "default/a",
+            model: "default/a",
+            isDefault: true,
+            supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
+          },
+          {
+            id: "mapped/b",
+            model: "mapped/b",
+            serviceTiers: [{ id: "priority", name: "Fast" }],
+            supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+          },
+        ],
+      },
+    ]);
+    const agentControls = {
+      version: 1,
+      unreadable: false,
+      warnings: [],
+      document: { version: 1 },
+      tiers: {},
+      agents: {
+        codex: {
+          harness: "codex",
+          customized: false,
+          supports_composite: false,
+          composite_relabel_only: false,
+          known_modes: [],
+          entries: [],
+          model_map: { "default/a": "mapped/b" },
+        },
+      },
+    } as AgentControlsSnapshot;
+
+    const seed = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: "host-a",
+      hostLabel: "Alpha",
+      current: { agentId: "ag_codex", model: "", effort: "", speed: "" },
+      touched: { agent: false, model: false, effort: false, speed: false },
+      carryEnabled: true,
+      carry: {
+        last_agent_id: "ag_codex",
+        agents: {
+          ag_codex: {
+            harness: "codex",
+            model: "",
+            effort: "xhigh",
+            speed: "fast",
+            at: 100,
+          },
+        },
+      },
+      agentControls,
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+
+    expect(seed.model).toBeNull();
+    expect(seed.effort).toBe("xhigh");
+    expect(seed.speed).toBe("fast");
+  });
 });

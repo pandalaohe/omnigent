@@ -313,7 +313,6 @@ from omnigent.server.routes._sessions.helpers import (
     reconcile_orphaned_running_status,
 )
 from omnigent.server.routes._sessions.orchestration import (
-    _DEFAULT_ENSURE_NATIVE_TERMINAL_READY,
     HOST_OFFLINE_HOLD_S,
     _best_effort_stop,
     _build_session_list_item,
@@ -322,7 +321,6 @@ from omnigent.server.routes._sessions.orchestration import (
     _create_session_from_bundle,
     _create_session_from_existing_agent,
     _ensure_native_terminal_ready,
-    _ensure_native_terminal_with_model_fallback,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
     _get_session_snapshot,
@@ -510,25 +508,25 @@ async def _wake_runner_for_model_change(
     if refreshed_after_init is not None:
         conv = refreshed_after_init
     if not terminal_ready:
-        conv, outcome = await _ensure_native_terminal_with_model_fallback(
+        outcome = await _ensure_native_terminal_ready(
             runner_client,
             conv.id,
             conv,
-            conversation_store,
             persist_resource_event=False,
             runner_router=runner_router,
-            preferences_store=getattr(request.app.state, "user_preferences_store", None),
-            permission_store=getattr(request.app.state, "permission_store", None),
-            agent_store=getattr(request.app.state, "agent_store", None),
-            agent_cache=getattr(request.app.state, "agent_cache", None),
-            ensure_ready=(
-                _ensure_native_terminal_ready
-                if _ensure_native_terminal_ready is not _DEFAULT_ENSURE_NATIVE_TERMINAL_READY
-                else None
-            ),
         )
         if outcome.error is not None:
-            raise OmnigentError(outcome.error.message, code=ErrorCode.RUNNER_UNAVAILABLE)
+            from omnigent.server.model_resolution import annotate_mapped_model_error
+
+            raise OmnigentError(
+                annotate_mapped_model_error(
+                    outcome.error.message,
+                    conv.labels,
+                    conv.model_override,
+                    code=outcome.error.code,
+                ),
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
     await _ensure_runner_relay_ready(
         conv.id, conv.runner_id, runner_client, conversation_store, conversation=conv
     )
@@ -7926,7 +7924,9 @@ def register_core_routes(
 
                 mapped = (
                     effective_controls(
-                        mapped_model_harness, patch_resolution_context.controls
+                        mapped_model_harness,
+                        patch_resolution_context.controls,
+                        provider_groups=patch_resolution_context.groups,
                     ).map_model(selected)
                     if mapped_model_harness
                     else selected
@@ -9528,6 +9528,7 @@ def register_core_routes(
                                         and patch_model_resolution.attempted
                                         else None
                                     ),
+                                    target=patch_model_resolution.target,
                                 ).payload()
                             )
                         return kept
@@ -10030,6 +10031,7 @@ def register_core_routes(
             preferences=prefs_for_fork,
             catalogs=getattr(request.app.state, "host_model_catalog_cache_store", None),
             prior_fallback_notes=fork_prior_fallbacks,
+            prior_labels=source.labels,
         )
 
         async def _resolve_fork_selection(
@@ -10037,6 +10039,19 @@ def register_core_routes(
         ) -> str | None:
             nonlocal fork_model_resolution
             if selected is None or not fork_model_harness:
+                return selected
+            from omnigent.agent_controls import effective_controls
+
+            mapped = effective_controls(
+                fork_model_harness,
+                fork_resolution_context.controls,
+                provider_groups=fork_resolution_context.groups,
+            ).map_model(selected)
+            if (
+                mapped == selected
+                and ("session", fork_resolution_context.host, selected)
+                not in fork_resolution_context.prior_fallback_notes
+            ):
                 return selected
             if catalog is not None:
                 fork_resolution_context.records = {
@@ -10277,6 +10292,7 @@ def register_core_routes(
                                 and fork_model_resolution.attempted
                                 else None
                             ),
+                            target=fork_model_resolution.target,
                         ).payload()
                     ]
                 )

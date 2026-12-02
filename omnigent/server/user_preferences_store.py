@@ -47,6 +47,7 @@ from omnigent.models.model_reference import (
     ProviderGroups,
     alias_pairs,
     canonical_model,
+    provider_groups,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.session_choice import (
@@ -2374,6 +2375,15 @@ def _read_choice_snapshot(session: Session, user_id: str) -> SessionChoiceSnapsh
     return SessionChoiceSnapshot(document, generation, active)
 
 
+def _provider_groups_from_aliases(raw_aliases: object) -> ProviderGroups:
+    if raw_aliases is None:
+        return {}
+    try:
+        return provider_groups(alias_pairs(raw_aliases))
+    except ValueError:
+        return {}
+
+
 class SqlAlchemyUserPreferencesStore:
     """SQLAlchemy repository for current-user preferences.
 
@@ -2626,9 +2636,11 @@ class SqlAlchemyUserPreferencesStore:
         if "agent_controls" in validated["settings"]:
             from omnigent.agent_controls import validate_agent_controls
 
+            groups = _provider_groups_from_aliases(validated["settings"].get(ALIASES_NAMESPACE))
             try:
                 validated["settings"]["agent_controls"] = validate_agent_controls(
-                    validated["settings"]["agent_controls"]
+                    validated["settings"]["agent_controls"],
+                    provider_groups=groups,
                 )
             except ValueError as exc:
                 raise UserPreferencesValidationError(str(exc)) from exc
@@ -2722,6 +2734,18 @@ class SqlAlchemyUserPreferencesStore:
                 else frozenset()
             )
             settings, _initialized = _read_settings(session, user_id, skip_namespaces=skip)
+            validated_value = value
+            if namespace == "agent_controls" and validated_value is not None:
+                from omnigent.agent_controls import validate_agent_controls
+
+                groups = _provider_groups_from_aliases(settings.get(ALIASES_NAMESPACE))
+                try:
+                    validated_value = validate_agent_controls(
+                        validated_value,
+                        provider_groups=groups,
+                    )
+                except ValueError as exc:
+                    raise UserPreferencesValidationError(str(exc)) from exc
             existing = settings.get(namespace)
             if (
                 namespace == KEEP_WARM_NAMESPACE
@@ -2769,7 +2793,7 @@ class SqlAlchemyUserPreferencesStore:
                     else:
                         settings[namespace] = {**existing, **deepcopy(value)}
                 else:
-                    merged_value = deepcopy(value)
+                    merged_value = deepcopy(validated_value)
                     if (
                         namespace == "agent_controls"
                         and isinstance(existing, dict)

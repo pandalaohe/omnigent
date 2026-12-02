@@ -327,7 +327,6 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
-    _DEFAULT_ENSURE_NATIVE_TERMINAL_READY,
     SteerRefusedError,
     _append_pending_deferred_approvals,
     _archive_close_in_progress,
@@ -339,7 +338,6 @@ from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner,
     _enrich_terminal_status_with_subagent_output,
     _ensure_native_terminal_ready,
-    _ensure_native_terminal_with_model_fallback,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
     _evaluate_input_policy,
@@ -1367,26 +1365,23 @@ async def _recover_retry_session(
     if await asyncio.to_thread(_is_native_terminal_session, conv):
         # A cached init response cannot prove that a connected runner's pane still exists.
         if was_connected or not terminal_ready_from_init:
-            conv, terminal_outcome = await _ensure_native_terminal_with_model_fallback(
+            terminal_outcome = await _ensure_native_terminal_ready(
                 runner_client,
                 session_id,
                 conv,
-                conversation_store,
                 persist_resource_event=False,
                 runner_router=runner_router,
-                preferences_store=getattr(request.app.state, "user_preferences_store", None),
-                permission_store=permission_store,
-                agent_store=getattr(request.app.state, "agent_store", None),
-                agent_cache=getattr(request.app.state, "agent_cache", None),
-                ensure_ready=(
-                    _ensure_native_terminal_ready
-                    if _ensure_native_terminal_ready is not _DEFAULT_ENSURE_NATIVE_TERMINAL_READY
-                    else None
-                ),
             )
             if terminal_outcome.error is not None:
+                from omnigent.server.model_resolution import annotate_mapped_model_error
+
                 raise OmnigentError(
-                    terminal_outcome.error.message,
+                    annotate_mapped_model_error(
+                        terminal_outcome.error.message,
+                        conv.labels,
+                        conv.model_override,
+                        code=terminal_outcome.error.code,
+                    ),
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
         await _ensure_runner_relay_ready(
@@ -5167,9 +5162,16 @@ def register_events_routes(
                     # A retry can clear a temporary failure, so keep its retryable code.
                     if classified_code not in {"rate_limit_exceeded", "transient_upstream_error"}:
                         classified_code = CODEX_COMPACTION_MODEL_FAILED
+                from omnigent.server.model_resolution import annotate_mapped_model_error
+
                 status_error = ErrorDetail(
                     code=classified_code,
-                    message=turn_error_display_message(classified_code, output.strip()),
+                    message=annotate_mapped_model_error(
+                        turn_error_display_message(classified_code, output.strip()),
+                        conv.labels,
+                        conv.model_override,
+                        code=classified_code,
+                    ),
                     title=diagnosis.title if diagnosis else None,
                     cause=diagnosis.cause if diagnosis else None,
                     remediation=diagnosis.remediation if diagnosis else None,
@@ -6391,10 +6393,6 @@ def register_events_routes(
                     offline_error,
                     runner_router,
                     created_by=created_by,
-                    preferences_store=getattr(request.app.state, "user_preferences_store", None),
-                    permission_store=permission_store,
-                    agent_store=agent_store,
-                    agent_cache=agent_cache,
                 )
                 return {"queued": True, "item_id": item_id, "forwarded": False}
             # Raise so the Omnigent server doesn't persist an item the
@@ -6773,10 +6771,6 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             allow_terminals=turn_allow_terminals,
-            preferences_store=getattr(request.app.state, "user_preferences_store", None),
-            permission_store=permission_store,
-            agent_store=agent_store,
-            agent_cache=agent_cache,
         )
         if not dispatch.forwarded and (
             comment_ids

@@ -906,3 +906,51 @@ def test_agent_controls_patch_refuses_chained_and_cyclic_model_maps(
         snapshot = client.get("/v1/agent-controls").json()
         assert snapshot["agents"]["codex-native"]["model_map"] == {"B": "C"}
         assert any("Ignored chained" in w for w in snapshot["warnings"])
+
+
+def test_agent_controls_patch_refuses_alias_chain_and_skips_in_snapshot(
+    tmp_path: Path, db_uri: str
+) -> None:
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        prefs.patch_namespace("local", "model_provider_aliases", {"pairs": [["old", "new"]]})
+        resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {"codex-native": {"model": {"map": {"A": "old/B", "new/B": "C"}}}},
+                }
+            },
+        )
+        assert resp.status_code == 422, resp.text
+        assert "old/B (alias of new/B) is itself mapped; map A straight to the final model" in (
+            resp.text
+        )
+
+        seed_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {"version": 1, "agents": {}}},
+        )
+        assert seed_resp.status_code == 200
+        with prefs._write_session("legacy_alias_chain_row") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.agent_controls",
+                )
+                .values(
+                    value=json.dumps(
+                        {
+                            "version": 1,
+                            "agents": {
+                                "codex-native": {"model": {"map": {"A": "old/B", "new/B": "C"}}}
+                            },
+                        }
+                    )
+                )
+            )
+        snapshot = client.get("/v1/agent-controls").json()
+        assert snapshot["agents"]["codex-native"]["model_map"] == {"new/B": "C"}
+        assert any("Ignored chained" in w for w in snapshot["warnings"])

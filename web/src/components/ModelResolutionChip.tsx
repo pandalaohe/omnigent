@@ -96,6 +96,11 @@ function ModelResolutionWarningButton({
                       {" "}
                       → {note.attempted} (kept {note.model})
                     </>
+                  ) : note.target && note.target !== note.model ? (
+                    <>
+                      {" "}
+                      → {note.target} (launched {note.model})
+                    </>
                   ) : (
                     note.model !== note.saved && <> → {note.model}</>
                   )}

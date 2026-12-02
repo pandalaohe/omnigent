@@ -1899,6 +1899,7 @@ def plan_choice(
                             if evidence.outcome == "fallback" and evidence.attempted
                             else None
                         ),
+                        target=evidence.target,
                     ).warning()
                     if warning not in warnings:
                         warnings += (warning,)

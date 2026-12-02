@@ -42,6 +42,7 @@ class ModelResolution:
     outcome: Outcome
     candidates: tuple[str, ...] = ()
     attempted: str | None = None
+    target: str | None = None
 
 
 def split_model_id(model: str) -> tuple[str | None, str]:

@@ -861,3 +861,47 @@ def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
     unreadable_model_snap = agent_controls_snapshot(doc_with_failure, unreadable=True)
     assert unreadable_model_snap["agents"]["antigravity-native"]["model_customized"] is False
     assert unreadable_model_snap["agents"]["antigravity-native"]["model_map"] == {}
+
+
+def test_model_map_refuses_alias_equivalent_chain_and_skips_lenient() -> None:
+    from omnigent.agent_controls import (
+        agent_controls_snapshot,
+        effective_controls,
+        parse_agent_controls_lenient,
+        validate_agent_controls,
+    )
+    from omnigent.models.model_reference import provider_groups
+
+    groups = provider_groups([("old", "new")])
+    with pytest.raises(
+        ValueError,
+        match=r"old/B \(alias of new/B\) is itself mapped; map A straight to the final",
+    ):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {"codex": {"model": {"map": {"A": "old/B", "new/B": "C"}}}},
+            },
+            provider_groups=groups,
+        )
+
+    with pytest.raises(ValueError, match="cycle"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {"codex": {"model": {"map": {"old/A": "new/B", "old/B": "new/A"}}}},
+            },
+            provider_groups=groups,
+        )
+
+    stale_doc = {
+        "version": 1,
+        "agents": {"codex": {"model": {"map": {"A": "old/B", "new/B": "C"}}}},
+    }
+    parsed, warnings = parse_agent_controls_lenient(stale_doc, provider_groups=groups)
+    assert parsed["agents"] == {"codex": {"model": {"map": {"new/B": "C"}}}}
+    assert any("Ignored chained" in warning for warning in warnings)
+    assert effective_controls("codex", stale_doc, provider_groups=groups).map_model("A") == "A"
+    assert effective_controls("codex", stale_doc, provider_groups=groups).map_model("new/B") == "C"
+    snap = agent_controls_snapshot(stale_doc, provider_groups=groups)
+    assert snap["agents"]["codex"]["model_map"] == {"new/B": "C"}

@@ -264,10 +264,6 @@ def register_resource_routes(
     process_manager: HarnessProcessManager | None,
     server_client: httpx.AsyncClient,
     terminal_registry: TerminalRegistry | None,
-    _record_session_model_fallback: Callable[
-        [str, str, Mapping[str, str]], Coroutine[Any, Any, None]
-    ]
-    | None = None,
 ) -> ResourceRoutes:
     """Register the ``/v1/sessions/{id}/resources/...`` routes on *app*.
 
@@ -679,7 +675,6 @@ def register_resource_routes(
                 startup_required=startup_admission.required(session_id),
                 admit_cold=startup_admission.native_admitter(session_id),
                 settle_empty=startup_admission.empty_settler(session_id),
-                on_model_fallback=_record_session_model_fallback,
             )
             _ensure_build: (
                 Callable[[NativeLaunchContext], Awaitable[NativeLaunchContext]] | None

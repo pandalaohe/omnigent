@@ -1264,3 +1264,22 @@ async def test_managed_patch_clear_maps_default_and_empty_map_skips_alias(env: _
         and note["outcome"] == "mapped"
         for note in notes_from_labels(saved.labels)
     )
+
+
+async def test_managed_fork_empty_map_rejects_alias_like_base(env: _Env, db_uri):
+    from omnigent.models.model_reference import ALIASES_NAMESPACE
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace("local", ALIASES_NAMESPACE, {"pairs": [["legacy", "gateway"]]})
+    created = await _json_create(env, model_override="gateway/fast")
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    forked = await env.client.post(
+        f"/v1/sessions/{session_id}/fork",
+        json={"model_override": "legacy/main"},
+    )
+    assert forked.status_code == 400, forked.text
+    assert "not available in this session's configured model list" in forked.text

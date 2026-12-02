@@ -204,12 +204,17 @@ async def prepare_create_inference(
             preferences=prefs_store,
             catalogs=None,
             prior_fallback_notes=prior_fallback_selections(labels or {}),
+            prior_labels=labels,
         )
         context.records = {effective_harness: {"models": catalog.get("models", [])}}
-        mapped_target = effective_controls(effective_harness, context.controls).map_model(
-            candidate
-        )
-        if mapped_target != candidate or prior_note is not None:
+        mapped_target = effective_controls(
+            effective_harness, context.controls, provider_groups=context.groups
+        ).map_model(candidate)
+        if (
+            mapped_target != candidate
+            or prior_note is not None
+            or context.is_prior_selection(setting, candidate)
+        ):
             resolution = context.resolve(effective_harness, candidate, setting)
             resolved_model = resolution.model
             if labels is not None:

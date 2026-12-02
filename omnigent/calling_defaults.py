@@ -347,6 +347,8 @@ def resolve_calling(
                 "outcome": evidence.outcome,
                 "host": host_id or "",
             }
+            if evidence.target and evidence.target != evidence.model:
+                note["target"] = evidence.target
             if evidence.attempted:
                 note["attempted"] = evidence.attempted
                 if evidence.outcome == "fallback":

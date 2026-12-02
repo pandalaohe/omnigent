@@ -6033,6 +6033,16 @@ async def _persist_external_conversation_item_unlocked(
         legacy reasoning item returns ``(None, True)`` without changing history.
     """
     item = _new_external_conversation_item(session_id, body)
+    if isinstance(item.data, ErrorData):
+        from omnigent.server.model_resolution import annotate_mapped_model_error
+
+        annotated_message = annotate_mapped_model_error(
+            item.data.message, conv.labels, conv.model_override, code=item.data.code
+        )
+        if annotated_message != item.data.message:
+            item = item.model_copy(
+                update={"data": item.data.model_copy(update={"message": annotated_message})}
+            )
     if "recovery_after" in body.data:
         after = body.data["recovery_after"]
         if (
@@ -10490,84 +10500,6 @@ async def _ensure_native_terminal_ready(
     return _native_terminal_failure_from_runner_response(resp, display_name=display_name)
 
 
-def _is_native_model_rejection_error(error: ErrorData) -> bool:
-    """Return True only when a native ensure failure is a model rejection."""
-    from omnigent.runner.launch_failure import is_native_model_rejection_error_parts
-
-    return is_native_model_rejection_error_parts(error.code, error.message)
-
-
-_DEFAULT_ENSURE_NATIVE_TERMINAL_READY = _ensure_native_terminal_ready
-
-
-async def _ensure_native_terminal_with_model_fallback(
-    runner_client: httpx.AsyncClient,
-    session_id: str,
-    conv: Conversation,
-    conversation_store: ConversationStore,
-    *,
-    persist_resource_event: bool = True,
-    runner_router: RunnerRouter | None,
-    preferences_store: Any | None,
-    permission_store: Any | None,
-    agent_store: Any | None,
-    agent_cache: Any | None,
-    ensure_ready: Callable[..., Awaitable[_NativeTerminalEnsureOutcome]] | None = None,
-) -> tuple[Conversation, _NativeTerminalEnsureOutcome]:
-    """Retry one refused mapped launch with its original model selection."""
-    ensure_fn = ensure_ready or _ensure_native_terminal_ready
-    outcome = await ensure_fn(
-        runner_client,
-        session_id,
-        conv,
-        persist_resource_event=persist_resource_event,
-        runner_router=runner_router,
-    )
-    if outcome.error is None or not _is_native_model_rejection_error(outcome.error):
-        return conv, outcome
-    from omnigent.server.model_resolution import (
-        record_mapped_model_failure,
-        restore_mapped_model,
-    )
-
-    if preferences_store is not None:
-        try:
-            await asyncio.to_thread(
-                record_mapped_model_failure,
-                conv,
-                conversations=conversation_store,
-                permissions=permission_store,
-                preferences=preferences_store,
-                agents=agent_store,
-                agent_cache=agent_cache,
-                message=outcome.error.message,
-            )
-        except Exception:  # noqa: BLE001 — telemetry must not block launch fallback
-            _logger.warning(
-                "Could not mark the refused mapped model before restoring the original",
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
-    restored = await asyncio.to_thread(
-        restore_mapped_model,
-        conv,
-        conversations=conversation_store,
-        reason=outcome.error.message,
-    )
-    if restored is None:
-        return conv, outcome
-    refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    updated_conv = refreshed if refreshed is not None else conv
-    retry = await ensure_fn(
-        runner_client,
-        session_id,
-        updated_conv,
-        persist_resource_event=persist_resource_event,
-        runner_router=runner_router,
-    )
-    return updated_conv, retry
-
-
 async def _persist_native_terminal_failure(
     session_id: str,
     conv: Conversation,
@@ -10578,10 +10510,6 @@ async def _persist_native_terminal_failure(
     *,
     created_by: str | None,
     failure_context: FailureContext | None = None,
-    preferences_store: Any | None = None,
-    permission_store: Any | None = None,
-    agent_store: Any | None = None,
-    agent_cache: Any | None = None,
 ) -> str:
     """
     Persist a consumed user message and terminal-start error.
@@ -10619,6 +10547,13 @@ async def _persist_native_terminal_failure(
         from omnigent.server.subagent_retry_admission import RetryDispatchRefused
 
         raise RetryDispatchRefused("launch_refused")
+    from omnigent.server.model_resolution import annotate_mapped_model_error
+
+    annotated_message = annotate_mapped_model_error(
+        error.message, conv.labels, conv.model_override, code=error.code
+    )
+    if annotated_message != error.message:
+        error = error.model_copy(update={"message": annotated_message})
     turn_id = generate_task_id()
     user_item = _build_new_item(body, turn_id, created_by=created_by)
     persisted_items = await asyncio.to_thread(
@@ -10652,19 +10587,6 @@ async def _persist_native_terminal_failure(
         failure_origin="native_terminal_boot_failed",
         failure_context=failure_context,
     )
-    if preferences_store is not None and _is_native_model_rejection_error(error):
-        from omnigent.server.model_resolution import record_mapped_model_failure
-
-        await asyncio.to_thread(
-            record_mapped_model_failure,
-            conv,
-            conversations=conversation_store,
-            permissions=permission_store,
-            preferences=preferences_store,
-            agents=agent_store,
-            agent_cache=agent_cache,
-            message=error.message,
-        )
     # A boot failure on a native sub-agent must wake the parent — mirror
     # the normal terminal-status path (publish + forward), gated on
     # ``kind == "sub_agent"`` so top-level native sessions are unaffected.
@@ -13038,10 +12960,6 @@ async def _dispatch_session_event_to_runner_impl(
     startup_input: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     allow_terminals: bool | None = None,
-    preferences_store: Any | None = None,
-    permission_store: Any | None = None,
-    agent_store: Any | None = None,
-    agent_cache: Any | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13208,28 +13126,37 @@ async def _dispatch_session_event_to_runner_impl(
         # for syntactically valid user messages; assistant/system-shaped
         # inputs should still fail locally without creating terminals.
         await asyncio.to_thread(_build_native_terminal_message_event, conv, body)
-        if native_terminal_ready:
-            ensure_outcome = _NativeTerminalEnsureOutcome(error=None)
-        else:
-            conv, ensure_outcome = await _ensure_native_terminal_with_model_fallback(
+        ensure_outcome = (
+            _NativeTerminalEnsureOutcome(error=None)
+            if native_terminal_ready
+            else await _ensure_native_terminal_ready(
                 runner_client,
                 session_id,
                 conv,
-                conversation_store,
                 runner_router=runner_router,
-                preferences_store=preferences_store,
-                permission_store=permission_store,
-                agent_store=agent_store,
-                agent_cache=agent_cache,
             )
+        )
         if ensure_outcome.error is not None:
+            from omnigent.server.model_resolution import annotate_mapped_model_error
+
+            annotated_ensure_msg = annotate_mapped_model_error(
+                ensure_outcome.error.message,
+                conv.labels,
+                conv.model_override,
+                code=ensure_outcome.error.code,
+            )
+            ensure_error = (
+                ensure_outcome.error.model_copy(update={"message": annotated_ensure_msg})
+                if annotated_ensure_msg != ensure_outcome.error.message
+                else ensure_outcome.error
+            )
             if body.data.get("delivery_mode") == "steer":
                 raise SteerRefusedError(
                     "not_ready",
-                    f"Cannot steer: native terminal is not ready ({ensure_outcome.error}).",
+                    f"Cannot steer: native terminal is not ready ({ensure_error}).",
                 )
             if startup_input is not None:
-                raise OmnigentError(str(ensure_outcome.error), code=ErrorCode.RUNNER_UNAVAILABLE)
+                raise OmnigentError(str(ensure_error), code=ErrorCode.RUNNER_UNAVAILABLE)
             item_id = await _persist_native_terminal_failure(
                 session_id,
                 conv,
@@ -13239,10 +13166,6 @@ async def _dispatch_session_event_to_runner_impl(
                 runner_router,
                 created_by=created_by,
                 failure_context=ensure_outcome.failure_context,
-                preferences_store=preferences_store,
-                permission_store=permission_store,
-                agent_store=agent_store,
-                agent_cache=agent_cache,
             )
             return _SessionEventDispatchResult(item_id=item_id, pending_id=None, forwarded=False)
         if ensure_outcome.policy_notice is not None:
@@ -14893,6 +14816,24 @@ async def _relay_runner_stream_once(
                                 else None
                             )
                             if status == "failed" and status_error is not None:
+                                from omnigent.server.model_resolution import (
+                                    annotate_mapped_model_error,
+                                )
+
+                                relay_conv = await asyncio.to_thread(
+                                    conversation_store.get_conversation, session_id
+                                )
+                                if relay_conv is not None:
+                                    annotated_status = annotate_mapped_model_error(
+                                        status_error.message,
+                                        relay_conv.labels,
+                                        relay_conv.model_override,
+                                        code=status_error.code,
+                                    )
+                                    if annotated_status != status_error.message:
+                                        status_error = status_error.model_copy(
+                                            update={"message": annotated_status}
+                                        )
                                 await _persist_session_status_error_labels(
                                     session_id,
                                     status_error,
@@ -15279,6 +15220,34 @@ async def _relay_runner_stream_once(
                             ):
                                 raw_error.update(delivery_identity)
                     if error_item is not None:
+                        if isinstance(error_item.data, ErrorData):
+                            from omnigent.server.model_resolution import (
+                                annotate_mapped_model_error,
+                            )
+
+                            relay_err_conv = await asyncio.to_thread(
+                                conversation_store.get_conversation, session_id
+                            )
+                            if relay_err_conv is not None:
+                                annotated_err_msg = annotate_mapped_model_error(
+                                    error_item.data.message,
+                                    relay_err_conv.labels,
+                                    relay_err_conv.model_override,
+                                    code=error_item.data.code,
+                                )
+                                if annotated_err_msg != error_item.data.message:
+                                    error_item = error_item.model_copy(
+                                        update={
+                                            "data": error_item.data.model_copy(
+                                                update={"message": annotated_err_msg}
+                                            )
+                                        }
+                                    )
+                                    for envelope in (event, event.get("response")):
+                                        if isinstance(envelope, dict) and isinstance(
+                                            raw_err := envelope.get("error"), dict
+                                        ):
+                                            raw_err["message"] = annotated_err_msg
                         raw_input_stable_id = event.get("input_stable_id")
                         if delivery_identity and isinstance(error_item.data, ErrorData):
                             error_item = error_item.model_copy(

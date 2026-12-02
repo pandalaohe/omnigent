@@ -4229,6 +4229,104 @@ describe("NewChatLandingScreen create flow", () => {
     }
   });
 
+  it("uses mapped target B for effort and speed when Default or a remembered selection resolves through model_map", async () => {
+    const { useAgentControls } = await import("@/lib/agentControlsApi");
+    vi.mocked(useAgentControls).mockReturnValue({
+      data: {
+        version: 1,
+        unreadable: false,
+        warnings: [],
+        document: { version: 1 },
+        tiers: {},
+        agents: {
+          "codex-native": {
+            harness: "codex-native",
+            customized: false,
+            supports_composite: false,
+            composite_relabel_only: false,
+            known_modes: [],
+            entries: [],
+            model_map: { "gpt-a": "gpt-b" },
+          },
+        },
+      },
+      isLoading: false,
+      isError: false,
+    } as unknown as ReturnType<typeof useAgentControls>);
+
+    setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [
+        {
+          id: "gpt-a",
+          displayName: "GPT A",
+          isDefault: true,
+          supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }],
+        },
+        {
+          id: "gpt-b",
+          displayName: "GPT B",
+          serviceTiers: [{ id: "priority", name: "Fast" }],
+          supportedReasoningEfforts: [{ reasoningEffort: "xhigh", description: "Extra high" }],
+        },
+      ],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useHostModelOptions>);
+    localStorage.setItem(
+      "omnigent:last-mode-by-harness",
+      JSON.stringify({ "codex-native": { model: "", effort: "xhigh", speed: "fast" } }),
+    );
+    vi.mocked(authenticatedFetch).mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_codex_default_mapped" }),
+    } as Response);
+
+    try {
+      const { view } = renderLanding();
+      await waitForWorkspaceSeed();
+      const speedTrigger = await screen.findByRole("button", { name: "Speed: Fast" });
+      expect(speedTrigger).toHaveAttribute("aria-pressed", "true");
+      typeMessage("go");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+      const defaultBody = JSON.parse(
+        (vi.mocked(authenticatedFetch).mock.calls[0][1] as RequestInit).body as string,
+      );
+      expect(defaultBody.model_override).toBeUndefined();
+      expect(defaultBody.reasoning_effort).toBe("xhigh");
+      expect(defaultBody.labels["omnigent.speed_tier"]).toBe("fast");
+
+      view.unmount();
+      localStorage.setItem(
+        "omnigent:last-mode-by-harness",
+        JSON.stringify({
+          "codex-native": { model: "gpt-a", effort: "xhigh", speed: "fast" },
+        }),
+      );
+      renderLanding();
+      await waitForWorkspaceSeed();
+      expect(await screen.findByRole("button", { name: "Speed: Fast" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      typeMessage("go remembered");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+      const rememberedBody = JSON.parse(
+        (vi.mocked(authenticatedFetch).mock.calls[1][1] as RequestInit).body as string,
+      );
+      expect(rememberedBody.model_override).toBe("gpt-a");
+      expect(rememberedBody.reasoning_effort).toBe("xhigh");
+      expect(rememberedBody.labels["omnigent.speed_tier"]).toBe("fast");
+    } finally {
+      vi.mocked(useAgentControls).mockReturnValue({
+        data: undefined,
+        isLoading: false,
+        isError: false,
+      } as unknown as ReturnType<typeof useAgentControls>);
+    }
+  });
+
   it("auto refreshes the model menu and retains rows after a failed manual refresh", async () => {
     setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
     vi.mocked(useHostModelOptions).mockReturnValue({
