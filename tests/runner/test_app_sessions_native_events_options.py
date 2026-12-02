@@ -1504,10 +1504,14 @@ async def test_events_compact_on_pi_native_returns_503_when_inbox_unwritable(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("control_event", [False, True])
+@pytest.mark.parametrize(
+    "archive_interrupt_pending", [False, True], ids=["open", "undo-in-flight"]
+)
 async def test_pi_native_web_clear_types_pi_new(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     control_event: bool,
+    archive_interrupt_pending: bool,
 ) -> None:
     """A Web /clear reaches Pi's supported /new command in the live pane."""
     from tests.runner.helpers import make_test_terminal_instance
@@ -1529,6 +1533,15 @@ async def test_pi_native_web_clear_types_pi_new(
             "/v1/sessions", json={"session_id": conv_id, "agent_id": "ag_pi_native"}
         )
         assert created.status_code == 201, created.text
+        if archive_interrupt_pending:
+            lifecycle = app.state.cli_runtime_lifecycle
+            assert lifecycle.observe_archive_state(
+                conv_id, scope_id=conv_id, revision=1, archived=True
+            )
+            assert lifecycle.begin_archive_interrupt(conv_id, scope_id=conv_id, revision=1)
+            assert lifecycle.observe_archive_state(
+                conv_id, scope_id=conv_id, revision=2, archived=False
+            )
         response = await client.post(
             f"/v1/sessions/{conv_id}/events",
             json=(
@@ -1538,6 +1551,11 @@ async def test_pi_native_web_clear_types_pi_new(
             ),
         )
 
+    if archive_interrupt_pending:
+        assert response.status_code == 409
+        assert response.json()["error"] == "session_archived"
+        assert not typed
+        return
     assert response.status_code == 200
     assert [args for args in typed if "-l" in args] == [("send-keys", "-l", "-t", "main", "/new")]
 

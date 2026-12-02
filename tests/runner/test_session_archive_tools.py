@@ -137,8 +137,7 @@ async def test_archive_other_session_patches_archived_without_idle_deferral() ->
     assert out["archived"] is True
     assert out["session_id"] == "conv_other"
     assert "undo window" in out["runner_stop"]
-    assert "parent or sub-sessions" in out["runner_stop"]
-    assert "current turn has ended" in out["runner_stop"]
+    assert out["turn_interrupt"] == "requested immediately for active turns"
     assert out["undo"]
 
 
@@ -184,17 +183,15 @@ async def test_archive_self_patches_stop_when_idle_without_snapshot() -> None:
     assert patch_bodies == [{"archived": True, "stop_when_idle": True}]
     assert out["archived"] is True
     assert "already_archived" not in out
-    assert "current turn" in out["runner_stop"]
+    assert "your turn ends" in out["runner_stop"]
+    assert "turn_interrupt" not in out
 
 
 def test_archive_description_states_the_deferred_turn_timing() -> None:
-    """The LLM-facing description names the D5 / D4 deferred turn timing."""
+    """The LLM sees immediate interrupt and the self-archive exception."""
     description = SysSessionArchiveTool.description()
-    assert "a session with a parent or sub-sessions first finishes its current turn" in (
-        description
-    )
-    assert "at most 1 hour" in description
-    assert "running turn is interrupted" in description
+    assert "immediate interrupt of active turns" in description
+    assert "your own session or an ancestor, your current turn can finish" in description
 
 
 @pytest.mark.asyncio

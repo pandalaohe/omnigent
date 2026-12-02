@@ -2460,6 +2460,7 @@ async def test_close_off_host_fences_a_deferred_archive_without_a_label(
                 "archive_scope_id": session_id,
                 "archive_revision": row.archive_revision,
                 "archived": True,
+                "interrupt_turn": True,
             },
         )
     ]
@@ -2512,6 +2513,7 @@ async def test_archive_fence_sets_the_revision_and_unarchive_clears_it(
                 "archive_scope_id": child.id,
                 "archive_revision": 1,
                 "archived": True,
+                "interrupt_turn": True,
             },
         ) in [(p["url"], p["json"]) for p in captured.posted]
 
@@ -2534,6 +2536,106 @@ async def test_archive_fence_sets_the_revision_and_unarchive_clears_it(
     finally:
         _sessions_common._session_status_cache.pop(child.id, None)
         await _drain_detached_stops()
+
+
+@pytest.mark.parametrize("archive_parent", [False, True], ids=["child", "whole-tree"])
+async def test_archive_requests_child_interrupt_during_undo_grace(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    archive_parent: bool,
+) -> None:
+    parent = await create_test_session(client, name="archive-interrupt-parent")
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent["id"],
+        agent_id=parent["agent_id"],
+    )
+    runner_id = "b1b2c3d4e5f61234567890abcdef0123"
+    store.set_runner_id(parent["id"], runner_id)
+    store.set_runner_id(child.id, runner_id)
+    archived_id = parent["id"] if archive_parent else child.id
+    parent_interrupt_started = asyncio.Event()
+    release_parent_interrupt = asyncio.Event()
+    _sessions_common._session_status_cache[child.id] = "running"
+    interrupt_sent = asyncio.Event()
+    captured = CapturingRunnerClient()
+    real_post = captured.post
+
+    async def post(url: str, **kwargs):
+        response = await real_post(url, **kwargs)
+        if kwargs.get("json", {}).get("interrupt_turn"):
+            if url == f"/v1/sessions/{parent['id']}/cli-retention/archive-state":
+                parent_interrupt_started.set()
+                await release_parent_interrupt.wait()
+            else:
+                interrupt_sent.set()
+        return response
+
+    stop = AsyncMock()
+    try:
+        with (
+            patch.object(_sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 60.0),
+            patch.object(_sessions_facade, "_get_runner_client", AsyncMock(return_value=captured)),
+            patch.object(captured, "post", post),
+            patch.object(_sessions_facade, "_best_effort_stop", stop),
+        ):
+            response = await client.patch(f"/v1/sessions/{archived_id}", json={"archived": True})
+            assert response.status_code == 200
+            try:
+                await asyncio.wait_for(interrupt_sent.wait(), timeout=5)
+                if archive_parent:
+                    await asyncio.wait_for(parent_interrupt_started.wait(), timeout=5)
+                else:
+                    assert [request["url"] for request in captured.posted] == [
+                        f"/v1/sessions/{child.id}/cli-retention/archive-state"
+                    ]
+            finally:
+                release_parent_interrupt.set()
+                undo = await client.patch(f"/v1/sessions/{archived_id}", json={"archived": False})
+                assert undo.status_code == 200
+            await _drain_detached_stops()
+            assert captured.posted[-1]["json"]["archived"] is False
+            stop.assert_not_awaited()
+    finally:
+        _sessions_common._session_status_cache.pop(child.id, None)
+
+
+@pytest.mark.parametrize("move_project", [False, True], ids=["archive-only", "archive-and-move"])
+async def test_archive_conflicts_if_its_snapshot_precedes_an_undo(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    move_project: bool,
+) -> None:
+    session = await create_test_session(client, name="archive-concurrent-undo")
+    session_id = session["id"]
+    patch_body = {"archived": True}
+    if move_project:
+        project = await client.post("/v1/projects", json={"name": "Archive target"})
+        assert project.status_code == 201, project.text
+        patch_body["project_id"] = project.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(session_id, archived=True)
+    original_update = SqlAlchemyConversationStore.update_conversation_with_changes
+
+    def update_after_undo(self, target_id: str, **kwargs):
+        if target_id == session_id and kwargs.get("archived") is True:
+            original_update(self, target_id, archived=False)
+        return original_update(self, target_id, **kwargs)
+
+    with patch.object(
+        SqlAlchemyConversationStore, "update_conversation_with_changes", update_after_undo
+    ):
+        stale = await client.patch(f"/v1/sessions/{session_id}", json=patch_body)
+    assert stale.status_code == 409, stale.text
+    assert not store.get_conversation(session_id).archived
+    assert store.get_conversation(session_id).project_id is None
+
+    retry = await client.patch(f"/v1/sessions/{session_id}", json=patch_body)
+    assert retry.status_code == 200, retry.text
+    assert store.get_conversation(session_id).archived
+    assert store.get_conversation(session_id).project_id == patch_body.get("project_id")
+    await _drain_detached_stops()
 
 
 async def test_idle_wait_reads_persisted_live_status_without_a_cache_entry(

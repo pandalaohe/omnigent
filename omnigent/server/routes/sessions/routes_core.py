@@ -1091,6 +1091,10 @@ async def apply_session_archive_transition(
 ) -> ConversationUpdateResult:
     """Apply an archive write and its runner lifecycle for session and project callers."""
     session_id = conv.id
+    guard_archive_snapshot = expect_archived is None and body.archived is True
+    if guard_archive_snapshot:
+        expect_archived = conv.archived
+        expect_revision = conv.archive_revision
     condition_kwargs: dict[str, Any] = {}
     if expect_archived is not None:
         condition_kwargs.update(expect_archived=expect_archived, expect_revision=expect_revision)
@@ -1104,6 +1108,7 @@ async def apply_session_archive_transition(
         condition_kwargs["expected_binding"] = expected_binding
     close_on_archive = False
     archive_stop_when_idle = False
+    interrupt_archive_turn = False
     if body.archived is True and not conv.archived:
         # Resolve the Host policy before the row mutation so the archive
         # transition and its close request commit atomically below.
@@ -1114,6 +1119,7 @@ async def apply_session_archive_transition(
         self_archive = (
             normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER)) == session_id
         )
+        interrupt_archive_turn = not (self_archive or body.stop_when_idle)
         archive_stop_when_idle = (
             self_archive or body.stop_when_idle or conv.parent_conversation_id is not None
         )
@@ -1214,7 +1220,18 @@ async def apply_session_archive_transition(
     )
     if update_result is None:
         raise _session_not_found()
-    if getattr(update_result, "archive_outcome", None) in {"already", "conflict"}:
+    archive_outcome = getattr(update_result, "archive_outcome", None)
+    if guard_archive_snapshot and (
+        archive_outcome == "conflict"
+        or (
+            archive_outcome == "already" and body.model_fields_set - {"archived", "stop_when_idle"}
+        )
+    ):
+        raise OmnigentError(
+            "The archive state changed. Reload and try again.",
+            code=ErrorCode.CONFLICT,
+        )
+    if archive_outcome in {"already", "conflict"}:
         return update_result
     updated = update_result.conversation
     if body.archived is not None:
@@ -1244,15 +1261,15 @@ async def apply_session_archive_transition(
 
         await cancel_turn_recovery(conversation_store, session_id)
         _prune_session_read_state(session_id)
-        if archive_stop_when_idle:
-            # D5 / D4: a deferred teardown leaves the runner's start gate
-            # open, so fence new turns on the whole tree now — whether or
-            # not this host stops runners on archive.
+        if archive_stop_when_idle or interrupt_archive_turn:
+            # Fence new turns even on hosts that keep the runner. External
+            # archive also interrupts active work before the Undo grace.
             _spawn_archive_fence(
                 session_id,
                 updated.archive_revision,
                 conversation_store,
                 runner_router,
+                interrupt_turn=interrupt_archive_turn,
             )
         # Defer the stop now that the flag is committed, so a request
         # rejected after this point can't leave a live runner on a session
@@ -8469,7 +8486,10 @@ def register_core_routes(
             or acp_permission_mode
         )
         defer_archive = body.archived is not None and settings_write
-        if body.archived is not None and set_project and not defer_archive:
+        if body.archived is False and set_project and not defer_archive:
+            # Unfiling first can be required to restore a session from an
+            # archived project. An archive/move writes membership only after
+            # the archive revision check succeeds.
             target_project_id = body.project_id or None
             if target_project_id is not None:
                 owned = (

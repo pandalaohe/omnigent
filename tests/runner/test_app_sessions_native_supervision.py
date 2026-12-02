@@ -2043,18 +2043,24 @@ class _PolicyAllowingWakeRecordingServerClient(_WakeRecordingServerClient):
         """
         if url.endswith("/policies/evaluate"):
             return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+        if url == self._parent_events_path and kwargs.get("json", {}).get("type") != "message":
+            return await NullServerClient.post(self, url, **kwargs)
         return await super().post(url, **kwargs)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("finishes", "drained_mid_turn", "subagent_finishes", "wakes"),
+    ("finishes", "drained_mid_turn", "subagent_finishes", "failed_child", "wakes"),
     [
-        pytest.param("after_turn", False, None, True, id="finishes-after-turn-end"),
-        pytest.param("mid_turn", False, None, True, id="finishes-mid-turn-undrained"),
-        pytest.param("mid_turn", True, None, False, id="finishes-mid-turn-drained"),
-        pytest.param("mid_turn", False, "before", True, id="newer-than-subagent-result"),
-        pytest.param("mid_turn", False, "after", True, id="older-than-subagent-result"),
+        pytest.param("after_turn", False, None, False, True, id="finishes-after-turn-end"),
+        pytest.param("mid_turn", False, None, False, True, id="finishes-mid-turn-undrained"),
+        pytest.param("mid_turn", True, None, False, False, id="finishes-mid-turn-drained"),
+        pytest.param("mid_turn", False, "before", False, True, id="newer-than-subagent-result"),
+        pytest.param("mid_turn", False, "after", False, True, id="older-than-subagent-result"),
+        pytest.param("after_turn", False, None, True, False, id="failed-child-stays-terminal"),
+        pytest.param(
+            "mid_turn", False, None, True, False, id="failed-child-keeps-deferred-result"
+        ),
     ],
 )
 async def test_background_task_result_wakes_session_whose_turn_ended(
@@ -2062,6 +2068,7 @@ async def test_background_task_result_wakes_session_whose_turn_ended(
     finishes: str,
     drained_mid_turn: bool,
     subagent_finishes: str | None,
+    failed_child: bool,
     wakes: bool,
 ) -> None:
     """
@@ -2082,11 +2089,33 @@ async def test_background_task_result_wakes_session_whose_turn_ended(
     agent_id = "0c1d2e3f4a5b4c6d8e9f0a1b2c3d4e5f"
     spec = AgentSpec(spec_version=1, name="background-agent", async_enabled=True)
     server_client = _PolicyAllowingWakeRecordingServerClient(session_id)
+    original_get = server_client.get
+
+    async def get(url: str, **kwargs: Any) -> Any:
+        if failed_child and url == f"/v1/sessions/{session_id}":
+            return httpx.Response(200, json={"agent_id": agent_id, "parent_session_id": child_id})
+        return await original_get(url, **kwargs)
+
+    monkeypatch.setattr(server_client, "get", get)
+    terminal_frame = (
+        {
+            "type": "response.failed",
+            "response": {
+                "id": "resp_dispatch",
+                "error": {
+                    "code": "RuntimeError",
+                    "message": "400: total message size exceeds limit",
+                },
+            },
+        }
+        if failed_child
+        else {"type": "response.completed", "response": {"id": "resp_dispatch"}}
+    )
     gate = asyncio.Event()
     harness_client = _BlockingHarnessClient(
         [
             _sse({"type": "response.created", "response": {"id": "resp_dispatch"}}),
-            _sse({"type": "response.completed", "response": {"id": "resp_dispatch"}}),
+            _sse(terminal_frame),
         ],
         gate,
     )
@@ -2201,6 +2230,9 @@ async def test_background_task_result_wakes_session_whose_turn_ended(
             else:
                 with pytest.raises(asyncio.TimeoutError):
                     await asyncio.wait_for(server_client.wake_seen.wait(), timeout=0.5)
+            if failed_child:
+                assert app.state.native_pane_status[session_id] == "failed"
+                assert "BACKGROUND_DONE" in await _call(client, "sys_read_inbox", {})
     finally:
         gate.set()
         release.set()

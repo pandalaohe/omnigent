@@ -12715,8 +12715,9 @@ async def _session_archive_via_rest(
     access, applies the 8-second undo window and the Host's stop-on-archive
     policy. A target that is the caller or its ancestor is archived with
     ``stop_when_idle`` so the teardown waits for the caller's turn to end;
-    the server also forces that deferral for any target with a parent or
-    sub-sessions. It applies the flag only on a real archive transition, so
+    external archive requests a turn interrupt immediately. The server
+    waits for the archive tree to settle before closing a family runner.
+    It applies the flag only on a real archive transition, so
     the intent is sent on every archive PATCH rather than decided from a
     snapshot that a concurrent unarchive could make stale.
 
@@ -12765,14 +12766,14 @@ async def _session_archive_via_rest(
     result: _JsonObject = {"archived": archive, "session_id": target_id}
     if archive:
         # The Host policy is applied server-side and not echoed back, so the
-        # stop is stated as conditional rather than promised. A target the
-        # caller did not mark still defers server-side when it has a parent
-        # or sub-sessions, so both timings are named.
+        # stop is stated as conditional rather than promised.
+        if not stop_when_idle:
+            result["turn_interrupt"] = "requested immediately for active turns"
         result["runner_stop"] = (
-            "if its host stops runners on archive: after your current turn ends"
+            "if its host stops runners on archive: after the undo window and your turn ends"
             if stop_when_idle
-            else "if its host stops runners on archive: after the 8-second undo window, "
-            "or — if it has a parent or sub-sessions — once its current turn has ended"
+            else "if its host stops runners on archive: after the 8-second undo window "
+            "and any required turn settlement"
         )
         result["undo"] = "sys_session_unarchive, or Unarchive in the web Archive list"
     return json.dumps(result)

@@ -23,7 +23,13 @@ from omnigent.inner.native_attachments import (
 )
 from omnigent.runner import create_runner_app
 from omnigent.terminals.pane_reaper import NativePaneReaper, PaneRef
-from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient
+from tests.runner.conftest import (
+    _BlockingHarnessClient,
+    _FakeProcessManager,
+    _runner_client,
+    _ScriptedHarnessClient,
+    _sse,
+)
 from tests.runner.helpers import NullServerClient
 
 
@@ -1017,6 +1023,123 @@ async def test_runner_keeps_archive_fence_until_newer_unarchive_revision() -> No
     assert blocked.json()["error"] == "session_archived"
     assert stale.status_code == 409
     assert cleared.status_code == 200
+    assert app.state.cli_runtime_lifecycle.runtime_start_allowed(session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [True, False], ids=["running", "idle"])
+async def test_archive_state_can_interrupt_before_cli_release(running: bool) -> None:
+    session_id = "bb1b2c3d4e5f61234567890abcdef019"
+    gate = asyncio.Event()
+    harness = _BlockingHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_archive"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_archive"}}),
+        ],
+        gate,
+    )
+    pm = _FakeProcessManager(harness)
+    app = create_runner_app(process_manager=pm, server_client=NullServerClient())  # type: ignore[arg-type]
+
+    async with _runner_client(app) as client:
+        if running:
+            sent = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "hello"}],
+                },
+            )
+            assert sent.status_code == 202, sent.text
+            await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+            assert session_id in app.state.active_turns
+        try:
+            archived = await asyncio.wait_for(
+                client.post(
+                    f"/v1/sessions/{session_id}/cli-retention/archive-state",
+                    json={
+                        "archive_scope_id": session_id,
+                        "archive_revision": 1,
+                        "archived": True,
+                        "interrupt_turn": True,
+                    },
+                ),
+                timeout=5,
+            )
+        finally:
+            gate.set()
+
+    assert archived.status_code == 200, archived.text
+    interrupts = [event for event in harness.patched_events if event["type"] == "interrupt"]
+    assert len(interrupts) == int(running)
+    assert not pm.release_calls
+    assert session_id not in app.state.active_turns
+    assert not app.state.cli_runtime_lifecycle.runtime_start_allowed(session_id)
+
+
+@pytest.mark.asyncio
+async def test_new_input_cannot_race_an_archive_interrupt_after_undo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.native.interrupt import NativeInterruptRunner
+
+    session_id = "bb1b2c3d4e5f61234567890abcdef020"
+    interrupt_started = asyncio.Event()
+    finish_interrupt = asyncio.Event()
+    interrupts = AsyncMock()
+
+    async def parked_interrupt(*args, **kwargs):
+        await interrupts(*args, **kwargs)
+        interrupt_started.set()
+        await finish_interrupt.wait()
+        return httpx.Response(204)
+
+    monkeypatch.setattr(NativeInterruptRunner, "interrupt", parked_interrupt)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    app.state.native_pane_status[session_id] = "running"
+    path = f"/v1/sessions/{session_id}/cli-retention/archive-state"
+    archive = {
+        "archive_scope_id": session_id,
+        "archive_revision": 1,
+        "archived": True,
+        "interrupt_turn": True,
+    }
+
+    async with _runner_client(app) as client:
+        pending = asyncio.create_task(client.post(path, json=archive))
+        try:
+            await asyncio.wait_for(interrupt_started.wait(), timeout=5)
+            assert (await client.post(path, json=archive)).status_code == 200
+            undo = await client.post(
+                path,
+                json={"archive_scope_id": session_id, "archive_revision": 2, "archived": False},
+            )
+            assert undo.status_code == 200
+            message = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": "message", "role": "user", "content": []},
+            )
+            assert message.status_code == 409
+            assert message.json()["error"] == "session_archived"
+        finally:
+            finish_interrupt.set()
+            assert (await pending).status_code == 200
+        assert (await client.post(path, json=archive)).status_code == 409
+        sent = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "after Undo"}],
+            },
+        )
+        assert sent.status_code == 202, sent.text
+
+    interrupts.assert_awaited_once()
     assert app.state.cli_runtime_lifecycle.runtime_start_allowed(session_id)
 
 
