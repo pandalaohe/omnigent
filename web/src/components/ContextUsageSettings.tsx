@@ -1221,15 +1221,19 @@ export function ContextUsageSettings({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engaged, registryReady, registry.items, preferences, sessionAddedGroups]);
 
-  const previewSeedEntries: UsageContextListEntry[] =
-    !preferences.contextList && inUseKnown
-      ? uniqueOf([
-          ...builtinInUse,
-          ...usageContextRecordedEntries(preferences).filter(
-            (entry) => registryItemFor(registry.items, entry)?.source === "builtin",
-          ),
-        ])
-      : [];
+  const previewSeedEntries = useMemo<UsageContextListEntry[]>(
+    () =>
+      !preferences.contextList && inUseKnown
+        ? uniqueOf([
+            ...builtinInUse,
+            ...usageContextRecordedEntries(preferences).filter(
+              (entry) => registryItemFor(registry.items, entry)?.source === "builtin",
+            ),
+          ])
+        : [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [preferences, inUseKnown, sessions.data, registry.items],
+  );
 
   const { groups, columns, rowById, entries } = useMemo(() => {
     const baseEntries = preferences.contextList
@@ -1253,7 +1257,15 @@ export function ContextUsageSettings({
       rowById: new Map(rows.map((row) => [row.id, row])),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [registryReady, registry.items, preferences, hosts, liveHostId, sessionAddedGroups]);
+  }, [
+    registryReady,
+    registry.items,
+    preferences,
+    hosts,
+    liveHostId,
+    sessionAddedGroups,
+    previewSeedEntries,
+  ]);
 
   const effectivePreferences = useMemo((): UsageContextPreferences => {
     if (groups.every((group) => group.agentNames.length <= 1)) return preferences;
@@ -2221,7 +2233,7 @@ export function ContextUsageSettings({
                 size="sm"
                 aria-label="Keep several open"
                 checked={severalOpen}
-                disabled={!preferences.contextList}
+                disabled={!preferences.contextList && !inUseKnown}
                 onCheckedChange={setSeveralOpen}
               />
             </label>

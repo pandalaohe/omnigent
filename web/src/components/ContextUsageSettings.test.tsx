@@ -1181,5 +1181,35 @@ describe("ContextUsageSettings", () => {
     );
     expect(readUsageContextPreferences().contextList?.entries).toEqual([AGENT]);
     linked.unmount();
+
+    // 4. Preview rows refresh when sessions arrive after initial mount, and "Keep several open"
+    // is enabled once seed inputs are ready and performs the first write cleanly.
+    localStorage.clear();
+    mocks.sessionAgentIds = undefined;
+    const delayed = render(
+      <MemoryRouter initialEntries={["/settings/usage"]}>
+        <ContextUsageSettings deferPersistence />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByTestId(`context-row-${CLAUDE_ROW}`)).toBeNull();
+    expect(screen.getByRole("switch", { name: "Keep several open" })).toBeDisabled();
+
+    mocks.sessionAgentIds = new Set(["harness:claude-native"]);
+    delayed.rerender(
+      <MemoryRouter initialEntries={["/settings/usage"]}>
+        <ContextUsageSettings deferPersistence />
+      </MemoryRouter>,
+    );
+    expect(readUsageContextPreferences().contextList).toBeUndefined();
+    expect(screen.getByTestId(`context-row-${CLAUDE_ROW}`)).toBeInTheDocument();
+    const severalSwitch = screen.getByRole("switch", { name: "Keep several open" });
+    expect(severalSwitch).toBeEnabled();
+
+    fireEvent.click(severalSwitch);
+    expect(readUsageContextPreferences().contextList).toEqual({
+      entries: [AGENT],
+      severalOpen: true,
+    });
+    delayed.unmount();
   });
 });

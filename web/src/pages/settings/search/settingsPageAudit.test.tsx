@@ -821,7 +821,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web › keep-warm tab",
     path: "/settings/multi-session#keep-warm",
     routes: [
-      { url: "/v1/agents/with-sessions", body: { agents: [] } },
+      { url: "/v1/agents/with-sessions", body: { agent_ids: [] } },
       {
         method: "POST",
         url: "/v1/me/preferences/keep_warm/convert",
@@ -842,7 +842,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "usage",
     scenario: "web",
     info: { usage_board_enabled: false, task_board_enabled: false },
-    routes: [{ url: "/v1/agents/with-sessions", body: { agents: [] } }],
+    routes: [{ url: "/v1/agents/with-sessions", body: { agent_ids: [] } }],
     ready: [{ row: "context-usage" }],
     hides: {
       "usage-settings": "Usage board is off on this server.",
@@ -854,7 +854,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web › boards enabled",
     info: { usage_board_enabled: true, task_board_enabled: true },
     routes: [
-      { url: "/v1/agents/with-sessions", body: { agents: [] } },
+      { url: "/v1/agents/with-sessions", body: { agent_ids: [] } },
       { url: "/v1/me/usage/overview", body: { accounts: [], generated_at: 1_780_000_000 } },
       { url: "/v1/me/usage/pricing", body: { cards: [] } },
       { url: "/v1/me/tasks/sources", body: { sources: [] } },

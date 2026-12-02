@@ -2750,6 +2750,9 @@ function MultiSessionSection() {
   const [tab, setTab] = useState<MultiSessionTabId>(
     () => multiSessionTabForHash(location.hash, sessionCollabEnabled) ?? "session-choice",
   );
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<MultiSessionTabId>>(
+    () => new Set([tab]),
+  );
   const handledNavigation = useRef(location.key);
   const prevCollab = useRef(sessionCollabEnabled);
   useEffect(() => {
@@ -2766,6 +2769,12 @@ function MultiSessionSection() {
     !sessionCollabEnabled && tab === "session-collab" ? "session-choice" : tab;
 
   useEffect(() => {
+    setVisitedTabs((prev) => (prev.has(activeTab) ? prev : new Set([...prev, activeTab])));
+  }, [activeTab]);
+
+  const tabMounted = (id: MultiSessionTabId) => id === activeTab || visitedTabs.has(id);
+
+  useEffect(() => {
     const id = location.hash.slice(1);
     if (!id) return;
     document.getElementById(id)?.scrollIntoView?.();
@@ -2776,7 +2785,11 @@ function MultiSessionSection() {
       <SettingsItem entry={MULTI_SESSION_TABS_ENTRY} className="min-w-0">
         <Tabs
           value={activeTab}
-          onValueChange={(next) => setTab(next as MultiSessionTabId)}
+          onValueChange={(next) => {
+            const nextTab = next as MultiSessionTabId;
+            setTab(nextTab);
+            setVisitedTabs((prev) => (prev.has(nextTab) ? prev : new Set([...prev, nextTab])));
+          }}
           componentId="settings.multi_session.tab"
           className="gap-4"
         >
@@ -2796,19 +2809,31 @@ function MultiSessionSection() {
               </TabsTrigger>
             ))}
           </TabsList>
-          <TabsContent value="session-choice">
-            <SettingsItem entry={SESSION_CHOICE_ENTRY} id={SESSION_CHOICE_ENTRY.id}>
-              <SettingsGroup
-                title={SESSION_CHOICE_ENTRY.label}
-                testId="settings-group-session-choice"
-                className="max-w-none"
-              >
-                <SessionChoiceSettings />
-              </SettingsGroup>
-            </SettingsItem>
-          </TabsContent>
-          {sessionCollabEnabled && (
-            <TabsContent value="session-collab">
+          {tabMounted("session-choice") && (
+            <TabsContent
+              value="session-choice"
+              forceMount
+              hidden={activeTab !== "session-choice"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={SESSION_CHOICE_ENTRY} id={SESSION_CHOICE_ENTRY.id}>
+                <SettingsGroup
+                  title={SESSION_CHOICE_ENTRY.label}
+                  testId="settings-group-session-choice"
+                  className="max-w-none"
+                >
+                  <SessionChoiceSettings />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
+          {sessionCollabEnabled && tabMounted("session-collab") && (
+            <TabsContent
+              value="session-collab"
+              forceMount
+              hidden={activeTab !== "session-collab"}
+              className="data-[state=inactive]:hidden"
+            >
               <SettingsItem entry={SESSION_COLLAB_ENTRY} id={SESSION_COLLAB_ENTRY.id}>
                 <SettingsGroup title="Session collaboration" testId="settings-group-session-collab">
                   <SessionCollabSettings />
@@ -2816,38 +2841,59 @@ function MultiSessionSection() {
               </SettingsItem>
             </TabsContent>
           )}
-          <TabsContent value="parent-sessions">
-            <SettingsItem entry={PARENT_SESSIONS_ENTRY} id={PARENT_SESSIONS_ENTRY.id}>
-              <SettingsGroup
-                title={autoRotationText("parentSessionsTitle")}
-                testId="settings-group-parent-sessions"
-              >
-                <ParentSessionsSettings />
-              </SettingsGroup>
-            </SettingsItem>
-          </TabsContent>
-          <TabsContent value="child-sessions">
-            <SettingsItem entry={CHILD_SESSIONS_ENTRY} id={CHILD_SESSIONS_ENTRY.id}>
-              <SettingsGroup
-                title="Child sessions"
-                testId="settings-group-child-sessions"
-                className="max-w-none"
-              >
-                <ChildSessionsPanel />
-              </SettingsGroup>
-            </SettingsItem>
-          </TabsContent>
-          <TabsContent value="keep-warm">
-            <SettingsItem entry={KEEP_WARM_ENTRY} id={KEEP_WARM_ENTRY.id}>
-              <SettingsGroup
-                title="Keep-warm"
-                testId="settings-group-keep-warm"
-                className="max-w-none"
-              >
-                <KeepWarmSettings />
-              </SettingsGroup>
-            </SettingsItem>
-          </TabsContent>
+          {tabMounted("parent-sessions") && (
+            <TabsContent
+              value="parent-sessions"
+              forceMount
+              hidden={activeTab !== "parent-sessions"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={PARENT_SESSIONS_ENTRY} id={PARENT_SESSIONS_ENTRY.id}>
+                <SettingsGroup
+                  title={autoRotationText("parentSessionsTitle")}
+                  testId="settings-group-parent-sessions"
+                >
+                  <ParentSessionsSettings />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
+          {tabMounted("child-sessions") && (
+            <TabsContent
+              value="child-sessions"
+              forceMount
+              hidden={activeTab !== "child-sessions"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={CHILD_SESSIONS_ENTRY} id={CHILD_SESSIONS_ENTRY.id}>
+                <SettingsGroup
+                  title="Child sessions"
+                  testId="settings-group-child-sessions"
+                  className="max-w-none"
+                >
+                  <ChildSessionsPanel />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
+          {tabMounted("keep-warm") && (
+            <TabsContent
+              value="keep-warm"
+              forceMount
+              hidden={activeTab !== "keep-warm"}
+              className="data-[state=inactive]:hidden"
+            >
+              <SettingsItem entry={KEEP_WARM_ENTRY} id={KEEP_WARM_ENTRY.id}>
+                <SettingsGroup
+                  title="Keep-warm"
+                  testId="settings-group-keep-warm"
+                  className="max-w-none"
+                >
+                  <KeepWarmSettings />
+                </SettingsGroup>
+              </SettingsItem>
+            </TabsContent>
+          )}
         </Tabs>
       </SettingsItem>
     </Section>

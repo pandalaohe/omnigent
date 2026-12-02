@@ -309,21 +309,49 @@ def test_settings_layout(
             }));
         """)
     if section == "multi-session":
-        browser_contract.json("/v1/agents/with-sessions", {"agents": []})
+        browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
         browser_contract.json(
             "/v1/me/preferences/keep_warm/convert",
             {
-                "layers": {"corner": {}, "hosts": {"": {}}, "agents": {}, "cells": {}, "hostWins": {}},
+                "layers": {
+                    "corner": {},
+                    "hosts": {"": {}},
+                    "agents": {},
+                    "cells": {},
+                    "hostWins": {},
+                },
                 "already": True,
             },
             method="POST",
         )
     if section == "usage":
-        browser_contract.json("/v1/agents/with-sessions", {"agents": []})
-        browser_contract.json("/v1/me/usage/overview", {"accounts": [], "generated_at": 1_780_000_000})
-        browser_contract.json("/v1/me/usage/pricing", {"cards": []})
+        browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
+        browser_contract.json("/v1/me/usage", {"generated_at": 1_780_000_000, "accounts": []})
+        browser_contract.json(
+            "/v1/me/usage/pricing-baseline",
+            {
+                "revision": 1,
+                "defaults": {
+                    "schema_version": 1,
+                    "default_discount": "1",
+                    "display_currency": "USD",
+                    "fx_to_display": {"USD": "1"},
+                },
+                "cards": [],
+                "price_overrides": [],
+                "current_prices": {},
+            },
+        )
+        browser_contract.json(
+            "/v1/me/usage/analysis",
+            {"generated_at": 1_780_000_000, "pool_catalog": [], "pools": [], "rows": []},
+        )
+        browser_contract.json(
+            "/v1/me/usage/price-source",
+            {"source": "builtin", "can_edit": False, "model_count": 0, "fetched_at": None},
+        )
         browser_contract.json("/v1/me/tasks/sources", {"sources": []})
-        browser_contract.json("/v1/me/tasks", {"tasks": []})
+        browser_contract.json("/v1/me/tasks", {"entries": []})
     if section in {"browser", "cli", "updates"}:
         page.add_init_script(
             "window.omnigentDesktop = {kind: 'electron', browserOpenOrNavigate() {}}"
@@ -362,6 +390,25 @@ def test_settings_layout(
         fold.click()
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
+    if section == "usage":
+        expect(main.get_by_role("table", name="Context limits", exact=True)).to_be_visible(
+            timeout=5_000
+        )
+        expect(
+            main.get_by_test_id("settings-group-usage-settings").get_by_role(
+                "switch", name="Usage board", exact=True
+            )
+        ).to_be_visible(timeout=5_000)
+        expect(
+            main.get_by_test_id("settings-group-task-board").get_by_role(
+                "switch", name="Show Task board", exact=True
+            )
+        ).to_be_visible(timeout=5_000)
+    if section == "multi-session" and width == 390:
+        tablist = main.get_by_role("tablist", name="Multi-session view")
+        expect(tablist).to_be_visible(timeout=5_000)
+        assert tablist.evaluate("el => el.scrollWidth > el.clientWidth")
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert_layout(main, f"settings-{section}", Path(output_path))
     if section == "multi-session":
         for tab_id, group_testid in (
@@ -375,6 +422,12 @@ def test_settings_layout(
             tab.click()
             expect(tab).to_have_attribute("aria-selected", "true")
             expect(main.get_by_test_id(group_testid)).to_be_visible(timeout=5_000)
+            if tab_id == "keep-warm":
+                expect(
+                    main.get_by_role("table", name="Keep-warm by agent and host")
+                ).to_be_visible(timeout=5_000)
+            if width == 390:
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
             assert_layout(main, f"settings-multi-session-{tab_id}", Path(output_path))
     if section == "agents":
         main.get_by_role("link", name="Codex SDK details").click()

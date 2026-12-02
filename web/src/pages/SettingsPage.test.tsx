@@ -4049,9 +4049,91 @@ describe("Settings S3 placement moves", () => {
       const limitsDetails = document.getElementById("session-choice-limits") as HTMLDetailsElement;
       expect(limitsDetails.open).toBe(true);
       expect(scrollIntoView).toHaveBeenCalled();
+
+      // Collapsing Limits and editing another draft field must not reopen or scroll back.
+      limitsDetails.open = false;
+      scrollIntoView.mockClear();
+      const spending = screen.getByLabelText("Spending") as HTMLSelectElement;
+      const nextSpending = spending.value === "drain" ? "balance" : "drain";
+      fireEvent.change(spending, { target: { value: nextSpending } });
+      expect(spending.value).toBe(nextSpending);
+      expect(limitsDetails.open).toBe(false);
+      expect(scrollIntoView).not.toHaveBeenCalled();
     } finally {
       Element.prototype.scrollIntoView = originalScroll;
     }
+  });
+
+  it("keeps visited Multi-session tabs mounted so switching tabs preserves an unsaved Session choice draft", async () => {
+    function SwitchToParentAndBack() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate("/settings/multi-session#parent-sessions")}>
+            Go parent
+          </button>
+          <button type="button" onClick={() => navigate("/settings/multi-session#session-choice")}>
+            Go choice
+          </button>
+        </>
+      );
+    }
+
+    mocks.authenticatedFetch.mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/v1/me/session-choice") && !url.includes("/meters")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              revision: "rev-1",
+              capabilities: { documentVersions: [1, 2], limitRules: true, effectiveLimits: true },
+              settings: { ...EMPTY_CHOICE, schemaVersion: 2 },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            connections: [],
+            preferences: { settings: {} },
+            meters: [],
+            running: {},
+            floors: {},
+            tiles: {},
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+
+    renderPage("/settings/multi-session#session-choice", <SwitchToParentAndBack />);
+    const spending = (await screen.findByLabelText("Spending")) as HTMLSelectElement;
+    const editedValue = spending.value === "drain" ? "balance" : "drain";
+    fireEvent.change(spending, { target: { value: editedValue } });
+    expect(spending.value).toBe(editedValue);
+
+    fireEvent.click(screen.getByRole("button", { name: "Go parent" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Parent sessions" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect(screen.getByTestId("settings-group-parent-sessions")).toBeVisible();
+    expect(
+      screen.getByTestId("settings-group-session-choice").closest('[data-slot="tabs-content"]'),
+    ).toHaveAttribute("hidden");
+
+    fireEvent.click(screen.getByRole("button", { name: "Go choice" }));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Session choice" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    expect((screen.getByLabelText("Spending") as HTMLSelectElement).value).toBe(editedValue);
   });
 
   it("reveals and focuses Voice input, Polling fields and Compact progress directly via hash", async () => {

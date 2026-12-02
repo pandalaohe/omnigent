@@ -119,12 +119,22 @@ export function SessionChoiceSettings() {
       draftRevision.current = savedRevision;
     }
   }, [savedSettings, savedRevision]);
+  const revealedLimitsNav = useRef<string | null>(null);
+  const draftReady = draft !== null;
   useEffect(() => {
-    if (!draft || location.hash !== "#session-choice-limits") return;
+    if (location.hash !== "#session-choice-limits") {
+      revealedLimitsNav.current = null;
+      return;
+    }
+    if (!draftReady) return;
+    const navToken = `${location.key}:${location.hash}`;
+    if (revealedLimitsNav.current === navToken) return;
     const target = globalThis.document.getElementById("session-choice-limits");
+    if (!target) return;
+    revealedLimitsNav.current = navToken;
     if (target instanceof HTMLDetailsElement) target.open = true;
-    target?.scrollIntoView?.();
-  }, [draft, location.hash, location.key]);
+    target.scrollIntoView?.();
+  }, [draftReady, location.hash, location.key]);
   const selectedHost = hosts.data?.find((item) => item.host_id === host);
   const hostIds = [
     ...new Set([
