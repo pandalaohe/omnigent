@@ -1,7 +1,11 @@
 import { skipToken, useQuery } from "@tanstack/react-query";
+import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
+import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { ApiError } from "@/lib/sessionsApi";
+import { isTempConvId } from "@/lib/tempConversationId";
 
 export type WorktreeState =
   "none" | "clean" | "local" | "dirty" | "unknown" | "protected" | "shared" | "removed";
@@ -139,7 +143,13 @@ export async function fetchSessionWorktreeStatus(
   try {
     const url = `/v1/sessions/${encodeURIComponent(id)}/worktree-status${refresh ? "?refresh=true" : ""}`;
     const response = await authenticatedFetch(url, { signal: controller.signal });
-    if (!response.ok) throw new Error(`Worktree status fetch failed: HTTP ${response.status}`);
+    if (!response.ok) {
+      throw new ApiError(
+        `Worktree status fetch failed: HTTP ${response.status}`,
+        response.status,
+        null,
+      );
+    }
     return parseStatus(await response.json());
   } finally {
     clearTimeout(timeout);
@@ -152,23 +162,30 @@ export function useWorktreeStatus(
   options?: { enabled?: boolean },
 ) {
   const info = useServerInfo();
+  const serverId = isTempConvId(sessionId) ? null : (sessionId ?? null);
+  const serveable = useWorkspaceServeable(serverId ?? undefined);
+  const authPaused = useAuthPollingPaused();
   const supported =
     info !== "loading" && "worktree_status" in info && info.worktree_status === true;
-  const enabled = supported && Boolean(sessionId) && (options?.enabled ?? true);
+  const enabled =
+    supported && Boolean(serverId) && serveable !== false && (options?.enabled ?? true);
   const server = getOmnigentServerIdentity() ?? "unidentified";
   const generation = getOmnigentHostGeneration();
   const query = useQuery({
-    queryKey: ["session-worktree-status", server, generation, sessionId],
+    queryKey: ["session-worktree-status", server, generation, serverId],
     queryFn:
-      supported && sessionId
-        ? ({ signal }) => fetchSessionWorktreeStatus(sessionId, false, signal)
+      supported && serverId
+        ? ({ signal }) => fetchSessionWorktreeStatus(serverId, false, signal)
         : skipToken,
     enabled,
     retry: false,
     staleTime: 30_000,
-    refetchInterval: enabled ? 25_000 : false,
+    refetchInterval:
+      enabled && !authPaused
+        ? (current) => (isPollingTerminalStatus(current.state.error) ? false : 25_000)
+        : false,
     refetchIntervalInBackground: false,
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: !authPaused,
   });
   return {
     ...query,

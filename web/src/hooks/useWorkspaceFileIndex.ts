@@ -10,6 +10,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
+import { isTempConvId } from "@/lib/tempConversationId";
 import { isRunnerUnavailable503, useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 
 const DEFAULT_ENVIRONMENT_ID = "default";
@@ -207,10 +208,11 @@ export interface UseWorkspaceFileIndexResult {
 }
 
 export function useWorkspaceFileIndex(
-  conversationId: string | null | undefined,
+  rawConversationId: string | null | undefined,
   pathQuery: string,
   { enabled }: { enabled: boolean },
 ): UseWorkspaceFileIndexResult {
+  const conversationId = isTempConvId(rawConversationId) ? null : (rawConversationId ?? null);
   const serveable = useWorkspaceServeable(conversationId ?? undefined);
   const canQuery = enabled && Boolean(conversationId) && serveable !== false;
 

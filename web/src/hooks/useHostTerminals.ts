@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
@@ -16,6 +17,7 @@ export function hostTerminalsPath(hostId: string): string {
 
 export function useHostTerminals(hostId: string, enabled: boolean) {
   const client = useQueryClient();
+  const authPaused = useAuthPollingPaused();
   const queryKey = ["host-terminals", hostId];
   const terminals = useQuery({
     queryKey,
@@ -27,7 +29,11 @@ export function useHostTerminals(hostId: string, enabled: boolean) {
     },
     enabled,
     retry: false,
-    refetchInterval: enabled ? 3000 : false,
+    refetchInterval:
+      enabled && !authPaused
+        ? (query) =>
+            isPollingTerminalStatus(query.state.error, [401, 403, 404, 409]) ? false : 3000
+        : false,
   });
   const create = useMutation({
     mutationFn: async (elevated: boolean): Promise<HostTerminal> => {

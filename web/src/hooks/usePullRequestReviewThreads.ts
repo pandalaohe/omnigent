@@ -1,5 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
+import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 import { authenticatedFetch } from "@/lib/identity";
+import { ApiError } from "@/lib/sessionsApi";
+import { isTempConvId } from "@/lib/tempConversationId";
 import {
   mergeReviewComments,
   type ReviewComment,
@@ -26,7 +30,11 @@ async function fetchReviewPage<T>(
   );
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail ?? body.error?.message ?? "Could not load review conversations.");
+    throw new ApiError(
+      body.detail ?? body.error?.message ?? "Could not load review conversations.",
+      response.status,
+      null,
+    );
   }
   return response.json();
 }
@@ -85,21 +93,28 @@ export function usePullRequestReviewThreads(
   enabled: boolean,
 ) {
   const queryClient = useQueryClient();
-  const key = ["github-review-threads", conversationId, prUrl ?? "", account ?? "", revision];
+  const serverId = isTempConvId(conversationId) ? "" : conversationId;
+  const serveable = useWorkspaceServeable(serverId || undefined);
+  const authPaused = useAuthPollingPaused();
+  const active = enabled && !!serverId && !!prUrl && serveable !== false;
+  const key = ["github-review-threads", serverId, prUrl ?? "", account ?? "", revision];
   const query = useQuery<CachedThreads>({
     queryKey: key,
     queryFn: async ({ signal }) => {
       const firstPage = await fetchReviewPage<ReviewThreadsPage>(
-        conversationId,
+        serverId,
         "review-threads",
         { pr_url: prUrl! },
         signal,
       );
       return reconcileThreads(firstPage, queryClient.getQueryData<CachedThreads>(key));
     },
-    enabled: enabled && !!prUrl,
+    enabled: active,
     retry: false,
-    refetchInterval: enabled ? 10_000 : false,
+    refetchInterval:
+      active && !authPaused
+        ? (current) => (isPollingTerminalStatus(current.state.error) ? false : 10_000)
+        : false,
     refetchIntervalInBackground: false,
   });
   const page = query.data;

@@ -15,8 +15,10 @@ import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
+import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import {
+  RunnerOfflineError,
   browseLocationBase,
   browseLocationSegment,
   useWorkspaceServeable,
@@ -900,6 +902,7 @@ export function useFileContent(
   // read the workspace from disk — keeps the viewer live while the agent is
   // asleep. `false` only when neither source can answer.
   const serveable = useWorkspaceServeable(serverId);
+  const authPaused = useAuthPollingPaused();
   const queryClient = useQueryClient();
 
   const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
@@ -939,11 +942,16 @@ export function useFileContent(
       return fetchFileContentConditional(serverId!, path!, { signal, cached });
     },
     enabled: !!serverId && !!path && serveable !== false,
-    refetchInterval: visible
-      ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
-      : false,
+    refetchInterval:
+      visible && !authPaused
+        ? (query) =>
+            query.state.error instanceof RunnerOfflineError ||
+            isPollingTerminalStatus(query.state.error, [401, 409])
+              ? false
+              : fileContentPollInterval(query.state.data, query.state.status === "error")
+        : false,
     // Catch up as soon as the browser tab returns, even within staleTime.
-    refetchOnWindowFocus: visible ? "always" : false,
+    refetchOnWindowFocus: visible && !authPaused ? "always" : false,
     structuralSharing: (oldData, newData) => {
       const shared = replaceEqualDeep(oldData, newData);
       propagateResponseEtag(oldData, newData, shared);
@@ -979,6 +987,7 @@ export function useBinaryFilePreview(
     (sessionStatus === "running" || sessionStatus === "waiting");
   const runnerOnline = useSessionRunnerOnline(serverId);
   const serveable = useWorkspaceServeable(serverId);
+  const authPaused = useAuthPollingPaused();
   const queryClient = useQueryClient();
 
   const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
@@ -1077,10 +1086,15 @@ export function useBinaryFilePreview(
     enabled: !!serverId && !!path && serveable !== false,
     staleTime: 5_000,
     gcTime: BINARY_PREVIEW_GC_MS,
-    refetchInterval: visible
-      ? (query) => binaryPreviewPollInterval(query.state.data, query.state.status === "error")
-      : false,
-    refetchOnWindowFocus: visible ? "always" : false,
+    refetchInterval:
+      visible && !authPaused
+        ? (query) =>
+            query.state.error instanceof RunnerOfflineError ||
+            isPollingTerminalStatus(query.state.error, [401, 409])
+              ? false
+              : binaryPreviewPollInterval(query.state.data, query.state.status === "error")
+        : false,
+    refetchOnWindowFocus: visible && !authPaused ? "always" : false,
     retry: retryOption,
     structuralSharing: (oldData, newData) => {
       const prev = oldData as BinaryPreviewResponse | undefined;

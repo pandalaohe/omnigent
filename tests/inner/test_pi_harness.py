@@ -657,3 +657,114 @@ def test_bundle_dir_unset_passes_none(
 
     assert captured["bundle_dir"] is None
     assert captured["agent_name"] is None
+
+
+def test_pi_harness_synthetic_env_disables_permission_and_usage_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Synthetic title-generation env vars turn off permission checks and usage relay."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    monkeypatch.setenv("HARNESS_PI_PERMISSION_CONTROLLED", "0")
+    monkeypatch.setenv("HARNESS_PI_USAGE_REPORTING", "0")
+    captured: dict[str, Any] = {}
+    adapters: list[ExecutorAdapter] = []
+
+    def _fake_init(self: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        self._permission_controlled = kwargs["permission_controlled"]
+        self._usage_reporting = kwargs["usage_reporting"]
+        self._pi_session_event = None
+        self._scoped_launchers = {}
+
+    def _capture_adapter(**kwargs: Any) -> ExecutorAdapter:
+        adapter = ExecutorAdapter(**kwargs)
+        adapters.append(adapter)
+        return adapter
+
+    monkeypatch.setattr(pi_harness, "ExecutorAdapter", _capture_adapter)
+    with patch("omnigent.inner.pi_harness.PiExecutor.__init__", _fake_init):
+        executor = pi_harness._build_pi_executor()
+        assert captured["permission_controlled"] is False
+        assert captured["usage_reporting"] is False
+        assert isinstance(executor, pi_harness.PiExecutor)
+
+        app = pi_harness.create_app()
+        app.state.conversation_id = "0" * 32
+        built = adapters[0]._ensure_executor()
+        assert isinstance(built, pi_harness.PiExecutor)
+        assert built._permission_controlled is False
+        assert built._usage_reporting is False
+        assert built._pi_session_event is None
+
+
+def test_pi_harness_defaults_keep_permission_and_usage_reporting_loud(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative check: unset env keeps normal Pi permission checks and usage relay active."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    monkeypatch.delenv("HARNESS_PI_PERMISSION_CONTROLLED", raising=False)
+    monkeypatch.delenv("HARNESS_PI_USAGE_REPORTING", raising=False)
+    captured: dict[str, Any] = {}
+    adapters: list[ExecutorAdapter] = []
+
+    def _fake_init(self: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        self._permission_controlled = kwargs["permission_controlled"]
+        self._usage_reporting = kwargs["usage_reporting"]
+        self._pi_session_event = None
+        self._scoped_launchers = {}
+
+    def _capture_adapter(**kwargs: Any) -> ExecutorAdapter:
+        adapter = ExecutorAdapter(**kwargs)
+        adapters.append(adapter)
+        return adapter
+
+    monkeypatch.setattr(pi_harness, "ExecutorAdapter", _capture_adapter)
+    with patch("omnigent.inner.pi_harness.PiExecutor.__init__", _fake_init):
+        app = pi_harness.create_app()
+        app.state.conversation_id = "1" * 32
+        built = adapters[0]._ensure_executor()
+
+    assert isinstance(built, pi_harness.PiExecutor)
+    assert captured["permission_controlled"] is True
+    assert captured["usage_reporting"] is True
+    assert built._pi_session_event is not None
+
+
+@pytest.mark.asyncio
+async def test_pi_executor_usage_reporting_disabled_skips_usage_hooks_while_enabled_warns(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``usage_reporting=False`` skips usage hooks; enabled bridge still warns on failure."""
+    from omnigent.inner.pi_executor import PiExecutor, _ToolServer
+
+    synthetic = PiExecutor(
+        cwd=str(tmp_path),
+        pi_path="/opt/bin/pi",
+        permission_controlled=False,
+        usage_reporting=False,
+    )
+    assert synthetic._permission_controlled is False
+    assert synthetic._usage_reporting is False
+
+    # Negative: a real Pi session with usage reporting still logs WARNING when relay fails.
+    server = _ToolServer()
+
+    async def _boom(_sid: str, _data: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("Pi session usage relay unavailable")
+
+    server._pi_session_event = _boom
+    with caplog.at_level("WARNING", logger="omnigent.inner.pi_executor"):
+        reply = await server._report_pi_session_event(
+            {
+                "id": "req-1",
+                "kind": "pi_usage_event",
+                "session_id": "conv-real",
+                "data": {"context_tokens": 100},
+            }
+        )
+    assert reply == {"id": "req-1", "accepted": False, "allowed": False}
+    assert any("Pi session usage bridge failed" in rec.message for rec in caplog.records)

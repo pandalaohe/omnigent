@@ -1,6 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
+import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
+import { isTempConvId } from "@/lib/tempConversationId";
 import type { AgentTier, TerminalInfo } from "@/lib/terminals";
 
 export interface LinkedTerminal {
@@ -42,21 +45,28 @@ export function linkedTerminalTarget(id: string): { hostId: string; terminalId: 
 
 export function useLinkedTerminals(sessionId: string | null) {
   const client = useQueryClient();
+  const serverId = isTempConvId(sessionId) ? null : sessionId;
+  const serveable = useWorkspaceServeable(serverId ?? undefined);
+  const authPaused = useAuthPollingPaused();
+  const enabled = Boolean(serverId) && serveable !== false;
   return useQuery({
-    queryKey: linkedTerminalsKey(sessionId ?? ""),
-    enabled: Boolean(sessionId),
+    queryKey: linkedTerminalsKey(serverId ?? ""),
+    enabled,
     retry: false,
     queryFn: async ({ signal }) => {
-      const res = await authenticatedFetch(linkedTerminalsPath(sessionId!), { signal });
+      const res = await authenticatedFetch(linkedTerminalsPath(serverId!), { signal });
       if (res.status === 404) return [];
       if (!res.ok) throw await apiErrorFromResponse(res);
       const body = (await res.json()) as { terminals: LinkedTerminal[]; complete: boolean };
       const incoming = body.terminals.map(linkedTerminalInfo);
       if (body.complete) return incoming;
-      const previous = client.getQueryData<TerminalInfo[]>(linkedTerminalsKey(sessionId!)) ?? [];
+      const previous = client.getQueryData<TerminalInfo[]>(linkedTerminalsKey(serverId!)) ?? [];
       return [...new Map([...previous, ...incoming].map((t) => [t.id, t])).values()];
     },
-    refetchInterval: 15_000,
+    refetchInterval:
+      enabled && !authPaused
+        ? (query) => (isPollingTerminalStatus(query.state.error) ? false : 15_000)
+        : false,
   });
 }
 

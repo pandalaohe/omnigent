@@ -159,3 +159,96 @@ async def test_context_without_exception_is_not_serialized(
     assert row["attributes"]["context_kind"] == "other"
     assert "private-message" not in json.dumps(row)
     assert "private-data" not in json.dumps(row)
+
+
+class _FakeProactorSocketTransport:
+    def __init__(
+        self,
+        *,
+        peername: tuple[object, ...] | None = None,
+        sockname: tuple[object, ...] | None = None,
+    ) -> None:
+        self._extra = {"peername": peername, "sockname": sockname}
+
+    def get_extra_info(self, name: str, default: object = None) -> object:
+        return self._extra.get(name, default)
+
+    def _call_connection_lost(self, exc: BaseException | None) -> None:
+        del exc
+
+    def _other_callback(self) -> None:
+        pass
+
+
+def _win_conn_reset(winerror: int) -> ConnectionResetError:
+    err = ConnectionResetError(winerror, "connection reset by peer")
+    err.winerror = winerror  # type: ignore[attr-defined]
+    return err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("peername", "sockname"),
+    [
+        (("127.0.0.1", 53817), ("127.0.0.1", 61234)),
+        (("::1", 53817, 0, 0), ("::1", 61234, 0, 0)),
+        (("::ffff:127.0.0.1", 53817, 0, 0), ("::ffff:127.0.0.1", 61234, 0, 0)),
+    ],
+)
+async def test_windows_proactor_loopback_winerror_10054_logs_at_debug(
+    caplog: pytest.LogCaptureFixture,
+    peername: tuple[object, ...],
+    sockname: tuple[object, ...],
+) -> None:
+    loop = asyncio.get_running_loop()
+    transport = _FakeProactorSocketTransport(peername=peername, sockname=sockname)
+    handle = asyncio.Handle(transport._call_connection_lost, (None,), loop)
+    exc = _win_conn_reset(10054)
+
+    with caplog.at_level(logging.DEBUG, logger=_entry.__name__):
+        _entry._handle_loop_exception(loop, {"handle": handle, "exception": exc})
+
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.DEBUG
+    assert "loopback teardown reset" in caplog.records[0].message
+
+
+@pytest.mark.asyncio
+async def test_windows_proactor_non_loopback_or_other_errors_still_log_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Negative checks: non-loopback, non-10054, and non-_call_connection_lost stay ERROR."""
+    loop = asyncio.get_running_loop()
+    remote_transport = _FakeProactorSocketTransport(
+        peername=("203.0.113.10", 443), sockname=("192.0.2.5", 54321)
+    )
+    loopback_transport = _FakeProactorSocketTransport(
+        peername=("127.0.0.1", 53817), sockname=("127.0.0.1", 61234)
+    )
+    no_endpoint_transport = _FakeProactorSocketTransport(peername=None, sockname=None)
+
+    cases = [
+        (
+            asyncio.Handle(remote_transport._call_connection_lost, (None,), loop),
+            _win_conn_reset(10054),
+        ),
+        (
+            asyncio.Handle(no_endpoint_transport._call_connection_lost, (None,), loop),
+            _win_conn_reset(10054),
+        ),
+        (
+            asyncio.Handle(loopback_transport._call_connection_lost, (None,), loop),
+            _win_conn_reset(10053),
+        ),
+        (
+            asyncio.Handle(loopback_transport._other_callback, (), loop),
+            _win_conn_reset(10054),
+        ),
+    ]
+
+    for handle, exc in cases:
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=_entry.__name__):
+            _entry._handle_loop_exception(loop, {"handle": handle, "exception": exc})
+        assert len(caplog.records) == 1
+        assert caplog.records[0].levelno == logging.ERROR

@@ -19,6 +19,7 @@ import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { authenticatedFetch } from "@/lib/identity";
 import { shouldQueueSend } from "@/lib/messageQueue";
 import { captureQuestionCardInputTarget, insertIntoQuestionCard } from "@/lib/questionCardInput";
+import { isTempConvId } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
 
 export interface Comment {
@@ -94,10 +95,11 @@ export async function fetchComments(
  * Disabled when `sessionId` is falsy.
  */
 export function useComments(sessionId: string | undefined, path?: string) {
+  const serverId = isTempConvId(sessionId) ? undefined : sessionId;
   return useQuery({
-    queryKey: commentsQueryKey(sessionId ?? "", path),
-    queryFn: ({ signal }) => fetchComments(sessionId!, path, signal),
-    enabled: !!sessionId,
+    queryKey: commentsQueryKey(serverId ?? "", path),
+    queryFn: ({ signal }) => fetchComments(serverId!, path, signal),
+    enabled: !!serverId,
     staleTime: 2_000,
   });
 }

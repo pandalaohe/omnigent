@@ -1,7 +1,9 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
+import { isPollingTerminalStatus, useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { useRestartOnStaleCursor } from "@/lib/staleCursor";
+import { isTempConvId } from "@/lib/tempConversationId";
 
 /**
  * One conversation item exactly as the server serializes it, with no
@@ -93,26 +95,31 @@ export function useSessionItems(
   sessionId: string | null,
   pollMs?: number | null,
 ): UseSessionItemsResult {
+  const serverId = isTempConvId(sessionId) ? null : sessionId;
+  const authPaused = useAuthPollingPaused();
   const queryKey =
-    sessionId === null ? ["session", null, "items", "raw"] : sessionItemsQueryKey(sessionId);
+    serverId === null ? ["session", null, "items", "raw"] : sessionItemsQueryKey(serverId);
   const { data, isLoading, error, hasNextPage, isFetchingNextPage, fetchNextPage } =
     useInfiniteQuery({
       queryKey,
-      queryFn: ({ pageParam }) => fetchSessionItemsPage(sessionId as string, pageParam),
+      queryFn: ({ pageParam }) => fetchSessionItemsPage(serverId as string, pageParam),
       initialPageParam: undefined as string | undefined,
       getNextPageParam: (lastPage) =>
         // The server's PaginatedList contract: `has_more` is the
         // authoritative "more rows exist" signal; `last_id` is the
         // cursor for the next page. Stop when either is absent.
         lastPage.has_more && lastPage.last_id ? lastPage.last_id : undefined,
-      enabled: sessionId !== null,
+      enabled: serverId !== null,
       staleTime: 60_000,
       retry: false,
       refetchOnMount: false,
       // TanStack refetches every loaded page on this interval, so new
       // items land in the (formerly-empty-tail) last page on the next
       // tick. ``false`` (the default when undefined/null) disables.
-      refetchInterval: pollMs ?? false,
+      refetchInterval:
+        pollMs && !authPaused
+          ? (query) => (isPollingTerminalStatus(query.state.error, [401, 404]) ? false : pollMs)
+          : false,
     });
   // An item deleted between two scroll pages kills the cursor; reload the
   // panel from the top rather than replacing it with the raw 400.

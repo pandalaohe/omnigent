@@ -2280,6 +2280,15 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
 )
 
 
+def _should_skip_cli_log(argv: list[str]) -> bool:
+    """Return True for read-only CLI probes that must not leave per-call ``cli-*.log`` files."""
+    if not argv:
+        return False
+    if argv[0] in {"--help", "-h", "--version", "version"}:
+        return True
+    return len(argv) >= 2 and argv[0] == "host" and argv[1] in {"load", "status"}
+
+
 def _should_skip_update_check(argv: list[str]) -> bool:
     """Decide whether the update notice should be suppressed for *argv*.
 
@@ -2494,7 +2503,8 @@ def main() -> None:
         suppresses_recovery_hint,
     )
 
-    setup_cli_logging(argv)
+    if not _should_skip_cli_log(argv):
+        setup_cli_logging(argv)
 
     # Do not recommend the off-switch when it is already running. Commands
     # unrelated to runner startup are excluded to avoid a misleading hint.

@@ -314,9 +314,10 @@ async function fetchWorkspaceChangedFiles(
  * OS environment for this session (404).
  */
 export function useWorkspaceChangedFiles(
-  conversationId: string | undefined,
+  rawConversationId: string | undefined,
   options: WorkspaceQueryOptions = {},
 ) {
+  const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const queryEnabled = options.enabled ?? true;
   const serveable = useWorkspaceServeable(conversationId);
   const retry = useRunnerOfflineRetry(useRunnerRecovering(conversationId));
@@ -639,10 +640,11 @@ export function listingIgnoredFiles(
 }
 
 export function useWorkspaceAllFiles(
-  conversationId: string | undefined,
+  rawConversationId: string | undefined,
   options: WorkspaceQueryOptions = {},
   location = "",
 ) {
+  const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const queryEnabled = options.enabled ?? true;
   const hideIgnored = options.hideIgnored ?? false;
   const serveable = useWorkspaceServeable(conversationId);
@@ -871,13 +873,14 @@ async function fetchWorkspaceFileSearch(
  * @param exclude Comma-separated exclude globs, e.g. ``"**\/node_modules"``.
  */
 export function useWorkspaceFileSearch(
-  conversationId: string | undefined,
+  rawConversationId: string | undefined,
   query: string,
   include: string | undefined = undefined,
   exclude: string | undefined = undefined,
   options: WorkspaceQueryOptions = {},
   location = "",
 ) {
+  const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const serveable = useWorkspaceServeable(conversationId);
   const trimmed = query.trim();
   const trimmedInclude = include?.trim() ?? "";
@@ -1195,10 +1198,11 @@ export interface WorkspaceFileExistence {
  *   (``foo.md``, no interior slash) that the heuristic would reject.
  */
 export function useWorkspaceFileExists(
-  conversationId: string | undefined,
+  rawConversationId: string | undefined,
   path: string | null,
   trusted = false,
 ): WorkspaceFileExistence {
+  const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const serveable = useWorkspaceServeable(conversationId);
   const candidate = path && (trusted || looksLikeWorkspaceFilePath(path)) ? path : null;
   // Parent of a root-level file (no slash) is "" — the workspace root
@@ -1336,10 +1340,11 @@ export function useWorkspaceEnvironment(
  * `dirPath` is null (collapsed or not yet requested).
  */
 export function useWorkspaceDirectory(
-  conversationId: string | undefined,
+  rawConversationId: string | undefined,
   dirPath: string | null,
   location = "",
 ) {
+  const conversationId = isTempConvId(rawConversationId) ? undefined : rawConversationId;
   const serveable = useWorkspaceServeable(conversationId);
   return useQuery({
     ...workspaceDirectoryQuery(conversationId ?? "", dirPath ?? "", location),

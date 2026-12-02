@@ -41,6 +41,8 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
                 "HARNESS_PI_SKILLS_FILTER": json.dumps("none"),
                 "HARNESS_PI_CONTEXT_FILES": "false",
                 "HARNESS_PI_SYSTEM_PROMPT_MODE": "replace",
+                "HARNESS_PI_PERMISSION_CONTROLLED": "0",
+                "HARNESS_PI_USAGE_REPORTING": "0",
             }
         )
         spawn_env.pop("HARNESS_PI_AGENT_NAME", None)

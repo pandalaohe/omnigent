@@ -16,6 +16,12 @@ import { isFramePath } from "./boardFrame";
  * into a login redirect.
  */
 
+import {
+  clearAuthPollingPaused,
+  isAuthPollingPaused,
+  setAuthPollingPaused,
+  subscribeAuthPollingPaused,
+} from "./authPollingGate";
 import { stripBasePath, withBasePath } from "./basePath";
 import { toast } from "sonner";
 import { signInAgain, supportsSignInAgain } from "./nativeBridge";
@@ -418,6 +424,8 @@ export function subscribeFrameAuth(listener: () => void): () => void {
   };
 }
 
+export { clearAuthPollingPaused, isAuthPollingPaused, subscribeAuthPollingPaused };
+
 /**
  * Hand the browser to `loginUrl`, at most once per document.
  *
@@ -519,6 +527,7 @@ async function probeIdentity(
     const res = await hostFetch("/v1/me", undefined, { hostless: true });
     if (!identityIsCurrent(epoch, connectionId)) return null;
     if (res.status === 401) {
+      setAuthPollingPaused(true);
       // OIDC / accounts mode: server requires authentication.
       // Redirect to the login URL provided in the response body —
       // unless we're already there (avoid an infinite reload loop
@@ -541,6 +550,7 @@ async function probeIdentity(
       return true;
     }
     if (res.ok) {
+      setAuthPollingPaused(false);
       const data = (await res.json()) as {
         user_id: string | null;
         is_admin?: boolean;
@@ -611,6 +621,7 @@ export async function resolveIdentity(): Promise<string | null> {
     identityRetryDelayMs = IDENTITY_RETRY_INITIAL_MS;
     identityRetryAfter = 0;
     cancelIdentityRetry();
+    setAuthPollingPaused(false);
   }
   if (identityResolved) return currentUserId;
   if (identityPromise) return identityPromise;
@@ -1062,6 +1073,7 @@ export async function authenticatedFetch(
     supportsSignInAgain() &&
     currentIdentityConnectionId() === dispatchConnectionId
   ) {
+    if (res.status === 401) setAuthPollingPaused(true);
     toast.error("A trusted human browser session is required", {
       id: "browser-session-required",
       action: {
@@ -1070,13 +1082,18 @@ export async function authenticatedFetch(
           if (currentIdentityConnectionId() !== dispatchConnectionId) return;
           void signInAgain()
             .then((signedIn) => {
-              if (!signedIn) toast.error("Sign-in was not completed. Try again.");
+              if (signedIn) setAuthPollingPaused(false);
+              else toast.error("Sign-in was not completed. Try again.");
             })
             .catch(() => toast.error("Sign-in was not completed. Try again."));
         },
       },
     });
     return res;
+  }
+  const urlString = input.toString();
+  if (res.ok && !urlString.includes("/v1/info")) {
+    setAuthPollingPaused(false);
   }
   handleUnauthorizedResponse(input, res);
   return res;
@@ -1105,11 +1122,15 @@ export async function authenticatedFetch(
  * @param res The 401 response to map.
  */
 export function handleUnauthorizedResponse(input: RequestInfo | URL, res: Response): void {
+  const url = input.toString();
+  if (res.status === 401 && !url.includes("/auth/")) {
+    setAuthPollingPaused(true);
+  }
   if (
     !getOmnigentHostConfig().fetcher &&
     res.status === 401 &&
-    !input.toString().includes("/v1/me") &&
-    !input.toString().includes("/auth/") &&
+    !url.includes("/v1/me") &&
+    !url.includes("/auth/") &&
     !isOnLoginPath()
   ) {
     const loginUrl = getCachedServerInfo()?.login_url ?? serverLoginUrl;

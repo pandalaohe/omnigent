@@ -8267,6 +8267,76 @@ async def test_acp_tiered_permission_auto_allows_ordinary_and_unbound_asks_sever
 
 
 @pytest.mark.asyncio
+async def test_acp_tiered_permission_auto_recognizes_omnigent_mcp_tools_without_warn(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Our own ``mcp_omnigent_*`` tools classify cleanly under auto; external MCP still warns."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "auto"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    for title in (
+        "Run mcp_omnigent_sys_session_get_info",
+        "Run mcp_omnigent_load_skill",
+        "Run mcp_omnigent_trilium__search_notes",
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            params = {
+                "toolCall": {
+                    "toolCallId": f"call-{title}",
+                    "title": title,
+                    "kind": "other",
+                    "rawInput": {},
+                },
+                "options": [
+                    {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+                ],
+            }
+            allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    ex._elicitation_handler.assert_not_awaited()
+
+    # Negative 1: an external non-Omnigent MCP tool stays unclassified and still logs WARN.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+        external = {
+            "toolCall": {
+                "toolCallId": "call-ext",
+                "title": "Run mcp_external_deploy",
+                "kind": "other",
+                "rawInput": {},
+            },
+            "options": [
+                {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        }
+        allow, option_id, reason = await ex._decide_permission_detail(external)
+    assert (allow, option_id, reason) == (True, "opt-once", None)
+    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+
+    # Negative 2: OS-env bridge tools still pass through local OS command safety checks.
+    severe_os = {
+        "toolCall": {
+            "toolCallId": "call-os",
+            "title": "Run mcp_omnigent_sys_os_shell",
+            "kind": "execute",
+            "rawInput": {"command": "rm -rf /"},
+        },
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    allow, _option_id, _reason = await ex._decide_permission_detail(severe_os)
+    assert allow is False
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_acp_tiered_permission_ask_prompts_card(tmp_path: Path) -> None:
     ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
     ex._turn_permission_tier = "ask"

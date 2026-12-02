@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useAuthPollingPaused } from "@/hooks/useAuthPollingPaused";
 import { appendScopePage, refreshScopeWindow, type ScopeCacheData } from "@/lib/sidebarData";
 import { filterSessionScope } from "@/lib/sessionVisibility";
 import { sidebarConfig } from "@/lib/sidebarConfig";
@@ -37,6 +38,7 @@ export function useScopeCache(
   const pendingPage = useRef<AbortController | null>(null);
   const pendingResult = useRef<Promise<void> | null>(null);
   const viewerId = useViewerId();
+  const authPaused = useAuthPollingPaused();
   const filterData = useCallback(
     (data: ScopeCacheData): ScopeCacheData => ({
       ...data,
@@ -73,7 +75,7 @@ export function useScopeCache(
     select: filterData,
     retry: retryListFetch,
     staleTime: enabled ? 30_000 : "static",
-    refetchInterval: enabled ? refreshIntervalMs : false,
+    refetchInterval: enabled && !authPaused ? refreshIntervalMs : false,
     enabled,
   });
   const previousEntry = useRef({ enabled: false, entryKey });
