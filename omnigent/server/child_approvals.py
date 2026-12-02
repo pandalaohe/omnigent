@@ -851,6 +851,8 @@ _AUTO_PRIVILEGE_WRAPPERS = frozenset(
 )
 _SSH_VALUE_OPTIONS = frozenset("-" + flag for flag in "BbcDEeFIiJLlmOopQRSWw")
 _SSH_SWITCH_OPTIONS = frozenset("46AaCfGgKkMNnqtTVvXxYy")
+_SSH_EXEC_OPTIONS = frozenset({"remotecommand", "proxycommand", "localcommand"})
+_SSH_OPTION_SPLIT = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s)\s*(.+?)\s*$", re.DOTALL)
 _AUTO_CONTROL_PREFIXES = frozenset(
     {"if", "then", "elif", "else", "do", "while", "until", "!", "{"}
 )
@@ -1640,30 +1642,89 @@ def _scan_xargs_for_auto(
     return False
 
 
-def _ssh_remote_command(tokens: list[_ShellToken]) -> str | None:
-    args = [token.text for token in tokens]
-    index = 0
-    while index < len(args) and args[index].startswith("-") and args[index] != "-":
-        if tokens[index].unknown_expansion:
-            return None
-        option = args[index]
+def _ssh_option_exec_command(raw_option: str) -> str | None:
+    """Return executable payload from -o RemoteCommand / ProxyCommand / LocalCommand."""
+    match = _SSH_OPTION_SPLIT.match(raw_option)
+    if match is None:
+        return None
+    key, value = match.group(1).casefold(), match.group(2).strip()
+    if key not in _SSH_EXEC_OPTIONS or not value or value.casefold() == "none":
+        return None
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        try:
+            parts = shlex.split(value)
+        except ValueError:
+            parts = []
+        if len(parts) == 1:
+            return parts[0]
+    return value
+
+
+def _consume_ssh_options(
+    tokens: list[_ShellToken], start: int, extracted: list[str]
+) -> tuple[int, bool, bool]:
+    """Consume OpenSSH options; return (next_index, saw_double_dash, unclassifiable)."""
+    index = start
+    saw_double_dash = False
+    unclassifiable = False
+    while index < len(tokens) and tokens[index].text.startswith("-") and tokens[index].text != "-":
+        token = tokens[index]
+        option = token.text
         index += 1
         if option == "--":
+            saw_double_dash = True
             break
+        if token.unknown_expansion:
+            unclassifiable = True
         for offset, flag in enumerate(option[1:], start=1):
             if f"-{flag}" in _SSH_VALUE_OPTIONS:
-                if offset == len(option) - 1:
-                    if index >= len(tokens) or tokens[index].unknown_expansion:
-                        return None
+                if offset < len(option) - 1:
+                    val_text = option[offset + 1 :]
+                    val_unknown = token.unknown_expansion
+                elif index < len(tokens):
+                    val_tok = tokens[index]
+                    val_text = val_tok.text
+                    val_unknown = val_tok.unknown_expansion
                     index += 1
+                else:
+                    unclassifiable = True
+                    break
+                if val_unknown:
+                    unclassifiable = True
+                if flag == "o":
+                    exec_cmd = _ssh_option_exec_command(val_text)
+                    if exec_cmd:
+                        extracted.append(exec_cmd)
                 break
             if flag not in _SSH_SWITCH_OPTIONS:
-                return None
-    if index + 1 >= len(tokens) or any(token.unknown_expansion for token in tokens[index:]):
-        return None
-    # OpenSSH joins command arguments with spaces for the remote shell.
-    command = " ".join(args[index + 1 :]).strip()
-    return command or None
+                unclassifiable = True
+                break
+    return index, saw_double_dash, unclassifiable
+
+
+def _ssh_extract_commands(tokens: list[_ShellToken]) -> tuple[list[str], bool]:
+    """Extract remote and -o exec commands from ssh args, keeping known tokens."""
+    extracted: list[str] = []
+    index, saw_double_dash, unclassifiable = _consume_ssh_options(tokens, 0, extracted)
+    if index >= len(tokens):
+        return extracted, True
+    if tokens[index].unknown_expansion:
+        unclassifiable = True
+    index += 1  # destination
+    if not saw_double_dash:
+        index, _, post_unclassifiable = _consume_ssh_options(tokens, index, extracted)
+        unclassifiable = unclassifiable or post_unclassifiable
+    cmd_tokens = tokens[index:]
+    if cmd_tokens:
+        if any(token.unknown_expansion for token in cmd_tokens):
+            unclassifiable = True
+        # OpenSSH joins command arguments with spaces for the remote shell.
+        command = " ".join(token.text for token in cmd_tokens).strip()
+        if command:
+            extracted.append(command)
+    elif not extracted:
+        unclassifiable = True
+    return extracted, unclassifiable
 
 
 def _docker_exec_payload(tokens: list[_ShellToken]) -> list[_ShellToken]:
@@ -1687,6 +1748,7 @@ def _statement_triggers_auto_floor(
     pending_sources: list[tuple[str, bool]],
     pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
     relaxed: list[str],
+    ssh_notes: list[str],
 ) -> bool:
     if any(_redirect_target_is_critical(tok) for tok in write_redirects):
         return True
@@ -1701,11 +1763,11 @@ def _statement_triggers_auto_floor(
     if lower_name in _AUTO_PRIVILEGE_WRAPPERS or lower_name == "runas":
         return True
     if lower_name == "ssh":
-        remote_command = _ssh_remote_command(arg_tokens)
-        if remote_command is None:
-            logger.info("auto_floor SSH remote command unclassifiable; allowing")
-        else:
-            pending_sources.append((remote_command, True))
+        ssh_commands, unclassifiable = _ssh_extract_commands(arg_tokens)
+        for extracted in ssh_commands:
+            pending_sources.append((extracted, True))
+        if unclassifiable:
+            ssh_notes.append("unclassifiable")
     elif remote and lower_name == "docker" and args and args[0] == "exec":
         payload = _docker_exec_payload(arg_tokens[1:])
         if payload:
@@ -1770,6 +1832,7 @@ def auto_floor_decision(
         pending_sources: list[tuple[str, bool]] = [(command, False)]
         pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]] = []
         relaxed: list[str] = []
+        ssh_notes: list[str] = []
         scanned = 0
         while (pending_sources or pending_stmts) and scanned < 32:
             embedded: list[str] = []
@@ -1798,6 +1861,7 @@ def auto_floor_decision(
                         pending_sources,
                         pending_stmts,
                         relaxed,
+                        ssh_notes,
                     ):
                         return True, ""
                 pending_sources.extend((inner, remote) for inner in embedded)
@@ -1813,9 +1877,12 @@ def auto_floor_decision(
                     pending_sources,
                     pending_stmts,
                     relaxed,
+                    ssh_notes,
                 ):
                     return True, ""
                 pending_sources.extend((inner, remote) for inner in embedded)
+        if ssh_notes:
+            logger.info("auto_floor SSH remote command unclassifiable; allowing")
         if pending_sources or pending_stmts:
             logger.warning("auto_floor_decision scan limit reached; allowing")
             return False, relaxed[0] if relaxed else ""
