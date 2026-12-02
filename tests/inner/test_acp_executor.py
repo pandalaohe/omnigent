@@ -2837,11 +2837,18 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
         advertised_by_name = {tool["name"]: tool for tool in advertised}
         if compact:
             assert len(json.dumps(result, separators=(",", ":"))) <= 52_000
-            # Retained tools keep their relative order while lower-value tools drop first.
+            # Retained tools keep their relative order and required sys_* tools survive.
             original_positions = {tool["name"]: idx for idx, tool in enumerate(tools)}
             kept_positions = [original_positions[tool["name"]] for tool in advertised]
             assert kept_positions == sorted(kept_positions)
-            assert "sys_os_read" not in advertised_by_name
+            assert {
+                "sys_session_create",
+                "sys_session_send",
+                "sys_standing_approval",
+                "sys_approval_answer",
+                "sys_host_load",
+                "sys_list_models",
+            } <= set(advertised_by_name)
             assert validation_shape([tool["inputSchema"] for tool in advertised]) == (
                 validation_shape(
                     [
@@ -2853,14 +2860,16 @@ async def test_acp_relay_advertises_the_whole_tool_catalog(
                 )
             )
             create = advertised_by_name["sys_session_create"]
-            assert create["description"] == original_by_name["sys_session_create"]["description"]
-            assert create["inputSchema"] == original_by_name["sys_session_create"]["parameters"]
+            assert len(create["description"]) > 0
             placement_inputs = create["inputSchema"]["properties"]
             for name in ("host_id", "workspace"):
                 assert (
                     "required for placement='host'."
                     in placement_inputs[name]["description"].lower()
                 )
+            assert len(advertised_by_name["imagegen__generate_image"]["description"]) < len(
+                original_by_name["imagegen__generate_image"]["description"]
+            )
             # Trimming a retained non-core tool preserves validation keywords and non-default
             # JSON Schema dialects while shortening long $defs/definitions descriptions.
             trimmed_only = [
@@ -3038,11 +3047,11 @@ def test_agy_catalog_fitter_trims_params_before_tool_descriptions() -> None:
 
 
 @pytest.mark.asyncio
-async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
+async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real ToolManager + registry MCP catalog stays <= 52 KB with core docs intact."""
+    """Real ToolManager + registry MCP catalog stays <= 52 KB while keeping all required tools."""
     from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
     from omnigent.inner._acp_omnigent_mcp import (
         _AGY_MCP_CATALOG_BUDGET_BYTES,
@@ -3342,7 +3351,20 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         },
     ]
 
-    full_tools = [*builtin_tools, *registry_mcp_tools]
+    full_tools = [
+        *builtin_tools,
+        {
+            "name": "sys_advise_models",
+            "description": "Advise model choice for a delegated task.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "sys_standing_pass",
+            "description": "Manage standing approval passes.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+        *registry_mcp_tools,
+    ]
     fitted = _fit_agy_mcp_catalog(full_tools)
     fitted_bytes = len(
         json.dumps(
@@ -3354,7 +3376,7 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
 
     source_by_name = {tool["name"]: tool for tool in full_tools}
     fitted_by_name = {tool["name"]: tool for tool in fitted}
-    # Independent core expectation — never derived from the classifier under test.
+    # Independent required expectation — covers runtime core + server-instruction tools.
     expected_core = {
         "load_skill",
         "read_skill_file",
@@ -3388,6 +3410,15 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         "ui_open_file",
         "list_comments",
         "update_comment",
+        "sys_standing_approval",
+        "sys_standing_approval_read",
+        "sys_standing_pass",
+        "sys_approval_answer",
+        "sys_host_load",
+        "sys_list_models",
+        "sys_advise_models",
+        "sys_child_cap",
+        "sys_child_checkin",
         "browser_navigate",
         "browser_snapshot",
         "browser_click",
@@ -3395,26 +3426,27 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         "browser_screenshot",
     }
     assert expected_core <= set(source_by_name)
+    load_skill_desc = source_by_name["load_skill"]["description"]
+    assert fitted_by_name["load_skill"]["description"] == load_skill_desc
     for name in expected_core:
-        assert name in fitted_by_name, f"core tool dropped: {name}"
-        assert fitted_by_name[name]["description"] == source_by_name[name]["description"]
-        assert fitted_by_name[name]["parameters"] == source_by_name[name]["parameters"]
+        assert name in fitted_by_name, f"required tool dropped: {name}"
+        assert len(fitted_by_name[name]["description"]) >= min(
+            len(source_by_name[name]["description"]), 230
+        )
 
-    # Redundant, low-value, and colliding-prefix external MCP tools drop first.
+    # Lowest-value redundant groups drop first when full catalog overflows after trimming.
     for low_value in (
         "sys_os_read",
         "sys_os_shell",
-        "sys_scheduled_task_create",
         "sys_journal_read",
         "memory_search",
-        "sys_instruction_layers_read",
-        "sys_terminal__lookup",
+        "memory_write",
     ):
         assert low_value in source_by_name
         assert low_value not in fitted_by_name
 
-    # Child headless session: core + all user-installed registry MCP tools stay whole
-    # while lower-priority helpers trim and redundant/admin tools drop.
+    # Child headless session: required tool descriptions and parameter schemas stay intact
+    # while external MCP prose trims before required parameter descriptions.
     child_headless = [
         tool
         for tool in full_tools
@@ -3446,12 +3478,31 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         "sys_terminal_launch",
         "load_skill",
         "read_skill_file",
-        *sorted(registry_names),
+        "sys_standing_approval",
+        "sys_approval_answer",
+        "sys_host_load",
+        "sys_list_models",
+        "sys_child_cap",
+        "sys_child_checkin",
     ):
         assert child_by_name[name]["description"] == source_by_name[name]["description"]
-        assert child_by_name[name]["parameters"] == source_by_name[name]["parameters"]
+        assert set(child_by_name[name]["parameters"].get("properties", {})) == set(
+            source_by_name[name]["parameters"].get("properties", {})
+        )
+        assert child_by_name[name]["parameters"].get("required") == source_by_name[name][
+            "parameters"
+        ].get("required")
+    assert registry_names <= set(child_by_name)
+    assert len(child_by_name["imagegen__generate_image"]["description"]) < len(
+        source_by_name["imagegen__generate_image"]["description"]
+    )
     assert "sys_agent_list" in child_by_name
-    assert "sys_os_read" not in child_by_name
+    assert child_by_name["sys_os_read"]["description"] == ""
+    child_delivery_desc = child_by_name["sys_session_send"]["parameters"]["properties"][
+        "delivery"
+    ]["description"]
+    assert child_delivery_desc.startswith("Optional delivery mode. 'queue':")
+    assert len(child_delivery_desc) >= 100
 
     # Per-turn relay sync + bridge alias refresh stay consistent when tools drop or arrive.
     ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
@@ -3464,11 +3515,11 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
         turn1_names = {tool["name"] for tool in turn1}
         assert ex._mcp.advertised_tool_names == turn1_names
         assert "sys_session_send" in ex._bridge_tool_aliases
-        assert "sys_os_read" not in ex._bridge_tool_aliases
+        assert "sys_standing_approval" in ex._bridge_tool_aliases
         assert "browser_navigate" not in turn1_names
 
-        # Turn 2: viewer attaches and browser tools appear; sync_tools keeps browser basics
-        # whole and retains every registry MCP server tool ahead of mother-only helpers.
+        # Turn 2: viewer attaches and browser tools appear; sync_tools retains browser basics,
+        # all server-instruction-required tools, and external registry MCP tools.
         child_with_browser = [
             tool
             for tool in full_tools
@@ -3498,14 +3549,23 @@ async def test_agy_catalog_fitter_keeps_core_tools_whole_for_real_catalog(
             "browser_type",
             "browser_screenshot",
         ):
-            assert turn2_by_name[basic]["description"] == source_by_name[basic]["description"]
-            assert turn2_by_name[basic]["inputSchema"] == source_by_name[basic]["parameters"]
+            assert basic in turn2_by_name
+            assert len(turn2_by_name[basic]["description"]) >= min(
+                len(source_by_name[basic]["description"]), 230
+            )
             assert basic in ex._bridge_tool_aliases
         assert registry_names <= set(turn2_by_name)
-        assert "sys_child_cap" not in turn2_by_name
-        assert (
-            turn2_by_name["sys_terminal_launch"]["description"]
-            == source_by_name["sys_terminal_launch"]["description"]
+        assert {
+            "sys_standing_approval",
+            "sys_standing_approval_read",
+            "sys_approval_answer",
+            "sys_host_load",
+            "sys_list_models",
+            "sys_child_cap",
+            "sys_child_checkin",
+        } <= set(turn2_by_name)
+        assert len(turn2_by_name["sys_terminal_launch"]["description"]) >= min(
+            len(source_by_name["sys_terminal_launch"]["description"]), 230
         )
     finally:
         ex._mcp.close()
@@ -3582,6 +3642,60 @@ def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixt
         <= _AGY_MCP_CATALOG_BUDGET_BYTES
     )
     assert [tool["name"] for tool in desc_fitted] == ["load_skill", "browser_navigate"]
+    assert desc_fitted[1]["description"] == "Navigate to URL."
+
+    # Aggregate overflow over multiple individually valid core tools cuts lower core tools,
+    # logs every dropped required tool at WARNING, and restores surviving docs.
+    medium_core_schema = {
+        "type": "object",
+        "properties": {f"field_{i:03d}": {"type": "string"} for i in range(900)},
+    }
+    session_send_delivery = (
+        "Optional delivery mode. 'queue': run as the next turn. "
+        "'steer': inject into the running turn only; refused when idle or blocked."
+    )
+    aggregate_overflow = [
+        {
+            "name": "sys_session_send",
+            "description": "Send a message to a child or peer session. " * 12,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "delivery": {"type": "string", "description": session_send_delivery}
+                },
+            },
+        },
+        {
+            "name": "browser_click",
+            "description": "Click an element.",
+            "parameters": copy.deepcopy(medium_core_schema),
+        },
+        {
+            "name": "browser_screenshot",
+            "description": "Take a screenshot.",
+            "parameters": copy.deepcopy(medium_core_schema),
+        },
+        {
+            "name": "browser_type",
+            "description": "Type text.",
+            "parameters": copy.deepcopy(medium_core_schema),
+        },
+    ]
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        agg_fitted = _fit_agy_mcp_catalog(aggregate_overflow)
+    assert [tool["name"] for tool in agg_fitted] == ["sys_session_send", "browser_click"]
+    assert (
+        agg_fitted[0]["parameters"]["properties"]["delivery"]["description"]
+        == session_send_delivery
+    )
+    warning_messages = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert any(
+        "dropped 2 required tool(s)" in msg
+        and "browser_screenshot" in msg
+        and "browser_type" in msg
+        for msg in warning_messages
+    )
 
     # An individually-unfit >52 KB core tool is dropped before eviction touches smaller
     # usable tools, so browser_navigate survives with its original description.
@@ -3600,13 +3714,20 @@ def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixt
             "parameters": {"type": "object", "properties": {}},
         },
     ]
-    mixed_fitted = _fit_agy_mcp_catalog(mixed_unfit)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        mixed_fitted = _fit_agy_mcp_catalog(mixed_unfit)
     assert [tool["name"] for tool in mixed_fitted] == ["browser_navigate"]
     assert mixed_fitted[0]["description"] == "Navigate to URL."
+    assert any(
+        "dropped 1 required tool(s)" in record.message and "load_skill" in record.message
+        for record in caplog.records
+    )
 
     # A single tool whose schema alone exceeds 52 KB is dropped (never published over
     # budget) and logs a warning.
     single_huge = [mixed_unfit[0]]
+    caplog.clear()
     with caplog.at_level("WARNING"):
         single_fitted = _fit_agy_mcp_catalog(single_huge)
     assert single_fitted == []
@@ -3620,6 +3741,218 @@ def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixt
         <= _AGY_MCP_CATALOG_BUDGET_BYTES
     )
     assert any("dropped all 1 tool(s)" in record.message for record in caplog.records)
+    assert any(
+        "dropped 1 required tool(s)" in record.message and "load_skill" in record.message
+        for record in caplog.records
+    )
+
+
+def test_agy_catalog_fitter_keeps_server_required_tools_over_external_mcp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Headless live catalog keeps every server-required sys_* tool while trimming *__* first."""
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+    from omnigent.inner._acp_omnigent_mcp import (
+        _AGY_MCP_CATALOG_BUDGET_BYTES,
+        _fit_agy_mcp_catalog,
+    )
+    from omnigent.spec.types import SkillSpec, TerminalEnvSpec, ToolGroupsConfig
+    from omnigent.terminals.registry import TerminalRegistry
+
+    registry = TerminalRegistry()
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", lambda: registry)
+    skills = [
+        SkillSpec(name=f"example-skill-{index:02d}", description=f"Skill {index}", content="body")
+        for index in range(60)
+    ]
+    spec = AgentSpec(
+        spec_version=1,
+        spawn=True,
+        timers=True,
+        os_env=OSEnvSpec(),
+        terminals={"bash": TerminalEnvSpec(command="bash")},
+        tool_groups=ToolGroupsConfig(
+            browser=False,
+            scheduled_tasks=True,
+            journal=False,
+            memory=False,
+            user_inbox=False,
+            files=False,
+        ),
+    )
+    manager = ToolManager(
+        spec,
+        peer_messaging_enabled=True,
+        session_open_enabled=True,
+        os_env_schema_only=True,
+        skill_registry=skills,
+        terminal_access_requests_enabled=True,
+    )
+    try:
+        builtin_tools = [schema["function"] for schema in manager.get_tool_schemas()]
+    finally:
+        manager.shutdown()
+
+    external_mcp = [
+        {
+            "name": f"ext_{index // 5}__tool_{index % 5}",
+            "description": "External integration action with long boilerplate docs. " * 25,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    f"param_{p}": {"type": "string", "description": "Verbose arg " * 12}
+                    for p in range(4)
+                },
+                "required": ["param_0"],
+            },
+        }
+        for index in range(15)
+    ]
+
+    catalog = [*builtin_tools, *external_mcp]
+    fitted = _fit_agy_mcp_catalog(catalog)
+    fitted_bytes = len(
+        json.dumps(
+            {"tools": [_mcp_tool_schema_from_spec(tool) for tool in fitted]},
+            separators=(",", ":"),
+        )
+    )
+    assert fitted_bytes <= _AGY_MCP_CATALOG_BUDGET_BYTES
+    fitted_by_name = {tool["name"]: tool for tool in fitted}
+    expected_required = {
+        "load_skill",
+        "sys_session_send",
+        "sys_session_create",
+        "sys_standing_approval",
+        "sys_standing_approval_read",
+        "sys_approval_answer",
+        "sys_host_load",
+        "sys_list_models",
+        "sys_child_cap",
+        "sys_child_checkin",
+    }
+    assert expected_required <= set(fitted_by_name)
+    assert len(fitted_by_name["ext_0__tool_0"]["description"]) < len(
+        external_mcp[0]["description"]
+    )
+    assert "example-skill-59" in fitted_by_name["load_skill"]["description"]
+
+
+def test_agy_catalog_fitter_restores_survivors_and_deep_trims_external(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eviction restores survivor docs and deep external trim prevents avoidable drops."""
+    import copy
+
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+    from omnigent.inner._acp_omnigent_mcp import (
+        _AGY_MCP_CATALOG_BUDGET_BYTES,
+        _fit_agy_mcp_catalog,
+    )
+    from omnigent.spec.types import ToolGroupsConfig
+    from omnigent.terminals.registry import TerminalRegistry
+
+    registry = TerminalRegistry()
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", lambda: registry)
+    manager = ToolManager(
+        AgentSpec(
+            spec_version=1,
+            spawn=True,
+            timers=True,
+            os_env=OSEnvSpec(),
+            tool_groups=ToolGroupsConfig(
+                browser=False, journal=False, memory=False, user_inbox=False
+            ),
+        ),
+        peer_messaging_enabled=True,
+        os_env_schema_only=True,
+        skill_registry=[],
+    )
+    try:
+        builtins = [schema["function"] for schema in manager.get_tool_schemas()]
+    finally:
+        manager.shutdown()
+
+    send_orig = next(t for t in builtins if t["name"] == "sys_session_send")
+    delivery_orig = send_orig["parameters"]["properties"]["delivery"]["description"]
+
+    big_ext_schema = {
+        "type": "object",
+        "properties": {f"arg_{i:04d}": {"type": "string"} for i in range(1500)},
+    }
+    huge_externals = [
+        {
+            "name": f"huge__op_{idx}",
+            "description": "Huge external operation.",
+            "parameters": copy.deepcopy(big_ext_schema),
+        }
+        for idx in range(2)
+    ]
+    fitted = _fit_agy_mcp_catalog([*builtins, *huge_externals])
+    assert (
+        len(
+            json.dumps(
+                {"tools": [_mcp_tool_schema_from_spec(tool) for tool in fitted]},
+                separators=(",", ":"),
+            )
+        )
+        <= _AGY_MCP_CATALOG_BUDGET_BYTES
+    )
+    fitted_by_name = {tool["name"]: tool for tool in fitted}
+    assert "huge__op_0" not in fitted_by_name
+    assert "huge__op_1" not in fitted_by_name
+    # After huge external tools drop, sys_session_send recovers full delivery docs.
+    restored_delivery = fitted_by_name["sys_session_send"]["parameters"]["properties"]["delivery"][
+        "description"
+    ]
+    assert restored_delivery == delivery_orig
+
+    # Under tighter survivor headroom, surviving external prose deep-trims below 120 chars
+    # before required parameter descriptions lose steer guidance.
+    full_manager = ToolManager(
+        AgentSpec(spec_version=1, spawn=True, timers=True, os_env=OSEnvSpec()),
+        peer_messaging_enabled=True,
+        os_env_schema_only=True,
+        skill_registry=[],
+    )
+    try:
+        full_builtins = [schema["function"] for schema in full_manager.get_tool_schemas()]
+    finally:
+        full_manager.shutdown()
+    keep_ext = [{"name": f"keep_ext__op_{i}", "description": "k" * 115} for i in range(2)]
+    tight_fitted = {
+        tool["name"]: tool
+        for tool in _fit_agy_mcp_catalog([*full_builtins, *keep_ext, *huge_externals])
+    }
+    assert len(tight_fitted["keep_ext__op_0"]["description"]) < 115
+    assert (
+        "'steer':"
+        in tight_fitted["sys_session_send"]["parameters"]["properties"]["delivery"]["description"]
+    )
+
+    # Deeper external trim below 120 chars fits without evicting sys_os_read.
+    empty_base = len(
+        json.dumps(
+            {
+                "tools": [
+                    _mcp_tool_schema_from_spec({"name": "load_skill", "description": ""}),
+                    _mcp_tool_schema_from_spec({"name": "ext__op", "description": ""}),
+                    _mcp_tool_schema_from_spec({"name": "sys_os_read", "description": ""}),
+                ]
+            },
+            separators=(",", ":"),
+        )
+    )
+    load_skill_tool = {
+        "name": "load_skill",
+        "description": "x" * (_AGY_MCP_CATALOG_BUDGET_BYTES - empty_base - 60),
+    }
+    ext_tool = {"name": "ext__op", "description": "y" * 200}
+    os_read_tool = {"name": "sys_os_read", "description": "z" * 100}
+    deep_trimmed = _fit_agy_mcp_catalog([load_skill_tool, ext_tool, os_read_tool])
+    assert [tool["name"] for tool in deep_trimmed] == ["load_skill", "ext__op", "sys_os_read"]
+    assert len(deep_trimmed[1]["description"]) == 60
+    assert len(deep_trimmed[2]["description"]) == 0
 
 
 @pytest.mark.asyncio

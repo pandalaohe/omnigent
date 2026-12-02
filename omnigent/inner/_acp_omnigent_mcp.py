@@ -55,6 +55,10 @@ _LIST_BOUNDARY_TOOL_DESCRIPTIONS = frozenset({"load_skill"})
 # Trim verbose non-required parameter prose down to this floor before shortening
 # tool-level descriptions and required-input clauses within a tier.
 _LOW_PRIORITY_PARAM_FLOOR = 48
+# Soft floors preserve concise descriptions on external MCP tools and required
+# sys_* tools before dropping non-core tiers under the 52 KB budget.
+_EXTERNAL_DESCRIPTION_FLOOR = 120
+_REQUIRED_DESCRIPTION_FLOOR = 240
 
 
 class _CatalogTier(NamedTuple):
@@ -66,11 +70,8 @@ class _CatalogTier(NamedTuple):
 # Each entry lists exact tool names or ``prefix*`` globs; ``"*__*"`` marks the
 # non-core tier for external namespaced MCP servers (``service__tool``) and
 # ``"*"`` marks the default tier for other unlisted tools.
-# Operational ``sys_session_*`` tools are core; opt-in ``sys_session_open`` /
-# ``sys_session_share`` and settings/diagnostic ``sys_session_*`` tools sit
-# lower so core sessions + terminals + skills + browser basics fit within 52 KB.
-# Non-core tiers are trimmed and, if still over budget, dropped from the bottom
-# up before any core tier's descriptions or parameter docs are cut.
+# Tools required by Omnigent server instructions and runtime notices stay in
+# ``core=True`` tiers so external MCP prose trims before any required tool drops.
 _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     _CatalogTier(("load_skill", "read_skill_file"), core=True),
     _CatalogTier(
@@ -115,6 +116,20 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     ),
     _CatalogTier(
         (
+            "sys_standing_approval",
+            "sys_standing_approval_read",
+            "sys_standing_pass",
+            "sys_approval_answer",
+            "sys_host_load",
+            "sys_list_models",
+            "sys_advise_models",
+            "sys_child_cap",
+            "sys_child_checkin",
+        ),
+        core=True,
+    ),
+    _CatalogTier(
+        (
             "browser_navigate",
             "browser_snapshot",
             "browser_click",
@@ -124,20 +139,8 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         core=True,
     ),
     _CatalogTier(("sys_session_open", "sys_session_share")),
+    _CatalogTier(("sys_agent_list", "sys_agent_get", "sys_agent_download")),
     _CatalogTier(("*__*",)),
-    _CatalogTier(
-        (
-            "sys_agent_list",
-            "sys_list_models",
-            "sys_advise_models",
-            "sys_host_load",
-            "sys_approval_answer",
-            "sys_child_cap",
-            "sys_child_checkin",
-            "sys_agent_get",
-            "sys_agent_download",
-        )
-    ),
     _CatalogTier(("*",)),
     _CatalogTier(("sys_flow_*",)),
     _CatalogTier(("browser_*",)),
@@ -157,7 +160,6 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         (
             "sys_add_policy",
             "sys_policy_registry",
-            "sys_standing_*",
             "sys_quota_floor",
             "sys_host_restart",
             "sys_instruction_layer*",
@@ -331,14 +333,21 @@ def _classify_agy_tool(name: object) -> tuple[int, int]:
     return (_DEFAULT_AGY_TIER_INDEX, 0)
 
 
-def _trim_tier_descriptions(tier_tools: list[_JsonObject], current_size: int) -> int:
-    """Trim one priority tier's parameter and tool descriptions down toward the budget."""
+def _partition_description_entries(
+    tier_tools: list[_JsonObject],
+) -> tuple[
+    list[tuple[_JsonObject, str]],
+    list[tuple[_JsonObject, str]],
+    list[tuple[_JsonObject, str]],
+]:
+    """Split tool/schema description nodes into low params, regular docs, and list-boundary."""
     low_params: list[tuple[_JsonObject, str]] = []
     regular: list[tuple[_JsonObject, str]] = []
     list_boundary: list[tuple[_JsonObject, str]] = []
     for tool in tier_tools:
-        if isinstance(tool.get("description"), str):
-            entry = (tool, _required_condition_first(tool["description"]))
+        desc = tool.get("description")
+        if isinstance(desc, str):
+            entry = (tool, _required_condition_first(desc))
             if tool.get("name") in _LIST_BOUNDARY_TOOL_DESCRIPTIONS:
                 list_boundary.append(entry)
             else:
@@ -349,10 +358,126 @@ def _trim_tier_descriptions(tier_tools: list[_JsonObject], current_size: int) ->
                 regular.append((node, text))
             else:
                 low_params.append((node, text))
+    return low_params, regular, list_boundary
 
-    size = _trim_descriptions_to_budget(low_params, current_size, floor=_LOW_PRIORITY_PARAM_FLOOR)
-    size = _trim_descriptions_to_budget(regular + low_params, size, floor=0)
-    return _trim_descriptions_to_budget(list_boundary, size, floor=0, list_boundary=True)
+
+def _trim_tier_descriptions(
+    tier_tools: list[_JsonObject],
+    current_size: int,
+    *,
+    regular_floor: int = 0,
+    param_floor: int = _LOW_PRIORITY_PARAM_FLOOR,
+    include_list_boundary: bool = True,
+) -> int:
+    """Trim one priority tier's parameter and tool descriptions down toward the budget."""
+    low_params, regular, list_boundary = _partition_description_entries(tier_tools)
+    size = _trim_descriptions_to_budget(low_params, current_size, floor=param_floor)
+    size = _trim_descriptions_to_budget(regular + low_params, size, floor=regular_floor)
+    if include_list_boundary:
+        size = _trim_descriptions_to_budget(
+            list_boundary, size, floor=regular_floor, list_boundary=True
+        )
+    return size
+
+
+def _fit_descriptions_for_retained(
+    compacted: list[_JsonObject],
+    ranked: list[tuple[int, int, int]],
+    dropped: set[int],
+    current_size: int,
+    *,
+    originals: list[_JsonObject] | None = None,
+    allow_deep_trim: bool = False,
+) -> int:
+    """Trim retained descriptions in priority order toward the 52 KB budget.
+
+    Soft passes trim external ``*__*`` prose, then non-required builtins, then
+    finish external ``*__*`` prose before trimming verbose required descriptions
+    or evicting tools.
+    """
+    ext_tools = [
+        compacted[idx]
+        for idx, t_idx, _ in ranked
+        if t_idx == _REGISTRY_MCP_TIER_INDEX and idx not in dropped
+    ]
+    if ext_tools and current_size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        current_size = _trim_tier_descriptions(
+            ext_tools,
+            current_size,
+            regular_floor=_EXTERNAL_DESCRIPTION_FLOOR,
+            param_floor=_LOW_PRIORITY_PARAM_FLOOR,
+        )
+
+    for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+        if current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+            return current_size
+        if _AGY_TOOL_PRIORITY_TIERS[tier_index].core or tier_index == _REGISTRY_MCP_TIER_INDEX:
+            continue
+        tier_tools = [
+            compacted[idx]
+            for idx, t_idx, _ in ranked
+            if t_idx == tier_index and idx not in dropped
+        ]
+        if tier_tools:
+            current_size = _trim_tier_descriptions(
+                tier_tools, current_size, regular_floor=0, param_floor=0
+            )
+
+    # Finish trimming external *__* down to 0 before touching required docs or evicting tools.
+    if ext_tools and current_size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        current_size = _trim_tier_descriptions(
+            ext_tools, current_size, regular_floor=0, param_floor=0
+        )
+
+    if current_size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        # Equalize bloated parameter and tool prose across all required tools together
+        # so short required tool docs stay intact while verbose tools trim first.
+        required_tools = [
+            compacted[idx]
+            for idx, t_idx, _ in ranked
+            if _AGY_TOOL_PRIORITY_TIERS[t_idx].core and idx not in dropped
+        ]
+        if required_tools:
+            low_params, regular, _ = _partition_description_entries(required_tools)
+            current_size = _trim_descriptions_to_budget(
+                low_params, current_size, floor=_LOW_PRIORITY_PARAM_FLOOR
+            )
+            current_size = _trim_descriptions_to_budget(
+                regular + low_params, current_size, floor=_REQUIRED_DESCRIPTION_FLOOR
+            )
+
+    if not allow_deep_trim or current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+        return current_size
+
+    for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+        if current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+            break
+        if not _AGY_TOOL_PRIORITY_TIERS[tier_index].core:
+            continue
+        tier_tools = [
+            compacted[idx]
+            for idx, t_idx, _ in ranked
+            if t_idx == tier_index and idx not in dropped
+        ]
+        if tier_tools:
+            current_size = _trim_tier_descriptions(tier_tools, current_size, param_floor=0)
+
+    # Restore short required descriptions if comma-boundary trimming left spare bytes.
+    if originals is not None and current_size < _AGY_MCP_CATALOG_BUDGET_BYTES:
+        from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+
+        for idx, t_idx, _ in sorted(ranked, key=lambda item: (item[1], item[0])):
+            if idx in dropped or not _AGY_TOOL_PRIORITY_TIERS[t_idx].core:
+                continue
+            if compacted[idx] == originals[idx]:
+                continue
+            old_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
+            candidate = copy.deepcopy(originals[idx])
+            new_bytes = _json_size(_mcp_tool_schema_from_spec(candidate))
+            if current_size + (new_bytes - old_bytes) <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+                compacted[idx] = candidate
+                current_size += new_bytes - old_bytes
+    return current_size
 
 
 def _compact_tier(
@@ -432,7 +557,7 @@ def _drop_individually_unfit(
 
 
 def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
-    """Fit the advertisement to agy's budget, keeping core tool docs whole."""
+    """Fit the advertisement to agy's budget, preserving required sys_* tools."""
     from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
 
     size = _json_size({"tools": [_mcp_tool_schema_from_spec(tool) for tool in tools]})
@@ -453,8 +578,10 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
         remaining=remaining,
     )
 
-    # Walk non-core tiers lowest-priority first: trim descriptions, then drop
-    # tools from that tier (restoring survivor docs) before touching higher tiers.
+    # Next trim external MCP, non-required, and verbose required prose before evicting tools.
+    size = _fit_descriptions_for_retained(compacted, ranked, dropped, size, originals=tools)
+
+    # If still over budget, drop non-core tiers lowest-priority first.
     for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
         if _AGY_TOOL_PRIORITY_TIERS[tier_index].core or size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
             continue
@@ -473,30 +600,11 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
             remaining=remaining,
         )
 
-    # Fallback only when core tools alone still exceed the budget: try trimming
-    # all core tiers (lowest core tier first, load_skill last) before evicting
-    # any core tool; if eviction is still needed, restore surviving core docs
-    # and refit only the survivors.
+    # Core overflow: deep-trim required tiers, then drop lowest required tiers back-to-front.
     if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
-        core_originals = {
-            idx: copy.deepcopy(compacted[idx])
-            for idx, t_idx, _ in ranked
-            if _AGY_TOOL_PRIORITY_TIERS[t_idx].core and idx not in dropped
-        }
-        for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
-            if (
-                not _AGY_TOOL_PRIORITY_TIERS[tier_index].core
-                or size <= _AGY_MCP_CATALOG_BUDGET_BYTES
-            ):
-                continue
-            tier_tools = [
-                compacted[idx]
-                for idx, t_idx, _ in ranked
-                if t_idx == tier_index and idx not in dropped
-            ]
-            if tier_tools:
-                size = _trim_tier_descriptions(tier_tools, size)
-
+        size = _fit_descriptions_for_retained(
+            compacted, ranked, dropped, size, originals=tools, allow_deep_trim=True
+        )
         if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
             core_drop_order = sorted(
                 (
@@ -514,28 +622,20 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
                 size -= tool_bytes + (1 if remaining > 1 else 0)
                 remaining -= 1
 
-            # Restore surviving core tools' original descriptions and refit if needed.
-            for idx, original in core_originals.items():
-                if idx in dropped:
-                    continue
-                old_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
-                compacted[idx] = original
-                new_bytes = _json_size(_mcp_tool_schema_from_spec(compacted[idx]))
-                size += new_bytes - old_bytes
+    # Whenever eviction freed space, restore original descriptions on all survivors
+    # and refit only the surviving set so required tools get first use of freed bytes.
+    if dropped:
+        retained_indices = [idx for idx in range(len(tools)) if idx not in dropped]
+        if retained_indices:
+            for idx in retained_indices:
+                compacted[idx] = copy.deepcopy(tools[idx])
+            size = _json_size(
+                {"tools": [_mcp_tool_schema_from_spec(compacted[idx]) for idx in retained_indices]}
+            )
             if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
-                for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
-                    if (
-                        not _AGY_TOOL_PRIORITY_TIERS[tier_index].core
-                        or size <= _AGY_MCP_CATALOG_BUDGET_BYTES
-                    ):
-                        continue
-                    tier_tools = [
-                        compacted[idx]
-                        for idx, t_idx, _ in ranked
-                        if t_idx == tier_index and idx not in dropped
-                    ]
-                    if tier_tools:
-                        size = _trim_tier_descriptions(tier_tools, size)
+                size = _fit_descriptions_for_retained(
+                    compacted, ranked, dropped, size, originals=tools, allow_deep_trim=True
+                )
 
     kept_indexed = [(idx, tool) for idx, tool in enumerate(compacted) if idx not in dropped]
     kept = [tool for _, tool in kept_indexed]
@@ -551,6 +651,18 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
             ", ".join(trimmed_names) if trimmed_names else "none",
             len(dropped_names),
             ", ".join(dropped_names) if dropped_names else "none",
+        )
+    dropped_required_names = [
+        str(tools[idx].get("name", ""))
+        for idx, t_idx, _ in ranked
+        if idx in dropped and _AGY_TOOL_PRIORITY_TIERS[t_idx].core
+    ]
+    if dropped_required_names:
+        logger.warning(
+            "agy MCP catalog dropped %d required tool(s) over budget (%d bytes): %s",
+            len(dropped_required_names),
+            _AGY_MCP_CATALOG_BUDGET_BYTES,
+            ", ".join(dropped_required_names),
         )
     if not kept and tools:
         logger.warning(
