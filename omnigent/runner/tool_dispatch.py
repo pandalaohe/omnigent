@@ -7720,7 +7720,7 @@ def _bundle_local_agent_source(root: Path, source: Path) -> bytes:
             "Safe directory traversal is unavailable; using legacy local agent bundling "
             "(allow+log permission baseline)"
         )
-        return _bundle_local_agent_source_legacy(source)
+        return _bundle_local_agent_source_legacy(root, source)
     parts = source.relative_to(root).parts
     name = parts[-1] if parts else "."
     parent_fd = os.open(root, _BUNDLE_DIR_OPEN_FLAGS)
@@ -7796,20 +7796,68 @@ def _open_bundle_file(name: str, dir_fd: int) -> Iterator[tuple[BinaryIO, os.sta
         yield handle, opened
 
 
-def _bundle_local_agent_source_legacy(source: Path) -> bytes:
-    """Retain the pre-#15462 bundler where descriptor traversal is unavailable."""
-    from omnigent.spec import materialize_bundle
+def _path_is_link_or_junction(path: Path) -> bool:
+    """Whether *path* is a link, junction, or another Windows reparse point."""
+    if os.path.islink(path) or path.is_junction():
+        return True
+    attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_point and attributes & reparse_point)
 
-    if source.is_file() and source.suffix.lower() not in {".yaml", ".yml"}:
-        return source.read_bytes()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        bundle_dir = materialize_bundle(source, Path(tmpdir) / "bundle")
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for file_path in sorted(bundle_dir.rglob("*")):
-                if file_path.is_file():
-                    tf.add(str(file_path), arcname=str(file_path.relative_to(bundle_dir)))
-        return buf.getvalue()
+
+def _checked_legacy_entry(workspace: Path, path: Path) -> Path:
+    """Resolve one legacy-fallback entry after proving link and workspace safety."""
+    if _path_is_link_or_junction(path):
+        raise OSError(f"local agent config contains a symlink or junction: {path}")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(workspace):
+        raise OSError(f"local agent config escapes the workspace: {path}")
+    # An entry can be replaced after these checks and before the subsequent open.
+    # That residual race is accepted: the agent errs but is not hostile.
+    return resolved
+
+
+def _add_legacy_bundle_file(tf: tarfile.TarFile, source: Path, arcname: str) -> None:
+    """Add one already-checked regular file to the legacy fallback tarball."""
+    opened = source.stat()
+    member = tarfile.TarInfo(arcname)
+    member.size = opened.st_size
+    member.mtime = int(opened.st_mtime)
+    member.mode = stat.S_IMODE(opened.st_mode)
+    with source.open("rb") as handle:
+        tf.addfile(member, handle)
+
+
+def _add_legacy_bundle_tree(
+    tf: tarfile.TarFile, workspace: Path, source: Path, arc_root: str = ""
+) -> None:
+    """Walk a bundle tree without following links or copying through them."""
+    for entry in sorted(source.iterdir(), key=lambda item: item.name):
+        checked = _checked_legacy_entry(workspace, entry)
+        arcname = f"{arc_root}/{entry.name}" if arc_root else entry.name
+        if checked.is_dir():
+            _add_legacy_bundle_tree(tf, workspace, entry, arcname)
+        elif checked.is_file():
+            _add_legacy_bundle_file(tf, checked, arcname)
+        else:
+            raise OSError(f"agent config contains an unsupported file type: {arcname}")
+
+
+def _bundle_local_agent_source_legacy(root: Path, source: Path) -> bytes:
+    """Bundle with explicit containment where descriptor traversal is unavailable."""
+    workspace = root.resolve(strict=True)
+    checked_source = _checked_legacy_entry(workspace, source)
+    if checked_source.is_file() and source.suffix.lower() not in {".yaml", ".yml"}:
+        return checked_source.read_bytes()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        if checked_source.is_dir():
+            _add_legacy_bundle_tree(tf, workspace, source)
+        elif checked_source.is_file():
+            _add_legacy_bundle_file(tf, checked_source, source.name)
+        else:
+            raise OSError(f"agent config contains an unsupported file type: {source}")
+    return buf.getvalue()
 
 
 async def _bundle_model_override_unsupported(server_client: httpx.AsyncClient) -> str | None:
@@ -11673,15 +11721,24 @@ def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
 
 
 def _scan_local_agent_configs_legacy(configs_dir: Path) -> list[_JsonObject]:
-    """Retain pre-#15462 discovery where descriptor traversal is unavailable."""
+    """Discover configs with explicit containment where descriptors are unavailable."""
     import yaml
 
+    workspace = configs_dir.parent.parent.resolve()
+    try:
+        for component in (configs_dir.parent, configs_dir):
+            _checked_legacy_entry(workspace, component)
+    except OSError:
+        return []
     if not configs_dir.is_dir():
         return []
     entries: list[_JsonObject] = []
     for path in sorted(configs_dir.glob("*.yaml")):
         try:
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            checked = _checked_legacy_entry(workspace, path)
+            if not checked.is_file():
+                continue
+            loaded = yaml.safe_load(checked.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError):
             continue
         if not isinstance(loaded, dict):

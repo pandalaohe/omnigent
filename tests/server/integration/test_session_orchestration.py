@@ -1840,6 +1840,8 @@ async def test_a_session_an_agent_starts_in_auto_schedules_without_asking(
 
     The default-allow baseline treats person- and agent-started automatic sessions alike.
     """
+    import asyncio
+
     from omnigent.server.routes.sessions import routes_core
     from tests.server.helpers import policy_tool_call_request
 
@@ -1864,9 +1866,12 @@ async def test_a_session_an_agent_starts_in_auto_schedules_without_asking(
     created = SqlAlchemyConversationStore(db_uri).get_conversation(created_id)
     assert created.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
     task = {"name": "triage", "prompt": "Review every issue.", "permission_mode": None}
-    response = await auth_client.post(
-        f"/v1/sessions/{created_id}/policies/evaluate",
-        json=policy_tool_call_request("sys_scheduled_task_create", task),
+    response = await asyncio.wait_for(
+        auth_client.post(
+            f"/v1/sessions/{created_id}/policies/evaluate",
+            json=policy_tool_call_request("sys_scheduled_task_create", task),
+        ),
+        timeout=5,
     )
 
     assert response.status_code == 200, response.text

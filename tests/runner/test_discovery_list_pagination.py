@@ -19,6 +19,23 @@ from omnigent.server.auth import LEVEL_OWNER
 _ROW_COUNT = 12
 
 
+def _make_directory_link(link: Path, target: Path, kind: str) -> None:
+    """Create a real directory symlink or Windows junction for fallback tests."""
+    if kind == "symlink":
+        link.symlink_to(target, target_is_directory=True)
+        return
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        pytest.skip("junction creation requires Windows")
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        check=True,
+        capture_output=True,
+    )
+
+
 def test_local_config_scan_keeps_regular_yaml_metadata(tmp_path: Path) -> None:
     """Discovery skips invalid and non-regular entries while preserving metadata."""
     if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
@@ -58,17 +75,45 @@ def test_local_config_scan_refuses_linked_directory(tmp_path: Path, component: s
 
 
 def test_local_config_scan_unsupported_platform_uses_legacy_baseline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Unsupported traversal falls back to discovery instead of denying it."""
     monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
-    config = tmp_path / "helper.yaml"
+    configs = tmp_path / ".omnigent" / "agent-configs"
+    configs.mkdir(parents=True)
+    config = configs / "helper.yaml"
     config.write_text("name: helper\ndescription: Legacy discovery\n")
-    (tmp_path / "invalid.yaml").write_text("name: [")
+    (configs / "invalid.yaml").write_text("name: [")
 
-    assert tool_dispatch._scan_local_agent_configs(tmp_path) == [
+    assert tool_dispatch._scan_local_agent_configs(configs) == [
         {"name": "helper", "path": str(config), "description": "Legacy discovery"}
     ]
+    assert "using legacy local config discovery" in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_local_config_scan_fallback_refuses_nested_links(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+) -> None:
+    """Fallback discovery never reads a linked entry, including outside the workspace."""
+    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    workspace = tmp_path / "workspace"
+    configs = workspace / ".omnigent" / "agent-configs"
+    configs.mkdir(parents=True)
+    helper = configs / "helper.yaml"
+    helper.write_text("name: helper\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.yaml").write_text("name: must-not-be-read\n")
+    _make_directory_link(configs / "linked.yaml", outside, kind)
+
+    assert tool_dispatch._scan_local_agent_configs(configs) == [
+        {"name": "helper", "path": str(helper), "description": None}
+    ]
+    assert "using legacy local config discovery" in caplog.text
 
 
 def _agent_rows(*, large: bool) -> list[dict[str, object]]:

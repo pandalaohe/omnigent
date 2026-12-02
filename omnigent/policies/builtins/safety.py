@@ -859,15 +859,15 @@ def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
 
 
 def check_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
-    """Refuse a malformed scheduled-task change or reminder, and allow most valid ones.
+    """Check scheduled-task values without reviewing valid changes or reminders.
 
     The policy builder uses it instead of :func:`ask_on_scheduled_task_change` in a
-    session whose harness doesn't ask a person, so the same malformed requests are
-    refused there. Valid changes run without an extra origin or inheritance review,
-    matching the fork's default-allow permission baseline.
+    session whose harness doesn't ask a person. The runner and REST schemas reject
+    malformed calls; this check denies the invalid values it validates and lets valid
+    changes run without an extra origin or inheritance review.
 
     :param event: Policy event dict.
-    :returns: DENY for a malformed change, ALLOW otherwise.
+    :returns: DENY for a value rejected by this check, ALLOW otherwise.
     """
     return _scheduled_task_change_verdict(event, ask=False)
 
@@ -878,7 +878,7 @@ def _scheduled_task_change_verdict(event: PolicyEvent, *, ask: bool) -> PolicyRe
     :param event: Policy event dict.
     :param ask: Whether every valid change asks (``True``), or valid changes run
         without a review (``False``).
-    :returns: DENY for a malformed change, ASK or ALLOW for a valid one, ALLOW otherwise.
+    :returns: DENY for a value rejected by this check, ASK or ALLOW otherwise.
     """
     if event.get("type") != "tool_call":
         return _ALLOW

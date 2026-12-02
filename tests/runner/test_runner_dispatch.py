@@ -10670,22 +10670,76 @@ def test_local_agent_bundle_keeps_link_members(tmp_path: Path) -> None:
         validate_agent_bundle(payload)
 
 
+@pytest.mark.parametrize("source_kind", ["yaml", "directory", "archive"])
 def test_local_agent_bundle_unsupported_platform_uses_legacy_baseline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    source_kind: str,
 ) -> None:
-    """Unsupported traversal falls back to bundling instead of denying it."""
+    """Unsupported traversal bundles every supported source shape with a warning."""
     from omnigent.runner import tool_dispatch
     from omnigent.server.bundles import validate_agent_bundle
+    from tests._helpers.session import bundle_files
 
     monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    config = b"name: helper\nprompt: do helpful things\nexecutor:\n  harness: claude-sdk\n"
     source = tmp_path / "helper.yaml"
-    source.write_text(
-        "name: helper\nprompt: do helpful things\nexecutor:\n  harness: claude-sdk\n"
-    )
+    if source_kind == "directory":
+        source = tmp_path / "bundle"
+        source.mkdir()
+        (source / "helper.yaml").write_bytes(config)
+    elif source_kind == "archive":
+        source = tmp_path / "bundle.tar.gz"
+        source.write_bytes(bundle_files({"helper.yaml": config}))
+    else:
+        source.write_bytes(config)
 
     payload = tool_dispatch._bundle_local_agent_source(tmp_path, source)
 
     assert validate_agent_bundle(payload).name == "helper"
+    if source_kind == "archive":
+        assert payload == source.read_bytes()
+    assert "using legacy local agent bundling" in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_local_agent_bundle_fallback_refuses_nested_links(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+) -> None:
+    """Fallback bundling refuses a nested link before reading its target."""
+    import os
+    import subprocess
+
+    from omnigent.runner import tool_dispatch
+
+    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    workspace = tmp_path / "workspace"
+    source = workspace / "bundle"
+    nested = source / "nested"
+    nested.mkdir(parents=True)
+    (source / "helper.yaml").write_text("name: helper\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("must-not-be-read")
+    link = nested / "linked"
+    if kind == "symlink":
+        link.symlink_to(outside, target_is_directory=True)
+    else:
+        if os.name != "nt":
+            pytest.skip("junction creation requires Windows")
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+            check=True,
+            capture_output=True,
+        )
+
+    with pytest.raises(OSError, match="symlink or junction"):
+        tool_dispatch._bundle_local_agent_source(workspace, source)
+    assert "using legacy local agent bundling" in caplog.text
 
 
 def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:

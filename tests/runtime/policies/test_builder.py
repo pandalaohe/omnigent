@@ -144,6 +144,16 @@ _PI = "pi-native"
 _SDK_PI = "pi"
 
 
+def _pi_labels(tier: str) -> dict[str, str]:
+    """A canonical tier and its well-formed ready state record."""
+    return {
+        "omnigent.pi.permission_tier": tier,
+        "omnigent.permission_tier.state": (
+            '{"revision":1,"status":"ready","transaction_id":null}'
+        ),
+    }
+
+
 def _required_policy_names(scheduled: str) -> list[str]:
     """The scheduled choice plus the fork's other mandatory approval guards."""
     return [
@@ -188,10 +198,10 @@ def _required_policy_names(scheduled: str) -> list[str]:
         # Only confirmed Pi auto/full tiers skip; asking tiers keep the review.
         (_PI, {}, [], True),
         (_SDK_PI, {}, [], True),
-        (_PI, {"omnigent.pi.permission_tier": "auto"}, [], False),
-        (_SDK_PI, {"omnigent.pi.permission_tier": "full"}, [], False),
-        (_PI, {"omnigent.pi.permission_tier": "plan"}, [], True),
-        (_SDK_PI, {"omnigent.pi.permission_tier": "accept-edits"}, [], True),
+        (_PI, _pi_labels("auto"), [], False),
+        (_SDK_PI, _pi_labels("full"), [], False),
+        (_PI, _pi_labels("plan"), [], True),
+        (_SDK_PI, _pi_labels("accept-edits"), [], True),
         # Session origin adds no anti-tamper review under the fork baseline.
         (
             _CLAUDE,
@@ -212,7 +222,7 @@ def _required_policy_names(scheduled: str) -> list[str]:
             _PI,
             {
                 CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef",
-                "omnigent.pi.permission_tier": "auto",
+                **_pi_labels("auto"),
             },
             [],
             False,

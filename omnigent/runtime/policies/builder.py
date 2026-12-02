@@ -179,8 +179,8 @@ def _required_approval_specs(
     The approval guards appended to *conversation*'s engine.
 
     Adding a policy always asks. A session whose harness doesn't ask a person, in a
-    mode that skips approval, in an automatic mode, or in Pi auto/full, gets the
-    scheduled-task check instead of the review, so malformed changes are still refused.
+    mode that skips approval, in an automatic mode, or in Pi auto/full with a valid
+    ready state record, gets the scheduled-task check instead of the review.
 
     :param conversation: The refreshed conversation row, or ``None`` when there is none.
     :param harness: The harness the session runs, e.g. ``"claude-native"``.

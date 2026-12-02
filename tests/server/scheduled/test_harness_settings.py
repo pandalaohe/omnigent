@@ -19,6 +19,7 @@ from omnigent.errors import OmnigentError
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.permission_tiers import ConfirmedPermissionState
 from omnigent.server.scheduled.harness_settings import (
     _scheduled_agent_executor,
     automation_session_launch_options,
@@ -725,10 +726,34 @@ def test_pi_scheduled_review_follows_the_confirmed_tier(
     harness: str, mode: str | None, expected: bool
 ) -> None:
     """Pi auto/full skip the review; asking or unconfirmed tiers keep it."""
-    labels = {} if mode is None else {"omnigent.pi.permission_tier": mode}
+    labels = {} if mode is None else ConfirmedPermissionState(mode, 1, "ready").labels(harness)
     session = SimpleNamespace(labels=labels, terminal_launch_args=None)
 
     assert session_skips_scheduled_task_review(session, harness) is expected
+
+
+@pytest.mark.parametrize("harness", ["pi", "pi-native"])
+@pytest.mark.parametrize(
+    ("tier", "state"),
+    [
+        ("automatic", '{"revision":1,"status":"ready","transaction_id":null}'),
+        ("auto", "not-json"),
+        ("auto", "[]"),
+        ("auto", '{"revision":0,"status":"ready","transaction_id":null}'),
+        ("auto", '{"revision":1,"status":"switching","transaction_id":"live-1"}'),
+        ("auto", None),
+    ],
+)
+def test_pi_scheduled_review_rejects_invalid_tier_or_state(
+    harness: str, tier: str, state: str | None
+) -> None:
+    """Display fallback and malformed state never authorize a scheduled-review skip."""
+    labels = {"omnigent.pi.permission_tier": tier}
+    if state is not None:
+        labels["omnigent.permission_tier.state"] = state
+    session = SimpleNamespace(labels=labels, terminal_launch_args=None)
+
+    assert session_skips_scheduled_task_review(session, harness) is False
 
 
 _CUSTOM_HANDLER_CONFIG = yaml.dump(

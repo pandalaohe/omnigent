@@ -290,14 +290,39 @@ def _inheritable_permission_mode(session: Conversation, harness: str) -> str | N
     return _launch_permission_mode(session, harness)
 
 
+def _confirmed_pi_tier_skips_scheduled_review(session: Conversation, harness: str) -> bool:
+    """Only an explicit auto/full tier with a well-formed ready record skips review."""
+    from omnigent.server.permission_tiers import PERMISSION_STATE_LABEL_KEY, tier_label_key
+
+    if session.labels.get(tier_label_key(harness)) not in {"auto", "full"}:
+        return False
+    raw = session.labels.get(PERMISSION_STATE_LABEL_KEY)
+    if not isinstance(raw, str):
+        return False
+    try:
+        state = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(state, dict):
+        return False
+    revision = state.get("revision")
+    return (
+        type(revision) is int
+        and revision >= 1
+        and state.get("status") == "ready"
+        and state.get("transaction_id") is None
+    )
+
+
 def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:
     """Whether *session* may change scheduled tasks without Omnigent's review.
 
     A session may when its harness doesn't ask a person either: in a mode that skips
     approval, in an automatic mode, where the harness's own reviewer decides (Claude
     Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or in a confirmed
-    Pi ``auto`` or ``full`` tier. Pi's user-chosen asking tiers keep the review. Session
-    origin adds no anti-tamper review under the fork's default-allow permission baseline.
+    Pi ``auto`` or ``full`` tier with a well-formed ready state record. Pi's user-chosen
+    asking tiers, invalid tiers, and missing or malformed state records keep the review.
+    Session origin adds no anti-tamper review under the fork's default-allow permission baseline.
     For other harnesses the mode comes from launch settings, which only the owner or
     runner set, or from a confirmed switch pinned by the native readback. A reported
     mode, which editors can write too, can only keep the review: one that keeps approval
@@ -311,7 +336,7 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     if harness is None:
         return False
     if harness in _PI_HARNESSES:
-        return session_permission_mode(session, harness) in {"auto", "full"}
+        return _confirmed_pi_tier_skips_scheduled_review(session, harness)
     mode = _launch_permission_mode(session, harness)
     if mode is None or session_permission_mode(session, harness) != mode:
         return False
