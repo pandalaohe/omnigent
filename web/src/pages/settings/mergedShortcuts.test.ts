@@ -36,9 +36,6 @@ const SHOWN_AVAILABILITY: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
-  sessionCollab: true,
-  usageBoard: true,
-  taskBoard: true,
 };
 
 const MAC_ENV: ShortcutEnvironment = {

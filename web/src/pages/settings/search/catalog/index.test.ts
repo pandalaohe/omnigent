@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { CUSTOM_AGENT_CREATE_ENTRY } from "./customAgents";
 import { SECTION_CATALOGS, SETTINGS_ENTRIES, settingsEntryById } from "./index";
-import { settingsEntryProblems, settingsRevealedByProblems } from "./types";
+import { settingsEntryProblems } from "./types";
 
 describe("Settings catalog", () => {
   it("indexes the custom agent create page so Settings search can find it", () => {
@@ -23,6 +23,5 @@ describe("Settings catalog", () => {
 
   it("passes the entry checks for every entry", () => {
     for (const entry of SETTINGS_ENTRIES) expect(settingsEntryProblems(entry)).toEqual([]);
-    expect(settingsRevealedByProblems(SETTINGS_ENTRIES)).toEqual([]);
   });
 });

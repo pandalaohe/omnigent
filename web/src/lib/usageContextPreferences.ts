@@ -570,7 +570,7 @@ export function usageContextLevelLabel(
 /** The composer ring's one entry: this session's model row in Settings, opened for editing. */
 export function usageContextSettingsHref(sourceKey: string): string {
   const query = new URLSearchParams({ ctx: sourceKey });
-  return `/settings/usage?${query.toString()}#context-usage`;
+  return `/settings/general?${query.toString()}#context-usage`;
 }
 
 export interface ResolvedUsageContext {

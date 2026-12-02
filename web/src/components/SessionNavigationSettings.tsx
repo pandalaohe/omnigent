@@ -8,8 +8,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { SettingRow } from "@/components/SettingsFields";
-import { SESSION_POLLING_ENTRY } from "@/pages/settings/search/catalog/general";
-import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 export function SessionNavigationSettings() {
   const preferences = useSessionNavigationPreferences();
@@ -41,14 +39,15 @@ export function SessionNavigationSettings() {
   };
 
   return (
-    <section className="space-y-4" data-testid="session-navigation-settings">
+    <section className="mt-3 space-y-3" data-testid="session-navigation-settings">
       <SettingRow
         label="Polling window"
+        indent={1}
         hint="Limits polling by recent session activity. Leave blank to include all sessions."
       >
         <Input
           id="session-polling-active-window"
-          {...settingsControlProps(SESSION_POLLING_ENTRY, "window")}
+          aria-label="Polling window"
           type="number"
           inputMode="numeric"
           min={1}
@@ -62,24 +61,23 @@ export function SessionNavigationSettings() {
         />
         <span className="text-sm text-muted-foreground">h</span>
       </SettingRow>
-      <div className="border-t border-border pt-4">
-        <SettingRow
-          label="Background and Goal sessions"
-          hint="Keep unread sessions with background work or a Goal in polling order. Sessions waiting for your answer still come first."
-        >
-          <Switch
-            {...settingsControlProps(SESSION_POLLING_ENTRY, "background")}
-            checked={preferences.deprioritizeBackgroundSessions}
-            onCheckedChange={(enabled) =>
-              writeSessionNavigationPreferences({
-                ...preferences,
-                deprioritizeBackgroundSessions: enabled,
-              })
-            }
-            className="shrink-0"
-          />
-        </SettingRow>
-      </div>
+      <SettingRow
+        label="Background and Goal sessions"
+        indent={1}
+        hint="Keep unread sessions with background work or a Goal in polling order. Sessions waiting for your answer still come first."
+      >
+        <Switch
+          aria-label="Deprioritize background and Goal sessions while polling"
+          checked={preferences.deprioritizeBackgroundSessions}
+          onCheckedChange={(enabled) =>
+            writeSessionNavigationPreferences({
+              ...preferences,
+              deprioritizeBackgroundSessions: enabled,
+            })
+          }
+          className="shrink-0"
+        />
+      </SettingRow>
     </section>
   );
 }

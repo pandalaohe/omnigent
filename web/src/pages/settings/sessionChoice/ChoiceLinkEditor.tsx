@@ -17,7 +17,7 @@ import type { ChoiceDrainTag } from "./choiceDrainLocks";
 import { guessMeter, type ChoiceAgent } from "./sessionChoiceEdits";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { splitModelId } from "@/lib/modelReference";
-import { LINK_PERMISSION_CHOICES, SESSION_CHOICE_ENTRY } from "../search/catalog/multiSession";
+import { LINK_PERMISSION_CHOICES, SESSION_CHOICE_ENTRY } from "../search/catalog/general";
 import { settingsControlProps } from "../search/settingsControl";
 
 export const CHOICE_SELECT =

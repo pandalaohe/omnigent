@@ -1109,15 +1109,7 @@ const ROW_HEIGHT = "min-h-11 md:min-h-8";
 const ROW_ACTION =
   "flex h-11 w-8 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-100 transition-opacity hover:text-foreground focus-visible:opacity-100 md:size-6 md:opacity-0 md:group-hover/label:opacity-100";
 
-function uniqueOf(items: readonly UsageContextListEntry[]): UsageContextListEntry[] {
-  return [...new Map(items.map((item) => [usageContextEntryKey(item), item])).values()];
-}
-
-export function ContextUsageSettings({
-  deferPersistence = false,
-}: {
-  deferPersistence?: boolean;
-} = {}) {
+export function ContextUsageSettings() {
   const mobile = useIsMobileViewport();
   const preferences = useUsageContextPreferences();
   const badges = useAgentBadgePreferences();
@@ -1145,15 +1137,6 @@ export function ContextUsageSettings({
   const focusEditorRef = useRef(false);
   const revealRowRef = useRef<string | null>(null);
 
-  const targetsContextLimits =
-    searchParams.has("ctx") ||
-    location.hash === "#context-usage" ||
-    location.hash.startsWith("#context-usage:");
-  const [engaged, setEngaged] = useState(() => !deferPersistence || targetsContextLimits);
-  useEffect(() => {
-    if (targetsContextLimits) setEngaged(true);
-  }, [targetsContextLimits]);
-
   const sessionRows = sessions.data
     ? rowsForAgentIds(registry.items, registry.legacyProducts, sessions.data)
     : null;
@@ -1176,10 +1159,7 @@ export function ContextUsageSettings({
   );
 
   // The list starts from built-in agents in use, once; after that only the user changes it.
-  // When mounted beside other boards on Usage & boards, wait until the user engages with
-  // Context limits or follows its link before persisting the initial seed or pruning stale rows.
   useEffect(() => {
-    if (!engaged) return;
     if (inUseKnown && !preferences.contextList) {
       seedUsageContextList(preferences, builtinInUse, (entry) => {
         const item = registryItemFor(registry.items, entry);
@@ -1187,7 +1167,7 @@ export function ContextUsageSettings({
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engaged, inUseKnown, preferences.contextList]);
+  }, [inUseKnown, preferences.contextList]);
 
   const groupHasSavedOverride = (entryGroupId: string) =>
     Object.keys(preferences.overrides).some((key) => {
@@ -1203,7 +1183,7 @@ export function ContextUsageSettings({
 
   // Prune saved rows that name a removed agent or an all-Auto custom agent.
   useEffect(() => {
-    if (!engaged || !registryReady || !preferences.contextList) return;
+    if (!registryReady || !preferences.contextList) return;
     const kept = preferences.contextList.entries.filter((entry) => {
       const item = registryItemFor(registry.items, entry);
       if (!item) return false;
@@ -1219,27 +1199,10 @@ export function ContextUsageSettings({
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engaged, registryReady, registry.items, preferences, sessionAddedGroups]);
-
-  const previewSeedEntries = useMemo<UsageContextListEntry[]>(
-    () =>
-      !preferences.contextList && inUseKnown
-        ? uniqueOf([
-            ...builtinInUse,
-            ...usageContextRecordedEntries(preferences).filter(
-              (entry) => registryItemFor(registry.items, entry)?.source === "builtin",
-            ),
-          ])
-        : [],
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [preferences, inUseKnown, sessions.data, registry.items],
-  );
+  }, [registryReady, registry.items, preferences, sessionAddedGroups]);
 
   const { groups, columns, rowById, entries } = useMemo(() => {
-    const baseEntries = preferences.contextList
-      ? usageContextRows(preferences)
-      : uniqueOf([...previewSeedEntries, ...usageContextRows(preferences)]);
-    const listed = baseEntries.filter((entry) => {
+    const listed = usageContextRows(preferences).filter((entry) => {
       if (!registryReady) return true;
       const item = registryItemFor(registry.items, entry);
       if (!item) return false;
@@ -1257,15 +1220,7 @@ export function ContextUsageSettings({
       rowById: new Map(rows.map((row) => [row.id, row])),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    registryReady,
-    registry.items,
-    preferences,
-    hosts,
-    liveHostId,
-    sessionAddedGroups,
-    previewSeedEntries,
-  ]);
+  }, [registryReady, registry.items, preferences, hosts, liveHostId, sessionAddedGroups]);
 
   const effectivePreferences = useMemo((): UsageContextPreferences => {
     if (groups.every((group) => group.agentNames.length <= 1)) return preferences;
@@ -1533,13 +1488,10 @@ export function ContextUsageSettings({
     setOpenEditor({ row: usageContextEntryKey(entry), col: ALL_COLUMN.id });
   };
   const setSeveralOpen = (next: boolean) => {
-    const list =
-      preferences.contextList ??
-      (inUseKnown ? { entries: previewSeedEntries, severalOpen: false } : null);
-    if (!list) return;
+    if (!preferences.contextList) return;
     writeUsageContextPreferences({
       ...preferences,
-      contextList: { ...list, severalOpen: next },
+      contextList: { ...preferences.contextList, severalOpen: next },
     });
     if (!next) setOpenGroups((current) => current.slice(-1));
   };
@@ -1781,6 +1733,9 @@ export function ContextUsageSettings({
   const listedKeys = new Set(entries.map(usageContextEntryKey));
   const listedGroups = new Set(groups.map((group) => group.id));
   const recorded = usageContextRecordedEntries(preferences);
+  const uniqueOf = (items: readonly UsageContextListEntry[]) => [
+    ...new Map(items.map((item) => [usageContextEntryKey(item), item])).values(),
+  ];
   const uniqueGroupsOf = (items: readonly UsageContextListEntry[]) => [
     ...new Map(items.map((item) => [groupIdOf(item, registry.items), item])).values(),
   ];
@@ -1979,12 +1934,7 @@ export function ContextUsageSettings({
   };
 
   return (
-    <div
-      className="grid gap-5"
-      onPointerDownCapture={() => setEngaged(true)}
-      onFocusCapture={() => setEngaged(true)}
-      onKeyDownCapture={() => setEngaged(true)}
-    >
+    <div className="grid gap-5">
       <div className="flex items-start justify-between gap-6">
         <div className="flex min-w-0 flex-col">
           <span className="text-ui font-medium">Usage limits</span>
@@ -2233,7 +2183,7 @@ export function ContextUsageSettings({
                 size="sm"
                 aria-label="Keep several open"
                 checked={severalOpen}
-                disabled={!preferences.contextList && !inUseKnown}
+                disabled={!preferences.contextList}
                 onCheckedChange={setSeveralOpen}
               />
             </label>

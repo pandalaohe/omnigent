@@ -85,7 +85,6 @@ function renderRoute(path = "/usage/board") {
             path="/usage/board/:accountId/settings"
             element={<UsageBoardRoute view="account_settings" />}
           />
-          <Route path="/settings/usage" element={<div>settings page</div>} />
           <Route path="/settings/general" element={<div>settings page</div>} />
         </Routes>
       </MemoryRouter>

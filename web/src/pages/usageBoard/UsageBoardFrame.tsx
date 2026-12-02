@@ -79,7 +79,7 @@ export function UsageBoardFrame({
               <Link
                 {...boardExitProps()}
                 className="inline-flex min-h-11 items-center px-2 text-xs underline"
-                to="/settings/usage#usage-settings"
+                to="/settings/general#usage-settings"
                 aria-label="Pricing settings"
               >
                 <SettingsIcon className="mr-1 size-3.5" aria-hidden="true" /> Pricing

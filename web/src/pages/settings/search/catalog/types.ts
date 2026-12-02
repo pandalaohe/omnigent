@@ -198,12 +198,6 @@ export interface SettingsAvailability {
   floatingPanes: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
-  /** The server turns on cross-session peer messaging. */
-  sessionCollab: boolean;
-  /** The deployment enables the Usage board module. */
-  usageBoard: boolean;
-  /** The deployment enables the Task board module. */
-  taskBoard: boolean;
 }
 
 export interface SettingsEntry {

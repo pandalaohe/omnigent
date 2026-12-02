@@ -100,7 +100,7 @@ export function UsageBoardSettings() {
       <p className="text-xs text-muted-foreground">{t("preferencesHelp")}</p>
       <Link
         {...boardExitProps()}
-        to="/settings/multi-session#session-choice"
+        to="/settings/general#session-choice"
         className="py-2 text-sm text-primary underline underline-offset-2"
       >
         Session choice settings

@@ -97,35 +97,7 @@ describe("settingsNavGroups", () => {
       icon: SettingsIcon,
     });
     const ids = general?.items.map((item) => item.id) ?? [];
-    expect(ids).toEqual([
-      "general",
-      "multi-session",
-      "alerts",
-      "usage",
-      "system",
-      "appearance",
-      "git",
-      "mobile-controls",
-      "shortcuts",
-      "import",
-    ]);
-    const withConnections = settingsNavGroups(false, false, false, false, true, true, true).find(
-      (group) => group.title === "General",
-    );
-    expect(withConnections?.items.map((item) => item.id)).toEqual([
-      "general",
-      "multi-session",
-      "alerts",
-      "usage",
-      "system",
-      "mcp",
-      "appearance",
-      "git",
-      "integrations",
-      "mobile-controls",
-      "shortcuts",
-      "import",
-    ]);
+    expect(ids).toEqual(["general", "system", "appearance", "git", "shortcuts", "import"]);
     expect(
       settingsNavGroups(false, false, false, false, false, true)
         .find((group) => group.title === "Customize")
@@ -133,16 +105,14 @@ describe("settingsNavGroups", () => {
     ).toEqual(["agents", "instructions"]);
   });
 
-  it("hides only Keyboard shortcuts on mobile while keeping Mobile controls reachable", () => {
+  it("keeps Keyboard shortcuts reachable on mobile for floating-assistant setup", () => {
     const items = settingsNavGroups(false, false, false, false, false, true).flatMap(
       (g) => g.items,
     );
     const shortcuts = items.find((i) => i.id === "shortcuts");
-    expect(shortcuts?.hideOnMobile).toBe(true);
-    expect(items.filter((item) => item.hideOnMobile).map((item) => item.id)).toEqual(["shortcuts"]);
-    expect(items.map((item) => item.id)).toEqual(
-      expect.arrayContaining(["mobile-controls", "shortcuts", "agents"]),
-    );
+    expect(shortcuts?.hideOnMobile).toBeFalsy();
+    expect(items.map((item) => item.id)).toEqual(expect.arrayContaining(["shortcuts", "agents"]));
+    for (const item of items) expect(item.hideOnMobile).toBeFalsy();
   });
 
   it("includes Account (leading) whenever a login session exists (accounts OR OIDC)", () => {
@@ -380,17 +350,9 @@ describe("SettingsSidebarBody", () => {
     expect(heading.nextElementSibling).toHaveClass("mt-1", "gap-px");
   });
 
-  it("hides Keyboard shortcuts on mobile and keeps Mobile controls and sibling items visible", () => {
+  it("keeps the Keyboard shortcuts nav item visible on mobile", () => {
     renderBody();
-    expect(screen.getByTestId("settings-nav-shortcuts").className).toContain("max-md:hidden");
-    expect(screen.getByTestId("settings-nav-mobile-controls").className).not.toContain(
-      "max-md:hidden",
-    );
-    expect(screen.getByTestId("settings-nav-multi-session").className).not.toContain(
-      "max-md:hidden",
-    );
-    expect(screen.getByTestId("settings-nav-alerts").className).not.toContain("max-md:hidden");
-    expect(screen.getByTestId("settings-nav-usage").className).not.toContain("max-md:hidden");
+    expect(screen.getByTestId("settings-nav-shortcuts").className).not.toContain("max-md:hidden");
     // Sibling items stay visible on every viewport.
     expect(screen.getByTestId("settings-nav-appearance").className).not.toContain("max-md:hidden");
     expect(screen.getByTestId("settings-nav-archived").className).not.toContain("max-md:hidden");
@@ -618,27 +580,15 @@ describe("useSettingsRoute", () => {
     });
     expect(routeHook("/settings/navigation")).toEqual({
       inSettings: true,
-      section: "general",
+      section: "shortcuts",
     });
     expect(routeHook("/settings/mobile-controls")).toEqual({
       inSettings: true,
-      section: "mobile-controls",
-    });
-    expect(routeHook("/settings/multi-session")).toEqual({
-      inSettings: true,
-      section: "multi-session",
-    });
-    expect(routeHook("/settings/alerts")).toEqual({
-      inSettings: true,
-      section: "alerts",
-    });
-    expect(routeHook("/settings/usage")).toEqual({
-      inSettings: true,
-      section: "usage",
+      section: "shortcuts",
     });
     expect(routeHook("/settings/context-usage")).toEqual({
       inSettings: true,
-      section: "usage",
+      section: "general",
     });
     expect(routeHook("/settings/global-instructions")).toEqual({
       inSettings: true,
@@ -668,17 +618,14 @@ describe("useSettingsRoute", () => {
   });
 
   it("maps removed section links to their new section and anchor", () => {
-    expect(routeHook("/settings/keep-warm")).toEqual({
-      inSettings: true,
-      section: "multi-session",
-    });
+    expect(routeHook("/settings/keep-warm")).toEqual({ inSettings: true, section: "general" });
     expect(routeHook("/settings/calling-defaults")).toEqual({
       inSettings: true,
       section: "agents",
     });
     expect(routeHook("/settings/agents")).toEqual({ inSettings: true, section: "agents" });
     expect(settingsLegacyDestination("/settings/keep-warm", false)).toBe(
-      "/settings/multi-session#keep-warm",
+      "/settings/general#keep-warm",
     );
     expect(settingsLegacyDestination("/ml/omnigent-embed/settings/calling-defaults", false)).toBe(
       "/ml/omnigent-embed/settings/agents#calling-defaults",
@@ -687,62 +634,11 @@ describe("useSettingsRoute", () => {
     expect(settingsLegacyDestination("/settings/runtime-resources", false)).toBe("/system");
     expect(settingsLegacyDestination("/settings/system-status", false)).toBe("/system?monitor=1");
     expect(settingsLegacyDestination("/settings/context-usage", false)).toBe(
-      "/settings/usage#context-usage",
+      "/settings/general#context-usage",
     );
-    expect(settingsLegacyDestination("/settings/navigation", false)).toBe(
-      "/settings/general#session-polling",
-    );
-    expect(settingsLegacyDestination("/settings/mobile-controls", false)).toBeNull();
     expect(settingsLegacyDestination("/settings/global-instructions", false)).toBe(
       "/settings/instructions",
     );
-  });
-
-  it("redirects legacy General hashes to Multi-session and Usage & boards", () => {
-    expect(settingsLegacyDestination("/settings/general", false, "#session-choice")).toBe(
-      "/settings/multi-session#session-choice",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#session-choice-limits")).toBe(
-      "/settings/multi-session#session-choice-limits",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#session-choice:addGroup")).toBe(
-      "/settings/multi-session#session-choice:addGroup",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#session-collab")).toBeNull();
-    expect(settingsLegacyDestination("/settings/general", true, "#session-collab")).toBe(
-      "/settings/multi-session#session-collab",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#parent-sessions")).toBe(
-      "/settings/multi-session#parent-sessions",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#child-sessions")).toBe(
-      "/settings/multi-session#child-sessions",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#child-idle")).toBe(
-      "/settings/multi-session#child-idle",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#keep-warm")).toBe(
-      "/settings/multi-session#keep-warm",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#context-usage")).toBe(
-      "/settings/usage#context-usage",
-    );
-    expect(
-      settingsLegacyDestination("/ml/omnigent-embed/settings/general", false, "#context-usage"),
-    ).toBe("/ml/omnigent-embed/settings/usage#context-usage");
-    expect(
-      settingsLegacyDestination("/settings/general", { usageBoard: false }, "#usage-settings"),
-    ).toBeNull();
-    expect(
-      settingsLegacyDestination("/settings/general", { usageBoard: true }, "#usage-settings"),
-    ).toBe("/settings/usage#usage-settings");
-    expect(
-      settingsLegacyDestination("/settings/general", { taskBoard: false }, "#task-board-settings"),
-    ).toBeNull();
-    expect(
-      settingsLegacyDestination("/settings/general", { taskBoard: true }, "#task-board-settings"),
-    ).toBe("/settings/usage#task-board-settings");
-    expect(settingsLegacyDestination("/settings/general", false, "#always-steer")).toBeNull();
   });
 
   it("redirects old lists and encoded details under an embed basename", () => {
@@ -772,10 +668,10 @@ describe("useSettingsRoute", () => {
     mocks.sessionCollabEnabled = true;
     expect(routeHook("/settings/session-collab")).toEqual({
       inSettings: true,
-      section: "multi-session",
+      section: "general",
     });
     expect(settingsLegacyDestination("/settings/session-collab", true)).toBe(
-      "/settings/multi-session#session-collab",
+      "/settings/general#session-collab",
     );
     expect(settingsLegacyDestination("/settings/session-collab", false)).toBeNull();
   });

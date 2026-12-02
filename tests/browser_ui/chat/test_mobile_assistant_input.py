@@ -292,7 +292,7 @@ def test_record_native_terminal_key_and_replay_its_chord(
     _, inputs = cli_bridge
     chat = chat_session_contract
     chat.contract.json("/v1/model-connections", {"connections": [], "can_manage": False})
-    page.goto(f"{chat.base_url}/settings/mobile-controls")
+    page.goto(f"{chat.base_url}/settings/shortcuts")
     page.get_by_role("tab", name="Native terminal").tap()
     panel = page.get_by_role("tabpanel", name="Native terminal")
     panel.get_by_role("button", name="Add key", exact=True).last.tap()
@@ -336,7 +336,7 @@ def test_record_native_terminal_key_and_replay_its_chord(
 
     poll_until(chord_arrived, timeout_s=5, interval_s=0.02)
 
-    page.goto(f"{chat.base_url}/settings/mobile-controls")
+    page.goto(f"{chat.base_url}/settings/shortcuts")
     page.get_by_role("tab", name="Native terminal").tap()
     page.get_by_role("button", name=re.compile(r"^Edit Build,")).tap()
     edit.get_by_role("button", name="Delete key", exact=True).tap()

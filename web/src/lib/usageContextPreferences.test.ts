@@ -942,7 +942,7 @@ describe("saved context levels", () => {
   it("builds the settings entry that carries the whole source", () => {
     const exact = usageContextSourceKey(source);
     const href = usageContextSettingsHref(exact);
-    expect(href.startsWith("/settings/usage?ctx=")).toBe(true);
+    expect(href.startsWith("/settings/general?ctx=")).toBe(true);
     expect(href.endsWith("#context-usage")).toBe(true);
     const query = href.slice(href.indexOf("?"), href.indexOf("#"));
     expect(usageContextSourceFromKey(new URLSearchParams(query).get("ctx") ?? "")).toEqual(source);

@@ -102,7 +102,11 @@ describe("KeyboardShortcutEditor", () => {
     expect(
       screen.getByRole("button", { name: "Record common shortcut for Poll sessions" }),
     ).toBeVisible();
-    expect(screen.queryByLabelText("Polling window")).toBeNull();
+    expect(
+      screen
+        .getByLabelText("Polling window")
+        .closest('[data-testid="shortcut-editor-row-pollSessions"]'),
+    ).not.toBeNull();
     expect(screen.queryByTestId("shortcut-editor-row-newSession")).toBeNull();
     expect(
       screen.queryByRole("switch", { name: "Scroll to the bottom when opening a session" }),

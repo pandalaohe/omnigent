@@ -10,15 +10,12 @@ import { type ReactNode, useEffect } from "react";
 import {
   ArchiveIcon,
   ArrowLeftIcon,
-  BellIcon,
   BlocksIcon,
   DownloadIcon,
   FileTextIcon,
-  GaugeIcon,
   GitBranchIcon,
   GlobeIcon,
   KeyboardIcon,
-  LayersIcon,
   MonitorIcon,
   PaletteIcon,
   PanelRightOpenIcon,
@@ -26,7 +23,6 @@ import {
   SettingsIcon,
   Share2Icon,
   ShieldCheckIcon,
-  SmartphoneIcon,
   TerminalIcon,
   UserCogIcon,
   UsersIcon,
@@ -50,10 +46,6 @@ export type SettingsSectionId =
   | "appearance"
   | "agents"
   | "general"
-  | "multi-session"
-  | "alerts"
-  | "usage"
-  | "mobile-controls"
   | "system"
   | "git"
   | "integrations"
@@ -77,10 +69,6 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "appearance",
   "agents",
   "general",
-  "multi-session",
-  "alerts",
-  "usage",
-  "mobile-controls",
   "system",
   "git",
   "integrations",
@@ -155,14 +143,10 @@ export function settingsNavGroups(
   };
   const general: SettingsNavItem[] = [
     { id: "general", label: "General", icon: SettingsIcon },
-    { id: "multi-session", label: "Multi-session", icon: LayersIcon },
-    { id: "alerts", label: "Alerts & approvals", icon: BellIcon },
-    { id: "usage", label: "Usage & boards", icon: GaugeIcon },
     { id: "system", label: interfaceText("settingsSystem"), icon: MonitorIcon },
     { id: "appearance", label: "Appearance", icon: PaletteIcon },
     { id: "git", label: "Git", icon: GitBranchIcon },
-    { id: "mobile-controls", label: "Mobile controls", icon: SmartphoneIcon },
-    { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
+    { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
   ];
   // Provider credentials and MCP accounts have separate settings pages.
@@ -174,11 +158,7 @@ export function settingsNavGroups(
     });
   }
   if (mcpEnabled) {
-    general.splice(general.findIndex((item) => item.id === "system") + 1, 0, {
-      id: "mcp",
-      label: "MCP",
-      icon: PlugIcon,
-    });
+    general.splice(2, 0, { id: "mcp", label: "MCP", icon: PlugIcon });
   }
   if (hasAuthSession) {
     // Account leads the group when present — it's the most-visited section
@@ -278,6 +258,11 @@ export function useSettingsRoute(): {
   ) {
     return { inSettings: true, section: legacySection.section };
   }
+  // Preserve old deep links after Navigation and Mobile controls moved into
+  // Keyboard shortcuts. They no longer appear as duplicate sidebar sections.
+  if (next === "navigation" || next === "mobile-controls") {
+    return { inSettings: true, section: "shortcuts" };
+  }
   // Members / Policies / Sharing are admin sections valid in ANY multi-user
   // mode (accounts AND OIDC). They're gated in the nav on `is_admin` and the
   // pages self-gate + the server 403s, so no accounts-mode carve-out here.
@@ -301,61 +286,16 @@ export function useSettingsRoute(): {
 
 const LEGACY_SETTINGS_SECTIONS: Record<string, { section: SettingsSectionId; anchor?: string }> = {
   "global-instructions": { section: "instructions" },
-  "keep-warm": { section: "multi-session", anchor: "keep-warm" },
+  "keep-warm": { section: "general", anchor: "keep-warm" },
   "calling-defaults": { section: "agents", anchor: "calling-defaults" },
-  "session-collab": { section: "multi-session", anchor: "session-collab" },
-  "context-usage": { section: "usage", anchor: "context-usage" },
-  navigation: { section: "general", anchor: "session-polling" },
-};
-
-export interface SettingsLegacyRedirectFlags {
-  sessionCollab?: boolean;
-  usageBoard?: boolean;
-  taskBoard?: boolean;
-}
-
-const LEGACY_GENERAL_HASHES: Record<
-  string,
-  {
-    section: SettingsSectionId;
-    anchor: string;
-    requiresCollab?: boolean;
-    requiresUsageBoard?: boolean;
-    requiresTaskBoard?: boolean;
-  }
-> = {
-  "session-choice": { section: "multi-session", anchor: "session-choice" },
-  "session-choice-limits": { section: "multi-session", anchor: "session-choice-limits" },
-  "session-collab": {
-    section: "multi-session",
-    anchor: "session-collab",
-    requiresCollab: true,
-  },
-  "parent-sessions": { section: "multi-session", anchor: "parent-sessions" },
-  "child-sessions": { section: "multi-session", anchor: "child-sessions" },
-  "child-idle": { section: "multi-session", anchor: "child-idle" },
-  "keep-warm": { section: "multi-session", anchor: "keep-warm" },
-  "context-usage": { section: "usage", anchor: "context-usage" },
-  "usage-settings": { section: "usage", anchor: "usage-settings", requiresUsageBoard: true },
-  "task-board-settings": {
-    section: "usage",
-    anchor: "task-board-settings",
-    requiresTaskBoard: true,
-  },
+  "session-collab": { section: "general", anchor: "session-collab" },
+  "context-usage": { section: "general", anchor: "context-usage" },
 };
 
 export function settingsLegacyDestination(
   pathname: string,
-  sessionCollabOrFlags: boolean | SettingsLegacyRedirectFlags,
-  hash = "",
+  sessionCollabEnabled: boolean,
 ): string | null {
-  const flags: SettingsLegacyRedirectFlags =
-    typeof sessionCollabOrFlags === "boolean"
-      ? { sessionCollab: sessionCollabOrFlags }
-      : sessionCollabOrFlags;
-  const sessionCollabEnabled = Boolean(flags.sessionCollab);
-  const usageBoardEnabled = Boolean(flags.usageBoard);
-  const taskBoardEnabled = Boolean(flags.taskBoard);
   const segments = pathname.split("/");
   const index = segments.lastIndexOf("settings");
   if (index >= 0 && segments[index + 1] === "harnesses") {
@@ -373,21 +313,6 @@ export function settingsLegacyDestination(
   // Idle CLI moved to each Host's card on the same page.
   if (index >= 0 && segments[index + 1] === "runtime-resources") {
     return `${segments.slice(0, index).join("/")}/system`;
-  }
-  if (index >= 0 && (!segments[index + 1] || segments[index + 1] === "general") && hash) {
-    const rawHash = hash.startsWith("#") ? hash.slice(1) : hash;
-    const separator = rawHash.indexOf(":");
-    const base = separator === -1 ? rawHash : rawHash.slice(0, separator);
-    const suffix = separator === -1 ? "" : rawHash.slice(separator);
-    const hashTarget = LEGACY_GENERAL_HASHES[base];
-    if (
-      hashTarget &&
-      (!hashTarget.requiresCollab || sessionCollabEnabled) &&
-      (!hashTarget.requiresUsageBoard || usageBoardEnabled) &&
-      (!hashTarget.requiresTaskBoard || taskBoardEnabled)
-    ) {
-      return `${segments.slice(0, index + 1).join("/")}/${hashTarget.section}#${hashTarget.anchor}${suffix}`;
-    }
   }
   const legacy = LEGACY_SETTINGS_SECTIONS[segments[index + 1]];
   if (index < 0 || !legacy || (segments[index + 1] === "session-collab" && !sessionCollabEnabled))

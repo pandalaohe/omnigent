@@ -317,9 +317,8 @@ def test_reserve_width_persists_and_settings_fit(
 @pytest.mark.parametrize(
     ("old", "destination"),
     [
-        ("keep-warm", "/settings/multi-session#keep-warm"),
-        ("context-usage", "/settings/usage#context-usage"),
-        ("navigation", "/settings/general#session-polling"),
+        ("keep-warm", "/settings/general#keep-warm"),
+        ("context-usage", "/settings/general#context-usage"),
         ("runtime-resources", "/system"),
         ("calling-defaults", "/settings/agents#calling-defaults"),
         # Agents is a current navigation entry, not a legacy link.
@@ -349,10 +348,8 @@ def test_legacy_links_open_the_new_group(
     if "#" in destination:
         anchor = destination.split("#", 1)[1]
         expect(page.locator(f"#{anchor}")).to_be_visible()
-        if anchor == "keep-warm":
-            expect(page.get_by_test_id("multi-session-tab-keep-warm")).to_have_attribute(
-                "aria-selected", "true"
-            )
+        if anchor != "calling-defaults":
+            assert page.locator(f"#{anchor}").evaluate("element => element.open")
     expect(page.get_by_test_id(f"settings-nav-{old}")).to_have_count(0)
 
 

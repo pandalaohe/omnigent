@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useShortcutPageContext } from "@/components/KeyboardShortcutsDialog";
 import type * as CuratedOutHarnessesModule from "@/hooks/useCuratedOutHarnesses";
-import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import type { ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import {
@@ -162,53 +162,5 @@ describe("useSettingsSearchTargets and the Keyboard shortcuts page", () => {
         ),
       ).toBe(false);
     });
-  });
-});
-
-describe("useSettingsSearchTargets and S3 moved sections", () => {
-  it("finds every moved S3 setting at its new section and gates feature-flagged rows", () => {
-    const enabledInfo: ServerInfo = {
-      ...FALLBACK_SERVER_INFO,
-      usage_board_enabled: true,
-      task_board_enabled: true,
-      features: { session_peer_messaging: true },
-    };
-    const { targets, matchers } = searchTargets(enabledInfo);
-    const firstPath = (query: string) => {
-      const hit = searchSettings(query, targets, matchers)[0];
-      return hit ? settingsSearchPath(hit.target) : null;
-    };
-
-    expect(firstPath("Session choice")).toBe("/settings/multi-session#session-choice");
-    expect(firstPath("Session collaboration")).toBe("/settings/multi-session#session-collab");
-    expect(firstPath("Parent sessions")).toBe("/settings/multi-session#parent-sessions");
-    expect(firstPath("Child sessions")).toBe("/settings/multi-session#child-sessions");
-    expect(firstPath("Keep-warm")).toBe("/settings/multi-session#keep-warm");
-    expect(firstPath("Approvals & Questions")).toBe("/settings/alerts#approvals-timeout");
-    expect(firstPath("Sound alerts")).toBe("/settings/alerts#sound-alerts");
-    expect(firstPath("Context limits")).toBe("/settings/usage#context-usage");
-    expect(firstPath("Compact progress")).toBe("/settings/usage#compact-progress");
-    expect(firstPath("Usage board")).toBe("/settings/usage#usage-settings");
-    expect(firstPath("Task board")).toBe("/settings/usage#task-board-settings");
-    expect(firstPath("Mobile controls")).toBe("/settings/mobile-controls#mobile-controls");
-    expect(firstPath("Voice input")).toBe("/settings/general#voice-input");
-    expect(firstPath("Polling window")).toBe("/settings/general#session-polling");
-    expect(firstPath("Deprioritize background and Goal sessions while polling")).toBe(
-      "/settings/general#session-polling:background",
-    );
-    expect(firstPath("Open sub-agents in the Workspace panel")).toBe(
-      "/settings/general#open-subagents-in-panel",
-    );
-
-    const disabledInfo: ServerInfo = {
-      ...FALLBACK_SERVER_INFO,
-      usage_board_enabled: false,
-      task_board_enabled: false,
-      features: { session_peer_messaging: false },
-    };
-    const gated = searchTargets(disabledInfo).targets.map((target) => target.entry.id);
-    expect(gated).not.toContain("session-collab");
-    expect(gated).not.toContain("usage-settings");
-    expect(gated).not.toContain("task-board-settings");
   });
 });

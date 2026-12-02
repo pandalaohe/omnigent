@@ -230,7 +230,6 @@ def test_account_detail_keyboard_ranges_and_return(
     browser_contract.json("/v1/me/usage/events", {"events": [], "next_before": None})
     browser_contract.json("/v1/me/usage/sources", {"sources": []})
     browser_contract.json("/v1/me/session-choice", {"settings": None, "revision": "sample"})
-    browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
     browser_contract.json(
         "/v1/me/session-choice/meters", {"meters": [], "running": {}, "floors": {}}
     )
