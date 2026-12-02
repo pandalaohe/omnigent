@@ -1,6 +1,13 @@
-import { BotIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { BotIcon, CheckIcon, ChevronDownIcon, ClipboardPasteIcon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Segmented } from "@/components/ui/segmented";
 import {
   Dialog,
@@ -17,6 +24,161 @@ import {
   useTerminalAgentAccess,
   type TerminalInfo,
 } from "@/hooks/useTerminals";
+import type { TerminalPasteOutcome } from "@/lib/terminalPaste";
+import { cn } from "@/lib/utils";
+
+type AgentTier = NonNullable<TerminalInfo["agentTier"]>;
+
+export interface TerminalPasteBarControl {
+  canPaste: boolean;
+  disabledReason?: string;
+  onPaste: () => void;
+  outcome?: TerminalPasteOutcome | null;
+}
+
+const TIER_LABELS: Record<AgentTier, string> = {
+  off: "Off",
+  read: "Read",
+  read_write: "Read & write",
+};
+
+const TIER_SHORT_LABELS: Record<AgentTier, string> = {
+  off: "Off",
+  read: "Read",
+  read_write: "R/W",
+};
+
+const TIER_DOT_CLASS: Record<AgentTier, string> = {
+  off: "bg-muted-foreground/45",
+  read: "bg-sky-500",
+  read_write: "bg-emerald-500",
+};
+
+/** Wires a single TerminalView's paste pipeline to the desktop Agent access bar. */
+export function useTerminalPasteBarControl({
+  readOnly,
+  running,
+  active = true,
+  resetKey,
+}: {
+  readOnly: boolean;
+  running: boolean;
+  active?: boolean;
+  resetKey: string;
+}) {
+  const controllerRef = useRef<{ paste: () => Promise<void> } | null>(null);
+  const [trackedResetKey, setTrackedResetKey] = useState(resetKey);
+  const [connected, setConnected] = useState(false);
+  const [outcome, setOutcome] = useState<TerminalPasteOutcome | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  if (trackedResetKey !== resetKey) {
+    setTrackedResetKey(resetKey);
+    setConnected(false);
+    setOutcome(null);
+  }
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    },
+    [resetKey],
+  );
+
+  const onPasteReady = useCallback((controller: { paste: () => Promise<void> } | null) => {
+    controllerRef.current = controller;
+  }, []);
+
+  const onPasteOutcome = useCallback((next: TerminalPasteOutcome) => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (next.status === "pending") {
+      setOutcome(null);
+      return;
+    }
+    setOutcome(next);
+    timerRef.current = window.setTimeout(
+      () => {
+        timerRef.current = null;
+        setOutcome(null);
+      },
+      next.status === "pasted" ? 2500 : 4000,
+    );
+  }, []);
+
+  const onConnectionState = useCallback((state: { kind: string } | null) => {
+    setConnected(state?.kind === "connected");
+  }, []);
+
+  const canPaste = !readOnly && running && connected && active;
+  const control: TerminalPasteBarControl = {
+    canPaste,
+    disabledReason: readOnly
+      ? "Read-only terminal"
+      : !running || !connected
+        ? "Terminal is not connected"
+        : undefined,
+    onPaste: () => {
+      void controllerRef.current?.paste();
+    },
+    outcome,
+  };
+
+  return { control, onPasteReady, onPasteOutcome, onConnectionState };
+}
+
+function TerminalPasteAction({ control }: { control: TerminalPasteBarControl }) {
+  const pasted = control.outcome?.status === "pasted";
+  return (
+    <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      <Button
+        type="button"
+        variant="outline"
+        size="xs"
+        disabled={!control.canPaste}
+        title={control.canPaste ? "Paste into terminal" : control.disabledReason}
+        aria-label="Paste into terminal"
+        data-testid="terminal-paste-button"
+        onClick={control.onPaste}
+        className={cn(
+          "h-8 gap-1.5 px-2.5 text-xs font-medium transition-colors",
+          pasted
+            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-400"
+            : "text-foreground/90",
+        )}
+      >
+        {pasted ? (
+          <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        ) : (
+          <ClipboardPasteIcon
+            className="size-3.5 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+        )}
+        <span data-testid="terminal-paste-label">{pasted ? "Pasted" : "Paste"}</span>
+      </Button>
+      {pasted && (
+        <span role="status" data-testid="terminal-paste-status" className="sr-only">
+          Pasted
+        </span>
+      )}
+    </div>
+  );
+}
+
+function TerminalPasteError({ control }: { control?: TerminalPasteBarControl }) {
+  if (control?.outcome?.status !== "error") return null;
+  return (
+    <p role="alert" data-testid="terminal-paste-status" className="mt-1 text-xs text-destructive">
+      {control.outcome.message}
+    </p>
+  );
+}
 
 /**
  * Whether *terminal* is the agent's own pane rather than a shell the user owns.
@@ -44,12 +206,18 @@ export function TerminalAgentAccess({
   terminal,
   compact = false,
   leading,
+  portalTarget,
+  pasteControl,
 }: {
   conversationId: string;
   terminal: TerminalInfo;
   /** Compact single-line phone layout; when `leading` is supplied, merges with the shell header. */
   compact?: boolean;
   leading?: ReactNode;
+  /** Header slot element to portal the merged phone shell controls into. */
+  portalTarget?: HTMLElement | null;
+  /** Desktop paste-into-terminal action rendered on the right side of the bar. */
+  pasteControl?: TerminalPasteBarControl;
 }) {
   if (!hasTerminalAgentAccess(terminal)) return null;
   return (
@@ -58,6 +226,8 @@ export function TerminalAgentAccess({
       terminal={terminal}
       compact={compact}
       leading={leading}
+      portalTarget={portalTarget}
+      pasteControl={pasteControl}
     />
   );
 }
@@ -67,11 +237,15 @@ function TerminalAgentAccessControl({
   terminal,
   compact,
   leading,
+  portalTarget,
+  pasteControl,
 }: {
   conversationId: string;
   terminal: TerminalInfo;
   compact: boolean;
   leading?: ReactNode;
+  portalTarget?: HTMLElement | null;
+  pasteControl?: TerminalPasteBarControl;
 }) {
   const context = useSessionTerminalAccess(conversationId, terminal.hostId);
   const update = useTerminalAgentAccess(conversationId);
@@ -79,40 +253,42 @@ function TerminalAgentAccessControl({
     null,
   );
   if (terminal.agentTier !== undefined) {
-    const labels = { off: "Off", read: "Read", read_write: "Read & write" } as const;
+    const currentTier = terminal.agentTier;
+    const disabled =
+      !context.canManageAgentAccess ||
+      !terminal.running ||
+      !terminal.instanceId ||
+      update.isPending;
+    const selectTier = (tier: AgentTier) => {
+      if (disabled || tier === currentTier || !terminal.instanceId) return;
+      update.mutate({
+        terminalId: terminal.id,
+        instanceId: terminal.instanceId,
+        tier,
+        hostId: terminal.hostId,
+        hostTerminalId: terminal.hostTerminalId,
+      });
+    };
     const segmented = (
       <Segmented
         label="Agent access"
         compact={compact}
-        value={terminal.agentTier}
+        value={currentTier}
         options={(["off", "read", "read_write"] as const).map((value) => ({
           value,
-          label: labels[value],
+          label: TIER_LABELS[value],
         }))}
-        disabled={
-          !context.canManageAgentAccess ||
-          !terminal.running ||
-          !terminal.instanceId ||
-          update.isPending
-        }
-        onChange={(tier) =>
-          update.mutate({
-            terminalId: terminal.id,
-            instanceId: terminal.instanceId!,
-            tier,
-            hostId: terminal.hostId,
-            hostTerminalId: terminal.hostTerminalId,
-          })
-        }
+        disabled={disabled}
+        onChange={selectTier}
       />
     );
     const hasNotices =
-      (terminal.elevated && terminal.agentTier === "read_write") ||
+      (terminal.elevated && currentTier === "read_write") ||
       !context.canManageAgentAccess ||
       update.isError;
     const notices = (
       <>
-        {terminal.elevated && terminal.agentTier === "read_write" && (
+        {terminal.elevated && currentTier === "read_write" && (
           <p className="mt-1 text-destructive">
             The agent can run administrator commands in this terminal.
           </p>
@@ -128,18 +304,68 @@ function TerminalAgentAccessControl({
       </>
     );
     if (compact) {
+      const accessChipMenu = (
+        <DropdownMenu modal={false}>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              disabled={disabled}
+              aria-label={`Agent access: ${TIER_LABELS[currentTier]}`}
+              data-testid="phone-agent-access-trigger"
+              className={cn(
+                "relative inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border/75 bg-muted/45 px-1.5 text-[11px] font-medium text-foreground/90 transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60",
+                "after:pointer-events-auto after:absolute after:-inset-y-[9px] after:inset-x-0 after:content-['']",
+              )}
+            >
+              <BotIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span
+                className={cn("size-1.5 shrink-0 rounded-full", TIER_DOT_CLASS[currentTier])}
+                aria-hidden="true"
+              />
+              <span className="whitespace-nowrap">{TIER_SHORT_LABELS[currentTier]}</span>
+              <ChevronDownIcon className="size-3 shrink-0 opacity-60" aria-hidden="true" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="min-w-44">
+            {(["off", "read", "read_write"] as const).map((tier) => (
+              <DropdownMenuItem
+                key={tier}
+                disabled={disabled}
+                onSelect={() => selectTier(tier)}
+                className="min-h-11 gap-2 px-2.5 text-ui"
+              >
+                <span
+                  className={cn("size-2 shrink-0 rounded-full", TIER_DOT_CLASS[tier])}
+                  aria-hidden="true"
+                />
+                <span className="flex-1">{TIER_LABELS[tier]}</span>
+                {currentTier === tier && (
+                  <CheckIcon className="size-4 shrink-0 text-foreground" aria-hidden="true" />
+                )}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      );
+      const compactRow = (
+        <div
+          data-testid="phone-shell-header"
+          className={cn(
+            "flex items-center gap-1 text-xs",
+            portalTarget
+              ? "min-w-0 flex-1"
+              : "h-12 shrink-0 border-b border-border/80 bg-background px-1.5",
+          )}
+        >
+          {leading}
+          <div className="ml-auto flex shrink-0 items-center" title="Agent access">
+            {accessChipMenu}
+          </div>
+        </div>
+      );
       return (
         <>
-          <div
-            data-testid="phone-shell-header"
-            className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border px-2 text-xs"
-          >
-            {leading}
-            <div className="ml-auto flex shrink-0 items-center gap-1" title="Agent access">
-              <BotIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              {segmented}
-            </div>
-          </div>
+          {portalTarget ? createPortal(compactRow, portalTarget) : compactRow}
           {hasNotices && (
             <div className="shrink-0 border-b border-border bg-muted/40 px-2 py-1 text-xs [&>p]:mt-0">
               {notices}
@@ -158,8 +384,10 @@ function TerminalAgentAccessControl({
               {terminal.hostName}
             </span>
           )}
+          {pasteControl && <TerminalPasteAction control={pasteControl} />}
         </div>
         {notices}
+        <TerminalPasteError control={pasteControl} />
       </div>
     );
   }
@@ -238,23 +466,31 @@ function TerminalAgentAccessControl({
     </Dialog>
   );
   if (compact) {
+    const compactRootRow = (
+      <div
+        data-testid="phone-shell-header"
+        className={cn(
+          "flex items-center gap-1 text-xs",
+          portalTarget
+            ? "min-w-0 flex-1"
+            : "h-12 shrink-0 border-b border-border/80 bg-background px-1.5",
+        )}
+      >
+        {leading}
+        <label className="ml-auto flex shrink-0 items-center gap-1.5 text-xs">
+          <Switch
+            aria-label="Agent access to root terminal"
+            checked={enabled}
+            disabled={!canChange || update.isPending}
+            onCheckedChange={change}
+          />
+          <span className="text-muted-foreground">{enabled ? "On" : "Off"}</span>
+        </label>
+      </div>
+    );
     return (
       <>
-        <div
-          data-testid="phone-shell-header"
-          className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border px-2 text-xs"
-        >
-          {leading}
-          <label className="ml-auto flex shrink-0 items-center gap-1.5 text-xs">
-            <Switch
-              aria-label="Agent access to root terminal"
-              checked={enabled}
-              disabled={!canChange || update.isPending}
-              onCheckedChange={change}
-            />
-            <span className="text-muted-foreground">{enabled ? "On" : "Off"}</span>
-          </label>
-        </div>
+        {portalTarget ? createPortal(compactRootRow, portalTarget) : compactRootRow}
         {(!context.canManageAgentAccess || update.isError) && (
           <div className="shrink-0 border-b border-border bg-muted/40 px-2 py-1 text-xs">
             {rootNotices}
@@ -266,17 +502,21 @@ function TerminalAgentAccessControl({
   }
   return (
     <div className="shrink-0 border-b px-3 py-2 text-sm">
-      <label className="flex items-center gap-2 max-md:min-h-11">
-        <span className="font-medium text-destructive">root</span>
-        <Switch
-          aria-label="Agent access to root terminal"
-          checked={enabled}
-          disabled={!canChange || update.isPending}
-          onCheckedChange={change}
-        />
-        Agent access: {enabled ? "On" : "Off"}
-      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-2 max-md:min-h-11">
+          <span className="font-medium text-destructive">root</span>
+          <Switch
+            aria-label="Agent access to root terminal"
+            checked={enabled}
+            disabled={!canChange || update.isPending}
+            onCheckedChange={change}
+          />
+          Agent access: {enabled ? "On" : "Off"}
+        </label>
+        {pasteControl && <TerminalPasteAction control={pasteControl} />}
+      </div>
       {rootNotices}
+      <TerminalPasteError control={pasteControl} />
       {rootDialog}
     </div>
   );

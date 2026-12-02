@@ -1335,10 +1335,10 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
      * it reaches the composer stack (session bar, card, quota line). */
     --chat-composer-fade-start: calc(100% - max(64px, var(--session-composer-height, 0px)) - 8px);
     --chat-composer-fade-end: calc(100% - max(64px, var(--session-composer-height, 0px)) + 24px);
-    --chat-header-fade-end: calc(var(--omnigent-safe-top) + 84px);
+    --chat-header-fade-end: calc(var(--omnigent-safe-top) + var(--omnigent-header-height) + 8px);
     --chat-edge-fade: linear-gradient(
       to bottom,
-      transparent calc(var(--omnigent-safe-top) + 44px),
+      transparent calc(var(--omnigent-safe-top) + 26px),
       black var(--chat-header-fade-end),
       black var(--chat-composer-fade-start),
       transparent var(--chat-composer-fade-end)
@@ -1369,6 +1369,12 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
 [data-chat-surface] .chat-conversation-content {
   @variant max-md {
     padding-bottom: calc(var(--session-composer-height, 0px) + 1.5rem);
+  }
+}
+
+[data-chat-surface] .chat-conversation-content.pt-20 {
+  @variant max-md {
+    padding-top: calc(var(--omnigent-header-height) + 0.75rem);
   }
 }
 
@@ -2120,10 +2126,10 @@ html[data-electron-mac] .breadcrumb-folder {
       top: 0;
       right: 0;
       left: 0;
-      height: 80px;
+      height: 56px;
       pointer-events: none;
       content: "";
-      background: linear-gradient(to bottom, var(--background) 0 48px, transparent 80px);
+      background: linear-gradient(to bottom, var(--background) 0 40px, transparent 56px);
     }
   }
 }
@@ -2407,7 +2413,7 @@ body {
   @variant max-md {
     --desktop-ui-font-size: 15px;
     --mobile-ui-font-size: var(--desktop-ui-font-size);
-    --omnigent-header-height: 76px;
+    --omnigent-header-height: 44px;
     --ui-ramp-anchor: var(--mobile-ui-font-size);
     --text-sm: calc(var(--mobile-ui-font-size) - 1px);
     --text-ui: var(--mobile-ui-font-size);

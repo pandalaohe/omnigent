@@ -253,7 +253,7 @@ it("does not grant a replacement instance from an old response", async () => {
   ).toMatchObject({ instanceId: "instance-b", agentAccess: false });
   view.dispose();
 });
-it("merges leading shell chrome and compact access controls on a single phone line", async () => {
+it("merges leading shell chrome and a compact one-chip access menu on a single 48px phone bar", async () => {
   const terminal: TerminalInfo = { ...root, elevated: false, agentTier: "read_write" };
   vi.mocked(authenticatedFetch).mockResolvedValue(
     Response.json({
@@ -263,6 +263,8 @@ it("merges leading shell chrome and compact access controls on a single phone li
   );
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(terminalsQueryKey("session-a"), [terminal]);
+  const portalTarget = document.createElement("div");
+  document.body.append(portalTarget);
   const view = render(
     <QueryClientProvider client={client}>
       <TerminalAgentAccess
@@ -270,14 +272,28 @@ it("merges leading shell chrome and compact access controls on a single phone li
         terminal={terminal}
         compact
         leading={<button type="button">Back to chat</button>}
+        portalTarget={portalTarget}
       />
     </QueryClientProvider>,
   );
   const header = screen.getByTestId("phone-shell-header");
-  expect(header.className).toContain("h-11");
+  expect(portalTarget).toContainElement(header);
   expect(header).toContainElement(screen.getByRole("button", { name: "Back to chat" }));
-  expect(header).toContainElement(screen.getByRole("radiogroup", { name: "Agent access" }));
-  fireEvent.click(screen.getByRole("radio", { name: "Off" }));
+  const trigger = screen.getByTestId("phone-agent-access-trigger");
+  expect(header).toContainElement(trigger);
+  expect(trigger).toHaveAttribute("aria-label", "Agent access: Read & write");
+  expect(trigger).toHaveTextContent("R/W");
+  expect(trigger.className).toContain("after:-inset-y-[9px]");
+  expect(screen.queryByRole("radiogroup", { name: "Agent access" })).toBeNull();
+
+  // Opening the chip menu shows all three options with uncontested 44px touch targets and dispatches PATCH.
+  fireEvent.pointerDown(trigger, { button: 0 });
+  const offItem = await screen.findByRole("menuitem", { name: "Off" });
+  expect(offItem.className).toContain("min-h-11");
+  expect(offItem.className).not.toContain("mobile-touch-target");
+  expect(screen.getByRole("menuitem", { name: "Read" })).toBeInTheDocument();
+  expect(screen.getByRole("menuitem", { name: "Read & write" })).toBeInTheDocument();
+  fireEvent.click(offItem);
   await waitFor(() =>
     expect(authenticatedFetch).toHaveBeenCalledWith(
       "/v1/sessions/session-a/resources/terminals/terminal_shell_key",
@@ -289,7 +305,7 @@ it("merges leading shell chrome and compact access controls on a single phone li
   );
   view.unmount();
 
-  // Rare notices render outside the 44 px header bar so they remain accessible without expanding it.
+  // Standalone fallback (no portalTarget) keeps the 48px (h-12) bar and keeps rare notices outside it.
   const elevatedWrite: TerminalInfo = { ...root, elevated: true, agentTier: "read_write" };
   const noticeView = render(
     <QueryClientProvider client={client}>
@@ -302,11 +318,109 @@ it("merges leading shell chrome and compact access controls on a single phone li
     </QueryClientProvider>,
   );
   const elevatedHeader = screen.getByTestId("phone-shell-header");
-  expect(elevatedHeader.className).toContain("h-11");
+  expect(elevatedHeader.className).toContain("h-12");
   const warning = screen.getByText("The agent can run administrator commands in this terminal.");
   expect(warning).toBeVisible();
   expect(elevatedHeader).not.toContainElement(warning);
   noticeView.unmount();
+
+  // Non-owner disables the compact chip trigger and renders the owner-only notice below the bar.
+  state.owner = false;
+  const nonOwnerView = render(
+    <QueryClientProvider client={client}>
+      <TerminalAgentAccess
+        conversationId="session-a"
+        terminal={terminal}
+        compact
+        leading={<button type="button">Back to chat</button>}
+        portalTarget={portalTarget}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByTestId("phone-agent-access-trigger")).toBeDisabled();
+  const ownerNotice = screen.getByText("Only the host owner can change agent access.");
+  expect(ownerNotice).toBeVisible();
+  expect(portalTarget).not.toContainElement(ownerNotice);
+  nonOwnerView.unmount();
+  portalTarget.remove();
+  client.clear();
+});
+
+it("renders the desktop Paste button beside Agent access with disabled, pasted, and error states", () => {
+  const terminal: TerminalInfo = { ...root, elevated: false, agentTier: "read_write" };
+  const onPaste = vi.fn();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(terminalsQueryKey("session-a"), [terminal]);
+
+  const view = render(
+    <QueryClientProvider client={client}>
+      <TerminalAgentAccess
+        conversationId="session-a"
+        terminal={terminal}
+        pasteControl={{ canPaste: true, onPaste, outcome: null }}
+      />
+    </QueryClientProvider>,
+  );
+  const pasteBtn = screen.getByTestId("terminal-paste-button");
+  expect(pasteBtn).toBeEnabled();
+  expect(pasteBtn).toHaveAttribute("aria-label", "Paste into terminal");
+  expect(screen.getByTestId("terminal-paste-label")).toHaveTextContent("Paste");
+  fireEvent.click(pasteBtn);
+  expect(onPaste).toHaveBeenCalledTimes(1);
+
+  view.rerender(
+    <QueryClientProvider client={client}>
+      <TerminalAgentAccess
+        conversationId="session-a"
+        terminal={terminal}
+        pasteControl={{ canPaste: true, onPaste, outcome: { status: "pasted" } }}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByTestId("terminal-paste-label")).toHaveTextContent("Pasted");
+  expect(screen.getByRole("status")).toHaveTextContent("Pasted");
+
+  view.rerender(
+    <QueryClientProvider client={client}>
+      <TerminalAgentAccess
+        conversationId="session-a"
+        terminal={terminal}
+        pasteControl={{
+          canPaste: false,
+          disabledReason: "Read-only terminal",
+          onPaste,
+          outcome: { status: "error", message: "Clipboard is empty" },
+        }}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByTestId("terminal-paste-button")).toBeDisabled();
+  expect(screen.getByTestId("terminal-paste-button")).toHaveAttribute(
+    "title",
+    "Read-only terminal",
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("Clipboard is empty");
+  fireEvent.click(screen.getByTestId("terminal-paste-button"));
+  expect(onPaste).toHaveBeenCalledTimes(1);
+
+  // Root desktop terminal also carries the Paste button and paste errors.
+  view.rerender(
+    <QueryClientProvider client={client}>
+      <TerminalAgentAccess
+        conversationId="session-a"
+        terminal={root}
+        pasteControl={{
+          canPaste: true,
+          onPaste,
+          outcome: { status: "error", message: "Not connected" },
+        }}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByTestId("terminal-paste-button")).toBeEnabled();
+  expect(screen.getByRole("alert")).toHaveTextContent("Not connected");
+
+  view.unmount();
   client.clear();
 });
 

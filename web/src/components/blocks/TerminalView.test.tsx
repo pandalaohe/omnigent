@@ -3049,12 +3049,13 @@ describe("TerminalView phone key rows", () => {
 
     const input = screen.getByRole("textbox", { name: "Text to paste" });
     expect(input).toHaveValue("");
+    expect(screen.getByTestId("terminal-paste-box-enter")).toHaveAttribute("aria-checked", "true");
     fireEvent.change(input, { target: { value: "line one\r\nline two\n" } });
     fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
-    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("line one\nline two", false);
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("line one\nline two", true);
     expect(screen.queryByRole("dialog", { name: "Paste into terminal" })).not.toBeInTheDocument();
 
-    // Unbracketed mode: multiline text requires explicit review before sending so lines don't auto-run.
+    // Unbracketed mode: multiline text requires explicit review before sending, preserving the Enter checkbox.
     terminal.paste.mockClear();
     terminal.pastesBracketed.mockReturnValue(false);
     tapPasteDialog();
@@ -3064,8 +3065,8 @@ describe("TerminalView phone key rows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
     expect(terminal.paste).not.toHaveBeenCalled();
     expect(screen.getByRole("status")).toHaveTextContent("2 lines · Review before pasting");
-    fireEvent.click(screen.getByRole("button", { name: "Paste" }));
-    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("cmd 1\ncmd 2", false);
+    fireEvent.click(screen.getByRole("button", { name: "Paste & Enter" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("cmd 1\ncmd 2", true);
 
     // Connected IME refusal retains the draft in the dialog instead of clearing with "Not connected".
     terminal.paste.mockClear();
@@ -3152,10 +3153,14 @@ describe("terminal clipboard paste", () => {
       if (outcome === "box") {
         const input = screen.getByRole("textbox", { name: "Text to paste" });
         expect(input).toHaveValue(readable ? "clipboard text" : "");
+        expect(screen.getByTestId("terminal-paste-box-enter")).toHaveAttribute(
+          "aria-checked",
+          "true",
+        );
         expect(terminal.paste).not.toHaveBeenCalled();
         fireEvent.change(input, { target: { value: "edited text" } });
         fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
-        expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("edited text", false);
+        expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("edited text", true);
       } else if (outcome === "direct") {
         expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("clipboard text", false);
       } else {
@@ -3181,8 +3186,10 @@ describe("terminal clipboard paste", () => {
     }
     expect(screen.getByRole("status")).toHaveTextContent("2 lines · Review before pasting");
     expect(terminal.paste).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Paste" }));
-    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("line one\nline two", false);
+    fireEvent.click(
+      screen.getByRole("button", { name: mode === "always" ? "Paste & Enter" : "Paste" }),
+    );
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("line one\nline two", mode === "always");
   });
 
   it("drops a delayed clipboard read after switching terminals in Always mode", async () => {
@@ -3309,14 +3316,180 @@ describe("terminal clipboard paste", () => {
       fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
       if (bracketed) {
         expect(screen.queryByText("go⇥here")).not.toBeInTheDocument();
+        expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("go\there", true);
       } else {
         expect(screen.getByText("go⇥here")).toBeInTheDocument();
         expect(terminal.paste).not.toHaveBeenCalled();
-        fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+        fireEvent.click(screen.getByRole("button", { name: "Paste & Enter" }));
+        expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("go\there", true);
       }
-      expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("go\there", false);
     },
   );
+
+  it("carries the unchecked Enter choice and preserves trailing newlines through paste-box and unbracketed review", async () => {
+    mockClipboard("always", true, "cmd one\ncmd two\n");
+    const { terminal } = await openTerminal();
+    terminal.pastesBracketed.mockReturnValue(false);
+    await act(async () => terminal.onClipboardAction?.("paste", { enter: false }));
+    fireEvent.click(screen.getByTestId("terminal-paste-box-enter"));
+    expect(screen.getByTestId("terminal-paste-box-enter")).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(screen.getByRole("status")).toHaveTextContent("3 lines · Review before pasting");
+    fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("cmd one\ncmd two\n", false);
+
+    // Bracketed mode with unchecked Enter also preserves an explicit trailing newline without adding Enter.
+    terminal.paste.mockClear();
+    terminal.pastesBracketed.mockReturnValue(true);
+    mockClipboard("always", true, "echo hi\n");
+    await act(async () => terminal.onClipboardAction?.("paste", { enter: false }));
+    fireEvent.click(screen.getByTestId("terminal-paste-box-enter"));
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("echo hi\n", false);
+  });
+
+  it("reports disconnect error on a pending desktop Paste click, but stays silent when switching terminals", async () => {
+    let resolveRead: (text: string) => void = () => {};
+    const readText = vi.fn(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveRead = resolve;
+        }),
+    );
+    vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
+    writeTerminalKeyboardPreferences({ v: 1, pasteBoxMode: { windows: "whenBlocked" } });
+
+    let controller: { paste: () => Promise<void> } | null = null;
+    const outcomes: { status: string; message?: string }[] = [];
+    const { rerender } = render(
+      <TerminalView
+        sessionId="conv_paste_disconnect"
+        terminalId="terminal_a"
+        onPasteReady={(next) => {
+          controller = next;
+        }}
+        onPasteOutcome={(outcome) => outcomes.push(outcome)}
+      />,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const terminal = terminalSessionMock.instances[0];
+    act(() => terminal.onState({ kind: "connected" }));
+
+    // Disconnect while navigator.clipboard.readText() is in flight -> reports Not connected error.
+    let pendingPaste!: Promise<void>;
+    act(() => {
+      pendingPaste = controller!.paste();
+    });
+    act(() => terminal.onState({ kind: "closed", reason: "Lost connection", code: 1006 }));
+    await act(async () => {
+      resolveRead("late clipboard text");
+      await pendingPaste;
+    });
+    expect(terminal.paste).not.toHaveBeenCalled();
+    expect(outcomes.at(-1)).toEqual({ status: "error", message: "Not connected" });
+
+    // Disconnect where canPaste() flips false before onState(closed) arrives and readText() settles first.
+    outcomes.length = 0;
+    act(() => terminal.onState({ kind: "connected" }));
+    let racedPaste!: Promise<void>;
+    act(() => {
+      racedPaste = controller!.paste();
+    });
+    terminal.canPaste.mockReturnValueOnce(false);
+    await act(async () => {
+      resolveRead("raced clipboard text");
+      await racedPaste;
+    });
+    act(() => terminal.onState({ kind: "closed", reason: "Lost connection", code: 1006 }));
+    expect(terminal.paste).not.toHaveBeenCalled();
+    expect(outcomes).toEqual([{ status: "error", message: "Not connected" }]);
+
+    // Switching terminals while a clipboard read is pending cancels silently without reporting an error.
+    outcomes.length = 0;
+    act(() => terminal.onState({ kind: "connected" }));
+    let switchedPaste!: Promise<void>;
+    act(() => {
+      switchedPaste = controller!.paste();
+    });
+    rerender(
+      <TerminalView
+        sessionId="conv_paste_disconnect"
+        terminalId="terminal_b"
+        onPasteReady={(next) => {
+          controller = next;
+        }}
+        onPasteOutcome={(outcome) => outcomes.push(outcome)}
+      />,
+    );
+    await act(async () => {
+      resolveRead("stale text");
+      await switchedPaste;
+    });
+    expect(outcomes).toEqual([]);
+  });
+
+  it("defaults Send Enter after pasting to checked on every open and unchecking applies to one paste only", async () => {
+    mockClipboard("always", true, "echo hi");
+    const { terminal } = await openTerminal();
+
+    // Open #1: starts checked, uncheck it -> sends exact text with enter=false.
+    await act(async () => terminal.onClipboardAction?.("paste", { enter: false }));
+    const checkbox1 = screen.getByTestId("terminal-paste-box-enter");
+    expect(checkbox1).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(checkbox1);
+    expect(checkbox1).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("echo hi", false);
+
+    // Open #2: resets back to checked (never saved); leaving checked sends enter=true.
+    terminal.paste.mockClear();
+    await act(async () => terminal.onClipboardAction?.("paste", { enter: false }));
+    const checkbox2 = screen.getByTestId("terminal-paste-box-enter");
+    expect(checkbox2).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Send to terminal" }));
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("echo hi", true);
+
+    // Open #3: uncheck and Cancel -> Open #4 still starts checked.
+    terminal.paste.mockClear();
+    await act(async () => terminal.onClipboardAction?.("paste", { enter: false }));
+    fireEvent.click(screen.getByTestId("terminal-paste-box-enter"));
+    expect(screen.getByTestId("terminal-paste-box-enter")).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(terminal.paste).not.toHaveBeenCalled();
+
+    await act(async () => terminal.onClipboardAction?.("paste", { enter: false }));
+    expect(screen.getByTestId("terminal-paste-box-enter")).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  });
+
+  it("exposes the shared paste pipeline and outcomes through onPasteReady / onPasteOutcome", async () => {
+    mockClipboard("whenBlocked", true, "git status");
+    let controller: { paste: () => Promise<void> } | null = null;
+    const outcomes: { status: string; message?: string }[] = [];
+    render(
+      <TerminalView
+        sessionId="conv_paste_bar"
+        terminalId="terminal_a"
+        onPasteReady={(next) => {
+          controller = next;
+        }}
+        onPasteOutcome={(outcome) => outcomes.push(outcome)}
+      />,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const terminal = terminalSessionMock.instances[0];
+    act(() => terminal.onState({ kind: "connected" }));
+    expect(controller).not.toBeNull();
+
+    await act(async () => controller!.paste());
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("git status", false);
+    expect(outcomes.at(-1)).toEqual({ status: "pasted" });
+
+    // Empty clipboard reports an error outcome through the same callback.
+    mockClipboard("whenBlocked", true, "");
+    await act(async () => controller!.paste());
+    expect(outcomes.at(-1)).toEqual({ status: "error", message: "Clipboard is empty" });
+  });
 
   it("clears the visible paste review without sending when the terminal changes", async () => {
     vi.stubGlobal("navigator", { clipboard: { readText: async () => "a\nb" } });

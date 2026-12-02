@@ -62,6 +62,7 @@ import type { Agent } from "@/hooks/useAgents";
 import type { Conversation } from "@/hooks/useConversations";
 import type { SessionStartupHold } from "@/lib/types";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useIsPhone } from "@/hooks/useIsPhone";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { cn } from "@/lib/utils";
 import { MOBILE_GLASS_SURFACE } from "./mobileGlass";
@@ -81,7 +82,7 @@ import { StandingApprovalChip } from "@/components/StandingApprovalChip";
 import { SessionChoiceCard } from "@/pages/settings/sessionChoice/SessionChoiceCard";
 import { isEditorLevel } from "@/lib/permissionsApi";
 import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButton";
-import { MobileHeaderControlsSlot } from "./MobileHeaderControlsSlot";
+import { MobileHeaderControlsSlot, PhoneShellHeaderSlot } from "./MobileHeaderControlsSlot";
 import { SessionMenuHeader } from "./SessionMenuHeader";
 
 /**
@@ -726,6 +727,8 @@ export function ChatHeader({
     isMobile && conversationId && !titleLinkTo && !isIOSShell() && !isAndroidShell()
       ? conversationTitle || UNTITLED_CONVERSATION_LABEL
       : null;
+  const isPhone = useIsPhone();
+  const isPhoneShell = isMobile && isPhone && Boolean(terminalFirst?.isShellView);
   const titleSlot =
     !pending && !isMobile && actionConversation && !isChildSession ? (
       <HeaderTitle
@@ -735,10 +738,14 @@ export function ChatHeader({
     ) : null;
   return (
     <header
+      data-phone-header-mode={isPhoneShell ? "shell" : undefined}
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
-        // Mobile keeps only the individual glass button surfaces.
-        "chat-header absolute inset-x-0 top-0 z-30 flex h-[76px] md:h-12 items-center justify-between px-4 py-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
+        // Phone shell view flattens into one merged 48px bar; chat and other phone pages use compact 44px glass bubbles.
+        "chat-header absolute inset-x-0 top-0 z-30 flex items-center justify-between md:h-12 md:px-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
+        isPhoneShell
+          ? "h-12 border-b border-border/80 bg-background px-1.5 py-0"
+          : "h-11 px-2.5 py-1",
         (conversationId || hasPageTitle) && !isMobile && "session-header-glass",
         // On desktop a page title gets a taller header, with room above it for hover toolbars.
         hasPageTitle && "md:h-26 md:pt-8 md:pb-0",
@@ -757,97 +764,113 @@ export function ChatHeader({
           where the macOS Electron shell's traffic lights float — drop
           just this slot below them (the right action cluster stays up
           in the title-bar strip). Inert outside the shell (index.css). */}
-      <div
-        className={cn(
-          "flex min-w-0 items-center gap-1 md:gap-6",
-          isMobile && "flex-1",
-          !sidebarOpen && !canvas && "traffic-light-clearance",
-        )}
-      >
-        {!sidebarOpen &&
-          (!canvas || canvas.compact || canvas.focused) &&
-          (mobileTitle ? (
-            // Phone: menu button and session title share one glass surface.
-            <MobileHeaderButtonGroup className="flex min-w-0 items-center gap-0.5 pl-0! pr-3!">
+      {isPhoneShell ? (
+        <PhoneShellHeaderSlot
+          sessionId={conversationId ?? null}
+          sessionTitle={conversationTitle || UNTITLED_CONVERSATION_LABEL}
+        />
+      ) : (
+        <div
+          className={cn(
+            "flex min-w-0 items-center gap-1 md:gap-6",
+            isMobile && "flex-1",
+            !sidebarOpen && !canvas && "traffic-light-clearance",
+          )}
+        >
+          {!sidebarOpen &&
+            (!canvas || canvas.compact || canvas.focused) &&
+            (mobileTitle ? (
+              // Phone: menu button and session title share one compact glass surface.
+              <MobileHeaderButtonGroup className="flex min-w-0 items-center gap-0.5 pl-0! pr-3!">
+                <SidebarOpenButton
+                  onOpenSidebar={onOpenSidebar}
+                  settingsMode={settingsMode}
+                  componentId="chat.header.open_sidebar"
+                />
+                {/* Two short lines fit inside the compact 36px pill. */}
+                <span
+                  className="line-clamp-2 min-w-0 break-words text-[13px] leading-[15px] font-medium text-foreground"
+                  title={mobileTitle}
+                  data-testid="mobile-header-title"
+                >
+                  {mobileTitle}
+                </span>
+              </MobileHeaderButtonGroup>
+            ) : (
               <SidebarOpenButton
                 onOpenSidebar={onOpenSidebar}
                 settingsMode={settingsMode}
                 componentId="chat.header.open_sidebar"
               />
-              {/* Two short lines fit the 44px pill and show twice the title of one. */}
-              <span
-                className="line-clamp-2 min-w-0 break-words text-[13px] leading-4 font-medium text-foreground"
-                title={mobileTitle}
-                data-testid="mobile-header-title"
-              >
-                {mobileTitle}
-              </span>
-            </MobileHeaderButtonGroup>
-          ) : (
-            <SidebarOpenButton
-              onOpenSidebar={onOpenSidebar}
-              settingsMode={settingsMode}
-              componentId="chat.header.open_sidebar"
+            ))}
+          {canvas?.compact && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={canvas.closeConversation}
+              aria-label={BACK_TO_CANVAS_LABEL}
+              className="shrink-0 gap-1 px-1.5 text-ui"
+            >
+              <ArrowLeftIcon className="size-4" />
+              Canvas
+            </Button>
+          )}
+          {/* Conversation breadcrumb (see ConversationBreadcrumb). Empty on the
+              landing composer. A resolved title is enough; so is titleLinkTo —
+              a child must keep its climb-out while the parent title loads.
+              min-w-0 on this slot lets it truncate rather than push the
+              right-hand action cluster. On the macOS shell with the sidebar
+              collapsed, the slot's traffic-light-clearance pads it past the
+              window controls + title-bar cluster (index.css). */}
+          {conversationId && (conversationTitle || titleLinkTo) && (
+            <ConversationBreadcrumb
+              sessionId={conversationId}
+              conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
+              projectName={projectName}
+              projectIcon={projectIcon}
+              projectTag={projectTag ?? undefined}
+              titleSlot={titleSlot ?? undefined}
+              titleLinkTo={titleLinkTo}
+              isChildSession={isChildSession}
+              subAgentName={subAgentName}
+              boundAgent={boundAgent}
+              wrapperLabel={wrapperLabel}
+              childSession={childSession}
+              childCwd={childCwd}
+              actions={isMobile ? undefined : (conversationMenu ?? undefined)}
+              compact={isMobile}
+              className="pr-1"
             />
-          ))}
-        {canvas?.compact && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={canvas.closeConversation}
-            aria-label={BACK_TO_CANVAS_LABEL}
-            className="shrink-0 gap-1 px-1.5 text-ui"
-          >
-            <ArrowLeftIcon className="size-4" />
-            Canvas
-          </Button>
-        )}
-        {/* Conversation breadcrumb (see ConversationBreadcrumb). Empty on the
-            landing composer. A resolved title is enough; so is titleLinkTo —
-            a child must keep its climb-out while the parent title loads.
-            min-w-0 on this slot lets it truncate rather than push the
-            right-hand action cluster. On the macOS shell with the sidebar
-            collapsed, the slot's traffic-light-clearance pads it past the
-            window controls + title-bar cluster (index.css). */}
-        {conversationId && (conversationTitle || titleLinkTo) && (
-          <ConversationBreadcrumb
-            sessionId={conversationId}
-            conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
-            projectName={projectName}
-            projectIcon={projectIcon}
-            projectTag={projectTag ?? undefined}
-            titleSlot={titleSlot ?? undefined}
-            titleLinkTo={titleLinkTo}
-            isChildSession={isChildSession}
-            subAgentName={subAgentName}
-            boundAgent={boundAgent}
-            wrapperLabel={wrapperLabel}
-            childSession={childSession}
-            childCwd={childCwd}
-            actions={isMobile ? undefined : (conversationMenu ?? undefined)}
-            compact={isMobile}
-            className="pr-1"
-          />
-        )}
-        {conversationId && startupHold && (
-          <span
-            className="shrink-0 rounded-full bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
-            title="Waiting to start until its host drops below its new-session line"
-            data-testid="session-startup-hold"
-          >
-            Queued (host load)
-          </span>
-        )}
-        {conversationId && (
-          <SessionChoiceCard
-            labels={actionConversation?.labels}
-            agentName={boundAgent ? agentDisplayLabel(boundAgent.name) : undefined}
-          />
-        )}
-        {hasPageTitle && pageTitle}
-      </div>
+          )}
+          {conversationId && startupHold && (
+            <span
+              className="shrink-0 rounded-full bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+              title="Waiting to start until its host drops below its new-session line"
+              data-testid="session-startup-hold"
+            >
+              Queued (host load)
+            </span>
+          )}
+          {conversationId && (
+            <SessionChoiceCard
+              labels={actionConversation?.labels}
+              agentName={boundAgent ? agentDisplayLabel(boundAgent.name) : undefined}
+            />
+          )}
+          {hasPageTitle && pageTitle}
+        </div>
+      )}
 
-      <MobileHeaderButtonGroup className="flex shrink-0 items-center gap-2 max-md:empty:hidden max-md:ml-2 max-md:gap-0">
+      <MobileHeaderButtonGroup
+        surface={isPhoneShell ? "flat" : "glass"}
+        className={cn(
+          "flex shrink-0 items-center gap-2 max-md:empty:hidden max-md:gap-0",
+          isPhoneShell ? "max-md:ml-1" : "max-md:ml-2",
+        )}
+      >
+        {isPhoneShell && (
+          <span aria-hidden="true" className="mr-0.5 h-4 w-px shrink-0 bg-border/70 md:hidden" />
+        )}
         {isMobile && !settingsMode && (
           <MobileHeaderControlsSlot sessionId={conversationId ?? null} />
         )}

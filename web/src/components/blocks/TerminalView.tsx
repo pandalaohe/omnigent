@@ -24,7 +24,11 @@ import {
   queueTerminalClipboardWrite,
   writeExplicitTerminalClipboardText,
 } from "@/lib/terminalClipboardWriter";
-import { useTerminalPaste, type TerminalClipboardAction } from "@/lib/terminalPaste";
+import {
+  useTerminalPaste,
+  type TerminalClipboardAction,
+  type TerminalPasteOutcome,
+} from "@/lib/terminalPaste";
 import {
   getOmnigentServerIdentity,
   isDatabricksWorkspace,
@@ -226,6 +230,10 @@ type TerminalViewProps = (
    */
   showKeyRows?: boolean;
   keySurface?: KeySurface;
+  /** Exposes the shared paste pipeline to an adjacent desktop toolbar button. */
+  onPasteReady?: (controller: { paste: () => Promise<void> } | null) => void;
+  /** Reports the outcome (pasted / pending / error) of a paste action. */
+  onPasteOutcome?: (outcome: TerminalPasteOutcome) => void;
 };
 
 export function TerminalView({
@@ -245,6 +253,8 @@ export function TerminalView({
   reservesBottomSafeArea = true,
   showKeyRows = true,
   keySurface,
+  onPasteReady,
+  onPasteOutcome,
   directAttachUrl,
 }: TerminalViewProps) {
   const openFile = useFileViewer();
@@ -379,7 +389,20 @@ export function TerminalView({
   isDarkRef.current = isDark;
   const sessionRef = useRef<TerminalSession | null>(null);
   const reconnectSessionRef = useRef<(() => boolean) | null>(null);
-  const terminalPaste = useTerminalPaste(sessionRef, clipboardScope, active, readOnly);
+  const terminalPaste = useTerminalPaste(
+    sessionRef,
+    clipboardScope,
+    active,
+    readOnly,
+    onPasteOutcome,
+  );
+  const pasteFnRef = useRef(terminalPaste.paste);
+  pasteFnRef.current = terminalPaste.paste;
+  useEffect(() => {
+    if (!onPasteReady) return;
+    onPasteReady({ paste: () => pasteFnRef.current("paste", { enter: false }) });
+    return () => onPasteReady(null);
+  }, [onPasteReady]);
   const cancelPaste = terminalPaste.cancel;
   const [copySheet, setCopySheet] = useState<string | null>(null);
   const [selectionHandles, setSelectionHandles] = useState<SelectionHandles | null>(null);
@@ -1301,7 +1324,7 @@ export function TerminalView({
             Cancel
           </Button>
           <Button type="button" size="xs" onClick={terminalPaste.confirm}>
-            Paste
+            {terminalPaste.review.enter ? "Paste & Enter" : "Paste"}
           </Button>
         </div>
       )}
@@ -1323,6 +1346,8 @@ export function TerminalView({
       <TerminalPasteBox
         text={terminalPaste.pasteBoxText}
         enabled={state.kind === "connected" && !readOnly}
+        sendEnter={terminalPaste.pasteBoxEnter}
+        onSendEnterChange={terminalPaste.setPasteBoxEnter}
         onChange={terminalPaste.setPasteBoxText}
         onSend={terminalPaste.pasteFromBox}
         onClose={() => cancelPaste()}

@@ -4,25 +4,35 @@ import { Button } from "@/components/ui/button";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { cn } from "@/lib/utils";
 
+type MobileHeaderSurface = "glass" | "flat";
+
 const MobileHeaderButtonGroupContext = createContext(false);
 
 export function MobileHeaderButtonGroup({
   children,
   className,
+  surface = "glass",
   ...props
-}: ComponentPropsWithoutRef<"div">) {
+}: ComponentPropsWithoutRef<"div"> & {
+  surface?: MobileHeaderSurface;
+}) {
   const isMobile = useIsMobileViewport();
+  const isFlat = surface === "flat";
   return (
     <MobileHeaderButtonGroupContext.Provider value={isMobile}>
       <div
         {...props}
         data-mobile-header-group=""
+        data-mobile-header-surface={surface}
         className={cn(
           className,
-          isMobile && "relative isolate h-11 rounded-[20px] px-2 [&:not(:has(button))]:hidden",
+          isMobile &&
+            (isFlat
+              ? "relative flex h-9 items-center px-0 [&:not(:has(button))]:hidden"
+              : "relative isolate h-9 rounded-[18px] px-1.5 [&:not(:has(button))]:hidden"),
         )}
       >
-        {isMobile && <OmniGlassSurface borderRadius={20} className="-z-10" />}
+        {isMobile && !isFlat && <OmniGlassSurface borderRadius={18} className="-z-10" />}
         {children}
       </div>
     </MobileHeaderButtonGroupContext.Provider>
@@ -34,7 +44,7 @@ export const MobileHeaderButton = forwardRef<
   HTMLButtonElement,
   Omit<ComponentPropsWithoutRef<typeof Button>, "asChild"> & {
     glass?: boolean;
-    /** Size to the content (at least 44px) for triggers that hold more than one icon. */
+    /** Size to the content (with a 44px touch target) for triggers that hold more than one icon. */
     fit?: boolean;
   }
 >(function MobileHeaderButton(
@@ -51,9 +61,16 @@ export const MobileHeaderButton = forwardRef<
       variant={isMobile ? "ghost" : variant}
       className={cn(
         className,
+        // Standalone 36px circles keep a 44px hit area via ::after; grouped buttons keep a
+        // distinct 44px horizontal box with vertical-only ::after expansion so adjacent taps never overlap.
         isMobile &&
-          "size-11 rounded-full border-none bg-transparent p-0 shadow-none [--icon-container-default:20px] hover:bg-transparent active:transform-none! aria-expanded:bg-transparent dark:hover:bg-transparent",
-        isMobile && fit && "w-auto min-w-11 max-w-none shrink-0 gap-1 px-2",
+          cn(
+            "relative min-h-0! min-w-0! rounded-full border-none bg-transparent p-0 shadow-none [--icon-container-default:18px] hover:bg-transparent active:transform-none! aria-expanded:bg-transparent dark:hover:bg-transparent after:pointer-events-auto after:absolute after:content-['']",
+            grouped ? "h-8! w-11! after:-inset-y-1.5 after:inset-x-0" : "size-9! after:-inset-1",
+          ),
+        isMobile &&
+          fit &&
+          "h-8! w-auto! min-w-11! max-w-none shrink-0 gap-1 px-1.5 after:-inset-y-1.5 after:inset-x-0",
       )}
     >
       {isMobile ? (
@@ -61,7 +78,7 @@ export const MobileHeaderButton = forwardRef<
           <span className={cn("relative z-10 flex items-center justify-center", fit && "gap-1")}>
             {children}
           </span>
-          {glass && !grouped && <OmniGlassSurface width={44} height={44} borderRadius={22} />}
+          {glass && !grouped && <OmniGlassSurface width={36} height={36} borderRadius={18} />}
         </>
       ) : (
         children

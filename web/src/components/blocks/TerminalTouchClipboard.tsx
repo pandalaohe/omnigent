@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ClipboardEvent } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -134,17 +135,22 @@ export function TerminalCopySheet({
 export function TerminalPasteBox({
   text,
   enabled,
+  sendEnter = true,
+  onSendEnterChange,
   onChange,
   onSend,
   onClose,
 }: {
   text: string | null;
   enabled: boolean;
+  sendEnter?: boolean;
+  onSendEnterChange?: (sendEnter: boolean) => void;
   onChange: (text: string) => void;
   onSend: () => void;
   onClose: () => void;
 }) {
   const descriptionId = useId();
+  const enterId = useId();
 
   return (
     <Dialog open={text !== null} onOpenChange={(next) => !next && onClose()}>
@@ -163,6 +169,18 @@ export function TerminalPasteBox({
           aria-describedby={descriptionId}
           className="min-h-24 font-mono"
         />
+        <label
+          htmlFor={enterId}
+          className="flex cursor-pointer items-center gap-2.5 select-none max-md:min-h-11"
+        >
+          <Checkbox
+            id={enterId}
+            checked={sendEnter}
+            onCheckedChange={(checked) => onSendEnterChange?.(checked === true)}
+            data-testid="terminal-paste-box-enter"
+          />
+          <span className="text-sm text-foreground">Send Enter after pasting</span>
+        </label>
         <DialogFooter>
           <Button type="button" variant="outline" className="max-md:min-h-11" onClick={onClose}>
             Cancel
