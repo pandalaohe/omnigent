@@ -66,14 +66,30 @@ def test_agent_controls_endpoint_patch_and_reset(tmp_path: Path, db_uri: str) ->
         assert "omni-auto" in body["tiers"]
         ag_entries = {e["id"]: e for e in body["agents"]["antigravity-native"]["entries"]}
         assert ag_entries["auto"]["label"] == "Auto"
+        assert ag_entries["auto"]["description"] == "Antigravity's official Auto mode"
         assert ag_entries["omni-auto"]["label"] == "Omni auto"
         assert ag_entries["omni-auto"]["base"] == "accept-edits"
         pi_entries = {e["id"]: e for e in body["agents"]["pi-native"]["entries"]}
         assert pi_entries["auto"]["label"] == "Omni auto"
+        assert pi_entries["auto"]["description"] == (
+            "Allow tools by default and ask on severe-risk actions; no OS sandbox"
+        )
         assert "omni-auto" not in pi_entries
+        pi_sdk_entries = {e["id"]: e for e in body["agents"]["pi"]["entries"]}
+        assert pi_sdk_entries["auto"]["description"] == pi_entries["auto"]["description"]
         claude_entries = {e["id"]: e for e in body["agents"]["claude-native"]["entries"]}
         assert "auto" in claude_entries
+        assert claude_entries["auto"]["description"] == "Claude's official Auto mode"
         assert "omni-auto" not in claude_entries
+        claude_sdk_entries = {e["id"]: e for e in body["agents"]["claude-sdk"]["entries"]}
+        assert claude_sdk_entries["auto"]["description"] == (
+            "Auto-runs; a classifier blocks risky actions; pre-approves Omnigent tools"
+        )
+        for codex_key in ("codex-native", "codex"):
+            codex_entries = {e["id"]: e for e in body["agents"][codex_key]["entries"]}
+            assert codex_entries["read-only"]["description"] == (
+                "Read files only; approval required to edit files or access the internet"
+            )
 
         # Edit AG auto mode and hide plan
         patch_resp = client.patch(

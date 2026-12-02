@@ -183,13 +183,33 @@ def test_separate_tiers_and_pi_relabel_empty_document() -> None:
     assert pi_auto.id == "auto"
     assert pi_auto.concept == "omni-automatic"
     assert pi_auto.answerer == "rules"
+    assert pi_auto.description == (
+        "Allow tools by default and ask on severe-risk actions; no OS sandbox"
+    )
     assert pi.entry_for("omni-auto") == pi_auto
+    pi_sdk_auto = effective_controls("pi", None).entry_for("auto")
+    assert pi_sdk_auto is not None and pi_sdk_auto.description == pi_auto.description
 
-    # Claude has its own Auto and no Omni auto (deferred per D2)
+    # Claude native keeps its official Auto copy; Claude SDK notes Omnigent relay pre-approval
     claude = effective_controls("claude-native", None)
     claude_ids = [entry.id for entry in claude.entries]
     assert "auto" in claude_ids
     assert "omni-auto" not in claude_ids
+    assert claude.entry_for("auto") is not None
+    assert claude.entry_for("auto").description == "Claude's official Auto mode"
+    claude_sdk_auto = effective_controls("claude-sdk", None).entry_for("auto")
+    assert claude_sdk_auto is not None
+    assert claude_sdk_auto.description == (
+        "Auto-runs; a classifier blocks risky actions; pre-approves Omnigent tools"
+    )
+
+    # Codex native & SDK align read-only copy with codex_approval_modes
+    for codex_harness in ("codex-native", "codex"):
+        ro = effective_controls(codex_harness, None).entry_for("read-only")
+        assert ro is not None
+        assert ro.description == (
+            "Read files only; approval required to edit files or access the internet"
+        )
 
 
 def test_concept_translation_d3_rule() -> None:

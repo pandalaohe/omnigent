@@ -122,8 +122,6 @@ export function permissionModeConcept(
 export const AGY_NATIVE_PERMISSION_TIER_LABEL_KEY = "omnigent.antigravity_native.permission_tier";
 export const AGY_NATIVE_DEFAULT_PERMISSION_TIER = "auto";
 export const AGY_NATIVE_FULL_PERMISSION_TIER = "full";
-export const HOST_TIER_AUTO_DESCRIPTION =
-  "Allow tools by default and ask on severe-risk actions; no OS sandbox";
 export const AGY_NATIVE_PERMISSION_TIERS: NativeHarnessMode[] = [
   { value: "ask", label: "Ask every time", description: "Ask before each tool call", args: [] },
   { value: "plan", label: "Plan", description: "Planning and read-only tools only", args: [] },
@@ -148,9 +146,15 @@ export const AGY_NATIVE_PERMISSION_TIERS: NativeHarnessMode[] = [
 ];
 export const PI_PERMISSION_TIERS: NativeHarnessMode[] = AGY_NATIVE_PERMISSION_TIERS.map((option) =>
   option.value === "auto"
-    ? { ...option, label: "Omni auto", description: HOST_TIER_AUTO_DESCRIPTION }
+    ? {
+        ...option,
+        label: "Omni auto",
+        description: "Allow tools by default and ask on severe-risk actions; no OS sandbox",
+      }
     : option,
 );
+export const HOST_TIER_AUTO_DESCRIPTION =
+  PI_PERMISSION_TIERS.find((option) => option.value === "auto")?.description ?? "";
 export const PI_DEFAULT_PERMISSION_TIER = AGY_NATIVE_DEFAULT_PERMISSION_TIER;
 
 export function agyPermissionTierFromSession(
