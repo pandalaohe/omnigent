@@ -24,7 +24,7 @@ import { QuotaPreferencesSettings } from "./QuotaPreferencesSettings";
 import { ChoicePolicySettings } from "./ChoicePolicySettings";
 import { ChoiceLimitRules } from "./ChoiceLimitRules";
 import { ChoiceConversion } from "./ChoiceConversion";
-import { choiceDocumentForSave, limitRuleErrors } from "./choiceLimitEdits";
+import { choiceDocumentForSave, choiceMaxRunningErrors, limitRuleErrors } from "./choiceLimitEdits";
 import { refreshChoiceConsumers, useChoicePreviewEpoch } from "./choiceInvalidation";
 import { choiceDocumentLinks, referencedChoicePools } from "./sessionChoiceEdits";
 
@@ -134,7 +134,7 @@ export function SessionChoiceSettings() {
       setError("Save the conversion before making other edits, or discard the conversion draft.");
       return;
     }
-    const errors = limitRuleErrors(draft);
+    const errors = [...limitRuleErrors(draft), ...choiceMaxRunningErrors(draft)];
     if (errors.length) {
       setError(errors.join(" "));
       return;
@@ -792,7 +792,7 @@ export function SessionChoiceSettings() {
                               aria-label={`${tile.display_name} max running`}
                               className="h-8 w-20"
                               type="number"
-                              min={1}
+                              min={0}
                               step={1}
                               placeholder="No limit"
                               value={limits.maxRunning ?? ""}
@@ -803,6 +803,11 @@ export function SessionChoiceSettings() {
                                 })
                               }
                             />
+                            {limits.maxRunning === 0 && (
+                              <span className="mt-1 block text-xs font-medium text-warning">
+                                Paused
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 tabular-nums">
                             {meters.data?.running[tile.id]?.length ?? 0}

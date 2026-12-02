@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 CHOICE_LABEL = "omnigent.session_choice"
 SLOT_LABEL = "omnigent.startup.session_choice"
+PAUSED_REASON = "Paused (maxRunning is 0)"
 CounterKey = tuple[str, str, str, int, int]
 
 _QUOTA_RESET = re.compile(
@@ -87,7 +88,7 @@ def quota_reset_at(message: str, now: float) -> float | None:
     return reset_at if 0 < reset_at - now <= 366 * 86400 else None
 
 
-PositiveInt = Annotated[int, Field(strict=True, ge=1)]
+NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 Identifier = Annotated[StrictStr, Field(min_length=1, max_length=32)]
 RoutePrefix = Annotated[StrictStr, Field(pattern=r"^[^/\s]+$")]
 PoolName = Annotated[StrictStr, Field(min_length=1)]
@@ -111,7 +112,7 @@ class Link(_DocumentModel):
     model: StrictStr | None = None
     effort: StrictStr | None = None
     meter: StrictStr | None = None
-    max_running: PositiveInt | None = None
+    max_running: NonNegativeInt | None = None
     fallback_mode: Literal["drain", "return"] | None = None
     permission_tier: LinkPermissionTier | None = None
 
@@ -178,7 +179,7 @@ class Reserve(_DocumentModel):
 class TileLimits(_DocumentModel):
     reserve: Reserve | None = None
     reserve_exempt: tuple[Identifier, ...] = ()
-    max_running: PositiveInt | None = None
+    max_running: NonNegativeInt | None = None
 
 
 class ReservePatch(_DocumentModel):
@@ -242,7 +243,7 @@ class LimitRule(_DocumentModel):
     host: Annotated[StrictStr, Field(min_length=1)] | None = None
     model: Annotated[StrictStr, Field(min_length=1)] | None = None
     members: Annotated[tuple[LimitScope, ...], Field(min_length=1)] | None = None
-    max_running: PositiveInt | None = None
+    max_running: NonNegativeInt | None = None
     reserve: ReservePatch | None = None
     reserve_exempt: tuple[Identifier, ...] = ()
 
@@ -341,18 +342,27 @@ class EvaluatedBindingCap:
         return None if self.running_ids is None else self.cap.max_running - len(self.running_ids)
 
     @property
+    def paused(self) -> bool:
+        return self.cap.max_running == 0
+
+    @property
     def blocked(self) -> bool:
-        return self.running_ids is not None and len(self.running_ids) >= self.cap.max_running
+        return self.paused or (
+            self.running_ids is not None and len(self.running_ids) >= self.cap.max_running
+        )
 
 
 def _cap_tightness_key(item: EvaluatedBindingCap) -> tuple[int, int, int, str]:
+    if item.paused:
+        remaining = 0 if item.remaining is None else item.remaining
+        return (0, min(0, remaining), item.cap.max_running, item.cap.rule_id)
     if item.blocked:
         assert item.remaining is not None
-        return (0, item.remaining, item.cap.max_running, item.cap.rule_id)
+        return (1, item.remaining, item.cap.max_running, item.cap.rule_id)
     if item.running_ids is None:
-        return (1, 0, item.cap.max_running, item.cap.rule_id)
+        return (2, 0, item.cap.max_running, item.cap.rule_id)
     assert item.remaining is not None
-    return (2, item.remaining, item.cap.max_running, item.cap.rule_id)
+    return (3, item.remaining, item.cap.max_running, item.cap.rule_id)
 
 
 @dataclass(frozen=True)
@@ -1358,12 +1368,258 @@ def candidate_lines(settings, link, request, readings, floor_off, now):
     )
 
 
+def _legacy_max_running(
+    settings: SessionChoice,
+    link: Link,
+    product: str | None,
+    groups: ProviderGroups | None = None,
+) -> int | None:
+    legacy = pool_limits(settings, link, product, groups or {})
+    cap = legacy.max_running if link.meter else link.max_running
+    if (
+        link._bound_pool is not None or codex_route_pool(settings, link.model, product, groups)
+    ) and legacy.max_running is not None:
+        cap = legacy.max_running
+    return cap
+
+
+def _model_dependent_cap_override(settings: SessionChoice, agent: str, host: str | None) -> bool:
+    return any(
+        rule.members is None
+        and rule.agent == agent
+        and (rule.host is None or rule.host == host)
+        and rule.model is not None
+        and "max_running" in rule.model_fields_set
+        and rule.max_running != 0
+        for rule in settings.limit_rules
+    )
+
+
+def _paused_skip(
+    settings: SessionChoice,
+    link: Link,
+    request: ChoiceRequest,
+    running: Mapping[str, tuple[str, ...]] | None = None,
+) -> Skipped | None:
+    product = request.products.get(link.agent_id, link.agent_id)
+    if _legacy_max_running(settings, link, product, request.provider_groups) == 0:
+        return Skipped(link, "paused")
+    if settings.schema_version != 2:
+        return None
+    if link.model is None:
+        for rule in settings.limit_rules:
+            if (
+                rule.members is not None
+                and rule.max_running == 0
+                and any(
+                    scope.agent == link.agent_id
+                    and (scope.host is None or scope.host == request.host)
+                    and scope.model is None
+                    for scope in rule.members
+                )
+            ):
+                return Skipped(link, "paused", rule_id=rule.id)
+        single = resolve_limit_rules(
+            settings.limit_rules,
+            agent=link.agent_id,
+            host=request.host,
+            model=None,
+            groups=request.provider_groups,
+        )["maxRunning"]
+        if (
+            single.defined
+            and single.value == 0
+            and not _model_dependent_cap_override(settings, link.agent_id, request.host)
+        ):
+            return Skipped(link, "paused", rule_id=single.source_rule_id)
+        return None
+    caps = resolve_binding_caps(
+        settings.limit_rules,
+        agent=link.agent_id,
+        host=request.host,
+        model=link.model,
+        groups=request.provider_groups,
+    )
+    if not caps:
+        return None
+    evaluated = evaluate_binding_caps(caps, running or {}, request.provider_groups)
+    if evaluated and evaluated[0].paused:
+        return Skipped(link, "paused", rule_id=evaluated[0].cap.rule_id)
+    return None
+
+
+def paused_summary(
+    settings: SessionChoice,
+    host: str,
+    products: Mapping[str, str | None],
+    groups: ProviderGroups | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Summarize active maxRunning=0 pauses on ``host`` for discovery callers."""
+    if not active_on(settings, host):
+        return [], {}
+    entries: list[dict[str, Any]] = []
+    paused_pools: set[str] = set()
+    for pool, limits in sorted(canonical_pool_values(settings.limits, groups or {}).items()):
+        if limits.max_running == 0:
+            paused_pools.add(pool)
+            entries.append({"scope": "pool", "pool": pool})
+
+    seen_link_keys: set[tuple[str, str, str | None]] = set()
+    link_paused_models: dict[str, set[str | None]] = {}
+    link_open_models: dict[str, set[str | None]] = {}
+    candidate_agents: set[str] = set()
+    for work_type, tiers in settings.hosts.get(host, {}).items():
+        for tier in tiers:
+            for row in tier:
+                for raw_link in row.links:
+                    product = products.get(raw_link.agent_id, raw_link.agent_id)
+                    pool = pool_of(settings, raw_link, product, groups)
+                    cap_zero = _legacy_max_running(settings, raw_link, product, groups) == 0
+                    v2_rule_id: str | None = None
+                    if settings.schema_version == 2:
+                        caps = resolve_binding_caps(
+                            settings.limit_rules,
+                            agent=raw_link.agent_id,
+                            host=host,
+                            model=raw_link.model,
+                            groups=groups,
+                        )
+                        paused_cap = next((cap for cap in caps if cap.max_running == 0), None)
+                        if paused_cap is not None:
+                            cap_zero = True
+                            v2_rule_id = paused_cap.rule_id
+                    candidate_agents.add(raw_link.agent_id)
+                    if cap_zero:
+                        link_paused_models.setdefault(raw_link.agent_id, set()).add(raw_link.model)
+                        link_key = (work_type, raw_link.agent_id, raw_link.model)
+                        if (
+                            raw_link.max_running == 0 or pool in paused_pools
+                        ) and link_key not in seen_link_keys:
+                            seen_link_keys.add(link_key)
+                            link_entry: dict[str, Any] = {
+                                "scope": "link",
+                                "work_type": work_type,
+                                "agent_id": raw_link.agent_id,
+                            }
+                            if raw_link.model is not None:
+                                link_entry["model"] = raw_link.model
+                            if pool in paused_pools and raw_link.max_running != 0:
+                                link_entry["pool"] = pool
+                            if v2_rule_id is not None:
+                                link_entry["ruleId"] = v2_rule_id
+                            entries.append(link_entry)
+                    else:
+                        link_open_models.setdefault(raw_link.agent_id, set()).add(raw_link.model)
+
+    unconditional_members: set[str] = set()
+    agent_default_paused: set[str] = set()
+    rule_paused_models: dict[str, set[str]] = {}
+    rule_open_models: dict[str, set[str]] = {}
+    if settings.schema_version == 2:
+        for rule in settings.limit_rules:
+            matching_scopes = [
+                scope for scope in rule.scopes if scope.host is None or scope.host == host
+            ]
+            if not matching_scopes:
+                continue
+            if rule.max_running == 0:
+                entries.append(
+                    {
+                        "scope": "rule",
+                        "ruleId": rule.id,
+                        "members": [
+                            scope.model_dump(exclude_none=True) for scope in matching_scopes
+                        ],
+                    }
+                )
+            for scope in matching_scopes:
+                candidate_agents.add(scope.agent)
+                if rule.members is not None and rule.max_running == 0:
+                    if scope.model is None:
+                        unconditional_members.add(scope.agent)
+                    else:
+                        rule_paused_models.setdefault(scope.agent, set()).add(scope.model)
+
+        for agent in sorted(candidate_agents):
+            base_cap = resolve_limit_rules(
+                settings.limit_rules, agent=agent, host=host, model=None, groups=groups
+            )["maxRunning"]
+            if base_cap.defined and base_cap.value == 0:
+                agent_default_paused.add(agent)
+            link_paused_canonical = {
+                canonical_model(m, groups or {})
+                for m in link_paused_models.get(agent, set())
+                if m is not None
+            }
+            seen_models = {
+                rule.model
+                for rule in settings.limit_rules
+                if rule.members is None
+                and rule.agent == agent
+                and (rule.host is None or rule.host == host)
+                and rule.model is not None
+            }
+            for model in sorted(seen_models):
+                caps = resolve_binding_caps(
+                    settings.limit_rules, agent=agent, host=host, model=model, groups=groups
+                )
+                model_link_paused = canonical_model(
+                    model, groups or {}
+                ) in link_paused_canonical or (
+                    None in link_paused_models.get(agent, set())
+                    and model not in link_open_models.get(agent, set())
+                )
+                if any(cap.max_running == 0 for cap in caps):
+                    rule_paused_models.setdefault(agent, set()).add(model)
+                elif not model_link_paused:
+                    rule_open_models.setdefault(agent, set()).add(model)
+
+    by_agent: dict[str, dict[str, Any]] = {}
+    for agent in sorted(candidate_agents):
+        open_link_models = link_open_models.get(agent, set())
+        open_models = {m for m in open_link_models if m is not None} | rule_open_models.get(
+            agent, set()
+        )
+        paused_tier_models = link_paused_models.get(agent, set())
+        paused_models = (
+            {m for m in paused_tier_models if m is not None} | rule_paused_models.get(agent, set())
+        ) - open_models
+        has_open_link = bool(open_link_models)
+        has_open_override = bool(rule_open_models.get(agent))
+        all_models_paused = (
+            None in paused_tier_models and not has_open_link and not has_open_override
+        )
+        if (
+            agent in unconditional_members
+            or (agent in agent_default_paused and not has_open_link and not has_open_override)
+            or all_models_paused
+        ):
+            by_agent[agent] = {"paused": True, "paused_reason": PAUSED_REASON}
+        elif agent in agent_default_paused and open_models:
+            by_agent[agent] = {
+                "paused_except_models": sorted(open_models),
+                "paused_reason": PAUSED_REASON,
+            }
+        elif paused_models:
+            by_agent[agent] = {
+                "paused_models": sorted(paused_models),
+                "paused_reason": PAUSED_REASON,
+            }
+        elif agent in agent_default_paused:
+            by_agent[agent] = {"paused_partially": True, "paused_reason": PAUSED_REASON}
+    return entries, by_agent
+
+
 def check_candidate_limits(
     settings, work_type, link, request, readings, running, floor_off, now, *, user_named=False
 ) -> Skipped | None:
     link = _candidate_link(settings, link, request)
     if (until := (request.link_exclusions or {}).get(link.agent_id, 0)) > now:
         return Skipped(link, "excluded", until)
+    # Paused caps (0) precede quota/busy/user_named so they neither queue nor bypass.
+    paused = _paused_skip(settings, link, request, running)
+    if paused is not None:
+        return paused
     if (
         settings.schema_version == 2
         and link.model is None
@@ -1376,6 +1632,7 @@ def check_candidate_limits(
             )
             and (
                 not user_named
+                or rule.max_running == 0
                 or (
                     rule.reserve is not None
                     and bool(rule.reserve.model_fields_set & {"mode", "window", "stop_pct"})
@@ -1395,12 +1652,7 @@ def check_candidate_limits(
         return None
     product = request.products.get(link.agent_id, link.agent_id)
     pool = pool_of(settings, link, product, request.provider_groups)
-    legacy = pool_limits(settings, link, product, request.provider_groups)
-    cap = legacy.max_running if link.meter else link.max_running
-    if (
-        link._bound_pool is not None or codex_route_pool(settings, link.model, product)
-    ) and legacy.max_running is not None:
-        cap = legacy.max_running
+    cap = _legacy_max_running(settings, link, product, request.provider_groups)
     if cap is not None:
         if isinstance(running, RunningSnapshot) and (
             not running.available
@@ -1751,8 +2003,6 @@ def _filter_link(
             settings, link.model, product, request.provider_groups
         ):
             return Skipped(link, "model_mismatch")
-    if needs_route_model(settings, link, product, request.provider_groups):
-        return Skipped(link, "model_unavailable")
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
@@ -1764,6 +2014,12 @@ def _filter_link(
         return Skipped(link, "same_family")
     if pool in {canonical_pool(value, request.provider_groups) for value in request.exclude}:
         return Skipped(link, "excluded", now + 600)
+    if needs_route_model(settings, link, product, request.provider_groups):
+        if (request.link_exclusions or {}).get(link.agent_id, 0) <= now:
+            paused = _paused_skip(settings, link, request, running)
+            if paused is not None:
+                return paused
+        return Skipped(link, "model_unavailable")
     failure = check_candidate_limits(
         settings, work_type, link, request, readings, running, floor_off, now
     )
@@ -1803,6 +2059,7 @@ def link_closed(
     )
     return (
         (request.link_exclusions or {}).get(link.agent_id, 0) > now
+        or _paused_skip(settings, link, request) is not None
         or _pool_cooldown(pool, request, cooldowns) > now
         or _quota_failure(settings, work_type, link, request, readings, floor_off, now) is not None
     )
@@ -2062,8 +2319,26 @@ def plan_choice(
             ),
             drops=tuple(drops),
         )
+    _PRE_LIMIT_SKIPS = frozenset(
+        {
+            "blocked_for_project",
+            "unavailable",
+            "model_mismatch",
+            "above_caller",
+            "same_family",
+            "excluded",
+        }
+    )
+    post_filter = [item for item in skipped if item.why not in _PRE_LIMIT_SKIPS]
+    all_paused = bool(post_filter) and all(item.why == "paused" for item in post_filter)
     reason = "No eligible link"
-    if request.required_model is not None:
+    if all_paused:
+        reason = (
+            f"{PAUSED_REASON} for requested model {request.required_model!r}"
+            if request.required_model is not None
+            else PAUSED_REASON
+        )
+    elif request.required_model is not None:
         reason = f"No eligible link for requested model {request.required_model!r}"
     elif any(item.why == "model_unavailable" for item in skipped):
         reason = "Choose a model for this Codex route"

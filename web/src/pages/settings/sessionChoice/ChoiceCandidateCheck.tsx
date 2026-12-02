@@ -10,7 +10,7 @@ import {
   type SessionChoiceDocument,
 } from "./sessionChoiceData";
 import type { ChoiceAgent } from "./sessionChoiceEdits";
-import { limitRuleErrors } from "./choiceLimitEdits";
+import { choiceMaxRunningErrors, limitRuleErrors } from "./choiceLimitEdits";
 
 const FIELD_LABELS: Record<string, string> = {
   maxRunning: "Max running",
@@ -54,7 +54,7 @@ export function ChoiceCandidateCheck({
     setError(null);
     setResult(null);
     try {
-      const errors = limitRuleErrors(document);
+      const errors = [...limitRuleErrors(document), ...choiceMaxRunningErrors(document)];
       if (errors.length) throw new Error(errors.join(" "));
       const data = await choiceRequest<ChoiceCandidatePreview>("/preview", {
         method: "POST",
@@ -208,7 +208,9 @@ export function ChoiceCandidateCheck({
                 : data.check.state === "blocked"
                   ? "Blocked"
                   : "Unknown"}
-              {data.check.reason ? ` · ${data.check.reason}` : ""}
+              {data.check.reason
+                ? ` · ${data.check.reason === "paused" ? "Paused (maxRunning is 0)" : data.check.reason}`
+                : ""}
             </p>
             <p className="text-muted-foreground">
               {data.policyActive
@@ -231,9 +233,11 @@ export function ChoiceCandidateCheck({
                       ? "No additional limit"
                       : field.value === null
                         ? "Explicitly unlimited / no threshold"
-                        : Array.isArray(field.value)
-                          ? field.value.join(", ") || "No exemptions"
-                          : String(field.value)}
+                        : name === "maxRunning" && (field.paused || field.value === 0)
+                          ? "0 (Paused)"
+                          : Array.isArray(field.value)
+                            ? field.value.join(", ") || "No exemptions"
+                            : String(field.value)}
                   </dd>
                   {field.sourceRuleId && (
                     <dd className="break-words text-muted-foreground">
@@ -265,7 +269,7 @@ export function ChoiceCandidateCheck({
                       {field.bindingRules!.map((cap) => (
                         <span key={cap.ruleId} className="block break-words">
                           {cap.ruleId}: {cap.countState === "known" ? cap.runningCount : "Unknown"}/
-                          {cap.maxRunning} (
+                          {cap.paused || cap.maxRunning === 0 ? "0 (Paused)" : cap.maxRunning} (
                           {cap.members
                             .map(
                               (member) =>
@@ -285,10 +289,10 @@ export function ChoiceCandidateCheck({
                 Legacy pool constraints still apply: {data.legacyChecks.pool}. Explicit unlimited
                 does not remove them.
                 {data.legacyChecks.limits?.maxRunning != null
-                  ? ` Pool max: ${data.legacyChecks.limits.maxRunning}.`
+                  ? ` Pool max: ${data.legacyChecks.limits.maxRunning === 0 ? "0 (Paused)" : data.legacyChecks.limits.maxRunning}.`
                   : ""}
                 {data.legacyChecks.linkMaxRunning != null
-                  ? ` Link max: ${data.legacyChecks.linkMaxRunning}.`
+                  ? ` Link max: ${data.legacyChecks.linkMaxRunning === 0 ? "0 (Paused)" : data.legacyChecks.linkMaxRunning}.`
                   : ""}
               </p>
             )}

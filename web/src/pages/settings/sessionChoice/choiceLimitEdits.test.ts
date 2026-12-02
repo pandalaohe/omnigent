@@ -10,7 +10,9 @@ import {
 import { projectChoiceDrainTags } from "./choiceDrainLocks";
 import {
   choiceDocumentForSave,
+  choiceMaxRunningErrors,
   limitRuleErrors,
+  linkPaused,
   moveLimitRule,
   replaceLimitRules,
 } from "./choiceLimitEdits";
@@ -66,7 +68,7 @@ it("upgrades only when rules are edited and preserves remaining legacy constrain
   });
 });
 
-it.each([0, -1, 1.5, NaN, Infinity])(
+it.each([-1, 1.5, NaN, Infinity])(
   "rejects invalid concurrency %s before JSON can turn it into unlimited",
   (maxRunning) => {
     const next = document();
@@ -74,6 +76,47 @@ it.each([0, -1, 1.5, NaN, Infinity])(
     expect(limitRuleErrors(next)).toHaveLength(1);
   },
 );
+
+it("accepts 0 maxRunning in limit rules, pool limits, and links while rejecting negatives", () => {
+  const valid = document();
+  valid.limitRules![0].maxRunning = 0;
+  valid.limits = { pool: { maxRunning: 0 } };
+  valid.presets = [{ id: "p", name: "Preset", links: [{ agent: "agent-a", maxRunning: 0 }] }];
+  valid.hosts = {
+    "host-a": { work: [[{ links: [{ agent: "agent-a", model: "opus", maxRunning: 0 }] }]] },
+  };
+  expect(limitRuleErrors(valid)).toEqual([]);
+  expect(choiceMaxRunningErrors(valid)).toEqual([]);
+
+  const invalidPool = structuredClone(valid);
+  invalidPool.limits.pool.maxRunning = -1;
+  expect(choiceMaxRunningErrors(invalidPool)).toHaveLength(1);
+
+  const invalidPreset = structuredClone(valid);
+  invalidPreset.presets[0].links[0].maxRunning = -1;
+  expect(choiceMaxRunningErrors(invalidPreset)).toHaveLength(1);
+
+  const invalidHostLink = structuredClone(valid);
+  invalidHostLink.hosts["host-a"].work[0][0].links[0].maxRunning = 1.5;
+  expect(choiceMaxRunningErrors(invalidHostLink)).toHaveLength(1);
+});
+
+it("computes linkPaused from explicit link and metered pool zero caps", () => {
+  const doc: SessionChoiceDocument = {
+    ...structuredClone(EMPTY_CHOICE),
+    schemaVersion: 2,
+    limits: { pausedPool: { maxRunning: 0 }, openPool: { maxRunning: 2 } },
+    limitRules: [
+      { id: "host-open", agent: "agent-b", host: "host-a", maxRunning: 2 },
+      { id: "model-paused", agent: "agent-b", model: "m", maxRunning: 0 },
+    ],
+  };
+  expect(linkPaused({ agent: "agent-a", maxRunning: 0 }, doc)).toBe(true);
+  expect(linkPaused({ agent: "agent-a", maxRunning: 2 }, doc)).toBe(false);
+  expect(linkPaused({ agent: "agent-a", meter: "pausedPool" }, doc)).toBe(true);
+  expect(linkPaused({ agent: "agent-a", meter: "openPool" }, doc)).toBe(false);
+  expect(linkPaused({ agent: "agent-b", model: "m" }, doc)).toBe(false);
+});
 
 it.each([-1, 101, NaN, Infinity])("rejects invalid percentage %s", (pct) => {
   const next = document();

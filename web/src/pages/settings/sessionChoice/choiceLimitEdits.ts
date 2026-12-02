@@ -1,4 +1,4 @@
-import type { ChoiceLimitRule, SessionChoiceDocument } from "./sessionChoiceData";
+import type { ChoiceLimitRule, ChoiceLink, SessionChoiceDocument } from "./sessionChoiceData";
 
 export function choiceDocumentForSave(
   document: SessionChoiceDocument,
@@ -62,8 +62,8 @@ export function limitRuleErrors(document: SessionChoiceDocument): string[] {
     } else if (!(rule.agent ?? "").trim()) {
       errors.push(`${prefix}: choose an agent.`);
     }
-    if (rule.maxRunning != null && (!Number.isSafeInteger(rule.maxRunning) || rule.maxRunning < 1))
-      errors.push(`${prefix}: max running must be a positive integer.`);
+    if (rule.maxRunning != null && (!Number.isSafeInteger(rule.maxRunning) || rule.maxRunning < 0))
+      errors.push(`${prefix}: max running must be 0 or a positive integer.`);
     for (const key of ["pct", "stopPct"] as const) {
       const value = rule.reserve?.[key];
       if (value != null && (!Number.isFinite(value) || value < 0 || value > 100))
@@ -71,4 +71,42 @@ export function limitRuleErrors(document: SessionChoiceDocument): string[] {
     }
   }
   return errors;
+}
+
+function isValidMaxRunning(value: number | null | undefined): boolean {
+  return value == null || (Number.isSafeInteger(value) && value >= 0);
+}
+
+export function choiceMaxRunningErrors(document: SessionChoiceDocument): string[] {
+  const errors: string[] = [];
+  for (const [pool, limit] of Object.entries(document.limits)) {
+    if (!isValidMaxRunning(limit.maxRunning))
+      errors.push(`Pool ${pool}: max running must be 0 or a positive integer.`);
+  }
+  for (const preset of document.presets) {
+    for (const link of preset.links) {
+      if (!isValidMaxRunning(link.maxRunning))
+        errors.push(`Preset ${preset.name}: link max running must be 0 or a positive integer.`);
+    }
+  }
+  for (const [host, workTypes] of Object.entries(document.hosts)) {
+    for (const [workType, tiers] of Object.entries(workTypes)) {
+      for (const tier of tiers) {
+        for (const row of tier) {
+          for (const link of row.links) {
+            if (!isValidMaxRunning(link.maxRunning))
+              errors.push(
+                `${host} / ${workType}: link max running must be 0 or a positive integer.`,
+              );
+          }
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+export function linkPaused(link: ChoiceLink, document: SessionChoiceDocument): boolean {
+  if (link.meter) return document.limits[link.meter]?.maxRunning === 0;
+  return link.maxRunning === 0;
 }

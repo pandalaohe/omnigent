@@ -205,3 +205,48 @@ it("renders multi-member scopes and every binding cap rule with its running coun
   expect(screen.getByText(/opus-cap: 3\/3/)).toBeInTheDocument();
   expect(screen.getByText(/base: 2\/5/)).toBeInTheDocument();
 });
+
+it("displays paused state when maxRunning is 0", async () => {
+  const paused: ChoiceCandidatePreview = response();
+  paused.check = { state: "blocked", reason: "paused" };
+  paused.legacyChecks = { pool: "pool-a", limits: { maxRunning: 0 }, linkMaxRunning: 0 };
+  paused.effectiveLimits.maxRunning = {
+    defined: true,
+    value: 0,
+    paused: true,
+    sourceRuleId: "base",
+    specificity: 1,
+    scope: { agent: "agent-a" },
+    runningCount: 0,
+    reservedCount: 0,
+    countState: "known",
+    bindingRules: [
+      {
+        ruleId: "base",
+        maxRunning: 0,
+        paused: true,
+        members: [{ agent: "agent-a" }],
+        runningCount: 0,
+        reservedCount: 0,
+        countState: "known",
+      },
+    ],
+  };
+  request.mockResolvedValue(paused);
+  render(
+    <ChoiceCandidateCheck
+      {...props}
+      document={{
+        ...document,
+        limitRules: [{ id: "base", agent: "agent-a", maxRunning: 0 }],
+      }}
+    />,
+  );
+  open();
+  fireEvent.click(screen.getByRole("button", { name: "Check draft" }));
+  await screen.findByText(/model-x · Blocked · Paused \(maxRunning is 0\)/);
+  expect(screen.getByText("0 (Paused)")).toBeInTheDocument();
+  expect(screen.getByText(/base: 0\/0 \(Paused\)/)).toBeInTheDocument();
+  expect(screen.getByText(/Pool max: 0 \(Paused\)\./)).toBeInTheDocument();
+  expect(screen.getByText(/Link max: 0 \(Paused\)\./)).toBeInTheDocument();
+});

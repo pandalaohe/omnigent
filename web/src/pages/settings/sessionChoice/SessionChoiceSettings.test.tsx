@@ -940,3 +940,52 @@ it("keeps saved generated limits neutral while their referenced agent identity i
   expect(within(row).queryByText(/Not referenced by current links/)).not.toBeInTheDocument();
   expect(screen.queryByRole("option", { name: "agent-old:model-x" })).not.toBeInTheDocument();
 });
+
+it("accepts 0 max running on pool limits and limit rules, renders Paused, and saves 0", async () => {
+  const tile = usageBoardData().accounts[0];
+  const settings = scopedFixture() as SessionChoiceDocument;
+  settings.limits = { "account-a": { maxRunning: 2 } };
+  settings.limitRules = [{ id: "base", agent: "agent-a", maxRunning: 1 }];
+  mocks.meters.current = {
+    meters: [
+      {
+        ...tile,
+        id: "account-a",
+        display_name: "Coding plan",
+        freshness: "fresh",
+        windows: [],
+      },
+    ],
+    running: {},
+    floors: {},
+  };
+  mocks.request.mockImplementation(async (_path: string, init?: { body?: string }) => ({
+    settings: init?.body ? JSON.parse(init.body).settings : settings,
+    revision: "rev-paused",
+  }));
+  mount();
+
+  const rule = await screen.findByRole("article", { name: "Rule 1" });
+  expect(within(rule).getByText(/Max running: 1/)).toBeInTheDocument();
+  fireEvent.click(within(rule).getByRole("button", { name: /Rule 1/ }));
+  const ruleInput = within(rule).getByRole("spinbutton", { name: "Max running value" });
+  expect(ruleInput).toHaveAttribute("min", "0");
+  fireEvent.change(ruleInput, { target: { value: "0" } });
+  expect(within(rule).getByText(/Max running: 0 \(Paused\)/)).toBeInTheDocument();
+  expect(within(rule).getAllByText("Paused").length).toBeGreaterThanOrEqual(1);
+
+  fireEvent.click(
+    screen.getByText("Legacy pool limits and current readings", { selector: "summary" }),
+  );
+  const poolInput = screen.getByRole("spinbutton", { name: "Coding plan max running" });
+  expect(poolInput).toHaveAttribute("min", "0");
+  fireEvent.change(poolInput, { target: { value: "0" } });
+  const poolCell = poolInput.closest("td")!;
+  expect(within(poolCell).getByText("Paused")).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Save session choice" }));
+  await waitFor(() => expect(mocks.request).toHaveBeenCalled());
+  const savedBody = JSON.parse(mocks.request.mock.calls[0][1].body);
+  expect(savedBody.settings.limitRules[0].maxRunning).toBe(0);
+  expect(savedBody.settings.limits["account-a"].maxRunning).toBe(0);
+});

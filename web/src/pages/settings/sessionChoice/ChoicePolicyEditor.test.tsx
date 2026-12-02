@@ -411,3 +411,36 @@ it("opens the shared preset from an ability entry and explains its other uses", 
     screen.getByRole("button", { name: "Edit Renamed code preset from ability order" }),
   ).toBeInTheDocument();
 });
+
+it("accepts 0 max running on links and shows Paused on link, metered pool, and tier row", () => {
+  function App() {
+    const [links, setLinks] = useState<ChoiceLink[]>([{ agent: "pi-cli", maxRunning: 2 }]);
+    return (
+      <ChoiceChainEditor
+        links={links}
+        onChange={setLinks}
+        agents={agents}
+        host={host}
+        meters={usageBoardData().accounts}
+        limits={{ codex: { maxRunning: 0 } }}
+      />
+    );
+  }
+  render(<App />);
+  const input = screen.getByRole("spinbutton", { name: "Link max running" });
+  expect(input).toHaveAttribute("min", "0");
+  fireEvent.change(input, { target: { value: "0" } });
+  expect(input).toHaveValue(0);
+  expect(screen.getByText("Paused")).toBeInTheDocument();
+
+  fireEvent.change(screen.getByRole("combobox", { name: "Link meter" }), {
+    target: { value: "codex" },
+  });
+  expect(screen.getByRole("note")).toHaveTextContent("Meter max running: 0 (Paused)");
+
+  const doc = document();
+  doc.presets[0].links[0].maxRunning = 0;
+  doc.hosts[host.host_id].work[0][0].links[0].maxRunning = 0;
+  mount(doc);
+  expect(screen.getAllByText("Paused").length).toBeGreaterThanOrEqual(2);
+});

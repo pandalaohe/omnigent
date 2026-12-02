@@ -697,7 +697,9 @@ async def test_failed_create_after_row_keeps_the_session_owned(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", ["session_choice_ask", "agent_busy", "agent_exhausted"])
+@pytest.mark.parametrize(
+    "code", ["session_choice_ask", "agent_busy", "agent_exhausted", "agent_paused"]
+)
 @pytest.mark.parametrize("persist_before_error", [False, True])
 async def test_session_choice_rejection_preserves_detail_and_only_cleans_up_orphans(
     open_env: dict[str, Any],

@@ -360,3 +360,61 @@ async def test_agent_list_attaches_ag_acp_and_codex_route_pool_quotas():
     assert by_id["cx-native"]["pools"]["pool-a"]["total_windows"] == 5
     assert by_id["cx-sdk"]["pool"] == "pool-a"
     assert by_id["cx-sdk"]["state"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_agent_list_projects_paused_status_from_session_choice():
+    def handle(request):
+        if request.url.path == "/v1/agents":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "ag-paused", "name": "AG Paused", "harness": "antigravity-native"},
+                        {"id": "ag-partial", "name": "AG Partial", "harness": "codex-native"},
+                        {"id": "ag-open", "name": "AG Open", "harness": "pi"},
+                    ]
+                },
+            )
+        if request.url.path.endswith("/agent-quota"):
+            return httpx.Response(
+                200,
+                json={
+                    "agents": {},
+                    "session_choice": {
+                        "enabled": True,
+                        "work_types": ["work"],
+                        "paused": [{"scope": "rule", "ruleId": "r1"}],
+                        "paused_agents": {
+                            "ag-paused": {
+                                "paused": True,
+                                "paused_reason": "Paused (maxRunning is 0)",
+                            },
+                            "ag-partial": {
+                                "paused_models": ["m-bad"],
+                                "paused_reason": "Paused (maxRunning is 0)",
+                            },
+                        },
+                    },
+                },
+            )
+        return httpx.Response(200, json={"data": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_agent_list",
+                arguments="{}",
+                server_client=client,
+                conversation_id="child",
+            )
+        )
+    by_id = {row["agent_id"]: row for row in result["builtins"]}
+    assert by_id["ag-paused"]["paused"] is True
+    assert by_id["ag-paused"]["paused_reason"] == "Paused (maxRunning is 0)"
+    assert "paused" not in by_id["ag-partial"]
+    assert by_id["ag-partial"]["paused_models"] == ["m-bad"]
+    assert "paused" not in by_id["ag-open"]
+    assert result["session_choice"]["paused"] == [{"scope": "rule", "ruleId": "r1"}]

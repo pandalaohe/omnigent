@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { XIcon } from "lucide-react";
 import { HelpTip } from "@/components/HelpTip";
+import { linkPaused } from "./choiceLimitEdits";
 import { applyPolicyDrop } from "./choicePolicyDrop";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
@@ -515,6 +516,11 @@ export function ChoicePolicyEditor({
                               document.presets.find((p) => p.id === row.preset)?.name ??
                               "Adjusted preset";
                             const first = row.links[0];
+                            const allPaused =
+                              row.links.length > 0 &&
+                              row.links.every((item) => linkPaused(item, document));
+                            const somePaused =
+                              !allPaused && row.links.some((item) => linkPaused(item, document));
                             return (
                               <div
                                 key={rowId(tierIndex, index)}
@@ -551,6 +557,11 @@ export function ChoicePolicyEditor({
                                     )}
                                     {row.adjusted && (
                                       <span className="ml-1 text-xs text-warning">Adjusted</span>
+                                    )}
+                                    {(allPaused || somePaused) && (
+                                      <span className="ml-1 text-xs font-medium text-warning">
+                                        {allPaused ? "Paused" : "Partial pause"}
+                                      </span>
                                     )}
                                   </button>
                                   <button
@@ -731,6 +742,9 @@ export function ChoicePolicyEditor({
                     onClick={() => setPresetId(presetId === p.id ? null : p.id)}
                   >
                     {p.name}
+                    {p.links.length > 0 && p.links.every((item) => linkPaused(item, document)) && (
+                      <span className="ml-1.5 text-xs font-medium text-warning">Paused</span>
+                    )}
                   </button>
                 </ChoiceDraggable>
               ))}
