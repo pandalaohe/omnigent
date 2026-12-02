@@ -792,8 +792,8 @@ const ProcessTree = memo(function ProcessTree({
 const LOAD_LEVEL_LABELS: Record<SystemHostLoadLevel, string> = {
   spare: "Spare capacity",
   normal: "Normal",
-  heavy_hold: "Above heavy-work line",
-  new_session_hold: "Above new-session line",
+  heavy_hold: "Heavy work waiting",
+  new_session_hold: "New sessions waiting",
   unknown: "Incomplete data",
 };
 
@@ -846,34 +846,67 @@ function tickPosition(
 /** Room between two tick labels when their lines sit close together, in px. */
 const TICK_LABEL_GAP_PX = 34;
 
+/** Minimum horizontal clearance between two measured tick labels, in px. */
+const TICK_LABEL_CLEARANCE_PX = 4;
+
+/** Format a ruler's two tick labels with bounded precision; exact values stay in the editor. */
+export function formatRulerTicks(
+  lines: SystemLoadLinePair,
+  basis: SystemHostLoadBasis,
+): [string, string] {
+  const suffix = basis === "cpu" ? "%" : "";
+  const fmt = (value: number, maxDecimals: number) =>
+    `${Number(value.toFixed(maxDecimals))}${suffix}`;
+  const oneDec: [string, string] = [fmt(lines.heavy, 1), fmt(lines.new_session, 1)];
+  if (oneDec[0] !== oneDec[1]) return oneDec;
+  return [fmt(lines.heavy, 2), fmt(lines.new_session, 2)];
+}
+
 /**
- * Move tick labels apart until none is closer than `gap` to its neighbour while
- * keeping their order; the marks on the bar keep the true positions. Two lines
- * a few hundredths apart (4.9 and 5) would otherwise draw their numbers on top
- * of each other.
+ * Move tick labels apart until none overlaps its neighbour while keeping their
+ * order; the marks on the bar keep the true positions. When `labelWidths` are
+ * provided, spacing and edge bounds honour each label's measured width.
  */
-export function fanOutLabels(positions: number[], gap: number, width: number): number[] {
+export function fanOutLabels(
+  positions: number[],
+  gap: number,
+  width: number,
+  labelWidths?: number[],
+): number[] {
   if (positions.length < 2 || width <= 0) return positions;
   const order = positions
     .map((position, index) => ({ position, index }))
     .sort((left, right) => left.position - right.position);
   const placed = order.map((entry) => entry.position);
+  const widths =
+    labelWidths !== undefined && labelWidths.length === positions.length
+      ? order.map((entry) => Math.max(0, labelWidths[entry.index] ?? 0))
+      : null;
+  const pairGap = (index: number) =>
+    widths === null
+      ? gap
+      : Math.max(gap, (widths[index - 1] + widths[index]) / 2 + TICK_LABEL_CLEARANCE_PX);
+  const edgeHalf = (index: number) =>
+    widths === null ? gap / 2 : Math.max(gap / 2, widths[index] / 2);
+
   for (let index = 1; index < placed.length; index += 1) {
-    const overlap = placed[index - 1] + gap - placed[index];
+    const overlap = placed[index - 1] + pairGap(index) - placed[index];
     if (overlap <= 0) continue;
     placed[index - 1] -= overlap / 2;
     placed[index] += overlap / 2;
   }
-  // Keep every label's centre inside the ruler, then restore the gap the clamp
-  // just squeezed, spreading leftwards from the right edge.
-  const half = gap / 2;
+  // Keep every label's box inside the ruler, then restore each pair's gap
+  // spreading leftwards from the right edge.
   for (let index = 0; index < placed.length; index += 1) {
+    const half = edgeHalf(index);
     placed[index] = Math.min(width - half, Math.max(half, placed[index]));
   }
   const last = placed.length - 1;
-  if (placed[last] > width - half) placed[last] = width - half;
+  const lastHalf = edgeHalf(last);
+  if (placed[last] > width - lastHalf) placed[last] = width - lastHalf;
   for (let index = last; index > 0; index -= 1) {
-    if (placed[index] - placed[index - 1] < gap) placed[index - 1] = placed[index] - gap;
+    const needed = pairGap(index);
+    if (placed[index] - placed[index - 1] < needed) placed[index - 1] = placed[index] - needed;
   }
   const out = [...positions];
   order.forEach((entry, index) => {
@@ -1051,11 +1084,26 @@ function LoadRuler({
 }) {
   const [editing, setEditing] = useState<LineName | null>(null);
   const ticksRef = useRef<HTMLDivElement | null>(null);
+  const labelRefs = useRef<[HTMLDivElement | null, HTMLDivElement | null]>([null, null]);
   const width = useRulerWidth(ticksRef);
   const isCpu = basis === "cpu";
   const lineNames = Object.keys(LINE_TITLES) as LineName[];
+  const [heavyLabel, newSessionLabel] = formatRulerTicks(lines, basis);
+  const tickLabels: [string, string] = [heavyLabel, newSessionLabel];
+  const [labelWidths, setLabelWidths] = useState<[number, number] | undefined>(undefined);
+  useEffect(() => {
+    const labels: [string, string] = [heavyLabel, newSessionLabel];
+    const next: [number, number] = [0, 0];
+    for (let index = 0; index < 2; index += 1) {
+      const measured = labelRefs.current[index]?.getBoundingClientRect().width ?? 0;
+      next[index] = Math.max(measured, labels[index].length * 7 + 10);
+    }
+    setLabelWidths((prev) =>
+      prev !== undefined && prev[0] === next[0] && prev[1] === next[1] ? prev : next,
+    );
+  }, [heavyLabel, newSessionLabel, width]);
   const natural = lineNames.map((line) => (tickPosition(lines[line], lines, basis) / 100) * width);
-  const placed = width > 0 ? fanOutLabels(natural, TICK_LABEL_GAP_PX, width) : null;
+  const placed = width > 0 ? fanOutLabels(natural, TICK_LABEL_GAP_PX, width, labelWidths) : null;
   const spareCeiling = isCpu
     ? Math.min(60, Math.max(5, lines.heavy - 10))
     : Math.min(1, lines.heavy);
@@ -1087,11 +1135,14 @@ function LoadRuler({
             line === "heavy"
               ? "text-amber-700 dark:text-amber-400"
               : "text-red-700 dark:text-red-400";
-          const label = `${String(lines[line])}${tickSuffix}`;
+          const label = tickLabels[index];
           return (
             <div
               key={line}
-              className="absolute top-0 -translate-x-1/2"
+              ref={(node) => {
+                labelRefs.current[index] = node;
+              }}
+              className="absolute top-0 -translate-x-1/2 whitespace-nowrap"
               style={{
                 left:
                   placed === null
@@ -1211,10 +1262,12 @@ function HostLoad({
   host,
   isAdmin,
   nowMs,
+  fresh,
 }: {
   host: SystemStatusHost;
   isAdmin: boolean;
   nowMs: number;
+  fresh: boolean;
 }) {
   const level = host.level ?? "unknown";
   const basis: SystemHostLoadBasis = host.level_basis === "cpu" ? "cpu" : "load";
@@ -1226,14 +1279,15 @@ function HostLoad({
   const cores = host.cpu_count ?? null;
   const lines = isCpu ? host.cpu_lines : host.lines;
   const hasOwnLines = isCpu ? host.cpu_lines_source === "host" : host.lines_source === "host";
-  const rulerValue = isCpu ? cpu60s : perCore;
+  const readingExpired = !fresh || level === "unknown";
+  const rulerValue = readingExpired ? null : isCpu ? cpu60s : perCore;
   const queued = host.queued_children ?? 0;
   const levelSinceMs =
     host.level_since !== null && host.level_since !== undefined
       ? Date.parse(host.level_since)
       : Number.NaN;
   const showSince =
-    Number.isFinite(levelSinceMs) && host.state !== "needs_update" && level !== "unknown";
+    Number.isFinite(levelSinceMs) && host.state !== "needs_update" && !readingExpired;
   return (
     <div className="mt-3" data-testid={`host-load-${host.host_id}`}>
       <div className="text-xs text-muted-foreground">Load</div>
@@ -1332,10 +1386,16 @@ function HostStatusEntries({
             data-testid={`host-status-entry-${entry.writer}`}
             className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs"
           >
-            <span className="font-medium text-muted-foreground">{entry.label}</span>
-            <span className="min-w-0 font-semibold break-words text-foreground">{entry.value}</span>
+            <span className="min-w-0 max-w-full font-medium break-words text-muted-foreground">
+              {entry.label}
+            </span>
+            <span className="min-w-0 max-w-full font-semibold break-words text-foreground">
+              {entry.value}
+            </span>
             {entry.reason !== null && entry.reason !== "" && (
-              <span className="min-w-0 break-words text-muted-foreground">{entry.reason}</span>
+              <span className="min-w-0 max-w-full break-words text-muted-foreground">
+                {entry.reason}
+              </span>
             )}
             {showSince && (
               <span
@@ -1392,19 +1452,36 @@ export function HostCard({
   const uptimeNowS = Math.floor(nowMs / 60_000) * 60;
   // Offline hosts say "Last seen …", so they carry no freshness label.
   const showFreshness = hasSample && host.state === "online";
-  const cpu10s =
-    machine === null ? 0 : (host.cpu_pct?.["10s"] ?? machine.cpu_pct_10s ?? machine.cpu_pct);
+  const isCpuBasis = host.level_basis === "cpu";
+  const hasWindowedCpu =
+    (host.cpu_pct !== undefined && host.cpu_pct !== null) ||
+    machine?.cpu_pct_10s !== undefined ||
+    machine?.cpu_pct_60s !== undefined;
+  const rawCpu10s = host.cpu_pct?.["10s"] ?? machine?.cpu_pct_10s ?? null;
   const cpu60s = machine === null ? null : (host.cpu_pct?.["60s"] ?? machine.cpu_pct_60s ?? null);
-  const memPct =
+  const cpu10s: number | null =
     machine === null
       ? null
-      : (host.mem_pct ??
-        (machine.mem_total > 0 ? (machine.mem_used / machine.mem_total) * 100 : null));
+      : rawCpu10s !== null
+        ? rawCpu10s
+        : isCpuBasis || hasWindowedCpu
+          ? null
+          : machine.cpu_pct;
+  const memPct =
+    machine === null || machine.mem_total <= 0
+      ? null
+      : (host.mem_pct ?? (machine.mem_used / machine.mem_total) * 100);
   // Explicit null from host_load() clears stale GPU / idle readings even while
   // last_snapshot still holds the older machine payload.
   const gpu = host.gpu !== undefined ? host.gpu : (machine?.gpu ?? null);
   const userIdleS =
     host.user_idle_s !== undefined ? host.user_idle_s : (machine?.user_idle_s ?? null);
+  // Drop hook entries as soon as the 1 s clock passes expires_at, even between polls.
+  const activeStatusEntries = (host.status_entries ?? []).filter((entry) => {
+    const expiresMs = Date.parse(entry.expires_at);
+    return Number.isFinite(expiresMs) && expiresMs > nowMs;
+  });
+  const loadFresh = host.state === "online" && !stale;
   return (
     <section className="rounded-lg border bg-card p-4" data-testid={`host-card-${host.host_id}`}>
       <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -1439,7 +1516,7 @@ export function HostCard({
         <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           <Metric
             label="CPU"
-            value={formatPct(cpu10s)}
+            value={cpu10s !== null ? formatPct(cpu10s) : "—"}
             detail={cpu60s !== null ? `60s avg ${formatPct(cpu60s)}` : undefined}
           />
           <Metric
@@ -1471,10 +1548,10 @@ export function HostCard({
       )}
       {/* Lines stay editable while a host is offline or has not sent resources yet. */}
       {(machine !== null || host.lines !== undefined || host.cpu_lines !== undefined) && (
-        <HostLoad host={host} isAdmin={isAdmin} nowMs={nowMs} />
+        <HostLoad host={host} isAdmin={isAdmin} nowMs={nowMs} fresh={loadFresh} />
       )}
-      {host.status_entries !== undefined && host.status_entries.length > 0 && (
-        <HostStatusEntries entries={host.status_entries} nowMs={nowMs} />
+      {activeStatusEntries.length > 0 && (
+        <HostStatusEntries entries={activeStatusEntries} nowMs={nowMs} />
       )}
       {machine !== null && points.length > 0 && firstEntry !== undefined && (
         <>
