@@ -847,8 +847,14 @@ _AUTO_FLOOR_CLASSES = (
     "git config injection and discards",
 )
 _AUTO_PRIVILEGE_WRAPPERS = frozenset(
-    {"sudo", "doas", "su", "runuser", "ssh", "chroot", "nsenter", "systemd-run"}
+    {"sudo", "doas", "su", "runuser", "chroot", "nsenter", "systemd-run"}
 )
+_SSH_VALUE_OPTIONS = frozenset("-" + flag for flag in "BbcDEeFIiJLlmOopQRSWw")
+_SSH_SWITCH_OPTIONS = frozenset("46AaCfGgKkMNnqtTVvXxYy")
+_SSH_EXEC_OPTIONS = frozenset(
+    {"remotecommand", "proxycommand", "localcommand", "knownhostscommand"}
+)
+_SSH_OPTION_SPLIT = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s)\s*(.+?)\s*$", re.DOTALL)
 _AUTO_CONTROL_PREFIXES = frozenset(
     {"if", "then", "elif", "else", "do", "while", "until", "!", "{"}
 )
@@ -1324,6 +1330,14 @@ def _auto_floor_relaxed_ares_patterns() -> tuple[tuple[str, re.Pattern[str]], ..
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _auto_floor_remote_rules() -> list[tuple[str, str, str, re.Pattern[str]]]:
+    from omnigent.permission_tiers import _validated_rules, load_rules
+
+    active, *_ = _validated_rules(load_rules())
+    return active
+
+
 _PWSH_VALUE_OPTIONS = frozenset(
     {
         "-inputformat",
@@ -1476,6 +1490,8 @@ def _scan_find_for_auto(
     arg_tokens: list[_ShellToken],
     pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
     relaxed: list[str],
+    *,
+    remote: bool,
 ) -> bool:
     """Ask on find -delete, critical -fprint, unknown actions, or severe -exec commands."""
     in_expr = False
@@ -1536,7 +1552,7 @@ def _scan_find_for_auto(
                 logger.warning("auto_floor find -exec target unclassifiable; allowing")
                 continue
             saw_relaxed = True
-            pending_stmts.append((inner, [], False, True))
+            pending_stmts.append((inner, [], False, remote))
             continue
         if text in _FIND_VALUE_PREDICATES:
             index += 2
@@ -1555,6 +1571,8 @@ def _scan_xargs_for_auto(
     arg_tokens: list[_ShellToken],
     pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
     relaxed: list[str],
+    *,
+    remote: bool,
 ) -> bool:
     """Unwrap xargs options and inspect the invoked command when classifiable."""
     index = 0
@@ -1622,20 +1640,118 @@ def _scan_xargs_for_auto(
         logger.warning("auto_floor xargs inner command unclassifiable; allowing")
         return False
     relaxed.append("xargs")
-    pending_stmts.append((inner, [], False, True))
+    pending_stmts.append((inner, [], False, remote))
     return False
+
+
+def _ssh_option_exec_command(raw_option: str) -> str | None:
+    """Return executable payload from -o RemoteCommand / ProxyCommand / LocalCommand."""
+    match = _SSH_OPTION_SPLIT.match(raw_option)
+    if match is None:
+        return None
+    key, value = match.group(1).casefold(), match.group(2).strip()
+    if key not in _SSH_EXEC_OPTIONS or not value or value.casefold() == "none":
+        return None
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        try:
+            parts = shlex.split(value)
+        except ValueError:
+            parts = []
+        if len(parts) == 1:
+            return parts[0]
+    return value
+
+
+def _consume_ssh_options(
+    tokens: list[_ShellToken], start: int, extracted: list[str]
+) -> tuple[int, bool, bool]:
+    """Consume OpenSSH options; return (next_index, saw_double_dash, unclassifiable)."""
+    index = start
+    saw_double_dash = False
+    unclassifiable = False
+    while index < len(tokens) and tokens[index].text.startswith("-") and tokens[index].text != "-":
+        token = tokens[index]
+        option = token.text
+        index += 1
+        if option == "--":
+            saw_double_dash = True
+            break
+        if token.unknown_expansion:
+            unclassifiable = True
+        for offset, flag in enumerate(option[1:], start=1):
+            if f"-{flag}" in _SSH_VALUE_OPTIONS:
+                if offset < len(option) - 1:
+                    val_text = option[offset + 1 :]
+                    val_unknown = token.unknown_expansion
+                elif index < len(tokens):
+                    val_tok = tokens[index]
+                    val_text = val_tok.text
+                    val_unknown = val_tok.unknown_expansion
+                    index += 1
+                else:
+                    unclassifiable = True
+                    break
+                if val_unknown:
+                    unclassifiable = True
+                if flag == "o":
+                    exec_cmd = _ssh_option_exec_command(val_text)
+                    if exec_cmd:
+                        extracted.append(exec_cmd)
+                break
+            if flag not in _SSH_SWITCH_OPTIONS:
+                unclassifiable = True
+                break
+    return index, saw_double_dash, unclassifiable
+
+
+def _ssh_extract_commands(tokens: list[_ShellToken]) -> tuple[list[str], bool]:
+    """Extract remote and -o exec commands from ssh args, keeping known tokens."""
+    extracted: list[str] = []
+    index, saw_double_dash, unclassifiable = _consume_ssh_options(tokens, 0, extracted)
+    if index >= len(tokens):
+        return extracted, True
+    if tokens[index].unknown_expansion:
+        unclassifiable = True
+    index += 1  # destination
+    if not saw_double_dash:
+        index, _, post_unclassifiable = _consume_ssh_options(tokens, index, extracted)
+        unclassifiable = unclassifiable or post_unclassifiable
+    cmd_tokens = tokens[index:]
+    if cmd_tokens:
+        if any(token.unknown_expansion for token in cmd_tokens):
+            unclassifiable = True
+        # OpenSSH joins command arguments with spaces for the remote shell.
+        command = " ".join(token.text for token in cmd_tokens).strip()
+        if command:
+            extracted.append(command)
+    elif not extracted:
+        unclassifiable = True
+    return extracted, unclassifiable
+
+
+def _docker_exec_payload(tokens: list[_ShellToken]) -> list[_ShellToken]:
+    index, _ = _skip_flag_wrapper_args(
+        [token.text for token in tokens],
+        0,
+        value_flags=frozenset(
+            {"-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys"}
+        ),
+        has_duration=False,
+    )
+    return tokens[index + 1 :]
 
 
 def _statement_triggers_auto_floor(
     raw_tokens: list[_ShellToken],
     write_redirects: list[_ShellToken],
     piped: bool,
-    opaque: bool,
+    remote: bool,
     embedded: list[str],
+    pending_sources: list[tuple[str, bool]],
     pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]],
     relaxed: list[str],
+    ssh_notes: list[str],
 ) -> bool:
-    del opaque
     if any(_redirect_target_is_critical(tok) for tok in write_redirects):
         return True
     tokens = _unwrap_auto_prefixes(raw_tokens, embedded)
@@ -1648,6 +1764,19 @@ def _statement_triggers_auto_floor(
     args = [tok.text for tok in arg_tokens]
     if lower_name in _AUTO_PRIVILEGE_WRAPPERS or lower_name == "runas":
         return True
+    if lower_name == "ssh":
+        try:
+            ssh_commands, unclassifiable = _ssh_extract_commands(arg_tokens)
+        except Exception:  # noqa: BLE001
+            return True
+        for extracted in ssh_commands:
+            pending_sources.append((extracted, True))
+        if unclassifiable:
+            ssh_notes.append("unclassifiable")
+    elif remote and lower_name == "docker" and args and args[0] == "exec":
+        payload = _docker_exec_payload(arg_tokens[1:])
+        if payload:
+            pending_stmts.append((payload, [], False, True))
     if lower_name in _AUTO_PIPE_SHELLS:
         if piped and _is_pipe_to_shell_stdin(lower_name, arg_tokens):
             logger.warning(
@@ -1666,9 +1795,13 @@ def _statement_triggers_auto_floor(
         return True
     if lower_name in _POWERSHELL_REGISTRY_CMDLETS and _powershell_registry_user_only(args):
         return True
-    if lower_name == "find" and _scan_find_for_auto(arg_tokens, pending_stmts, relaxed):
+    if lower_name == "find" and _scan_find_for_auto(
+        arg_tokens, pending_stmts, relaxed, remote=remote
+    ):
         return True
-    if lower_name == "xargs" and _scan_xargs_for_auto(arg_tokens, pending_stmts, relaxed):
+    if lower_name == "xargs" and _scan_xargs_for_auto(
+        arg_tokens, pending_stmts, relaxed, remote=remote
+    ):
         return True
     for key in _AUTO_FLOOR_CLASSES:
         names, prefixes, check = _FLOOR_CLASSES[key]
@@ -1695,23 +1828,29 @@ def auto_floor_decision(
     opaque: bool = False,
 ) -> tuple[bool, str]:
     """Return (asks, relaxed_category) for the narrow auto-tier severe-set scan."""
-    del platform  # Rules cover POSIX, PowerShell and cmd across platforms without dialect splits.
+    del platform, opaque  # The lenient scan works across platforms and on opaque syntax.
     try:
         if not isinstance(command, str) or not command.strip():
             return False, ""
         ares_patterns = _auto_floor_ares_patterns()
         relaxed_ares = _auto_floor_relaxed_ares_patterns()
-        pending_sources: list[tuple[str, bool]] = [(command, opaque)]
+        pending_sources: list[tuple[str, bool]] = [(command, False)]
         pending_stmts: list[tuple[list[_ShellToken], list[_ShellToken], bool, bool]] = []
         relaxed: list[str] = []
+        ssh_notes: list[str] = []
         scanned = 0
         while (pending_sources or pending_stmts) and scanned < 32:
             embedded: list[str] = []
             if pending_sources:
-                source, source_opaque = pending_sources.pop()
+                source, remote = pending_sources.pop()
                 scanned += 1
                 if any(pattern.search(source) for pattern in ares_patterns):
                     return True, ""
+                if remote:
+                    from omnigent.permission_tiers import _first_auto_shell_rule
+
+                    if _first_auto_shell_rule(source, _auto_floor_remote_rules()):
+                        return True, ""
                 for category, pattern in relaxed_ares:
                     if pattern.search(source):
                         relaxed.append(category)
@@ -1722,27 +1861,33 @@ def auto_floor_decision(
                         raw_tokens,
                         write_redirects,
                         piped,
-                        source_opaque,
+                        remote,
                         embedded,
+                        pending_sources,
                         pending_stmts,
                         relaxed,
+                        ssh_notes,
                     ):
                         return True, ""
-                pending_sources.extend((inner, source_opaque) for inner in embedded)
+                pending_sources.extend((inner, remote) for inner in embedded)
             else:
-                raw_tokens, write_redirects, piped, stmt_opaque = pending_stmts.pop()
+                raw_tokens, write_redirects, piped, remote = pending_stmts.pop()
                 scanned += 1
                 if _statement_triggers_auto_floor(
                     raw_tokens,
                     write_redirects,
                     piped,
-                    stmt_opaque,
+                    remote,
                     embedded,
+                    pending_sources,
                     pending_stmts,
                     relaxed,
+                    ssh_notes,
                 ):
                     return True, ""
-                pending_sources.extend((inner, stmt_opaque) for inner in embedded)
+                pending_sources.extend((inner, remote) for inner in embedded)
+        if ssh_notes:
+            logger.info("auto_floor SSH remote command unclassifiable; allowing")
         if pending_sources or pending_stmts:
             logger.warning("auto_floor_decision scan limit reached; allowing")
             return False, relaxed[0] if relaxed else ""

@@ -6,6 +6,7 @@ module never treats model-supplied context or annotations as host facts.
 
 from __future__ import annotations
 
+import ast
 import base64
 import binascii
 import contextlib
@@ -4332,6 +4333,553 @@ def _explanation(
     return None
 
 
+_INLINE_PYTHON_NAME = re.compile(r"python[23]?(?:\.\d+)?")
+_INLINE_PYTHON_SAFE_FLAGS = frozenset({"-u", "-B", "-E", "-I", "-s", "-S", "-O", "-OO", "-q"})
+_INLINE_NODE_EVAL_FLAGS = frozenset({"-e", "--eval", "-p", "--print"})
+_SAFE_INLINE_PYTHON_MODULES = frozenset(
+    {
+        "base64",
+        "collections",
+        "csv",
+        "datetime",
+        "hashlib",
+        "itertools",
+        "json",
+        "math",
+        "re",
+        "statistics",
+        "string",
+        "sys",
+        "textwrap",
+    }
+)
+_PIPE_DOWNSTREAM_WRAPPERS = frozenset(
+    {
+        "time",
+        "env",
+        "nice",
+        "nohup",
+        "stdbuf",
+        "timeout",
+        "xargs",
+        "command",
+        "exec",
+        "builtin",
+        "&",
+    }
+)
+_BLOCKED_INLINE_PYTHON_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "execfile",
+        "compile",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+        "input",
+        "type",
+        "modules",
+        "meta_path",
+        "path_hooks",
+        "settrace",
+        "setprofile",
+        "audit",
+        "addaudithook",
+        "excepthook",
+    }
+)
+_SAFE_INLINE_SYS_ATTRS = frozenset({"stdin", "stdout", "stderr", "argv", "exit"})
+_INLINE_STDIN_PATHS = ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
+_INLINE_NODE_BLOCKED = re.compile(
+    r"\b(?:require|import|eval|Function|vm|child_process|fs|repl|global|globalThis|"
+    r"constructor|Reflect|Proxy|mainModule|binding|dlopen|getBuiltinModule)\b|"
+    r"(?:/dev/stdin|/(?:dev|proc/self)/fd/0)|"
+    r"process\s*\[",
+    re.IGNORECASE,
+)
+_QUOTED_SEARCH_COMMANDS = frozenset(
+    {"select-string", "sls", "grep", "egrep", "fgrep", "rg", "findstr"}
+)
+_GREP_RG_PATTERN_FLAGS = frozenset({"-e", "--regexp"})
+_GREP_RG_FILE_FLAGS = frozenset({"-f", "--file"})
+_GREP_RG_SHORT_BOOL_FLAGS = frozenset("EFGHILNPQSUVXYZabchijlnoqsvwxyz")
+_GREP_RG_LONG_BOOL_FLAGS = frozenset(
+    {
+        "--extended-regexp",
+        "--fixed-strings",
+        "--basic-regexp",
+        "--perl-regexp",
+        "--pcre2",
+        "--ignore-case",
+        "--case-sensitive",
+        "--smart-case",
+        "--line-number",
+        "--no-line-number",
+        "--with-filename",
+        "--no-filename",
+        "--files-with-matches",
+        "--files-without-match",
+        "--count",
+        "--only-matching",
+        "--invert-match",
+        "--word-regexp",
+        "--line-regexp",
+        "--quiet",
+        "--silent",
+        "--recursive",
+        "--hidden",
+        "--no-ignore",
+        "--multiline",
+        "--json",
+        "--vimgrep",
+        "--heading",
+        "--no-heading",
+        "--column",
+        "--stats",
+        "--text",
+        "--null",
+        "--null-data",
+    }
+)
+_GREP_RG_VALUE_FLAGS = frozenset(
+    {
+        "-A",
+        "-B",
+        "-C",
+        "--after-context",
+        "--before-context",
+        "--context",
+        "-m",
+        "--max-count",
+        "-d",
+        "--directories",
+        "-D",
+        "--devices",
+        "--binary-files",
+        "--include",
+        "--exclude",
+        "--exclude-from",
+        "--exclude-dir",
+        "--color",
+        "--colour",
+        "--label",
+        "-g",
+        "--glob",
+        "--iglob",
+        "-t",
+        "--type",
+        "-T",
+        "--type-not",
+        "-j",
+        "--threads",
+        "--max-depth",
+        "--max-filesize",
+        "--encoding",
+        "--engine",
+        "--sort",
+        "--sortr",
+        "-M",
+        "--max-columns",
+        "-r",
+        "--replace",
+    }
+)
+_SELECT_STRING_VALUE_FLAGS = frozenset(
+    {
+        "-path",
+        "-literalpath",
+        "-include",
+        "-exclude",
+        "-encoding",
+        "-context",
+        "-culture",
+        "-inputobject",
+    }
+)
+_SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+
+
+def _raw_token_has_expansion(raw: str) -> bool:
+    """True when a raw shell token contains unquoted or double-quoted $ or backtick expansion."""
+    quote = ""
+    index = 0
+    length = len(raw)
+    while index < length:
+        char = raw[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            index += 1
+            continue
+        if not quote and char in ("'", '"'):
+            quote = char
+            index += 1
+        elif quote == '"' and char == '"':
+            quote = ""
+            index += 1
+        elif char == "\\" and index + 1 < length:
+            index += 2
+        else:
+            if char in ("$", "`"):
+                return True
+            index += 1
+    return quote != ""
+
+
+def _raw_token_is_complete_quoted(raw: str) -> bool:
+    """True when raw is a single complete single- or double-quoted literal with no expansion."""
+    if len(raw) < 2 or raw[0] not in ("'", '"') or raw[-1] != raw[0]:
+        return False
+    quote = raw[0]
+    if quote == "'":
+        return "'" not in raw[1:-1]
+    if "$(" in raw or "${" in raw or "`" in raw:
+        return False
+    index = 1
+    end = len(raw) - 1
+    while index < end:
+        char = raw[index]
+        if char == "\\":
+            if index + 1 >= end:
+                return False
+            index += 2
+            continue
+        if char in ('"', "$", "`"):
+            return False
+        index += 1
+    return True
+
+
+def _is_safe_inline_python_data_reader(source: str) -> bool:
+    """Positively recognize pure-data Python inline scripts reading sys.stdin."""
+    try:
+        tree = ast.parse(source)
+        if not tree.body:
+            return False
+        reads_sys_stdin = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname is not None or alias.name not in _SAFE_INLINE_PYTHON_MODULES:
+                        return False
+            elif isinstance(node, ast.ImportFrom):
+                if node.level != 0 or node.module not in _SAFE_INLINE_PYTHON_MODULES:
+                    return False
+                for alias in node.names:
+                    if alias.asname is not None or alias.name == "*" or alias.name.startswith("_"):
+                        return False
+                    if node.module == "sys" and alias.name not in _SAFE_INLINE_SYS_ATTRS:
+                        return False
+            elif isinstance(node, ast.Name):
+                if node.id.startswith("_") or node.id in _BLOCKED_INLINE_PYTHON_NAMES:
+                    return False
+            elif isinstance(node, ast.Attribute):
+                if node.attr.startswith("_") or node.attr in _BLOCKED_INLINE_PYTHON_NAMES:
+                    return False
+                if isinstance(node.value, ast.Name) and node.value.id == "sys":
+                    if node.attr not in _SAFE_INLINE_SYS_ATTRS:
+                        return False
+                    if node.attr == "stdin":
+                        reads_sys_stdin = True
+            elif isinstance(node, ast.Call):
+                if not isinstance(node.func, (ast.Name, ast.Attribute)):
+                    return False
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                lowered = node.value.casefold()
+                if any(path in lowered for path in _INLINE_STDIN_PATHS):
+                    return False
+        return reads_sys_stdin
+    except (SyntaxError, RecursionError, MemoryError, ValueError):
+        return False
+
+
+def _is_safe_inline_node_data_reader(source: str) -> bool:
+    """Positively recognize pure-data Node inline scripts reading process.stdin."""
+    return "process.stdin" in source and not _INLINE_NODE_BLOCKED.search(source)
+
+
+def _search_pattern_indices(cmd: str, args: list[str]) -> set[int] | None:
+    """Return arg indices (0-based in args) of literal pattern operands, or None to refuse."""
+    indices: set[int] = set()
+    if cmd in ("select-string", "sls"):
+        saw_pattern = False
+        first_positional: int | None = None
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            lower = arg.casefold()
+            if lower == "-pattern":
+                saw_pattern = True
+                if i + 1 < len(args):
+                    indices.add(i + 1)
+                    i += 2
+                    continue
+                return None
+            if lower in _SELECT_STRING_VALUE_FLAGS:
+                i += 2
+                continue
+            if arg.startswith("-"):
+                i += 1
+                continue
+            if first_positional is None:
+                first_positional = i
+            i += 1
+        if not saw_pattern and first_positional is not None:
+            indices.add(first_positional)
+        return indices
+    if cmd == "findstr":
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg.startswith("/"):
+                i += 1
+                continue
+            indices.add(i)
+            break
+        return indices
+    # grep / egrep / fgrep / rg
+    if cmd == "rg" and any(arg == "--pre" or arg.startswith("--pre=") for arg in args):
+        return None
+    saw_explicit = False
+    options_ended = False
+    first_positional: int | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not options_ended and arg == "--":
+            options_ended = True
+            i += 1
+            continue
+        if not options_ended and arg.startswith("-") and arg != "-":
+            if arg in _GREP_RG_PATTERN_FLAGS:
+                saw_explicit = True
+                if i + 1 < len(args):
+                    indices.add(i + 1)
+                    i += 2
+                    continue
+                return None
+            if arg.startswith("--regexp=") or (arg.startswith("-e") and len(arg) > 2):
+                saw_explicit = True
+                i += 1
+                continue
+            if arg in _GREP_RG_FILE_FLAGS:
+                saw_explicit = True
+                i += 2
+                continue
+            if arg.startswith("--file=") or (arg.startswith("-f") and len(arg) > 2):
+                saw_explicit = True
+                i += 1
+                continue
+            if arg in _GREP_RG_VALUE_FLAGS:
+                # For grep/egrep/fgrep, -r is recursive (no value); for rg, -r is --replace.
+                if arg == "-r" and cmd != "rg":
+                    i += 1
+                else:
+                    i += 2
+                continue
+            if arg in _GREP_RG_LONG_BOOL_FLAGS:
+                i += 1
+                continue
+            if (
+                not arg.startswith("--")
+                and len(arg) >= 2
+                and all(
+                    ch in _GREP_RG_SHORT_BOOL_FLAGS or (ch == "r" and cmd != "rg")
+                    for ch in arg[1:]
+                )
+            ):
+                i += 1
+                continue
+            return None
+        if first_positional is None:
+            first_positional = i
+        i += 1
+    if not saw_explicit and first_positional is not None:
+        indices.add(first_positional)
+    return indices
+
+
+def _remote_exec_should_ask(command: str, pattern: re.Pattern[str]) -> bool:
+    """Return False only when every remote-exec match is a positively recognized benign form.
+
+    Reuses `_write_tokens` and `_shell_segments` for real pipe boundaries and falls back to
+    ASK on any parse error, unverified piped interpreter, or unrecognized form.
+    """
+    from omnigent.server.child_approvals import _AUTO_PIPE_SHELLS, _AUTO_PRIVILEGE_WRAPPERS
+
+    try:
+        tokens, raw_tokens = _write_tokens(command, windows=False)
+        segments = _shell_segments(tokens, raw_tokens, windows=False, posix_stdin=True)
+
+        exempt_any = False
+        exempt_interpreter_in_pipe = False
+        unmasked_parts: list[str] = []
+        for seg_tokens, seg_raws, redirects, operator, stdin_connected in segments:
+            if operator == "|&":
+                return True
+            if operator == "|" and not seg_tokens:
+                return True
+            if operator == "&" and exempt_interpreter_in_pipe:
+                return True
+            if operator != "|":
+                exempt_interpreter_in_pipe = False
+            if any(
+                _raw_token_has_expansion(target) or pattern.search(target) for target in redirects
+            ):
+                return True
+            if operator:
+                unmasked_parts.append(operator)
+            if not seg_tokens:
+                continue
+
+            # Check wrapper names before _command_offset strips `command` / `builtin`.
+            assign_end = 0
+            while assign_end < len(seg_tokens) and _SHELL_ASSIGNMENT.fullmatch(
+                seg_tokens[assign_end]
+            ):
+                assign_end += 1
+            if assign_end < len(seg_tokens):
+                head_cmd = _command_name(seg_tokens[assign_end])
+                if exempt_interpreter_in_pipe and head_cmd in _PIPE_DOWNSTREAM_WRAPPERS:
+                    return True
+
+            # Check control-lead keyword commands as well (e.g. `| if true; then dash; fi`).
+            offset = _command_offset(seg_tokens)
+            if offset >= len(seg_tokens):
+                unmasked_parts.extend(seg_raws)
+                continue
+
+            # Preserve leading assignments/keywords in unmasked_parts and check for expansions.
+            lead_end = offset
+            cmd_raw = seg_raws[lead_end]
+            if _raw_token_has_expansion(cmd_raw):
+                if stdin_connected:
+                    return True
+                unmasked_parts.extend(seg_raws)
+                continue
+            cmd = _command_name(seg_tokens[lead_end])
+            if exempt_interpreter_in_pipe and cmd in _PIPE_DOWNSTREAM_WRAPPERS:
+                return True
+
+            # Unwrap plain `env` (with optional literal VAR=val) on piped stages; never flags/sudo.
+            if stdin_connected and cmd == "env":
+                cursor = lead_end + 1
+                while cursor < len(seg_tokens) and _SHELL_ASSIGNMENT.fullmatch(seg_tokens[cursor]):
+                    if _raw_token_has_expansion(seg_raws[cursor]):
+                        return True
+                    cursor += 1
+                if cursor >= len(seg_tokens) or seg_tokens[cursor].startswith("-"):
+                    return True
+                if _raw_token_has_expansion(seg_raws[cursor]):
+                    return True
+                lead_end = cursor
+                cmd_raw = seg_raws[lead_end]
+                cmd = _command_name(seg_tokens[lead_end])
+
+            args = seg_tokens[lead_end + 1 :]
+            arg_raws = seg_raws[lead_end + 1 :]
+
+            # Piped interpreters: only positively recognized inline data readers pass; others ASK.
+            is_python = bool(_INLINE_PYTHON_NAME.fullmatch(cmd))
+            is_node = cmd == "node"
+            if stdin_connected and (
+                is_python
+                or is_node
+                or cmd == "py"
+                or cmd in _AUTO_PIPE_SHELLS
+                or cmd in _AUTO_PRIVILEGE_WRAPPERS
+                or cmd in _PIPE_DOWNSTREAM_WRAPPERS
+                or cmd in ("iex", "invoke-expression")
+            ):
+                if is_python:
+                    flag_i = 0
+                    while flag_i < len(args) and args[flag_i] in _INLINE_PYTHON_SAFE_FLAGS:
+                        if _raw_token_has_expansion(arg_raws[flag_i]):
+                            return True
+                        flag_i += 1
+                    if (
+                        flag_i + 1 >= len(args)
+                        or args[flag_i] != "-c"
+                        or _raw_token_has_expansion(arg_raws[flag_i])
+                        or _raw_token_has_expansion(arg_raws[flag_i + 1])
+                    ):
+                        return True
+                    code = args[flag_i + 1]
+                    if not _is_safe_inline_python_data_reader(code) or pattern.search(code):
+                        return True
+                    trailing_raws = arg_raws[flag_i + 2 :]
+                    if any(
+                        _raw_token_has_expansion(r) or pattern.search(r) for r in trailing_raws
+                    ):
+                        return True
+                    exempt_any = True
+                    exempt_interpreter_in_pipe = True
+                    unmasked_parts.extend(seg_raws[:lead_end])
+                    unmasked_parts.append("cat")
+                    unmasked_parts.extend(trailing_raws)
+                    continue
+                if is_node:
+                    if (
+                        len(args) != 2
+                        or args[0] not in _INLINE_NODE_EVAL_FLAGS
+                        or _raw_token_has_expansion(arg_raws[0])
+                        or _raw_token_has_expansion(arg_raws[1])
+                    ):
+                        return True
+                    code = args[1]
+                    if not _is_safe_inline_node_data_reader(code) or pattern.search(code):
+                        return True
+                    exempt_any = True
+                    exempt_interpreter_in_pipe = True
+                    unmasked_parts.extend(seg_raws[:lead_end])
+                    unmasked_parts.append("cat")
+                    continue
+                return True
+
+            # Read-only search commands: mask only literal quoted pattern operands.
+            if cmd in _QUOTED_SEARCH_COMMANDS:
+                pat_indices = _search_pattern_indices(cmd, args)
+                if pat_indices is None:
+                    return True
+                unmasked_parts.extend(seg_raws[: lead_end + 1])
+                for idx, raw_arg in enumerate(arg_raws):
+                    if idx in pat_indices and _raw_token_is_complete_quoted(raw_arg):
+                        exempt_any = True
+                        unmasked_parts.append('""')
+                    else:
+                        unmasked_parts.append(raw_arg)
+                continue
+
+            unmasked_parts.extend(seg_raws)
+
+        if not exempt_any:
+            return True
+        return pattern.search(" ".join(unmasked_parts)) is not None
+    except (SyntaxError, RecursionError, MemoryError, ValueError):
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _first_auto_shell_rule(
+    command: str,
+    active: list[tuple[str, str, str, re.Pattern[str]]],
+) -> tuple[str, str, str] | None:
+    for rule_id, name, reason, pattern in active:
+        if not pattern.search(command):
+            continue
+        if rule_id == "remote-exec" and not _remote_exec_should_ask(command, pattern):
+            continue
+        return rule_id, name, reason
+    return None
+
+
 def _relaxed_auto_allow(category: str) -> TierDecision:
     return TierDecision(Verdict.ALLOW, f"relaxed-auto:{category}")
 
@@ -4422,10 +4970,10 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                 refusal = _critical_delete(candidate, context)
                 if refusal:
                     return TierDecision(Verdict.ASK, refusal, "critical-delete")
-            for rule_id, name, reason, pattern in active:
-                if pattern.search(intent.command):
-                    explanation = _explanation(intent.command, context.platform, rules.signatures)
-                    return TierDecision(Verdict.ASK, f"{name}: {explanation or reason}", rule_id)
+            if matched_rule := _first_auto_shell_rule(intent.command, active):
+                rule_id, name, reason = matched_rule
+                explanation = _explanation(intent.command, context.platform, rules.signatures)
+                return TierDecision(Verdict.ASK, f"{name}: {explanation or reason}", rule_id)
         # User-chosen plan tier: reads/delegates/framework questions allowed; mutations denied.
         if intent.detail == "tool-search" and tier == "plan":
             return TierDecision(Verdict.DENY, "Plan tier cannot activate deferred tools")
