@@ -687,7 +687,7 @@ def test_session_file_finder_layout(
     chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
     chat.contract.json(
         f"/v1/sessions/{sid}/resources/environments/default",
-        {"id": "default", "metadata": {"root": "/opt/work/example", "home": "/opt/home/example"}},
+        {"id": "default", "metadata": {"root": "/opt/work/example", "home": "/opt/work/home-dir"}},
     )
     chat.contract.json(
         f"/v1/sessions/{sid}/resources/environments/default/changes",
