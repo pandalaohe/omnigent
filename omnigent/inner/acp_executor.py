@@ -4954,7 +4954,14 @@ class AcpExecutor(Executor):
             logger.info("acp permission allowed (tier=full): tool=%s", tool_name)
             return True, allow_once, None
 
+        cls_name, cls_args, kind = self._classify_acp_permission_call(params)
+
         if tier == "ask":
+            if cls_name in ("view_file", "read_file", "read") or (
+                cls_name is None and kind == "read"
+            ):
+                logger.info("acp permission allowed (tier=ask read): tool=%s", tool_name)
+                return True, allow_once, None
             if not can_ask:
                 logger.warning(
                     "acp permission tier=ask with no elicitation handler; allowing tool=%s",
@@ -4963,8 +4970,6 @@ class AcpExecutor(Executor):
                 return True, allow_once, None
             allow, option_id = await self._ask_user(tool_name, tool_input, params)
             return allow, option_id, None
-
-        cls_name, cls_args, kind = self._classify_acp_permission_call(params)
 
         if tier == "plan":
             if cls_name in ("view_file", "read_file", "read") or kind == "read":
@@ -5012,7 +5017,13 @@ class AcpExecutor(Executor):
                 revision=1,
                 status="ready",
             )
-            decision = evaluate_host_tool(state, cls_name, cls_args, control_paths=())
+            decision = evaluate_host_tool(
+                state,
+                cls_name,
+                cls_args,
+                control_paths=(),
+                auto_approval_floor="narrow",
+            )
             if decision.action == Verdict.ASK:
                 if not can_ask:
                     logger.warning(
