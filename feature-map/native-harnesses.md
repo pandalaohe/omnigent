@@ -117,9 +117,8 @@ implements them separately, so a fix for one harness does not reach the others.
   Cancellation or a disconnected caller releases that call's pending approval.
   Claude runs Omnigent's timer and journal tools, and scheduled-task create and
   update, without its own prompt or auto-mode check; Omnigent's policies still
-  apply to them. In a session a person started in auto or in a mode that skips
-  approval, the scheduled-task review allows valid changes without asking (see
-  `docs/AUTOMATIONS.md`).
+  apply to them. In auto or in a mode that skips approval, the scheduled-task
+  review allows valid changes without asking (see `docs/AUTOMATIONS.md`).
 - `questions`: Claude's questions show an answer form in chat. An answer
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
