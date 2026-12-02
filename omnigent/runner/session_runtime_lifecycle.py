@@ -124,6 +124,8 @@ class _SessionRuntimeState:
     policy_host_id: str | None = None
     policy_revision: int | None = None
     archive_states: dict[str, tuple[int, bool]] = field(default_factory=dict)
+    archive_interrupt_revisions: dict[str, int] = field(default_factory=dict)
+    archive_interrupt_pending: bool = False
 
 
 class SessionRuntimeLifecycle:
@@ -222,9 +224,25 @@ class SessionRuntimeLifecycle:
 
     def runtime_start_allowed(self, session_id: str) -> bool:
         """Return whether the Server has left this runtime unfenced."""
-        return not any(
-            archived for _revision, archived in self._state(session_id).archive_states.values()
-        )
+        state = self._state(session_id)
+        if state.archive_interrupt_pending:
+            return False
+        return not any(archived for _revision, archived in state.archive_states.values())
+
+    def begin_archive_interrupt(self, session_id: str, *, scope_id: str, revision: int) -> bool:
+        """Claim the control once and keep new turns out until it returns."""
+        state = self._state(session_id)
+        if revision <= state.archive_interrupt_revisions.get(scope_id, -1):
+            return False
+        state.archive_interrupt_revisions[scope_id] = revision
+        if state.archive_interrupt_pending:
+            return False
+        state.archive_interrupt_pending = True
+        return True
+
+    def finish_archive_interrupt(self, session_id: str) -> None:
+        """Allow admission after an in-flight archive control returns."""
+        self._state(session_id).archive_interrupt_pending = False
 
     def archive_revision(self, session_id: str, scope_id: str) -> int:
         """Return the latest revision observed for one archive-operation scope."""
@@ -236,7 +254,9 @@ class SessionRuntimeLifecycle:
 
     def forget_archive_scope(self, session_id: str, scope_id: str) -> None:
         """Drop a cached archive scope that no longer covers the session."""
-        self._state(session_id).archive_states.pop(scope_id, None)
+        state = self._state(session_id)
+        state.archive_states.pop(scope_id, None)
+        state.archive_interrupt_revisions.pop(scope_id, None)
 
     def archive_fence_matches(
         self,

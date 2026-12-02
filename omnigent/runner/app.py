@@ -9288,6 +9288,25 @@ def create_runner_app(
             await _cancel_active_turn(conv_id, expected_task=target)
         return True
 
+    async def _interrupt_session_turn(session_id: str) -> Response:
+        # A Claude pane parked on a question may otherwise appear idle.
+        prompt_pending = session_id in _claude_prompt_waiters
+        _recovery_blocked_sessions.add(session_id)
+        _cancel_claude_prompt_waiter(session_id)
+        resource_registry.note_terminal_control_request(session_id, "interrupt")
+        response = await _native_interrupt_runner.interrupt(
+            _session_harness_name(session_id), session_id, prompt_pending=prompt_pending
+        )
+        if response is not None:
+            return response
+        if await _cancel_inprocess_turn(
+            session_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+        ):
+            await _settle_codex_native_stop(session_id)
+            return Response(status_code=204)
+        _settle_stop_without_turn(session_id)
+        return JSONResponse(status_code=200, content={"interrupted": False, "reason": "idle"})
+
     async def _resync_turn_state(
         conv_id: str, reason: str, *, owner_response_id: str | None = None
     ) -> None:
@@ -10004,6 +10023,16 @@ def create_runner_app(
         is_rewake: bool = False,
         wake_generation: int | None = None,
     ) -> None:
+        # A failed child has already reported a terminal result to its parent.
+        # A dedicated child runner can learn the lineage from the session snapshot.
+        if _native_pane_status.get(parent_id) == "failed":
+            has_parent = (
+                _session_has_parent.get(parent_id, False)
+                or (await _session_snapshot(parent_id)).parent_session_id is not None
+            )
+            if has_parent and _native_pane_status.get(parent_id) == "failed":
+                _subagent_wake_pending.discard(parent_id)
+                return
         delivered = await _deliver_subagent_wake_post(
             server_client,
             parent_id,
@@ -14699,6 +14728,13 @@ def create_runner_app(
             control_response = Response(status_code=202)
             await _settle_control_input(body, control_response)
             return control_response
+        if isinstance(body, dict) and body_type in ("message", None, "clear", "compact"):
+            _apply_archive_states(conversation_id, body.pop("_archive_states", None))
+            if not _cli_runtime_lifecycle.runtime_start_allowed(conversation_id):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "session_archived", "detail": "session is archiving"},
+                )
         if body_type == "message" and isinstance(body, dict):
             # A codex /side command opens a side chat; it must not run a turn
             # here. Starting one publishes a "running" edge for this session,
@@ -14830,10 +14866,6 @@ def create_runner_app(
                         message_body.get("workflow_answer_digest"),
                     ),
                 )
-            _apply_archive_states(
-                conversation_id,
-                message_body.pop("_archive_states", None),
-            )
             if not _cli_runtime_lifecycle.runtime_start_allowed(conversation_id):
                 return JSONResponse(
                     status_code=409,
@@ -15705,31 +15737,7 @@ def create_runner_app(
                     _cond.notify_all()
 
         if body_type == "interrupt":
-            # Fork mod: read before the cancel pops it; the Claude idle guard
-            # must not treat a pane parked on a question as an idle composer.
-            _prompt_pending = conversation_id in _claude_prompt_waiters
-            # Stop fences even recovery initialization that has not arrived yet.
-            _recovery_blocked_sessions.add(conversation_id)
-            _cancel_claude_prompt_waiter(conversation_id)
-            _harness = _session_harness_name(conversation_id)
-            resource_registry.note_terminal_control_request(conversation_id, "interrupt")
-            _interrupt_resp = await _native_interrupt_runner.interrupt(
-                _harness, conversation_id, prompt_pending=_prompt_pending
-            )
-            if _interrupt_resp is not None:
-                await _settle_control_input(body, _interrupt_resp)
-                return _interrupt_resp
-            if await _cancel_inprocess_turn(
-                conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
-            ):
-                control_response = Response(status_code=204)
-            else:
-                _settle_stop_without_turn(conversation_id)
-                control_response = JSONResponse(
-                    status_code=200, content={"interrupted": False, "reason": "idle"}
-                )
-            if control_response.status_code == 204:
-                await _settle_codex_native_stop(conversation_id)
+            control_response = await _interrupt_session_turn(conversation_id)
             await _settle_control_input(body, control_response)
             return control_response
 
@@ -19453,8 +19461,8 @@ def create_runner_app(
     async def update_session_cli_archive_state(
         session_id: str,
         request: Request,
-    ) -> JSONResponse:
-        """Apply the Server's versioned unarchive fence before runtime reuse."""
+    ) -> Response:
+        """Apply the Server's versioned archive fence and optional turn interrupt."""
         try:
             body = await request.json()
         except (json.JSONDecodeError, TypeError, ValueError):
@@ -19462,6 +19470,7 @@ def create_runner_app(
         revision = body.get("archive_revision") if isinstance(body, dict) else None
         archived = body.get("archived") if isinstance(body, dict) else None
         scope_id = body.get("archive_scope_id") if isinstance(body, dict) else None
+        interrupt_turn = body.get("interrupt_turn") is True if isinstance(body, dict) else False
         if (
             isinstance(revision, bool)
             or not isinstance(revision, int)
@@ -19474,15 +19483,43 @@ def create_runner_app(
                 status_code=400,
                 content={"error": "invalid_input", "detail": "invalid archive state"},
             )
-        # Exclusive: the fence decides whether a runtime may exist at all, so
-        # it must not land while a handshake is checking it mid-init.
-        async with _cli_runtime_lock(session_id).exclusive():
+        if interrupt_turn and archived:
+            # The running turn holds the runtime's shared lock. Fence new
+            # work synchronously before interrupting it, outside that lock.
             applied = _cli_runtime_lifecycle.observe_archive_state(
                 session_id,
                 scope_id=scope_id,
                 revision=revision,
-                archived=archived,
+                archived=True,
             )
+            if applied and _cli_runtime_lifecycle.begin_archive_interrupt(
+                session_id, scope_id=scope_id, revision=revision
+            ):
+                try:
+                    if (
+                        session_id in _active_turns
+                        or session_id in _claude_prompt_waiters
+                        or _native_pane_status.get(session_id) in ("running", "waiting")
+                        or resource_registry.session_turn_is_active(session_id)
+                        or (
+                            process_manager is not None
+                            and process_manager.has_active_turn(session_id)
+                        )
+                    ):
+                        response = await _interrupt_session_turn(session_id)
+                        if response.status_code >= 400:
+                            return response
+                finally:
+                    _cli_runtime_lifecycle.finish_archive_interrupt(session_id)
+        else:
+            # Serialize ordinary archive-state changes with runtime initialization.
+            async with _cli_runtime_lock(session_id).exclusive():
+                applied = _cli_runtime_lifecycle.observe_archive_state(
+                    session_id,
+                    scope_id=scope_id,
+                    revision=revision,
+                    archived=archived,
+                )
         return JSONResponse(
             status_code=200 if applied else 409,
             content={

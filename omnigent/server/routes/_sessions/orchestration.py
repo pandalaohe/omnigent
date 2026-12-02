@@ -2753,33 +2753,64 @@ async def _fence_archive_tree(
     runner_router: Any,
     *,
     archived: bool,
+    interrupt_turn: bool = False,
 ) -> None:
     """Tell every currently reachable target one revision's archive state."""
+    interrupt_revisions: dict[str, int] = {}
     try:
-        descendant_ids = await _collect_descendant_conversation_ids(conversation_store, session_id)
+        if interrupt_turn:
+            from omnigent.stores.conversation_store import archive_cascade_members
+
+            root = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if root is None or not root.archived or root.archive_revision != revision:
+                return
+            interrupt_revisions = {session_id: revision, **archive_cascade_members(root)}
+            targets = list(interrupt_revisions)
+        else:
+            descendant_ids = await _collect_descendant_conversation_ids(
+                conversation_store, session_id
+            )
+            targets = [session_id, *descendant_ids]
     except Exception:  # noqa: BLE001 - a later user event carries the same revision.
-        descendant_ids = []
-    for target_id in [session_id, *descendant_ids]:
+        if interrupt_turn:
+            _logger.warning("Could not resolve archive targets for %s", session_id, exc_info=True)
+            return
+        targets = [session_id]
+
+    async def fence_target(target_id: str) -> None:
         try:
             conversation = await asyncio.to_thread(conversation_store.get_conversation, target_id)
             if conversation is None or conversation.runner_id is None:
-                continue
+                return
+            if interrupt_turn and (
+                not conversation.archived
+                or interrupt_revisions[target_id] != conversation.archive_revision
+            ):
+                return
             runner_client = await _get_runner_client(
                 target_id,
                 runner_router,
                 conversation=conversation,
+                for_control=interrupt_turn,
             )
             if runner_client is None:
-                continue
-            await runner_client.post(
+                return
+            response = await runner_client.post(
                 f"/v1/sessions/{target_id}/cli-retention/archive-state",
                 json={
                     "archive_scope_id": session_id,
                     "archive_revision": revision,
                     "archived": archived,
+                    **({"interrupt_turn": True} if interrupt_turn else {}),
                 },
                 timeout=10.0,
             )
+            if interrupt_turn and response.status_code >= 400 and response.status_code != 409:
+                _logger.warning(
+                    "Archive interrupt rejected for %s (status=%s)",
+                    target_id,
+                    response.status_code,
+                )
         except Exception:  # noqa: BLE001 - first later event repeats the versioned state.
             _logger.debug(
                 "Could not %s archive runtime fence for %s",
@@ -2788,6 +2819,8 @@ async def _fence_archive_tree(
                 exc_info=True,
                 extra={"session_id": target_id},
             )
+
+    await asyncio.gather(*(fence_target(target_id) for target_id in targets))
 
 
 def _spawn_archive_unfence(
@@ -2816,6 +2849,8 @@ def _spawn_archive_fence(
     revision: int,
     conversation_store: ConversationStore,
     runner_router: Any,
+    *,
+    interrupt_turn: bool = False,
 ) -> None:
     """Set Runner archive fences without delaying the archive response."""
     task = asyncio.create_task(
@@ -2825,6 +2860,7 @@ def _spawn_archive_fence(
             conversation_store,
             runner_router,
             archived=True,
+            interrupt_turn=interrupt_turn,
         ),
         name=f"archive-cli-fence:{session_id}",
     )
