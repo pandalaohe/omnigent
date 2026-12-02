@@ -643,6 +643,8 @@ class OmnigentAcpMcp:
         self._published_tools_json: str | None = None
         self._published_allowed_tools_json: str | None = None
         self._published_tool_names: frozenset[str] | None = None
+        self._published_allowed_tool_names: frozenset[str] | None = None
+        self._meta_exposure: bool = False
         self._notification_pending: bool = False
         self._notification_seq: int = 0
 
@@ -650,6 +652,16 @@ class OmnigentAcpMcp:
     def advertised_tool_names(self) -> frozenset[str] | None:
         """Tool names currently published in the live relay, or ``None`` if inactive."""
         return self._published_tool_names
+
+    @property
+    def allowed_tool_names(self) -> frozenset[str] | None:
+        """Full live dispatch catalog used to validate an inner call."""
+        return self._published_allowed_tool_names
+
+    @property
+    def meta_exposure_enabled(self) -> bool:
+        """Whether this relay was started with the meta pair, not a same-named real tool."""
+        return self._meta_exposure
 
     def session_new_servers(
         self,
@@ -723,6 +735,10 @@ class OmnigentAcpMcp:
             self._published_tool_names = frozenset(
                 name for spec in advertised if isinstance((name := spec.get("name")), str) and name
             )
+            self._published_allowed_tool_names = frozenset(
+                name for spec in prepared if isinstance((name := spec.get("name")), str) and name
+            )
+            self._meta_exposure = _meta_exposure_enabled(compact_for_agy)
             self._notification_pending = False
             self._notification_seq += 1
             self._acp_servers = _to_acp_mcp_servers(build_mcp_config(self._bridge_dir))
@@ -756,19 +772,30 @@ class OmnigentAcpMcp:
         allowed_fingerprint = _tools_fingerprint(prepared)
         if allowed_fingerprint == self._published_allowed_tools_json:
             return False
-        advertised = _advertised_tools(prepared, compact_for_agy=compact_for_agy)
-        advertised_fingerprint = _tools_fingerprint(advertised)
-        advertised_changed = advertised_fingerprint != self._published_tools_json
+        meta_exposure = _meta_exposure_enabled(compact_for_agy)
+        advertised: list[_JsonObject] = []
+        if meta_exposure:
+            advertised_fingerprint = self._published_tools_json
+            advertised_changed = False
+        else:
+            advertised = _advertised_tools(prepared, compact_for_agy=compact_for_agy)
+            advertised_fingerprint = _tools_fingerprint(advertised)
+            advertised_changed = advertised_fingerprint != self._published_tools_json
         self._relay.update_tools(
             prepared,
             tool_executor,
-            meta_exposure=_meta_exposure_enabled(compact_for_agy),
+            meta_exposure=meta_exposure,
         )
         self._published_tools_json = advertised_fingerprint
         self._published_allowed_tools_json = allowed_fingerprint
-        self._published_tool_names = frozenset(
-            name for spec in advertised if isinstance((name := spec.get("name")), str) and name
+        self._published_allowed_tool_names = frozenset(
+            name for spec in prepared if isinstance((name := spec.get("name")), str) and name
         )
+        if not meta_exposure:
+            self._published_tool_names = frozenset(
+                name for spec in advertised if isinstance((name := spec.get("name")), str) and name
+            )
+        self._meta_exposure = meta_exposure
         return advertised_changed
 
     def _notify_tools_changed(self, bridge_dir: Path) -> bool:
@@ -834,7 +861,7 @@ class OmnigentAcpMcp:
                     len(self._published_tool_names or ()),
                 )
         except Exception as exc:  # noqa: BLE001 — MCP refresh is additive; never break a turn
-            self._notification_pending = True
+            self._notification_pending = not _meta_exposure_enabled(compact_for_agy)
             self._notification_seq += 1
             logger.warning(
                 "acp[%s] Omnigent MCP relay refresh failed: %s",
@@ -858,5 +885,7 @@ class OmnigentAcpMcp:
         self._published_tools_json = None
         self._published_allowed_tools_json = None
         self._published_tool_names = None
+        self._published_allowed_tool_names = None
+        self._meta_exposure = False
         self._notification_pending = False
         self._notification_seq += 1

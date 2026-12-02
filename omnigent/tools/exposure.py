@@ -62,9 +62,7 @@ def _group_index(deferred: Sequence[ToolSchema]) -> str:
 
 def meta_tool_schemas(deferred: Sequence[ToolSchema]) -> list[ToolSchema]:
     """Build the search/call pair, indexing only the current deferred catalog."""
-    if not deferred:
-        return []
-    index = _group_index(deferred)
+    index = _group_index(deferred) or "(none)"
     return [
         {
             "name": SEARCH_TOOL,
@@ -145,24 +143,34 @@ def _parameter_words(schema: object) -> set[str]:
 
 def search_catalog(deferred: Sequence[ToolSchema], query: str, limit: int = 8) -> list[ToolSchema]:
     """Rank deferred tools lexically, retaining catalog order for equal scores."""
-    if not isinstance(query, str) or not query.strip():
-        return []
     if (
         isinstance(limit, bool)
         or not isinstance(limit, int)
         or not 1 <= limit <= _MAX_SEARCH_RESULTS
     ):
         raise ValueError(f"limit must be an integer from 1 to {_MAX_SEARCH_RESULTS}")
+    if not isinstance(query, str) or not query.strip():
+        return []
 
-    normalized_query = "_".join(_WORD.findall(query.lower()))
+    trimmed_query = query.strip().lower()
+    normalized_query = "_".join(_WORD.findall(trimmed_query))
     query_words = _words(query)
     ranked: list[tuple[int, int, ToolSchema]] = []
     for position, schema in enumerate(deferred):
         name = schema.get("name")
         if not isinstance(name, str) or not name:
             continue
-        if normalized_query == name.lower():
+        if trimmed_query == name.lower() or normalized_query == name.lower():
             score = 100_000
+        elif (
+            not query_words
+            and trimmed_query
+            in (
+                f"{name} {schema.get('description', '')} {_tool_group(schema)} "
+                f"{schema.get('parameters', '')}"
+            ).lower()
+        ):
+            score = 25
         else:
             name_words = _words(name)
             parameter_words = _parameter_words(schema.get("parameters"))

@@ -1840,6 +1840,7 @@ class ClaudeNativeToolRelay:
         # writable by the session user, so editing the file must not widen
         # what the relay runs.
         self._allowed_tool_names = _relay_allowed_tool_names(relay_info)
+        self._meta_exposure = relay_info.get("meta_exposure") is True
         self._scoped_only_tool_names = scoped_only_tool_names
         self._tool_executor = tool_executor
         self._policy_stop = policy_stop
@@ -1866,6 +1867,13 @@ class ClaudeNativeToolRelay:
         :param meta_exposure: Advertise core + meta while allowing the full catalog.
         """
         advertised, allowed = _relay_catalogs(tools, meta_exposure=meta_exposure)
+        if allowed is not None:
+            current = self._relay_info.get("tools")
+            advertised = (
+                [tool for tool in current if isinstance(tool, dict)]
+                if isinstance(current, list)
+                else []
+            )
         relay_info = {
             **self._relay_info,
             "tools": advertised,
@@ -1873,11 +1881,14 @@ class ClaudeNativeToolRelay:
         }
         if allowed is None:
             relay_info.pop("allowed_tools", None)
+            relay_info.pop("meta_exposure", None)
         else:
             relay_info["allowed_tools"] = allowed
+            relay_info["meta_exposure"] = True
         _publish_tool_relay(self._bridge_dir, relay_info)
         self._relay_info = relay_info
         self._allowed_tool_names = _relay_allowed_tool_names(relay_info)
+        self._meta_exposure = allowed is not None
         self._scoped_only_tool_names = scoped_only_tool_names
         self._tool_executor = tool_executor
 
@@ -10992,6 +11003,7 @@ def start_tool_relay(
         policy_stop=policy_stop,
         pi_scope_relay=pi_scope_relay,
         scoped_rpc_executor=_execute_scoped_rpc if pi_scope_relay is not None else None,
+        meta_exposure=lambda: relay._meta_exposure,
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
     if pi_scope_relay is not None:
@@ -11008,6 +11020,7 @@ def start_tool_relay(
     }
     if allowed is not None:
         relay_info["allowed_tools"] = allowed
+        relay_info["meta_exposure"] = True
     if session_id is not None:
         relay_info["session_id"] = session_id
         if policy_client is not None:
@@ -11374,6 +11387,7 @@ def _tool_relay_handler_factory(
     pi_scope_relay: PiScopeRelay | None = None,
     scoped_rpc_executor: Callable[[str | None, object], Coroutine[object, object, _JsonObject]]
     | None = None,
+    meta_exposure: Callable[[], bool] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -11716,7 +11730,7 @@ def _tool_relay_handler_factory(
                 return
             if not isinstance(arguments, dict):
                 arguments = {}
-            if name == CALL_TOOL:
+            if name == CALL_TOOL and meta_exposure is not None and meta_exposure():
                 self._send_json(_mcp_error("raw call_tool is not accepted by the tool relay"))
                 return
             request_id = payload.get("request_id")
@@ -12559,15 +12573,13 @@ def _is_relay_tool_call(params: object, bridge_dir: Path) -> bool:
     :param bridge_dir: Bridge directory used to resolve the active relay.
     :returns: ``True`` when the named tool is served by the relay.
     """
-    if not isinstance(params, dict):
-        return False
-    name = params.get("name")
-    if not isinstance(name, str) or not name:
-        return False
     try:
-        return name in _read_relay_tool_names(bridge_dir)
+        resolved = _resolve_mcp_tool_call(params, bridge_dir)
     except Exception:  # noqa: BLE001 - relay lookup failure means "not relayed"
         return False
+    return isinstance(resolved, _ResolvedMcpCall) and not (
+        resolved.meta_exposure and resolved.name == SEARCH_TOOL
+    )
 
 
 class _McpProgressHeartbeat:
@@ -12666,10 +12678,12 @@ def _handle_and_write_mcp_request(
     :param request_slots: Concurrency slot released after the response.
     :returns: None after the response is written.
     """
-    # Heartbeat relay calls only: execution and approval waits are bounded.
+    # Resolve before heartbeat: search and refused wrappers never start one.
+    resolved_call = _resolve_mcp_tool_call(params, bridge_dir) if method == "tools/call" else None
     progress_token = (
         _extract_progress_token(params)
-        if method == "tools/call" and _is_relay_tool_call(params, bridge_dir)
+        if isinstance(resolved_call, _ResolvedMcpCall)
+        and not (resolved_call.meta_exposure and resolved_call.name == SEARCH_TOOL)
         else None
     )
     heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
@@ -12683,7 +12697,7 @@ def _handle_and_write_mcp_request(
     cancel_token = _MCP_CALL_CANCEL_EVENT.set(state.cancelled)
     try:
         with heartbeat:
-            result = _handle_mcp_request(method, params, bridge_dir)
+            result = _handle_mcp_request(method, params, bridge_dir, resolved_call=resolved_call)
         response: _JsonObject = {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -12708,6 +12722,8 @@ def _handle_mcp_request(
     method: str,
     params: object,
     bridge_dir: Path,
+    *,
+    resolved_call: _ResolvedMcpCall | _JsonObject | None = None,
 ) -> _JsonObject:
     """
     Handle one MCP request.
@@ -12736,7 +12752,7 @@ def _handle_mcp_request(
     if method == "tools/list":
         return {"tools": _relay_mcp_tool_schemas(bridge_dir)}
     if method == "tools/call":
-        return _call_mcp_tool(params, bridge_dir)
+        return _call_mcp_tool(params, bridge_dir, resolved_call=resolved_call)
     if method == "ping":
         return {}
     return {}
@@ -12775,52 +12791,41 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     }
 
 
-def _call_mcp_tool(
-    params: object,
-    bridge_dir: Path,
-) -> _JsonObject:
-    """
-    Execute one MCP tool call through the active relay.
+class _ResolvedMcpCall(NamedTuple):
+    name: str
+    arguments: _JsonObject
+    meta_exposure: bool
 
-    :param params: MCP tool-call params, e.g.
-        ``{"name": "list_comments", "arguments": {}}``.
-    :param bridge_dir: Bridge directory path used to read the
-        active tool relay.
-    :returns: MCP tool-call result.
-    """
+
+def _resolve_mcp_tool_call(params: object, bridge_dir: Path) -> _ResolvedMcpCall | _JsonObject:
+    """Resolve and validate one call before heartbeat or dispatch."""
     if not isinstance(params, dict):
         return _mcp_error("tool call params must be an object")
     name = params.get("name")
     if not isinstance(name, str):
         return _mcp_error(f"unknown tool: {name!r}")
     arguments = params.get("arguments")
+    relay_info = _read_relay_info(bridge_dir)
+    meta_exposure = relay_info.get("meta_exposure") is True
     advertised_names = {
         tool_name
         for spec in _read_relay_tool_specs(bridge_dir)
         if isinstance((tool_name := spec.get("name")), str)
     }
 
-    if name == SEARCH_TOOL:
+    if meta_exposure and name == SEARCH_TOOL:
         if name not in advertised_names:
             return _mcp_error(f"unknown tool: {name!r}")
         if not isinstance(arguments, dict):
             arguments = {}
-        query = arguments.get("query")
-        limit = arguments.get("limit", 8)
-        if not isinstance(query, str):
+        if not isinstance(arguments.get("query"), str):
             return _mcp_error("search_tools requires a string query")
+        limit = arguments.get("limit", 8)
         if isinstance(limit, bool) or not isinstance(limit, int):
             return _mcp_error("search_tools limit must be an integer")
-        try:
-            _, deferred = split_catalog(_read_relay_allowed_tool_specs(bridge_dir), CORE_TOOLS)
-            matches = search_catalog(deferred, query, limit)
-        except ValueError as exc:
-            return _mcp_error(str(exc))
-        return _mcp_response_from_tool_result(
-            {"tools": [_mcp_tool_schema_from_spec(match) for match in matches]}
-        )
+        return _ResolvedMcpCall(name, arguments, True)
 
-    if name == CALL_TOOL:
+    if meta_exposure and name == CALL_TOOL:
         if name not in advertised_names:
             return _mcp_error(f"unknown tool: {name!r}")
         if not isinstance(arguments, dict):
@@ -12833,8 +12838,35 @@ def _call_mcp_tool(
     elif not isinstance(arguments, dict):
         arguments = {}
 
-    if name not in _read_relay_tool_names(bridge_dir):
+    if name not in _relay_allowed_tool_names(relay_info):
         return _mcp_error(f"unknown tool: {name!r}")
+    return _ResolvedMcpCall(name, arguments, meta_exposure)
+
+
+def _call_mcp_tool(
+    params: object,
+    bridge_dir: Path,
+    *,
+    resolved_call: _ResolvedMcpCall | _JsonObject | None = None,
+) -> _JsonObject:
+    """Execute one pre-resolved MCP tool call through the active relay."""
+    resolved = (
+        resolved_call if resolved_call is not None else _resolve_mcp_tool_call(params, bridge_dir)
+    )
+    if isinstance(resolved, dict):
+        return resolved
+    name, arguments, meta_exposure = resolved
+    if meta_exposure and name == SEARCH_TOOL:
+        query = arguments["query"]
+        limit = arguments.get("limit", 8)
+        try:
+            _, deferred = split_catalog(_read_relay_allowed_tool_specs(bridge_dir), CORE_TOOLS)
+            matches = search_catalog(deferred, query, limit)
+        except ValueError as exc:
+            return _mcp_error(str(exc))
+        return _mcp_response_from_tool_result(
+            {"tools": [_mcp_tool_schema_from_spec(match) for match in matches]}
+        )
     return _call_relay_tool(bridge_dir, name, arguments)
 
 

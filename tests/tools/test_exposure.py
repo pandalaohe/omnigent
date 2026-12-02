@@ -76,7 +76,9 @@ def test_meta_tool_schemas_embed_the_live_group_index() -> None:
     search_description = schemas[0]["description"]
     assert "sys_session: sys_session_create" in search_description
     assert "imagegen: imagegen__generate_image" in search_description
-    assert meta_tool_schemas([]) == []
+    empty_pair = meta_tool_schemas([])
+    assert [schema["name"] for schema in empty_pair] == ["search_tools", "call_tool"]
+    assert "(none)" in empty_pair[0]["description"]
 
 
 def test_search_catalog_ranks_exact_name_words_parameters_and_group() -> None:
@@ -95,10 +97,21 @@ def test_search_catalog_ranks_exact_name_words_parameters_and_group() -> None:
     ]
 
     assert search_catalog(deferred, "sys_session_send")[0]["name"] == "sys_session_send"
+    assert search_catalog(deferred, " imagegen__generate_image ")[0]["name"] == (
+        "imagegen__generate_image"
+    )
     assert search_catalog(deferred, "create child session")[0]["name"] == "sys_session_create"
     assert search_catalog(deferred, "branch_name")[0]["name"] == "sys_session_create"
     assert search_catalog(deferred, "imagegen")[0]["name"] == "imagegen__generate_image"
     assert len(search_catalog(deferred, "session", limit=2)) == 2
+
+
+def test_search_catalog_validates_limit_before_blank_and_matches_cjk_substrings() -> None:
+    deferred = [_tool("sys_host_load", "查询主机负载和调度建议")]
+
+    with pytest.raises(ValueError, match="limit"):
+        search_catalog(deferred, "", limit=0)
+    assert search_catalog(deferred, "主机负载")[0]["name"] == "sys_host_load"
 
 
 def test_unwrap_meta_call_passes_direct_calls_and_rejects_nested_meta() -> None:

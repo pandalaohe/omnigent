@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -36,16 +37,20 @@ def _catalog() -> list[ToolSchema]:
     ]
 
 
-def _seed_bridge(ex: AcpExecutor) -> None:
+def _seed_bridge(ex: AcpExecutor, *, meta_exposure: bool = True) -> None:
     ex._mcp_server_names = frozenset({"omnigent"})
     ex._mcp._published_tool_names = frozenset({*CORE_TOOLS, SEARCH_TOOL, CALL_TOOL})
+    ex._mcp._published_allowed_tool_names = frozenset(
+        tool["name"] for tool in [*_catalog(), _tool("run_command")]
+    )
+    ex._mcp._meta_exposure = meta_exposure
     ex._refresh_bridge_tool_aliases()
 
 
-def _wrapper_update(tool: str = "sys_host_load") -> dict[str, object]:
+def _wrapper_update(tool: str = "sys_host_load", call_id: str = "call-1") -> dict[str, object]:
     return {
         "sessionUpdate": "tool_call",
-        "toolCallId": "call-1",
+        "toolCallId": call_id,
         "name": "mcp_omnigent_call_tool",
         "title": "Run mcp_omnigent_call_tool",
         "kind": "other",
@@ -64,6 +69,12 @@ def test_agy_defaults_to_meta_and_legacy_keeps_the_fitted_catalog(
 
     assert allowed == tools
     assert {tool["name"] for tool in advertised} == {*CORE_TOOLS, SEARCH_TOOL, CALL_TOOL}
+    core_only = [_tool(name) for name in sorted(CORE_TOOLS)]
+    assert {tool["name"] for tool in _advertised_tools(core_only, compact_for_agy=True)} == {
+        *CORE_TOOLS,
+        SEARCH_TOOL,
+        CALL_TOOL,
+    }
     assert _prepare_tools(tools, compact_for_agy=False) == tools
     assert _advertised_tools(tools, compact_for_agy=False) == tools
 
@@ -148,6 +159,7 @@ def test_acp_extract_and_permission_binding_use_the_inner_call() -> None:
 @pytest.mark.asyncio
 async def test_dispatch_bridge_tool_unwraps_before_review_and_execution() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
     ex._tool_executor = AsyncMock(return_value={"ok": True})
     ex._session_id = "session-1"
     ex._active_prompt_request_id = 7
@@ -205,6 +217,7 @@ def test_tool_events_carry_inner_name_and_search_is_internal() -> None:
 class _RecordingCtx:
     def __init__(self) -> None:
         self.response_id = "response"
+        self.session_id = None
         self.emitted: list[object] = []
 
     def emit(self, event: object) -> None:
@@ -247,3 +260,188 @@ async def test_search_never_enters_dispatch_correlation_and_observer_sees_inner(
     monkeypatch.setattr(adapter_module, "_bridge_one_dispatch", fake_bridge)
     await adapter._stable_tool_executor("sys_host_load", {"value": "inner"})
     assert list(adapter._pending_mcp_call_ids) == []
+
+
+def test_machine_alias_without_title_resolves_before_kind_fallback() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    update = _wrapper_update()
+
+    assert ex._extract_tool_call(
+        {
+            "toolCall": {
+                "name": update["name"],
+                "kind": "other",
+                "rawInput": update["rawInput"],
+            }
+        }
+    ) == ("sys_host_load", {"value": "inner"})
+
+
+@pytest.mark.asyncio
+async def test_wrapped_shell_is_denied_under_plan_from_one_normalized_call() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    ex._turn_permission_tier = "plan"
+
+    allowed, _, reason = await ex._evaluate_permission(
+        {
+            "toolCall": {
+                "name": "mcp_omnigent_call_tool",
+                "kind": "other",
+                "rawInput": {
+                    "name": "run_command",
+                    "arguments": {"CommandLine": "echo do-not-run"},
+                },
+            },
+            "options": [],
+        }
+    )
+
+    assert allowed is False
+    assert "Plan tier permits only reads" in (reason or "")
+
+
+@pytest.mark.asyncio
+async def test_permission_decision_entry_applies_inner_deny_policy() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    seen: list[dict[str, object]] = []
+
+    async def deny_inner(_phase: str, data: dict[str, object]) -> SimpleNamespace:
+        seen.append(data)
+        return SimpleNamespace(action="POLICY_ACTION_DENY", reason="Denied by policy: inner")
+
+    ex._policy_evaluator = deny_inner  # type: ignore[method-assign]
+    allowed, option_id = await ex._decide_permission(
+        {
+            "toolCall": {
+                "toolCallId": "deny-inner",
+                "name": "mcp_omnigent_call_tool",
+                "kind": "other",
+                "rawInput": {"name": "sys_host_load", "arguments": {"value": "inner"}},
+            },
+            "options": [],
+        }
+    )
+
+    assert (allowed, option_id) == (False, None)
+    assert "deny-inner" in ex._denied_permission_calls
+    assert seen == [{"name": "sys_host_load", "arguments": {"value": "inner"}}]
+
+
+@pytest.mark.asyncio
+async def test_invalid_or_gated_wrapper_is_rejected_before_policy_or_elicitation() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    ex._policy_evaluator = AsyncMock(
+        return_value=SimpleNamespace(action="POLICY_ACTION_DENY", reason="Denied")
+    )
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    for target in (CALL_TOOL, "not_in_the_allowed_catalog"):
+        allowed, _, _ = await ex._evaluate_permission(
+            {
+                "toolCall": {
+                    "name": "mcp_omnigent_call_tool",
+                    "kind": "other",
+                    "rawInput": {"name": target, "arguments": {}},
+                },
+                "options": [],
+            }
+        )
+        assert allowed is False
+    ex._policy_evaluator.assert_not_called()
+    ex._elicitation_handler.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_elicitation_receives_the_normalized_inner_call() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    allowed, _, _ = await ex._evaluate_permission(
+        {
+            "toolCall": {
+                "name": "mcp_omnigent_call_tool",
+                "kind": "other",
+                "rawInput": {"name": "sys_host_load", "arguments": {"value": "inner"}},
+            },
+            "options": [],
+        }
+    )
+
+    assert allowed is True
+    ex._elicitation_handler.assert_awaited_once_with("sys_host_load", {"value": "inner"})
+
+
+def test_legacy_alias_binding_does_not_unwrap_real_meta_named_tools() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex, meta_exposure=False)
+    update = _wrapper_update()
+
+    assert ex._extract_tool_call({"toolCall": update}) == (
+        CALL_TOOL,
+        update["rawInput"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["failed", "cancelled"])
+async def test_rejected_wrapper_cannot_misattribute_the_next_valid_result(
+    terminal_status: str,
+) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    adapter = ExecutorAdapter(executor_factory=lambda: ex)
+    ctx = _RecordingCtx()
+    adapter._current_ctx = ctx  # type: ignore[assignment]
+    adapter._current_agent = "test-model"
+
+    rejected = ex._handle_session_update(_wrapper_update(CALL_TOOL, "rejected-1"))[0]
+    adapter._translate_event(rejected, ctx)  # type: ignore[arg-type]
+    valid = ex._handle_session_update(_wrapper_update(call_id="valid-1"))[0]
+    adapter._translate_event(valid, ctx)  # type: ignore[arg-type]
+    terminal = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "rejected-1",
+            "status": terminal_status,
+            "rawOutput": {"error": "rejected"},
+        }
+    )
+    assert terminal
+    adapter._translate_event(terminal[0], ctx)  # type: ignore[arg-type]
+    assert list(adapter._pending_mcp_call_ids) == ["valid-1"]
+
+    await adapter._stable_tool_executor("sys_host_load", {"value": "inner"})
+    assert list(adapter._pending_mcp_call_ids) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_meta_refresh_does_not_arm_legacy_notification_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TOOL_EXPOSURE", raising=False)
+
+    class FailingRelay:
+        def update_tools(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("refresh failed")
+
+    mcp = OmnigentAcpMcp()
+    mcp._relay = FailingRelay()  # type: ignore[assignment]
+    mcp._bridge_dir = tmp_path / "bridge"
+    initial = _catalog()
+    mcp._published_tools_json = _tools_fingerprint(
+        _advertised_tools(initial, compact_for_agy=True)
+    )
+    mcp._published_allowed_tools_json = _tools_fingerprint(initial)
+    mcp._notification_pending = False
+
+    updated = [*_catalog(), _tool("sys_flow_list")]
+    await mcp.sync_tools(tools=updated, tool_executor=AsyncMock(), compact_for_agy=True)
+
+    assert mcp._notification_pending is False

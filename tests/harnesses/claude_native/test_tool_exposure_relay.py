@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from typing import Any, cast
 from urllib import request
@@ -146,7 +147,10 @@ async def test_call_tool_unwraps_before_timeout_and_dispatch_special_cases(
     bridge_dir = tmp_path / "bridge"
     relay = await _start_relay(bridge_dir, _catalog(), calls)
     try:
-        assert claude_native_bridge._is_relay_tool_call({"name": CALL_TOOL}, bridge_dir)
+        assert claude_native_bridge._is_relay_tool_call(
+            {"name": CALL_TOOL, "arguments": {"name": "sys_host_load", "arguments": {}}},
+            bridge_dir,
+        )
         result = await asyncio.to_thread(
             claude_native_bridge._call_mcp_tool,
             {
@@ -230,6 +234,112 @@ async def test_catalog_sync_removes_gated_tools_from_search_and_call(tmp_path: P
         )
         assert refused["isError"] is True
         assert calls == []
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_meta_refresh_freezes_descriptors_but_refreshes_search_data(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+    bridge_dir = tmp_path / "bridge"
+    relay = await _start_relay(bridge_dir, _catalog(), calls)
+    try:
+        before = claude_native_bridge._handle_mcp_request("tools/list", {}, bridge_dir)
+        updated = [*_catalog(), _tool("sys_flow_list", "List active scripted flows")]
+        relay.update_tools(updated, relay._tool_executor, meta_exposure=True)
+        after = claude_native_bridge._handle_mcp_request("tools/list", {}, bridge_dir)
+
+        assert after == before
+        found = claude_native_bridge._call_mcp_tool(
+            {"name": SEARCH_TOOL, "arguments": {"query": "flow list"}}, bridge_dir
+        )
+        assert _result_payload(found)["tools"][0]["name"] == "sys_flow_list"
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_real_meta_named_tool_is_not_intercepted(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+    bridge_dir = tmp_path / "bridge"
+    relay = await _start_relay(bridge_dir, [_tool(CALL_TOOL)], calls, meta_exposure=False)
+    try:
+        direct = await asyncio.to_thread(
+            claude_native_bridge._call_mcp_tool,
+            {"name": CALL_TOOL, "arguments": {"value": "real"}},
+            bridge_dir,
+        )
+        assert _result_payload(direct) == {
+            "executed": CALL_TOOL,
+            "arguments": {"value": "real"},
+        }
+
+        relay_info = json.loads((bridge_dir / "tool_relay.json").read_text(encoding="utf-8"))
+        http_request = request.Request(
+            f"{relay_info['url']}/tool",
+            data=json.dumps({"name": CALL_TOOL, "arguments": {"value": "http"}}).encode(),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {relay_info['token']}",
+                "Content-Type": "application/json",
+            },
+        )
+
+        def post() -> bytes:
+            with request.urlopen(http_request, timeout=5.0) as response:
+                return response.read()
+
+        raw = await asyncio.to_thread(post)
+        assert _result_payload(json.loads(raw)) == {
+            "executed": CALL_TOOL,
+            "arguments": {"value": "http"},
+        }
+        assert calls == [(CALL_TOOL, {"value": "real"}), (CALL_TOOL, {"value": "http"})]
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_starts_only_after_a_valid_dispatch_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+    bridge_dir = tmp_path / "bridge"
+    relay = await _start_relay(bridge_dir, _catalog(), calls)
+    started: list[object] = []
+
+    class FakeHeartbeat:
+        def __init__(self, token: object, *_args: object, **_kwargs: object) -> None:
+            self.token = token
+
+        def __enter__(self):
+            if self.token is not None:
+                started.append(self.token)
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    monkeypatch.setattr(claude_native_bridge, "_McpProgressHeartbeat", FakeHeartbeat)
+    try:
+        for request_id, name, arguments in (
+            ("search", SEARCH_TOOL, {"query": "host"}),
+            ("invalid", CALL_TOOL, {"name": CALL_TOOL, "arguments": {}}),
+            ("valid", "sys_host_load", {}),
+        ):
+            slots = threading.BoundedSemaphore(1)
+            slots.acquire()
+            await asyncio.to_thread(
+                claude_native_bridge._handle_and_write_mcp_request,
+                request_id,
+                "tools/call",
+                {"name": name, "arguments": arguments, "_meta": {"progressToken": request_id}},
+                bridge_dir,
+                threading.Lock(),
+                False,
+                slots,
+            )
+        assert started == ["valid"]
     finally:
         relay.close()
 

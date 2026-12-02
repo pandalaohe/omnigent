@@ -156,6 +156,10 @@ ACP_REAP_TIMEOUT_SECONDS = (
 _AcpJsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 
 
+class _AcpToolCallError(ValueError):
+    """A bridge wrapper was recognized but is invalid or outside the live catalog."""
+
+
 class _PolicyVerdict(Protocol):
     action: str
 
@@ -3887,12 +3891,13 @@ class AcpExecutor(Executor):
 
     async def _dispatch_bridge_tool(self, name: str, arguments: _AcpJsonObject) -> _AcpJsonObject:
         """Review and execute the same advertised MCP request."""
-        if name == CALL_TOOL:
+        if name == CALL_TOOL and self._mcp.meta_exposure_enabled:
             try:
-                name, unwrapped = unwrap_meta_call(name, arguments)
-            except ValueError as exc:
+                bound = self._bound_omnigent_call({"name": name, "rawInput": arguments})
+            except _AcpToolCallError as exc:
                 return {"error": str(exc)}
-            arguments = dict(unwrapped)
+            if bound is not None:
+                name, arguments = bound
         if self._keep_warm_active:
             self._keep_warm_tool_attempted = True
             return {"error": "Tools are disabled during keep-warm ping."}
@@ -4102,9 +4107,9 @@ class AcpExecutor(Executor):
     def _extract_tool_call(self, params: _AcpJsonObject) -> tuple[str, _AcpJsonObject]:
         """Pull ``(tool_name, tool_input)`` from a ``session/request_permission``.
 
-        ACP's ``toolCall`` carries a human ``title`` (e.g. ``"shell"``), a
-        ``kind`` (e.g. ``"execute"``), and a ``rawInput`` dict; prefer the title,
-        else the kind. An agent may instead send the request bare, carrying only
+        ACP's ``toolCall`` carries a machine ``name``, human ``title``, ``kind``
+        and ``rawInput``; resolve an advertised machine alias before display text
+        or kind. An agent may instead send the request bare, carrying only
         ``toolCallId``, so fall back to what the originating ``tool_call`` update
         reported for that id — it always arrives first. Without that fallback a
         bare request degrades to ``"tool"`` with no arguments, so the approval
@@ -4128,8 +4133,18 @@ class AcpExecutor(Executor):
         if not isinstance(args, dict):
             cached = self._tool_inputs.get(call_id) if call_id else None
             args = cached if isinstance(cached, dict) else {}
-        bound = self._bound_omnigent_call({"title": str(name), "rawInput": args})
-        return bound if bound is not None else (str(name), args)
+        candidates: list[_AcpJsonObject] = []
+        machine_name = tool_call.get("name")
+        if isinstance(machine_name, str):
+            candidates.append({"name": machine_name, "rawInput": args})
+        title = tool_call.get("title")
+        if isinstance(title, str):
+            candidates.append({"title": title, "rawInput": args})
+        for candidate in candidates:
+            bound = self._bound_omnigent_call(candidate)
+            if bound is not None:
+                return bound
+        return str(name), args
 
     @property
     def _bypass_permissions(self) -> bool:
@@ -4571,11 +4586,17 @@ class AcpExecutor(Executor):
                 break
         arguments = observed.get("rawInput")
         arguments = arguments if isinstance(arguments, dict) else {}
-        if tool == CALL_TOOL:
+        if tool == CALL_TOOL and self._mcp.meta_exposure_enabled:
             try:
                 inner_name, inner_arguments = unwrap_meta_call(tool, arguments)
-            except ValueError:
-                return tool, arguments
+            except ValueError as exc:
+                raise _AcpToolCallError(str(exc)) from exc
+            allowed = self._mcp.allowed_tool_names
+            hidden_alias_allowed = inner_name == "sys_standing_pass" and (
+                allowed is not None and "sys_standing_approval" in allowed
+            )
+            if allowed is not None and inner_name not in allowed and not hidden_alias_allowed:
+                raise _AcpToolCallError(f"unknown tool: {inner_name!r}")
             return inner_name, dict(inner_arguments)
         return tool, arguments
 
@@ -4891,7 +4912,24 @@ class AcpExecutor(Executor):
             allow, option_id = await self._ask_user(tool_name, tool_input, params)
             return allow, option_id, None
 
-        cls_name, cls_args, kind = self._classify_acp_permission_call(params)
+        tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        normalized_kind = {
+            "run_command": "execute",
+            "view_file": "read",
+            "read_file": "read",
+            "write_to_file": "edit",
+        }.get(tool_name, tool_call.get("kind"))
+        normalized_params = {
+            **params,
+            "toolCall": {
+                "toolCallId": tool_call.get("toolCallId"),
+                "name": tool_name,
+                "title": tool_name,
+                "kind": normalized_kind,
+                "rawInput": tool_input,
+            },
+        }
+        cls_name, cls_args, kind = self._classify_acp_permission_call(normalized_params)
 
         if tier == "plan":
             if cls_name in ("view_file", "read_file", "read") or kind == "read":
@@ -4939,7 +4977,13 @@ class AcpExecutor(Executor):
                 revision=1,
                 status="ready",
             )
-            decision = evaluate_host_tool(state, cls_name, cls_args, control_paths=())
+            decision = evaluate_host_tool(
+                state,
+                cls_name,
+                cls_args,
+                control_paths=(),
+                acp_meta_exposure=self._mcp.meta_exposure_enabled,
+            )
             if decision.action == Verdict.ASK:
                 if not can_ask:
                     logger.warning(
@@ -4980,7 +5024,16 @@ class AcpExecutor(Executor):
         del bound_call, trace, pending
         from omnigent.permission_tiers import format_denial_reason
 
-        tool_name, tool_input = self._extract_tool_call(params)
+        try:
+            tool_name, tool_input = self._extract_tool_call(params)
+        except _AcpToolCallError as exc:
+            return (
+                False,
+                None,
+                format_denial_reason(
+                    "permission mode", str(exc), detail="invalid Omnigent tool call"
+                ),
+            )
         policy_eval = getattr(self, "_policy_evaluator", None)
         action: str | None = None
         verdict_reason: str | None = None
@@ -5630,8 +5683,12 @@ class AcpExecutor(Executor):
         """
         if not self._bridge_tool_aliases:
             return False
-        if self._is_agy_acp and self._bound_omnigent_tool(update) is not None:
-            return True
+        if self._is_agy_acp:
+            try:
+                if self._bound_omnigent_tool(update) is not None:
+                    return True
+            except _AcpToolCallError:
+                return True
         raw = update.get("rawInput")
         raw_tool = str(raw.get("tool", "")) if isinstance(raw, dict) else ""
         # Goose reports the machine name under ``_meta.goose.toolCall.toolName``;
@@ -5776,9 +5833,18 @@ class AcpExecutor(Executor):
             raw_input = update.get("rawInput")
             args: _AcpJsonObject = raw_input if isinstance(raw_input, dict) else {}
             is_bridge = self._is_bridge_tool_call(str(raw_title_name), update)
-            bound_bridge = self._bound_omnigent_call(update) if is_bridge else None
+            rejected_bridge = False
+            try:
+                bound_bridge = self._bound_omnigent_call(update) if is_bridge else None
+            except _AcpToolCallError:
+                bound_bridge = None
+                rejected_bridge = True
             if bound_bridge is not None:
                 name, norm_args = bound_bridge
+                raw_name = ""
+            elif rejected_bridge:
+                name = CALL_TOOL
+                norm_args = args
                 raw_name = ""
             elif self._is_agy_acp and not is_bridge:
                 locations = update.get("locations")
@@ -5820,7 +5886,7 @@ class AcpExecutor(Executor):
                 # An agent-native tool ran inside the agent's own loop and never
                 # round-trips Omnigent dispatch. Leaving its id in the correlation
                 # queue would mis-pair the next bridge completion.
-                if not is_bridge or name == SEARCH_TOOL:
+                if rejected_bridge or not is_bridge or name == SEARCH_TOOL:
                     metadata["internally_executed"] = True
                 events.append(ToolCallRequest(name=str(name), args=norm_args, metadata=metadata))
         elif update_type == _UPDATE_TOOL_CALL_UPDATE:
@@ -5829,6 +5895,7 @@ class AcpExecutor(Executor):
             if isinstance(call_id, str) and status in (
                 _TOOL_STATUS_COMPLETED,
                 _TOOL_STATUS_FAILED,
+                "cancelled",
             ):
                 self._observed_terminal_calls.add(call_id)
                 raw_fallback_name = self._tool_names.pop(call_id, "tool")
