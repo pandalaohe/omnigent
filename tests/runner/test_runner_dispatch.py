@@ -20591,3 +20591,255 @@ async def test_session_create_lost_response(
     finally:
         subagent_work.unregister_subagent_work_for_session(parent)
         subagent_work.unregister_subagent_work_for_session(child)
+
+
+@pytest.mark.asyncio
+async def test_f2_create_schema_exposes_require_work_type_and_refusal_codes() -> None:
+    """SysSessionCreateTool exposes require_work_type and unwraps 409 refusals."""
+    from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.tools.builtins.spawn import SysSessionCreateTool
+
+    props = SysSessionCreateTool().get_schema()["function"]["parameters"]["properties"]
+    assert props["require_work_type"]["type"] == "boolean"
+    assert props["require_work_type"]["default"] is False
+
+    seen_bodies: list[dict[str, Any]] = []
+    mode = "unknown_work_type"
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
+        if request.method == "GET" and path == "/v1/hosts":
+            return httpx.Response(200, json={"hosts": [{"host_id": "host_a", "name": "alpha"}]})
+        if request.method == "GET" and path == "/v1/projects":
+            return httpx.Response(200, json={"projects": []})
+        if request.method == "POST" and path in {"/v1/sessions", "/v1/sessions/orchestrated"}:
+            seen_bodies.append(json.loads(request.content))
+            if mode == "unknown_work_type":
+                return httpx.Response(
+                    409,
+                    json={
+                        "detail": {
+                            "code": "unknown_work_type",
+                            "reason": "Unknown work_type 'orchestration'",
+                            "eligible_work_types": ["work", "review"],
+                        }
+                    },
+                )
+            return httpx.Response(
+                409,
+                json={"detail": {"code": "agent_stopped", "reason": "Quota stop line"}},
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        strict_refused = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"work_type": "orchestration", "require_work_type": True}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+        mode = "same_host_stop"
+        stop_refused = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "agent_id": "ag_x",
+                        "placement": "same_host",
+                        "message": "hi",
+                    }
+                ),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+        indep_strict = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "agent_id": "ag_x",
+                        "placement": "same_host",
+                        "work_type": "work",
+                        "require_work_type": True,
+                    }
+                ),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+    assert seen_bodies[0]["require_work_type"] is True
+    assert strict_refused["error"] == "unknown_work_type"
+    assert strict_refused["eligible_work_types"] == ["work", "review"]
+    assert "conversation_id" not in strict_refused
+    assert stop_refused["error"] == "agent_stopped"
+    assert indep_strict["error"] == "work_type_unsupported"
+    assert len(seen_bodies) == 2, "independent require_work_type refuses before POST"
+
+
+@pytest.mark.asyncio
+async def test_f2_independent_create_receipt_exposes_startup_host_load_paused_and_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Independent sys_session_create exposes startup/host_load/paused across delivery paths."""
+    from omnigent.runner import tool_dispatch
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    indep_id = "c0" * 16
+    first_post_mode = "queued"
+    monkeypatch.setattr(tool_dispatch, "peer_session_messaging_enabled", lambda: True)
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
+        if request.method == "GET" and path == "/v1/projects":
+            return httpx.Response(200, json={"projects": []})
+        if request.method == "POST" and path == "/v1/sessions/orchestrated":
+            return httpx.Response(
+                201,
+                json={
+                    "id": indep_id,
+                    "agent_id": "ag_x",
+                    "status": "idle",
+                    "startup": {"status": "queued", "reason": "pool_full", "pool": "p0"},
+                    "startup_hold": {"reason": "pool_full", "pool": "p0", "since": 1},
+                    "host_load": {"host_id": "host_a", "level": "normal", "load_per_core": 0.3},
+                    "paused": [{"scope": "pool", "pool": "p-paused"}],
+                    "session_choice": {"outcome": "pick", "work_type": "review"},
+                },
+            )
+        if request.method == "POST" and path == f"/v1/sessions/{indep_id}/events":
+            if first_post_mode == "queued":
+                return httpx.Response(202, json={"queued": True})
+            return httpx.Response(503, json={"error": "runner down"})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        queued_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "agent_id": "ag_x",
+                        "placement": "same_host",
+                        "message": "start",
+                    }
+                ),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+        first_post_mode = "lost"
+        failed_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "agent_id": "ag_x",
+                        "placement": "same_host",
+                        "message": "start",
+                    }
+                ),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+    for out in (queued_out, failed_out):
+        assert out["conversation_id"] == indep_id
+        assert out["startup"] == {"status": "queued", "reason": "pool_full", "pool": "p0"}
+        assert out["startup_hold"] == {"reason": "pool_full", "pool": "p0", "since": 1}
+        assert out["host_load"]["level"] == "normal"
+        assert out["paused"] == [{"scope": "pool", "pool": "p-paused"}]
+        assert out["session_choice"]["work_type"] == "review"
+    assert queued_out["initial_message"] == {"queued": True}
+    assert failed_out["status"] == "created_initial_message_failed"
+    assert failed_out["initial_message"]["delivery"] == "unconfirmed"
+
+
+@pytest.mark.asyncio
+async def test_f2_child_create_lost_and_queued_delivery_preserves_startup_host_load() -> None:
+    """Child pool_full queued first delivery and lost TimeoutError preserve startup/host_load."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.tool_dispatch import _pending_created_session, execute_tool
+
+    posted_bodies: list[dict[str, Any]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "agent_id": "ag_x"})
+        if request.method == "POST" and path in {"/v1/sessions", "/v1/sessions/orchestrated"}:
+            return httpx.Response(
+                201,
+                json={
+                    "id": "conv_held_child",
+                    "agent_id": "ag_x",
+                    "agent_name": "worker",
+                    "status": "idle",
+                    "startup": {"status": "queued", "reason": "pool_full", "pool": "p0"},
+                    "startup_hold": {"reason": "pool_full", "pool": "p0", "since": 1},
+                    "host_load": {"host_id": "host_a", "level": "heavy_hold"},
+                },
+            )
+        if request.method == "GET" and path == "/v1/sessions/conv_held_child":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_held_child",
+                    "parent_session_id": "conv_caller",
+                    "labels": {},
+                },
+            )
+        if request.method == "PATCH" and path == "/v1/sessions/conv_held_child":
+            return httpx.Response(200, json={"ok": True})
+        if request.method == "POST" and path == "/v1/sessions/conv_held_child/events":
+            posted_bodies.append(json.loads(request.content))
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        try:
+            out = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(
+                        {"work_type": "review", "require_work_type": True, "message": "go"}
+                    ),
+                    server_client=client,
+                    conversation_id="conv_caller",
+                )
+            )
+        finally:
+            subagent_work.unregister_subagent_work("conv_held_child")
+            runner_app._session_inboxes_ref.pop("conv_caller", None)
+
+    assert out["conversation_id"] == "conv_held_child"
+    assert out["initial_message"] == {"status": "queued", "reason": "pool_full"}
+    assert out["startup"]["reason"] == "pool_full"
+    assert out["host_load"]["level"] == "heavy_hold"
+
+    pending = json.loads(
+        _pending_created_session(
+            {
+                "id": "conv_pending",
+                "agent_id": "ag_x",
+                "startup": {"status": "queued", "reason": "host_load"},
+                "host_load": {"host_id": "host_a", "level": "new_session_hold"},
+            },
+            {"title": "t", "message": "go"},
+        )
+    )
+    assert pending["conversation_id"] == "conv_pending"
+    assert pending["startup"] == {"status": "queued", "reason": "host_load"}
+    assert pending["host_load"]["level"] == "new_session_hold"

@@ -2135,6 +2135,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     sub_agent_name: str | None = None
     host_type: Literal["external", "managed"] = "external"
     work_type: str | None = None
+    require_work_type: Annotated[bool, Strict()] = False
     choice_reason: str | None = None
     user_named: bool = False
     exclude: list[str] = Field(default_factory=list)

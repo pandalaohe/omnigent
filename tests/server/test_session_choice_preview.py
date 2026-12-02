@@ -993,3 +993,136 @@ async def test_candidate_preview_matches_modelless_v1_link_and_configured_in_tie
     assert body["configuredInTiers"] is True
     assert body["check"] == {"state": "blocked", "reason": "paused"}
     assert body["legacyChecks"]["linkMaxRunning"] == 0
+
+
+@pytest.mark.asyncio
+async def test_f2_scoped_read_matches_preview_and_includes_reserve_stop_exclude_paused(
+    preview_env, db_uri
+):
+    """Scoped choice read reuses preview/admission state for reserve/stop/exclude/paused."""
+    from omnigent.server.session_choice import state_for
+    from omnigent.server.session_choice_external import ExternalAdmission, ExternalRefusal
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    env = preview_env
+    agents: SqlAlchemyAgentStore = env.app.state.agent_store
+    agent2 = agents.create("a" * 31 + "2", "agent-two", "test:///two")
+    agent3 = agents.create("a" * 31 + "3", "agent-three", "test:///three")
+    agent4 = agents.create("a" * 31 + "4", "agent-four", "test:///four")
+    now = time.time()
+    env.catalogs.upsert(
+        HOST,
+        "codex-native",
+        [{"id": "model-x", "isDefault": True}, {"id": "model-y"}],
+        int(now),
+    )
+    review_links = [
+        {"agent": env.agent, "model": "model-x", "meter": "pool-stop"},
+        {"agent": agent2.id, "model": "model-y", "meter": "pool-reserve"},
+        {"agent": agent3.id, "model": "model-x", "meter": "pool-paused"},
+        {"agent": agent4.id, "model": "model-y", "meter": "pool-cool"},
+    ]
+    ext_rule = {
+        "host": HOST,
+        "agent": agent2.id,
+        "admittedByRouter": True,
+        "routeTiles": ["pool-reserve"],
+    }
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "review", "label": "Review", "ifFull": "ask"}],
+        "presets": [{"id": "p0", "name": "P0", "links": review_links}],
+        "hosts": {HOST: {"review": [[{"preset": "p0", "links": review_links}]]}},
+        "externalAdmission": [ext_rule],
+        "limits": {
+            "pool-stop": {"reserve": {"mode": "total", "window": "weekly", "stopPct": 5}},
+            "pool-reserve": {"reserve": {"mode": "total", "window": "weekly", "pct": 15}},
+            "pool-paused": {"maxRunning": 0},
+        },
+        "limitRules": [
+            {
+                "id": "rule-stop",
+                "agent": env.agent,
+                "model": "model-x",
+                "reserve": {"mode": "total", "window": "weekly", "stopPct": 5},
+            },
+            {
+                "id": "rule-reserve",
+                "agent": agent2.id,
+                "model": "model-y",
+                "reserve": {"mode": "total", "window": "weekly", "pct": 15},
+            },
+            {"id": "rule-paused", "agent": agent3.id, "model": "model-x", "maxRunning": 0},
+            {
+                "id": "rule-cool",
+                "agent": agent4.id,
+                "model": "model-y",
+                "reserve": {"mode": "total", "window": "weekly", "pct": 15},
+            },
+        ],
+    }
+    env.app.state.agent_quota_service.report_account(
+        OWNER,
+        "pool-stop",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 97,
+                    "window_minutes": 10080,
+                    "resets_at": now + 3600,
+                }
+            ],
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        OWNER,
+        "pool-reserve",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 90,
+                    "window_minutes": 10080,
+                    "resets_at": now + 3600,
+                }
+            ],
+        ),
+        now=now,
+    )
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+    state = state_for(env.app)
+    state.cooldowns[(OWNER, "pool-cool")] = now + 500
+    parsed_rule = ExternalAdmission.model_validate(ext_rule)
+    state.external_admission.exclusions[(OWNER, HOST, agent2.id)] = ExternalRefusal(
+        (OWNER, HOST, agent2.id), parsed_rule, now + 400, None
+    )
+
+    preview = await env.client.post(
+        URL + "/preview", json={"mode": "selection", "host_id": HOST, "work_type": "review"}
+    )
+    assert preview.status_code == 200, preview.text
+    scoped = await env.client.get(URL, params={"target_host": HOST, "profile": "review"})
+    assert scoped.status_code == 200, scoped.text
+    body = scoped.json()
+    assert body["mode"] == "scoped"
+    assert body["savedRevision"] == saved.json()["revision"]
+    assert body["available"] is False
+    assert body["selection"]["outcome"] == preview.json()["outcome"] == "ask"
+    assert [item["why"] for item in body["selection"]["skipped"]] == [
+        item["why"] for item in preview.json()["skipped"]
+    ]
+    assert body["exclusions"][agent2.id] >= now + 300
+    assert body["cooldowns"]["pool-cool"] >= now + 400
+    assert body["pausedAgents"][agent3.id]["paused_models"] == ["model-x"]

@@ -230,3 +230,36 @@ async def test_executor_reports_transport_errors() -> None:
         )
     assert out["error"] == "session_open_failed"
     assert "boom" in out["detail"]
+
+
+@pytest.mark.asyncio
+async def test_f2_open_tool_schema_and_choice_refusal_handling() -> None:
+    """SysSessionOpenTool omits require_work_type and surfaces structured choice refusals."""
+    from omnigent.tools.builtins.session_open import SysSessionOpenTool
+
+    props = SysSessionOpenTool().get_schema()["function"]["parameters"]["properties"]
+    assert "require_work_type" not in props
+    assert "work_type" in props
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409,
+            json={
+                "detail": {
+                    "code": "agent_stopped",
+                    "reason": "Quota stop threshold reached",
+                }
+            },
+        )
+
+    async with _client(handler) as client:
+        out = json.loads(
+            await _execute_session_open_tool(
+                {"project": "Target", "host": "host-one", "work_type": "review"},
+                server_client=client,
+                conversation_id=_CALLER,
+            )
+        )
+    assert out["error"] == "agent_stopped"
+    assert out["code"] == "agent_stopped"
+    assert "session_id" not in out

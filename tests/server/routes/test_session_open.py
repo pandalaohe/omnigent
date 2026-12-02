@@ -1497,3 +1497,118 @@ async def test_open_j1_uses_project_host_default_and_maps_blocked_409(
     assert refused["state"] == "refused"
     assert refused["reason"] == "agent_blocked_for_project"
     assert "blocked" in refused["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_f2_open_receipt_exposes_startup_host_load_paused_and_choice_source(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Open receipt exposes startup, host_load, paused, choice_source; Coordinate held."""
+    from omnigent.host.load_level import FACTORY_LINES
+
+    env = open_env
+    # Top-level strict Coordinate entry stays held on open.
+    async with await _client(env) as client:
+        held_resp = await client.post(
+            f"/v1/sessions/{env['sender'].id}/open",
+            json={**_body(), "require_work_type": True},
+            headers=_headers(env["sender_token"]),
+        )
+    assert held_resp.status_code == 422, held_resp.text
+    env["app"].state.system_status = SimpleNamespace(
+        host_load=lambda _ws, _hid: {
+            "level": "normal",
+            "load_per_core": 0.4,
+            "lines": {"heavy": FACTORY_LINES.heavy, "new_session": FACTORY_LINES.new_session},
+        }
+    )
+
+    async def fake_create(*args: Any, **kwargs: Any) -> Any:
+        body = args[3]
+        sid = kwargs["conversation_id"]
+        conv = env["conversations"].create_conversation(
+            conversation_id=sid,
+            agent_id=env["agent_id"],
+            title=body.title or "opened",
+            host_id=body.host_id,
+            workspace=body.workspace,
+            project_id=body.project_id,
+            runner_id=token_bound_runner_id(secrets.token_hex(16)),
+        )
+        resp = SessionResponse(
+            id=sid,
+            agent_id=env["agent_id"],
+            agent_name="test-agent",
+            status="idle",
+            created_at=int(time.time()),
+            title=conv.title,
+            host_id=conv.host_id,
+            workspace=conv.workspace,
+            project_id=conv.project_id,
+            session_choice={
+                "outcome": "pick",
+                "work_type": "review",
+                "paused": [{"scope": "pool", "pool": "paused-pool"}],
+            },
+            startup={"status": "queued", "reason": "host_load", "host_id": HOST_ID},
+            startup_hold={"reason": "host_load", "host_id": HOST_ID, "since": 1},
+        )
+        return resp, conv, body
+
+    monkeypatch.setattr(routes_open, "_create_session_from_existing_agent", fake_create)
+
+    async def fake_send(**_kwargs: Any) -> dict[str, Any]:
+        return {"disposition": "delivered", "reason": None}
+
+    monkeypatch.setattr(env["peer"], "send", fake_send)
+    async with await _client(env) as client:
+        data = await _post(client, env["sender"].id, env["sender_token"], agent=None, message="go")
+    assert data["state"] == "opened"
+    assert data["choice_source"] == "session_choice"
+    assert data["host_load"]["level"] == "normal"
+    assert data["host_load"]["host_id"] == HOST_ID
+    assert data["startup"] == {"status": "queued", "reason": "host_load", "host_id": HOST_ID}
+    assert data["startup_hold"] == {"reason": "host_load", "host_id": HOST_ID, "since": 1}
+    assert data["paused"] == [{"scope": "pool", "pool": "paused-pool"}]
+    assert data["first_message"] == {"disposition": "delivered", "reason": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "detail"),
+    [
+        ("agent_stopped", {"code": "agent_stopped", "reason": "Quota stop line"}),
+        ("agent_reserved", {"code": "agent_reserved", "reason": "Quota reserve line"}),
+        ("agent_excluded", {"code": "agent_excluded", "reason": "Excluded"}),
+        (
+            "agent_paused",
+            {"code": "agent_paused", "paused": True, "reason": "Paused (maxRunning is 0)"},
+        ),
+        (
+            "session_choice_ask",
+            {
+                "code": "session_choice_ask",
+                "reason": "Paused (maxRunning is 0)",
+                "skipped": [{"why": "paused", "link": {"agent": "a"}}],
+            },
+        ),
+    ],
+)
+async def test_f2_open_choice_refusals_surface_stop_reserve_exclude_paused_without_handle(
+    open_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    detail: dict[str, Any],
+) -> None:
+    """Choice refusals propagate structured error without creating a session."""
+    env = open_env
+    before = len(env["conversations"].list_conversations().data)
+    _patch_create(env, monkeypatch, error=HTTPException(409, detail))
+    async with await _client(env) as client:
+        data = await _post(client, env["sender"].id, env["sender_token"])
+    assert data["error"] == code
+    assert data["code"] == code
+    assert "session_id" not in data
+    if code in {"agent_paused", "session_choice_ask"}:
+        assert data["paused"] is True
+    assert len(env["conversations"].list_conversations().data) == before

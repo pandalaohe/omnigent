@@ -152,6 +152,64 @@ def _problem(
     return result
 
 
+_CHOICE_REFUSAL_CODES = frozenset(
+    {
+        "session_choice_ask",
+        "agent_busy",
+        "agent_exhausted",
+        "agent_paused",
+        "agent_stopped",
+        "agent_reserved",
+        "agent_excluded",
+        "session_choice_unavailable",
+        "session_choice_configuration",
+    }
+)
+
+
+def _open_receipt_extras(
+    app_state: Any,
+    host_id: str,
+    created: Any,
+    selected: dict[str, Any] | None,
+    *,
+    used_default: bool,
+) -> dict[str, Any]:
+    """Normalize additive startup, host_load, paused, and choice_source fields."""
+    from pydantic import BaseModel
+
+    from omnigent.server.host_load_queue import host_load_summary
+
+    extras: dict[str, Any] = {
+        "choice_source": (
+            "session_choice"
+            if selected is not None
+            else ("project_default" if used_default else "explicit_agent")
+        )
+    }
+    startup = getattr(created, "startup", None)
+    if startup is not None:
+        extras["startup"] = (
+            startup.model_dump(mode="json") if isinstance(startup, BaseModel) else startup
+        )
+    startup_hold = getattr(created, "startup_hold", None)
+    if startup_hold is not None:
+        extras["startup_hold"] = startup_hold
+    host_load = getattr(created, "host_load", None)
+    if host_load is None:
+        hub = getattr(app_state, "system_status", None)
+        if hub is not None:
+            host_load = host_load_summary(hub, host_id)
+    if host_load is not None:
+        extras["host_load"] = host_load
+    paused = getattr(created, "paused", None)
+    if paused is None and isinstance(selected, dict):
+        paused = selected.get("paused")
+    if paused is not None:
+        extras["paused"] = paused
+    return extras
+
+
 def _store_id(value: str) -> bool:
     """Whether *value* parses as a stored 32-hex identifier."""
     try:
@@ -594,10 +652,19 @@ def register_open_routes(
             if (
                 isinstance(exc, HTTPException)
                 and isinstance(exc.detail, dict)
-                and exc.detail.get("code")
-                in {"session_choice_ask", "agent_busy", "agent_exhausted", "agent_paused"}
+                and exc.detail.get("code") in _CHOICE_REFUSAL_CODES
             ):
-                return {"error": exc.detail["code"], **exc.detail}
+                detail = dict(exc.detail)
+                skipped = detail.get("skipped")
+                if (
+                    isinstance(skipped, list)
+                    and skipped
+                    and all(
+                        isinstance(item, dict) and item.get("why") == "paused" for item in skipped
+                    )
+                ):
+                    detail.setdefault("paused", True)
+                return {"error": detail["code"], **detail}
             detail = str(exc)
             reason = (
                 "branch_exists"
@@ -655,6 +722,13 @@ def register_open_routes(
                 else {}
             ),
             **({"session_choice": selected} if selected is not None else {}),
+            **_open_receipt_extras(
+                app_state,
+                host_id,
+                created,
+                selected,
+                used_default=body.agent is None,
+            ),
         }
         if git is not None and not git.existing_worktree:
             # The open cut a fresh branch worktree; nothing shares it yet.

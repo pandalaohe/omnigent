@@ -3522,3 +3522,181 @@ def test_paused_codex_route_respects_eligibility_filters_before_pause():
         assert [(s.link.agent_id, s.why) for s in choice.skipped] == [
             ("codex-native", expected_why)
         ]
+
+
+@pytest.mark.asyncio
+async def test_f2_read_bare_vs_scoped_diagnostics(db_uri, tmp_path):
+    """Bare read is unchanged; scoped read returns read-only authorized diagnostics."""
+    from types import SimpleNamespace
+
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    host_a = "1" * 32
+    host_b = "2" * 32
+    other_host = "3" * 32
+    agent_a = "a" * 32
+    agent_b = "b" * 32
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_a, "host-alpha", OWNER)
+    hosts.upsert_on_connect(host_b, "host-beta", OWNER)
+    hosts.upsert_on_connect(other_host, "host-other", "other@example.test")
+    perms = SqlAlchemyPermissionStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri)
+    app = _preferences_app(db_uri, tmp_path, host_store=hosts, permission_store=perms)
+    app.state.project_store = projects
+    app.state.host_model_catalog_cache_store = HostModelCatalogCacheStore(db_uri)
+    app.state.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(hello=SimpleNamespace(configured_harnesses=None, capabilities=()))
+            if hid == host_a
+            else None
+        )
+    )
+    agents = app.state.agent_store
+    agents.create(agent_a, "Agent A", "test:///a")
+    agents.create(agent_b, "Agent B", "test:///b")
+    app.state.host_model_catalog_cache_store.upsert(
+        host_a, "claude-sdk", [{"id": "m-a"}, {"id": "m-b"}], 9999999999
+    )
+
+    off_proj = projects.create(
+        "1" * 31 + "a", "OffProject", OWNER, {"orchestration": {"session_choice": "off"}}
+    )
+    pin_proj = projects.create(
+        "1" * 31 + "b", "PinProject", OWNER, {"orchestration": {"session_choice": {"pin": "p-b"}}}
+    )
+    block_proj = projects.create(
+        "1" * 31 + "c",
+        "BlockProject",
+        OWNER,
+        {"orchestration": {"blocked_agents": {host_a: [agent_a]}}},
+    )
+    other_proj = projects.create("1" * 31 + "d", "OtherProject", "other@example.test", {})
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        bare = await client.get("/v1/me/session-choice")
+        assert bare.status_code == 200
+        bare_body = bare.json()
+        assert "mode" not in bare_body
+        link_a = {"agent": agent_a, "model": "m-a", "fallbackMode": "drain"}
+        link_b = {"agent": agent_b, "model": "m-b"}
+        tier_links = [{"agent": agent_a, "model": "m-a"}, link_b]
+        settings = {
+            "schemaVersion": 2,
+            "enabled": True,
+            "workTypes": [
+                {"id": "work", "label": "Work"},
+                {"id": "review", "label": "Review", "aliases": ["code-review"]},
+            ],
+            "presets": [
+                {"id": "p-a", "name": "Preset A", "links": [link_a, link_b]},
+                {"id": "p-b", "name": "Preset B", "links": [link_b]},
+            ],
+            "hosts": {
+                host_a: {
+                    "work": [[{"preset": "p-a", "links": tier_links}]],
+                    "review": [[{"preset": "p-a", "links": tier_links}]],
+                }
+            },
+            "limitRules": [
+                {"id": "cap-a", "agent": agent_a, "host": host_a, "model": "m-a", "maxRunning": 1},
+                {
+                    "id": "pause-b",
+                    "agent": agent_b,
+                    "host": host_a,
+                    "model": "m-b",
+                    "maxRunning": 0,
+                },
+            ],
+        }
+        saved = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": settings, "expected_revision": bare_body["revision"]},
+        )
+        assert saved.status_code == 200, saved.text
+        rev = saved.json()["revision"]
+
+        # Scoped diagnostic by host name + profile alias resolves without mutating state.
+        scoped = await client.get(
+            "/v1/me/session-choice",
+            params={"target_host": "host-alpha", "profile": "code-review"},
+        )
+        assert scoped.status_code == 200, scoped.text
+        body = scoped.json()
+        assert body["mode"] == "scoped"
+        assert body["revision"] == rev
+        assert body["savedRevision"] == rev
+        assert body["available"] is True
+        assert body["profileMatched"] is True
+        assert body["resolvedRow"]["work_type"] == "review"
+        assert body["resolvedRow"]["agent"] == agent_a
+        assert body["resolvedRow"]["effectiveLimits"]["maxRunning"]["sourceRuleId"] == "cap-a"
+        assert body["pausedAgents"][agent_b]["paused_models"] == ["m-b"]
+        assert {p["id"]: p["configuredOnHost"] for p in body["profiles"]} == {
+            "work": True,
+            "review": True,
+        }
+        assert (await client.get("/v1/me/session-choice")).json()["runtime"]["drainLocks"] == []
+
+        # Unknown profile does NOT fall back to default work_type.
+        unknown = await client.get(
+            "/v1/me/session-choice",
+            params={"target_host": host_a, "profile": "orchestration"},
+        )
+        assert unknown.status_code == 200, unknown.text
+        u_body = unknown.json()
+        assert u_body["available"] is False
+        assert u_body["profileMatched"] is False
+        assert u_body["reason"] == "unknown_work_type"
+        assert u_body["resolvedRow"] is None
+        assert set(u_body["eligibleProfiles"]) == {"work", "review"}
+
+        # Project overrides and host mismatch / block reporting.
+        off_res = await client.get(
+            "/v1/me/session-choice",
+            params={"target_host": host_a, "project": off_proj.name, "profile": "review"},
+        )
+        assert off_res.status_code == 200
+        assert off_res.json()["available"] is False
+        assert off_res.json()["reason"] == "project_session_choice_off"
+        assert off_res.json()["project"]["override"] == "off"
+
+        pin_res = await client.get(
+            "/v1/me/session-choice",
+            params={"target_host": host_a, "project": pin_proj.id, "profile": "review"},
+        )
+        assert pin_res.status_code == 200
+        assert pin_res.json()["project"]["override"] == {"pin": "p-b"}
+
+        blk_res = await client.get(
+            "/v1/me/session-choice",
+            params={"target_host": host_a, "project": block_proj.name, "profile": "review"},
+        )
+        assert blk_res.status_code == 200
+        assert blk_res.json()["project"]["blockedAgents"] == [agent_a]
+        assert blk_res.json()["available"] is False
+
+        host_unconf = await client.get(
+            "/v1/me/session-choice",
+            params={"target_host": host_b, "profile": "review"},
+        )
+        assert host_unconf.status_code == 200
+        assert host_unconf.json()["available"] is False
+
+        # Cross-owner host or project cannot be read.
+        assert (
+            await client.get("/v1/me/session-choice", params={"target_host": other_host})
+        ).status_code == 404
+        assert (
+            await client.get(
+                "/v1/me/session-choice",
+                params={"target_host": host_a, "project": other_proj.id},
+            )
+        ).status_code == 404

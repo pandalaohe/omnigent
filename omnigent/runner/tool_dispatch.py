@@ -395,6 +395,52 @@ class _SessionCreateProgress:
     data: _JsonObject | None = None
 
 
+_KNOWN_CHOICE_409_CODES = frozenset(
+    {
+        "session_choice_ask",
+        "agent_busy",
+        "agent_exhausted",
+        "agent_paused",
+        "agent_stopped",
+        "agent_reserved",
+        "agent_excluded",
+        "work_type_required",
+        "unknown_work_type",
+        "work_type_unavailable",
+        "work_type_unsupported",
+        "session_choice_off",
+        "session_choice_pinned",
+        "named_choice_conflict",
+        "session_choice_unavailable",
+        "session_choice_configuration",
+    }
+)
+_CHOICE_READ_ALLOWED_ARGS = frozenset({"target_host", "project", "profile"})
+
+
+def _optional_receipt_fields(data: Mapping[str, object]) -> dict[str, object]:
+    """Return non-null startup, host_load, and paused receipt fields when present."""
+    return {
+        key: data[key]
+        for key in ("startup", "startup_hold", "host_load", "paused")
+        if data.get(key) is not None
+    }
+
+
+def _normalized_choice_refusal(detail: Mapping[str, object]) -> dict[str, object]:
+    """Return a structured choice refusal payload preserving paused flags."""
+    code = detail["code"]
+    normalized: dict[str, object] = {"error": code, **detail}
+    skipped = normalized.get("skipped")
+    if code == "agent_paused" or (
+        isinstance(skipped, list)
+        and skipped
+        and all(isinstance(item, dict) and item.get("why") == "paused" for item in skipped)
+    ):
+        normalized.setdefault("paused", True)
+    return normalized
+
+
 def _pending_created_session(
     data: _JsonObject,
     args: _JsonObject,
@@ -425,6 +471,7 @@ def _pending_created_session(
                     "harness",
                 )
             },
+            **_optional_receipt_fields(data),
             "conversation_id": data["id"],
             "kind": "sub_agent",
             "agent_id": data.get("agent_id") or args.get("agent_id"),
@@ -6890,6 +6937,12 @@ async def _complete_created_session(
                 if data.get("permission_tier_source") is not None
                 else {}
             ),
+            **(
+                {"startup_hold": data["startup_hold"]}
+                if data.get("startup_hold") is not None
+                else {}
+            ),
+            **({"paused": data["paused"]} if data.get("paused") is not None else {}),
             **({"session_choice": data["session_choice"]} if data.get("session_choice") else {}),
             **({"warnings": data["warnings"]} if data.get("warnings") else {}),
             **({"notes": data["notes"]} if data.get("notes") else {}),
@@ -6969,6 +7022,16 @@ async def _execute_session_open_tool(
         return json.dumps(
             {"error": "session_open_failed", "detail": str(exc)}, separators=(",", ":")
         )
+    if response.status_code == 409:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("detail"), dict):
+            detail = payload["detail"]
+            code = detail.get("code")
+            if isinstance(code, str) and code:
+                return json.dumps(_normalized_choice_refusal(detail), separators=(",", ":"))
     return response.text
 
 
@@ -7072,6 +7135,7 @@ async def _execute_session_create(
                     {
                         "conversation_id": progress.data.get("id"),
                         "status": "unknown",
+                        **_optional_receipt_fields(progress.data),
                         "error": (
                             "Session created; first-task delivery could not be confirmed. "
                             "Inspect this session; do not automatically resend "
@@ -7202,6 +7266,26 @@ async def _execute_session_create_impl(
             )
     if placement_mode != "child" and has_config_path:
         return json.dumps({"error": "Independent sessions require agent_id"})
+    require_work_type = args.get("require_work_type", False)
+    if not isinstance(require_work_type, bool):
+        return json.dumps({"error": "require_work_type must be a boolean"})
+    if require_work_type:
+        if has_config_path:
+            return json.dumps(
+                {
+                    "error": "work_type_unsupported",
+                    "code": "work_type_unsupported",
+                    "message": "require_work_type requires agent selection, not config_path.",
+                }
+            )
+        if placement_mode != "child":
+            return json.dumps(
+                {
+                    "error": "work_type_unsupported",
+                    "code": "work_type_unsupported",
+                    "message": "require_work_type is supported only for child placement.",
+                }
+            )
     explicit_placement = {
         key: args[key] for key in ("host_id", "workspace", "git") if args.get(key) is not None
     }
@@ -7346,7 +7430,14 @@ async def _execute_session_create_impl(
 
     headers[PERMISSION_PROTOCOL_HEADER] = PERMISSION_PROTOCOL_VERSION
     headers["x-omnigent-session-choice"] = "1"
-    for key in ("work_type", "user_named", "choice_reason", "exclude", "differ_from"):
+    for key in (
+        "work_type",
+        "require_work_type",
+        "user_named",
+        "choice_reason",
+        "exclude",
+        "differ_from",
+    ):
         if key in args:
             body[key] = args[key]
     if placement_mode != "child":
@@ -7541,13 +7632,7 @@ async def _execute_session_create_impl(
             resp.status_code == 409
             and not any(
                 code in resp.text
-                for code in (
-                    "session_choice_ask",
-                    "agent_busy",
-                    "agent_exhausted",
-                    "agent_paused",
-                    "agent_blocked_for_project",
-                )
+                for code in (*_KNOWN_CHOICE_409_CODES, "agent_blocked_for_project")
             )
         ):
             return json.dumps(unconfirmed_creation)
@@ -7576,13 +7661,8 @@ async def _execute_session_create_impl(
             if isinstance(err, dict) and err.get("code") == "agent_blocked_for_project":
                 return json.dumps({"error": err["code"], "message": err.get("message", "")})
             detail = payload.get("detail")
-            if isinstance(detail, dict) and detail.get("code") in {
-                "session_choice_ask",
-                "agent_busy",
-                "agent_exhausted",
-                "agent_paused",
-            }:
-                return json.dumps({"error": detail["code"], **detail})
+            if isinstance(detail, dict) and detail.get("code") in _KNOWN_CHOICE_409_CODES:
+                return json.dumps(_normalized_choice_refusal(detail))
     if resp.status_code >= 400:
         return json.dumps(
             {"error": f"sys_session_create returned {resp.status_code}", "detail": resp.text}
@@ -7620,6 +7700,7 @@ async def _execute_session_create_impl(
                 if data.get("permission_tier_source") is not None
                 else {}
             ),
+            **_optional_receipt_fields(data),
             **({"session_choice": data["session_choice"]} if data.get("session_choice") else {}),
             **({"warnings": data["warnings"]} if data.get("warnings") else {}),
             **({"notes": data["notes"]} if data.get("notes") else {}),
@@ -9258,6 +9339,7 @@ async def _execute_session_choice_tool(
     arguments: str,
     *,
     server_client: httpx.AsyncClient | None,
+    conversation_id: str | None = None,
 ) -> str:
     if server_client is None:
         return json.dumps({"error": f"{tool_name} requires server access"})
@@ -9278,9 +9360,22 @@ async def _execute_session_choice_tool(
                 url += "/floor"
                 response = await server_client.post(url, json=args, timeout=60.0)
             else:
-                if args:
-                    raise ValueError("read takes no arguments")
-                response = await server_client.get(url, timeout=60.0)
+                extra = set(args) - _CHOICE_READ_ALLOWED_ARGS
+                if extra:
+                    raise ValueError(f"unexpected read argument: {sorted(extra)[0]}")
+                query: dict[str, str] = {}
+                for key in ("target_host", "project", "profile"):
+                    if key in args:
+                        value = args[key]
+                        if not isinstance(value, str) or not value.strip():
+                            raise ValueError(f"{key} must be a non-empty string")
+                        query[key] = value.strip()
+                if not query:
+                    response = await server_client.get(url, timeout=60.0)
+                else:
+                    if isinstance(conversation_id, str) and conversation_id:
+                        query["caller_id"] = conversation_id
+                    response = await server_client.get(url, params=query, timeout=60.0)
         except httpx.TimeoutException:
             if tool_name in {"sys_session_choice_update", "sys_quota_floor"}:
                 return await _uncertain_control_write(
@@ -13928,7 +14023,10 @@ async def execute_tool(
             )
         elif tool_name in _SESSION_CHOICE_TOOLS:
             output = await _execute_session_choice_tool(
-                tool_name, arguments, server_client=server_client
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
             )
         elif tool_name in _PROJECT_SETTINGS_TOOLS:
             output = await _execute_project_settings_tool(

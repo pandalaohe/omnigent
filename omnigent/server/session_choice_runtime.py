@@ -1738,7 +1738,29 @@ async def admit_create(
     from omnigent.server.routes._auth_helpers import require_access
     from omnigent.server.session_collab import collab_owner_for
 
+    require_work_type = bool(getattr(body, "require_work_type", False))
+    if require_work_type and body.parent_session_id is None:
+        raise HTTPException(
+            409,
+            {
+                "code": "work_type_unsupported",
+                "reason": "require_work_type applies only to child dispatch",
+            },
+        )
     if caller is None or body.sub_agent_name is not None or body.harness_override == "auto":
+        if require_work_type and (
+            body.sub_agent_name is not None or body.harness_override == "auto"
+        ):
+            raise HTTPException(
+                409,
+                {
+                    "code": "work_type_unsupported",
+                    "reason": (
+                        "require_work_type cannot be used with sub_agent_name or "
+                        "harness_override='auto'"
+                    ),
+                },
+            )
         yield None
         return
     permissions = app.state.permission_store
@@ -1748,6 +1770,14 @@ async def admit_create(
     owner = collab_owner_for(caller, conversations, permissions)
     host = body.host_id or routing_host_id(caller, conversations)
     if not host:
+        if require_work_type:
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_choice_unavailable",
+                    "reason": "Target host is unavailable for strict work_type selection",
+                },
+            )
         yield None
         return
     project_id = body.project_id if "project_id" in body.model_fields_set else caller.project_id
@@ -1757,6 +1787,16 @@ async def admit_create(
         (project.config.get("orchestration") or {}).get("session_choice") if project else None
     )
     if override == "off":
+        if require_work_type:
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_choice_off",
+                    "reason": "Session choice is disabled for this project",
+                    "work_type": body.work_type,
+                    "eligible_work_types": [],
+                },
+            )
         yield None
         return
     pin = override.get("pin") if isinstance(override, dict) else None
@@ -1772,6 +1812,18 @@ async def admit_create(
         state = state_for(app)
         settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
         if not active_on(settings, host):
+            if require_work_type:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_unavailable",
+                        "reason": "Session choice is not active on target host",
+                        "work_type": body.work_type,
+                        "host_id": host,
+                        "eligible_work_types": [],
+                        "savedRevision": snapshot.revision,
+                    },
+                )
             yield None
             return
         if j1_applies:
@@ -1788,8 +1840,90 @@ async def admit_create(
             settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
         revision = snapshot.revision
         if not active_on(settings, host):
+            if require_work_type:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_unavailable",
+                        "reason": "Session choice is not active on target host",
+                        "work_type": body.work_type,
+                        "host_id": host,
+                        "eligible_work_types": [],
+                        "savedRevision": revision,
+                    },
+                )
             yield None
             return
+        eligible_work_types = [
+            wt.id for wt in settings.work_types if settings.hosts.get(host, {}).get(wt.id)
+        ]
+        all_work_types = [wt.id for wt in settings.work_types]
+        selected_work_type = body.work_type
+        if require_work_type:
+            if pin is not None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_pinned",
+                        "reason": f"Project pin {pin!r} conflicts with strict work_type selection",
+                        "pin": pin,
+                        "work_type": body.work_type,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            if body.agent_id is not None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "named_choice_conflict",
+                        "reason": (
+                            "require_work_type cannot be combined with explicit agent selection"
+                        ),
+                        "work_type": body.work_type,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            if not isinstance(body.work_type, str) or not body.work_type.strip():
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "work_type_required",
+                        "reason": "work_type is required when require_work_type=true",
+                        "work_types": all_work_types,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            requested_profile = body.work_type.strip()
+            resolved_work, work_flags = resolve_work_type(settings, requested_profile)
+            if "unknown_work_type" in work_flags:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "unknown_work_type",
+                        "reason": f"Unknown work_type {body.work_type!r}",
+                        "requested_work_type": body.work_type,
+                        "work_types": all_work_types,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            if not settings.hosts.get(host, {}).get(resolved_work.id):
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "work_type_unavailable",
+                        "reason": f"work_type {resolved_work.id!r} is not configured on host",
+                        "work_type": resolved_work.id,
+                        "host_id": host,
+                        "work_types": all_work_types,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            selected_work_type = resolved_work.id
         now = time.time()
         from omnigent.server.permission_tiers import is_acp_permission_harness
 
@@ -1832,7 +1966,7 @@ async def admit_create(
         try:
             plan = state.select(
                 settings,
-                body.work_type,
+                selected_work_type,
                 request,
                 readings,
                 running,
@@ -1973,7 +2107,11 @@ async def admit_create(
                     {
                         **receipt,
                         "code": code,
-                        **({"reason": PAUSED_REASON} if failure.why == "paused" else {}),
+                        **(
+                            {"reason": PAUSED_REASON, "paused": True}
+                            if failure.why == "paused"
+                            else {}
+                        ),
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,
@@ -2001,8 +2139,18 @@ async def admit_create(
                 }
                 for item in choice.skipped
             ]
+            all_paused_ask = (
+                bool(choice.skipped) and all(item.why == "paused" for item in choice.skipped)
+            ) or choice.reason.startswith(PAUSED_REASON)
             raise HTTPException(
-                409, {"code": "session_choice_ask", **payload, "savedRevision": revision}
+                409,
+                {
+                    "code": "session_choice_ask",
+                    **payload,
+                    "savedRevision": revision,
+                    **({"eligible_work_types": eligible_work_types} if require_work_type else {}),
+                    **({"paused": True} if all_paused_ask else {}),
+                },
             )
         assert choice.link is not None
         link = choice.link

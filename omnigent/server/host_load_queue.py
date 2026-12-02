@@ -96,10 +96,8 @@ async def decide_hold(
     return None
 
 
-def create_presentation(request: Any, response: Any, host_id: str | None) -> None:
-    if request.headers.get("x-omnigent-create-origin", "").strip().lower() != "agent":
-        return
-    hub = getattr(request.app.state, "system_status", None)
+def host_load_summary(hub: Any, host_id: str | None) -> dict[str, Any]:
+    """Build the API ``host_load`` summary dictionary for *host_id*."""
     load: dict[str, Any] = (
         hub.host_load(current_workspace_id(), host_id or "")
         if hub is not None
@@ -109,10 +107,18 @@ def create_presentation(request: Any, response: Any, host_id: str | None) -> Non
             "lines": {"heavy": FACTORY_LINES.heavy, "new_session": FACTORY_LINES.new_session},
         }
     )
-    response.host_load = {
+    return {
         "host_id": host_id,
         **{key: load[key] for key in ("load_per_core", "level", "lines")},
     }
+
+
+def create_presentation(request: Any, response: Any, host_id: str | None) -> None:
+    if request.headers.get("x-omnigent-create-origin", "").strip().lower() != "agent":
+        return
+    hub = getattr(request.app.state, "system_status", None)
+    load = host_load_summary(hub, host_id)
+    response.host_load = load
     if response.labels.get(LABEL):
         response.startup = {
             "status": "queued",
