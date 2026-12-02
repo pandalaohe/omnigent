@@ -382,6 +382,8 @@ class ExecutorAdapter(HarnessApp):
             extra["session_mode_selection"] = request.session_mode_selection
         if request.acp_session_id is not None:
             extra["acp_session_id"] = request.acp_session_id
+        if request.instruction_parts is not None:
+            extra["instruction_parts"] = request.instruction_parts
         if request.permission_tier is not None:
             extra["permission_tier"] = request.permission_tier
         if request.host_permission_full:

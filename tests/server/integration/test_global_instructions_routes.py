@@ -898,7 +898,8 @@ async def test_preview_routes_match_startup_gates_standing_only_and_read_only(
         "kind": "browser_guidance",
         "text": None,
         "chars": 0,
-        "sent": True,
+        "sent": False,
+        "unresolved": True,
         "readonly": True,
     } in preview_body["parts"]
     assert STANDING_APPROVAL_LABEL_KEY not in conv_store.get_conversation(root.id).labels

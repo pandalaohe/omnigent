@@ -4235,6 +4235,140 @@ for line in sys.stdin:
 
 
 @pytest.mark.asyncio
+async def test_acp_preserves_authored_sentence_equal_to_panel_guidance_without_open_in_panel(
+    tmp_path: Path,
+) -> None:
+    """Filtering generated browser/panel parts never strips matching authored text."""
+    from omnigent.runtime.prompt import (
+        EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+        WORKSPACE_IMAGE_INSTRUCTION,
+        instruction_parts,
+    )
+    from omnigent.spec import AgentSpec
+
+    panel_sentence = (
+        "Show files the user should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+    )
+    browser_only = EMBEDDED_BROWSER_PRIORITY_INSTRUCTION.removesuffix(f" {panel_sentence}")
+
+    # Authored global layer contains the exact file-review sentence; pre-fit tools include
+    # open_in_panel + browser_navigate so runner composes generated guidance and authored text.
+    spec = AgentSpec(spec_version=1, instructions="Agent prompt")
+    pre_fit_tools = [
+        {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}},
+        {"type": "function", "function": {"name": "browser_navigate", "parameters": {}}},
+    ]
+    parts = instruction_parts(
+        spec,
+        None,
+        pre_fit_tools,
+        framework_instructions=[panel_sentence],
+    )
+    serialized_parts = [
+        {
+            "kind": part.kind,
+            "text": part.text,
+            **(
+                {"generated_guidance": getattr(part, "generated_guidance", None)}
+                if getattr(part, "generated_guidance", None) is not None
+                else {}
+            ),
+        }
+        for part in parts
+        if part.text is not None
+    ]
+    flat_prompt = "\n\n".join(part.text for part in parts if part.text is not None)
+
+    agent_path = tmp_path / "authored_panel_agent.py"
+    agent_path.write_text(
+        r"""
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+last_meta = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        caps = {
+            "promptCapabilities": {"image": False},
+            "_meta": {"antigravity": {"systemPrompt": {"append": True}}},
+        }
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"protocolVersion": 1, "agentCapabilities": caps},
+            }
+        )
+    elif method == "session/new":
+        last_meta = msg.get("params", {}).get("_meta")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-authored"}})
+    elif method == "session/prompt":
+        sid = msg.get("params", {}).get("sessionId", "s-authored")
+        text = "".join(
+            block.get("text", "")
+            for block in msg.get("params", {}).get("prompt", [])
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+        payload = json.dumps({"meta": last_meta, "prompt": text})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": payload},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {}}})
+"""
+    )
+    command = shlex.join([sys.executable, str(agent_path)])
+    ex = AcpExecutor(AcpAgentConfig(command=command))
+    ex._tool_executor = lambda n, a: None  # type: ignore[assignment]
+
+    # Post-fit relay advertises NO open_in_panel and NO browser_* tools.
+    def _new_servers(**_kw):
+        ex._mcp._published_tool_names = frozenset({"sys_session_list"})
+        return [{"name": "omnigent", "command": "/py", "args": [], "env": []}]
+
+    async def _sync(**_kw):
+        ex._mcp._published_tool_names = frozenset({"sys_session_list"})
+
+    ex._mcp.session_new_servers = _new_servers  # type: ignore[method-assign]
+    ex._mcp.sync_tools = _sync  # type: ignore[method-assign]
+    try:
+        chunks: list[str] = []
+        async for ev in ex.run_turn(
+            [{"role": "user", "content": "Hello"}],
+            [{"name": "sys_session_list"}],
+            flat_prompt,
+            config=ExecutorConfig(extra={"instruction_parts": serialized_parts}),
+        ):
+            if isinstance(ev, TextChunk):
+                chunks.append(ev.text)
+        out = json.loads("".join(chunks))
+    finally:
+        await ex.close()
+
+    meta_append = out["meta"]["antigravity"]["systemPrompt"]["append"]
+    assert browser_only not in meta_append
+    assert WORKSPACE_IMAGE_INSTRUCTION in meta_append
+    assert panel_sentence in meta_append
+    assert ex._panel_guidance_sent is False
+
+
+@pytest.mark.asyncio
 async def test_acp_session_new_omnigent_mcp_disabled_per_agent() -> None:
     """`omnigent_mcp=False` disables relay setup but preserves ACP's field."""
     ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))

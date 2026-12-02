@@ -192,7 +192,8 @@ def test_non_native_preview_marks_browser_guidance_unresolved_when_catalog_unkno
         "kind": "browser_guidance",
         "text": None,
         "chars": 0,
-        "sent": True,
+        "sent": False,
+        "unresolved": True,
         "readonly": True,
     } in sdk_on["parts"]
     assert all(part["kind"] != "panel_guidance" for part in sdk_on["parts"])
@@ -200,20 +201,33 @@ def test_non_native_preview_marks_browser_guidance_unresolved_when_catalog_unkno
     assert panel_sentence in sdk_off["text"]
     assert all(part["kind"] != "browser_guidance" for part in sdk_off["parts"])
 
-    # ACP with runtime-fitted relay (ag-acp): both browser and panel depend on post-fit catalog.
+    # ACP with runtime-fitted relay (ag-acp): both browser and panel depend on post-fit catalog
+    # and runner env, so entries are unresolved (not sent).
     acp_on = _run("ag-acp", browser=True)
     assert browser_only not in acp_on["text"]
     assert panel_sentence not in acp_on["text"]
     assert any(
-        part["kind"] == "browser_guidance" and part["text"] is None for part in acp_on["parts"]
+        part["kind"] == "browser_guidance"
+        and part["text"] is None
+        and part["sent"] is False
+        and part.get("unresolved") is True
+        for part in acp_on["parts"]
     )
     assert any(
-        part["kind"] == "panel_guidance" and part["text"] is None for part in acp_on["parts"]
+        part["kind"] == "panel_guidance"
+        and part["text"] is None
+        and part["sent"] is False
+        and part.get("unresolved") is True
+        for part in acp_on["parts"]
     )
     acp_off = _run("ag-acp", browser=False)
     assert all(part["kind"] != "browser_guidance" for part in acp_off["parts"])
     assert any(
-        part["kind"] == "panel_guidance" and part["text"] is None for part in acp_off["parts"]
+        part["kind"] == "panel_guidance"
+        and part["text"] is None
+        and part["sent"] is False
+        and part.get("unresolved") is True
+        for part in acp_off["parts"]
     )
 
     # ACP with omnigent_mcp=False (jcode): relay is off, so neither guidance nor unresolved parts.
@@ -239,7 +253,8 @@ def test_acp_preview_respects_spec_and_configured_opt_outs(
     browser_only = EMBEDDED_BROWSER_PRIORITY_INSTRUCTION.removesuffix(f" {panel_sentence}")
 
     # 1. Embedded acp_agent with omnigent_mcp: false -> browser/panel guidance absent
-    #    (not unresolved), while user layers and workspace-image guidance remain sent.
+    #    (not unresolved); runner env HARNESS_ACP_INJECT_SYSTEM_PROMPT still lives on the runner,
+    #    so startup parts are marked unresolved (not sent).
     no_mcp_spec = AgentSpec(
         spec_version=1,
         instructions="Custom author",
@@ -273,8 +288,12 @@ def test_acp_preview_respects_spec_and_configured_opt_outs(
     assert all(
         part["kind"] not in {"browser_guidance", "panel_guidance"} for part in no_mcp["parts"]
     )
+    shared_no_mcp = next(p for p in no_mcp["parts"] if p.get("scope") == "shared")
+    assert shared_no_mcp["sent"] is False
+    assert shared_no_mcp.get("unresolved") is True
 
-    # 2. Embedded acp_agent with inject_system_prompt: false -> startup lines marked not sent.
+    # 2. Embedded acp_agent with inject_system_prompt: false -> launch forces =0, so startup
+    #    lines are definitively not sent (not unresolved) and text is empty.
     no_inject_spec = AgentSpec(
         spec_version=1,
         instructions="Custom author",
@@ -306,7 +325,7 @@ def test_acp_preview_respects_spec_and_configured_opt_outs(
     assert no_inject["text"] == ""
     assert no_inject["total_chars"] == 0
     assert no_inject["parts"]
-    assert all(part["sent"] is False for part in no_inject["parts"])
+    assert all(part["sent"] is False and not part.get("unresolved") for part in no_inject["parts"])
     assert any(
         part.get("scope") == "shared" and part["text"] == "Shared route"
         for part in no_inject["parts"]
@@ -315,32 +334,101 @@ def test_acp_preview_respects_spec_and_configured_opt_outs(
         part["kind"] not in {"browser_guidance", "panel_guidance"} for part in no_inject["parts"]
     )
 
-    # 3. Host-configured acp:<slug> (no embedded acp_agent) resolves the same flags via acp_auth.
+    # 3. Built-in ACP CLI precedence (jcode): conflicting top-level and embedded config flags
+    #    are ignored just as at launch; browser/panel guidance stays absent (not unresolved),
+    #    and an authored layer containing the exact file-review sentence is preserved.
+    jcode_conflict_spec = AgentSpec(
+        spec_version=1,
+        instructions="Jcode author",
+        tool_groups=ToolGroupsConfig(browser=True),
+        executor=ExecutorSpec(
+            config={
+                "harness": "jcode",
+                "omnigent_mcp": True,
+                "inject_system_prompt": False,
+                "acp_agent": {
+                    "name": "Override",
+                    "command": "override --acp",
+                    "omnigent_mcp": True,
+                    "inject_system_prompt": False,
+                },
+            }
+        ),
+    )
+    jcode_conflict = preview_instructions(
+        [_revision("shared", panel_sentence)],
+        host_id=None,
+        agent_key=None,
+        spec=jcode_conflict_spec,
+        name="Jcode",
+        harness="jcode",
+        has_parent=False,
+        spawn=False,
+        peer=False,
+    )
+    assert browser_only not in jcode_conflict["text"]
+    assert panel_sentence in jcode_conflict["text"]
+    assert all(
+        part["kind"] not in {"browser_guidance", "panel_guidance"}
+        for part in jcode_conflict["parts"]
+    )
+    jcode_shared = next(p for p in jcode_conflict["parts"] if p.get("scope") == "shared")
+    assert jcode_shared["text"] == panel_sentence
+    assert jcode_shared["sent"] is False
+    assert jcode_shared.get("unresolved") is True
+
+    # 4. Generic ACP without embedded acp_agent (remote host config + ignored top-level keys):
+    #    preview never reads server-local acp_agents() and never reads top-level spec keys;
+    #    affected entries are marked unresolved (not sent).
     monkeypatch.setattr(
         "omnigent.onboarding.acp_auth.acp_agents",
         lambda: [
             SimpleNamespace(
-                slug="configured-quiet",
-                name="Quiet",
+                slug="remote-quiet",
+                name="Remote Quiet",
                 omnigent_mcp=False,
                 inject_system_prompt=False,
             )
         ],
     )
-    configured = preview_instructions(
+    remote_spec = AgentSpec(
+        spec_version=1,
+        instructions="Remote author",
+        tool_groups=ToolGroupsConfig(browser=True),
+        executor=ExecutorSpec(
+            config={
+                "harness": "acp:remote-quiet",
+                "omnigent_mcp": False,
+                "inject_system_prompt": False,
+            }
+        ),
+    )
+    remote = preview_instructions(
         [_revision("shared", "Shared route")],
-        host_id=None,
-        agent_key=None,
-        spec=AgentSpec(spec_version=1, instructions="Configured author"),
-        name="Quiet",
-        harness="acp:configured-quiet",
+        host_id="host_remote",
+        agent_key="acp:remote-quiet",
+        spec=remote_spec,
+        name="Remote Quiet",
+        harness="acp:remote-quiet",
         has_parent=False,
         spawn=False,
         peer=False,
     )
-    assert configured["text"] == ""
-    assert configured["total_chars"] == 0
-    assert all(part["sent"] is False for part in configured["parts"])
+    remote_shared = next(p for p in remote["parts"] if p.get("scope") == "shared")
+    assert remote_shared["sent"] is False
+    assert remote_shared.get("unresolved") is True
+    assert any(
+        part["kind"] == "browser_guidance"
+        and part["sent"] is False
+        and part.get("unresolved") is True
+        for part in remote["parts"]
+    )
+    assert any(
+        part["kind"] == "panel_guidance"
+        and part["sent"] is False
+        and part.get("unresolved") is True
+        for part in remote["parts"]
+    )
 
 
 def test_independent_replaced_layers_are_visible_but_not_sent() -> None:

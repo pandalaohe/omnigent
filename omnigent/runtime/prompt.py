@@ -189,6 +189,54 @@ def opencode_startup_tool_schemas(spec: AgentSpec) -> list[dict[str, Any]]:
     return schemas
 
 
+def _framework_instruction_parts_for(
+    spec: AgentSpec,
+    *,
+    has_parent: bool = False,
+    browser_tools_advertised: bool = False,
+    panel_tools_advertised: bool = False,
+) -> list[InstructionPart]:
+    """Build spec-level framework parts, tagging generated browser/panel guidance."""
+    parts: list[InstructionPart] = []
+    # _child_session_create_refusal blocks spawn-only children; declared
+    # agents and web_fetch still dispatch through the inbox.
+    spawn_only_child = (
+        has_parent
+        and not spec.tools.agents
+        and not any(entry.name == "web_fetch" for entry in spec.tools.builtins)
+    )
+    if spec_dispatches_subagents(spec) and not spawn_only_child:
+        parts.append(InstructionPart("framework", SUBAGENT_WAKE_NOTICE_INSTRUCTION))
+    browser_ok = bool(spec.tool_groups.browser and browser_tools_advertised)
+    panel_ok = bool(panel_tools_advertised)
+    if browser_ok and panel_ok:
+        parts.append(
+            InstructionPart(
+                "framework",
+                EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+                generated_guidance="browser_panel",
+            )
+        )
+    elif browser_ok:
+        parts.append(
+            InstructionPart(
+                "framework",
+                EMBEDDED_BROWSER_ONLY_INSTRUCTION,
+                generated_guidance="browser",
+            )
+        )
+    elif panel_ok:
+        parts.append(
+            InstructionPart(
+                "framework",
+                PANEL_FILE_REVIEW_INSTRUCTION,
+                generated_guidance="panel",
+            )
+        )
+    parts.append(InstructionPart("framework", WORKSPACE_IMAGE_INSTRUCTION))
+    return parts
+
+
 def _framework_instructions_for(
     spec: AgentSpec,
     *,
@@ -213,26 +261,16 @@ def _framework_instructions_for(
     :param spec: The parsed AgentSpec.
     :returns: The applicable spec-level framework instructions.
     """
-    instructions: list[str] = []
-    # _child_session_create_refusal blocks spawn-only children; declared
-    # agents and web_fetch still dispatch through the inbox.
-    spawn_only_child = (
-        has_parent
-        and not spec.tools.agents
-        and not any(entry.name == "web_fetch" for entry in spec.tools.builtins)
-    )
-    if spec_dispatches_subagents(spec) and not spawn_only_child:
-        instructions.append(SUBAGENT_WAKE_NOTICE_INSTRUCTION)
-    browser_ok = bool(spec.tool_groups.browser and browser_tools_advertised)
-    panel_ok = bool(panel_tools_advertised)
-    if browser_ok and panel_ok:
-        instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
-    elif browser_ok:
-        instructions.append(EMBEDDED_BROWSER_ONLY_INSTRUCTION)
-    elif panel_ok:
-        instructions.append(PANEL_FILE_REVIEW_INSTRUCTION)
-    instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
-    return instructions
+    return [
+        part.text
+        for part in _framework_instruction_parts_for(
+            spec,
+            has_parent=has_parent,
+            browser_tools_advertised=browser_tools_advertised,
+            panel_tools_advertised=panel_tools_advertised,
+        )
+        if part.text is not None
+    ]
 
 
 def append_framework_instructions(
@@ -264,6 +302,100 @@ class InstructionPart:
 
     kind: str
     text: str | None
+    generated_guidance: str | None = None
+
+
+def filter_guidance_parts(
+    parts: Sequence[InstructionPart],
+    *,
+    has_browser: bool,
+    has_panel: bool,
+) -> tuple[list[InstructionPart], bool, bool]:
+    """Filter only generated browser/panel guidance parts; never touch authored text.
+
+    :returns: ``(filtered_parts, carries_browser, carries_panel)``.
+    """
+    filtered: list[InstructionPart] = []
+    carries_browser = False
+    carries_panel = False
+    for part in parts:
+        tag = part.generated_guidance
+        if tag == "browser_panel":
+            if has_browser and has_panel:
+                filtered.append(
+                    InstructionPart(
+                        part.kind,
+                        EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+                        generated_guidance="browser_panel",
+                    )
+                )
+                carries_browser = True
+                carries_panel = True
+            elif has_browser:
+                filtered.append(
+                    InstructionPart(
+                        part.kind,
+                        EMBEDDED_BROWSER_ONLY_INSTRUCTION,
+                        generated_guidance="browser",
+                    )
+                )
+                carries_browser = True
+            elif has_panel:
+                filtered.append(
+                    InstructionPart(
+                        part.kind,
+                        PANEL_FILE_REVIEW_INSTRUCTION,
+                        generated_guidance="panel",
+                    )
+                )
+                carries_panel = True
+        elif tag == "browser":
+            if has_browser:
+                filtered.append(part)
+                carries_browser = True
+        elif tag == "panel":
+            if has_panel:
+                filtered.append(part)
+                carries_panel = True
+        else:
+            filtered.append(part)
+    return filtered, carries_browser, carries_panel
+
+
+def serialize_instruction_parts(parts: Sequence[InstructionPart]) -> list[dict[str, Any]]:
+    """Serialize concrete ``InstructionPart`` items for runner-to-harness transport."""
+    return [
+        {
+            "kind": part.kind,
+            "text": part.text,
+            **(
+                {"generated_guidance": part.generated_guidance}
+                if part.generated_guidance is not None
+                else {}
+            ),
+        }
+        for part in parts
+        if part.text is not None
+    ]
+
+
+def deserialize_instruction_parts(raw: object) -> list[InstructionPart] | None:
+    """Parse serialized instruction parts back into ``InstructionPart`` instances."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    parsed: list[InstructionPart] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("kind")
+        text = item.get("text")
+        tag = item.get("generated_guidance")
+        if not isinstance(kind, str) or not isinstance(text, str):
+            return None
+        if tag is not None and not isinstance(tag, str):
+            return None
+        parsed.append(InstructionPart(kind, text, generated_guidance=tag))
+    return parsed
 
 
 def instruction_parts(
@@ -300,14 +432,11 @@ def instruction_parts(
     if not parts and fallback:
         parts.append(InstructionPart("author", "You are a helpful assistant."))
     for part in [
-        *(
-            InstructionPart("framework", text)
-            for text in _framework_instructions_for(
-                spec,
-                has_parent=has_parent,
-                browser_tools_advertised=_browser_tools_advertised(tool_schemas),
-                panel_tools_advertised=_panel_tools_advertised(tool_schemas),
-            )
+        *_framework_instruction_parts_for(
+            spec,
+            has_parent=has_parent,
+            browser_tools_advertised=_browser_tools_advertised(tool_schemas),
+            panel_tools_advertised=_panel_tools_advertised(tool_schemas),
         ),
         *(
             part if isinstance(part, InstructionPart) else InstructionPart("framework", part)
@@ -317,7 +446,13 @@ def instruction_parts(
         if part.text is None:
             parts.append(part)
         elif part.text.strip():
-            parts.append(InstructionPart(part.kind, part.text.strip()))
+            parts.append(
+                InstructionPart(
+                    part.kind,
+                    part.text.strip(),
+                    generated_guidance=part.generated_guidance,
+                )
+            )
     return parts
 
 
@@ -563,8 +698,7 @@ def native_startup_instruction_parts(
         if author:
             parts.append(InstructionPart("author", author))
         parts.extend(
-            InstructionPart("framework", text)
-            for text in _framework_instructions_for(
+            _framework_instruction_parts_for(
                 spec,
                 has_parent=has_parent,
                 browser_tools_advertised=(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_acp_harness
+from omnigent.acp_cli_harnesses import is_acp_harness
 from omnigent.harness_aliases import canonicalize_harness, native_terminal_name
 from omnigent.runtime.instruction_layers import (
     compose_role,
@@ -21,6 +21,7 @@ from omnigent.runtime.prompt import (
     opencode_startup_tool_schemas,
     session_instruction_parts,
 )
+from omnigent.runtime.workflow import resolve_acp_flags
 from omnigent.spec import AgentSpec
 from omnigent.stores.global_instructions_store import GlobalInstructionRevision
 
@@ -64,62 +65,15 @@ def _framework_part(part: InstructionPart) -> dict[str, Any]:
     }
 
 
-def _resolve_acp_flags(
-    harness: str | None,
-    spec: AgentSpec | None,
-) -> tuple[bool, bool]:
-    """Resolve ``(omnigent_mcp, inject_system_prompt)`` matching ACP startup."""
-    canonical = canonicalize_harness(harness)
-    acp_row = ACP_CLI_HARNESSES.get(canonical or "")
-    omnigent_mcp = acp_row.omnigent_mcp if acp_row is not None else True
-    inject_system_prompt = True
-    cfg = (
-        spec.executor.config if spec is not None and isinstance(spec.executor.config, dict) else {}
-    )
-    embedded = cfg.get("acp_agent")
-    if isinstance(embedded, dict):
-        if isinstance(embedded.get("omnigent_mcp"), bool):
-            omnigent_mcp = embedded["omnigent_mcp"]
-        if isinstance(embedded.get("inject_system_prompt"), bool):
-            inject_system_prompt = embedded["inject_system_prompt"]
-        return omnigent_mcp, inject_system_prompt
-    explicit_mcp = cfg.get("omnigent_mcp") if isinstance(cfg.get("omnigent_mcp"), bool) else None
-    explicit_inject = (
-        cfg.get("inject_system_prompt")
-        if isinstance(cfg.get("inject_system_prompt"), bool)
-        else None
-    )
-    if explicit_mcp is not None:
-        omnigent_mcp = explicit_mcp
-    if explicit_inject is not None:
-        inject_system_prompt = explicit_inject
-    if acp_row is None and canonical == "acp":
-        raw_harness = harness if isinstance(harness, str) and harness.startswith("acp:") else None
-        if raw_harness is None:
-            cfg_harness = cfg.get("harness")
-            if isinstance(cfg_harness, str) and cfg_harness.startswith("acp:"):
-                raw_harness = cfg_harness
-        slug = raw_harness.removeprefix("acp:").strip() if raw_harness else ""
-        entry: Any = None
-        try:
-            from omnigent.onboarding.acp_auth import acp_agents
-
-            configured = acp_agents()
-            if slug:
-                entry = next(
-                    (item for item in configured if getattr(item, "slug", None) == slug),
-                    None,
-                )
-            else:
-                entry = configured[0] if configured else None
-        except (OSError, ValueError, RuntimeError):
-            entry = None
-        if entry is not None:
-            if explicit_mcp is None:
-                omnigent_mcp = bool(getattr(entry, "omnigent_mcp", True))
-            if explicit_inject is None:
-                inject_system_prompt = bool(getattr(entry, "inject_system_prompt", True))
-    return omnigent_mcp, inject_system_prompt
+def _unresolved_part(kind: str) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "text": None,
+        "chars": 0,
+        "sent": False,
+        "unresolved": True,
+        "readonly": True,
+    }
 
 
 def preview_instructions(
@@ -182,17 +136,28 @@ def preview_instructions(
     replaced = [_layer_part(r, sent=False) for r in candidates if r not in sent_layers]
     terminal = native_terminal_name(harness)
     canonical = canonicalize_harness(harness)
-    acp_omnigent_mcp, acp_inject_system_prompt = (
-        _resolve_acp_flags(harness, spec) if is_acp_harness(canonical) else (True, True)
+    acp_flags = (
+        resolve_acp_flags(harness, spec, allow_host_config=False)
+        if is_acp_harness(canonical)
+        else None
     )
-    acp_inject_suppressed = is_acp_harness(canonical) and not acp_inject_system_prompt
+    acp_inject_suppressed = acp_flags is not None and acp_flags.inject_system_prompt is False
+    acp_inject_unresolved = (
+        acp_flags is not None
+        and not acp_inject_suppressed
+        and (acp_flags.inject_system_prompt is None or acp_flags.runner_env_can_disable_inject)
+    )
+    acp_mcp_disabled = acp_flags is not None and acp_flags.omnigent_mcp is False
     if spec is None:
-        user_parts = (
-            [{**part, "sent": False} for part in sent_user_parts]
-            if acp_inject_suppressed
-            else sent_user_parts
-        )
-        rendered_text = "" if acp_inject_suppressed else global_text
+        if acp_inject_suppressed:
+            user_parts = [{**part, "sent": False} for part in sent_user_parts]
+            rendered_text = ""
+        elif acp_inject_unresolved:
+            user_parts = [{**part, "sent": False, "unresolved": True} for part in sent_user_parts]
+            rendered_text = global_text
+        else:
+            user_parts = sent_user_parts
+            rendered_text = global_text
         return {
             "subject": {"name": name, "harness": harness},
             "parts": user_parts + replaced,
@@ -247,7 +212,7 @@ def preview_instructions(
                         }
                     )
         elif is_acp_harness(canonical):
-            if not acp_inject_suppressed and acp_omnigent_mcp:
+            if not acp_inject_suppressed and not acp_mcp_disabled:
                 if panel_tools_advertised is True:
                     preview_tools.append(
                         {
@@ -326,10 +291,10 @@ def preview_instructions(
         else:
             if part.kind == "framework" and part.text == WORKSPACE_IMAGE_INSTRUCTION:
                 if browser_unresolved:
-                    parts.append(_framework_part(InstructionPart("browser_guidance", None)))
+                    parts.append(_unresolved_part("browser_guidance"))
                     browser_unresolved = False
                 if panel_unresolved:
-                    parts.append(_framework_part(InstructionPart("panel_guidance", None)))
+                    parts.append(_unresolved_part("panel_guidance"))
                     panel_unresolved = False
             parts.append(_framework_part(part))
     if not inserted_turn_placeholders:
@@ -337,10 +302,14 @@ def preview_instructions(
     if not inserted_placeholders:
         parts.extend(session_placeholders)
     parts.append(_framework_part(InstructionPart("routing_note", None)))
-    parts.extend(replaced)
     if acp_inject_suppressed:
         parts = [{**part, "sent": False} for part in parts]
-    composed = "\n\n".join(p["text"] for p in parts if p["sent"] and p["text"] is not None)
+    elif acp_inject_unresolved:
+        parts = [{**part, "sent": False, "unresolved": True} for part in parts]
+    parts.extend(replaced)
+    composed = "\n\n".join(
+        p["text"] for p in parts if (p["sent"] or p.get("unresolved")) and p["text"] is not None
+    )
     return {
         "subject": {"name": name, "harness": harness},
         "parts": parts,

@@ -1965,6 +1965,117 @@ def _build_goose_spawn_env(
     return env
 
 
+@dataclass(frozen=True)
+class ResolvedAcpFlags:
+    """ACP delivery flags resolved with launch-path precedence.
+
+    ``omnigent_mcp`` and ``inject_system_prompt`` are ``None`` when they depend
+    on host-local ``acp.agents[]`` config that the caller cannot observe.
+    ``runner_env_can_disable_inject`` is ``True`` whenever the launch path
+    leaves ``HARNESS_ACP_INJECT_SYSTEM_PROMPT`` unset (so runner env ``=0``
+    can disable startup prompt injection); ``runner_env_can_disable_mcp`` is
+    ``True`` whenever ``omnigent_mcp`` is not forced ``False`` (so runner env
+    ``OMNIGENT_ACP_MCP=0`` or post-fit trimming can omit relay tools).
+    """
+
+    omnigent_mcp: bool | None
+    inject_system_prompt: bool | None
+    source: str
+    runner_env_can_disable_inject: bool
+    runner_env_can_disable_mcp: bool
+
+
+def resolve_acp_flags(
+    harness: str | None,
+    spec: AgentSpec | None,
+    *,
+    allow_host_config: bool = True,
+) -> ResolvedAcpFlags:
+    """Resolve ACP ``omnigent_mcp`` and ``inject_system_prompt`` with launch precedence.
+
+    Shared by the ACP launch builders (``_build_acp_cli_spawn_env`` and
+    ``_build_acp_spawn_env``) and instruction preview:
+
+    - Built-in ACP CLI rows (``ACP_CLI_HARNESSES``) use the catalog row only;
+      ``spec.executor.config`` never overrides them.
+    - Generic ACP (``acp`` / ``acp:<slug>``) prefers an embedded
+      ``spec.executor.config["acp_agent"]`` mapping; otherwise it depends on the
+      executing host's ``acp.agents[]`` config (resolved only when
+      ``allow_host_config=True``). Top-level keys in ``spec.executor.config``
+      are ignored, matching startup.
+    """
+    from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+    from omnigent.harness_aliases import canonicalize_harness
+
+    cfg = getattr(spec.executor, "config", None) if spec is not None else None
+    raw_harness = harness or (str(cfg.get("harness") or "") if isinstance(cfg, dict) else "")
+    canonical = canonicalize_harness(raw_harness) or raw_harness
+
+    if canonical in ACP_CLI_HARNESSES:
+        row = ACP_CLI_HARNESSES[canonical]
+        return ResolvedAcpFlags(
+            omnigent_mcp=row.omnigent_mcp,
+            inject_system_prompt=True,
+            source="builtin",
+            runner_env_can_disable_inject=True,
+            runner_env_can_disable_mcp=row.omnigent_mcp,
+        )
+
+    if isinstance(cfg, dict) and "acp_agent" in cfg:
+        embedded = cfg.get("acp_agent")
+        if isinstance(embedded, dict):
+            raw_mcp = embedded.get("omnigent_mcp", True)
+            raw_inject = embedded.get("inject_system_prompt", True)
+            omnigent_mcp = raw_mcp if isinstance(raw_mcp, bool) else True
+            inject_system_prompt = raw_inject if isinstance(raw_inject, bool) else True
+            return ResolvedAcpFlags(
+                omnigent_mcp=omnigent_mcp,
+                inject_system_prompt=inject_system_prompt,
+                source="embedded",
+                runner_env_can_disable_inject=inject_system_prompt is not False,
+                runner_env_can_disable_mcp=omnigent_mcp is not False,
+            )
+        return ResolvedAcpFlags(
+            omnigent_mcp=None,
+            inject_system_prompt=None,
+            source="unresolved_host_config",
+            runner_env_can_disable_inject=True,
+            runner_env_can_disable_mcp=True,
+        )
+
+    if not allow_host_config:
+        return ResolvedAcpFlags(
+            omnigent_mcp=None,
+            inject_system_prompt=None,
+            source="unresolved_host_config",
+            runner_env_can_disable_inject=True,
+            runner_env_can_disable_mcp=True,
+        )
+
+    from omnigent.onboarding.acp_auth import acp_agents, resolve_acp_agent
+
+    slug = raw_harness.split(":", 1)[1] if raw_harness.startswith("acp:") else ""
+    agent = resolve_acp_agent(slug) if slug else None
+    if agent is None and not raw_harness.startswith("acp:"):
+        configured = acp_agents()
+        agent = configured[0] if configured else None
+    if agent is None:
+        return ResolvedAcpFlags(
+            omnigent_mcp=None,
+            inject_system_prompt=None,
+            source="unresolved_host_config",
+            runner_env_can_disable_inject=True,
+            runner_env_can_disable_mcp=True,
+        )
+    return ResolvedAcpFlags(
+        omnigent_mcp=agent.omnigent_mcp,
+        inject_system_prompt=agent.inject_system_prompt,
+        source="host_config",
+        runner_env_can_disable_inject=agent.inject_system_prompt is not False,
+        runner_env_can_disable_mcp=agent.omnigent_mcp is not False,
+    )
+
+
 def _build_acp_cli_spawn_env(
     spec: AgentSpec,
     *,
@@ -1998,6 +2109,7 @@ def _build_acp_cli_spawn_env(
     )
 
     row = ACP_CLI_HARNESSES[harness]
+    acp_flags = resolve_acp_flags(harness, spec, allow_host_config=True)
     executable = (
         resolve_harness_path(harness)
         or config_harness_path_override(harness, load_config())
@@ -2010,7 +2122,7 @@ def _build_acp_cli_spawn_env(
         # Rows whose CLI doesn't yet support session-scoped MCP and ignores
         # session/new mcpServers (e.g. jcode) opt out of advertising the
         # Omnigent MCP server.
-        "HARNESS_ACP_OMNIGENT_MCP": "1" if row.omnigent_mcp else "0",
+        "HARNESS_ACP_OMNIGENT_MCP": "1" if acp_flags.omnigent_mcp else "0",
     }
     # A vendor CLI authenticating from its own key reads it out of the spawn
     # env, which forwards only passthrough-named vars, so a row that
@@ -2218,6 +2330,7 @@ def _build_acp_spawn_env(
             agent = agents[0] if agents else None
 
     if agent is not None:
+        acp_flags = resolve_acp_flags(raw_harness or "acp", spec, allow_host_config=True)
         env["HARNESS_ACP_COMMAND"] = agent.command
         env["HARNESS_ACP_NAME"] = agent.name
         env["HARNESS_ACP_SESSION_ID_MODE"] = agent.session_id_mode
@@ -2225,8 +2338,8 @@ def _build_acp_spawn_env(
         env["HARNESS_ACP_PERMISSION_CONCEPTS"] = json.dumps(dict(agent.permission_concepts))
         if agent.send_model:
             env["HARNESS_ACP_SEND_MODEL"] = "1"
-        env["HARNESS_ACP_OMNIGENT_MCP"] = "1" if agent.omnigent_mcp else "0"
-        if not agent.inject_system_prompt:
+        env["HARNESS_ACP_OMNIGENT_MCP"] = "1" if acp_flags.omnigent_mcp else "0"
+        if acp_flags.inject_system_prompt is False:
             env["HARNESS_ACP_INJECT_SYSTEM_PROMPT"] = "0"
         if agent.env_passthrough:
             # Names only; the harness reads each value from its own environment.
