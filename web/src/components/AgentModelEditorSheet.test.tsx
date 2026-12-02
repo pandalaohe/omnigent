@@ -123,7 +123,9 @@ describe("AgentModelEditorSheet", () => {
 
     expect(screen.getByText("Antigravity · model names")).toBeInTheDocument();
     expect(
-      screen.getByText(/Running sessions keep what they started with until the model is changed/),
+      screen.getByText(
+        /Changes apply when creating new sessions\. Existing sessions keep their current model\./,
+      ),
     ).toBeInTheDocument();
     expect(screen.getAllByText("Unverified").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByTestId("agent-model-row-broken-alias")).toBeInTheDocument();

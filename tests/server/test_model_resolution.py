@@ -37,7 +37,7 @@ def test_launch_preserves_qualified_model_and_accepts_explicit_provider_rename()
     assert (reverse.model, reverse.row_id, reverse.outcome) == ("old/x", "old/x", "renamed")
 
 
-def test_missing_mapped_target_keeps_original_and_does_not_remap_on_resume():
+def test_missing_mapped_target_marks_missing_with_rule_and_does_not_substitute():
     context = ResolutionContext(
         "host-a",
         {"codex": {"models": [{"id": "original-model"}]}},
@@ -46,25 +46,25 @@ def test_missing_mapped_target_keeps_original_and_does_not_remap_on_resume():
             "agents": {"codex": {"model": {"map": {"original-model": "retired-model"}}}},
         },
     )
-    result = context.resolve("codex", "original-model", "session")
-    assert (result.model, result.outcome) == ("original-model", "fallback")
-    assert context.notes[0].saved == context.notes[0].model == "original-model"
-    assert context.notes[0].attempted == "retired-model"
+    result = context.resolve("codex", "original-model", "explicit")
+    assert (result.model, result.outcome, result.target, result.saved) == (
+        "retired-model",
+        "missing",
+        "retired-model",
+        "original-model",
+    )
+    assert context.notes[0].saved == "original-model"
+    assert context.notes[0].target == "retired-model"
+    assert context.notes[0].model == "retired-model"
     assert context.warnings() == [
-        "Mapping original-model to retired-model failed "
-        "(retired-model is not in this host's model catalog.); keeping original-model."
+        "Model 'retired-model' (from mapping original-model → retired-model) "
+        "is not offered by host 'host-a'."
     ]
 
-    from omnigent.server.model_resolution import prior_fallback_selections
-
-    fallbacks = prior_fallback_selections(context.labels())
-    resumed = ResolutionContext(
-        "host-a",
-        {"codex": {"models": [{"id": "original-model"}]}},
-        controls=context.controls,
-        prior_fallback_notes=fallbacks,
-    )
-    assert resumed.resolve("codex", "original-model", "session").outcome == "fallback"
+    # Without controls (base resume boundary), model.map does not run.
+    resumed = ResolutionContext("host-a", {"codex": {"models": [{"id": "original-model"}]}})
+    resumed_result = resumed.resolve("codex", "original-model", "session")
+    assert (resumed_result.model, resumed_result.outcome) == ("original-model", "exact")
 
 
 def test_missing_is_a_note_not_a_changed_launch_and_notes_fit_label_columns():
@@ -894,237 +894,3 @@ def test_mutate_session_resolution_notes_is_atomic_on_group():
     assert applied_changes[0].deletes  # excess chunk deleted atomically alongside upsert
     assert notes_from_labels(result) == [member_note]
     assert json.loads(result[RESOLUTION_LABEL])  # still decodable after atomic mutation
-
-
-async def test_native_mapped_launch_failure_does_not_retry_and_names_rule(
-    db_uri, tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    from unittest.mock import AsyncMock
-    from uuid import uuid4
-
-    from httpx import ASGITransport, AsyncClient
-
-    from omnigent.entities import ErrorData
-    from omnigent.errors import ErrorCode, OmnigentError
-    from omnigent.runtime import session_stream
-    from omnigent.runtime.agent_cache import AgentCache
-    from omnigent.server.app import create_app
-    from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.bundles import bundle_location
-    from omnigent.server.model_resolution import notes_from_labels, resolution_labels
-    from omnigent.server.routes._sessions.helpers import _NativeTerminalEnsureOutcome
-    from omnigent.server.routes._sessions.orchestration import (
-        _dispatch_session_event_to_runner_impl,
-    )
-    from omnigent.server.routes.sessions.routes_core import _wake_runner_for_model_change
-    from omnigent.server.schemas import SessionEventInput
-    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
-    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-    from omnigent.stores.artifact_store.local import LocalArtifactStore
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-    from tests.server.helpers import build_agent_bundle
-
-    store = SqlAlchemyConversationStore(db_uri)
-    agent_store = SqlAlchemyAgentStore(db_uri)
-    file_store = SqlAlchemyFileStore(db_uri)
-    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
-    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
-    prefs = SqlAlchemyUserPreferencesStore(db_uri)
-    app = create_app(
-        conversation_store=store,
-        agent_store=agent_store,
-        file_store=file_store,
-        artifact_store=artifact_store,
-        agent_cache=agent_cache,
-        user_preferences_store=prefs,
-    )
-    agent_id = uuid4().hex
-    bundle = build_agent_bundle(
-        name="codex-native-no-retry",
-        include_llm=False,
-        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
-    )
-    loc = bundle_location(agent_id, bundle)
-    artifact_store.put(loc, bundle)
-    agent_store.create_user_agent(agent_id, "codex-native-no-retry", loc, RESERVED_USER_LOCAL)
-    prefs.patch_namespace(
-        RESERVED_USER_LOCAL,
-        "agent_controls",
-        {
-            "version": 1,
-            "agents": {"codex-native": {"model": {"map": {"original-model": "retired-model"}}}},
-        },
-    )
-
-    host_id = "1" * 32
-    mapped_note = {
-        "setting": "session",
-        "saved": "original-model",
-        "model": "retired-model",
-        "outcome": "mapped",
-        "host": host_id,
-    }
-    conv = store.create_conversation(
-        agent_id=agent_id,
-        host_id=host_id,
-        workspace="/opt/work/example",
-        model_override="retired-model",
-        labels={**resolution_labels([mapped_note]), "omnigent.wrapper": "codex-native-ui"},
-    )
-    attempted: list[str | None] = []
-    published: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        session_stream, "publish", lambda _sid, payload: published.append(dict(payload))
-    )
-
-    async def ensure(_client, _session_id, current, **_kwargs):
-        attempted.append(current.model_override)
-        return _NativeTerminalEnsureOutcome(
-            error=ErrorData(
-                source="execution",
-                code="native_terminal_start_failed",
-                message="The agent rejected the mapped model 'retired-model'",
-            )
-        )
-
-    monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready",
-        ensure,
-    )
-    result = await _dispatch_session_event_to_runner_impl(
-        conv.id,
-        conv,
-        SessionEventInput(
-            type="message",
-            data={"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-        ),
-        store,
-        object(),  # type: ignore[arg-type]
-        agent_name="codex-native-ui",
-        file_store=None,
-        artifact_store=None,
-        runner_router=None,
-    )
-    assert result.forwarded is False
-    assert attempted == ["retired-model"]
-    saved = store.get_conversation(conv.id)
-    assert saved is not None and saved.model_override == "retired-model"
-    assert notes_from_labels(saved.labels) == [mapped_note]
-    controls, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
-    assert controls is not None and controls.get("failures", {}) == {}
-    items = store.list_items(conv.id).data
-    error_items = [item for item in items if isinstance(item.data, ErrorData)]
-    assert error_items
-    assert "model mapping: original-model → retired-model" in error_items[-1].data.message
-    assert any(
-        isinstance(ev.get("error"), dict)
-        and "model mapping: original-model → retired-model" in str(ev["error"].get("message", ""))
-        for ev in published
-    )
-
-    # Wake and explicit /retry fail visibly without retrying original-model and name A -> B.
-    attempted.clear()
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_core._ensure_native_terminal_ready", ensure
-    )
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_events._ensure_native_terminal_ready", ensure
-    )
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_core._get_runner_client",
-        AsyncMock(return_value=None),
-    )
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_core.ensure_runner_connected",
-        AsyncMock(return_value=(object(), conv)),
-    )
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_core._ensure_runner_session_initialized",
-        AsyncMock(return_value=False),
-    )
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_core._ensure_runner_relay_ready",
-        AsyncMock(return_value=None),
-    )
-    fake_request = type("Req", (), {"app": app})()
-    with pytest.raises(OmnigentError) as wake_exc:
-        await _wake_runner_for_model_change(fake_request, conv, store, None)  # type: ignore[arg-type]
-    assert wake_exc.value.code == ErrorCode.RUNNER_UNAVAILABLE
-    assert "model mapping: original-model → retired-model" in str(wake_exc.value)
-    assert attempted == ["retired-model"]
-
-    attempted.clear()
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_events._get_runner_client",
-        AsyncMock(return_value=object()),
-    )
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
-        AsyncMock(return_value=False),
-    )
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready",
-        AsyncMock(return_value=None),
-    )
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.post(f"/v1/sessions/{conv.id}/events", json={"type": "retry_session"})
-    assert resp.status_code == 503, resp.text
-    assert "model mapping: original-model → retired-model" in resp.text
-    assert attempted == ["retired-model"]
-
-
-async def test_annotate_mapped_model_error_formats_alias_target_and_skips_unrelated(db_uri):
-    from omnigent.entities import ErrorData
-    from omnigent.server.model_resolution import annotate_mapped_model_error, resolution_labels
-    from omnigent.server.routes._sessions.orchestration import _persist_external_conversation_item
-    from omnigent.server.schemas import SessionEventInput
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-
-    labels = resolution_labels(
-        [
-            {
-                "setting": "session",
-                "saved": "requested/a",
-                "target": "old/b",
-                "model": "new/b",
-                "outcome": "mapped",
-                "host": "host-1",
-            }
-        ]
-    )
-    annotated = annotate_mapped_model_error(
-        "Model rejected", labels, "new/b", code="model_not_found"
-    )
-    assert annotated == "Model rejected (model mapping: requested/a → old/b (new/b))"
-    assert (
-        annotate_mapped_model_error("Missing workspace", labels, "new/b", code="workspace_missing")
-        == "Missing workspace"
-    )
-
-    store = SqlAlchemyConversationStore(db_uri)
-    conv = store.create_conversation(
-        workspace="/opt/work/example",
-        model_override="new/b",
-        labels=labels,
-    )
-    item_id, replayed = await _persist_external_conversation_item(
-        conv.id,
-        conv,
-        SessionEventInput(
-            type="external_conversation_item",
-            data={
-                "item_type": "error",
-                "item_data": {
-                    "source": "execution",
-                    "code": "codex_turn_error",
-                    "message": "Model 'new/b' is unsupported",
-                },
-            },
-        ),
-        store,
-    )
-    assert replayed is False and item_id is not None
-    persisted = store.list_items(conv.id).data
-    assert isinstance(persisted[-1].data, ErrorData)
-    assert "model mapping: requested/a → old/b (new/b)" in persisted[-1].data.message

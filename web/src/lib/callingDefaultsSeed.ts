@@ -17,7 +17,12 @@ import {
   type CallingDefaultsProblem,
   type CallingDefaultsResolution,
 } from "./callingDefaultsApi";
-import { effectiveCatalogModelFor, type AgentControlsSnapshot } from "./agentControlsApi";
+import {
+  effectiveCatalogModelFor,
+  isCatalogModelAvailable,
+  mappedModelForHarness,
+  type AgentControlsSnapshot,
+} from "./agentControlsApi";
 import { readCallingLast, type CallingLastHostEntry } from "./callingDefaults";
 import { effortLevelsFor, findPiModelRow } from "./modelEffortOptions";
 import { reconcileSpeed } from "./speedTiers";
@@ -48,6 +53,8 @@ export interface CallingSeed {
   permission?: string | null;
   problems: CallingDefaultsProblem[];
   notices: string[];
+  /** Server-resolved default when `sources.model === "agent_default"`. */
+  serverDefaultModel?: string | null;
 }
 
 export interface CallingSeedInput {
@@ -227,37 +234,51 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     );
   };
 
+  const isSelectableModelOffered = (candidate: string): boolean => {
+    if (!catalog || catalog.error || catalog.models.length === 0) return true;
+    const mapped = mappedModelForHarness(input.agentControls, resolution.harness, candidate);
+    if (mapped && mapped !== candidate) {
+      if (catalog.harness === "pi") {
+        const eff = effectiveModelFor(candidate) ?? mapped;
+        return isModelOffered(catalog, eff);
+      }
+      return isCatalogModelAvailable(
+        catalog.models,
+        input.agentControls,
+        resolution.harness,
+        candidate,
+      );
+    }
+    const resolved = effectiveModelFor(candidate) ?? candidate;
+    return isModelOffered(catalog, candidate) || isModelOffered(catalog, resolved);
+  };
+
   let model: string | null;
   let modelFromResolution = false;
   if (touched.model || (input.preserveAgent && current.model !== "")) {
-    const mappedCurrent = effectiveModelFor(current.model);
-    if (
-      current.model === "" ||
-      isModelOffered(catalog, mappedCurrent ?? current.model) ||
-      isModelOffered(catalog, current.model)
-    ) {
+    if (current.model === "" || isSelectableModelOffered(current.model)) {
       model = current.model === "" ? null : current.model;
     } else {
       model = requestedCallingModel(resolution);
       modelFromResolution = true;
       notices.push(modelNotice(current.model, model, hostLabel));
     }
-  } else if (
-    carryModel !== null &&
-    (isModelOffered(catalog, effectiveModelFor(carryModel) ?? carryModel) ||
-      isModelOffered(catalog, carryModel))
-  ) {
+  } else if (carryModel !== null && isSelectableModelOffered(carryModel)) {
     model = carryModel;
   } else {
     model = requestedCallingModel(resolution);
     modelFromResolution = true;
   }
-  // Effort and speed belong to the concrete catalog row (including resolved
-  // catalog defaults), while the submitted model remains the requested id or Default.
+  // Effort and speed belong to the concrete catalog row; only map a Default
+  // when the server itself resolves a concrete default model on create.
   const defaultCatalogModelId = catalog?.models.find((row) => row.isDefault)?.id ?? null;
-  const catalogSelectionModel = modelFromResolution
-    ? (resolution.model ?? effectiveModelFor(defaultCatalogModelId))
-    : effectiveModelFor(model ?? defaultCatalogModelId);
+  const serverDefaultModel = resolution.sources.model === "agent_default" ? resolution.model : null;
+  const catalogSelectionModel =
+    model !== null
+      ? modelFromResolution
+        ? (resolution.model ?? effectiveModelFor(model))
+        : effectiveModelFor(model)
+      : ((modelFromResolution ? resolution.model : serverDefaultModel) ?? defaultCatalogModelId);
 
   let effort: string | null;
   let effortFromResolution = false;
@@ -324,5 +345,6 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     permission,
     problems,
     notices,
+    serverDefaultModel,
   };
 }

@@ -91,15 +91,14 @@ function ModelResolutionWarningButton({
               <li key={JSON.stringify(note)} className="space-y-1">
                 <p className="break-all font-mono text-xs">
                   {note.saved}
-                  {note.outcome === "fallback" && note.attempted ? (
+                  {note.outcome === "mapped" ? (
                     <>
-                      {" "}
-                      → {note.attempted} (kept {note.model})
-                    </>
-                  ) : note.target && note.target !== note.model ? (
-                    <>
-                      {" "}
-                      → {note.target} (launched {note.model})
+                      {(note.target ?? note.model) !== note.saved && (
+                        <> → {note.target ?? note.model}</>
+                      )}
+                      {note.target && note.target !== note.model && (
+                        <> ({modelState.launched ? `launched ${note.model}` : note.model})</>
+                      )}
                     </>
                   ) : (
                     note.model !== note.saved && <> → {note.model}</>
@@ -110,15 +109,7 @@ function ModelResolutionWarningButton({
                     ? "Not listed by this host; tried as unknown."
                     : note.outcome === "mapped"
                       ? "Mapped by agent model rules for this host."
-                      : note.outcome === "fallback"
-                        ? note.attempted
-                          ? note.reason
-                            ? `Mapping to ${note.attempted} failed: ${note.reason}`
-                            : `Mapping to ${note.attempted} failed; kept ${note.model}.`
-                          : note.reason
-                            ? `Mapped model failed: ${note.reason}`
-                            : `Mapped model failed; kept ${note.model}.`
-                        : "Resolved automatically for this host."}
+                      : "Resolved automatically for this host."}
                 </p>
               </li>
             ))}

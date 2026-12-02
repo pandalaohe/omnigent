@@ -258,7 +258,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _MANAGED_RESUMABLE_TUNNEL_STALE_S,
     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
     _MODEL_TOKEN_KEYS,
-    _NATIVE_TERMINAL_ENSURE_FAILED_CODE,
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
     _RUNNER_FORWARD_TIMEOUT,
     _RUNNER_RELAY_READY_TIMEOUT_S,
@@ -6033,16 +6032,6 @@ async def _persist_external_conversation_item_unlocked(
         legacy reasoning item returns ``(None, True)`` without changing history.
     """
     item = _new_external_conversation_item(session_id, body)
-    if isinstance(item.data, ErrorData):
-        from omnigent.server.model_resolution import annotate_mapped_model_error
-
-        annotated_message = annotate_mapped_model_error(
-            item.data.message, conv.labels, conv.model_override, code=item.data.code
-        )
-        if annotated_message != item.data.message:
-            item = item.model_copy(
-                update={"data": item.data.model_copy(update={"message": annotated_message})}
-            )
     if "recovery_after" in body.data:
         after = body.data["recovery_after"]
         if (
@@ -10547,13 +10536,6 @@ async def _persist_native_terminal_failure(
         from omnigent.server.subagent_retry_admission import RetryDispatchRefused
 
         raise RetryDispatchRefused("launch_refused")
-    from omnigent.server.model_resolution import annotate_mapped_model_error
-
-    annotated_message = annotate_mapped_model_error(
-        error.message, conv.labels, conv.model_override, code=error.code
-    )
-    if annotated_message != error.message:
-        error = error.model_copy(update={"message": annotated_message})
     turn_id = generate_task_id()
     user_item = _build_new_item(body, turn_id, created_by=created_by)
     persisted_items = await asyncio.to_thread(
@@ -13137,26 +13119,13 @@ async def _dispatch_session_event_to_runner_impl(
             )
         )
         if ensure_outcome.error is not None:
-            from omnigent.server.model_resolution import annotate_mapped_model_error
-
-            annotated_ensure_msg = annotate_mapped_model_error(
-                ensure_outcome.error.message,
-                conv.labels,
-                conv.model_override,
-                code=ensure_outcome.error.code,
-            )
-            ensure_error = (
-                ensure_outcome.error.model_copy(update={"message": annotated_ensure_msg})
-                if annotated_ensure_msg != ensure_outcome.error.message
-                else ensure_outcome.error
-            )
             if body.data.get("delivery_mode") == "steer":
                 raise SteerRefusedError(
                     "not_ready",
-                    f"Cannot steer: native terminal is not ready ({ensure_error}).",
+                    f"Cannot steer: native terminal is not ready ({ensure_outcome.error}).",
                 )
             if startup_input is not None:
-                raise OmnigentError(str(ensure_error), code=ErrorCode.RUNNER_UNAVAILABLE)
+                raise OmnigentError(str(ensure_outcome.error), code=ErrorCode.RUNNER_UNAVAILABLE)
             item_id = await _persist_native_terminal_failure(
                 session_id,
                 conv,
@@ -14816,24 +14785,6 @@ async def _relay_runner_stream_once(
                                 else None
                             )
                             if status == "failed" and status_error is not None:
-                                from omnigent.server.model_resolution import (
-                                    annotate_mapped_model_error,
-                                )
-
-                                relay_conv = await asyncio.to_thread(
-                                    conversation_store.get_conversation, session_id
-                                )
-                                if relay_conv is not None:
-                                    annotated_status = annotate_mapped_model_error(
-                                        status_error.message,
-                                        relay_conv.labels,
-                                        relay_conv.model_override,
-                                        code=status_error.code,
-                                    )
-                                    if annotated_status != status_error.message:
-                                        status_error = status_error.model_copy(
-                                            update={"message": annotated_status}
-                                        )
                                 await _persist_session_status_error_labels(
                                     session_id,
                                     status_error,
@@ -15220,34 +15171,6 @@ async def _relay_runner_stream_once(
                             ):
                                 raw_error.update(delivery_identity)
                     if error_item is not None:
-                        if isinstance(error_item.data, ErrorData):
-                            from omnigent.server.model_resolution import (
-                                annotate_mapped_model_error,
-                            )
-
-                            relay_err_conv = await asyncio.to_thread(
-                                conversation_store.get_conversation, session_id
-                            )
-                            if relay_err_conv is not None:
-                                annotated_err_msg = annotate_mapped_model_error(
-                                    error_item.data.message,
-                                    relay_err_conv.labels,
-                                    relay_err_conv.model_override,
-                                    code=error_item.data.code,
-                                )
-                                if annotated_err_msg != error_item.data.message:
-                                    error_item = error_item.model_copy(
-                                        update={
-                                            "data": error_item.data.model_copy(
-                                                update={"message": annotated_err_msg}
-                                            )
-                                        }
-                                    )
-                                    for envelope in (event, event.get("response")):
-                                        if isinstance(envelope, dict) and isinstance(
-                                            raw_err := envelope.get("error"), dict
-                                        ):
-                                            raw_err["message"] = annotated_err_msg
                         raw_input_stable_id = event.get("input_stable_id")
                         if delivery_identity and isinstance(error_item.data, ErrorData):
                             error_item = error_item.model_copy(
@@ -17939,6 +17862,11 @@ async def _create_session_from_existing_agent_impl(
         calling_path_label=calling_path_label,
         warnings=calling_warnings,
         launchable_sandbox_providers=server_sandbox_providers(request),
+        apply_model_map=(
+            choice_admission is None
+            or choice_admission.choice.link is None
+            or choice_admission.choice.link.model is None
+        ),
     )
     body = project_resolution.body
     project_id = project_resolution.project_id
@@ -18388,6 +18316,13 @@ async def _create_session_from_existing_agent_impl(
                 )
         if selection_spec is not None:
             inference_labels = dict(body.labels or {})
+            if choice_admission is not None and choice_admission.choice.notes:
+                from omnigent.server.model_resolution import resolution_labels
+
+                inference_labels = {
+                    **resolution_labels(choice_admission.choice.notes),
+                    **inference_labels,
+                }
             inference_snapshot, model_override = await prepare_create_inference(
                 request,
                 body,
@@ -19948,6 +19883,7 @@ def _create_session_from_bundle(
         )
     assert spec.name is not None
 
+    from omnigent.server.model_resolution import notes_from_labels
     from omnigent.server.permission_tiers import (
         ConfirmedPermissionState,
         creation_permission_tier,
@@ -19956,7 +19892,11 @@ def _create_session_from_bundle(
     )
 
     harness = _spec_harness(spec)
-    if not is_acp_permission_harness(harness):
+    has_mapped_create_override = metadata.model_override is not None and any(
+        n.get("outcome") == "mapped" and n.get("model") == metadata.model_override
+        for n in notes_from_labels(metadata.labels)
+    )
+    if not is_acp_permission_harness(harness) and not has_mapped_create_override:
         metadata = metadata.model_copy(update={"model_override": None})
 
     from omnigent.server.routes.sandbox_inference import configured_snapshot

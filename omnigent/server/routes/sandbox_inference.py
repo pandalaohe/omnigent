@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -192,30 +191,39 @@ async def prepare_create_inference(
         from omnigent.agent_controls import effective_controls
         from omnigent.server.auth import RESERVED_USER_LOCAL
         from omnigent.server.model_resolution import (
+            ResolutionContext,
             notes_from_labels,
-            prior_fallback_selections,
-            resolution_context,
+            read_provider_groups,
             resolution_labels,
         )
 
-        context = await resolution_context(
-            host=getattr(body, "host_id", None),
-            owner=user_id or RESERVED_USER_LOCAL,
-            preferences=prefs_store,
-            catalogs=None,
-            prior_fallback_notes=prior_fallback_selections(labels or {}),
-            prior_labels=labels,
+        controls_doc: dict[str, Any] | None = None
+        if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
+            raw_controls, unreadable = await asyncio.to_thread(
+                prefs_store.read_agent_controls, user_id or RESERVED_USER_LOCAL
+            )
+            if not unreadable:
+                controls_doc = raw_controls
+        groups = await asyncio.to_thread(
+            read_provider_groups, prefs_store, user_id or RESERVED_USER_LOCAL
         )
-        context.records = {effective_harness: {"models": catalog.get("models", [])}}
+        context = ResolutionContext(
+            getattr(body, "host_id", None) or "",
+            {effective_harness: {"models": catalog.get("models", [])}},
+            groups,
+            controls=controls_doc,
+        )
         mapped_target = effective_controls(
-            effective_harness, context.controls, provider_groups=context.groups
+            effective_harness, controls_doc, provider_groups=groups
         ).map_model(candidate)
-        if (
-            mapped_target != candidate
-            or prior_note is not None
-            or context.is_prior_selection(setting, candidate)
-        ):
+        if mapped_target != candidate or prior_note is not None:
             resolution = context.resolve(effective_harness, candidate, setting)
+            if resolution.target is not None and resolution.outcome == "missing":
+                raise OmnigentError(
+                    f"Model {resolution.target!r} (from mapping {resolution.saved} \u2192 "
+                    f"{resolution.target}) is not in this session's configured model list",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             resolved_model = resolution.model
             if labels is not None:
                 kept_member_notes = [
@@ -241,21 +249,14 @@ async def prepare_create_inference(
 
 
 async def validate_saved_selection(
-    request: Request,
-    conversation: Conversation,
-    model: str | None,
-    *,
-    resolve_selection: Callable[[str | None, dict[str, Any]], Awaitable[str | None]] | None = None,
+    request: Request, conversation: Conversation, model: str | None
 ) -> str | None:
-    """Recheck availability after resolving the effective saved selection."""
+    """Recheck availability using saved provider/credential identity, never current defaults."""
     snapshot = conversation.inference_snapshot
     if not configured_snapshot(snapshot):
         return model
     catalog = await inference_service(request).catalog(snapshot)
-    selected = model or catalog.get("default_model")
-    if catalog.get("status") == "ready" and resolve_selection is not None:
-        selected = await resolve_selection(selected, catalog)
-    return selected_catalog_model(catalog, selected)
+    return selected_catalog_model(catalog, model)
 
 
 def create_sandbox_inference_router(

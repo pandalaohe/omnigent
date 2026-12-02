@@ -339,7 +339,7 @@ def resolve_calling(
     notes = ()
     if evidence is not None:
         model = evidence.model
-        if evidence.model != evidence.saved or evidence.outcome in {"missing", "fallback"}:
+        if evidence.model != evidence.saved or evidence.outcome == "missing":
             note = {
                 "setting": model_source,
                 "saved": evidence.saved,
@@ -349,10 +349,6 @@ def resolve_calling(
             }
             if evidence.target and evidence.target != evidence.model:
                 note["target"] = evidence.target
-            if evidence.attempted:
-                note["attempted"] = evidence.attempted
-                if evidence.outcome == "fallback":
-                    note["reason"] = f"{evidence.attempted} is not in this host's model catalog."
             notes = (note,)
     return CallingResolution(
         agent_id=agent_id,
@@ -726,20 +722,30 @@ def check_calling_defaults(
         )
         if readiness is not None:
             problems.append(readiness)
+    ev = resolution.model_resolution
+    if ev is not None and ev.target and ev.outcome == "missing":
+        problems.append(
+            {
+                "field": "model",
+                "setting": sources.get("model", "none"),
+                "message": (
+                    f"Model {ev.target!r} (from mapping {ev.saved} \u2192 {ev.target}) "
+                    f"is not offered by host {host_id!r} ({resolution.harness or ''})."
+                ),
+            }
+        )
     problems.extend(
         check_offered(
             harness=resolution.harness or "",
-            model=resolution.model
-            or (resolution.model_resolution.model if resolution.model_resolution else None),
+            model=resolution.model or (ev.model if ev else None),
             effort=resolution.effort,
             speed=resolution.speed,
             catalog=catalog,
             sources=sources,
             host_id=host_id,
             project_name=project_name,
-            row_id=resolution.model_resolution.row_id if resolution.model_resolution else None,
-            allow_unknown_model=resolution.model_resolution is not None
-            and resolution.model_resolution.outcome in {"missing", "fallback"},
+            row_id=ev.row_id if ev else None,
+            allow_unknown_model=ev is not None and ev.outcome == "missing",
         )
     )
     return problems

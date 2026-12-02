@@ -33,7 +33,6 @@ from omnigent.models.model_reference import (
     canonical_model,
     canonical_pool,
     canonical_pool_values,
-    resolve_saved_model,
 )
 from omnigent.quota_pace import AgentQuota, QuotaTiers, Window, agent_quota
 from omnigent.server.session_choice_external import ExternalAdmission, ExternalAdmissionState
@@ -1227,6 +1226,8 @@ class ChoiceRequest:
     link_exclusions: Mapping[str, float] | None = None
     required_model: str | None = None
     blocked: frozenset[str] = frozenset()
+    harnesses: Mapping[str, str | None] = field(default_factory=dict)
+    controls: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1550,12 +1551,17 @@ def resolved_link(settings: SessionChoice, link: Link, request: ChoiceRequest) -
     ):
         link = link.model_copy(update={"model": request.default_models.get(link.agent_id)})
     if link.model is not None:
+        from omnigent.server.model_resolution import resolve_catalog_model
+
         catalog = request.models.get(link.agent_id)
-        result = resolve_saved_model(
+        harness = request.harnesses.get(link.agent_id) or request.products.get(link.agent_id)
+        result = resolve_catalog_model(
             link.model,
             catalog,
             request.provider_groups,
+            harness,
             allow_substitution=False,
+            agent_controls=request.controls,
         )
         if link._model_resolution is None:
             link = link.model_copy(update={"model": result.model})
@@ -1565,9 +1571,7 @@ def resolved_link(settings: SessionChoice, link: Link, request: ChoiceRequest) -
 
 def model_notes(link: Link, request: ChoiceRequest) -> tuple[dict[str, str], ...]:
     result = link._model_resolution
-    if result is None or (
-        result.model == result.saved and result.outcome not in {"missing", "fallback"}
-    ):
+    if result is None or (result.model == result.saved and result.outcome != "missing"):
         return ()
     note = {
         "setting": "session_choice",
@@ -1576,10 +1580,8 @@ def model_notes(link: Link, request: ChoiceRequest) -> tuple[dict[str, str], ...
         "outcome": result.outcome,
         "host": request.host,
     }
-    if result.attempted:
-        note["attempted"] = result.attempted
-        if result.outcome == "fallback":
-            note["reason"] = f"{result.attempted} is not in this host's model catalog."
+    if result.target and result.target != result.model:
+        note["target"] = result.target
     return (note,)
 
 
@@ -1743,20 +1745,31 @@ def _filter_link(
         return Skipped(link, "unavailable")
     required_model = request.required_model
     if required_model is not None and link.model != required_model:
-        resolved = resolve_saved_model(
+        from omnigent.server.model_resolution import resolve_catalog_model
+
+        harness = request.harnesses.get(link.agent_id) or product
+        resolved = resolve_catalog_model(
             required_model,
             request.models.get(link.agent_id),
             request.provider_groups,
+            harness,
             allow_substitution=False,
+            agent_controls=request.controls,
         )
         required_route = codex_route_pool(
-            settings, required_model, product, request.provider_groups
+            settings, resolved.target or required_model, product, request.provider_groups
         )
         if resolved.model != link.model or required_route != codex_route_pool(
             settings, link.model, product, request.provider_groups
         ):
             return Skipped(link, "model_mismatch")
     if needs_route_model(settings, link, product, request.provider_groups):
+        return Skipped(link, "model_unavailable")
+    if (
+        link._model_resolution is not None
+        and link._model_resolution.target is not None
+        and link._model_resolution.outcome == "missing"
+    ):
         return Skipped(link, "model_unavailable")
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
@@ -1884,7 +1897,7 @@ def plan_choice(
             for slot in order:
                 link = _candidate_link(settings, row.links[slot], request)
                 evidence = link._model_resolution
-                if evidence and evidence.outcome in {"substituted", "missing", "fallback"}:
+                if evidence and evidence.outcome in {"substituted", "missing"}:
                     from omnigent.server.model_resolution import ResolutionNote
 
                     warning = ResolutionNote(
@@ -1893,12 +1906,6 @@ def plan_choice(
                         evidence.model,
                         evidence.outcome,
                         request.host,
-                        attempted=evidence.attempted,
-                        reason=(
-                            f"{evidence.attempted} is not in this host's model catalog."
-                            if evidence.outcome == "fallback" and evidence.attempted
-                            else None
-                        ),
                         target=evidence.target,
                     ).warning()
                     if warning not in warnings:

@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC
@@ -1125,6 +1125,12 @@ def _context_request(
         if (ids := usable_catalog(records.get(harness or ""))) is not None
     }
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    prefs_store = getattr(app.state, "user_preferences_store", None)
+    controls_doc: Mapping[str, Any] | None = None
+    if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
+        raw_controls, unreadable = prefs_store.read_agent_controls(owner)
+        if not unreadable:
+            controls_doc = raw_controls
     effective_models = {}
     if settings.schema_version == 2:
         from omnigent.calling_defaults import resolve_calling
@@ -1204,6 +1210,8 @@ def _context_request(
         quota_periods=quota_periods,
         provider_groups=groups,
         blocked=blocked_agents(project_config, block_host if use_block_host else host),
+        harnesses=catalog_harnesses,
+        controls=controls_doc,
     )
     return replace(
         request, link_exclusions=external_link_exclusions(app, settings, request, time.time())
@@ -1595,14 +1603,15 @@ def _project_choice_effort(
     if defaults.effort is None:
         return None
     groups = read_provider_groups(prefs_store, owner)
-    if (
-        link.model is not None
-        and not choice.model_was_omitted
-        and (
-            defaults.model is None
-            or canonical_model(link.model, groups) != canonical_model(defaults.model, groups)
-        )
-    ):
+    if link.model is not None and not choice.model_was_omitted and defaults.model is not None:
+        from omnigent.agent_controls import effective_controls
+
+        mapped_default = effective_controls(
+            harness, controls_doc, provider_groups=groups
+        ).map_model(defaults.model)
+        if canonical_model(link.model, groups) != canonical_model(mapped_default, groups):
+            return None
+    elif link.model is not None and not choice.model_was_omitted:
         return None
 
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
@@ -1623,7 +1632,11 @@ def _project_choice_effort(
             model = catalog_defaults[0]
     model_resolution = (
         resolve_catalog_model(
-            model, usable_catalog(catalog), groups, harness, agent_controls=controls_doc
+            model,
+            usable_catalog(catalog),
+            groups,
+            harness,
+            agent_controls=(controls_doc if choice.model_was_omitted else None),
         )
         if model
         else None
@@ -1830,6 +1843,19 @@ async def admit_create(
             else:
                 model_was_omitted = False
                 link, pool, request = _explicit_named_link(app, body, settings, request)
+            if (
+                link._model_resolution is not None
+                and link._model_resolution.target is not None
+                and link._model_resolution.outcome == "missing"
+            ):
+                from omnigent.errors import ErrorCode, OmnigentError
+
+                raise OmnigentError(
+                    f"Model {link._model_resolution.target!r} (from mapping "
+                    f"{link._model_resolution.saved} \u2192 {link._model_resolution.target}) "
+                    f"is not offered by host {host!r}.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             failure = check_candidate_limits(
                 settings,
                 work,

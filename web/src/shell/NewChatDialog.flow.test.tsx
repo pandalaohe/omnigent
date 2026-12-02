@@ -4229,8 +4229,9 @@ describe("NewChatLandingScreen create flow", () => {
     }
   });
 
-  it("uses mapped target B for effort and speed when Default or a remembered selection resolves through model_map", async () => {
+  it("shows mapped target capabilities for explicit and remembered picks across aliases, not unmapped host Default (Medium 5)", async () => {
     const { useAgentControls } = await import("@/lib/agentControlsApi");
+    const { useSandboxModelOptions } = await import("@/hooks/useSandboxModelOptions");
     vi.mocked(useAgentControls).mockReturnValue({
       data: {
         version: 1,
@@ -4238,6 +4239,7 @@ describe("NewChatLandingScreen create flow", () => {
         warnings: [],
         document: { version: 1 },
         tiers: {},
+        provider_aliases: { old: ["new", "old"] },
         agents: {
           "codex-native": {
             harness: "codex-native",
@@ -4246,7 +4248,10 @@ describe("NewChatLandingScreen create flow", () => {
             composite_relabel_only: false,
             known_modes: [],
             entries: [],
-            model_map: { "gpt-a": "gpt-b" },
+            model_map: {
+              "gpt-a": "old/gpt-b",
+              "gateway/main": "gateway/fast",
+            },
           },
         },
       },
@@ -4264,7 +4269,7 @@ describe("NewChatLandingScreen create flow", () => {
           supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }],
         },
         {
-          id: "gpt-b",
+          id: "new/gpt-b",
           displayName: "GPT B",
           serviceTiers: [{ id: "priority", name: "Fast" }],
           supportedReasoningEfforts: [{ reasoningEffort: "xhigh", description: "Extra high" }],
@@ -4278,24 +4283,25 @@ describe("NewChatLandingScreen create flow", () => {
     );
     vi.mocked(authenticatedFetch).mockResolvedValue({
       ok: true,
-      json: async () => ({ id: "conv_codex_default_mapped" }),
+      json: async () => ({ id: "conv_codex_test" }),
     } as Response);
 
     try {
+      // 1. Connected-host Default is NOT mapped server-side, so B's xhigh/fast stay hidden.
       const { view } = renderLanding();
       await waitForWorkspaceSeed();
-      const speedTrigger = await screen.findByRole("button", { name: "Speed: Fast" });
-      expect(speedTrigger).toHaveAttribute("aria-pressed", "true");
-      typeMessage("go");
+      expect(screen.queryByRole("button", { name: "Speed: Fast" })).toBeNull();
+      typeMessage("go default");
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
       const defaultBody = JSON.parse(
         (vi.mocked(authenticatedFetch).mock.calls[0][1] as RequestInit).body as string,
       );
       expect(defaultBody.model_override).toBeUndefined();
-      expect(defaultBody.reasoning_effort).toBe("xhigh");
-      expect(defaultBody.labels["omnigent.speed_tier"]).toBe("fast");
+      expect(defaultBody.reasoning_effort).toBeUndefined();
+      expect(defaultBody.labels?.["omnigent.speed_tier"]).toBeUndefined();
 
+      // 2. Remembered explicit pick "gpt-a" maps through provider_aliases to "new/gpt-b".
       view.unmount();
       localStorage.setItem(
         "omnigent:last-mode-by-harness",
@@ -4303,7 +4309,7 @@ describe("NewChatLandingScreen create flow", () => {
           "codex-native": { model: "gpt-a", effort: "xhigh", speed: "fast" },
         }),
       );
-      renderLanding();
+      const rememberedView = renderLanding();
       await waitForWorkspaceSeed();
       expect(await screen.findByRole("button", { name: "Speed: Fast" })).toHaveAttribute(
         "aria-pressed",
@@ -4318,7 +4324,74 @@ describe("NewChatLandingScreen create flow", () => {
       expect(rememberedBody.model_override).toBe("gpt-a");
       expect(rememberedBody.reasoning_effort).toBe("xhigh");
       expect(rememberedBody.labels["omnigent.speed_tier"]).toBe("fast");
+
+      // 3. Managed sandbox concrete Default ("gateway/main") IS mapped server-side,
+      // so Default shows mapped target "gateway/fast" capabilities.
+      rememberedView.view.unmount();
+      localStorage.setItem(
+        "omnigent:last-mode-by-harness",
+        JSON.stringify({
+          "codex-native": { model: "", effort: "xhigh", speed: "fast" },
+        }),
+      );
+      vi.mocked(useSandboxModelOptions).mockReturnValue({
+        data: {
+          configured: true,
+          status: "ready",
+          models: [
+            {
+              id: "gateway/main",
+              displayName: "Gateway Main",
+              supportedReasoningEfforts: [{ reasoningEffort: "medium", description: "Medium" }],
+            },
+            {
+              id: "gateway/fast",
+              displayName: "Gateway Fast",
+              serviceTiers: [{ id: "priority", name: "Fast" }],
+              supportedReasoningEfforts: [{ reasoningEffort: "xhigh", description: "Extra high" }],
+            },
+          ],
+          configuration_revision: "rev-1",
+          provider_label: "Gateway",
+          default_model: "gateway/main",
+        },
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof useSandboxModelOptions>);
+      renderLanding([], {
+        managed_sandboxes_enabled: true,
+        sandbox_provider: "test-sandbox",
+        sandbox_provider_capabilities: { "test-sandbox": { inference_models: true } },
+      });
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+      fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+      expect(await screen.findByRole("button", { name: "Speed: Fast" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      typeMessage("go managed default");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(3));
+      const managedBody = JSON.parse(
+        (vi.mocked(authenticatedFetch).mock.calls[2][1] as RequestInit).body as string,
+      );
+      expect(managedBody.host_type).toBe("managed");
+      expect(managedBody.model_override).toBeUndefined();
+      expect(managedBody.reasoning_effort).toBe("xhigh");
+      expect(managedBody.labels["omnigent.speed_tier"]).toBe("fast");
     } finally {
+      vi.mocked(useSandboxModelOptions).mockReturnValue({
+        data: {
+          configured: false,
+          status: "unconfigured",
+          models: [],
+          configuration_revision: null,
+          provider_label: null,
+          default_model: null,
+        },
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof useSandboxModelOptions>);
       vi.mocked(useAgentControls).mockReturnValue({
         data: undefined,
         isLoading: false,

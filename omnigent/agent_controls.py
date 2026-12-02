@@ -1995,7 +1995,7 @@ def agent_controls_snapshot(
         }
         for tier_id, spec in tiers.items()
     }
-    return {
+    payload: dict[str, Any] = {
         "version": AGENT_CONTROLS_VERSION,
         "unreadable": unreadable,
         "warnings": warnings,
@@ -2003,3 +2003,8 @@ def agent_controls_snapshot(
         "tiers": tiers_payload,
         "agents": agents_payload,
     }
+    if provider_groups:
+        payload["provider_aliases"] = {
+            name: sorted(group) for name, group in sorted(provider_groups.items())
+        }
+    return payload

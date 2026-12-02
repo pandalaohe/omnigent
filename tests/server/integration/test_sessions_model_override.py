@@ -1366,7 +1366,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.app import create_app
     from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.model_resolution import notes_from_labels, session_model_display
+    from omnigent.server.model_resolution import notes_from_labels
     from omnigent.server.routes import sessions as sessions_facade
     from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
@@ -1470,7 +1470,12 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
             for n in notes
         )
 
-        # Bind fake runner so live PATCH forwards the mapped model to the runner.
+        # Empty map create (antigravity-native above) keeps base behavior with no mapping notes.
+        assert ag_create.json()["requested"] == "claude-opus-4-6-thinking"
+        assert notes_from_labels(ag_create.json()["labels"]) == []
+
+        # Bind fake runner so we verify live PATCH keeps base behavior (does not remap
+        # or record model:* failures in agent_controls).
         forwarded: list[dict[str, Any]] = []
 
         async def capture_forward(
@@ -1481,7 +1486,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         ) -> _RunnerForwardResult:
             del session_id, runner_router, kwargs
             forwarded.append(payload)
-            if payload.get("model") == "nonexistent-model":
+            if payload.get("model") == "broken-alias":
                 return _RunnerForwardResult(
                     status_code=400,
                     body=json.dumps({"detail": "unsupported model", "error": "unsupported_model"}),
@@ -1497,52 +1502,48 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         store.set_labels(sid, {"omnigent.wrapper": "codex-native-ui"})
         monkeypatch.setattr(sessions_facade, "_forward_session_change_to_runner", capture_forward)
 
-        # Unmap back to fresh value, then PATCH claude-opus -> gpt-6.2-sol.
         reset_patch = await local_client.patch(
             f"/v1/sessions/{sid}", json={"model_override": "default"}
         )
         assert reset_patch.status_code == 200
         forwarded.clear()
 
-        mapped_patch = await local_client.patch(
+        unmapped_patch = await local_client.patch(
             f"/v1/sessions/{sid}", json={"model_override": "claude-opus"}
         )
-        assert mapped_patch.status_code == 200, mapped_patch.text
-        patch_body = mapped_patch.json()
-        assert patch_body["model_override"] == "gpt-6.2-sol"
+        assert unmapped_patch.status_code == 200, unmapped_patch.text
+        patch_body = unmapped_patch.json()
+        assert patch_body["model_override"] == "claude-opus"
         assert patch_body["requested"] == "claude-opus"
-        assert patch_body["launched"] == "gpt-6.2-sol"
         assert any(
-            item.get("type") == "model_change" and item.get("model") == "gpt-6.2-sol"
+            item.get("type") == "model_change" and item.get("model") == "claude-opus"
             for item in forwarded
         )
 
         after_patch = store.get_conversation(sid)
         assert after_patch is not None
-        display = session_model_display(
-            after_patch.labels, after_patch.model_override, "gpt-6.2-sol", harness="codex-native"
-        )
-        assert (display.requested, display.launched, display.running) == (
-            "claude-opus",
-            "gpt-6.2-sol",
-            "gpt-6.2-sol",
+        assert after_patch.model_override == "claude-opus"
+        assert not any(
+            note.get("setting") == "patch" for note in notes_from_labels(after_patch.labels)
         )
 
-        # Refused mapped PATCH records failure under
-        # failures[harness]["model:<req>"] without dropping rule.
-        refused = await local_client.patch(
-            f"/v1/sessions/{sid}", json={"model_override": "broken-alias"}
+        # Failed runner PATCH does NOT map or write model:* failure entries into agent_controls.
+        await local_client.patch(f"/v1/sessions/{sid}", json={"model_override": "broken-alias"})
+        assert any(
+            item.get("type") == "model_change" and item.get("model") == "broken-alias"
+            for item in forwarded
         )
-        assert refused.status_code in {200, 400, 422, 503}
         controls_after_fail, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
         assert controls_after_fail is not None
         assert (
             controls_after_fail["agents"]["codex-native"]["model"]["map"]["broken-alias"]
             == "nonexistent-model"
         )
-        assert "model:broken-alias" in controls_after_fail["failures"]["codex-native"]
+        assert "model:broken-alias" not in controls_after_fail.get("failures", {}).get(
+            "codex-native", {}
+        )
 
-        # ACP live PATCH rejection (status=400) raises 400 and also records model failure.
+        # ACP live PATCH forwards raw selection and never writes model:* failures.
         acp_aid = uuid.uuid4().hex
         acp_bundle = build_agent_bundle(
             name="acp-map-test",
@@ -1574,7 +1575,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
             **kwargs: Any,
         ) -> _RunnerForwardResult:
             del session_id, runner_router, kwargs
-            assert payload.get("model") == "bad-acp-target"
+            assert payload.get("model") == "broken-acp"
             return _RunnerForwardResult(
                 status_code=400,
                 body=json.dumps({"detail": "ACP rejected model"}),
@@ -1589,4 +1590,6 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         assert acp_refused.status_code == 400, acp_refused.text
         acp_controls_after_fail, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
         assert acp_controls_after_fail is not None
-        assert "model:broken-acp" in acp_controls_after_fail["failures"]["acp:ag-acp"]
+        assert "model:broken-acp" not in acp_controls_after_fail.get("failures", {}).get(
+            "acp:ag-acp", {}
+        )

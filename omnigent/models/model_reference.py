@@ -6,9 +6,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-Outcome = Literal[
-    "unverified", "mapped", "fallback", "exact", "renamed", "pinned", "substituted", "missing"
-]
+Outcome = Literal["unverified", "mapped", "exact", "renamed", "pinned", "substituted", "missing"]
 ProviderGroups = Mapping[str, frozenset[str]]
 ALIASES_NAMESPACE = "model_provider_aliases"
 
@@ -41,7 +39,6 @@ class ModelResolution:
     row_id: str | None
     outcome: Outcome
     candidates: tuple[str, ...] = ()
-    attempted: str | None = None
     target: str | None = None
 
 

@@ -84,7 +84,7 @@
   "agentControlsRefreshFailed": "Could not refresh current agent settings before saving; retry.",
   "agentControlsEditAgentModels": "Edit {{agent}} model names",
   "agentControlsModelSheetTitle": "{{agent}} · model names",
-  "agentControlsModelSheetNote": "Changes apply to new sessions and live model switches. Running sessions keep what they started with until the model is changed.",
+  "agentControlsModelSheetNote": "Changes apply when creating new sessions. Existing sessions keep their current model.",
   "agentControlsModelHost": "Host model list",
   "agentControlsModelSync": "Sync models",
   "agentControlsModelSyncing": "Syncing…",

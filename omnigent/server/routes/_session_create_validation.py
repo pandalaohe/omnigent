@@ -247,6 +247,7 @@ async def resolve_create_calling(
     path_label: str,
     parent_session_id: str | None = None,
     warnings: list[str] | None = None,
+    apply_model_map: bool = True,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort from a request's stores.
 
@@ -285,6 +286,7 @@ async def resolve_create_calling(
         preferences_store=getattr(state, "user_preferences_store", None),
         catalog_store=getattr(state, "host_model_catalog_cache_store", None),
         warnings=warnings,
+        apply_model_map=apply_model_map,
     )
 
 
@@ -303,6 +305,7 @@ async def resolve_create_calling_stores(
     preferences_store: Any | None = None,
     catalog_store: HostModelCatalogCacheStore | None = None,
     warnings: list[str] | None = None,
+    apply_model_map: bool = True,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort through the shared chain.
 
@@ -381,7 +384,7 @@ async def resolve_create_calling_stores(
         await asyncio.to_thread(
             read_provider_groups, preferences_store, user_id or RESERVED_USER_LOCAL
         ),
-        controls=controls_doc,
+        controls=controls_doc if apply_model_map else None,
     )
     resolution = await asyncio.to_thread(
         resolve_calling,
@@ -501,6 +504,7 @@ async def resolve_project_session_create(
     calling_path_label: str = "POST /v1/sessions",
     warnings: list[str] | None = None,
     launchable_sandbox_providers: Collection[str] = (),
+    apply_model_map: bool = True,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -641,6 +645,7 @@ async def resolve_project_session_create(
             path_label=calling_path_label,
             parent_session_id=getattr(body, "parent_session_id", None),
             warnings=warnings,
+            apply_model_map=apply_model_map,
         )
         if "agent_id" not in fields_set and resolution.agent_id is not None:
             updates["agent_id"] = resolution.agent_id

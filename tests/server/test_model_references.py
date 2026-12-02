@@ -542,7 +542,7 @@ async def test_agent_model_map_resolves_single_pass_at_create_and_resume(referen
         "new/x",
     )
 
-    # Hostless create/resolve also applies model.map once cleanly.
+    # Hostless existing session resume keeps base behavior (does not apply model.map).
     hostless = conversations.create_conversation(
         agent_id=env.agent,
         host_id=None,
@@ -560,31 +560,28 @@ async def test_agent_model_map_resolves_single_pass_at_create_and_resume(referen
         catalogs=env.catalogs,
     )
     updated_hostless = conversations.get_conversation(hostless.id)
-    assert updated_hostless is not None and updated_hostless.model_override == "new/x"
+    assert updated_hostless is not None and updated_hostless.model_override == "claude-opus"
 
-    # A missing mapped target keeps the original selection instead of breaking launch.
-    missing_warnings: list[str] = []
-    missing_res = await resolve_create_calling_stores(
-        user_id=OWNER,
-        project=None,
-        host_id=HOST,
-        explicit={"agent_id": env.agent, "model_override": "missing-target-key"},
-        explicit_fields={"agent_id", "model_override"},
-        path_label="test",
-        host_store=env.hosts,
-        agent_store=env.app.state.agent_store,
-        agent_cache=env.app.state.agent_cache,
-        preferences_store=env.prefs,
-        catalog_store=env.catalogs,
-        warnings=missing_warnings,
-    )
-    assert missing_res.model == "missing-target-key"
-    assert missing_res.model_resolution.outcome == "fallback"
-    assert missing_res.model_resolution.attempted == "not/on-host"
-    assert missing_warnings == [
-        "Mapping missing-target-key to not/on-host failed "
-        "(not/on-host is not in this host's model catalog.); keeping missing-target-key."
-    ]
+    # A missing mapped target B refuses create and names the rule (A -> B).
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    with pytest.raises(OmnigentError) as exc_info:
+        await resolve_create_calling_stores(
+            user_id=OWNER,
+            project=None,
+            host_id=HOST,
+            explicit={"agent_id": env.agent, "model_override": "missing-target-key"},
+            explicit_fields={"agent_id", "model_override"},
+            path_label="test",
+            host_store=env.hosts,
+            agent_store=env.app.state.agent_store,
+            agent_cache=env.app.state.agent_cache,
+            preferences_store=env.prefs,
+            catalog_store=env.catalogs,
+            warnings=[],
+        )
+    assert exc_info.value.code == ErrorCode.INVALID_INPUT
+    assert "missing-target-key → not/on-host" in str(exc_info.value)
 
 
 def test_user_preferences_preserves_model_failure_until_rule_changes(references_env):
@@ -661,65 +658,6 @@ def test_user_preferences_preserves_model_failure_until_rule_changes(references_
     )
 
 
-async def test_member_mapping_that_exceeds_snapshot_cap_keeps_original(references_env, db_uri):
-    from omnigent.member_snapshot import member_label_key, parse_member_entry
-    from omnigent.server.auth import LEVEL_OWNER
-    from omnigent.server.model_resolution import notes_from_labels, resolve_session_model
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-
-    env = references_env
-    oversized = "x" * 256
-    env.catalogs.upsert(HOST, "codex", [{"id": "old/x"}, {"id": oversized}], 3)
-    env.prefs.patch_namespace(
-        OWNER,
-        "agent_controls",
-        {"version": 1, "agents": {"codex": {"model": {"map": {"old/y": oversized}}}}},
-    )
-    key = member_label_key("worker")
-    from omnigent.member_snapshot import encode_member_entry
-
-    conv = env.app.state.conversation_store.create_conversation(
-        agent_id=env.agent,
-        host_id=HOST,
-        workspace="/opt/work/example",
-        model_override="old/x",
-        labels={
-            key: encode_member_entry(
-                {
-                    "host": HOST,
-                    "harness": "codex",
-                    "model": "old/y",
-                    "effort": "high",
-                    "lead": False,
-                }
-            )
-        },
-    )
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user(OWNER)
-    permissions.grant(OWNER, conv.id, LEVEL_OWNER)
-
-    await resolve_session_model(
-        conv,
-        conversations=env.app.state.conversation_store,
-        permissions=permissions,
-        agents=env.app.state.agent_store,
-        agent_cache=env.app.state.agent_cache,
-        preferences=env.prefs,
-        catalogs=env.catalogs,
-    )
-
-    saved = env.app.state.conversation_store.get_conversation(conv.id)
-    assert saved is not None
-    assert parse_member_entry(saved.labels[key])["model"] == "old/y"
-    assert any(
-        note["setting"] == "member:worker"
-        and note["saved"] == note["model"] == "old/y"
-        and note["outcome"] == "fallback"
-        for note in notes_from_labels(saved.labels)
-    )
-
-
 async def test_member_alias_rename_that_exceeds_snapshot_cap_raises_invalid_input(
     references_env, db_uri
 ):
@@ -770,7 +708,7 @@ async def test_member_alias_rename_that_exceeds_snapshot_cap_raises_invalid_inpu
     assert exc_info.value.code == ErrorCode.INVALID_INPUT
 
 
-async def test_live_patch_uses_shared_mapping_before_provider_rename(
+async def test_live_patch_and_fork_keep_base_behavior_when_model_map_is_set(
     references_env, db_uri, monkeypatch
 ):
     from omnigent.server.auth import LEVEL_OWNER
@@ -795,7 +733,6 @@ async def test_live_patch_uses_shared_mapping_before_provider_rename(
             "agents": {"codex": {"model": {"map": {"alias-request": "old/x"}}}},
         },
     )
-    # Session routes in this single-user app resolve their control owner as local.
     env.prefs.patch_namespace("local", ALIASES_NAMESPACE, {"pairs": [["old", "new"]]})
     env.prefs.patch_namespace(
         "local",
@@ -814,88 +751,23 @@ async def test_live_patch_uses_shared_mapping_before_provider_rename(
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user(OWNER)
     permissions.grant(OWNER, conv.id, LEVEL_OWNER)
-    session_id = conv.id
-    from omnigent.server.model_resolution import resolution_context
-
-    context = await resolution_context(
-        host=HOST, owner=OWNER, preferences=env.prefs, catalogs=env.catalogs
-    )
-    assert context.resolve("codex", "alias-request", "patch").model == "new/x"
-    from omnigent.server import model_resolution as model_resolution_module
-
-    seen: dict[str, object] = {}
-    real_resolution_context = model_resolution_module.resolution_context
-
-    async def capture_resolution_context(**kwargs):
-        captured = await real_resolution_context(**kwargs)
-        seen["owner"] = kwargs["owner"]
-        seen["controls"] = captured.controls
-        original_resolve = captured.resolve
-
-        def resolve(harness, saved, setting):
-            seen["harness"] = harness
-            seen["saved"] = saved
-            result = original_resolve(harness, saved, setting)
-            seen["resolved"] = result.model
-            return result
-
-        captured.resolve = resolve
-        return captured
-
-    monkeypatch.setattr(model_resolution_module, "resolution_context", capture_resolution_context)
 
     patched = await env.client.patch(
-        f"/v1/sessions/{session_id}", json={"model_override": "alias-request"}
+        f"/v1/sessions/{conv.id}", json={"model_override": "alias-request"}
     )
     assert patched.status_code == 200, patched.text
-    assert seen == {
-        "owner": "local",
-        "controls": {
-            "version": 1,
-            "agents": {"codex": {"model": {"map": {"alias-request": "old/x"}}}},
-        },
-        "harness": "codex",
-        "saved": "alias-request",
-        "resolved": "new/x",
-    }
-    saved = env.app.state.conversation_store.get_conversation(session_id)
-    assert saved is not None and saved.model_override == "new/x"
-    assert patched.json()["model_override"] == "new/x"
+    assert patched.json()["model_override"] == "alias-request"
     assert patched.json()["requested"] == "alias-request"
-    saved = env.app.state.conversation_store.get_conversation(session_id)
-    assert saved is not None
-    assert any(
-        note["saved"] == "alias-request"
-        and note["model"] == "new/x"
-        and note["outcome"] == "mapped"
-        for note in notes_from_labels(saved.labels)
-    )
+    saved = env.app.state.conversation_store.get_conversation(conv.id)
+    assert saved is not None and saved.model_override == "alias-request"
+    assert notes_from_labels(saved.labels) == []
 
-
-async def test_fork_clear_maps_the_effective_agent_default(references_env, db_uri):
-    from omnigent.server.auth import LEVEL_OWNER
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-
-    env = references_env
-    env.prefs.patch_namespace(
-        OWNER,
-        "agent_controls",
-        {"version": 1, "agents": {"codex": {"model": {"map": {"old/x": "new/x"}}}}},
-    )
-    source = env.app.state.conversation_store.create_conversation(
-        agent_id=env.agent,
-        host_id=HOST,
-        workspace="/opt/work/example",
-    )
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user(OWNER)
-    permissions.grant(OWNER, source.id, LEVEL_OWNER)
     forked = await env.client.post(
-        f"/v1/sessions/{source.id}/fork", json={"model_override": "default"}
+        f"/v1/sessions/{conv.id}/fork", json={"model_override": "default"}
     )
     assert forked.status_code == 201, forked.text
-    assert forked.json()["model_override"] == "new/x"
-    assert forked.json()["requested"] == "old/x"
+    assert forked.json()["model_override"] is None
+    assert forked.json()["requested"] is None
 
 
 async def test_bundle_create_carries_calling_default_mapping_provenance(references_env):
@@ -940,324 +812,378 @@ async def test_bundle_create_carries_calling_default_mapping_provenance(referenc
     assert all(note["model"] != "final/c" for note in body["notes"])
 
 
-async def test_child_session_with_host_id_none_resolves_prior_labels_against_effective_host(
-    references_env, db_uri
+async def test_session_choice_maps_before_provider_alias_and_refuses_missing_target(
+    references_env, db_uri, monkeypatch
 ):
+    import time
+    from unittest.mock import AsyncMock
+
+    from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
     from omnigent.server.auth import LEVEL_OWNER
-    from omnigent.server.model_resolution import (
-        ResolutionNote,
-        notes_from_labels,
-        resolution_labels,
-        resolve_session_model,
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.session_choice import (
+        ChoiceRequest,
+        choose,
+        model_notes,
+        parse_session_choice,
     )
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     env = references_env
-    conversations = env.app.state.conversation_store
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user(OWNER)
-    env.prefs.patch_namespace(
-        OWNER,
-        "agent_controls",
-        {
-            "version": 1,
-            "agents": {
-                "codex": {
-                    "model": {
-                        "map": {
-                            "requested/a": "resolved/b",
-                        }
-                    }
-                }
-            },
-        },
+    env.app.state.permission_store = permissions
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            configured_harnesses={"codex": True},
+            capabilities=[CAP_CACHED_MODEL_OPTIONS],
+        )
     )
-    env.catalogs.upsert(HOST, "codex", [{"id": "requested/a"}, {"id": "resolved/b"}], 5)
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    from omnigent.server.startup_admission import StartupQueued
 
-    parent = conversations.create_conversation(
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    parent = env.app.state.conversation_store.create_conversation(
         agent_id=env.agent,
         host_id=HOST,
         workspace="/opt/work/example",
     )
     permissions.grant(OWNER, parent.id, LEVEL_OWNER)
 
-    mapped_child = conversations.create_conversation(
-        agent_id=env.agent,
-        host_id=None,
-        parent_conversation_id=parent.id,
-        model_override="resolved/b",
-        labels=resolution_labels(
-            [ResolutionNote("session", "requested/a", "resolved/b", "mapped", HOST).payload()]
-        ),
+    env.prefs.patch_namespace(OWNER, ALIASES_NAMESPACE, {"pairs": [["legacy", "curr"]]})
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"legacy/a": "legacy/b"}}}}},
     )
-    await resolve_session_model(
-        mapped_child,
-        conversations=conversations,
-        permissions=permissions,
-        agents=env.app.state.agent_store,
-        agent_cache=env.app.state.agent_cache,
-        preferences=env.prefs,
-        catalogs=env.catalogs,
+    env.catalogs.upsert(HOST, "codex", [{"id": "curr/b"}, {"id": "curr/a"}], int(time.time()))
+    choice_doc = {
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": "p0",
+                "name": "Choice 0",
+                "links": [{"agent": env.agent, "model": "legacy/a", "meter": "pool-0"}],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [
+                                {"agent": env.agent, "model": "legacy/a", "meter": "pool-0"}
+                            ],
+                            "weight": 1,
+                        }
+                    ]
+                ]
+            }
+        },
+        "limits": {},
+    }
+    env.prefs.replace_session_choice(
+        OWNER, choice_doc, env.prefs.session_choice(OWNER)["revision"]
     )
-    saved_mapped = conversations.get_conversation(mapped_child.id)
-    assert saved_mapped is not None
-    assert saved_mapped.host_id is None
-    assert saved_mapped.model_override == "resolved/b"
-    assert notes_from_labels(saved_mapped.labels) == [
+
+    controls_doc, _ = env.prefs.read_agent_controls(OWNER)
+    provider_groups = {
+        "legacy": frozenset({"curr", "legacy"}),
+        "curr": frozenset({"curr", "legacy"}),
+    }
+    request = ChoiceRequest(
+        owner=OWNER,
+        host=HOST,
+        harnesses={env.agent: "codex"},
+        provider_groups=provider_groups,
+        models={env.agent: frozenset({"curr/b", "curr/a"})},
+        controls=controls_doc,
+    )
+    pure = choose(parse_session_choice(choice_doc), "work", request, {}, {}, {}, {}, {}, now=100)
+    assert pure.link is not None
+    assert pure.link.model == "curr/b"
+    assert model_notes(pure.link, request) == (
         {
-            "setting": "session",
-            "saved": "requested/a",
-            "model": "resolved/b",
+            "setting": "session_choice",
+            "saved": "legacy/a",
+            "target": "legacy/b",
+            "model": "curr/b",
             "outcome": "mapped",
             "host": HOST,
-        }
-    ]
-
-    fallback_child = conversations.create_conversation(
-        agent_id=env.agent,
-        host_id=None,
-        parent_conversation_id=parent.id,
-        model_override="requested/a",
-        labels=resolution_labels(
-            [ResolutionNote("session", "requested/a", "requested/a", "fallback", HOST).payload()]
-        ),
+        },
     )
-    await resolve_session_model(
-        fallback_child,
-        conversations=conversations,
-        permissions=permissions,
-        agents=env.app.state.agent_store,
-        agent_cache=env.app.state.agent_cache,
-        preferences=env.prefs,
-        catalogs=env.catalogs,
+
+    headers = {"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"}
+    created = await env.client.post(
+        "/v1/sessions",
+        headers=headers,
+        json={"parent_session_id": parent.id, "work_type": "work"},
     )
-    saved_fallback = conversations.get_conversation(fallback_child.id)
-    assert saved_fallback is not None
-    assert saved_fallback.model_override == "requested/a"
-    assert notes_from_labels(saved_fallback.labels) == [
-        {
-            "setting": "session",
-            "saved": "requested/a",
-            "model": "requested/a",
-            "outcome": "fallback",
-            "host": HOST,
-            "attempted": "resolved/b",
-            "reason": "resolved/b is not in this host's model catalog.",
-        }
-    ]
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["model_override"] == "curr/b"
+    assert body["requested"] == "legacy/a"
+    assert any(
+        n.get("saved") == "legacy/a"
+        and n.get("target") == "legacy/b"
+        and n.get("model") == "curr/b"
+        and n.get("outcome") == "mapped"
+        for n in notes_from_labels(body["labels"])
+    )
+
+    # Missing target in model.map: auto skips link without default substitution; named refuses.
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"legacy/a": "missing/b"}}}}},
+    )
+    missing_controls, _ = env.prefs.read_agent_controls(OWNER)
+    missing_req = ChoiceRequest(
+        owner=OWNER,
+        host=HOST,
+        harnesses={env.agent: "codex"},
+        provider_groups=provider_groups,
+        models={env.agent: frozenset({"curr/b", "curr/a"})},
+        controls=missing_controls,
+    )
+    skipped = choose(
+        parse_session_choice(choice_doc), "work", missing_req, {}, {}, {}, {}, {}, now=100
+    )
+    assert skipped.link is None
+
+    auto_refused = await env.client.post(
+        "/v1/sessions",
+        headers=headers,
+        json={"parent_session_id": parent.id, "work_type": "work"},
+    )
+    assert auto_refused.status_code == 409, auto_refused.text
+
+    named_refused = await env.client.post(
+        "/v1/sessions",
+        headers=headers,
+        json={
+            "parent_session_id": parent.id,
+            "work_type": "work",
+            "agent_id": env.agent,
+            "user_named": True,
+        },
+    )
+    assert named_refused.status_code == 400, named_refused.text
+    assert "legacy/a → missing/b" in named_refused.text
 
 
-async def test_resolved_model_stays_idempotent_across_fork_joint_and_calling_dispatch(
-    references_env, db_uri
+async def test_non_acp_single_bundle_create_maps_and_refuses_missing_while_joint_keeps_base(
+    references_env, monkeypatch
 ):
-    from omnigent.member_snapshot import (
-        MEMBER_LABEL_PREFIX,
-        encode_member_entry,
-        parse_member_entry,
-    )
-    from omnigent.server.auth import LEVEL_OWNER
-    from omnigent.server.model_resolution import (
-        ResolutionNote,
-        notes_from_labels,
-        resolution_labels,
-        resolve_session_model,
-    )
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from unittest.mock import AsyncMock
+
+    from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
+    from omnigent.server.model_resolution import notes_from_labels
+    from tests._helpers.session import post_session_bundle
 
     env = references_env
-    conversations = env.app.state.conversation_store
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user(OWNER)
-    env.catalogs.upsert(HOST, "codex", [{"id": "requested/a"}, {"id": "resolved/b"}], 6)
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            configured_harnesses={"codex": True, "acp:ag-acp": True},
+            capabilities=[CAP_CACHED_MODEL_OPTIONS],
+        )
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    from omnigent.server.startup_admission import StartupQueued
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    env.catalogs.upsert(HOST, "codex", [{"id": "resolved/b"}], 4)
     env.prefs.patch_namespace(
         OWNER,
         "agent_controls",
         {
             "version": 1,
-            "agents": {"codex": {"model": {"map": {"requested/a": "resolved/b"}}}},
+            "agents": {
+                "codex": {"model": {"map": {"requested/a": "resolved/b", "old/x": "resolved/b"}}}
+            },
         },
     )
-    env.prefs.patch_namespace(
-        OWNER,
-        "calling_defaults",
-        {HOST: None, "*": {"codex": {"model": "requested/a"}}},
+    single_bundle = build_agent_bundle(
+        name="non-acp-single",
+        include_llm=False,
+        executor={"type": "omnigent", "model": "requested/a", "config": {"harness": "codex"}},
+    )
+    ok_resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        single_bundle,
+        metadata={"host_id": HOST, "workspace": "/opt/work/example"},
+    )
+    assert ok_resp.status_code == 201, ok_resp.text
+    ok_body = ok_resp.json()
+    saved = env.app.state.conversation_store.get_conversation(ok_body["session_id"])
+    assert saved is not None and saved.model_override == "resolved/b"
+    assert any(
+        n["saved"] == "requested/a" and n["model"] == "resolved/b" and n["outcome"] == "mapped"
+        for n in ok_body["notes"]
     )
 
-    # 1. Calling-defaults resolve maps requested/a -> resolved/b; creating with resolved/b holds.
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"requested/a": "missing/b"}}}}},
+    )
+    missing_resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        single_bundle,
+        metadata={"host_id": HOST, "workspace": "/opt/work/example"},
+    )
+    assert missing_resp.status_code == 400, missing_resp.text
+    assert "requested/a → missing/b" in missing_resp.text
+
+    # Multi-member joint bundles keep base behavior (do not run single-agent non-ACP map branch).
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"old/x": "resolved/b"}}}}},
+    )
+    joint_bundle = build_agent_bundle(
+        name="non-acp-joint",
+        include_llm=False,
+        executor={"type": "omnigent", "model": "old/x", "config": {"harness": "codex"}},
+        sub_agents=[
+            {
+                "name": "worker",
+                "executor": {"type": "omnigent", "model": "old/y", "config": {"harness": "codex"}},
+            }
+        ],
+    )
+    joint_resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        joint_bundle,
+        metadata={"host_id": HOST, "workspace": "/opt/work/example", "model_override": "old/x"},
+    )
+    assert joint_resp.status_code == 201, joint_resp.text
+    joint_body = joint_resp.json()
+    joint_saved = env.app.state.conversation_store.get_conversation(joint_body["session_id"])
+    assert joint_saved is not None and joint_saved.model_override == "old/x"
+    joint_notes = notes_from_labels(joint_saved.labels)
+    assert joint_notes and all(
+        n["outcome"] != "mapped" and n["model"] != "resolved/b" for n in joint_notes
+    )
+
+
+async def test_empty_model_map_create_paths_match_base_byte_for_byte(references_env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
+    from omnigent.server.model_resolution import notes_from_labels, resolution_context
+    from tests._helpers.session import post_session_bundle
+
+    env = references_env
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            configured_harnesses={"codex": True, "acp:ag-acp": True},
+            capabilities=[CAP_CACHED_MODEL_OPTIONS],
+        )
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
+    )
+    from omnigent.server.startup_admission import StartupQueued
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._workspace_validation.validate_workspace",
+        AsyncMock(return_value="/opt/work/example"),
+    )
+    monkeypatch.setattr(
+        env.app.state.host_registry,
+        "admit_launch",
+        AsyncMock(side_effect=StartupQueued(None)),
+        raising=False,
+    )
+    env.prefs.patch_namespace(OWNER, "agent_controls", {"version": 1, "agents": {}})
+    env.prefs.patch_namespace(
+        OWNER, "calling_defaults", {HOST: {"codex": {"model": "new/x", "effort": "high"}}}
+    )
+
+    context = await resolution_context(
+        host=HOST, owner=OWNER, preferences=env.prefs, catalogs=env.catalogs
+    )
+    res = context.resolve("codex", "new/x", "session")
+    assert (res.model, res.outcome) == ("new/x", "exact")
+    assert context.notes == []
+
     preview = await env.client.get(
         "/v1/calling-defaults/resolve",
         params={"host_id": HOST, "agent_id": env.agent},
     )
     assert preview.status_code == 200, preview.text
-    assert preview.json()["model"] == "resolved/b"
-    assert preview.json()["notes"][0]["saved"] == "requested/a"
+    assert preview.json()["model"] == "new/x"
+    assert preview.json()["notes"] == []
 
-    source = conversations.create_conversation(
-        agent_id=env.agent,
-        host_id=HOST,
-        workspace="/opt/work/example",
-        model_override="resolved/b",
-        labels={
-            **resolution_labels(
-                [ResolutionNote("session", "requested/a", "resolved/b", "mapped", HOST).payload()]
-            ),
-            f"{MEMBER_LABEL_PREFIX}worker": encode_member_entry(
-                {"harness": "codex", "host": HOST, "model": "resolved/b", "lead": False}
-            ),
+    json_resp = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": env.agent,
+            "host_id": HOST,
+            "workspace": "/opt/work/example",
+            "model_override": "new/x",
+            "initial_items": [],
         },
     )
-    permissions.grant(OWNER, source.id, LEVEL_OWNER)
+    assert json_resp.status_code == 201, json_resp.text
+    json_body = json_resp.json()
+    assert json_body["model_override"] == "new/x"
+    assert json_body["requested"] == "new/x"
+    assert notes_from_labels(json_body["labels"]) == []
 
-    # 2. Joint member resolution keeps resolved/b as resolved/b.
-    await resolve_session_model(
-        source,
-        conversations=conversations,
-        permissions=permissions,
-        agents=env.app.state.agent_store,
-        agent_cache=env.app.state.agent_cache,
-        preferences=env.prefs,
-        catalogs=env.catalogs,
+    non_acp_bundle = build_agent_bundle(
+        name="empty-non-acp",
+        include_llm=False,
+        executor={"type": "omnigent", "model": "new/x", "config": {"harness": "codex"}},
     )
-    refreshed = conversations.get_conversation(source.id)
-    assert refreshed is not None
-    assert (
-        parse_member_entry(refreshed.labels[f"{MEMBER_LABEL_PREFIX}worker"])["model"]
-        == "resolved/b"
+    non_acp_resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        non_acp_bundle,
+        metadata={"host_id": HOST, "workspace": "/opt/work/example"},
     )
+    assert non_acp_resp.status_code == 201, non_acp_resp.text
+    assert non_acp_resp.json()["notes"] == []
 
-    # 3. Fork inheriting resolved/b keeps resolved/b and original provenance note.
-    forked = await env.client.post(f"/v1/sessions/{source.id}/fork", json={})
-    assert forked.status_code == 201, forked.text
-    assert forked.json()["model_override"] == "resolved/b"
-    assert forked.json()["requested"] == "requested/a"
-    assert any(
-        n["saved"] == "requested/a" and n["model"] == "resolved/b" and n["outcome"] == "mapped"
-        for n in notes_from_labels(forked.json()["labels"])
+    env.catalogs.upsert(HOST, "acp:ag-acp", [{"id": "new/x"}], 1)
+    acp_bundle = build_agent_bundle(
+        name="empty-acp",
+        include_llm=False,
+        executor={"type": "omnigent", "model": "new/x", "config": {"harness": "acp:ag-acp"}},
     )
-
-
-async def test_provider_alias_provenance_prevents_second_map_across_resume_and_fork(
-    references_env, db_uri
-):
-    from omnigent.member_snapshot import (
-        MEMBER_LABEL_PREFIX,
-        encode_member_entry,
-        parse_member_entry,
+    acp_resp = await post_session_bundle(
+        env.client.post,
+        "/v1/sessions",
+        acp_bundle,
+        metadata={"host_id": HOST, "workspace": "/opt/work/example"},
     )
-    from omnigent.server.auth import LEVEL_OWNER
-    from omnigent.server.model_resolution import (
-        notes_from_labels,
-        resolution_context,
-        resolution_labels,
-        resolve_session_model,
-    )
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-
-    env = references_env
-    conversations = env.app.state.conversation_store
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user(OWNER)
-    env.catalogs.upsert(
-        HOST, "codex", [{"id": "requested/a"}, {"id": "new/b"}, {"id": "final/c"}], 7
-    )
-    env.prefs.patch_namespace(OWNER, ALIASES_NAMESPACE, {"pairs": [["old", "new"]]})
-    env.prefs.patch_namespace(
-        OWNER,
-        "agent_controls",
-        {"version": 1, "agents": {"codex": {"model": {"map": {"requested/a": "old/b"}}}}},
-    )
-
-    context = await resolution_context(
-        host=HOST,
-        owner=OWNER,
-        preferences=env.prefs,
-        catalogs=env.catalogs,
-    )
-    resolved = context.resolve("codex", "requested/a", "session")
-    assert resolved.saved == "requested/a"
-    assert resolved.target == "old/b"
-    assert resolved.model == "new/b"
-    assert resolved.outcome == "mapped"
-    payload = context.notes[0].payload()
-    assert payload["target"] == "old/b"
-    assert payload["model"] == "new/b"
-
-    # Later replacing A->old/b with new/b->final/c must not double-map an existing session.
-    env.prefs.patch_namespace(
-        OWNER,
-        "agent_controls",
-        {"version": 1, "agents": {"codex": {"model": {"map": {"new/b": "final/c"}}}}},
-    )
-    member_ctx = await resolution_context(
-        host=HOST,
-        owner=OWNER,
-        preferences=env.prefs,
-        catalogs=env.catalogs,
-        prior_labels={
-            **resolution_labels(
-                [
-                    {
-                        "setting": "member:worker",
-                        "saved": "requested/a",
-                        "model": "new/b",
-                        "target": "old/b",
-                        "outcome": "mapped",
-                        "host": HOST,
-                    }
-                ]
-            )
-        },
-    )
-    assert member_ctx.resolve("codex", "old/b", "member:worker").model == "new/b"
-    assert member_ctx.resolve("codex", "new/b", "member:worker").model == "new/b"
-
-    source = conversations.create_conversation(
-        agent_id=env.agent,
-        host_id=HOST,
-        workspace="/opt/work/example",
-        model_override="new/b",
-        labels={
-            **resolution_labels(
-                [
-                    payload,
-                    {
-                        "setting": "member:worker",
-                        "saved": "requested/a",
-                        "model": "new/b",
-                        "target": "old/b",
-                        "outcome": "mapped",
-                        "host": HOST,
-                    },
-                ]
-            ),
-            f"{MEMBER_LABEL_PREFIX}worker": encode_member_entry(
-                {"harness": "codex", "host": HOST, "model": "new/b", "lead": False}
-            ),
-        },
-    )
-    permissions.grant(OWNER, source.id, LEVEL_OWNER)
-
-    await resolve_session_model(
-        source,
-        conversations=conversations,
-        permissions=permissions,
-        agents=env.app.state.agent_store,
-        agent_cache=env.app.state.agent_cache,
-        preferences=env.prefs,
-        catalogs=env.catalogs,
-    )
-    refreshed = conversations.get_conversation(source.id)
-    assert refreshed is not None and refreshed.model_override == "new/b"
-    assert parse_member_entry(refreshed.labels[f"{MEMBER_LABEL_PREFIX}worker"])["model"] == "new/b"
-
-    forked = await env.client.post(f"/v1/sessions/{source.id}/fork", json={})
-    assert forked.status_code == 201, forked.text
-    assert forked.json()["model_override"] == "new/b"
-    assert forked.json()["requested"] == "requested/a"
-    assert any(
-        n["saved"] == "requested/a"
-        and n["model"] == "new/b"
-        and n.get("target") == "old/b"
-        and n["outcome"] == "mapped"
-        for n in notes_from_labels(forked.json()["labels"])
-    )
+    assert acp_resp.status_code == 201, acp_resp.text
+    assert acp_resp.json()["notes"] == []

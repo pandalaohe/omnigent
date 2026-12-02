@@ -164,24 +164,23 @@ describe("ModelResolutionChip", () => {
     expect(screen.getAllByText("gpt-6.2-sol").length).toBeGreaterThanOrEqual(1);
   });
 
-  it("renders failed mapping target and reason on fallback instead of resolved automatically", () => {
+  it("renders raw mapping target without claiming launched unless launch is confirmed", () => {
     render(
       <ModelResolutionChip
         session={{
-          harness: "codex-native",
-          requested: "claude-opus",
-          launched: "claude-opus",
-          running: "claude-opus",
+          harness: "antigravity-native",
+          requested: "requested/a",
+          launched: null,
+          running: "new/b",
           labels: {
             "omnigent.model_resolution": JSON.stringify([
               {
                 setting: "session",
-                saved: "claude-opus",
-                model: "claude-opus",
-                outcome: "fallback",
+                saved: "requested/a",
+                target: "old/b",
+                model: "new/b",
+                outcome: "mapped",
                 host: "host-a",
-                attempted: "gpt-6.2-sol",
-                reason: "The agent rejected the mapped model",
               },
             ]),
           },
@@ -190,14 +189,11 @@ describe("ModelResolutionChip", () => {
     );
 
     fireEvent.click(screen.getByTestId("model-resolution-warning"));
-    expect(screen.getByText("claude-opus → gpt-6.2-sol (kept claude-opus)")).toBeInTheDocument();
-    expect(
-      screen.getByText("Mapping to gpt-6.2-sol failed: The agent rejected the mapped model"),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("Resolved automatically for this host.")).toBeNull();
+    expect(screen.getByText("requested/a → old/b (new/b)")).toBeInTheDocument();
+    expect(screen.queryByText(/launched/i)).toBeNull();
   });
 
-  it("renders raw mapping target and launched id when alias rewrite also applied", () => {
+  it("renders launched qualifier beside mapping target when launch is confirmed", () => {
     render(
       <ModelResolutionChip
         session={{
@@ -223,5 +219,22 @@ describe("ModelResolutionChip", () => {
 
     fireEvent.click(screen.getByTestId("model-resolution-warning"));
     expect(screen.getByText("requested/a → old/b (launched new/b)")).toBeInTheDocument();
+  });
+
+  it("never shows mapping rule when labels carry no model_resolution provenance", () => {
+    render(
+      <ModelResolutionChip
+        session={{
+          harness: "codex",
+          requested: "requested/a",
+          launched: "resolved/b",
+          running: "resolved/b",
+          labels: {},
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("model-resolution-warning"));
+    expect(screen.queryByText("requested/a → resolved/b")).toBeNull();
   });
 });

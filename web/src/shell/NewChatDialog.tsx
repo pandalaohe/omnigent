@@ -360,6 +360,7 @@ import { sdkInitialPermissionMode, sdkPermissionOptions } from "@/lib/sdkPermiss
 import {
   effectiveCatalogModelFor,
   effectivePermissionOptions,
+  isCatalogModelAvailable,
   useAgentControls,
 } from "@/lib/agentControlsApi";
 import {
@@ -4020,6 +4021,12 @@ function NewChatLandingContent({
     null,
   );
   const callingSpeedSeedRef = useRef<{ key: string; harness: string; speed: string } | null>(null);
+  const [callingAgentDefault, setCallingAgentDefault] = useState<{
+    key: string;
+    agentId: string | null;
+    harness: string | null;
+    model: string | null;
+  } | null>(null);
   const agentPickGenerationRef = useRef(0);
   // Host whose workspace was already seeded once, so a host re-pick doesn't
   // clobber the field (used by the per-host seeding effect below).
@@ -5384,14 +5391,35 @@ function NewChatLandingContent({
           : selectedNativeHarness === "devin-native"
             ? devinModelOptions
             : codexModelOptions;
+  const serverDefaultModel =
+    callingAgentDefault !== null &&
+    callingAgentDefault.key === callingSeedAppliedRef.current &&
+    callingAgentDefault.agentId === effectiveAgentId &&
+    callingAgentDefault.harness === selectionHarness
+      ? callingAgentDefault.model
+      : null;
+  const serverMapsCatalogDefault =
+    sandboxInferenceConfigured && Boolean(sandboxModels.data?.default_model);
   const effectiveSelectionModel = (
     rows: readonly NativeModelOption[],
     candidate: string | null | undefined,
     harness: string | null | undefined = selectionHarness,
   ): string | undefined => {
-    const raw = candidate || rows.find((option) => option.isDefault)?.id;
-    if (!raw) return undefined;
-    return effectiveCatalogModelFor(rows, agentControls, harness, raw) || raw;
+    if (candidate) {
+      return effectiveCatalogModelFor(rows, agentControls, harness, candidate) || candidate;
+    }
+    if (serverMapsCatalogDefault) {
+      const raw = rows.find((option) => option.isDefault)?.id ?? sandboxModels.data?.default_model;
+      return raw ? effectiveCatalogModelFor(rows, agentControls, harness, raw) || raw : undefined;
+    }
+    if (serverDefaultModel) {
+      return (
+        rows.find(
+          (option) => option.id === serverDefaultModel || option.model === serverDefaultModel,
+        )?.id ?? serverDefaultModel
+      );
+    }
+    return rows.find((option) => option.isDefault)?.id;
   };
   const pickerEffortModel = effectiveSelectionModel(pickerEffortRows, pickedModel);
   const pickerEffortOptions = (
@@ -5491,11 +5519,7 @@ function NewChatLandingContent({
             picked,
           ) || picked
         : ""
-      : (effectiveSelectionModel(
-          pickerEffortRows,
-          picked || codexModelOptions.find((option) => option.isDefault)?.id,
-          modelSelectionHarness,
-        ) ?? "");
+      : (effectiveSelectionModel(pickerEffortRows, picked, modelSelectionHarness) ?? "");
     const effort = sandboxDefaultModelsEnabled
       ? sandboxEffortLevels(pickerModelOptions, effortModel).includes(pickedEffort)
         ? pickedEffort
@@ -6061,18 +6085,23 @@ function NewChatLandingContent({
     const hasCatalogModel = (
       rows: readonly NativeModelOption[],
       candidate: string | null | undefined,
-    ) => {
-      if (!candidate) return false;
-      const mapped = effectiveFor(rows, candidate);
-      return rows.some((row) => row.id === candidate || row.id === mapped);
-    };
+    ) => isCatalogModelAvailable(rows, agentControls, selectionHarness, candidate);
     const effectiveOrDefault = (
       rows: readonly NativeModelOption[],
       candidate: string | null | undefined,
     ) => {
-      const raw = candidate || rows.find((row) => row.isDefault)?.id;
-      if (!raw) return undefined;
-      return effectiveFor(rows, raw) || raw;
+      if (candidate) return effectiveFor(rows, candidate) || candidate;
+      if (serverMapsCatalogDefault) {
+        const raw = rows.find((row) => row.isDefault)?.id ?? sandboxModels.data?.default_model;
+        return raw ? effectiveFor(rows, raw) || raw : undefined;
+      }
+      if (serverDefaultModel) {
+        return (
+          rows.find((row) => row.id === serverDefaultModel || row.model === serverDefaultModel)
+            ?.id ?? serverDefaultModel
+        );
+      }
+      return rows.find((row) => row.isDefault)?.id;
     };
     const storedRoutingOn = stored.routing === "on";
     if (sdkHarness === "codex" || selectedNativeHarness === "codex-native") {
@@ -6305,6 +6334,9 @@ function NewChatLandingContent({
     configProjectId,
     harnessCapabilities,
     agentControls,
+    serverMapsCatalogDefault,
+    sandboxModels.data?.default_model,
+    serverDefaultModel,
   ]);
   useEffect(() => {
     if (!sandboxDefaultModelsEnabled || !previewHarness || projectVisit) return;
@@ -6315,23 +6347,23 @@ function NewChatLandingContent({
     const saved = { ...readHarnessOptions(previewHarness), ...edited };
     const candidate = saved.model;
     const rows = sandboxCatalog ?? [];
-    const effective = candidate
-      ? effectiveCatalogModelFor(rows, agentControls, previewHarness, candidate)
-      : "";
-    const model = candidate
-      ? rows.find((row) => row.id === candidate || row.id === effective)
-      : undefined;
-    setPickedModel(model && candidate ? candidate : "");
-    const effectiveEffortTarget = model
-      ? model.id
-      : (() => {
-          const defaultRowId = rows.find((row) => row.isDefault)?.id;
-          if (!defaultRowId) return undefined;
-          return (
-            effectiveCatalogModelFor(rows, agentControls, previewHarness, defaultRowId) ||
-            defaultRowId
-          );
-        })();
+    const modelOffered = candidate
+      ? isCatalogModelAvailable(rows, agentControls, previewHarness, candidate)
+      : false;
+    setPickedModel(modelOffered && candidate ? candidate : "");
+    const effectiveEffortTarget =
+      modelOffered && candidate
+        ? effectiveCatalogModelFor(rows, agentControls, previewHarness, candidate)
+        : serverMapsCatalogDefault
+          ? (() => {
+              const defaultRowId =
+                rows.find((row) => row.isDefault)?.id ?? sandboxModels.data?.default_model;
+              return defaultRowId
+                ? effectiveCatalogModelFor(rows, agentControls, previewHarness, defaultRowId) ||
+                    defaultRowId
+                : undefined;
+            })()
+          : (serverDefaultModel ?? rows.find((row) => row.isDefault)?.id);
     const effortLevels = sandboxEffortLevels(rows, effectiveEffortTarget);
     const effortCandidate = saved.effort;
     setPickedEffort(
@@ -6347,14 +6379,17 @@ function NewChatLandingContent({
     projectVisit,
     setPickedModel,
     agentControls,
+    serverMapsCatalogDefault,
+    sandboxModels.data?.default_model,
+    serverDefaultModel,
   ]);
   useEffect(() => {
     if (!sandboxInferenceConfigured || sandboxModels.data?.status !== "ready") return;
     const rows = sandboxCatalog ?? [];
-    const effective = pickedModel
-      ? effectiveCatalogModelFor(rows, agentControls, selectionHarness, pickedModel)
-      : "";
-    if (pickedModel && !rows.some((row) => row.id === pickedModel || row.id === effective)) {
+    if (
+      pickedModel &&
+      !isCatalogModelAvailable(rows, agentControls, selectionHarness, pickedModel)
+    ) {
       setPickedModel("");
       setPickedEffort("");
     }
@@ -6879,6 +6914,12 @@ function NewChatLandingContent({
       (seed) => {
         // A newer seed (host switch or agent pick) claimed the key meanwhile.
         if (callingSeedAppliedRef.current !== seedKey) return;
+        setCallingAgentDefault({
+          key: seedKey,
+          agentId: seed.agentId,
+          harness: seed.harness,
+          model: seed.serverDefaultModel ?? null,
+        });
         setCallingSeedProblems(seed.problems);
         setCallingSeedNotices(seed.notices);
         const seedHarness = seed.harness ?? selectionHarness;

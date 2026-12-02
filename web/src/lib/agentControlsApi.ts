@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "@/lib/identity";
+import { splitModelId } from "@/lib/modelReference";
 import {
   AGY_NATIVE_PERMISSION_TIERS,
   PI_PERMISSION_TIERS,
@@ -98,6 +99,7 @@ export interface AgentControlsSnapshot {
   document: AgentControlsDocument;
   tiers: Record<string, CompositeTierSpec>;
   agents: Record<string, AgentControlsAgent>;
+  provider_aliases?: Record<string, string[]>;
 }
 
 export interface EffectivePermissionOption {
@@ -224,6 +226,29 @@ export function mappedModelForHarness(
   return typeof mapped === "string" && mapped.trim() ? mapped : model;
 }
 
+function equivalentIdsForModel(
+  model: string,
+  providerAliases?: Readonly<Record<string, readonly string[]>> | null,
+): string[] {
+  if (!providerAliases) return [model];
+  const { provider, model: name } = splitModelId(model);
+  if (!provider || !(provider in providerAliases)) return [model];
+  const others = providerAliases[provider].filter((entry) => entry !== provider).sort();
+  return [model, ...others.map((other) => `${other}/${name}`)];
+}
+
+function findCatalogRow<T extends { id?: string | null; model?: string | null }>(
+  rows: readonly T[],
+  candidate: string,
+  providerAliases?: Readonly<Record<string, readonly string[]>> | null,
+): T | undefined {
+  for (const id of equivalentIdsForModel(candidate, providerAliases)) {
+    const match = rows.find((row) => row.id === id || row.model === id);
+    if (match !== undefined) return match;
+  }
+  return undefined;
+}
+
 export function effectiveCatalogModelFor(
   rows: readonly { id?: string | null; model?: string | null }[],
   snapshot: AgentControlsSnapshot | null | undefined,
@@ -231,16 +256,23 @@ export function effectiveCatalogModelFor(
   model: string | null | undefined,
 ): string {
   if (!model) return "";
-  const target = mappedModelForHarness(snapshot, harness, model);
-  if (!target || target === model) return model;
-  if (
-    rows.length > 0 &&
-    !rows.some((row) => row.id === target || row.model === target) &&
-    rows.some((row) => row.id === model || row.model === model)
-  ) {
-    return model;
+  const target = mappedModelForHarness(snapshot, harness, model) ?? model;
+  const matched = findCatalogRow(rows, target, snapshot?.provider_aliases);
+  if (matched !== undefined) {
+    return matched.id ?? matched.model ?? target;
   }
   return target;
+}
+
+export function isCatalogModelAvailable(
+  rows: readonly { id?: string | null; model?: string | null }[],
+  snapshot: AgentControlsSnapshot | null | undefined,
+  harness: string | null | undefined,
+  model: string | null | undefined,
+): boolean {
+  if (!model) return false;
+  const target = mappedModelForHarness(snapshot, harness, model) ?? model;
+  return findCatalogRow(rows, target, snapshot?.provider_aliases) !== undefined;
 }
 
 export function effectivePermissionOptions(

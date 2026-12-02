@@ -84,7 +84,7 @@
   "agentControlsRefreshFailed": "保存前无法刷新当前智能体设置，请重试。",
   "agentControlsEditAgentModels": "编辑 {{agent}} 模型名称",
   "agentControlsModelSheetTitle": "{{agent}} · 模型名称",
-  "agentControlsModelSheetNote": "修改仅对新建会话和实时切换模型生效。运行中的会话保持启动时的模型，直到切换模型。",
+  "agentControlsModelSheetNote": "修改仅对新建会话生效。已有会话保持当前模型。",
   "agentControlsModelHost": "主机模型列表",
   "agentControlsModelSync": "同步模型",
   "agentControlsModelSyncing": "同步中…",

@@ -127,7 +127,7 @@ describe("calling-defaults model mapping seed", () => {
     expect(seed.speed).toBe("fast");
   });
 
-  it("resolves the concrete catalog Default through model_map for effort and speed while keeping Default", async () => {
+  it("keeps unmapped Default capabilities when server does not map host Default (Medium 5)", async () => {
     resolveCallingDefaultsMock.mockResolvedValue({
       agent_id: "ag_codex",
       harness: "codex",
@@ -206,7 +206,174 @@ describe("calling-defaults model mapping seed", () => {
     });
 
     expect(seed.model).toBeNull();
+    expect(seed.serverDefaultModel).toBeNull();
+    expect(seed.effort).toBeNull();
+    expect(seed.speed).toBeNull();
+  });
+
+  it("checks mapped target capabilities across provider_aliases for remembered explicit picks", async () => {
+    resolveCallingDefaultsMock.mockResolvedValue({
+      agent_id: "ag_codex",
+      harness: "codex",
+      model: "requested/a",
+      effort: null,
+      speed: null,
+      permission: null,
+      sources: { agent: "master", model: "master", effort: "none" },
+      problems: [],
+      notes: [],
+    });
+    listCatalogsMock.mockResolvedValue([
+      {
+        host_id: "host-a",
+        harness: "codex",
+        fetched_at: 10,
+        error: null,
+        stale: false,
+        models: [
+          {
+            id: "new/b",
+            model: "new/b",
+            serviceTiers: [{ id: "priority", name: "Fast" }],
+            supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+          },
+        ],
+      },
+    ]);
+    const agentControls = {
+      version: 1,
+      unreadable: false,
+      warnings: [],
+      document: { version: 1 },
+      tiers: {},
+      provider_aliases: { old: ["new", "old"] },
+      agents: {
+        codex: {
+          harness: "codex",
+          customized: false,
+          supports_composite: false,
+          composite_relabel_only: false,
+          known_modes: [],
+          entries: [],
+          model_map: { "requested/a": "old/b" },
+        },
+      },
+    } as AgentControlsSnapshot;
+
+    const seed = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: "host-a",
+      hostLabel: "Alpha",
+      current: { agentId: "ag_codex", model: "", effort: "", speed: "" },
+      touched: { agent: false, model: false, effort: false, speed: false },
+      carryEnabled: true,
+      carry: {
+        last_agent_id: "ag_codex",
+        agents: {
+          ag_codex: {
+            harness: "codex",
+            model: "requested/a",
+            effort: "xhigh",
+            speed: "fast",
+            at: 100,
+          },
+        },
+      },
+      agentControls,
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+
+    expect(seed.model).toBe("requested/a");
     expect(seed.effort).toBe("xhigh");
     expect(seed.speed).toBe("fast");
+  });
+
+  it("uses serverDefaultModel for effort and speed when sources.model is agent_default", async () => {
+    resolveCallingDefaultsMock.mockResolvedValue({
+      agent_id: "ag_codex",
+      harness: "codex",
+      model: "mapped/b",
+      effort: null,
+      speed: null,
+      permission: null,
+      sources: { agent: "master", model: "agent_default", effort: "none" },
+      problems: [],
+      notes: [
+        {
+          setting: "agent_default",
+          saved: "agent/a",
+          model: "mapped/b",
+          outcome: "mapped",
+          host: "host-a",
+        },
+      ],
+    });
+    listCatalogsMock.mockResolvedValue([
+      {
+        host_id: "host-a",
+        harness: "codex",
+        fetched_at: 10,
+        error: null,
+        stale: false,
+        models: [
+          {
+            id: "default/other",
+            model: "default/other",
+            isDefault: true,
+            supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
+          },
+          {
+            id: "mapped/b",
+            model: "mapped/b",
+            serviceTiers: [{ id: "priority", name: "Fast" }],
+            supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+          },
+        ],
+      },
+    ]);
+
+    const clearedDefaultSeed = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: "host-a",
+      hostLabel: "Alpha",
+      current: { agentId: "ag_codex", model: "", effort: "", speed: "" },
+      touched: { agent: false, model: true, effort: false, speed: false },
+      carryEnabled: true,
+      carry: {
+        last_agent_id: "ag_codex",
+        agents: {
+          ag_codex: {
+            harness: "codex",
+            model: "",
+            effort: "xhigh",
+            speed: "fast",
+            at: 100,
+          },
+        },
+      },
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+
+    expect(clearedDefaultSeed.model).toBeNull();
+    expect(clearedDefaultSeed.serverDefaultModel).toBe("mapped/b");
+    expect(clearedDefaultSeed.effort).toBe("xhigh");
+    expect(clearedDefaultSeed.speed).toBe("fast");
+
+    const seededAgentDefault = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: "host-a",
+      hostLabel: "Alpha",
+      current: { agentId: "ag_codex", model: "", effort: "", speed: "" },
+      touched: { agent: false, model: false, effort: false, speed: false },
+      carryEnabled: false,
+      carry: null,
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+
+    expect(seededAgentDefault.model).toBe("agent/a");
+    expect(seededAgentDefault.serverDefaultModel).toBe("mapped/b");
   });
 });
