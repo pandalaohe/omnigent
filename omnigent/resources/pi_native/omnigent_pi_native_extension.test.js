@@ -1421,6 +1421,46 @@ async function testDeferredExposureRegistrationAndPlanVisibility() {
       JSON.stringify({ activeTools, planSearchResult }),
     );
 
+    // H4 format: multi-block content, custom fields, and extra details keys survive redaction.
+    activeTools = [...activeTools, "sys_os_write"];
+    const multiBlockResult = await handlers.tool_result(
+      {
+        toolName: "tool_search",
+        toolCallId: "tc-plan-search-multi",
+        content: [
+          { type: "text", text: "Preface block stays", tag: "preface" },
+          {
+            type: "text",
+            text:
+              "Loaded 2 tools. They are available from your next call:\n" +
+              "- sys_host_load: Read host CPU and memory metrics\n" +
+              "- sys_os_write: Write a workspace file",
+            annotations: ["loaded"],
+          },
+          { type: "image", data: "base64data", mimeType: "image/png" },
+        ],
+        details: { loaded: ["sys_host_load", "sys_os_write"], query: "host", extra: { rank: 1 } },
+      },
+      ctx,
+    );
+    assert(
+      "H4 format: preserves multi-block content, non-bullet text, image block, and extra details",
+      multiBlockResult &&
+        Array.isArray(multiBlockResult.content) &&
+        multiBlockResult.content.length === 3 &&
+        multiBlockResult.content[0].text === "Preface block stays" &&
+        multiBlockResult.content[0].tag === "preface" &&
+        multiBlockResult.content[1].annotations?.[0] === "loaded" &&
+        multiBlockResult.content[1].text ===
+          "Loaded 1 tool. They are available from your next call:\n- sys_host_load: Read host CPU and memory metrics" &&
+        multiBlockResult.content[2].type === "image" &&
+        multiBlockResult.content[2].data === "base64data" &&
+        multiBlockResult.details.query === "host" &&
+        multiBlockResult.details.extra?.rank === 1 &&
+        multiBlockResult.details.loaded.join(",") === "sys_host_load",
+      JSON.stringify(multiBlockResult),
+    );
+
     // 2. Legacy / old-Pi mode (deferNonCoreTools unset): tools keep promptSnippet and omit exposure.
     const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-legacy-"));
     const legacyInbox = path.join(legacyDir, "inbox");
@@ -1459,8 +1499,10 @@ async function testDeferredExposureRegistrationAndPlanVisibility() {
     assert(
       "legacy mode registers tools directly without exposure and keeps promptSnippet",
       !Object.hasOwn(legacyRegistered.sys_host_load, "exposure") &&
-        legacyRegistered.sys_host_load.promptSnippet === "Read host CPU and memory metrics",
-      JSON.stringify(legacyRegistered.sys_host_load),
+        legacyRegistered.sys_host_load.promptSnippet === "Read host CPU and memory metrics" &&
+        JSON.stringify(Object.keys(legacyRegistered.sys_host_load)) ===
+          JSON.stringify(["name", "label", "description", "promptSnippet", "parameters", "execute"]),
+      JSON.stringify(Object.keys(legacyRegistered.sys_host_load)),
     );
   } finally {
     if (prevInline === undefined) delete process.env.OMNIGENT_PI_PERMISSION_INLINE;
@@ -1603,6 +1645,16 @@ async function testNativeAllowlistInitialFilterLiveTerminalBlockAndExtOrder() {
         "trailing -- ignores later -e",
         ["node", "pi", "--no-extensions", "-e", EXT_PATH, "--", "-e", "builtin:tool-search"],
         true,
+      ],
+      [
+        "inline --extension= fails provenance",
+        ["node", "pi", "--no-extensions", "-e", "builtin:tool-search", `--extension=${EXT_PATH}`],
+        false,
+      ],
+      [
+        "inline -e= after extension fails provenance",
+        ["node", "pi", "--no-extensions", "-e", EXT_PATH, "-e=other.js"],
+        false,
       ],
     ]) {
       const m1Dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-m1-"));

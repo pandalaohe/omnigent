@@ -3877,6 +3877,7 @@ async def _auto_create_pi_terminal(
     from omnigent.harnesses.pi_native.bridge import (
         PI_NATIVE_CONFIG_ENV_VAR,
         clear_inbox,
+        clear_pi_builtin_tool_search_allowance,
         pi_has_deferred_tools,
         pi_native_env_unset,
         pi_session_dir,
@@ -3900,6 +3901,7 @@ async def _auto_create_pi_terminal(
     )
     workspace = str(launch_config.workspace)
     bridge_dir = prepare_bridge_dir(session_id)
+    clear_pi_builtin_tool_search_allowance(bridge_dir)
     clear_agent_instructions_preamble(bridge_dir)
     # A relaunched pane gets a fresh config; the extension appends these
     # instructions to Pi's native prompt on every agent start.

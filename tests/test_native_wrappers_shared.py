@@ -1141,4 +1141,47 @@ def test_pi_supports_tool_search_probe_fails_closed(
     assert len(seen) == 1
     assert "--no-extensions" in seen[0]
     assert "builtin:tool-search" in seen[0]
+    assert "--tools" in seen[0] and "+tool_search" in seen[0]
     assert "--mode" in seen[0] and "rpc" in seen[0]
+
+
+def test_pi_supports_tool_search_scratch_dir_and_cacheability(
+    pi: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+
+    scratch = tmp_path / "sandbox-scratch"
+    seen: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> _Completed:
+        seen.append((argv, kwargs))
+        env = kwargs.get("env")
+        assert isinstance(env, dict)
+        assert Path(str(env["TMPDIR"])).parent == scratch
+        assert Path(str(env["PI_CODING_AGENT_DIR"])).parent == scratch
+        return _Completed('{"type":"omnigent_tool_search_probe","available":true}\n', "", 0)
+
+    monkeypatch.setattr("omnigent.inner._proc.run_isolated", fake_run)
+    assert pi._probe_tool_search_result("/bin/pi", scratch_dir=scratch) == (True, True)
+    ext_idx = seen[0][0].index("builtin:tool-search") + 2
+    assert Path(seen[0][0][ext_idx]).parent.parent == scratch
+
+    monkeypatch.setattr(
+        "omnigent.inner._proc.run_isolated",
+        lambda *_a, **_kw: _Completed(
+            '{"type":"omnigent_tool_search_probe","available":false}\n', "", 0
+        ),
+    )
+    assert pi._probe_tool_search_result("/bin/pi") == (False, True)
+
+    monkeypatch.setattr(
+        "omnigent.inner._proc.run_isolated",
+        lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(["/bin/pi"], 1.0)),
+    )
+    assert pi._probe_tool_search_result("/bin/pi") == (False, False)
+
+    monkeypatch.setattr(
+        "omnigent.inner._proc.run_isolated",
+        lambda *_a, **_kw: _Completed("", "Unknown built-in extension: builtin:tool-search\n", 1),
+    )
+    assert pi._probe_tool_search_result("/bin/pi") == (False, True)

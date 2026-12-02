@@ -9471,6 +9471,10 @@ def test_build_pi_native_args_adds_and_merges_tool_search(tmp_path: Path) -> Non
         ((1, 7, 0), True, ["--tools", "+read,-tool_search"], False),
         ((1, 7, 0), True, ["--no-tools"], False),
         ((1, 7, 0), True, ["--exclude-tools", "tool_search"], False),
+        ((1, 7, 0), True, ["--tools=read"], False),
+        ((1, 7, 0), True, ["-xt=tool_search"], False),
+        ((1, 7, 0), True, ["--extension=custom.js"], False),
+        ((1, 7, 0), True, ["--tools", "read", "-t", "grep"], False),
     ],
 )
 async def test_auto_create_pi_terminal_deferred_exposure_version_gate(
@@ -9516,7 +9520,19 @@ async def test_auto_create_pi_terminal_deferred_exposure_version_gate(
         assert config.get("deferNonCoreTools") is True
         assert "tool_search" in config["planVisibleTools"]
         assert spec.args[spec.args.index("--tools") + 1] == "+tool_search"
-        assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is True
+        ext_vals = [
+            spec.args[i + 1]
+            for i, token in enumerate(spec.args[:-1])
+            if token in ("--extension", "-e")
+        ]
+        assert ext_vals[0] == "builtin:tool-search"
+        assert ext_vals[-1].endswith("omnigent_pi_native_extension.js")
+        assert (
+            pi_native_bridge.pi_builtin_tool_search_expected(
+                bridge_dir, session_id=_PI_SESSION_ID, harness="pi-native"
+            )
+            is True
+        )
     else:
         assert "deferNonCoreTools" not in config
         assert "coreTools" not in config
@@ -9588,3 +9604,43 @@ async def test_auto_create_pi_terminal_prerelease_and_extension_order_guards(
     assert ext_values[0] == "builtin:tool-search"
     assert ext_values.count("builtin:tool-search") == 1
     assert ext_values[-1].endswith("omnigent_pi_native_extension.js")
+
+
+@pytest.mark.asyncio
+async def test_auto_create_pi_terminal_clears_prior_tool_search_allowance_at_launch_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H3: launch start clears stale allow_builtin_tool_search before probe/config steps."""
+    import omnigent.harnesses.pi_native.bridge as pi_native_bridge
+    import omnigent.harnesses.pi_native.main as pi_native
+
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (1, 7, 0))
+    monkeypatch.setattr(pi_native, "pi_supports_tool_search", lambda _exe: True)
+    bridge_dir = pi_native_bridge.bridge_dir_for_session_id(_PI_SESSION_ID)
+    pi_native_bridge.write_extension_files(
+        bridge_dir,
+        session_id=_PI_SESSION_ID,
+        server_url="http://127.0.0.1:8000",
+        conversation_url=f"http://127.0.0.1:8000/c/{_PI_SESSION_ID}",
+        tools=[
+            {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+            {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+        ],
+        deferred_exposure=True,
+    )
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is True
+    seed_pi_permission_state(tmp_path, _PI_SESSION_ID, "plan")
+
+    def _abort_during_probe(_exe: str) -> bool:
+        assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+        raise RuntimeError("simulated probe failure")
+
+    monkeypatch.setattr(pi_native, "pi_supports_tool_search", _abort_during_probe)
+    with pytest.raises(RuntimeError, match="simulated probe failure"):
+        await _auto_create_pi_terminal(
+            _PI_SESSION_ID,
+            captured["registry"],  # type: ignore[arg-type]
+            lambda _sid, _evt: None,
+            server_client=NullServerClient(),  # type: ignore[arg-type]
+        )
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False

@@ -733,28 +733,64 @@ def plan_pi_tool_search_launch(
     builtin_ext_pair_indices: list[tuple[int, int]] = []
 
     index = 0
+    tools_flag_count = 0
+    no_tools_count = 0
     while index < len(merged):
         arg = merged[index]
         if arg == "--":
             break
+        if arg.startswith(
+            (
+                "--tools=",
+                "-t=",
+                "--exclude-tools=",
+                "-xt=",
+                "--extension=",
+                "-e=",
+                "--no-tools=",
+                "-nt=",
+                "--no-extensions=",
+                "-ne=",
+            )
+        ):
+            return PiToolSearchLaunchPlan(
+                user_args=raw_args,
+                defer_non_core=False,
+                add_tool_search_flag=False,
+                add_builtin_extension=False,
+            )
         if arg in _PI_FLAG_TAKES_VALUE:
-            if index + 1 < len(merged):
-                value = merged[index + 1]
-                if arg in ("--extension", "-e") and value == "builtin:tool-search":
-                    builtin_ext_pair_indices.append((index, index + 1))
-                elif arg in ("--tools", "-t"):
-                    last_tools_arg_index = index + 1
-                elif arg in ("--exclude-tools", "-xt"):
-                    excluded_tools.update(
-                        item.strip() for item in value.split(",") if item.strip()
+            if index + 1 >= len(merged):
+                if arg in ("--extension", "-e", "--tools", "-t", "--exclude-tools", "-xt"):
+                    return PiToolSearchLaunchPlan(
+                        user_args=raw_args,
+                        defer_non_core=False,
+                        add_tool_search_flag=False,
+                        add_builtin_extension=False,
                     )
-                index += 2
-                continue
-            break
+                break
+            value = merged[index + 1]
+            if arg in ("--extension", "-e") and value == "builtin:tool-search":
+                builtin_ext_pair_indices.append((index, index + 1))
+            elif arg in ("--tools", "-t"):
+                tools_flag_count += 1
+                if tools_flag_count > 1 or (has_base_no_tools and tools_flag_count >= 1):
+                    return PiToolSearchLaunchPlan(
+                        user_args=raw_args,
+                        defer_non_core=False,
+                        add_tool_search_flag=False,
+                        add_builtin_extension=False,
+                    )
+                last_tools_arg_index = index + 1
+            elif arg in ("--exclude-tools", "-xt"):
+                excluded_tools.update(item.strip() for item in value.split(",") if item.strip())
+            index += 2
+            continue
         if arg in ("--no-extensions", "-ne"):
             has_no_extensions = True
         elif arg in ("--no-tools", "-nt"):
             has_no_tools = True
+            no_tools_count += 1
         elif arg in _PI_FLAG_OPTIONAL_VALUE or (
             arg.startswith("--") and "=" not in arg and arg not in _PI_FLAG_BOOLEAN
         ):
@@ -767,7 +803,15 @@ def plan_pi_tool_search_launch(
                 continue
         index += 1
 
+    del has_no_extensions
     if "tool_search" in excluded_tools:
+        return PiToolSearchLaunchPlan(
+            user_args=raw_args,
+            defer_non_core=False,
+            add_tool_search_flag=False,
+            add_builtin_extension=False,
+        )
+    if (has_base_no_tools and no_tools_count > 1) or (not has_base_no_tools and has_no_tools):
         return PiToolSearchLaunchPlan(
             user_args=raw_args,
             defer_non_core=False,
@@ -799,17 +843,10 @@ def plan_pi_tool_search_launch(
         if not matching:
             entries.append("+tool_search" if is_modifier_list else "tool_search")
             merged[last_tools_arg_index] = ",".join(entries)
-    elif has_no_tools and not has_base_no_tools:
-        return PiToolSearchLaunchPlan(
-            user_args=raw_args,
-            defer_non_core=False,
-            add_tool_search_flag=False,
-            add_builtin_extension=False,
-        )
     else:
         add_tool_search_flag = not has_base_no_tools
 
-    add_builtin_extension = has_no_extensions or bool(builtin_ext_pair_indices)
+    add_builtin_extension = True
     if builtin_ext_pair_indices:
         drop_indices = {idx for pair in builtin_ext_pair_indices for idx in pair}
         merged = [item for idx, item in enumerate(merged) if idx not in drop_indices]
@@ -937,8 +974,77 @@ def write_extension_files(
     return extension_path(bridge_dir), config_path(bridge_dir)
 
 
-def pi_builtin_tool_search_expected(bridge_dir: Path) -> bool:
-    """Return ``True`` only when this session's launch enabled ``builtin:tool-search``."""
+def clear_pi_builtin_tool_search_allowance(bridge_dir: Path) -> None:
+    """Clear any prior launch's ``allow_builtin_tool_search`` at launch start."""
+    expected_path = bridge_dir / PERMISSION_EXPECTED_FILE
+    try:
+        if expected_path.is_symlink():
+            expected_path.unlink(missing_ok=True)
+            return
+        raw = json.loads(expected_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, TypeError):
+        with contextlib.suppress(OSError):
+            expected_path.unlink(missing_ok=True)
+        return
+    if not isinstance(raw, dict) or not raw.get("installation_id"):
+        with contextlib.suppress(OSError):
+            expected_path.unlink(missing_ok=True)
+        return
+    if "allow_builtin_tool_search" not in raw and "tool_search_installation_id" not in raw:
+        return
+    updated = dict(raw)
+    updated["allow_builtin_tool_search"] = False
+    updated.pop("tool_search_installation_id", None)
+    _atomic_json(expected_path, updated)
+
+
+def _expected_has_bound_tool_search(
+    expected: Mapping[str, object],
+    *,
+    session_id: str | None = None,
+    harness: str | None = None,
+    installation_id: str | None = None,
+) -> bool:
+    """Validate that ``allow_builtin_tool_search`` is bound to a complete launch identity."""
+    if expected.get("version") != 1 or expected.get("allow_builtin_tool_search") is not True:
+        return False
+    expected_id = expected.get("installation_id")
+    if not isinstance(expected_id, str) or not expected_id:
+        return False
+    if expected.get("tool_search_installation_id") != expected_id:
+        return False
+    if installation_id is not None and expected_id != installation_id:
+        return False
+    expected_session = expected.get("session_id")
+    if not isinstance(expected_session, str) or not expected_session:
+        return False
+    if session_id is not None and expected_session != session_id:
+        return False
+    expected_harness = expected.get("harness")
+    if expected_harness not in ("pi", "pi-native"):
+        return False
+    if harness is not None and expected_harness != harness:
+        return False
+    raw_ext = expected.get("extension_path")
+    raw_sha = expected.get("extension_sha256")
+    return (
+        isinstance(raw_ext, str)
+        and bool(raw_ext)
+        and isinstance(raw_sha, str)
+        and bool(re.fullmatch(r"[0-9a-f]{64}", raw_sha))
+    )
+
+
+def pi_builtin_tool_search_expected(
+    bridge_dir: Path,
+    *,
+    session_id: str | None = None,
+    harness: str | None = None,
+    installation_id: str | None = None,
+) -> bool:
+    """Return ``True`` only when bound to this session's current launch identity."""
     expected_path = bridge_dir / PERMISSION_EXPECTED_FILE
     try:
         if expected_path.is_symlink():
@@ -946,7 +1052,51 @@ def pi_builtin_tool_search_expected(bridge_dir: Path) -> bool:
         raw = json.loads(expected_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return False
-    return isinstance(raw, dict) and raw.get("allow_builtin_tool_search") is True
+    if not isinstance(raw, dict):
+        return False
+    if not _expected_has_bound_tool_search(
+        raw,
+        session_id=session_id,
+        harness=harness,
+        installation_id=installation_id,
+    ):
+        return False
+    expected_id = str(raw["installation_id"])
+    expected_session = str(raw["session_id"])
+    expected_harness = str(raw["harness"])
+    try:
+        extension = Path(str(raw["extension_path"]))
+        if not extension.is_file() or extension.is_symlink():
+            return False
+        if hashlib.sha256(extension.read_bytes()).hexdigest() != raw.get("extension_sha256"):
+            return False
+        installed_path = pi_permission_control_path(bridge_dir, PERMISSION_INSTALLATION_FILE, raw)
+        if installed_path.is_symlink():
+            return False
+        if installed_path.exists():
+            installed = json.loads(installed_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(installed, dict)
+                or installed.get("installation_id") != expected_id
+                or installed.get("session_id") != expected_session
+                or installed.get("harness") != expected_harness
+            ):
+                return False
+        if expected_harness == "pi-native":
+            cfg_path = config_path(bridge_dir)
+            if cfg_path.is_symlink():
+                return False
+            if cfg_path.exists():
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(cfg, dict)
+                    or cfg.get("sessionId") != expected_session
+                    or cfg.get("permissionInstallationId") != expected_id
+                ):
+                    return False
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
 
 
 def prepare_permission_installation(
@@ -965,6 +1115,9 @@ def prepare_permission_installation(
     (bridge_dir / PERMISSION_INSTALLATION_FILE).unlink(missing_ok=True)
     (bridge_dir / PERMISSION_ACK_FILE).unlink(missing_ok=True)
     (bridge_dir / PERMISSION_TOOLS_FILE).unlink(missing_ok=True)
+    if harness == "pi":
+        for name in (PERMISSION_INSTALLATION_FILE, PERMISSION_ACK_FILE, PERMISSION_TOOLS_FILE):
+            Path(f"{extension}.{name}").unlink(missing_ok=True)
     expected: _JsonObject = {
         "version": 1,
         "installation_id": installation_id,
@@ -974,6 +1127,7 @@ def prepare_permission_installation(
         "extension_sha256": hashlib.sha256(extension.read_bytes()).hexdigest(),
         "tool_registry_version": 1,
         "allow_builtin_tool_search": bool(allow_builtin_tool_search),
+        **({"tool_search_installation_id": installation_id} if allow_builtin_tool_search else {}),
     }
     _atomic_json(bridge_dir / PERMISSION_EXPECTED_FILE, expected)
     return installation_id
@@ -1033,7 +1187,12 @@ def _pi_permission_installation_failure(
     active = installed.get("active_tools")
     if not isinstance(active, list) or not all(isinstance(name, str) for name in active):
         return "active_tools"
-    allow_builtin_tool_search = expected.get("allow_builtin_tool_search") is True
+    allow_builtin_tool_search = _expected_has_bound_tool_search(
+        expected,
+        session_id=session_id,
+        harness=str(expected.get("harness", "")),
+        installation_id=str(expected.get("installation_id", "")),
+    )
     if tier == "plan" and tuple(active) != plan_visible_tool_names(
         active, allow_builtin_tool_search=allow_builtin_tool_search
     ):
@@ -1149,7 +1308,12 @@ async def apply_pi_permission_tier(
                     revision=state.revision,
                     result_revision=state.revision + (target_tier != state.tier),
                     installation_id=installation_id,
-                    allow_builtin_tool_search=expected.get("allow_builtin_tool_search") is True,
+                    allow_builtin_tool_search=_expected_has_bound_tool_search(
+                        expected,
+                        session_id=session_id,
+                        harness=harness,
+                        installation_id=installation_id,
+                    ),
                 )
             await asyncio.sleep(0.05)
     except (OSError, ValueError, TypeError):

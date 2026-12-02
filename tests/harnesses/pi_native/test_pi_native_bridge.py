@@ -1003,7 +1003,7 @@ def test_plan_pi_tool_search_launch_handles_exclusions_values_and_ext_dedup() ->
     )
     assert value_plan.defer_non_core is True
     assert value_plan.add_tool_search_flag is True
-    assert value_plan.add_builtin_extension is False
+    assert value_plan.add_builtin_extension is True
     assert value_plan.user_args == (
         "--system-prompt",
         "-ne --tools -tool_search",
@@ -1012,6 +1012,12 @@ def test_plan_pi_tool_search_launch_handles_exclusions_values_and_ext_dedup() ->
         "-e",
         "builtin:tool-search",
     )
+
+    # Even without --no-extensions, deferring always passes builtin:tool-search explicitly.
+    default_plan = plan_fn([], deferred_capable=True)
+    assert default_plan.defer_non_core is True
+    assert default_plan.add_tool_search_flag is True
+    assert default_plan.add_builtin_extension is True
 
     # Duplicate/trailing `-e builtin:tool-search` + `-ne` moves once before guard ext.
     dedup_plan = plan_fn(
@@ -1027,3 +1033,116 @@ def test_plan_pi_tool_search_launch_handles_exclusions_values_and_ext_dedup() ->
     assert old_plan.defer_non_core is False
     assert old_plan.add_builtin_extension is False
     assert old_plan.user_args == ("--no-extensions",)
+
+
+def test_plan_pi_tool_search_launch_inline_and_repeated_flags_fallback_eager() -> None:
+    """H2/M1: inline `=` forms and repeated `--tools` fall back to eager."""
+    plan_fn = pi_native_bridge.plan_pi_tool_search_launch
+
+    for argv in (
+        ["--tools=read"],
+        ["-t=+read"],
+        ["--exclude-tools=bash"],
+        ["-xt=read"],
+        ["--extension=builtin:tool-search"],
+        ["-e=custom.js"],
+        ["--no-tools=1"],
+        ["--no-extensions=1"],
+        ["--tools", "read", "--tools", "grep"],
+        ["-t", "read", "--tools", "grep"],
+        ["--no-tools", "--no-tools"],
+        ["--tools"],
+    ):
+        plan = plan_fn(argv, deferred_capable=True)
+        assert plan.defer_non_core is False, argv
+        assert plan.add_tool_search_flag is False, argv
+        assert plan.add_builtin_extension is False, argv
+        assert plan.user_args == tuple(argv), argv
+
+    # With base --no-tools (PiExecutor), a second --tools in user/bundle args is repeated -> eager.
+    repeated_with_base = plan_fn(
+        ["--tools", "read"], deferred_capable=True, has_base_no_tools=True
+    )
+    assert repeated_with_base.defer_non_core is False
+    assert repeated_with_base.add_tool_search_flag is False
+    assert repeated_with_base.add_builtin_extension is False
+    assert repeated_with_base.user_args == ("--tools", "read")
+
+    # Inline text after `--` is positional, not a flag.
+    after_sep = plan_fn(["--", "--tools=read"], deferred_capable=True)
+    assert after_sep.defer_non_core is True
+    assert after_sep.add_builtin_extension is True
+
+
+def test_pi_builtin_tool_search_expected_identity_binding_and_clear(tmp_path: Path) -> None:
+    """H3: allowance requires matching launch identity and is cleared at launch start."""
+    bridge_dir = tmp_path / "bridge"
+    tools = [
+        {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+    ]
+    _, cfg_path = pi_native_bridge.write_extension_files(
+        bridge_dir,
+        session_id="conv_bind",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/conv_bind",
+        tools=tools,
+        deferred_exposure=True,
+    )
+    expected_path = bridge_dir / pi_native_bridge.PERMISSION_EXPECTED_FILE
+    expected = json.loads(expected_path.read_text(encoding="utf-8"))
+    install_id = expected["installation_id"]
+    assert expected["tool_search_installation_id"] == install_id
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            bridge_dir, session_id="conv_bind", harness="pi-native", installation_id=install_id
+        )
+        is True
+    )
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            bridge_dir, session_id="conv_other", harness="pi-native"
+        )
+        is False
+    )
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            bridge_dir, session_id="conv_bind", harness="pi"
+        )
+        is False
+    )
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            bridge_dir, session_id="conv_bind", harness="pi-native", installation_id="wrong-id"
+        )
+        is False
+    )
+
+    # Config mismatch invalidates binding.
+    orig_cfg = cfg_path.read_text(encoding="utf-8")
+    cfg_data = json.loads(orig_cfg)
+    cfg_data["permissionInstallationId"] = "stale-id"
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+    cfg_path.write_text(orig_cfg, encoding="utf-8")
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is True
+
+    # Missing or mismatched tool_search_installation_id fails closed.
+    bad_ts = dict(expected, tool_search_installation_id="other-launch")
+    expected_path.write_text(json.dumps(bad_ts), encoding="utf-8")
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+
+    # Clear helper removes allowance while preserving base installation_id.
+    expected_path.write_text(json.dumps(expected), encoding="utf-8")
+    pi_native_bridge.clear_pi_builtin_tool_search_allowance(bridge_dir)
+    cleared = json.loads(expected_path.read_text(encoding="utf-8"))
+    assert cleared["installation_id"] == install_id
+    assert cleared["allow_builtin_tool_search"] is False
+    assert "tool_search_installation_id" not in cleared
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+
+    # Bare boolean without launch identity fails closed (and clear removes malformed file).
+    expected_path.write_text(json.dumps({"allow_builtin_tool_search": True}), encoding="utf-8")
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+    pi_native_bridge.clear_pi_builtin_tool_search_allowance(bridge_dir)
+    assert not expected_path.exists()

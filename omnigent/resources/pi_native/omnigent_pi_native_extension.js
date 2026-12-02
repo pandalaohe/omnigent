@@ -271,6 +271,7 @@ function permissionExtensionOrderProven() {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--") break;
+    if (arg.startsWith("--extension=") || arg.startsWith("-e=")) return false;
     if (valueFlags.has(arg)) {
       if (index + 1 >= argv.length) break;
       if (arg === "--extension" || arg === "-e") lastExtension = argv[index + 1];
@@ -336,6 +337,47 @@ function isToolAllowedLive(name, config) {
   return true;
 }
 
+function redactToolSearchLoadedBlock(text, isAllowed) {
+  if (typeof text !== "string" || !text) return text;
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  let removed = 0;
+  let kept = 0;
+  let hasBullet = false;
+  for (const line of lines) {
+    if (!line.startsWith("- ")) continue;
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const name = line.slice(2, colon).trim();
+    if (!name) continue;
+    hasBullet = true;
+    if (isAllowed(name)) kept += 1;
+    else removed += 1;
+  }
+  if (!hasBullet || removed === 0) return text;
+  const out = [];
+  for (const line of lines) {
+    if (line.startsWith("- ")) {
+      const colon = line.indexOf(":");
+      if (colon !== -1) {
+        const name = line.slice(2, colon).trim();
+        if (name && !isAllowed(name)) continue;
+      }
+    }
+    const headerMatch = line.match(/^Loaded (\d+) tool(?:s)?((?:\.| |:|$).*)$/);
+    if (headerMatch) {
+      if (kept === 0) continue;
+      out.push(`Loaded ${kept} tool${kept === 1 ? "" : "s"}${headerMatch[2]}`);
+      continue;
+    }
+    out.push(line);
+  }
+  if (kept === 0 && out.every((line) => line.trim() === "")) {
+    return "No matching tools found.";
+  }
+  return out.join(eol);
+}
+
 function filterToolSearchEventResult(pi, event, config) {
   if (!event || event.toolName !== "tool_search") return null;
   if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
@@ -349,45 +391,47 @@ function filterToolSearchEventResult(pi, event, config) {
       }
     }
   }
-  const loaded = event.details && Array.isArray(event.details.loaded)
+  const rawLoaded = event.details && Array.isArray(event.details.loaded)
     ? event.details.loaded.filter((name) => typeof name === "string")
     : null;
-  const firstText = Array.isArray(event.content)
-    ? event.content.find((item) => item && item.type === "text" && typeof item.text === "string")?.text
-    : null;
-  const parsedNames = [];
-  if (!loaded && typeof firstText === "string") {
-    for (const line of firstText.split(/\r?\n/)) {
-      if (!line.startsWith("- ")) continue;
-      const colon = line.indexOf(":");
-      if (colon !== -1) parsedNames.push(line.slice(2, colon).trim());
+  const hasDisallowedDetails = !!rawLoaded && rawLoaded.some((name) => !isToolAllowedLive(name, config));
+  let hasDisallowedContent = false;
+  if (Array.isArray(event.content)) {
+    for (const item of event.content) {
+      if (!item || item.type !== "text" || typeof item.text !== "string") continue;
+      for (const line of item.text.split(/\r?\n/)) {
+        if (!line.startsWith("- ")) continue;
+        const colon = line.indexOf(":");
+        if (colon === -1) continue;
+        const name = line.slice(2, colon).trim();
+        if (name && !isToolAllowedLive(name, config)) {
+          hasDisallowedContent = true;
+          break;
+        }
+      }
+      if (hasDisallowedContent) break;
     }
   }
-  const reported = loaded || parsedNames;
-  if (!reported.some((name) => name && !isToolAllowedLive(name, config))) return null;
-  const allowedLoaded = reported.filter((name) => isToolAllowedLive(name, config));
-  const newDetails = event.details && typeof event.details === "object"
-    ? { ...event.details, loaded: allowedLoaded }
-    : { loaded: allowedLoaded };
-  if (allowedLoaded.length === 0) {
-    return {
-      content: [{ type: "text", text: "No matching tools found." }],
-      details: newDetails,
-    };
+  if (!hasDisallowedDetails && !hasDisallowedContent) return null;
+  const result = {};
+  if (Array.isArray(event.content)) {
+    result.content = event.content.map((item) => {
+      if (!item || item.type !== "text" || typeof item.text !== "string") return item;
+      const redacted = redactToolSearchLoadedBlock(item.text, (name) => isToolAllowedLive(name, config));
+      return redacted === item.text ? item : { ...item, text: redacted };
+    });
   }
-  const allowedSet = new Set(allowedLoaded);
-  const bulletLines = typeof firstText === "string"
-    ? firstText.split(/\r?\n/).filter((line) => {
-        if (!line.startsWith("- ")) return false;
-        const colon = line.indexOf(":");
-        return colon !== -1 && allowedSet.has(line.slice(2, colon).trim());
-      })
-    : allowedLoaded.map((name) => `- ${name}:`);
-  const summary = `Loaded ${allowedLoaded.length} tool${allowedLoaded.length === 1 ? "" : "s"}. They are available from your next call:${bulletLines.length ? `\n${bulletLines.join("\n")}` : ""}`;
-  return {
-    content: [{ type: "text", text: summary }],
-    details: newDetails,
-  };
+  if (event.details && typeof event.details === "object") {
+    result.details = Array.isArray(event.details.loaded)
+      ? {
+          ...event.details,
+          loaded: event.details.loaded.filter(
+            (name) => typeof name === "string" && isToolAllowedLive(name, config),
+          ),
+        }
+      : { ...event.details };
+  }
+  return result;
 }
 
 function activeToolsForTier(pi, config, baselineTools, tier) {
@@ -2693,6 +2737,10 @@ module.exports = function (pi) {
           name,
           label: name,
           description,
+          ...(!deferNonCoreTools || isCore
+            ? { promptSnippet: description ? description.slice(0, 120) : name }
+            : {}),
+          ...(deferNonCoreTools ? { exposure: isCore ? "direct" : "deferred" } : {}),
           parameters,
           async execute(toolCallId, params, _signal, _onUpdate, ctx) {
             if (nativeSupport.hasScopedEvaluator(ctx)) {
@@ -2724,12 +2772,6 @@ module.exports = function (pi) {
             return callOmnigentTool(config, name, params || {}, toolCallId);
           },
         };
-        if (!deferNonCoreTools || isCore) {
-          toolDef.promptSnippet = description ? description.slice(0, 120) : name;
-        }
-        if (deferNonCoreTools) {
-          toolDef.exposure = isCore ? "direct" : "deferred";
-        }
         pi.registerTool(toolDef);
         bridgedTools.add(name);
         if (deferNonCoreTools && !isCore) {

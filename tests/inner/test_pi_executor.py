@@ -40,6 +40,7 @@ from omnigent.inner.executor import (
     CompactionComplete,
     ExecutorConfig,
     ExecutorError,
+    ExecutorEvent,
     ReasoningChunk,
     TextChunk,
     ToolCallComplete,
@@ -11010,11 +11011,15 @@ def test_real_pi_rpc_executor_post_search_write_through_approval_pipeline(
                 approval_log.append((name, dec.action.value))
                 assert name == "sys_os_write"
                 assert dec.action == Verdict.ASK
+                approval_asked.set()
+                await asyncio.wait_for(approval_granted.wait(), timeout=15.0)
                 target = workspace / str(args["path"])
                 target.write_text(str(args["content"]), encoding="utf-8")
                 executed_writes.append({"name": name, "args": args})
                 return {"written": str(target)}
 
+            approval_asked = asyncio.Event()
+            approval_granted = asyncio.Event()
             executor._tool_executor = _dispatch_with_approval
 
             async def _eval_policy(phase: str, data: dict[str, object]) -> PolicyVerdictPayload:
@@ -11022,11 +11027,44 @@ def test_real_pi_rpc_executor_post_search_write_through_approval_pipeline(
                 return PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
 
             executor._policy_evaluator = _eval_policy  # type: ignore[attr-defined]
+            collected: list[ExecutorEvent] = []
+
+            async def _consume() -> list[ExecutorEvent]:
+                async for ev in executor.run_turn(messages, tools, ""):
+                    collected.append(ev)
+                return collected
+
             try:
                 messages = [
                     {"role": "user", "content": "Write out.txt", "session_id": "conv_rpc_live"}
                 ]
-                return [ev async for ev in executor.run_turn(messages, tools, "")]
+                consumer = asyncio.create_task(_consume())
+                try:
+                    await asyncio.wait_for(approval_asked.wait(), timeout=30.0)
+                    for _ in range(50):
+                        if any(
+                            isinstance(ev, ToolCallRequest) and ev.name == "sys_os_write"
+                            for ev in collected
+                        ):
+                            break
+                        await asyncio.sleep(0.02)
+                    assert any(
+                        isinstance(ev, ToolCallRequest) and ev.name == "sys_os_write"
+                        for ev in collected
+                    )
+                    assert not (workspace / "out.txt").exists()
+                    assert not any(
+                        isinstance(ev, ToolCallComplete) and ev.name == "sys_os_write"
+                        for ev in collected
+                    )
+                    approval_granted.set()
+                    return await asyncio.wait_for(consumer, timeout=30.0)
+                finally:
+                    if not consumer.done():
+                        approval_granted.set()
+                        consumer.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await consumer
             finally:
                 await executor.close()
 
@@ -11049,3 +11087,374 @@ def test_real_pi_rpc_executor_post_search_write_through_approval_pipeline(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize(
+    "bad_arg",
+    [
+        ["--tools=read"],
+        ["-t=read"],
+        ["--exclude-tools=bash"],
+        ["-xt=bash"],
+        ["--extension=custom.js"],
+        ["-e=custom.js"],
+        ["--tools", "read"],
+    ],
+)
+def test_pi_executor_inline_and_repeated_args_fall_back_to_eager(
+    monkeypatch: pytest.MonkeyPatch, bad_arg: list[str]
+) -> None:
+    """H2/M1: inline `=` flags or repeated `--tools` stay on legacy eager path."""
+    monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: "/opt/bin/pi")
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: (1, 7, 0)
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_supports_tool_search",
+        lambda *_args, **_kwargs: True,
+    )
+    executor = PiExecutor()
+    executor._extra_args.extend(bad_arg)
+    tools = [
+        {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+    ]
+    config = executor._build_env_and_dir(tools, 9999, "tok-test", None)
+    try:
+        ext_js = (Path(config.tmp_dir) / "omnigent_tools.js").read_text(encoding="utf-8")
+        assert ext_js == _generate_extension_js(9999, tools, "tok-test", deferred_exposure=False)
+        assert "builtin:tool-search" not in config.extra_args
+        assert "tool_search" not in config.extra_args[-1]
+    finally:
+        shutil.rmtree(config.tmp_dir, ignore_errors=True)
+
+
+def test_pi_executor_sandbox_probe_uses_sandbox_scratch_and_caches_per_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H1/cache: sandboxed probe writes under sandbox scratch; cache keys by path/mtime/ver."""
+    import omnigent.inner.pi_executor as pi_exec_mod
+    from omnigent.inner.pi_executor import SandboxedPiCli
+
+    fake_pi = tmp_path / "pi-bin"
+    fake_pi.write_text("v1", encoding="utf-8")
+    scratch = tmp_path / "sandbox-scratch"
+    seen_scratch: list[object] = []
+    probe_calls = 0
+
+    def fake_probe(*_args: object, **kwargs: object) -> tuple[bool, bool]:
+        nonlocal probe_calls
+        probe_calls += 1
+        seen_scratch.append(kwargs.get("scratch_dir"))
+        return True, True
+
+    ver_holder = [(1, 7, 0)]
+    monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: str(fake_pi))
+    monkeypatch.setattr(
+        "omnigent.inner.pi_executor._try_sandbox_pi",
+        lambda pi_path, *_a, **_kw: SandboxedPiCli(
+            launch_path=pi_path, sandboxed=True, launcher_args=(), scratch_dir=scratch
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version",
+        lambda *_args, **_kwargs: ver_holder[0],
+    )
+    monkeypatch.setattr("omnigent.harnesses.pi_native.main._probe_tool_search_result", fake_probe)
+
+    tools = [
+        {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+    ]
+
+    ex1 = PiExecutor()
+    cfg1 = ex1._build_env_and_dir(tools, 9999, "tok-1", None)
+    shutil.rmtree(cfg1.tmp_dir, ignore_errors=True)
+    assert seen_scratch == [scratch]
+    assert probe_calls == 1
+
+    # Second executor sharing resolved path + mtime + version reuses cached result.
+    ex2 = PiExecutor()
+    cfg2 = ex2._build_env_and_dir(tools, 9999, "tok-2", None)
+    shutil.rmtree(cfg2.tmp_dir, ignore_errors=True)
+    assert probe_calls == 1
+
+    # Changing version invalidates cache entry.
+    ver_holder[0] = (1, 8, 0)
+    ex3 = PiExecutor()
+    cfg3 = ex3._build_env_and_dir(tools, 9999, "tok-3", None)
+    shutil.rmtree(cfg3.tmp_dir, ignore_errors=True)
+    assert probe_calls == 2
+
+    # Updating binary mtime invalidates cache entry.
+    st = fake_pi.stat()
+    os.utime(fake_pi, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    ex4 = PiExecutor()
+    cfg4 = ex4._build_env_and_dir(tools, 9999, "tok-4", None)
+    shutil.rmtree(cfg4.tmp_dir, ignore_errors=True)
+    assert probe_calls == 3
+
+    pi_exec_mod._TOOL_SEARCH_SUPPORT_CACHE.clear()
+
+
+def test_pi_executor_ensure_rpc_probes_off_event_loop_within_startup_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Async RPC probe yields to the event loop and honors COLD_START_TIMEOUT_S."""
+    monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: "/opt/bin/pi")
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: (1, 7, 0)
+    )
+    main_thread = threading.current_thread()
+    probe_threads: list[threading.Thread] = []
+    heartbeat_ticks = 0
+
+    def slow_probe(*_args: object, **_kwargs: object) -> bool:
+        probe_threads.append(threading.current_thread())
+        time.sleep(0.15)
+        return True
+
+    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_supports_tool_search", slow_probe)
+    executor = PiExecutor(cwd=str(tmp_path))
+    tools = [
+        {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+    ]
+
+    async def _exercise_nonblocking() -> None:
+        nonlocal heartbeat_ticks
+        stop_ticker = asyncio.Event()
+
+        async def _ticker() -> None:
+            nonlocal heartbeat_ticks
+            while not stop_ticker.is_set():
+                heartbeat_ticks += 1
+                await asyncio.sleep(0.01)
+
+        started_rpc = MagicMock()
+        started_rpc.process = SimpleNamespace(returncode=None)
+        started_rpc.start = AsyncMock(return_value=None)
+        started_rpc.close = AsyncMock(return_value=None)
+        with (
+            patch("omnigent.inner.pi_executor._PiRpcSession", return_value=started_rpc),
+            patch.object(executor, "_ensure_tool_server", AsyncMock(return_value=9999)),
+        ):
+            executor._tool_server = SimpleNamespace(  # type: ignore[assignment]
+                token="tok",
+                issue_pi_usage_token=lambda _sid: "utok",
+                revoke_pi_usage_token=lambda *_a, **_kw: None,
+            )
+            tick_task = asyncio.create_task(_ticker())
+            try:
+                await executor._ensure_rpc("sess-async", "sys", None, tools)
+            finally:
+                stop_ticker.set()
+                await tick_task
+
+    asyncio.run(_exercise_nonblocking())
+    assert probe_threads and probe_threads[0] is not main_thread
+    assert heartbeat_ticks >= 3
+    assert executor._builtin_tool_search_available is True
+
+    # Budget overrun aborts inside COLD_START_TIMEOUT_S without waiting for full sleep.
+    def hanging_probe(*_args: object, **_kwargs: object) -> bool:
+        time.sleep(2.0)
+        return True
+
+    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_supports_tool_search", hanging_probe)
+    monkeypatch.setattr("omnigent.inner.pi_executor.COLD_START_TIMEOUT_S", 0.08)
+    budget_executor = PiExecutor(cwd=str(tmp_path))
+
+    async def _exercise_budget() -> None:
+        with patch.object(budget_executor, "_ensure_tool_server", AsyncMock(return_value=9999)):
+            budget_executor._tool_server = SimpleNamespace(  # type: ignore[assignment]
+                token="tok",
+                issue_pi_usage_token=lambda _sid: "utok",
+                revoke_pi_usage_token=lambda *_a, **_kw: None,
+            )
+            await budget_executor._ensure_rpc("sess-budget", "sys", None, tools)
+
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(_exercise_budget())
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_pi_executor_plan_redaction_and_extension_order_proven_edge_cases(tmp_path: Path) -> None:
+    """H4 format + M1: RPC extension preserves multi-block/details and rejects -e=."""
+    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    write_host_permission_state(
+        bridge / "permission_state.json",
+        HostPermissionState("sess-fmt", "host", str(tmp_path), "plan", 1, "ready"),
+    )
+    tools = [
+        {"name": "ask_user_async", "description": "Ask", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Load metrics", "parameters": {"type": "object"}},
+        {"name": "sys_os_write", "description": "Write file", "parameters": {"type": "object"}},
+    ]
+    ext_path = tmp_path / "omnigent_tools.js"
+    ext_path.write_text(
+        _generate_extension_js(
+            9999,
+            tools,
+            "tok",
+            permission_bridge_dir=bridge,
+            session_id="sess-fmt",
+            deferred_exposure=True,
+        ),
+        encoding="utf-8",
+    )
+    runner = tmp_path / "verify_rpc_fmt.js"
+    runner.write_text(
+        textwrap.dedent(
+            """
+            const assert = require("node:assert/strict");
+            const path = require("node:path");
+            const extPath = process.argv[2];
+            global.setInterval = () => ({ unref() {} });
+
+            // 1. Multi-block content and extra details fields survive redaction.
+            process.env.OMNIGENT_PI_PERMISSION_INLINE = extPath;
+            const handlers = {};
+            let active = ["read", "tool_search", "sys_host_load", "sys_os_write"];
+            const pi = {
+              registerTool() {},
+              on(event, fn) { (handlers[event] = handlers[event] || []).push(fn); },
+              getAllTools() { return []; },
+              getActiveTools() { return active; },
+              setActiveTools(next) { active = next; },
+            };
+            require(extPath)(pi);
+            let res = null;
+            for (const fn of handlers.tool_result || []) {
+              const out = fn({
+                toolName: "tool_search",
+                content: [
+                  { type: "text", text: "Intro note", role: "meta" },
+                  {
+                    type: "text",
+                    text:
+                      "Loaded 2 tools. They are available from your next call:\\n" +
+                      "- sys_host_load: Load metrics\\n" +
+                      "- sys_os_write: Write file",
+                    customFlag: true,
+                  },
+                  { type: "image", data: "img==", mimeType: "image/png" },
+                ],
+                details: { loaded: ["sys_host_load", "sys_os_write"], query: "x", rank: 7 },
+              });
+              if (out) res = out;
+            }
+            assert.ok(res);
+            assert.equal(res.content.length, 3);
+            assert.equal(res.content[0].text, "Intro note");
+            assert.equal(res.content[0].role, "meta");
+            assert.equal(res.content[1].customFlag, true);
+            assert.equal(
+              res.content[1].text,
+              "Loaded 1 tool. They are available from your next call:\\n" +
+                "- sys_host_load: Load metrics",
+            );
+            assert.deepEqual(
+              res.content[2],
+              { type: "image", data: "img==", mimeType: "image/png" },
+            );
+            assert.deepEqual(res.details, { loaded: ["sys_host_load"], query: "x", rank: 7 });
+
+            // 2. Inline -e= / --extension= fails permissionExtensionOrderProven.
+            delete process.env.OMNIGENT_PI_PERMISSION_INLINE;
+            process.argv = ["node", "pi", "--no-extensions", "-e", extPath, "-e=other.js"];
+            delete require.cache[require.resolve(extPath)];
+            const eqHandlers = {};
+            const fs = require("node:fs");
+            const eqPi = {
+              registerTool() {},
+              on(event, fn) { (eqHandlers[event] = eqHandlers[event] || []).push(fn); },
+              getAllTools() { return []; },
+              getActiveTools() { return ["read", "tool_search"]; },
+              setActiveTools() {},
+            };
+            require(extPath)(eqPi);
+            for (const fn of eqHandlers.session_start || []) {
+              fn({}, { sessionManager: { getSessionId: () => "pi-eq" } });
+            }
+            const instPath = path.join(
+              path.dirname(extPath),
+              "omnigent_tools.js.permission_installation.json",
+            );
+            assert.equal(fs.existsSync(instPath), false);
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node, str(runner), str(ext_path)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_pi_executor_clears_stale_tool_search_allowance_at_launch_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H3: permission launch clears prior allow_builtin_tool_search before probe."""
+    from omnigent.harnesses.pi_native.bridge import (
+        pi_builtin_tool_search_expected,
+        prepare_permission_installation,
+    )
+    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
+
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    prior_ext = tmp_path / "prior_ext.js"
+    prior_ext.write_text("// prior\n", encoding="utf-8")
+    prepare_permission_installation(
+        bridge,
+        session_id="sess-clr",
+        harness="pi",
+        extension=prior_ext,
+        allow_builtin_tool_search=True,
+    )
+    assert pi_builtin_tool_search_expected(bridge, session_id="sess-clr", harness="pi") is True
+    write_host_permission_state(
+        bridge / "permission_state.json",
+        HostPermissionState("sess-clr", "host", str(tmp_path), "plan", 1, "blocked"),
+    )
+
+    monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: "/opt/bin/pi")
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: (1, 7, 0)
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.pi_executor.bridge_dir_for_session_id", lambda _sid: bridge
+    )
+    monkeypatch.setattr("omnigent.inner.pi_executor.prepare_bridge_dir", lambda _sid: bridge)
+
+    def _fail_probe(*_args: object, **_kwargs: object) -> bool:
+        # Must already be cleared before probe runs.
+        assert pi_builtin_tool_search_expected(bridge) is False
+        raise RuntimeError("probe aborted")
+
+    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_supports_tool_search", _fail_probe)
+    executor = PiExecutor(cwd=str(tmp_path), permission_controlled=True)
+    tools = [
+        {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+    ]
+
+    async def _run_abort() -> None:
+        with patch.object(executor, "_ensure_tool_server", AsyncMock(return_value=9999)):
+            executor._tool_server = SimpleNamespace(  # type: ignore[assignment]
+                token="tok",
+                issue_pi_usage_token=lambda _sid: "utok",
+                revoke_pi_usage_token=lambda *_a, **_kw: None,
+            )
+            await executor._ensure_rpc("sess-clr", "sys", None, tools)
+
+    with pytest.raises(RuntimeError, match="probe aborted"):
+        asyncio.run(_run_abort())
+    assert pi_builtin_tool_search_expected(bridge) is False

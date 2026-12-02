@@ -85,6 +85,14 @@ class PermissionTierRuntime:
 
     def _clear_session_authority(self, session_id: str) -> None:
         """Drop installed tier state when a session leaves managed permissions."""
+        bridge_path = self._paths.get(session_id)
+        harness = self._harnesses.get(session_id)
+        if bridge_path is not None and harness in ("pi", "pi-native"):
+            from omnigent.harnesses.pi_native.bridge import (
+                clear_pi_builtin_tool_search_allowance,
+            )
+
+            clear_pi_builtin_tool_search_allowance(bridge_path.parent)
         self.pi_scopes.invalidate(session_id)
         self._states.pop(session_id, None)
         self._paths.pop(session_id, None)
@@ -128,6 +136,13 @@ class PermissionTierRuntime:
         if not permission_tier_active(harness, envelope.snapshot.labels if envelope else {}):
             if envelope is not None:
                 self._clear_session_authority(envelope.session_id)
+                if harness in ("pi", "pi-native"):
+                    from omnigent.harnesses.pi_native.bridge import (
+                        clear_pi_builtin_tool_search_allowance,
+                    )
+
+                    path = self.state_path(envelope.session_id, harness, envelope.snapshot.labels)
+                    clear_pi_builtin_tool_search_allowance(path.parent)
             return False
         if envelope is None:
             return False
@@ -143,6 +158,12 @@ class PermissionTierRuntime:
         if confirmed.status == "switching" and envelope.session_id in self._states:
             return False
         path = self.state_path(envelope.session_id, harness, snapshot.labels)
+        if harness in ("pi", "pi-native"):
+            from omnigent.harnesses.pi_native.bridge import (
+                clear_pi_builtin_tool_search_allowance,
+            )
+
+            clear_pi_builtin_tool_search_allowance(path.parent)
         ready = HostPermissionState(
             session_id=envelope.session_id,
             host_id=host_id,
@@ -715,7 +736,27 @@ class PermissionTierRuntime:
 
             bridge_path = self._paths.get(session_id)
             if bridge_path is not None:
-                allow_builtin_tool_search = pi_builtin_tool_search_expected(bridge_path.parent)
+                expected_installation_id: str | None = None
+                if self.pi_scope_protocol_active(session_id):
+                    try:
+                        parent_scope = self.pi_scopes.parent_scope(session_id)
+                    except ValueError:
+                        parent_scope = None
+                    if parent_scope is None:
+                        bridge_path = None
+                    else:
+                        raw_ts_id = parent_scope.expected.get("tool_search_installation_id")
+                        if not isinstance(raw_ts_id, str) or not raw_ts_id:
+                            bridge_path = None
+                        else:
+                            expected_installation_id = raw_ts_id
+                if bridge_path is not None:
+                    allow_builtin_tool_search = pi_builtin_tool_search_expected(
+                        bridge_path.parent,
+                        session_id=session_id,
+                        harness=harness,
+                        installation_id=expected_installation_id,
+                    )
         return evaluate_host_tool(
             state,
             name,

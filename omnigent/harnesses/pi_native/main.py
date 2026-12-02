@@ -218,6 +218,7 @@ def pi_version(
     *leading_args: str,
     env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
+    scratch_dir: str | Path | None = None,
 ) -> tuple[int, int, int] | None:
     """Return the Pi CLI version as ``(major, minor, patch)``, or ``None``.
 
@@ -230,6 +231,7 @@ def pi_version(
     :param leading_args: Arguments required by the launcher before the version flag.
     :param env: Explicit subprocess environment; defaults to inheritance.
     :param cwd: Working directory for the version probe.
+    :param scratch_dir: Optional sandbox-visible parent directory for probe scratch.
     :returns: Parsed version tuple, e.g. ``(0, 79, 10)``, or ``None``.
     """
     import re
@@ -239,8 +241,13 @@ def pi_version(
 
     try:
         cmd_argv, shim_env = _resolve_pi_probe_command(executable)
+        probe_parent: str | None = None
+        if scratch_dir is not None:
+            scratch_path = Path(scratch_dir)
+            scratch_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            probe_parent = str(scratch_path)
         # The parent owns scratch cleanup even if the sandbox launcher is killed.
-        with TemporaryDirectory(prefix="omnigent-pi-probe-") as probe_tmpdir:
+        with TemporaryDirectory(prefix="omnigent-pi-probe-", dir=probe_parent) as probe_tmpdir:
             probe_env = {**(os.environ if env is None else env), "TMPDIR": probe_tmpdir}
             result = run_isolated(
                 [*cmd_argv, *leading_args, "--version"],
@@ -275,22 +282,33 @@ def pi_version(
     )
 
 
-def pi_supports_tool_search(
+def _probe_tool_search_result(
     executable: str,
     *leading_args: str,
     env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
-) -> bool:
-    """Verify live that *executable* loads ``builtin:tool-search`` and ``tool_search``."""
+    scratch_dir: str | Path | None = None,
+    timeout: float = 10.0,
+) -> tuple[bool, bool]:
+    """Run the live ``builtin:tool-search`` probe and report ``(available, cacheable)``."""
+    import subprocess
+
     from omnigent._windows_launcher import merge_shim_env
     from omnigent.inner._proc import run_isolated
+
+    if timeout <= 0:
+        return False, False
 
     probe_source = (
         "module.exports = function (pi) {\n"
         '  pi.on("session_start", () => {\n'
-        "    const available =\n"
+        "    const allHas =\n"
         '      typeof pi.getAllTools === "function" &&\n'
         '      pi.getAllTools().some((tool) => tool && tool.name === "tool_search");\n'
+        "    const activeHas =\n"
+        '      typeof pi.getActiveTools === "function" &&\n'
+        '      pi.getActiveTools().includes("tool_search");\n'
+        "    const available = allHas && activeHas;\n"
         "    process.stdout.write(\n"
         '      JSON.stringify({ type: "omnigent_tool_search_probe", available }) + "\\n",\n'
         "    );\n"
@@ -299,7 +317,12 @@ def pi_supports_tool_search(
     )
     try:
         cmd_argv, shim_env = _resolve_pi_probe_command(executable)
-        with TemporaryDirectory(prefix="omnigent-pi-probe-") as probe_tmpdir:
+        probe_parent: str | None = None
+        if scratch_dir is not None:
+            scratch_path = Path(scratch_dir)
+            scratch_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            probe_parent = str(scratch_path)
+        with TemporaryDirectory(prefix="omnigent-pi-probe-", dir=probe_parent) as probe_tmpdir:
             probe_ext = Path(probe_tmpdir) / "probe_tool_search.js"
             probe_ext.write_text(probe_source, encoding="utf-8")
             probe_stdin = Path(probe_tmpdir) / "probe_stdin.jsonl"
@@ -328,6 +351,8 @@ def pi_supports_tool_search(
                         "builtin:tool-search",
                         "-e",
                         str(probe_ext),
+                        "--tools",
+                        "+tool_search",
                         "--agent-dir",
                         probe_tmpdir,
                     ],
@@ -336,17 +361,27 @@ def pi_supports_tool_search(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=10.0,
+                    timeout=timeout,
                     env=merge_shim_env(probe_env, shim_env),
                     cwd=cwd,
                 )
+    except subprocess.TimeoutExpired:
+        return False, False
     except Exception:  # noqa: BLE001
-        return False
+        return False, False
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    permanent_markers = (
+        "Unknown built-in extension",
+        "Failed to load extension",
+        "Unknown option",
+    )
     if result.returncode != 0:
-        return False
+        return False, any(marker in combined for marker in permanent_markers)
+    if any(marker in combined for marker in permanent_markers):
+        return False, True
     # Pi's RPC mode redirects extension console/stdout writes to stderr during
     # startup so non-protocol lines don't corrupt the RPC JSONL stream.
-    for line in (result.stdout + "\n" + result.stderr).splitlines():
+    for line in combined.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -357,10 +392,30 @@ def pi_supports_tool_search(
         if (
             isinstance(payload, dict)
             and payload.get("type") == "omnigent_tool_search_probe"
-            and payload.get("available") is True
+            and isinstance(payload.get("available"), bool)
         ):
-            return True
-    return False
+            return payload["available"] is True, True
+    return False, False
+
+
+def pi_supports_tool_search(
+    executable: str,
+    *leading_args: str,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+    scratch_dir: str | Path | None = None,
+    timeout: float = 10.0,
+) -> bool:
+    """Verify live that *executable* loads and activates ``builtin:tool-search``."""
+    available, _cacheable = _probe_tool_search_result(
+        executable,
+        *leading_args,
+        env=env,
+        cwd=cwd,
+        scratch_dir=scratch_dir,
+        timeout=timeout,
+    )
+    return available
 
 
 def pi_supports_approve(executable: str) -> bool:
