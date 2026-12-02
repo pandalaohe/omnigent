@@ -695,6 +695,38 @@ def test_usage_baseline_survives_native_restart(baseline_source: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_pi_usage_keeps_startup_context_separate_and_qualifies_the_actual_model() -> None:
+    script = (
+        _usage_test_preamble()
+        + r"""
+(async () => {
+  ctx.model = { provider: "gateway", id: "custom-model" };
+  ctx.getContextUsage = () => ({ tokens: 0, contextWindow: 128000 });
+  await handlers.session_start({}, ctx);
+  const startup = usageEvents().at(-1).data;
+  assert.equal(startup.context_window, 128000);
+  assert.equal(startup.context_model, "gateway/custom-model");
+  assert.ok(!("cumulative_cost_usd" in startup));
+  assert.ok(!("cumulative_input_tokens" in startup));
+
+  // A trailing event describes the provider that answered, even if the active model changed.
+  ctx.model = { provider: "other-provider", id: "custom-model" };
+  await handlers.message_end({ message: {
+    role: "assistant", model: "custom-model", provider: "gateway", timestamp: 1000,
+    usage: { input: 100, output: 20, cacheRead: 30, cost: { total: 0 } },
+  }}, ctx);
+  const usage = usageEvents().at(-1).data;
+  assert.equal(usage.model, "gateway/custom-model");
+  assert.equal(usage.cumulative_input_tokens, 130);
+  assert.equal(usage.cost_complete, false);
+  assert.ok(!("cumulative_cost_usd" in usage));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("cost", [None, 0, -1, "0.5", True])
 @pytest.mark.parametrize("baseline_source", ["local", "server"])
 @pytest.mark.parametrize("priced_first", [False, True])

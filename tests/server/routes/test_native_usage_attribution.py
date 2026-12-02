@@ -43,6 +43,50 @@ def _usage(store: SqlAlchemyConversationStore, conv_id: str) -> dict:
     return dict(conv.session_usage)
 
 
+@pytest.mark.parametrize("price", [None, 0.0, 0.01])
+def test_pi_usage_repairs_legacy_zero_and_empty_qualified_bucket(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, price: float | None
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda *args, **kwargs: None if price is None else ModelPricing(price, 0),
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Pi", agent_id=_AGENT_ID, harness_override="pi-native")
+    model = "gateway/custom-model"
+    startup = {
+        "cost_complete": True,
+        "cumulative_cost_usd": 0,
+        "cumulative_input_tokens": 0,
+        "model": model,
+    }
+    assert _persist_native_cumulative_usage(conv.id, startup, store) is None
+    assert not _usage(store, conv.id)
+
+    store.set_session_usage(
+        conv.id,
+        {
+            "input_tokens": 105,
+            "total_cost_usd": 0.0,
+            "by_model": {
+                model: {"input_tokens": 0, "total_cost_usd": 0.0},
+                "custom-model": {"input_tokens": 100, "total_cost_usd": 0.0},
+                "other-provider/different-model": {"input_tokens": 5},
+            },
+        },
+    )
+    report = {**startup, "cumulative_input_tokens": 205}
+    expected_cost = None if price is None else 100 * price
+    _persist_native_cumulative_usage(conv.id, report, store)
+    _persist_native_cumulative_usage(conv.id, report, store)
+    usage = _usage(store, conv.id)
+    assert usage.get("total_cost_usd") == expected_cost
+    assert usage["native_cost_complete"] is False
+    assert set(usage["by_model"]) == {model, "other-provider/different-model"}
+    assert usage["by_model"][model]["input_tokens"] == 200
+    assert usage["by_model"][model].get("total_cost_usd") == expected_cost
+
+
 @pytest.mark.parametrize("coverage", [{"cost_complete": False}, {}])
 @pytest.mark.parametrize("catalog_price", [None, 0.01])
 def test_pi_incomplete_cost_does_not_become_a_resume_baseline(
