@@ -465,6 +465,89 @@ def config_str_list(value: Any) -> list[str]:
     return [str(item).strip() for item in items if str(item).strip()]
 
 
+SHARED_FOLDERS_ENV = "OMNIGENT_SHARED_FOLDERS"
+
+
+def _parse_shared_folder_entries(
+    config: Mapping[str, Any] | None,
+    *,
+    env: Mapping[str, str],
+) -> list[str]:
+    """Extract raw path strings from ``shared_folders`` config or its env fallback."""
+    if config is not None and "shared_folders" in config and config["shared_folders"] is not None:
+        raw = config["shared_folders"]
+        if isinstance(raw, str):
+            return [line.strip() for line in raw.splitlines() if line.strip()]
+        if isinstance(raw, (list, tuple)):
+            entries: list[str] = []
+            for item in raw:
+                if not isinstance(item, str):
+                    raise ValueError(
+                        f"shared_folders entries must be strings, got {type(item).__name__}"
+                    )
+                stripped = item.strip()
+                if stripped:
+                    entries.append(stripped)
+            return entries
+        raise ValueError("shared_folders must be a list of paths or a newline-separated string")
+
+    env_value = env.get(SHARED_FOLDERS_ENV)
+    if not env_value:
+        return []
+    parsed: list[str] = []
+    for line in env_value.splitlines():
+        for part in line.split(os.pathsep):
+            stripped = part.strip()
+            if stripped:
+                parsed.append(stripped)
+    return parsed
+
+
+def resolve_shared_folders(
+    config: Mapping[str, Any] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, ...]:
+    """Validate and canonicalize configured ``shared_folders`` roots at startup.
+
+    Reads ``shared_folders`` from *config* (one path per line or a YAML list),
+    falling back to ``OMNIGENT_SHARED_FOLDERS`` (``os.pathsep`` or newline
+    delimited) when the key is unset. Canonicalizes each path via
+    ``os.path.realpath`` and refuses duplicate or overlapping (mutually
+    containing) roots.
+
+    :param config: Resolved server configuration mapping.
+    :param env: Optional environment mapping (defaults to ``os.environ``).
+    :returns: Canonicalized root paths in configuration order.
+    :raises ValueError: When a root is invalid, non-directory, duplicated, or
+        overlaps another configured root.
+    """
+    raw_entries = _parse_shared_folder_entries(config, env=os.environ if env is None else env)
+    accepted: list[tuple[str, Path]] = []
+    for entry in raw_entries:
+        if "\x00" in entry:
+            raise ValueError("shared_folders root cannot contain NUL bytes")
+        expanded = os.path.expanduser(entry)
+        if not os.path.isabs(expanded):
+            raise ValueError(f"shared_folders root must be an absolute path: {entry!r}")
+        if os.path.lexists(expanded) and not os.path.isdir(expanded):
+            raise ValueError(f"shared_folders root is not a directory: {entry!r}")
+        canonical = Path(os.path.realpath(expanded))
+        if canonical.exists() and not canonical.is_dir():
+            raise ValueError(f"shared_folders root is not a directory: {entry!r}")
+        for prev_raw, prev_canonical in accepted:
+            if canonical == prev_canonical:
+                raise ValueError(
+                    f"Duplicate shared_folders root {entry!r} (resolves to {canonical})"
+                )
+            if canonical.is_relative_to(prev_canonical) or prev_canonical.is_relative_to(
+                canonical
+            ):
+                raise ValueError(f"Overlapping shared_folders roots: {prev_raw!r} and {entry!r}")
+        accepted.append((entry, canonical))
+    return tuple(canonical for _, canonical in accepted)
+
+
 def automation_trigger_poll_minutes(config: Mapping[str, Any]) -> int:
     """Read the polling interval for new trigger templates, in whole minutes."""
     value = config.get("automation_trigger_poll_minutes", 10)

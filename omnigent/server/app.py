@@ -3846,6 +3846,11 @@ def create_app(
     from omnigent.server.admin_list import load_admin_list, promote_if_listed
 
     admin_list = load_admin_list(extra=frozenset(admins or ()))
+    from omnigent.server.server_config import resolve_shared_folders
+    from omnigent.server.shared_folders import SharedFoldersService
+
+    shared_folders_service = SharedFoldersService(resolve_shared_folders(resolved_server_config))
+    app.state.shared_folders = shared_folders_service
     # Session-sharing policy, normalized to a per-request callable, plus a
     # ``sharing_mode_writable`` flag gating the admin ``PUT /v1/sharing``
     # endpoint.
@@ -6121,6 +6126,22 @@ def create_app(
         prefix="/v1",
         tags=["sharing"],
     )
+    if shared_folders_service.is_configured:
+        from omnigent.server.routes.server_folders import create_server_folders_router
+
+        app.include_router(
+            create_server_folders_router(
+                shared_folders_service,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                admin_list=admin_list,
+                conversation_store=conversation_store,
+                file_store=file_store,
+                artifact_store=artifact_store,
+            ),
+            prefix="/v1",
+            tags=["server_folders"],
+        )
     # First-class projects (owner-private session containers). Mounted only
     # when a project store is wired; the endpoints self-scope to the caller.
     if project_store is not None:
