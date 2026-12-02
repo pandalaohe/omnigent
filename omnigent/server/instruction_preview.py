@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_acp_harness
 from omnigent.harness_aliases import canonicalize_harness, native_terminal_name
 from omnigent.runtime.instruction_layers import (
     compose_role,
@@ -17,6 +18,7 @@ from omnigent.runtime.prompt import (
     InstructionPart,
     instruction_parts,
     native_startup_instruction_parts,
+    opencode_startup_tool_schemas,
     session_instruction_parts,
 )
 from omnigent.spec import AgentSpec
@@ -78,6 +80,7 @@ def preview_instructions(
     standing_approval_line: str = "",
     session_prompt: str = "",
     browser_tools_advertised: bool | None = None,
+    panel_tools_advertised: bool | None = None,
 ) -> dict[str, Any]:
     """Render known delivery bytes and label every visible revision."""
     candidates = _route_layers(revisions, host_id, agent_key)
@@ -138,6 +141,7 @@ def preview_instructions(
     canonical = canonicalize_harness(harness)
     native = terminal is not None and terminal != "opencode"
     browser_unresolved = False
+    panel_unresolved = False
     if native:
         delivered = native_startup_instruction_parts(
             spec,
@@ -145,17 +149,71 @@ def preview_instructions(
             has_parent=has_parent and terminal in {"claude", "codex", "pi", "antigravity"},
             peer_messaging_enabled=peer,
             browser_tools_advertised=browser_tools_advertised,
+            panel_tools_advertised=panel_tools_advertised,
         )
     else:
         # SDK/OpenCode/ACP receives one runner-folded session block. The builder
         # strips only its outer whitespace; never strip each user layer.
         folded = "\n\n".join(p.text for p in session if p.text is not None)
-        preview_tools = (
-            [{"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}]
-            if browser_tools_advertised is True
-            else []
-        )
-        browser_unresolved = browser_tools_advertised is None and bool(spec.tool_groups.browser)
+        preview_tools: list[dict[str, Any]] = []
+        if terminal == "opencode":
+            if browser_tools_advertised is None and panel_tools_advertised is None:
+                preview_tools = opencode_startup_tool_schemas(spec)
+            else:
+                if panel_tools_advertised is not False:
+                    preview_tools.append(
+                        {
+                            "type": "function",
+                            "function": {"name": "open_in_panel", "parameters": {}},
+                        }
+                    )
+                if (
+                    spec.tool_groups.browser
+                    if browser_tools_advertised is None
+                    else browser_tools_advertised
+                ):
+                    preview_tools.append(
+                        {
+                            "type": "function",
+                            "function": {"name": "browser_navigate", "parameters": {}},
+                        }
+                    )
+        elif is_acp_harness(canonical):
+            acp_row = ACP_CLI_HARNESSES.get(canonical or "")
+            relay_disabled = acp_row is not None and not acp_row.omnigent_mcp
+            if not relay_disabled:
+                if panel_tools_advertised is True:
+                    preview_tools.append(
+                        {
+                            "type": "function",
+                            "function": {"name": "open_in_panel", "parameters": {}},
+                        }
+                    )
+                elif panel_tools_advertised is None:
+                    panel_unresolved = True
+                if browser_tools_advertised is True:
+                    preview_tools.append(
+                        {
+                            "type": "function",
+                            "function": {"name": "browser_navigate", "parameters": {}},
+                        }
+                    )
+                elif browser_tools_advertised is None and spec.tool_groups.browser:
+                    browser_unresolved = True
+        else:
+            if panel_tools_advertised is not False:
+                preview_tools.append(
+                    {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}}
+                )
+            if browser_tools_advertised is True:
+                preview_tools.append(
+                    {
+                        "type": "function",
+                        "function": {"name": "browser_navigate", "parameters": {}},
+                    }
+                )
+            elif browser_tools_advertised is None and spec.tool_groups.browser:
+                browser_unresolved = True
         delivered = instruction_parts(
             spec,
             None,
@@ -200,13 +258,13 @@ def preview_instructions(
                         sent[-1]["chars"] = len(sent[-1]["text"])
             parts.extend(expanded)
         else:
-            if (
-                browser_unresolved
-                and part.kind == "framework"
-                and part.text == WORKSPACE_IMAGE_INSTRUCTION
-            ):
-                parts.append(_framework_part(InstructionPart("browser_guidance", None)))
-                browser_unresolved = False
+            if part.kind == "framework" and part.text == WORKSPACE_IMAGE_INSTRUCTION:
+                if browser_unresolved:
+                    parts.append(_framework_part(InstructionPart("browser_guidance", None)))
+                    browser_unresolved = False
+                if panel_unresolved:
+                    parts.append(_framework_part(InstructionPart("panel_guidance", None)))
+                    panel_unresolved = False
             parts.append(_framework_part(part))
     if not inserted_turn_placeholders:
         parts.extend(turn_placeholders)

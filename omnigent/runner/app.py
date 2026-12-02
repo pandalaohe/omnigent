@@ -283,6 +283,7 @@ from omnigent.runtime.prompt import (
     append_framework_instructions,
     build_instructions,
     build_instructions_nullable,
+    opencode_startup_tool_schemas,
     raw_author_instructions,
     session_instruction_parts,
 )
@@ -5628,7 +5629,6 @@ def create_runner_app(
             _session_sub_agent_names[session_id] = _sa_name
 
         terminal_ready: bool | None = None
-        _native_launch_succeeded = False
 
         _native_agent = native_coding_agent_for_harness(harness_name)
         if _native_agent is not None:
@@ -5886,7 +5886,6 @@ def create_runner_app(
                 build_context=_launch_build,
                 resolve_agent_spec=_launch_resolve_spec,
             )
-            _native_launch_succeeded = _launch_result is True
             # Only claude reported terminal_ready in the create-session response.
             if harness_name == "claude-native":
                 terminal_ready = _launch_result
@@ -6314,61 +6313,6 @@ def create_runner_app(
                 await startup_admission.opening_settled(
                     session_id, StartupAttemptRef.model_validate(raw_attempt), waiting_input=True
                 )
-        from omnigent.acp_cli_harnesses import is_acp_harness
-
-        _has_startup_global_instructions = bool(
-            init_context.envelope is not None
-            and init_context.envelope.snapshot.global_instructions
-            and _session_global_instructions.get(session_id)
-        )
-        if not _has_startup_global_instructions:
-            _global_instructions_delivered = False
-        elif _native_agent is not None:
-            _global_instructions_delivered = _native_launch_succeeded
-        elif spec is None:
-            _global_instructions_delivered = False
-        elif is_acp_harness(harness_name) or canonicalize_harness(harness_name) in {
-            "acp",
-            "goose",
-            "qwen",
-        }:
-            _raw_acp_inject = (spawn_env or {}).get(
-                "HARNESS_ACP_INJECT_SYSTEM_PROMPT",
-                os.environ.get("HARNESS_ACP_INJECT_SYSTEM_PROMPT"),
-            )
-            _acp_inject_disabled = (
-                _raw_acp_inject is not None
-                and _raw_acp_inject.strip().lower()
-                in {
-                    "0",
-                    "false",
-                    "no",
-                    "off",
-                }
-            )
-            if isinstance(spec.executor.config, dict):
-                if spec.executor.config.get("inject_system_prompt") is False:
-                    _acp_inject_disabled = True
-                _embedded_acp = spec.executor.config.get("acp_agent")
-                if (
-                    isinstance(_embedded_acp, dict)
-                    and _embedded_acp.get("inject_system_prompt") is False
-                ):
-                    _acp_inject_disabled = True
-            _global_instructions_delivered = not _acp_inject_disabled
-        else:
-            _init_caps = harness_capabilities().get(
-                canonicalize_harness(harness_name) or harness_name
-            )
-            _global_instructions_delivered = bool(
-                _init_caps is not None
-                and _init_caps.instruction_delivery
-                in {
-                    InstructionDelivery.AGENT_STARTUP_ADDITIVE,
-                    InstructionDelivery.COMPOSED_SESSION_SNAPSHOT,
-                    InstructionDelivery.COMPOSED_PER_TURN,
-                }
-            )
         return JSONResponse(
             status_code=201,
             content={
@@ -6389,7 +6333,6 @@ def create_runner_app(
                     else None
                 ),
                 "terminal_ready": terminal_ready,
-                "global_instructions_delivered": _global_instructions_delivered,
                 "optional_capabilities": {"repl_terminal": repl_terminal_health},
                 **(
                     {
@@ -11741,13 +11684,8 @@ def create_runner_app(
             _authored_bg = raw_author_instructions(cached_spec) is not None
             if harness_name in _GATED_COMPOSED_INSTRUCTION_HARNESSES:
                 _initial_tools = (
-                    [
-                        {
-                            "type": "function",
-                            "function": {"name": "browser_navigate", "parameters": {}},
-                        }
-                    ]
-                    if harness_name == "opencode-native" and cached_spec.tool_groups.browser
+                    opencode_startup_tool_schemas(cached_spec)
+                    if harness_name == "opencode-native"
                     else []
                 )
                 instructions = build_instructions_nullable(
@@ -12795,14 +12733,19 @@ def create_runner_app(
                     if _instr_spec_ds is not None:
                         _per_req_instr = cast(str | None, body.get("instructions"))
                         _authored_ds = raw_author_instructions(_instr_spec_ds) is not None
+                        _ds_tools = (
+                            opencode_startup_tool_schemas(_instr_spec_ds)
+                            if harness_name == "opencode-native"
+                            else []
+                            if is_native_harness(harness_name)
+                            else cast(list[_JsonObject], body.get("tools") or [])
+                        )
                         _ic_ds = InstructionComposition(
                             authored_present=_authored_ds,
                             composed=build_instructions_nullable(
                                 _instr_spec_ds,
                                 _per_req_instr,
-                                []
-                                if is_native_harness(harness_name)
-                                else cast(list[_JsonObject], body.get("tools") or []),
+                                _ds_tools,
                                 has_parent=_session_has_parent.get(conv_id, False),
                                 framework_instructions=_global_framework_instructions(
                                     _session_global_instructions.get(conv_id)
@@ -12820,9 +12763,7 @@ def create_runner_app(
                                 "instructions": build_instructions(
                                     _instr_spec_ds,
                                     _per_req_instr,
-                                    []
-                                    if is_native_harness(harness_name)
-                                    else cast(list[_JsonObject], body.get("tools") or []),
+                                    _ds_tools,
                                     has_parent=_session_has_parent.get(conv_id, False),
                                     framework_instructions=_global_framework_instructions(
                                         _session_global_instructions.get(conv_id)

@@ -19699,6 +19699,13 @@ async def _create_session_from_existing_agent_impl(
     except Exception:  # noqa: BLE001
         pass
 
+    if conv.parent_conversation_id is not None and body.initial_items:
+        for index, item in enumerate(body.initial_items):
+            if item.type == "message" and item.data.get("role", "user") == "user":
+                body.initial_items[index] = await asyncio.to_thread(
+                    request.app.state.standing_approval_service.first_message, conv, item
+                )
+                break
     choice_held = choice_admission is not None and choice_admission.choice.outcome == "hold"
     if (host_load_hold or choice_held) and body.initial_items:
         for index, item in enumerate(body.initial_items):
@@ -19712,15 +19719,6 @@ async def _create_session_from_existing_agent_impl(
             conversation=conv,
         )
         if runner_client is None:
-            if conv.parent_conversation_id is not None:
-                for index, item in enumerate(body.initial_items):
-                    if item.type == "message" and item.data.get("role", "user") == "user":
-                        body.initial_items[index] = await asyncio.to_thread(
-                            request.app.state.standing_approval_service.first_message,
-                            conv,
-                            item,
-                        )
-                        break
             # No runner bound — persist initial items as history-only
             # seed via the conversation store. No execution fires; the
             # caller is responsible for binding a runner and posting a
@@ -19740,14 +19738,13 @@ async def _create_session_from_existing_agent_impl(
             # terminal is built before the init envelope that carries the global
             # instructions, the worktree startup line, and the feature flags
             # reaches the runner.
-            initializer = getattr(request.app.state, "runner_session_initializer", None)
             try:
                 native_terminal_ready = await _ensure_runner_session_initialized(
                     conv.id,
                     conv,
                     runner_client,
                     conversation_store,
-                    initializer=initializer,
+                    initializer=getattr(request.app.state, "runner_session_initializer", None),
                     suppress_recovery_turn=True,
                 )
             except Exception:  # noqa: BLE001
@@ -19761,18 +19758,6 @@ async def _create_session_from_existing_agent_impl(
                     extra={"session_id": conv.id},
                 )
                 native_terminal_ready = False
-            if conv.parent_conversation_id is not None and not (
-                initializer is not None
-                and initializer.standing_approval_delivered(conv, runner_client)
-            ):
-                for index, item in enumerate(body.initial_items):
-                    if item.type == "message" and item.data.get("role", "user") == "user":
-                        body.initial_items[index] = await asyncio.to_thread(
-                            request.app.state.standing_approval_service.first_message,
-                            conv,
-                            item,
-                        )
-                        break
             await _ensure_runner_relay_ready(
                 conv.id,
                 conv.runner_id,

@@ -1078,3 +1078,23 @@ async def test_session_choice_read_returns_caller_effective_limits_on_demand(pre
     no_model_resp = (await env.client.get(URL, params={"session_id": no_model.id})).json()
     assert no_model_resp["effectiveLimits"]["status"] == "unavailable"
     assert no_model_resp["effectiveLimits"]["reason"] == "model_identity_unresolved"
+
+    # Shared-session reader (read/edit/manage, not owner) and non-members get no effectiveLimits.
+    shared_reader = "reader@example.test"
+    for level in (1, 2, 3):
+        env.app.state.permission_store.grant(shared_reader, caller.id, level)
+        shared_resp = await env.client.get(
+            URL,
+            params={"session_id": caller.id},
+            headers={"X-Test-User": shared_reader},
+        )
+        assert shared_resp.status_code == 200, shared_resp.text
+        assert "effectiveLimits" not in shared_resp.json()
+
+    stranger_resp = await env.client.get(
+        URL,
+        params={"session_id": caller.id},
+        headers={"X-Test-User": "stranger@example.test"},
+    )
+    assert stranger_resp.status_code == 200, stranger_resp.text
+    assert "effectiveLimits" not in stranger_resp.json()

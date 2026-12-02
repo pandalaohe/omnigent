@@ -499,14 +499,16 @@ def create_session_choice_router(
             permission_store = getattr(request.app.state, "permission_store", None)
             quota_service = getattr(request.app.state, "agent_quota_service", None)
             if conversation_store is not None and quota_service is not None:
-                from omnigent.server.auth import LEVEL_READ
-                from omnigent.server.routes._auth_helpers import require_access
+                from omnigent.server.routes._auth_helpers import is_session_owner
 
-                await require_access(
-                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
-                )
                 conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-                if conv is not None:
+                if conv is not None and await asyncio.to_thread(
+                    is_session_owner,
+                    user_id,
+                    conv,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                ):
                     effective = await asyncio.to_thread(
                         quota_service.session_choice_effective_limits, conv
                     )

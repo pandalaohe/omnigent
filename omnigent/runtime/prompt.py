@@ -126,8 +126,8 @@ WORKTREE_INSTRUCTION = (
     "{worktree}: make code changes, run git and tests there."
 )
 
-# Prefer the user-visible embedded browser; retain the file-review surface.
-EMBEDDED_BROWSER_PRIORITY_INSTRUCTION = (
+# Prefer the user-visible embedded browser when ``browser_*`` tools are advertised.
+EMBEDDED_BROWSER_ONLY_INSTRUCTION = (
     "Embedded browser: the browser_navigate / browser_snapshot / "
     "browser_click / browser_type / browser_screenshot tools drive the "
     "Omnigent app's embedded browser pane, which the user can watch "
@@ -137,8 +137,17 @@ EMBEDDED_BROWSER_PRIORITY_INSTRUCTION = (
     "or launching a separate browser) so the user sees the page as you "
     "work. Fall back to other web tooling only when the embedded browser "
     "is unavailable (its tools fail because no Omnigent app window is "
-    "attached) or for non-interactive bulk fetching. Show files the user "
-    "should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+    "attached) or for non-interactive bulk fetching."
+)
+
+# Direct user-readable files to the right panel when ``open_in_panel`` is advertised.
+PANEL_FILE_REVIEW_INSTRUCTION = (
+    "Show files the user should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+)
+
+# Combined text emitted when both ``browser_*`` and ``open_in_panel`` are advertised.
+EMBEDDED_BROWSER_PRIORITY_INSTRUCTION = (
+    f"{EMBEDDED_BROWSER_ONLY_INSTRUCTION} {PANEL_FILE_REVIEW_INSTRUCTION}"
 )
 
 WORKSPACE_IMAGE_INSTRUCTION = (
@@ -149,19 +158,43 @@ WORKSPACE_IMAGE_INSTRUCTION = (
 )
 
 
+def _tool_schema_name(schema: dict[str, Any]) -> str | None:
+    function = schema.get("function")
+    name = function.get("name") if isinstance(function, dict) else None
+    if name is None:
+        name = schema.get("name")
+    return name if isinstance(name, str) else None
+
+
 def _browser_tools_advertised(tool_schemas: Sequence[dict[str, Any]]) -> bool:
-    for schema in tool_schemas:
-        function = schema.get("function", {})
-        name = function.get("name") if isinstance(function, dict) else None
-        if name is None:
-            name = schema.get("name")
-        if isinstance(name, str) and name.startswith("browser_"):
-            return True
-    return False
+    return any(
+        (name := _tool_schema_name(schema)) is not None and name.startswith("browser_")
+        for schema in tool_schemas
+    )
+
+
+def _panel_tools_advertised(tool_schemas: Sequence[dict[str, Any]]) -> bool:
+    return any(_tool_schema_name(schema) == "open_in_panel" for schema in tool_schemas)
+
+
+def opencode_startup_tool_schemas(spec: AgentSpec) -> list[dict[str, Any]]:
+    """Tool schemas OpenCode's Omnigent relay advertises at session startup."""
+    schemas: list[dict[str, Any]] = [
+        {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}}
+    ]
+    if spec.tool_groups.browser:
+        schemas.append(
+            {"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}
+        )
+    return schemas
 
 
 def _framework_instructions_for(
-    spec: AgentSpec, *, has_parent: bool = False, browser_tools_advertised: bool = False
+    spec: AgentSpec,
+    *,
+    has_parent: bool = False,
+    browser_tools_advertised: bool = False,
+    panel_tools_advertised: bool = False,
 ) -> list[str]:
     """
     Framework instructions that apply to every turn of ``spec``.
@@ -173,9 +206,9 @@ def _framework_instructions_for(
     ``ToolManager._register_async_inbox_tools`` keeps the inbox drain.
 
     The embedded-browser priority guidance follows the ``browser_*``
-    registration gate (``ToolManager._register_browser_tools``): every
-    agent unless the spec sets ``tool_groups.browser: false``, in which
-    case the prompt must not steer the model toward tools it lacks.
+    registration gate (``ToolManager._register_browser_tools``) and whether a
+    ``browser_*`` tool is advertised; the right-panel file-review sentence
+    follows whether ``open_in_panel`` is advertised.
 
     :param spec: The parsed AgentSpec.
     :returns: The applicable spec-level framework instructions.
@@ -190,8 +223,14 @@ def _framework_instructions_for(
     )
     if spec_dispatches_subagents(spec) and not spawn_only_child:
         instructions.append(SUBAGENT_WAKE_NOTICE_INSTRUCTION)
-    if spec.tool_groups.browser and browser_tools_advertised:
+    browser_ok = bool(spec.tool_groups.browser and browser_tools_advertised)
+    panel_ok = bool(panel_tools_advertised)
+    if browser_ok and panel_ok:
         instructions.append(EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
+    elif browser_ok:
+        instructions.append(EMBEDDED_BROWSER_ONLY_INSTRUCTION)
+    elif panel_ok:
+        instructions.append(PANEL_FILE_REVIEW_INSTRUCTION)
     instructions.append(WORKSPACE_IMAGE_INSTRUCTION)
     return instructions
 
@@ -267,6 +306,7 @@ def instruction_parts(
                 spec,
                 has_parent=has_parent,
                 browser_tools_advertised=_browser_tools_advertised(tool_schemas),
+                panel_tools_advertised=_panel_tools_advertised(tool_schemas),
             )
         ),
         *(
@@ -514,6 +554,7 @@ def native_startup_instruction_parts(
     has_parent: bool = False,
     peer_messaging_enabled: bool = False,
     browser_tools_advertised: bool | None = None,
+    panel_tools_advertised: bool | None = None,
 ) -> list[InstructionPart]:
     """Keep native startup whitespace and framework ordering for delivery and preview."""
     parts: list[InstructionPart] = []
@@ -530,6 +571,9 @@ def native_startup_instruction_parts(
                     spec.tool_groups.browser
                     if browser_tools_advertised is None
                     else browser_tools_advertised
+                ),
+                panel_tools_advertised=(
+                    True if panel_tools_advertised is None else panel_tools_advertised
                 ),
             )
         )
@@ -552,6 +596,7 @@ def native_startup_instructions(
     has_parent: bool = False,
     peer_messaging_enabled: bool = False,
     browser_tools_advertised: bool | None = None,
+    panel_tools_advertised: bool | None = None,
 ) -> str | None:
     """Compose the text a native harness's startup channel carries for ``spec``.
 
@@ -578,6 +623,7 @@ def native_startup_instructions(
                 has_parent=has_parent,
                 peer_messaging_enabled=peer_messaging_enabled,
                 browser_tools_advertised=browser_tools_advertised,
+                panel_tools_advertised=panel_tools_advertised,
             )
             if part.text is not None
         )

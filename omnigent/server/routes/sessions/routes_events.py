@@ -6703,15 +6703,9 @@ def register_events_routes(
                 "item_id": dispatch.item_id,
                 "forwarded": dispatch.forwarded,
             }
-        if not (
-            initializer is not None
-            and initializer.standing_approval_delivered(conv, runner_client)
-        ):
-            body = await asyncio.to_thread(
-                request.app.state.standing_approval_service.first_message,
-                conv,
-                body,
-            )
+        body = await asyncio.to_thread(
+            request.app.state.standing_approval_service.first_message, conv, body
+        )
         comment_ids = body.data.pop("omnigent_comment_ids", None)
         comment_store = None
         if comment_ids is not None:

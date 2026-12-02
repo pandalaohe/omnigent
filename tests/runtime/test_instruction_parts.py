@@ -19,7 +19,14 @@ from omnigent.runtime.prompt import (
 )
 from omnigent.spec import AgentSpec, BuiltinToolConfig, ToolsConfig
 
-_BROWSER_TOOLS = [{"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}]
+_PANEL_SENTENCE = (
+    "Show files the user should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+)
+_BROWSER_ONLY_SENTENCE = EMBEDDED_BROWSER_PRIORITY_INSTRUCTION.removesuffix(f" {_PANEL_SENTENCE}")
+_BROWSER_TOOLS = [
+    {"type": "function", "function": {"name": "browser_navigate", "parameters": {}}},
+    {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}},
+]
 
 
 def test_native_parts_follow_received_order_without_stripping_user_text():
@@ -96,7 +103,24 @@ def test_regular_and_nullable_fallbacks_stay_distinct():
         == f"You are a helpful assistant.\n\n{framework}"
     )
     assert build_instructions_nullable(spec, None, _BROWSER_TOOLS) == framework
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in build_instructions(spec, None, [])
+    assert _BROWSER_ONLY_SENTENCE not in build_instructions(spec, None, [])
+    assert _PANEL_SENTENCE not in build_instructions(spec, None, [])
+    assert (
+        build_instructions_nullable(
+            spec,
+            None,
+            [{"type": "function", "function": {"name": "open_in_panel", "parameters": {}}}],
+        )
+        == f"{_PANEL_SENTENCE}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    )
+    assert (
+        build_instructions_nullable(
+            spec,
+            None,
+            [{"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}],
+        )
+        == f"{_BROWSER_ONLY_SENTENCE}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    )
 
 
 def test_explicit_host_side_placeholders_keep_their_position():

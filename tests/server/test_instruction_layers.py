@@ -143,6 +143,8 @@ def test_generated_choice_hint_covers_nine_live_ids_within_budget():
 
 
 def test_generated_choice_hint_bounds_24_long_ids_at_600_chars():
+    import random
+
     from omnigent.server.session_choice import generated_line, parse_session_choice
 
     long_ids = [f"work-type-long-identifier-{i:02d}-xyz" for i in range(24)]
@@ -162,6 +164,26 @@ def test_generated_choice_hint_bounds_24_long_ids_at_600_chars():
     assert rendered_tokens[-1] == "..."
     assert len(rendered_tokens) > 1
     assert all(token in long_ids for token in rendered_tokens[:-1])
+
+    # Boundary case where full_header + FULL_TAIL == 600 but group hint overflows
+    # into MORE_TAIL (1 char longer): must reserve MORE_TAIL before taking group branch.
+    boundary_ids = [
+        "design",
+        *[f"boundary-work-type-id-num-{i:02d}-xyz" for i in range(10)],
+        "boundary-tail-21chars",
+    ]
+    assert all(len(work_id) == 32 for work_id in boundary_ids[1:-1])
+    assert len(boundary_ids[-1]) == 21
+    boundary_line = generated_line(
+        parse_session_choice(
+            {
+                "enabled": True,
+                "workTypes": [{"id": work_id, "label": work_id} for work_id in boundary_ids],
+            }
+        )
+    )
+    assert len(boundary_line) <= 600
+    assert "sys_session_choice_read" in boundary_line
 
     mixed_ids = [
         "design",
@@ -184,6 +206,55 @@ def test_generated_choice_hint_bounds_24_long_ids_at_600_chars():
     mixed_line = generated_line(mixed_settings)
     assert len(mixed_line) <= 600
     assert "sys_session_choice_read" in mixed_line
+
+    # Randomized configurations across 1..24 work types and lengths 1..32 stay <= 600 chars.
+    known_ids = [
+        "design",
+        "small-design",
+        "implementation",
+        "debug",
+        "review",
+        "research",
+        "mechanical",
+        "security",
+        "writing",
+    ]
+    rng = random.Random(26019)
+    for case_idx in range(200):
+        count = rng.randint(1, 24)
+        ids: list[str] = []
+        seen: set[str] = set()
+        for slot in range(count):
+            if rng.random() < 0.3:
+                candidate = rng.choice(known_ids)
+                if candidate not in seen:
+                    ids.append(candidate)
+                    seen.add(candidate)
+                    continue
+            length = rng.randint(1, 32)
+            prefix = f"t{case_idx % 10}{slot:02d}"
+            if length <= len(prefix):
+                candidate = (
+                    f"{chr(ord('a') + (slot % 26))}{''.join(rng.choices('abc012', k=length - 1))}"
+                )
+            else:
+                candidate = prefix + "-" + "x" * (length - len(prefix) - 1)
+            candidate = candidate[:length].rstrip("-") or "a"
+            if candidate not in seen:
+                ids.append(candidate)
+                seen.add(candidate)
+        if not ids:
+            ids = ["work"]
+        rand_line = generated_line(
+            parse_session_choice(
+                {
+                    "enabled": True,
+                    "workTypes": [{"id": work_id, "label": work_id} for work_id in ids],
+                }
+            )
+        )
+        assert len(rand_line) <= 600, f"case {case_idx} exceeded 600 ({len(rand_line)}): {ids}"
+        assert "sys_session_choice_read" in rand_line
 
 
 @pytest.mark.asyncio

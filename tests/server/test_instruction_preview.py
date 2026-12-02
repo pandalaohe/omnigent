@@ -113,9 +113,22 @@ def test_preview_matches_composer_with_untrimmed_inner_layers(harness: str, quot
     if harness == "codex-native":
         expected = native_startup_instructions(spec, global_instructions=route)
     elif harness == "opencode-native":
-        expected = build_instructions_nullable(spec, None, [], framework_instructions=[route])
+        expected = build_instructions_nullable(
+            spec,
+            None,
+            [
+                {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}},
+                {"type": "function", "function": {"name": "browser_navigate", "parameters": {}}},
+            ],
+            framework_instructions=[route],
+        )
     else:
-        expected = build_instructions(spec, None, [], framework_instructions=[route])
+        expected = build_instructions(
+            spec,
+            None,
+            [{"type": "function", "function": {"name": "open_in_panel", "parameters": {}}}],
+            framework_instructions=[route],
+        )
     assert preview["text"] == expected
     assert preview["total_chars"] == len(expected)
     assert (
@@ -135,45 +148,81 @@ def test_preview_matches_composer_with_untrimmed_inner_layers(harness: str, quot
     )
 
 
-@pytest.mark.parametrize("harness", ["claude-sdk", "opencode-native", "ag-acp"])
-def test_non_native_preview_marks_browser_guidance_unresolved_when_catalog_unknown(
-    harness: str,
-) -> None:
+def test_non_native_preview_marks_browser_guidance_unresolved_when_catalog_unknown() -> None:
     from omnigent.runtime.prompt import EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
     from omnigent.spec.types import ToolGroupsConfig
 
-    enabled = preview_instructions(
-        [_revision("shared", "Route")],
-        host_id=None,
-        agent_key=None,
-        spec=AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(browser=True)),
-        name="Test",
-        harness=harness,
-        has_parent=False,
-        spawn=False,
-        peer=False,
+    panel_sentence = (
+        "Show files the user should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
     )
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in enabled["text"]
+    browser_only = EMBEDDED_BROWSER_PRIORITY_INSTRUCTION.removesuffix(f" {panel_sentence}")
+
+    def _run(harness: str, *, browser: bool) -> dict:
+        return preview_instructions(
+            [_revision("shared", "Route")],
+            host_id=None,
+            agent_key=None,
+            spec=AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(browser=browser)),
+            name="Test",
+            harness=harness,
+            has_parent=False,
+            spawn=False,
+            peer=False,
+        )
+
+    # OpenCode shares startup's synthesized relay surface: concrete guidance, no unresolved parts.
+    oc_on = _run("opencode-native", browser=True)
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in oc_on["text"]
+    assert all(
+        part["kind"] not in {"browser_guidance", "panel_guidance"} for part in oc_on["parts"]
+    )
+    oc_off = _run("opencode-native", browser=False)
+    assert browser_only not in oc_off["text"]
+    assert panel_sentence in oc_off["text"]
+    assert all(
+        part["kind"] not in {"browser_guidance", "panel_guidance"} for part in oc_off["parts"]
+    )
+
+    # Request-driven non-ACP (claude-sdk): open_in_panel is known advertised;
+    # browser_* is unresolved only when the browser group is enabled.
+    sdk_on = _run("claude-sdk", browser=True)
+    assert browser_only not in sdk_on["text"]
+    assert panel_sentence in sdk_on["text"]
     assert {
         "kind": "browser_guidance",
         "text": None,
         "chars": 0,
         "sent": True,
         "readonly": True,
-    } in enabled["parts"]
+    } in sdk_on["parts"]
+    assert all(part["kind"] != "panel_guidance" for part in sdk_on["parts"])
+    sdk_off = _run("claude-sdk", browser=False)
+    assert panel_sentence in sdk_off["text"]
+    assert all(part["kind"] != "browser_guidance" for part in sdk_off["parts"])
 
-    disabled = preview_instructions(
-        [_revision("shared", "Route")],
-        host_id=None,
-        agent_key=None,
-        spec=AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(browser=False)),
-        name="Test",
-        harness=harness,
-        has_parent=False,
-        spawn=False,
-        peer=False,
+    # ACP with runtime-fitted relay (ag-acp): both browser and panel depend on post-fit catalog.
+    acp_on = _run("ag-acp", browser=True)
+    assert browser_only not in acp_on["text"]
+    assert panel_sentence not in acp_on["text"]
+    assert any(
+        part["kind"] == "browser_guidance" and part["text"] is None for part in acp_on["parts"]
     )
-    assert all(part["kind"] != "browser_guidance" for part in disabled["parts"])
+    assert any(
+        part["kind"] == "panel_guidance" and part["text"] is None for part in acp_on["parts"]
+    )
+    acp_off = _run("ag-acp", browser=False)
+    assert all(part["kind"] != "browser_guidance" for part in acp_off["parts"])
+    assert any(
+        part["kind"] == "panel_guidance" and part["text"] is None for part in acp_off["parts"]
+    )
+
+    # ACP with omnigent_mcp=False (jcode): relay is off, so neither guidance nor unresolved parts.
+    jcode_on = _run("jcode", browser=True)
+    assert browser_only not in jcode_on["text"]
+    assert panel_sentence not in jcode_on["text"]
+    assert all(
+        part["kind"] not in {"browser_guidance", "panel_guidance"} for part in jcode_on["parts"]
+    )
 
 
 def test_independent_replaced_layers_are_visible_but_not_sent() -> None:
@@ -265,11 +314,22 @@ def test_child_preview_matches_runner_fold_with_peer_and_padding(harness: str) -
         )
     elif harness == "opencode-native":
         expected = build_instructions_nullable(
-            spec, None, [], framework_instructions=[folded], has_parent=True
+            spec,
+            None,
+            [
+                {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}},
+                {"type": "function", "function": {"name": "browser_navigate", "parameters": {}}},
+            ],
+            framework_instructions=[folded],
+            has_parent=True,
         )
     else:
         expected = build_instructions(
-            spec, None, [], framework_instructions=[folded], has_parent=True
+            spec,
+            None,
+            [{"type": "function", "function": {"name": "open_in_panel", "parameters": {}}}],
+            framework_instructions=[folded],
+            has_parent=True,
         )
     assert preview["text"] == expected
     assert (

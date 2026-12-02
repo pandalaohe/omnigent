@@ -1946,16 +1946,17 @@ def generated_line(settings: SessionChoice) -> str:
     """Render intent-only launch guidance bounded at 600 chars; diagnostics stay on demand."""
     all_ids = [work.id for work in settings.work_types]
     full_header = f"{_CHOICE_LINE_PREFIX}{'|'.join(all_ids)}{_CHOICE_LINE_MID}"
-    if len(full_header) + 1 + len(_CHOICE_LINE_FULL_TAIL) <= _GENERATED_LINE_MAX_CHARS:
-        enabled = set(all_ids)
-        group_segments = [
-            f"{label}: {', '.join(present)}."
-            for label, hints in _WORK_TYPE_HINT_GROUPS
-            if (present := [f"{work_id}={hint}" for work_id, hint in hints if work_id in enabled])
-        ]
-        full = " ".join([full_header, *group_segments, _CHOICE_LINE_FULL_TAIL])
-        if len(full) <= _GENERATED_LINE_MAX_CHARS:
-            return full
+    enabled = set(all_ids)
+    group_segments = [
+        f"{label}: {', '.join(present)}."
+        for label, hints in _WORK_TYPE_HINT_GROUPS
+        if (present := [f"{work_id}={hint}" for work_id, hint in hints if work_id in enabled])
+    ]
+    full = " ".join([full_header, *group_segments, _CHOICE_LINE_FULL_TAIL])
+    if len(full) <= _GENERATED_LINE_MAX_CHARS:
+        return full
+
+    if len(full_header) + 1 + len(_CHOICE_LINE_MORE_TAIL) <= _GENERATED_LINE_MAX_CHARS:
         parts = [full_header]
         used = len(full_header)
         for segment in group_segments:

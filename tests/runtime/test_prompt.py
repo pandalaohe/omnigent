@@ -33,11 +33,22 @@ from omnigent.runtime.prompt import (
 from omnigent.spec import AgentSpec
 from tests._image_fixtures import _TINY_PNG_BASE64
 
+_PANEL_SENTENCE = (
+    "Show files the user should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+)
+_BROWSER_ONLY_SENTENCE = EMBEDDED_BROWSER_PRIORITY_INSTRUCTION.removesuffix(f" {_PANEL_SENTENCE}")
 _DEFAULT_FRAMEWORK_INSTRUCTIONS = (
     f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
 )
 _SAMPLE_FRAMEWORK_INSTRUCTION = "Framework instruction for testing build_instructions_nullable."
-_BROWSER_TOOLS = [{"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}]
+_BROWSER_TOOLS = [
+    {"type": "function", "function": {"name": "browser_navigate", "parameters": {}}},
+    {"type": "function", "function": {"name": "open_in_panel", "parameters": {}}},
+]
+_BROWSER_ONLY_TOOLS = [
+    {"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}
+]
+_PANEL_ONLY_TOOLS = [{"type": "function", "function": {"name": "open_in_panel", "parameters": {}}}]
 
 
 def _spec(
@@ -426,14 +437,34 @@ def test_embedded_browser_guidance_included_for_every_agent() -> None:
 def test_browser_guidance_requires_an_advertised_browser_tool() -> None:
     spec = _spec("Agent prompt")
     without_tools = build_instructions(spec, None, [])
-    with_flat_acp_schema = build_instructions(
+    with_flat_browser_only = build_instructions(
         spec, None, [{"name": "browser_snapshot", "parameters": {}}]
     )
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in without_tools
+    with_panel_only = build_instructions(spec, None, _PANEL_ONLY_TOOLS)
+    with_both = build_instructions(spec, None, _BROWSER_TOOLS)
+    assert _BROWSER_ONLY_SENTENCE not in without_tools
+    assert _PANEL_SENTENCE not in without_tools
     assert WORKSPACE_IMAGE_INSTRUCTION in without_tools
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in with_flat_acp_schema
-    disabled = build_instructions(_spec("Agent prompt", browser=False), None, _BROWSER_TOOLS)
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in disabled
+
+    assert _BROWSER_ONLY_SENTENCE in with_flat_browser_only
+    assert _PANEL_SENTENCE not in with_flat_browser_only
+
+    assert _PANEL_SENTENCE in with_panel_only
+    assert _BROWSER_ONLY_SENTENCE not in with_panel_only
+
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in with_both
+
+    disabled_browser_only = build_instructions(
+        _spec("Agent prompt", browser=False), None, _BROWSER_ONLY_TOOLS
+    )
+    assert _BROWSER_ONLY_SENTENCE not in disabled_browser_only
+    assert _PANEL_SENTENCE not in disabled_browser_only
+
+    disabled_with_panel = build_instructions(
+        _spec("Agent prompt", browser=False), None, _BROWSER_TOOLS
+    )
+    assert _BROWSER_ONLY_SENTENCE not in disabled_with_panel
+    assert _PANEL_SENTENCE in disabled_with_panel
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -883,12 +914,15 @@ def test_browser_guidance_omitted_when_browser_group_disabled() -> None:
     the model toward them; workspace-image guidance still applies.
     """
     spec = _spec("You are a helpful assistant.", browser=False)
-    assert build_instructions_nullable(spec, None, _BROWSER_TOOLS) == (
+    assert build_instructions_nullable(spec, None, _BROWSER_ONLY_TOOLS) == (
         f"You are a helpful assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )
     assert (
-        build_instructions_nullable(_spec(None, browser=False), None, _BROWSER_TOOLS)
+        build_instructions_nullable(_spec(None, browser=False), None, _BROWSER_ONLY_TOOLS)
         == WORKSPACE_IMAGE_INSTRUCTION
+    )
+    assert build_instructions_nullable(_spec(None, browser=False), None, _BROWSER_TOOLS) == (
+        f"{_PANEL_SENTENCE}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )
 
 
@@ -896,16 +930,17 @@ def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
     """Only the browser guidance follows the browser gate; the sub-agent
     wake notice still rides its own dispatch gate."""
     spec = _spec(None, spawn=True, browser=False)
-    result = build_instructions_nullable(spec, None, _BROWSER_TOOLS)
+    result = build_instructions_nullable(spec, None, _BROWSER_ONLY_TOOLS)
     assert result == f"{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
 
 
 def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
-    """Native startup preserves author text without unrelated tool/turn guidance."""
+    """Native startup omits browser guidance when browser=False while keeping panel guidance."""
     spec = _spec("  Follow the user's directions.  ", browser=False)
     result = native_startup_instructions(spec)
-    assert result == f"{spec.instructions}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    assert result == (f"{spec.instructions}\n\n{_PANEL_SENTENCE}\n\n{WORKSPACE_IMAGE_INSTRUCTION}")
+    assert _BROWSER_ONLY_SENTENCE not in result
     assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
     assert SUBAGENT_WAKE_NOTICE_INSTRUCTION not in result
     assert native_startup_instructions(None) == WORKSPACE_IMAGE_INSTRUCTION

@@ -3978,11 +3978,16 @@ async def test_acp_session_new_carries_mcp_servers() -> None:
 async def test_acp_browser_guidance_gates_on_post_fit_catalog_and_delivers_on_gain(
     tmp_path: Path,
 ) -> None:
-    """Browser guidance follows the post-fit relay catalog and arrives on live gain."""
+    """Browser/panel guidance follows the post-fit catalog, splits cleanly, and latches on send."""
     from omnigent.runtime.prompt import (
         EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
         WORKSPACE_IMAGE_INSTRUCTION,
     )
+
+    panel_sentence = (
+        "Show files the user should read (HTML reports, Markdown, PDF) in Omnigent's right panel."
+    )
+    browser_only = EMBEDDED_BROWSER_PRIORITY_INSTRUCTION.removesuffix(f" {panel_sentence}")
 
     system_with_browser = "\n\n".join(
         (
@@ -3992,14 +3997,18 @@ async def test_acp_browser_guidance_gates_on_post_fit_catalog_and_delivers_on_ga
         )
     )
 
-    # 1. Pre-fit tools include browser_navigate, but post-fit relay catalog drops it:
-    #    session/new _meta must strip browser guidance.
-    ex_dropped = AcpExecutor(AcpAgentConfig(command="agy acp"))
-    ex_dropped._native_system_prompt_append = True
-    ex_dropped._tool_executor = lambda n, a: None  # type: ignore[assignment]
-    ex_dropped._omnigent_tools = [{"name": "browser_navigate"}, {"name": "sys_session_list"}]
-    ex_dropped._mcp._published_tool_names = frozenset({"sys_session_list"})
-    ex_dropped._mcp.session_new_servers = lambda **kw: [  # type: ignore[method-assign]
+    # 1. Pre-fit tools include browser_navigate + open_in_panel, but post-fit relay catalog keeps
+    #    only open_in_panel: session/new _meta strips browser lines while keeping panel sentence.
+    ex_panel_only = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    ex_panel_only._native_system_prompt_append = True
+    ex_panel_only._tool_executor = lambda n, a: None  # type: ignore[assignment]
+    ex_panel_only._omnigent_tools = [
+        {"name": "browser_navigate"},
+        {"name": "open_in_panel"},
+        {"name": "sys_session_list"},
+    ]
+    ex_panel_only._mcp._published_tool_names = frozenset({"sys_session_list", "open_in_panel"})
+    ex_panel_only._mcp.session_new_servers = lambda **kw: [  # type: ignore[method-assign]
         {"name": "omnigent", "command": "/py", "args": [], "env": []}
     ]
     captured_new: dict = {}
@@ -4008,10 +4017,11 @@ async def test_acp_browser_guidance_gates_on_post_fit_catalog_and_delivers_on_ga
         captured_new[method] = params
         return {"result": {"sessionId": "s-drop"}}
 
-    ex_dropped._rpc = fake_rpc_new  # type: ignore[assignment]
-    await ex_dropped._ensure_session(system_prompt=system_with_browser)
+    ex_panel_only._rpc = fake_rpc_new  # type: ignore[assignment]
+    await ex_panel_only._ensure_session(system_prompt=system_with_browser)
     meta_append = captured_new["session/new"]["_meta"]["antigravity"]["systemPrompt"]["append"]
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in meta_append
+    assert browser_only not in meta_append
+    assert panel_sentence in meta_append
     assert WORKSPACE_IMAGE_INSTRUCTION in meta_append
 
     # Real stdio ACP stub echoing session/new _meta and each session/prompt text.
@@ -4071,12 +4081,13 @@ for line in sys.stdin:
     )
     command = shlex.join([sys.executable, str(agent_path)])
 
-    # 2. Live session starts without browser_* advertised (Turn 1 omits guidance),
-    #    then gains browser_navigate on Turn 2 (delivered once with Turn 2 input),
-    #    and keeps it on Turn 3 (not duplicated).
+    # 2. Live session starts with open_in_panel only (Turn 1 _meta keeps panel sentence, omits
+    #    browser lines), then gains browser_navigate on Turn 2 (send fails -> latch stays clear),
+    #    succeeds on Turn 3 (delivers browser-only guidance once without repeating panel),
+    #    and keeps Turn 4 clean.
     ex_gain = AcpExecutor(AcpAgentConfig(command=command))
     ex_gain._tool_executor = lambda n, a: None  # type: ignore[assignment]
-    advertised_state: list[frozenset[str]] = [frozenset({"sys_session_list"})]
+    advertised_state: list[frozenset[str]] = [frozenset({"sys_session_list", "open_in_panel"})]
 
     def fake_session_new_servers(**_kw):
         ex_gain._mcp._published_tool_names = advertised_state[0]
@@ -4087,62 +4098,115 @@ for line in sys.stdin:
 
     ex_gain._mcp.session_new_servers = fake_session_new_servers  # type: ignore[method-assign]
     ex_gain._mcp.sync_tools = fake_sync_tools  # type: ignore[method-assign]
+    orig_send = ex_gain._send
+    fail_next_prompt = [False]
+
+    async def flaky_send(msg):
+        if fail_next_prompt[0] and msg.get("method") == "session/prompt":
+            fail_next_prompt[0] = False
+            raise RuntimeError("interrupted write before prompt delivery")
+        return await orig_send(msg)
+
+    ex_gain._send = flaky_send  # type: ignore[method-assign]
     try:
-        turn_outputs: list[dict] = []
-        for msgs, tool_list, adv in (
-            (
-                [{"role": "user", "content": "Turn 1"}],
-                [{"name": "sys_session_list"}],
-                {"sys_session_list"},
-            ),
-            (
-                [
-                    {"role": "user", "content": "Turn 1"},
-                    {"role": "assistant", "content": "ok"},
-                    {"role": "user", "content": "Turn 2"},
-                ],
-                [{"name": "sys_session_list"}, {"name": "browser_navigate"}],
-                {"sys_session_list", "browser_navigate"},
-            ),
-            (
-                [
-                    {"role": "user", "content": "Turn 1"},
-                    {"role": "assistant", "content": "ok"},
-                    {"role": "user", "content": "Turn 2"},
-                    {"role": "assistant", "content": "ok"},
-                    {"role": "user", "content": "Turn 3"},
-                ],
-                [{"name": "sys_session_list"}, {"name": "browser_navigate"}],
-                {"sys_session_list", "browser_navigate"},
-            ),
+        # Turn 1: panel advertised, browser absent.
+        chunks_t1: list[str] = []
+        async for ev in ex_gain.run_turn(
+            [{"role": "user", "content": "Turn 1"}],
+            [{"name": "sys_session_list"}, {"name": "open_in_panel"}],
+            system_with_browser,
         ):
-            advertised_state[0] = frozenset(adv)
-            chunks: list[str] = []
-            async for ev in ex_gain.run_turn(msgs, tool_list, system_with_browser):
-                if isinstance(ev, TextChunk):
-                    chunks.append(ev.text)
-            turn_outputs.append(json.loads("".join(chunks)))
+            if isinstance(ev, TextChunk):
+                chunks_t1.append(ev.text)
+        out_t1 = json.loads("".join(chunks_t1))
+
+        # Turn 2: browser_navigate arrives, but session/prompt send fails -> latch stays clear.
+        advertised_state[0] = frozenset({"sys_session_list", "open_in_panel", "browser_navigate"})
+        fail_next_prompt[0] = True
+        with pytest.raises(RuntimeError, match="interrupted write"):
+            async for _ev in ex_gain.run_turn(
+                [
+                    {"role": "user", "content": "Turn 1"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "Turn 2 interrupted"},
+                ],
+                [
+                    {"name": "sys_session_list"},
+                    {"name": "open_in_panel"},
+                    {"name": "browser_navigate"},
+                ],
+                system_with_browser,
+            ):
+                pass
+        assert ex_gain._browser_guidance_sent is False
+
+        # Turn 3: retry succeeds -> browser-only guidance is delivered once (panel already sent).
+        chunks_t3: list[str] = []
+        async for ev in ex_gain.run_turn(
+            [
+                {"role": "user", "content": "Turn 1"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "Turn 3"},
+            ],
+            [
+                {"name": "sys_session_list"},
+                {"name": "open_in_panel"},
+                {"name": "browser_navigate"},
+            ],
+            system_with_browser,
+        ):
+            if isinstance(ev, TextChunk):
+                chunks_t3.append(ev.text)
+        out_t3 = json.loads("".join(chunks_t3))
+        assert ex_gain._browser_guidance_sent is True
+
+        # Turn 4: already delivered -> not repeated.
+        chunks_t4: list[str] = []
+        async for ev in ex_gain.run_turn(
+            [
+                {"role": "user", "content": "Turn 1"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "Turn 3"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "Turn 4"},
+            ],
+            [
+                {"name": "sys_session_list"},
+                {"name": "open_in_panel"},
+                {"name": "browser_navigate"},
+            ],
+            system_with_browser,
+        ):
+            if isinstance(ev, TextChunk):
+                chunks_t4.append(ev.text)
+        out_t4 = json.loads("".join(chunks_t4))
     finally:
         await ex_gain.close()
 
-    t1_meta = turn_outputs[0]["meta"]["antigravity"]["systemPrompt"]["append"]
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in t1_meta
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in turn_outputs[0]["prompt"]
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in turn_outputs[1]["prompt"]
-    assert turn_outputs[1]["prompt"].endswith("Turn 2")
-    assert "user: Turn 2" not in turn_outputs[1]["prompt"]
-    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in turn_outputs[2]["prompt"]
+    t1_meta = out_t1["meta"]["antigravity"]["systemPrompt"]["append"]
+    assert browser_only not in t1_meta
+    assert panel_sentence in t1_meta
+    assert browser_only not in out_t1["prompt"]
+    assert browser_only in out_t3["prompt"]
+    assert panel_sentence not in out_t3["prompt"]
+    assert out_t3["prompt"].endswith("Turn 3")
+    assert "user: Turn 3" not in out_t3["prompt"]
+    assert browser_only not in out_t4["prompt"]
 
-    # 3. Fresh session with browser_navigate advertised from Turn 1 -> in _meta once.
+    # 3. Fresh session with both browser_navigate and open_in_panel -> combined in _meta once.
     ex_present = AcpExecutor(AcpAgentConfig(command=command))
     ex_present._tool_executor = lambda n, a: None  # type: ignore[assignment]
 
     def present_new_servers(**_kw):
-        ex_present._mcp._published_tool_names = frozenset({"sys_session_list", "browser_navigate"})
+        ex_present._mcp._published_tool_names = frozenset(
+            {"sys_session_list", "open_in_panel", "browser_navigate"}
+        )
         return [{"name": "omnigent", "command": "/py", "args": [], "env": []}]
 
     async def present_sync(**_kw):
-        ex_present._mcp._published_tool_names = frozenset({"sys_session_list", "browser_navigate"})
+        ex_present._mcp._published_tool_names = frozenset(
+            {"sys_session_list", "open_in_panel", "browser_navigate"}
+        )
 
     ex_present._mcp.session_new_servers = present_new_servers  # type: ignore[method-assign]
     ex_present._mcp.sync_tools = present_sync  # type: ignore[method-assign]
@@ -4150,7 +4214,11 @@ for line in sys.stdin:
         chunks_present: list[str] = []
         async for ev in ex_present.run_turn(
             [{"role": "user", "content": "Hello"}],
-            [{"name": "sys_session_list"}, {"name": "browser_navigate"}],
+            [
+                {"name": "sys_session_list"},
+                {"name": "open_in_panel"},
+                {"name": "browser_navigate"},
+            ],
             system_with_browser,
         ):
             if isinstance(ev, TextChunk):

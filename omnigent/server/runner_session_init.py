@@ -261,7 +261,6 @@ class RunnerSessionInitializer:
         # a resolved value that differs means the init must be re-posted.
         self._applied_peer: dict[tuple[str, int, str], bool] = {}
         self._applied_allow_terminals: dict[tuple[str, int, str], bool] = {}
-        self._applied_standing_approval_delivered: dict[tuple[str, int, str], bool] = {}
         # (task, value) for each in-flight post, keyed like ``_applied_peer``.
         # The task identity lets a finished post clear only its own entry.
         self._pending_peer: dict[
@@ -490,18 +489,6 @@ class RunnerSessionInitializer:
             ):
                 return True
         return False
-
-    def standing_approval_delivered(
-        self, conversation: Conversation, runner_client: httpx.AsyncClient | None
-    ) -> bool:
-        """Whether this session's confirmed startup init carried standing approval."""
-        runner_id = conversation.runner_id
-        if runner_client is None or runner_id is None:
-            return False
-        if not self.is_initialized(conversation, runner_client):
-            return False
-        pkey = (runner_id, self.generation_for(runner_id, runner_client), conversation.id)
-        return self._applied_standing_approval_delivered.get(pkey, False)
 
     async def initialize(
         self,
@@ -894,16 +881,11 @@ class RunnerSessionInitializer:
             # and awaiting between the single-flight lookup and the task
             # registration would let a second caller start its own init.
             async with store_slots or nullcontext():
-                pass_line = (
-                    await asyncio.to_thread(self._standing_approval_resolver, conversation)
-                    if self._standing_approval_resolver is not None
-                    else ""
-                )
                 global_instructions = await session_instructions_text(
                     conversation,
                     quota_resolver=self._quota_resolver,
                     session_choice_resolver=self._session_choice_resolver,
-                    standing_approval_resolver=(lambda _conv: pass_line) if pass_line else None,
+                    standing_approval_resolver=self._standing_approval_resolver,
                 )
                 project_code = await self.resolve_project_code(conversation)
                 instructions_override = await self.resolve_instructions_override(conversation)
@@ -1019,16 +1001,6 @@ class RunnerSessionInitializer:
             if 200 <= response.status_code < 300:
                 self._applied_peer[pkey] = peer
                 self._applied_allow_terminals[pkey] = allow_terminals
-                try:
-                    init_body = response.json()
-                except Exception:  # noqa: BLE001
-                    init_body = None
-                self._applied_standing_approval_delivered[pkey] = (
-                    bool(pass_line)
-                    and pass_line in (global_instructions or "")
-                    and isinstance(init_body, dict)
-                    and init_body.get("global_instructions_delivered") is True
-                )
                 response.extensions[_CONFIRMED_PERMISSION_LABELS] = {
                     name: conversation.labels[name]
                     for name in (
@@ -1189,14 +1161,12 @@ class RunnerSessionInitializer:
             | self._pending_peer.keys()
             | self._applied_allow_terminals.keys()
             | self._pending_allow_terminals.keys()
-            | self._applied_standing_approval_delivered.keys()
         ):
             if pkey[2] == session_id and (runner_id is None or pkey[0] == runner_id):
                 self._applied_peer.pop(pkey, None)
                 self._pending_peer.pop(pkey, None)
                 self._applied_allow_terminals.pop(pkey, None)
                 self._pending_allow_terminals.pop(pkey, None)
-                self._applied_standing_approval_delivered.pop(pkey, None)
         return cancelled
 
     async def _post_initialize(
@@ -1352,12 +1322,10 @@ class RunnerSessionInitializer:
             | self._pending_peer.keys()
             | self._applied_allow_terminals.keys()
             | self._pending_allow_terminals.keys()
-            | self._applied_standing_approval_delivered.keys()
         ):
             if pkey[0] == runner_id and (generation is None or pkey[1] == generation):
                 self._applied_peer.pop(pkey, None)
                 self._pending_peer.pop(pkey, None)
                 self._applied_allow_terminals.pop(pkey, None)
                 self._pending_allow_terminals.pop(pkey, None)
-                self._applied_standing_approval_delivered.pop(pkey, None)
         return cancelled

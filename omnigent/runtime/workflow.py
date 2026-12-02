@@ -2043,11 +2043,6 @@ def _build_acp_cli_spawn_env(
     permission_mode = spec.executor.config.get("permission_mode")
     if permission_mode is not None:
         env["HARNESS_ACP_PERMISSION_MODE"] = str(permission_mode)
-    embedded_acp = spec.executor.config.get("acp_agent")
-    if spec.executor.config.get("inject_system_prompt") is False or (
-        isinstance(embedded_acp, dict) and embedded_acp.get("inject_system_prompt") is False
-    ):
-        env["HARNESS_ACP_INJECT_SYSTEM_PROMPT"] = "0"
 
     # Managed-connect support for jcode: point it at a session-private JCODE_HOME
     # (with a config.toml pinning the gateway provider) + a fresh broker bearer. A
@@ -2272,11 +2267,6 @@ def _build_acp_spawn_env(
     permission_mode = spec.executor.config.get("permission_mode")
     if permission_mode is not None:
         env["HARNESS_ACP_PERMISSION_MODE"] = str(permission_mode)
-    embedded_acp = spec.executor.config.get("acp_agent")
-    if spec.executor.config.get("inject_system_prompt") is False or (
-        isinstance(embedded_acp, dict) and embedded_acp.get("inject_system_prompt") is False
-    ):
-        env["HARNESS_ACP_INJECT_SYSTEM_PROMPT"] = "0"
     return env
 
 
