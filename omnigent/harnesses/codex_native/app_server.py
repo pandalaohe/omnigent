@@ -205,9 +205,10 @@ _SESSION_CONNECT_TIMEOUT_SECONDS = 120.0
 # Initialization and model/list can stall after the listener becomes ready.
 _MODEL_CATALOG_PROBE_TIMEOUT_SECONDS = 30.0
 _PICKER_CATALOG_WAIT_SECONDS = 2.0
-# Attribution is optional; a stalled config read must not consume the discovery
-# readiness budget before model input. Routing and permission checks remain mandatory.
-_PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS = 1.0
+# Optional attribution gets separate bounds for cold app-server startup and
+# config/read. The request stays short even when the server takes time to start.
+_PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS = 2.0
+_PROVIDER_PROBE_READ_TIMEOUT_SECONDS = 1.0
 _MODEL_DISCOVERY_CACHE_SECONDS = 300.0
 _CONTEXT_CATALOG_TIMEOUT_SECONDS = 2.0
 _MODEL_DISCOVERY_STDERR_TAIL_BYTES = 64 * 1024
@@ -2489,9 +2490,10 @@ async def prepare_codex_provider_config(
         _logger.info("Codex provider attribution skipped: discovery requires loopback access")
         return overrides
     executable, *launch_args = app_server_command or (codex_path,)
+    stage = "app-server startup"
     try:
         async with (
-            asyncio.timeout(_PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS),
+            asyncio.timeout(_PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS) as deadline,
             _discovery_app_server_client(
                 codex_path=executable,
                 env={**env, "CODEX_HOME": str(codex_home)},
@@ -2501,12 +2503,20 @@ async def prepare_codex_provider_config(
                 launch_args=launch_args,
             ) as client,
         ):
+            stage = "config/read"
+            deadline.reschedule(
+                asyncio.get_running_loop().time() + _PROVIDER_PROBE_READ_TIMEOUT_SECONDS
+            )
             response = await client.request(
                 "config/read", {"includeLayers": False, "cwd": str(cwd)}
             )
+            # The probe already has the reply. Let discovery finish its own teardown.
+            stage = "app-server cleanup"
+            deadline.reschedule(None)
     except Exception as exc:  # noqa: BLE001 - attribution must not prevent a launch
         _logger.info(
-            "Codex provider attribution skipped: config/read probe failed (%s)",
+            "Codex provider attribution skipped: %s failed (%s)",
+            stage,
             type(exc).__name__,
         )
         return overrides

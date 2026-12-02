@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 from collections.abc import Callable
@@ -1169,9 +1170,11 @@ async def test_codex_config_read_preserves_unrelated_errors() -> None:
     client.request.assert_awaited_once()
 
 
-@pytest.mark.parametrize("outcome", ["inherited", "unsupported", "timeout", "cancelled"])
+@pytest.mark.parametrize(
+    "outcome", ["inherited", "cold-start", "slow-cleanup", "unsupported", "timeout", "cancelled"]
+)
 async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outcome: str
 ) -> None:
     from omnigent.harnesses.codex_native import app_server
 
@@ -1197,7 +1200,7 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
             await asyncio.Future()
 
         client.request.side_effect = stalled_request
-    elif outcome != "inherited":
+    elif outcome in {"unsupported", "cancelled"}:
         client.request.side_effect = {
             "unsupported": CodexAppServerResponseError({"code": -32601}),
             "cancelled": asyncio.CancelledError(),
@@ -1205,9 +1208,18 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     discovery = Mock()
     started = AsyncMock(return_value=discovery)
     stopped = AsyncMock()
+    ready = AsyncMock()
+
+    async def past_old_probe_deadline(*args: object) -> None:
+        await asyncio.sleep(1.05)
+
+    if outcome == "cold-start":
+        ready.side_effect = past_old_probe_deadline
+    if outcome == "slow-cleanup":
+        stopped.side_effect = past_old_probe_deadline
     monkeypatch.setattr(app_server, "_allocate_loopback_port", lambda: 12345)
     monkeypatch.setattr(app_server, "_start_codex_model_discovery_process", started)
-    monkeypatch.setattr(app_server, "_wait_for_discovery_listener", AsyncMock())
+    monkeypatch.setattr(app_server, "_wait_for_discovery_listener", ready)
     monkeypatch.setattr(app_server, "_stop_codex_model_discovery_process", stopped)
     monkeypatch.setattr(app_server, "CodexAppServerClient", lambda **kwargs: client)
     overrides = [
@@ -1229,7 +1241,8 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
             await prepare
     else:
         # Optional attribution must return control promptly even if config/read hangs.
-        assert await asyncio.wait_for(prepare, timeout=2.0) == overrides[:1]
+        with caplog.at_level(logging.INFO):
+            assert await asyncio.wait_for(prepare, timeout=2.0) == overrides[:1]
     started.assert_awaited_once_with(
         codex_path="/wrapped/codex",
         listen_url="ws://127.0.0.1:12345",
@@ -1247,7 +1260,7 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     text = (home / "config.toml").read_text()
     providers = tomllib.loads(text)["model_providers"]
     assert providers["local"]["auth"] == {"command": "local-secret-helper"}
-    if outcome == "inherited":
+    if outcome in {"inherited", "cold-start", "slow-cleanup"}:
         assert providers["Inherited.Provider"]["http_headers"] == {
             "Databricks-Custom-Coding-Agent": "codex",
             "Databricks-Custom-Client-Surfaces": "omnigent-desktop, ug",
@@ -1255,6 +1268,8 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
         assert "base_url" not in providers["Inherited.Provider"]
     else:
         assert "Inherited.Provider" not in providers
+    if outcome == "timeout":
+        assert "config/read failed (TimeoutError)" in caplog.text
     assert "inherited-secret" not in text
 
 
