@@ -414,34 +414,6 @@ def _verify_dir_beneath_root(dir_fd: int, root_id: tuple[int, int]) -> None:
         _close_fd(cur_fd)
 
 
-def _dir_fd_was_removed(dir_fd: int, target_id: tuple[int, int]) -> bool:
-    """Return ``True`` only if *dir_fd* confirms *target_id* has no remaining directory link."""
-    try:
-        st = os.fstat(dir_fd)
-    except OSError as exc:
-        return exc.errno == errno.ENOENT
-    if st.st_nlink == 0:
-        return True
-    try:
-        parent_fd = _open_dir_fd("..", dir_fd=dir_fd, follow_symlinks=False)
-    except OSError as exc:
-        return exc.errno == errno.ENOENT
-    try:
-        with os.scandir(parent_fd) as it:
-            for item in it:
-                try:
-                    est = item.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if (est.st_dev, est.st_ino) == target_id:
-                    return False
-        return True
-    except OSError:
-        return False
-    finally:
-        _close_fd(parent_fd)
-
-
 def _rmtree_at(root_id: tuple[int, int], parent_fd: int, dir_name: str) -> tuple[int, int]:
     """Iteratively remove *dir_name* via streaming scans checking root ancestry per op."""
     _verify_dir_beneath_root(parent_fd, root_id)
@@ -1777,7 +1749,8 @@ class SharedFoldersService:
                     if (cur_st.st_dev, cur_st.st_ino) != staging_id:
                         return
                     os.rmdir(_STAGING_DIR_NAME, dir_fd=anchor_fd)
-                    if _dir_fd_was_removed(staging_fd, staging_id):
+                    # Only discard on positive kernel proof (st_nlink == 0 on Linux; APFS keeps 2).
+                    if os.fstat(staging_fd).st_nlink == 0:
                         self._discard_staging_id(staging_id)
                 except (OSError, OmnigentError):
                     return

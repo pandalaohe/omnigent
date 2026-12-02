@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import errno
 import io
 import os
 import stat
@@ -599,12 +600,14 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     mnt_late = mnt_dir / "late_sub"
     mnt_walk = mnt_dir / "walk_sub"
     mnt_race = mnt_dir / "race_sub"
+    mnt_discard = mnt_dir / "discard_sub"
     mnt_sub.mkdir(parents=True)
     mnt_replace.mkdir(parents=True)
     mnt_tamper.mkdir(parents=True)
     mnt_late.mkdir(parents=True)
     mnt_walk.mkdir(parents=True)
     mnt_race.mkdir(parents=True)
+    mnt_discard.mkdir(parents=True)
     mnt_src = root / "src_tree"
     mnt_src.mkdir()
     (mnt_src / "file.txt").write_text("hello-mnt", encoding="utf-8")
@@ -617,6 +620,7 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
         mnt_late_ino,
         os.stat(mnt_walk).st_ino,
         os.stat(mnt_race).st_ino,
+        os.stat(mnt_discard).st_ino,
     }
     orig_fstat = shared_folders_mod.os.fstat
 
@@ -753,6 +757,25 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     assert race_escaped.is_dir()
     assert race_stg_id in service._staging_ids()
 
+    # Positive kernel unlink proof (Linux st_nlink == 0 after rmdir) discards the staging ID.
+    monkeypatch.setattr(shared_folders_mod.os, "fstat", _submount_fstat)
+    discard_up = service.prepare_upload_target(fid, "nested_mnt/discard_sub", "d.txt")
+    discard_stg_id = discard_up.staging_dir_id
+    assert discard_stg_id is not None and discard_stg_id in service._staging_ids()
+    discard_stg = mnt_discard / ".omnigent-tmp-staging"
+
+    def _linux_unlinked_fstat(fd: int) -> os.stat_result:
+        st = _submount_fstat(fd)
+        if st.st_ino == discard_stg_id[1] and not discard_stg.exists():
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, 0, *st[4:]))
+        return st
+
+    monkeypatch.setattr(shared_folders_mod.os, "fstat", _linux_unlinked_fstat)
+    service.abort_upload(discard_up)
+    monkeypatch.undo()
+    assert not discard_stg.exists()
+    assert discard_stg_id not in service._staging_ids()
+
 
 def test_bind_mount_same_dev_distinct_mnt_id_stages_locally_and_mkdir_races_staging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -831,8 +854,9 @@ def test_bind_mount_same_dev_distinct_mnt_id_stages_locally_and_mkdir_races_stag
         service.mkdir(fid, "x/z/w", parents=True)
     monkeypatch.undo()
     assert len(opened_child_fds) == 1
-    with pytest.raises(OSError):
+    with pytest.raises(OSError) as fd_exc:
         os.fstat(opened_child_fds[0])
+    assert fd_exc.value.errno == errno.EBADF
 
 
 def test_cross_instance_settings_cas_uses_shared_lock(
