@@ -155,6 +155,25 @@ def _unlink_windows_owner_evidence(lock_path: Path, *, include_lock: bool = Fals
             record.unlink()
 
 
+def cleanup_windows_owner_evidence(owner_lock_path: Path, *, check_registry: bool = True) -> None:
+    """Remove Windows ``.owner`` and tree census files if *owner_lock_path* is unregistered."""
+    if not IS_WINDOWS:
+        return
+    if not check_registry:
+        _unlink_windows_owner_evidence(owner_lock_path)
+        return
+    # Keep ownership evidence if a failed teardown left a registry entry.
+    try:
+        with _registry_lock(codex_native_process_registry_path()):
+            entries = _read_registry(codex_native_process_registry_path())
+            if entries is not None and not any(
+                entry.owner_lock_path == str(owner_lock_path) for entry in entries
+            ):
+                _unlink_windows_owner_evidence(owner_lock_path)
+    except _RegistryLockTimeout as error:
+        log_registry_lock_timeout("owner cleanup", error)
+
+
 @dataclass
 class CodexNativeProcessOwnerLock:
     """
@@ -167,13 +186,21 @@ class CodexNativeProcessOwnerLock:
     path: Path
     fd: int
 
-    def close(self, *, check_registry: bool = True) -> None:
+    def close(
+        self,
+        *,
+        check_registry: bool = True,
+        cleanup_windows_evidence: bool = True,
+    ) -> None:
         """
         Release the owner lock.
 
         :param check_registry: Whether Windows cleanup verifies the registry before
             removing ``.owner`` and tree census evidence. Pass ``False`` when the
             entry was never registered.
+        :param cleanup_windows_evidence: Whether to inspect/remove Windows ``.owner``
+            and tree census files. Pass ``False`` when registry cleanup could not
+            settle or timed out so evidence stays intact without another lock wait.
         :returns: None.
         """
         if fcntl is not None:
@@ -183,20 +210,8 @@ class CodexNativeProcessOwnerLock:
             os.close(self.fd)
         with contextlib.suppress(OSError):
             self.path.unlink()
-        if IS_WINDOWS:
-            if not check_registry:
-                _unlink_windows_owner_evidence(self.path)
-                return
-            # Keep ownership evidence if a failed teardown left a registry entry.
-            try:
-                with _registry_lock(codex_native_process_registry_path()):
-                    entries = _read_registry(codex_native_process_registry_path())
-                    if entries is not None and not any(
-                        entry.owner_lock_path == str(self.path) for entry in entries
-                    ):
-                        _unlink_windows_owner_evidence(self.path)
-            except _RegistryLockTimeout as error:
-                log_registry_lock_timeout("owner cleanup", error)
+        if cleanup_windows_evidence:
+            cleanup_windows_owner_evidence(self.path, check_registry=check_registry)
 
 
 def codex_native_process_registry_path() -> Path:
@@ -327,12 +342,14 @@ def unregister_codex_native_process(
     session_tag: str,
     *,
     registry_path: Path | None = None,
+    raise_on_lock_timeout: bool = False,
 ) -> None:
     """
     Remove one native Codex process registry entry.
 
     :param session_tag: Unique per-process registry tag.
     :param registry_path: Test override for the registry file path.
+    :param raise_on_lock_timeout: Whether to propagate registry lock timeouts.
     :returns: None.
     """
     if not session_tag:
@@ -346,6 +363,8 @@ def unregister_codex_native_process(
             entries = [entry for entry in current if entry.session_tag != session_tag]
             _write_registry(path, entries)
     except _RegistryLockTimeout as error:
+        if raise_on_lock_timeout:
+            raise
         log_registry_lock_timeout("unregistration", error)
 
 
@@ -360,96 +379,104 @@ def reconcile_codex_native_process_registry(
 
     PID reuse is guarded by comparing the process birth identity recorded at
     spawn. Older entries without that identity retain the command-line tag
-    fallback. Collects under the lock, reaps outside it, and re-takes the lock
-    to merge survivors so slow reaping cannot block launches or drop
-    concurrently registered entries.
+    fallback. Takes a non-blocking cross-process sweep lock before collecting so
+    concurrent reconcilers never double-reap, collects under the registry lock,
+    reaps outside it, and re-takes the registry lock to merge survivors so slow
+    reaping cannot block launches or drop concurrently registered entries.
 
     :param registry_path: Test override for the registry file path.
     :param lock_deadline: Optional monotonic deadline for the initial collection lock.
-    :param raise_on_lock_timeout: Whether to propagate initial lock timeout.
+    :param raise_on_lock_timeout: Whether to propagate registry lock timeouts.
     :returns: Number of reaped process trees.
     """
     path = registry_path or codex_native_process_registry_path()
-    try:
-        with _registry_lock(path, deadline=lock_deadline):
-            entries = _read_registry(path)
-    except _RegistryLockTimeout as error:
-        if raise_on_lock_timeout:
-            raise
-        log_registry_lock_timeout("reconciliation", error)
-        return 0
-    if not entries:
-        return 0
+    with _reconcile_sweep_lock(path) as sweep_acquired:
+        if not sweep_acquired:
+            return 0
+        try:
+            with _registry_lock(path, deadline=lock_deadline):
+                entries = _read_registry(path)
+        except _RegistryLockTimeout as error:
+            if raise_on_lock_timeout:
+                raise
+            log_registry_lock_timeout("reconciliation", error)
+            return 0
+        if not entries:
+            return 0
 
-    reaped = 0
-    removed_by_tag: dict[str, CodexNativeProcessEntry] = {}
-    windows_scan_loaded = False
-    windows_scan: _WindowsTaggedScan | None = None
+        reaped = 0
+        removed_by_tag: dict[str, CodexNativeProcessEntry] = {}
+        windows_scan_loaded = False
+        windows_scan: _WindowsTaggedScan | None = None
 
-    def _cached_windows_scan() -> _WindowsTaggedScan | None:
-        nonlocal windows_scan_loaded, windows_scan
-        if not windows_scan_loaded:
-            windows_scan = _scan_windows_tagged_processes()
-            windows_scan_loaded = True
-        return windows_scan
+        def _cached_windows_scan() -> _WindowsTaggedScan | None:
+            nonlocal windows_scan_loaded, windows_scan
+            if not windows_scan_loaded:
+                windows_scan = _scan_windows_tagged_processes()
+                windows_scan_loaded = True
+            return windows_scan
 
-    for entry in entries:
-        if _owner_lock_held(entry.owner_lock_path):
-            continue
-        if IS_WINDOWS:
-            result = _reap_windows_entry(entry, get_scan=_cached_windows_scan)
-            if result is None:
+        for entry in entries:
+            if _owner_lock_held(entry.owner_lock_path):
                 continue
-            if result:
-                reaped += 1
-            removed_by_tag[entry.session_tag] = entry
-            continue
-        matches_entry = _process_matches_entry(entry)
-        if matches_entry is None:
-            continue
-        if not matches_entry:
-            # The recorded leader is gone, but the tree it wrapped can
-            # outlive it: reap a tagged survivor in the same group before
-            # dropping the entry.
-            result = _reap_tagged_group_survivors(entry)
-            if result is None:
+            if IS_WINDOWS:
+                result = _reap_windows_entry(entry, get_scan=_cached_windows_scan)
+                if result is None:
+                    continue
+                if result:
+                    reaped += 1
+                removed_by_tag[entry.session_tag] = entry
                 continue
-            if result:
-                reaped += 1
-                _reap_tmux_session(entry.tmux_session_name)
+            matches_entry = _process_matches_entry(entry)
+            if matches_entry is None:
+                continue
+            if not matches_entry:
+                # The recorded leader is gone, but the tree it wrapped can
+                # outlive it: reap a tagged survivor in the same group before
+                # dropping the entry.
+                result = _reap_tagged_group_survivors(entry)
+                if result is None:
+                    continue
+                if result:
+                    reaped += 1
+                    _reap_tmux_session(entry.tmux_session_name)
+                removed_by_tag[entry.session_tag] = entry
+                continue
+            result = _terminate_process_group(entry)
+            if not result:
+                continue
+            reaped += 1
+            _reap_tmux_session(entry.tmux_session_name)
             removed_by_tag[entry.session_tag] = entry
-            continue
-        result = _terminate_process_group(entry)
-        if not result:
-            continue
-        reaped += 1
-        _reap_tmux_session(entry.tmux_session_name)
-        removed_by_tag[entry.session_tag] = entry
 
-    if not removed_by_tag:
+        if not removed_by_tag:
+            return reaped
+
+        try:
+            with _registry_lock(path):
+                current = _read_registry(path)
+                if current is None:
+                    return reaped
+                merged = [
+                    entry for entry in current if removed_by_tag.get(entry.session_tag) != entry
+                ]
+                saved = True if len(merged) == len(current) else _write_registry(path, merged)
+                if saved and IS_WINDOWS:
+                    surviving_locks = {
+                        survivor.owner_lock_path
+                        for survivor in merged
+                        if survivor.owner_lock_path is not None
+                    }
+                    for entry in removed_by_tag.values():
+                        if entry.owner_lock_path and entry.owner_lock_path not in surviving_locks:
+                            _unlink_windows_owner_evidence(
+                                Path(entry.owner_lock_path), include_lock=True
+                            )
+        except _RegistryLockTimeout as error:
+            if raise_on_lock_timeout:
+                raise
+            log_registry_lock_timeout("reconciliation writeback", error)
         return reaped
-
-    try:
-        with _registry_lock(path):
-            current = _read_registry(path)
-            if current is None:
-                return reaped
-            merged = [entry for entry in current if removed_by_tag.get(entry.session_tag) != entry]
-            saved = True if len(merged) == len(current) else _write_registry(path, merged)
-            if saved and IS_WINDOWS:
-                surviving_locks = {
-                    survivor.owner_lock_path
-                    for survivor in merged
-                    if survivor.owner_lock_path is not None
-                }
-                for entry in removed_by_tag.values():
-                    if entry.owner_lock_path and entry.owner_lock_path not in surviving_locks:
-                        _unlink_windows_owner_evidence(
-                            Path(entry.owner_lock_path), include_lock=True
-                        )
-    except _RegistryLockTimeout as error:
-        log_registry_lock_timeout("reconciliation writeback", error)
-    return reaped
 
 
 @dataclass(frozen=True)
@@ -629,6 +656,123 @@ def _reap_windows_entry(
 
 
 @contextlib.contextmanager
+def _exclusive_file_lock(
+    lock_path: Path,
+    *,
+    deadline: float | None,
+    blocking: bool,
+    fallback_on_oserror: bool,
+) -> Generator[bool, None, None]:
+    """Acquire an exclusive lock on *lock_path* across threads and processes."""
+    effective_deadline = (
+        time.monotonic() + _REGISTRY_LOCK_TIMEOUT_S if deadline is None else deadline
+    )
+    if IS_WINDOWS:
+        lock: FileLock | None = None
+        acquired_proxy = None
+        try:
+            lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lock = FileLock(str(lock_path))
+            if blocking:
+                timeout = max(0.0, effective_deadline - time.monotonic())
+                acquired_proxy = lock.acquire(timeout=timeout, poll_interval=_REGISTRY_LOCK_POLL_S)
+            else:
+                acquired_proxy = lock.acquire(blocking=False)
+        except TimeoutError as error:
+            if blocking:
+                raise _RegistryLockTimeout(
+                    lock_path, _read_registry_lock_holder_pid(lock_path)
+                ) from error
+        except OSError:
+            if blocking or not fallback_on_oserror:
+                raise
+            _logger.warning("codex-native process lock failed", exc_info=True)
+            yield True
+            return
+        if acquired_proxy is None:
+            yield False
+            return
+        with acquired_proxy:
+            fd = getattr(getattr(lock, "_context", None), "lock_file_fd", None)
+            has_fd = isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0
+            if has_fd:
+                _write_registry_lock_holder_pid(fd)
+            try:
+                yield True
+            finally:
+                if has_fd:
+                    _clear_registry_lock_holder_pid(fd)
+        return
+    if fcntl is None:
+        if deadline is not None and blocking:
+            raise OSError("Codex probe registry lock is unavailable")
+        yield True
+        return
+    acquired = True
+    fd: int | None = None
+    try:
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if not blocking:
+                    acquired = False
+                    break
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _RegistryLockTimeout(
+                        lock_path, _read_registry_lock_holder_pid(lock_path)
+                    ) from error
+                time.sleep(min(_REGISTRY_LOCK_POLL_S, remaining))
+        if acquired:
+            _write_registry_lock_holder_pid(fd)
+        else:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            fd = None
+    except _RegistryLockTimeout:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            fd = None
+        raise
+    except OSError:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            fd = None
+        if not fallback_on_oserror or (deadline is not None and blocking):
+            raise
+        _logger.warning("codex-native process registry lock failed", exc_info=True)
+    try:
+        yield acquired
+    finally:
+        if fd is not None:
+            _clear_registry_lock_holder_pid(fd)
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def _reconcile_sweep_lock(path: Path) -> Generator[bool, None, None]:
+    """Try non-blocking exclusive sweep ownership so concurrent reconciles skip."""
+    with _exclusive_file_lock(
+        Path(f"{path}.sweep.lock"),
+        deadline=0.0,
+        blocking=False,
+        fallback_on_oserror=True,
+    ) as acquired:
+        yield acquired
+
+
+@contextlib.contextmanager
 def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[None, None, None]:
     """
     Serialize the read-modify-write on the shared registry file with a bounded wait.
@@ -646,76 +790,13 @@ def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[No
         ``_REGISTRY_LOCK_TIMEOUT_S``.
     :returns: Context manager guarding the mutation.
     """
-    lock_path = Path(f"{path}.lock")
-    effective_deadline = (
-        time.monotonic() + _REGISTRY_LOCK_TIMEOUT_S if deadline is None else deadline
-    )
-    if IS_WINDOWS:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        timeout = max(0.0, effective_deadline - time.monotonic())
-        lock = FileLock(str(lock_path))
-        try:
-            acquired = lock.acquire(timeout=timeout, poll_interval=_REGISTRY_LOCK_POLL_S)
-        except TimeoutError as error:
-            raise _RegistryLockTimeout(
-                lock_path, _read_registry_lock_holder_pid(lock_path)
-            ) from error
-        with acquired:
-            fd = getattr(getattr(lock, "_context", None), "lock_file_fd", None)
-            if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0:
-                _write_registry_lock_holder_pid(fd)
-            try:
-                yield
-            finally:
-                if isinstance(fd, int) and not isinstance(fd, bool) and fd >= 0:
-                    _clear_registry_lock_holder_pid(fd)
-        return
-    if fcntl is None:
-        if deadline is not None:
-            raise OSError("Codex probe registry lock is unavailable")
+    with _exclusive_file_lock(
+        Path(f"{path}.lock"),
+        deadline=deadline,
+        blocking=True,
+        fallback_on_oserror=True,
+    ):
         yield
-        return
-    fd: int | None = None
-    try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                remaining = effective_deadline - time.monotonic()
-                if remaining <= 0:
-                    raise _RegistryLockTimeout(
-                        lock_path, _read_registry_lock_holder_pid(lock_path)
-                    ) from error
-                time.sleep(min(_REGISTRY_LOCK_POLL_S, remaining))
-        _write_registry_lock_holder_pid(fd)
-    except _RegistryLockTimeout:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            fd = None
-        raise
-    except OSError:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            fd = None
-        if deadline is not None:
-            raise
-        _logger.warning("codex-native process registry lock failed", exc_info=True)
-    try:
-        yield
-    finally:
-        if fd is not None:
-            _clear_registry_lock_holder_pid(fd)
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _read_registry(path: Path) -> list[CodexNativeProcessEntry] | None:

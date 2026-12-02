@@ -110,6 +110,7 @@ from omnigent.harnesses.codex_native.process_registry import (
     CodexNativeProcessOwnerLock,
     _tagged_process_group_members,
     acquire_codex_native_process_owner_lock,
+    cleanup_windows_owner_evidence,
     codex_model_probe_session_tag,
     codex_native_process_alive_for_state_dir,
     codex_native_session_tag_cmdline_arg,
@@ -184,14 +185,83 @@ from omnigent.util.reasoning_effort import (
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_RECONCILE_PROCESS_REGISTRY = reconcile_codex_native_process_registry
+_DEFAULT_REGISTER_PROCESS = register_codex_native_process
+_DEFAULT_UNREGISTER_PROCESS = unregister_codex_native_process
 
 
-def _close_unregistered_owner_lock(owner_lock: CodexNativeProcessOwnerLock) -> None:
-    """Release an owner lock whose entry was never written to the shared registry."""
+def _close_owner_lock(
+    owner_lock: CodexNativeProcessOwnerLock,
+    *,
+    check_registry: bool = True,
+    cleanup_windows_evidence: bool = True,
+) -> None:
+    """Release an owner lock cleanly, tolerating simplified test doubles."""
     try:
-        owner_lock.close(check_registry=False)
+        owner_lock.close(
+            check_registry=check_registry,
+            cleanup_windows_evidence=cleanup_windows_evidence,
+        )
     except TypeError:
-        owner_lock.close()
+        try:
+            owner_lock.close(check_registry=check_registry)
+        except TypeError:
+            owner_lock.close()
+
+
+async def _release_pending_owner_lock(
+    owner_task: asyncio.Task[CodexNativeProcessOwnerLock | None],
+) -> None:
+    """Await a shielded owner-lock acquire task after cancellation and close any handle."""
+    owner_lock: CodexNativeProcessOwnerLock | None = None
+    with contextlib.suppress(BaseException):
+        owner_lock = await owner_task
+    if owner_lock is not None:
+        await asyncio.to_thread(_close_owner_lock, owner_lock, check_registry=False)
+
+
+async def _finish_cancelled_launch_registry(
+    *,
+    owner_lock: CodexNativeProcessOwnerLock | None,
+    reg_task: asyncio.Task[bool] | None,
+    unreg_task: asyncio.Task[None] | None,
+    process_registry_tag: str | None,
+    confirmed_exit: bool,
+    initial_registered: bool,
+    owner_released: bool,
+) -> None:
+    """Settle shielded registration/unregistration work and reconcile owner evidence."""
+    registered = initial_registered
+    if reg_task is not None:
+        with contextlib.suppress(Exception):
+            registered = bool(await reg_task) or registered
+    if unreg_task is None and registered and confirmed_exit and process_registry_tag is not None:
+        with contextlib.suppress(Exception):
+            if unregister_codex_native_process is _DEFAULT_UNREGISTER_PROCESS:
+                await asyncio.to_thread(
+                    unregister_codex_native_process,
+                    process_registry_tag,
+                    raise_on_lock_timeout=True,
+                )
+            else:
+                await asyncio.to_thread(unregister_codex_native_process, process_registry_tag)
+    if unreg_task is not None:
+        with contextlib.suppress(Exception):
+            await unreg_task
+    if owner_lock is not None:
+        check_registry = registered or unreg_task is not None
+        if not owner_released:
+            await asyncio.to_thread(
+                _close_owner_lock,
+                owner_lock,
+                check_registry=check_registry,
+                cleanup_windows_evidence=True,
+            )
+        else:
+            await asyncio.to_thread(
+                cleanup_windows_owner_evidence,
+                owner_lock.path,
+                check_registry=check_registry,
+            )
 
 
 CodexMessage: TypeAlias = _JsonObject
@@ -3307,6 +3377,12 @@ class CodexNativeAppServer:
     _context_history_unknown: bool = field(default=False, init=False, repr=False)
     _skip_launch_registry: bool = field(default=False, init=False, repr=False)
     _process_registered: bool = field(default=True, init=False, repr=False)
+    _pending_registration_task: asyncio.Task[bool] | None = field(
+        default=None, init=False, repr=False
+    )
+    _pending_registry_cleanup: asyncio.Task[None] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def bind_context_client(self, client: CodexAppServerClient) -> None:
         incarnation, generation = self.resident_incarnation_id, self._start_generation
@@ -3377,6 +3453,13 @@ class CodexNativeAppServer:
             *(("old_backend_history_unreconciled",) if self._context_history_unknown else ()),
         )
 
+    async def _settle_pending_registry_cleanup(self) -> None:
+        cleanup = self._pending_registry_cleanup
+        if cleanup is not None and not cleanup.done():
+            await asyncio.shield(cleanup)
+        if self._pending_registry_cleanup is cleanup and (cleanup is None or cleanup.done()):
+            self._pending_registry_cleanup = None
+
     async def _spawn_app_server_process(self, resolved_listen: str) -> None:
         """Spawn one owned app-server incarnation on the selected transport."""
         self.process_registry_tag = f"codex-native-{uuid.uuid4().hex}"
@@ -3404,11 +3487,21 @@ class CodexNativeAppServer:
             app_server_env[CODEX_AUTO_TITLE_SOCKET_ENV] = str(self.socket_path)
         proc_env = codex_app_server_diagnostic_env(app_server_env)
         self._process_registered = False
-        self.process_owner_lock = (
-            None
-            if self._skip_launch_registry
-            else await asyncio.to_thread(acquire_codex_native_process_owner_lock)
-        )
+        self.process_owner_lock = None
+        await self._settle_pending_registry_cleanup()
+        if not self._skip_launch_registry:
+            owner_task = asyncio.create_task(
+                asyncio.to_thread(acquire_codex_native_process_owner_lock),
+                name="codex-native-owner-lock-acquire",
+            )
+            try:
+                self.process_owner_lock = await asyncio.shield(owner_task)
+            except BaseException:
+                self._pending_registry_cleanup = _own_discovery_cleanup(
+                    _release_pending_owner_lock(owner_task),
+                    name="codex-native-owner-acquire-cleanup",
+                )
+                raise
         self.process_start_stamp = None
         try:
             self.proc = await asyncio.create_subprocess_exec(
@@ -3431,24 +3524,47 @@ class CodexNativeAppServer:
             self.process_exit_confirmed = False
         except BaseException:
             if self.process_owner_lock is not None:
-                _close_unregistered_owner_lock(self.process_owner_lock)
-                self.process_owner_lock = None
+                owner_lock, self.process_owner_lock = self.process_owner_lock, None
+                cleanup = _own_discovery_cleanup(
+                    asyncio.to_thread(_close_owner_lock, owner_lock, check_registry=False),
+                    name="codex-native-spawn-owner-cleanup",
+                )
+                self._pending_registry_cleanup = cleanup
+                await asyncio.shield(cleanup)
             raise
         self.process_group_id = _process_group_id(self.proc)
         if self.process_owner_lock is not None:
-            registered = False
-            try:
-                registered = bool(
-                    await asyncio.to_thread(
+            owner_lock = self.process_owner_lock
+            registration = asyncio.create_task(
+                (
+                    asyncio.to_thread(
                         register_codex_native_process,
                         pid=self.proc.pid,
                         pgid=self.process_group_id,
                         session_tag=self.process_registry_tag,
-                        owner_lock_path=self.process_owner_lock.path,
+                        owner_lock_path=owner_lock.path,
+                        raise_on_lock_timeout=True,
                     )
-                )
+                    if register_codex_native_process is _DEFAULT_REGISTER_PROCESS
+                    else asyncio.to_thread(
+                        register_codex_native_process,
+                        pid=self.proc.pid,
+                        pgid=self.process_group_id,
+                        session_tag=self.process_registry_tag,
+                        owner_lock_path=owner_lock.path,
+                    )
+                ),
+                name="codex-native-process-registration",
+            )
+            self._pending_registration_task = registration
+            registered = False
+            try:
+                registered = bool(await asyncio.shield(registration))
+                self._pending_registration_task = None
             except TimeoutError as error:
+                self._pending_registration_task = None
                 log_registry_lock_timeout("registration", error)
+                self._skip_launch_registry = True
                 registered = False
             except BaseException:
                 await self._close_locked()
@@ -3456,8 +3572,14 @@ class CodexNativeAppServer:
             if registered:
                 self._process_registered = True
             else:
-                await asyncio.to_thread(_close_unregistered_owner_lock, self.process_owner_lock)
+                self._skip_launch_registry = True
                 self.process_owner_lock = None
+                cleanup = _own_discovery_cleanup(
+                    asyncio.to_thread(_close_owner_lock, owner_lock, check_registry=False),
+                    name="codex-native-unregistered-owner-cleanup",
+                )
+                self._pending_registry_cleanup = cleanup
+                await asyncio.shield(cleanup)
         self.recent_stderr = []
         self.stderr_task = asyncio.create_task(
             self._stderr_loop(),
@@ -4140,6 +4262,103 @@ class CodexNativeAppServer:
                             self._context_inventory.incarnation, "unknown"
                         )
 
+    async def _teardown_launch_registry(self, *, confirmed_exit: bool) -> None:
+        """Settle pending registration, unregister confirmed exits, and release owner lock."""
+        owner_lock, self.process_owner_lock = self.process_owner_lock, None
+        reg_task, self._pending_registration_task = self._pending_registration_task, None
+        unreg_task: asyncio.Task[None] | None = None
+        cleanup_evidence = True
+        try:
+            await self._settle_pending_registry_cleanup()
+            if reg_task is not None:
+                try:
+                    if await asyncio.shield(reg_task):
+                        self._process_registered = True
+                except TimeoutError as error:
+                    log_registry_lock_timeout("registration", error)
+                    self._skip_launch_registry = True
+                except Exception:
+                    _logger.warning(
+                        "Codex native process registration failed during teardown", exc_info=True
+                    )
+            if (
+                self.process_registry_tag is not None
+                and self._process_registered
+                and confirmed_exit
+            ):
+                unreg_task = asyncio.create_task(
+                    (
+                        asyncio.to_thread(
+                            unregister_codex_native_process,
+                            self.process_registry_tag,
+                            raise_on_lock_timeout=True,
+                        )
+                        if unregister_codex_native_process is _DEFAULT_UNREGISTER_PROCESS
+                        else asyncio.to_thread(
+                            unregister_codex_native_process,
+                            self.process_registry_tag,
+                        )
+                    ),
+                    name="codex-native-process-unregister",
+                )
+                try:
+                    await asyncio.shield(unreg_task)
+                except TimeoutError as error:
+                    log_registry_lock_timeout("unregistration", error)
+                    self._skip_launch_registry = True
+                    cleanup_evidence = False
+        finally:
+            pending_reg = reg_task if reg_task is not None and not reg_task.done() else None
+            pending_unreg = (
+                unreg_task if unreg_task is not None and not unreg_task.done() else None
+            )
+            if owner_lock is not None:
+                if pending_reg is not None or pending_unreg is not None:
+                    owner_close_task = _own_discovery_cleanup(
+                        asyncio.to_thread(
+                            _close_owner_lock,
+                            owner_lock,
+                            check_registry=True,
+                            cleanup_windows_evidence=False,
+                        ),
+                        name="codex-native-owner-lock-fd-close",
+                    )
+                    try:
+                        await asyncio.shield(owner_close_task)
+                    finally:
+                        owner_released = (
+                            owner_close_task.done() and not owner_close_task.cancelled()
+                        )
+                        self._pending_registry_cleanup = _own_discovery_cleanup(
+                            _finish_cancelled_launch_registry(
+                                owner_lock=owner_lock,
+                                reg_task=pending_reg,
+                                unreg_task=pending_unreg,
+                                process_registry_tag=self.process_registry_tag,
+                                confirmed_exit=confirmed_exit,
+                                initial_registered=self._process_registered,
+                                owner_released=owner_released,
+                            ),
+                            name="codex-native-cancelled-registry-cleanup",
+                        )
+                else:
+                    owner_close_task = _own_discovery_cleanup(
+                        asyncio.to_thread(
+                            _close_owner_lock,
+                            owner_lock,
+                            check_registry=self._process_registered,
+                            cleanup_windows_evidence=cleanup_evidence,
+                        ),
+                        name="codex-native-owner-lock-close",
+                    )
+                    self._pending_registry_cleanup = owner_close_task
+                    await asyncio.shield(owner_close_task)
+                    if (
+                        self._pending_registry_cleanup is owner_close_task
+                        and owner_close_task.done()
+                    ):
+                        self._pending_registry_cleanup = None
+
     async def _close_locked(self) -> None:
         """
         Stop the app-server subprocess.
@@ -4189,61 +4408,59 @@ class CodexNativeAppServer:
                 )
         finally:
             group_exit_confirmed = os.name == "posix" and group_empty
-            if (
-                self.process_registry_tag is not None
-                and self._process_registered
-                and (group_exit_confirmed or windows_reaped)
-            ):
-                await asyncio.to_thread(unregister_codex_native_process, self.process_registry_tag)
-            if self.process_owner_lock is not None:
-                await asyncio.to_thread(self.process_owner_lock.close)
-            if self.auto_title_relay is not None:
-                self.auto_title_relay.close()
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self.auto_title_relay.wait_closed(), timeout=1.0)
-                # A newer instance may have rebound the path: unlink only while
-                # it is still this object's relay socket.
-                with contextlib.suppress(FileNotFoundError):
-                    current = os.stat(self.socket_path)
-                    if (current.st_dev, current.st_ino) == self._auto_title_relay_identity:
-                        self.socket_path.unlink()
-                self.auto_title_relay = None
-                self._auto_title_relay_identity = None
+            confirmed_exit = group_exit_confirmed or windows_reaped
             try:
-                if self.stderr_task is not None and self._stderr_diagnostics is not None:
-                    # A descendant can hold the pipe open, so bound the wait.
-                    await asyncio.wait({self.stderr_task}, timeout=1.0)
+                await self._teardown_launch_registry(confirmed_exit=confirmed_exit)
             finally:
                 try:
-                    if self.stderr_task is not None:
-                        self.stderr_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await self.stderr_task
-                    if self.context_catalog_task is not None:
-                        self.context_catalog_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await self.context_catalog_task
+                    if self.auto_title_relay is not None:
+                        self.auto_title_relay.close()
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            await asyncio.wait_for(
+                                self.auto_title_relay.wait_closed(), timeout=1.0
+                            )
+                        # A newer instance may have rebound the path: unlink only while
+                        # it is still this object's relay socket.
+                        with contextlib.suppress(FileNotFoundError):
+                            current = os.stat(self.socket_path)
+                            if (current.st_dev, current.st_ino) == self._auto_title_relay_identity:
+                                self.socket_path.unlink()
+                        self.auto_title_relay = None
+                        self._auto_title_relay_identity = None
+                    if self.stderr_task is not None and self._stderr_diagnostics is not None:
+                        # A descendant can hold the pipe open, so bound the wait.
+                        await asyncio.wait({self.stderr_task}, timeout=1.0)
                 finally:
-                    diagnostics, self._stderr_diagnostics = self._stderr_diagnostics, None
-                    self.proc = None
-                    self.stderr_task = None
-                    self.context_catalog_task = None
-                    self.process_owner_lock = None
-                    # Retain the exact recorded target while its exit is unknown.
-                    if group_exit_confirmed or windows_reaped:
-                        self.process_registry_tag = None
-                        self.process_group_id = None
-                    self.agent_pid = None
                     try:
-                        if diagnostics is not None:
-                            diagnostics.finish()
-                            with contextlib.suppress(Exception):
-                                await asyncio.to_thread(diagnostics.close)
+                        if self.stderr_task is not None:
+                            self.stderr_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await self.stderr_task
+                        if self.context_catalog_task is not None:
+                            self.context_catalog_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await self.context_catalog_task
                     finally:
-                        self.process_exit_confirmed = self.process_exit_confirmed or (
-                            process is not None and process.returncode is not None
-                        )
-                        self.exit_confirmed = self.exit_confirmed or group_exit_confirmed
+                        diagnostics, self._stderr_diagnostics = self._stderr_diagnostics, None
+                        self.proc = None
+                        self.stderr_task = None
+                        self.context_catalog_task = None
+                        self.process_owner_lock = None
+                        # Retain the exact recorded target while its exit is unknown.
+                        if group_exit_confirmed or windows_reaped:
+                            self.process_registry_tag = None
+                            self.process_group_id = None
+                        self.agent_pid = None
+                        try:
+                            if diagnostics is not None:
+                                diagnostics.finish()
+                                with contextlib.suppress(Exception):
+                                    await asyncio.to_thread(diagnostics.close)
+                        finally:
+                            self.process_exit_confirmed = self.process_exit_confirmed or (
+                                process is not None and process.returncode is not None
+                            )
+                            self.exit_confirmed = self.exit_confirmed or group_exit_confirmed
 
     async def _populate_context_catalog(self, source_home: Path) -> None:
         """Best-effort host model metadata for truthful compact progress."""

@@ -148,7 +148,7 @@ def test_reconcile_reaps_outside_registry_lock(
 
     def _reap_checking_lock(*_args: object, **_kwargs: object) -> bool:
         try:
-            with registry._registry_lock(reg_path, deadline=time.monotonic()):
+            with registry._registry_lock(reg_path, deadline=time.monotonic() + 0.2):
                 lock_free_during_reap.append(True)
         except TimeoutError:
             lock_free_during_reap.append(False)
@@ -298,39 +298,152 @@ def test_windows_msvcrt_lock_holder_respects_bound_and_logs_holder_pid(
         _stop_lock_holder(holder, holder_pid)
 
 
+_POSIX_FLOCK_HOLDER_SCRIPT = """
+import fcntl, os, pathlib, sys, time
+
+lock_path = pathlib.Path(sys.argv[1])
+ready_path = pathlib.Path(sys.argv[2])
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    os.write(fd, f" {os.getpid()}\\n".encode("ascii"))
+    ready_path.write_text(str(os.getpid()), encoding="utf-8")
+    time.sleep(60)
+finally:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+"""
+
+
+@_HANG_GUARD
 @pytest.mark.posix_only
-def test_posix_registry_lock_uses_lock_nb_only(
+def test_posix_flock_holder_respects_bound_and_logs_holder_pid(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Default registry lock polling uses LOCK_NB on POSIX, never untimed blocking flock."""
-    import errno
-    import fcntl
-
+    """POSIX registry lock bounds wait when another process holds fcntl.flock(LOCK_EX)."""
     reg_path = tmp_path / "registry.json"
     lock_path = Path(f"{reg_path}.lock")
-    seen_flags: list[int] = []
-
-    def _contended_flock(_fd: int, flags: int) -> None:
-        if flags & fcntl.LOCK_EX:
-            seen_flags.append(flags)
-            if flags & fcntl.LOCK_NB:
-                raise BlockingIOError(errno.EAGAIN, "stalled holder")
-            pytest.fail("blocking LOCK_EX used instead of LOCK_NB")
-
-    monkeypatch.setattr(fcntl, "flock", _contended_flock)
-    monkeypatch.setattr(registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.05, raising=False)
-    with caplog.at_level(logging.WARNING, logger=registry._logger.name):
-        assert (
-            registry.register_codex_native_process(
+    holder, holder_pid = _spawn_lock_holder(tmp_path, _POSIX_FLOCK_HOLDER_SCRIPT, lock_path)
+    try:
+        monkeypatch.setattr(registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.2, raising=False)
+        with caplog.at_level(logging.WARNING, logger=registry._logger.name):
+            started = time.monotonic()
+            registered = registry.register_codex_native_process(
                 pid=200,
                 pgid=200,
                 session_tag="new-tag",
                 owner_lock_path=tmp_path / "new.lock",
                 registry_path=reg_path,
             )
-            is False
+            elapsed = time.monotonic() - started
+        assert registered is False
+        assert elapsed < 1.5
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING and str(lock_path) in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert str(holder_pid) in warnings[0]
+        assert not reg_path.exists()
+    finally:
+        _stop_lock_holder(holder, holder_pid)
+
+
+@_HANG_GUARD
+def test_concurrent_reconcile_skips_second_sweeper_and_reaps_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent reconcilers take the sweep lock non-blocking so one stale entry reaps once."""
+    reg_path, _ = _seed_stale_and_live_entries(tmp_path, monkeypatch)
+    reap_entered = threading.Event()
+    allow_reap_finish = threading.Event()
+    reap_calls: list[str] = []
+    first_result: list[int] = []
+    second_result: list[int] = []
+
+    def _blocking_reap(
+        entry: registry.CodexNativeProcessEntry, *_args: object, **_k: object
+    ) -> bool:
+        reap_calls.append(entry.session_tag)
+        reap_entered.set()
+        assert allow_reap_finish.wait(timeout=5.0)
+        return True
+
+    if registry.IS_WINDOWS:
+        monkeypatch.setattr(registry, "_reap_windows_entry", _blocking_reap)
+    else:
+        monkeypatch.setattr(registry, "_process_matches_entry", lambda _entry: True)
+        monkeypatch.setattr(registry, "_terminate_process_group", _blocking_reap)
+
+    def _first() -> None:
+        first_result.append(
+            registry.reconcile_codex_native_process_registry(registry_path=reg_path)
         )
-    assert seen_flags and all(flags & fcntl.LOCK_NB for flags in seen_flags)
-    assert any(str(lock_path) in record.getMessage() for record in caplog.records)
+
+    def _second() -> None:
+        second_result.append(
+            registry.reconcile_codex_native_process_registry(registry_path=reg_path)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t2 = threading.Thread(target=_second)
+    t1.start()
+    try:
+        assert reap_entered.wait(timeout=5.0)
+        t2_started = time.monotonic()
+        t2.start()
+        t2.join(timeout=1.5)
+        assert not t2.is_alive(), "concurrent reconciler waited instead of skipping on sweep lock"
+        assert time.monotonic() - t2_started < 1.0
+        assert second_result == [0]
+        assert reap_calls == ["tag-stale"]
+    finally:
+        allow_reap_finish.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+    assert not t1.is_alive()
+    assert first_result == [1]
+    assert reap_calls == ["tag-stale"]
+    assert registry._read_registry(reg_path) == []
+
+
+@_HANG_GUARD
+def test_reconcile_writeback_timeout_propagates_when_requested(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 3 writeback lock timeout propagates when raise_on_lock_timeout=True."""
+    reg_path, _ = _seed_stale_and_live_entries(tmp_path, monkeypatch)
+    lock_path = Path(f"{reg_path}.lock")
+    holder_info: list[tuple[subprocess.Popen[str], int]] = []
+
+    def _reap_while_holder_stalls(*_args: object, **_kwargs: object) -> bool:
+        holder_info.append(_spawn_lock_holder(tmp_path, _REGISTRY_LOCK_HOLDER_SCRIPT, reg_path))
+        return True
+
+    if registry.IS_WINDOWS:
+        monkeypatch.setattr(registry, "_reap_windows_entry", _reap_while_holder_stalls)
+    else:
+        monkeypatch.setattr(registry, "_process_matches_entry", lambda _entry: True)
+        monkeypatch.setattr(registry, "_terminate_process_group", _reap_while_holder_stalls)
+
+    monkeypatch.setattr(registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.2, raising=False)
+    try:
+        with pytest.raises(TimeoutError) as exc_info:
+            registry.reconcile_codex_native_process_registry(
+                registry_path=reg_path,
+                raise_on_lock_timeout=True,
+            )
+        assert str(lock_path) in str(exc_info.value)
+        assert str(holder_info[0][1]) in str(exc_info.value)
+    finally:
+        for holder, holder_pid in holder_info:
+            _stop_lock_holder(holder, holder_pid)
