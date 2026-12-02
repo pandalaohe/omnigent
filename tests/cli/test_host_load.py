@@ -40,20 +40,27 @@ def test_host_load_contract(state: str, tmp_path: Path, monkeypatch: pytest.Monk
     now = time.time()
     path = tmp_path / "run" / "host-load.json"
     payload = {
-        "schema": 1,
+        "schema_version": 2,
+        "schema": 2,
         "host_id": "host_a",
         "sampled_at": utc_iso(now),
         "reading_at": utc_iso(now),
         "cpu_count": 24,
+        "cpu_pct": {"10s": 92.0, "60s": 88.5},
         "load1": 96.0,
         "load_equiv": 96.0,
         "estimate": False,
         "load_per_core": 4.0,
         "mem_pct": 50.0,
+        "level_basis": "load",
         "level": "heavy_hold",
         "reason": "load",
+        "since": utc_iso(now - 60),
         "lines": {"heavy": 4.0, "new_session": 5.0},
+        "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
         "lines_synced_at": None,
+        "gpu": None,
+        "user_idle_s": 5.0,
         "path": str(path),
     }
     if state == "warmup":

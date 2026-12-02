@@ -17,7 +17,6 @@ import pytest
 
 from omnigent.host import resource_sampler as sampler_mod
 from omnigent.host.frames import ResourceProcessRow
-from omnigent.host.load_level import FACTORY_LINES, LevelState
 from omnigent.host.resource_sampler import (
     ResourceSampler,
     _apply_payload_cap,
@@ -265,103 +264,86 @@ def test_sample_skips_a_failing_pid(tmp_path: Path) -> None:
     assert all(row.pid not in (1_073_741_824, 1_073_741_825) for row in frame.processes)
 
 
-def test_non_posix_load_waits_for_emulation_warmup(
+def test_non_posix_skips_emulated_load_and_attaches_telemetry_and_hooks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The first Windows zeros are unknown; a warmed-up zero is valid."""
+    """Windows skips psutil.getloadavg, drops estimate, and attaches 1 Hz telemetry + hooks."""
+    import json
+    from datetime import UTC, datetime
+
+    from omnigent.host.host_telemetry import GpuSnapshot, HostTelemetrySampler
+
     monkeypatch.setattr(sampler_mod, "IS_POSIX", False)
-    clock = SimpleNamespace(value=100.0)
+    emulated_load = Mock(side_effect=AssertionError("Windows must not call psutil.getloadavg"))
+    monkeypatch.setattr(sampler_mod.psutil, "getloadavg", emulated_load)
+
+    clock = SimpleNamespace(mono=100.0, wall=1_800_000_000.0)
     monkeypatch.setattr(
         sampler_mod,
         "time",
-        SimpleNamespace(monotonic=lambda: clock.value, time=lambda: clock.value),
+        SimpleNamespace(monotonic=lambda: clock.mono, time=lambda: clock.wall),
     )
-    getloadavg = Mock(
-        side_effect=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (2.5, 0.0, 0.0), (0.0, 0.0, 0.0)]
-    )
-    monkeypatch.setattr(sampler_mod.psutil, "getloadavg", getloadavg)
-    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid())
-    getloadavg.assert_not_called()
 
-    assert sampler._machine_metrics().load1 is None
-    getloadavg.assert_called_once_with()
-    clock.value = 105.0
-    assert sampler._machine_metrics().load1 is None
-    clock.value = 106.0
-    assert sampler._machine_metrics().load1 == 2.5
-    clock.value = 107.0
-    assert sampler._machine_metrics().load1 == 0.0
-
-
-def test_non_posix_load_retries_failed_initialization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only a successful emulation start begins the warmup clock."""
-    monkeypatch.setattr(sampler_mod, "IS_POSIX", False)
-    clock = SimpleNamespace(value=100.0)
+    telemetry = HostTelemetrySampler()
+    # Seed 10 s at 90 % CPU after 50 s at 10 % CPU => 10 s = 90 %, 60 s = 23.33 %.
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    state = SimpleNamespace(busy=0.0, idle=0.0)
     monkeypatch.setattr(
-        sampler_mod,
-        "time",
-        SimpleNamespace(monotonic=lambda: clock.value, time=lambda: clock.value),
-    )
-    getloadavg = Mock(
-        side_effect=[
-            OSError("load unavailable"),
-            (0.0, 0.0, 0.0),
-            (0.0, 0.0, 0.0),
-            (3.25, 0.0, 0.0),
-        ]
-    )
-    monkeypatch.setattr(sampler_mod.psutil, "getloadavg", getloadavg)
-    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid())
-
-    assert sampler._machine_metrics().load1 is None
-    clock.value = 200.0
-    assert sampler._machine_metrics().load1 is None
-    clock.value = 205.0
-    assert sampler._machine_metrics().load1 is None
-    clock.value = 206.0
-    assert sampler._machine_metrics().load1 == 3.25
-    assert getloadavg.call_count == 4
-
-
-@pytest.mark.parametrize("failure_at", [0, 1])
-def test_non_posix_load_failure_preserves_the_sample(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: int
-) -> None:
-    """Startup and later load errors preserve the frame's other metrics."""
-    monkeypatch.setattr(sampler_mod, "IS_POSIX", False)
-    clock = SimpleNamespace(value=100.0)
-    monkeypatch.setattr(
-        sampler_mod,
-        "time",
-        SimpleNamespace(monotonic=lambda: clock.value, time=lambda: clock.value),
-    )
-    readings: list[object] = [(0.0, 0.0, 0.0), (1.5, 0.0, 0.0), (2.0, 0.0, 0.0)]
-    readings[failure_at] = RuntimeError("load unavailable")
-    getloadavg = Mock(side_effect=readings)
-    monkeypatch.setattr(sampler_mod.psutil, "getloadavg", getloadavg)
-    monkeypatch.setattr(
-        sampler_mod.psutil, "virtual_memory", lambda: SimpleNamespace(total=800, available=300)
+        "omnigent.host.host_telemetry.psutil.cpu_times",
+        lambda: times_type(state.busy, 0.0, state.idle, 0.0, 0.0),
     )
     monkeypatch.setattr(
-        sampler_mod.psutil, "disk_usage", lambda path: SimpleNamespace(used=200, total=1000)
+        "omnigent.host.host_telemetry.psutil.virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=400),
     )
-    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid())
-    monkeypatch.setattr(sampler, "_machine_cpu_pct", lambda: 25.0)
+    monkeypatch.setattr("omnigent.host.host_telemetry.read_user_idle_seconds", lambda: 15.5)
 
-    for index in range(3):
-        clock.value = 100.0 + index * 6.0
-        frame = sampler.sample(runner_sessions={}, zygote_pid=None, interval_s=60)
-        assert frame.machine.cpu_pct == 25.0
-        assert (frame.machine.mem_used, frame.machine.mem_total) == (500, 800)
-        assert (frame.machine.disk_used, frame.machine.disk_total) == (200, 1000)
-        assert any(row.pid == os.getpid() for row in frame.processes)
-        if index == failure_at:
-            assert frame.machine.load1 is None
-        if index == 2:
-            assert frame.machine.load1 == 2.0
-    assert getloadavg.call_count == 3
+    telemetry.tick_1hz(40.0, clock.wall - 60.0)
+    for t in range(41, 91):
+        state.busy += 1.0
+        state.idle += 9.0
+        telemetry.tick_1hz(float(t), clock.wall - (100 - t))
+    for t in range(91, 101):
+        state.busy += 9.0
+        state.idle += 1.0
+        telemetry.tick_1hz(float(t), clock.wall - (100 - t))
+    telemetry.record_gpu_sample(100.0, GpuSnapshot(35.0, 4096.0, 24564.0))
+    telemetry.refresh_user_idle()
+
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "writer-a.json").write_text(
+        json.dumps(
+            {
+                "label": "Mode",
+                "value": "active",
+                "reason": "keyboard",
+                "expires_at": datetime.fromtimestamp(clock.wall + 60, UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid(), telemetry=telemetry)
+    frame_idle = sampler.sample(runner_sessions={}, zygote_pid=None, interval_s=60)
+    frame_fast = sampler.sample(runner_sessions={}, zygote_pid=None, interval_s=10)
+
+    emulated_load.assert_not_called()
+    assert frame_idle.machine.load1 is None
+    assert frame_idle.machine.load_equiv is None
+    assert frame_idle.machine.load_per_core is None
+    assert frame_idle.machine.estimate is False
+    assert sampler.sample_load_per_core is None
+    assert frame_idle.machine.cpu_pct_10s == pytest.approx(90.0)
+    assert frame_idle.machine.cpu_pct_60s == pytest.approx(23.33)
+    assert frame_idle.machine.cpu_pct == pytest.approx(23.33)
+    assert frame_fast.machine.cpu_pct == pytest.approx(90.0)
+    assert frame_idle.machine.gpu is not None
+    assert frame_idle.machine.gpu.util_pct == 35.0
+    assert frame_idle.machine.user_idle_s == 15.5
+    assert len(frame_idle.status_entries) == 1
+    assert frame_idle.status_entries[0].writer == "writer-a"
+    assert frame_idle.status_entries[0].value == "active"
 
 
 @pytest.mark.parametrize("load", [1.75, 0.0, None])
@@ -428,6 +410,19 @@ def test_cpu_busy_total_does_not_double_count_linux_guest_times(
     assert busy == 23.0
 
 
+def test_cpu_busy_total_does_not_double_count_windows_interrupt_and_dpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows system time from GetSystemTimes already includes interrupt and dpc."""
+    win_times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    win_times = win_times_type(user=10.0, system=10.0, idle=20.0, interrupt=3.0, dpc=2.0)
+
+    monkeypatch.setattr(sampler_mod.sys, "platform", "win32")
+    busy, total = _cpu_busy_total(win_times)
+    assert total == 40.0
+    assert busy == 20.0
+
+
 def test_payload_cap_keeps_ancestors_of_kept_rows() -> None:
     """A hot descendant pulls its quiet ancestors into the capped payload."""
     rows = [_row(1, 0, 0.0, role="daemon")]
@@ -462,73 +457,3 @@ def test_payload_cap_folds_remaining_rows_under_nearest_kept_parent() -> None:
     assert summary.cpu_pct == 14.0
     assert summary.rss == 14
     assert summary.started_at is None
-
-
-@pytest.mark.parametrize("cadence", [10, 60])
-def test_windows_estimate_uses_minute_cpu_mean(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    cadence: int,
-) -> None:
-    monkeypatch.setattr(sampler_mod, "IS_POSIX", False)
-    clock = SimpleNamespace(value=0.0)
-    monkeypatch.setattr(
-        sampler_mod,
-        "time",
-        SimpleNamespace(
-            monotonic=lambda: clock.value,
-            time=lambda: clock.value,
-        ),
-    )
-    monkeypatch.setattr(sampler_mod.psutil, "getloadavg", lambda: (2.0, 0.0, 0.0))
-    monkeypatch.setattr(sampler_mod.psutil, "cpu_count", lambda **kwargs: 24)
-    monkeypatch.setattr(
-        sampler_mod.psutil, "swap_memory", lambda: SimpleNamespace(used=8, total=16)
-    )
-    times = namedtuple("CpuTimes", "user system idle")
-    monkeypatch.setattr(
-        sampler_mod.psutil, "cpu_times", lambda: times(clock.value * 12, 0, clock.value * 12)
-    )
-    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid())
-    assert sampler._machine_metrics().load_per_core is None
-    for second in range(cadence, 121, cadence):
-        clock.value = float(second)
-        machine = sampler._machine_metrics()
-        assert machine.cpu_count == 24
-        assert machine.load_equiv == 14.0
-        assert machine.load_per_core == pytest.approx(14 / 24)
-        assert machine.estimate is True
-        assert (machine.swap_used, machine.swap_total) == (8, 16)
-
-
-def test_windows_varying_cpu_is_averaged_only_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(sampler_mod, "IS_POSIX", False)
-    clock = SimpleNamespace(value=0.0, busy=0.0, idle=0.0)
-    monkeypatch.setattr(
-        sampler_mod,
-        "time",
-        SimpleNamespace(
-            monotonic=lambda: clock.value,
-            time=lambda: clock.value,
-        ),
-    )
-    monkeypatch.setattr(sampler_mod.psutil, "getloadavg", lambda: (88.8, 0.0, 0.0))
-    monkeypatch.setattr(sampler_mod.psutil, "cpu_count", lambda **kwargs: 24)
-    times = namedtuple("CpuTimes", "user system idle")
-    monkeypatch.setattr(sampler_mod.psutil, "cpu_times", lambda: times(clock.busy, 0, clock.idle))
-    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid())
-    sampler._machine_metrics()
-    state = LevelState()
-    for minute in range(3):
-        for index, second in enumerate((10, 20, 30, 40, 50, 59)):
-            clock.value = float(minute * 60 + second)
-            clock.busy += 24 if index == 0 else 0
-            clock.idle += 0 if index == 0 else 24
-            machine = sampler._machine_metrics()
-            state.add_sample(clock.value, sampler.sample_load_per_core, 50)
-        # Queue/core 3.7 plus mean CPU share 1/6 stays below the heavy line.
-        assert machine.load_per_core == pytest.approx(3.8666666667)
-        assert state.step((minute + 1) * 60, FACTORY_LINES) == ("normal", None)

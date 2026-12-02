@@ -84,6 +84,7 @@ from omnigent.host.frames import (
     HostSkillsResultFrame,
     HostStatFrame,
     HostStatResultFrame,
+    HostStatusEntry,
     HostStopRunnerFrame,
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
@@ -91,6 +92,7 @@ from omnigent.host.frames import (
     ImportLocalSessionChunkAssembler,
     ImportSessionChunkingUnsupportedError,
     LoadLevelReport,
+    ResourceGpu,
     ResourceMachine,
     ResourceProcessRow,
     classify_launch_refusal,
@@ -1957,6 +1959,56 @@ def test_resource_snapshot_frame_round_trip_without_load() -> None:
 
     assert decoded == original
     assert decoded.machine.load1 is None
+
+
+def test_resource_snapshot_frame_round_trip_with_telemetry_and_hooks() -> None:
+    """New optional telemetry fields, CPU-basis report, and status hooks round-trip."""
+    original = HostResourceSnapshotFrame(
+        sampled_at="2026-12-02T13:15:00+00:00",
+        interval_s=10,
+        machine=ResourceMachine(
+            cpu_pct=91.2,
+            mem_used=16 * 1024**3,
+            mem_total=32 * 1024**3,
+            disk_used=100,
+            disk_total=200,
+            load1=None,
+            cpu_count=24,
+            cpu_pct_10s=94.5,
+            cpu_pct_60s=91.2,
+            gpu=ResourceGpu(util_pct=22.5, vram_used_mb=3426.0, vram_total_mb=24564.0),
+            user_idle_s=18.4,
+        ),
+        processes=[],
+        runner_count=2,
+        sampler_cpu_ms=1.2,
+        monitor_rss_delta=1024,
+        load_level=LoadLevelReport(
+            level="heavy_hold",
+            reason="cpu",
+            since="2026-12-02T13:14:00+00:00",
+            heavy=4.0,
+            new_session=5.0,
+            lines_synced_at="2026-12-02T13:00:00+00:00",
+            decision_mem_pct=50.0,
+            basis="cpu",
+            cpu_heavy=85.0,
+            cpu_new_session=95.0,
+            decision_cpu_pct=91.2,
+        ),
+        status_entries=[
+            HostStatusEntry(
+                writer="queue-status",
+                label="Queue mode",
+                value="active · 1/2",
+                reason="user active",
+                since="2026-12-02T13:10:00+00:00",
+                expires_at="2026-12-02T13:20:00+00:00",
+            )
+        ],
+    )
+    decoded = decode_host_frame(encode_host_frame(original))
+    assert decoded == original
 
 
 def test_resource_snapshot_frame_without_started_at_decodes_none() -> None:
@@ -3837,9 +3889,19 @@ def test_runner_exit_rejects_non_boolean_connection_evidence(invalid: object) ->
 def test_load_lines_frame_round_trip_and_validation() -> None:
     frame = HostLoadLinesFrame(4, 5, 90, 2)
     assert decode_host_frame(encode_host_frame(frame)) == frame
+    with_cpu = HostLoadLinesFrame(4, 5, 90, 3, cpu_heavy=80.0, cpu_new_session=92.0)
+    assert decode_host_frame(encode_host_frame(with_cpu)) == with_cpu
     with pytest.raises(ValueError):
         decode_host_frame(
             '{"kind":"host.load_lines","heavy":5,"new_session":4,"mem_pct":90,"revision":1}'
+        )
+    with pytest.raises(ValueError):
+        decode_host_frame(
+            '{"kind":"host.load_lines","heavy":4,"new_session":5,"mem_pct":90,"revision":1,"cpu_heavy":90,"cpu_new_session":80}'
+        )
+    with pytest.raises(ValueError):
+        decode_host_frame(
+            '{"kind":"host.load_lines","heavy":4,"new_session":5,"mem_pct":90,"revision":1,"cpu_heavy":80}'
         )
 
 

@@ -14896,14 +14896,20 @@ async def test_load_publisher_keeps_writing_without_a_tunnel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import itertools
+    from collections import namedtuple
+
     from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
     from omnigent.util.atomic_json import atomic_write_json
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    monkeypatch.setattr(connect_mod.shutil, "which", lambda _name: None)
     host = _make_host_process()
     sampler = _FakeResourceSampler()
     host._resource_sampler = sampler
-    clock = SimpleNamespace(value=0.0)
+    clock = SimpleNamespace(value=1000.0, busy=0.0, idle=0.0)
     monkeypatch.setattr(
         connect_mod,
         "time",
@@ -14913,43 +14919,173 @@ async def test_load_publisher_keeps_writing_without_a_tunnel(
             thread_time=time.thread_time,
         ),
     )
-    original_sample = sampler.sample
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: times_type(clock.busy, 0.0, clock.idle, 0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 12.0)
 
-    def sample(**kwargs: Any) -> HostResourceSnapshotFrame:
-        frame = original_sample(**kwargs)
-        clock.value += 60
-        frame.machine.cpu_count = 24
-        frame.machine.load_per_core = 2.0
-        frame.machine.load_equiv = 48.0
-        frame.machine.estimate = True
-        sampler.sample_load_per_core = 0.5
-        return frame
-
-    monkeypatch.setattr(sampler, "sample", sample)
     writes: list[dict[str, Any]] = []
     complete = asyncio.Event()
     loop = asyncio.get_running_loop()
 
+    real_wait_for = asyncio.wait_for
+
+    async def fake_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None and frame.f_locals.get("self") is host._resource_wake:
+            if host._resource_wake.is_set():
+                return await coro
+            coro.close()
+            if timeout is not None and timeout > 0:
+                clock.value += timeout
+                clock.busy += timeout * 1.0
+                clock.idle += timeout * 9.0
+            await asyncio.sleep(0)
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", fake_wait_for)
+
     def write(path: Path, payload: dict[str, Any]) -> None:
         atomic_write_json(path, payload)
         writes.append(payload)
-        if len(writes) == 11:
+        if len(writes) >= 5:
             loop.call_soon_threadsafe(complete.set)
 
     monkeypatch.setattr(connect_mod, "atomic_write_json", write)
     task = asyncio.create_task(host._resource_publisher_loop())
     try:
-        await asyncio.wait_for(complete.wait(), timeout=3)
+        await real_wait_for(complete.wait(), timeout=5)
     finally:
         await _cancel(task)
         host._resource_executor_for().shutdown(wait=True)
         _cleanup_host(host)
-    assert len(writes) >= 11
-    instants = [datetime.fromisoformat(str(p["sampled_at"])).timestamp() for p in writes[:11]]
-    assert instants == list(range(60, 721, 60))[:11]
+    assert len(writes) >= 5
+    instants = [datetime.fromisoformat(str(p["sampled_at"])).timestamp() for p in writes[:5]]
+    assert all(b - a == 5.0 for a, b in itertools.pairwise(instants))
     payload = json.loads((tmp_path / "run" / "host-load.json").read_text())
+    assert payload["schema_version"] == 2
+    assert payload["level_basis"] == "cpu"
     assert payload["level"] == "spare"
+    assert payload["cpu_pct"]["10s"] == pytest.approx(10.0)
+    assert payload["user_idle_s"] == 12.0
     assert payload["reading_at"] == payload["sampled_at"]
+
+
+async def test_load_publisher_stall_causes_no_catchup_burst_and_wakes_on_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 5 s slow snapshot does not trigger a catch-up tick burst; hold entry wakes WS snapshot."""
+    import itertools
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    monkeypatch.setattr(connect_mod.shutil, "which", lambda _name: None)
+    host = _make_host_process()
+    sampler = _FakeResourceSampler()
+    host._resource_sampler = sampler
+    clock = SimpleNamespace(value=1000.0, busy=0.0, idle=0.0, stalled=False)
+    monkeypatch.setattr(
+        connect_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.value,
+            time=lambda: clock.value,
+            thread_time=time.thread_time,
+        ),
+    )
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: times_type(clock.busy, 0.0, clock.idle, 0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    tick_times: list[float] = []
+    snapshot_times: list[float] = []
+    done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    real_wait_for = asyncio.wait_for
+
+    async def fake_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None and frame.f_locals.get("self") is host._resource_wake:
+            if host._resource_wake.is_set():
+                return await coro
+            coro.close()
+            if timeout is not None and timeout > 0:
+                clock.value += timeout
+                # High CPU (92 %) so host enters heavy_hold once >= 10 s covered.
+                clock.busy += timeout * 9.2
+                clock.idle += timeout * 0.8
+            await asyncio.sleep(0)
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", fake_wait_for)
+
+    original_tick = host._tick_telemetry
+
+    def tick() -> None:
+        tick_times.append(clock.value)
+        original_tick()
+
+    original_sample = sampler.sample
+
+    def slow_first_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
+        snapshot_times.append(clock.value)
+        if not clock.stalled:
+            clock.stalled = True
+            # Simulate a 5 s process-tree walk stall during the first snapshot.
+            clock.value += 5.0
+            clock.busy += 46.0
+            clock.idle += 4.0
+        if len(snapshot_times) >= 2:
+            loop.call_soon_threadsafe(done.set)
+        return original_sample(**kwargs)
+
+    monkeypatch.setattr(host, "_tick_telemetry", tick)
+    monkeypatch.setattr(sampler, "sample", slow_first_sample)
+    task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        await real_wait_for(done.wait(), timeout=5)
+    finally:
+        await _cancel(task)
+        host._resource_executor_for().shutdown(wait=True)
+        _cleanup_host(host)
+
+    # Every pair of ticks must have >= 1 s gap (zero catch-up burst after the 5 s stall).
+    assert len(tick_times) >= 6
+    assert all(b - a >= 1.0 for a, b in itertools.pairwise(tick_times))
+    # First post-stall tick measures the real 5 s interval, then resumes 1 s cadence.
+    assert tick_times[1] - tick_times[0] == pytest.approx(5.0)
+    assert tick_times[2] - tick_times[1] == pytest.approx(1.0)
+    # Second WS snapshot fired early on hold transition (< 60 s idle interval, >= 10 s spacing).
+    assert len(snapshot_times) >= 2
+    assert 10.0 <= snapshot_times[1] - snapshot_times[0] < 60.0
+    assert host._load_report is not None
+    assert host._load_report.level == "heavy_hold"
+    assert host._load_report.reason == "cpu"
 
 
 async def test_load_lines_handler_updates_effective_lines() -> None:
@@ -14957,11 +15093,16 @@ async def test_load_lines_handler_updates_effective_lines() -> None:
 
     host = _make_host_process()
     try:
-        await host._dispatch_host_frame(_RecordingWS(), HostLoadLinesFrame(3, 4, 88, 2))
+        await host._dispatch_host_frame(
+            _RecordingWS(), HostLoadLinesFrame(3, 4, 88, 2, cpu_heavy=80.0, cpu_new_session=92.0)
+        )
         await host._dispatch_host_frame(_RecordingWS(), HostLoadLinesFrame(2, 3, 88, 1))
         assert host._load_lines.heavy == 3
         assert host._load_lines.new_session == 4
         assert host._load_lines.mem_pct == 88
+        assert host._cpu_load_lines.heavy == 80.0
+        assert host._cpu_load_lines.new_session == 92.0
+        assert host._cpu_load_lines.mem_pct == 88
         assert host._load_lines_synced_at is not None
     finally:
         _cleanup_host(host)

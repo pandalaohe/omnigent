@@ -212,10 +212,18 @@ def create_system_status_router(
         if host_registry is not None:
             for (workspace_id, host_id), frame in hub.load_lines_frames().items():
                 old = previous.get((workspace_id, host_id))
-                if old is None or (old.heavy, old.new_session, old.mem_pct) != (
+                if old is None or (
+                    old.heavy,
+                    old.new_session,
+                    old.mem_pct,
+                    old.cpu_heavy,
+                    old.cpu_new_session,
+                ) != (
                     frame.heavy,
                     frame.new_session,
                     frame.mem_pct,
+                    frame.cpu_heavy,
+                    frame.cpu_new_session,
                 ):
                     hub.push_load_lines(host_registry, workspace_id, host_id)
         await hub.save_settings(settings)

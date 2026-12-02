@@ -1,0 +1,587 @@
+"""Whole-machine 1 Hz host telemetry, optional GPU/idle probes, and status hooks.
+
+The host daemon runs :class:`HostTelemetrySampler` independently of the server
+tunnel so ``<data dir>/run/host-load.json`` stays fresh for host-local readers
+and feeds snapshots without repeating per-process tree walks at 1 Hz.
+
+Generic status hooks live in ``<data dir>/run/host-status.d/<writer>.json``.
+The host never creates or cleans that directory; each writer must create it and
+manage its own file. Valid unexpired entries are relayed verbatim.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import math
+import re
+import struct
+import subprocess
+import sys
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import psutil
+
+_logger = logging.getLogger(__name__)
+
+_CPU_WINDOW_SHORT_S = 10.0
+_CPU_WINDOW_LONG_S = 60.0
+_CPU_PRUNE_AGE_S = 60.5
+
+_GPU_WINDOW_S = 12.5
+_GPU_MAX_AGE_S = 15.0
+_GPU_QUERY_ARGS = (
+    "--query-gpu=utilization.gpu,memory.used,memory.total",
+    "--format=csv,noheader,nounits",
+)
+
+STATUS_HOOK_DIR_NAME = "host-status.d"
+STATUS_HOOK_MAX_FILES = 16
+STATUS_HOOK_MAX_BYTES = 4096
+STATUS_HOOK_MAX_LABEL_LEN = 64
+STATUS_HOOK_MAX_VALUE_LEN = 64
+STATUS_HOOK_MAX_REASON_LEN = 160
+_WRITER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+@dataclass(frozen=True)
+class GpuSnapshot:
+    """10 s rolling NVIDIA GPU utilization and VRAM summary."""
+
+    util_pct: float
+    vram_used_mb: float
+    vram_total_mb: float
+
+
+@dataclass(frozen=True)
+class StatusHookEntry:
+    """One validated, unexpired entry from ``<data dir>/run/host-status.d/<writer>.json``."""
+
+    writer: str
+    label: str
+    value: str
+    reason: str | None
+    since: str | None
+    expires_at: str
+
+
+@dataclass(frozen=True)
+class TelemetrySnapshot:
+    """Point-in-time view of the 1 Hz whole-machine sampler."""
+
+    cpu_pct_10s: float | None
+    cpu_pct_60s: float | None
+    cpu_sample_count: int
+    cpu_covered_s: float
+    mem_used: int
+    mem_total: int
+    mem_pct: float | None
+    reading_at: float | None
+    gpu: GpuSnapshot | None
+    user_idle_s: float | None
+
+
+def cpu_busy_total(times: object) -> tuple[float, float]:
+    """Return ``(busy, total)`` CPU seconds from a ``psutil.cpu_times()`` tuple.
+
+    Linux subtracts ``guest`` and ``guest_nice`` (already inside ``user``/``nice``).
+    Windows subtracts ``interrupt`` and ``dpc`` (``psutil``'s ``system`` comes
+    from ``GetSystemTimes()`` kernel minus idle, which already includes both).
+    """
+    if not isinstance(times, tuple):
+        return 0.0, 0.0
+    values = [float(value) for value in times if isinstance(value, (int, float))]
+    total = sum(values)
+    if sys.platform.startswith("linux"):
+        for field_name in ("guest", "guest_nice"):
+            total -= float(getattr(times, field_name, 0.0))
+    elif sys.platform == "win32":
+        for field_name in ("interrupt", "dpc"):
+            total -= float(getattr(times, field_name, 0.0))
+    idle = float(getattr(times, "idle", 0.0)) + float(getattr(times, "iowait", 0.0))
+    return total - idle, total
+
+
+class HostTelemetrySampler:
+    """1 Hz whole-machine CPU/memory ring plus bounded GPU and user-idle state."""
+
+    def __init__(self) -> None:
+        self._prev_cpu: tuple[float, float] | None = None
+        self._last_cpu_mono: float | None = None
+        # Each item is ``(end_mono, cpu_pct, dt_s)``; weighted by interval overlap.
+        self._cpu_samples: deque[tuple[float, float, float]] = deque(maxlen=120)
+        self._reading_at: float | None = None
+        self._mem_used = 0
+        self._mem_total = 0
+        self._mem_pct: float | None = None
+        self._gpu_samples: deque[tuple[float, GpuSnapshot]] = deque(maxlen=4)
+        self._user_idle_s: float | None = None
+
+    def tick_1hz(self, now_mono: float, now_wall: float) -> None:
+        """Record one whole-machine CPU delta and memory reading.
+
+        Zero or negative monotonic intervals are skipped without disturbing the
+        previous baseline; delayed ticks (e.g. after a slow snapshot) record
+        their real elapsed interval ``dt`` so rolling means stay duration-accurate.
+        """
+        if self._last_cpu_mono is not None and now_mono - self._last_cpu_mono <= 0.0:
+            return
+        try:
+            busy, total = cpu_busy_total(psutil.cpu_times())
+        except Exception:
+            _logger.debug("host telemetry could not read machine CPU", exc_info=True)
+        else:
+            prev_cpu = self._prev_cpu
+            prev_mono = self._last_cpu_mono
+            self._prev_cpu = (busy, total)
+            self._last_cpu_mono = now_mono
+            if prev_cpu is not None and prev_mono is not None:
+                dt = now_mono - prev_mono
+                busy_delta = busy - prev_cpu[0]
+                total_delta = total - prev_cpu[1]
+                if dt > 0.0 and total_delta > 0.0:
+                    pct = max(0.0, min(100.0, busy_delta / total_delta * 100.0))
+                    self._cpu_samples.append((now_mono, pct, dt))
+                    self._reading_at = now_wall
+        self._prune_cpu(now_mono)
+        try:
+            memory = psutil.virtual_memory()
+            mem_total = int(memory.total)
+            mem_used = max(0, mem_total - int(memory.available))
+            self._mem_used = mem_used
+            self._mem_total = mem_total
+            self._mem_pct = round(mem_used / mem_total * 100.0, 2) if mem_total > 0 else None
+        except Exception:
+            _logger.debug("host telemetry could not read memory", exc_info=True)
+
+    def record_gpu_sample(self, now_mono: float, sample: GpuSnapshot | None) -> None:
+        """Append one GPU reading (or prune stale readings when *sample* is ``None``)."""
+        if sample is not None:
+            self._gpu_samples.append((now_mono, sample))
+        cutoff = now_mono - _GPU_WINDOW_S
+        while self._gpu_samples and self._gpu_samples[0][0] < cutoff:
+            self._gpu_samples.popleft()
+
+    def refresh_user_idle(self) -> float | None:
+        """Refresh and return seconds since last user keyboard/mouse input."""
+        self._user_idle_s = read_user_idle_seconds()
+        return self._user_idle_s
+
+    def snapshot(self, now_mono: float) -> TelemetrySnapshot:
+        """Compute current rolling CPU means, memory, fresh GPU summary, and idle."""
+        self._prune_cpu(now_mono)
+        cpu_10s, _ = self._window_mean(now_mono, _CPU_WINDOW_SHORT_S)
+        cpu_60s, covered_60s = self._window_mean(now_mono, _CPU_WINDOW_LONG_S)
+        gpu = self._gpu_summary(now_mono)
+        return TelemetrySnapshot(
+            cpu_pct_10s=cpu_10s,
+            cpu_pct_60s=cpu_60s,
+            cpu_sample_count=len(self._cpu_samples),
+            cpu_covered_s=covered_60s,
+            mem_used=self._mem_used,
+            mem_total=self._mem_total,
+            mem_pct=self._mem_pct,
+            reading_at=self._reading_at,
+            gpu=gpu,
+            user_idle_s=self._user_idle_s,
+        )
+
+    def _prune_cpu(self, now_mono: float) -> None:
+        cutoff = now_mono - _CPU_PRUNE_AGE_S
+        while self._cpu_samples and self._cpu_samples[0][0] <= cutoff:
+            self._cpu_samples.popleft()
+
+    def _window_mean(self, now_mono: float, window_s: float) -> tuple[float | None, float]:
+        window_start = now_mono - window_s
+        weighted = 0.0
+        covered = 0.0
+        for end_mono, pct, dt in self._cpu_samples:
+            start_mono = end_mono - dt
+            lo = max(start_mono, window_start)
+            hi = min(end_mono, now_mono)
+            overlap = hi - lo
+            if overlap > 0.0:
+                weighted += pct * overlap
+                covered += overlap
+        if covered <= 0.0:
+            return None, 0.0
+        return round(weighted / covered, 2), covered
+
+    def _gpu_summary(self, now_mono: float) -> GpuSnapshot | None:
+        fresh = [
+            sample for ts, sample in self._gpu_samples if 0.0 <= now_mono - ts <= _GPU_MAX_AGE_S
+        ]
+        if not fresh:
+            return None
+        count = len(fresh)
+        return GpuSnapshot(
+            util_pct=round(sum(item.util_pct for item in fresh) / count, 1),
+            vram_used_mb=round(sum(item.vram_used_mb for item in fresh) / count, 1),
+            vram_total_mb=round(fresh[-1].vram_total_mb, 1),
+        )
+
+
+def parse_nvidia_smi_csv(stdout: str) -> GpuSnapshot | None:
+    """Parse ``nvidia-smi --query-gpu=... --format=csv,noheader,nounits`` output.
+
+    Multi-GPU systems return one line per device; picks the GPU with the highest
+    utilization (tie-break: highest used VRAM) so utilization and VRAM stay
+    coherent for one device.
+    """
+    best: GpuSnapshot | None = None
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            util = float(parts[0])
+            used = float(parts[1])
+            total = float(parts[2])
+        except ValueError:
+            continue
+        if not (
+            math.isfinite(util)
+            and math.isfinite(used)
+            and math.isfinite(total)
+            and total > 0.0
+            and used >= 0.0
+        ):
+            continue
+        candidate = GpuSnapshot(
+            util_pct=max(0.0, min(100.0, util)),
+            vram_used_mb=used,
+            vram_total_mb=total,
+        )
+        if best is None or (candidate.util_pct, candidate.vram_used_mb) > (
+            best.util_pct,
+            best.vram_used_mb,
+        ):
+            best = candidate
+    return best
+
+
+def probe_nvidia_smi_sync(
+    binary: str, *, timeout_s: float = 2.0
+) -> tuple[GpuSnapshot | None, bool]:
+    """Run one bounded, windowless ``nvidia-smi`` query synchronously.
+
+    Intended for a dedicated single-worker thread so it never stalls the 1 Hz
+    CPU sampler or the event loop, regardless of Proactor vs Selector policy.
+
+    :returns: ``(sample, binary_missing)``.
+    """
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout_s,
+        "check": False,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        result = subprocess.run([binary, *_GPU_QUERY_ARGS], **kwargs)
+    except FileNotFoundError:
+        return None, True
+    except (OSError, subprocess.SubprocessError):
+        _logger.debug("nvidia-smi probe failed", exc_info=True)
+        return None, False
+    if result.returncode != 0:
+        return None, False
+    return parse_nvidia_smi_csv(result.stdout), False
+
+
+class _LastInputInfo(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("dwTime", ctypes.c_uint32)]
+
+
+class _UserObjectFlags(ctypes.Structure):
+    _fields_ = [
+        ("fInherit", ctypes.c_int),
+        ("fReserved", ctypes.c_int),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+def _windows_idle_raw() -> tuple[int, bool, int, int] | None:
+    """Return ``(session_id, wsf_visible, last_input_tick32, now_tick32)`` on Win32."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    try:
+        kernel32 = windll.kernel32
+        user32 = windll.user32
+        session_id = ctypes.c_uint32(0)
+        if not kernel32.ProcessIdToSessionId(
+            kernel32.GetCurrentProcessId(), ctypes.byref(session_id)
+        ):
+            return None
+        user32.GetProcessWindowStation.restype = ctypes.c_void_p
+        hwinsta = user32.GetProcessWindowStation()
+        if not hwinsta:
+            return None
+        flags = _UserObjectFlags()
+        needed = ctypes.c_uint32(0)
+        # UOI_FLAGS = 1, WSF_VISIBLE = 0x0001
+        if not user32.GetUserObjectInformationW(
+            ctypes.c_void_p(hwinsta),
+            1,
+            ctypes.byref(flags),
+            ctypes.sizeof(flags),
+            ctypes.byref(needed),
+        ):
+            return None
+        wsf_visible = bool(flags.dwFlags & 0x0001)
+        if session_id.value == 0 or not wsf_visible:
+            return (int(session_id.value), wsf_visible, 0, 0)
+        lii = _LastInputInfo()
+        lii.cbSize = ctypes.sizeof(_LastInputInfo)
+        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        tick32 = int(kernel32.GetTickCount()) & 0xFFFFFFFF
+        return (int(session_id.value), wsf_visible, int(lii.dwTime) & 0xFFFFFFFF, tick32)
+    except Exception:
+        _logger.debug("Win32 user idle probe failed", exc_info=True)
+        return None
+
+
+_macos_libs: tuple[ctypes.CDLL, ctypes.CDLL] | None = None
+_macos_libs_failed = False
+
+
+def _load_macos_idle_libs() -> tuple[ctypes.CDLL, ctypes.CDLL] | None:
+    global _macos_libs, _macos_libs_failed
+    if _macos_libs is not None or _macos_libs_failed:
+        return _macos_libs
+    try:
+        iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        iokit.IOServiceMatching.argtypes = [ctypes.c_char_p]
+        iokit.IOServiceMatching.restype = ctypes.c_void_p
+        iokit.IOServiceGetMatchingService.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        iokit.IOServiceGetMatchingService.restype = ctypes.c_uint32
+        iokit.IORegistryEntryCreateCFProperty.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        iokit.IORegistryEntryCreateCFProperty.restype = ctypes.c_void_p
+        iokit.IOObjectRelease.argtypes = [ctypes.c_uint32]
+        iokit.IOObjectRelease.restype = ctypes.c_int
+
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        cf.CFGetTypeID.restype = ctypes.c_ulong
+        cf.CFNumberGetTypeID.argtypes = []
+        cf.CFNumberGetTypeID.restype = ctypes.c_ulong
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFDataGetTypeID.argtypes = []
+        cf.CFDataGetTypeID.restype = ctypes.c_ulong
+        cf.CFDataGetLength.argtypes = [ctypes.c_void_p]
+        cf.CFDataGetLength.restype = ctypes.c_long
+        cf.CFDataGetBytePtr.argtypes = [ctypes.c_void_p]
+        cf.CFDataGetBytePtr.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+    except Exception:
+        _logger.debug("IOKit/CoreFoundation unavailable for HIDIdleTime", exc_info=True)
+        _macos_libs_failed = True
+        return None
+    _macos_libs = (iokit, cf)
+    return _macos_libs
+
+
+def _macos_idle_seconds() -> float | None:
+    libs = _load_macos_idle_libs()
+    if libs is None:
+        return None
+    iokit, cf = libs
+    service = 0
+    key_ref = None
+    prop_ref = None
+    try:
+        matching = iokit.IOServiceMatching(b"IOHIDSystem")
+        if not matching:
+            return None
+        # IOServiceGetMatchingService consumes one reference to *matching*.
+        service = int(iokit.IOServiceGetMatchingService(0, matching))
+        if not service:
+            return None
+        # kCFStringEncodingUTF8 = 0x08000100
+        key_ref = cf.CFStringCreateWithCString(None, b"HIDIdleTime", 0x08000100)
+        if not key_ref:
+            return None
+        prop_ref = iokit.IORegistryEntryCreateCFProperty(service, key_ref, None, 0)
+        if not prop_ref:
+            return None
+        type_id = cf.CFGetTypeID(prop_ref)
+        ns: int | None = None
+        if type_id == cf.CFNumberGetTypeID():
+            value = ctypes.c_int64(0)
+            # kCFNumberSInt64Type = 4
+            if cf.CFNumberGetValue(prop_ref, 4, ctypes.byref(value)):
+                ns = int(value.value)
+        elif type_id == cf.CFDataGetTypeID():
+            length = int(cf.CFDataGetLength(prop_ref))
+            ptr = cf.CFDataGetBytePtr(prop_ref)
+            if length == 8 and ptr:
+                ns = int(struct.unpack("Q", ctypes.string_at(ptr, 8))[0])
+        if ns is None or ns < 0:
+            return None
+        return round(ns / 1_000_000_000.0, 1)
+    except Exception:
+        _logger.debug("macOS HIDIdleTime probe failed", exc_info=True)
+        return None
+    finally:
+        if prop_ref:
+            cf.CFRelease(prop_ref)
+        if key_ref:
+            cf.CFRelease(key_ref)
+        if service:
+            iokit.IOObjectRelease(service)
+
+
+def read_user_idle_seconds() -> float | None:
+    """Return seconds since last keyboard/mouse input, or ``None`` where unreadable.
+
+    Windows uses ``GetLastInputInfo`` only when the host process runs in an
+    interactive session (``SessionId != 0`` and ``WSF_VISIBLE`` set on the
+    process window station); Session 0 or non-interactive sessions return ``None``.
+    macOS reads IOKit ``IOHIDSystem`` ``HIDIdleTime``; other platforms return ``None``.
+    """
+    if sys.platform == "win32":
+        raw = _windows_idle_raw()
+        if raw is None:
+            return None
+        session_id, wsf_visible, dw_time, tick32 = raw
+        if session_id == 0 or not wsf_visible or dw_time == 0:
+            return None
+        idle_ms = (tick32 - dw_time) & 0xFFFFFFFF
+        return round(idle_ms / 1000.0, 1)
+    if sys.platform == "darwin":
+        return _macos_idle_seconds()
+    return None
+
+
+def _clean_text(value: object, *, max_len: int, required: bool) -> tuple[str | None, bool]:
+    if value is None:
+        return (None, not required)
+    if not isinstance(value, str):
+        return (None, False)
+    if _CONTROL_CHAR_RE.search(value):
+        return (None, False)
+    trimmed = value.strip()
+    if not trimmed:
+        return (None, not required)
+    if len(trimmed) > max_len:
+        return (None, False)
+    return (trimmed, True)
+
+
+def _parse_aware_iso(value: object) -> tuple[str | None, float | None]:
+    if not isinstance(value, str):
+        return None, None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None, None
+    if parsed.utcoffset() is None:
+        return None, None
+    return value, parsed.timestamp()
+
+
+def validate_status_hook_dict(writer: str, raw: object, *, now: float) -> StatusHookEntry | None:
+    """Validate one hook JSON object and enforce strict expiry against *now*."""
+    if not isinstance(writer, str) or not _WRITER_RE.fullmatch(writer):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    label, ok_label = _clean_text(
+        raw.get("label"), max_len=STATUS_HOOK_MAX_LABEL_LEN, required=True
+    )
+    value, ok_value = _clean_text(
+        raw.get("value"), max_len=STATUS_HOOK_MAX_VALUE_LEN, required=True
+    )
+    reason, ok_reason = _clean_text(
+        raw.get("reason"), max_len=STATUS_HOOK_MAX_REASON_LEN, required=False
+    )
+    if not (ok_label and ok_value and ok_reason and label is not None and value is not None):
+        return None
+    expires_raw, expires_ts = _parse_aware_iso(raw.get("expires_at"))
+    if expires_raw is None or expires_ts is None or expires_ts <= now:
+        return None
+    since_val = raw.get("since")
+    since_iso: str | None = None
+    if since_val is not None:
+        since_iso, since_ts = _parse_aware_iso(since_val)
+        if since_iso is None or since_ts is None:
+            return None
+    return StatusHookEntry(
+        writer=writer,
+        label=label,
+        value=value,
+        reason=reason,
+        since=since_iso,
+        expires_at=expires_raw,
+    )
+
+
+def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
+    """Read validated, unexpired entries from ``<data dir>/run/host-status.d/``.
+
+    The host never creates or cleans ``host-status.d/``; missing or symlinked
+    directories yield ``[]``. At most :data:`STATUS_HOOK_MAX_FILES` regular
+    non-symlink files up to :data:`STATUS_HOOK_MAX_BYTES` bytes each are read.
+    """
+    hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
+    try:
+        if hook_dir.is_symlink() or not hook_dir.is_dir():
+            return []
+        candidates = sorted(
+            (
+                entry
+                for entry in hook_dir.iterdir()
+                if entry.name.endswith(".json") and _WRITER_RE.fullmatch(entry.stem) is not None
+            ),
+            key=lambda p: p.name,
+        )
+    except OSError:
+        return []
+
+    entries: list[StatusHookEntry] = []
+    for path in candidates:
+        if len(entries) >= STATUS_HOOK_MAX_FILES:
+            break
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            stat = path.stat(follow_symlinks=False)
+            if stat.st_size > STATUS_HOOK_MAX_BYTES:
+                _logger.debug(
+                    "skipping oversized host-status hook %s (%d B)", path.name, stat.st_size
+                )
+                continue
+            with path.open("rb") as handle:
+                raw_bytes = handle.read(STATUS_HOOK_MAX_BYTES + 1)
+            if len(raw_bytes) > STATUS_HOOK_MAX_BYTES:
+                continue
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            _logger.debug("ignoring unreadable host-status hook %s", path.name, exc_info=True)
+            continue
+        validated = validate_status_hook_dict(path.stem, payload, now=now)
+        if validated is not None:
+            entries.append(validated)
+    return entries

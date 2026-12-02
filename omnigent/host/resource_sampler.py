@@ -29,8 +29,15 @@ import psutil
 from omnigent._platform import IS_POSIX
 from omnigent.host.frames import (
     HostResourceSnapshotFrame,
+    HostStatusEntry,
+    ResourceGpu,
     ResourceMachine,
     ResourceProcessRow,
+)
+from omnigent.host.host_telemetry import (
+    HostTelemetrySampler,
+    cpu_busy_total,
+    read_status_hooks,
 )
 from omnigent.host.load_level import load_equiv
 from omnigent.runner.owner_file import read_owner_entries
@@ -46,10 +53,6 @@ _FOLDED_ROLE = "folded"
 # With no native child list, one process-table walk is at most this frequent
 # even while the server holds a fast-sampling lease.
 _FALLBACK_TREE_INTERVAL_S = 60.0
-
-# Windows load emulation updates every five seconds; allow its first update
-# to finish before treating the initial zero as a measurement.
-_LOADAVG_WARMUP_S = 6.0
 
 _CHILD_BUFFER_SIZE = 1024
 
@@ -157,16 +160,23 @@ class ResourceSampler:
     :param daemon_pid: The host daemon process (the sampler's own process).
     """
 
-    def __init__(self, *, data_dir: Path, daemon_pid: int) -> None:
+    def __init__(
+        self,
+        *,
+        data_dir: Path,
+        daemon_pid: int,
+        telemetry: HostTelemetrySampler | None = None,
+    ) -> None:
         self._data_dir = data_dir
         self._daemon_pid = daemon_pid
+        self._telemetry = telemetry
         # The caller measures thread_time() around sample + encode on the
         # sampler's thread and stores it here; each frame carries the value
         # from the PREVIOUS sample, so this sample cannot measure its own
         # full cost.
         self.last_cpu_ms = 0.0
-        # The classifier averages raw samples once; display metrics use the
-        # Windows minute CPU mean instead of averaging its prefix means again.
+        # The classifier averages raw samples once on POSIX; Windows classifies
+        # from the 1 Hz telemetry ring instead.
         self.sample_load_per_core: float | None = None
         self._machine_cpu_baseline: tuple[float, float] | None = None
         self._daemon_rss_baseline: int | None = None
@@ -174,10 +184,6 @@ class ResourceSampler:
         self._fresh_proc_cache: dict[tuple[int, float], _ProcSample] = {}
         self._native_supported: bool | None = None
         self._fallback_tree: tuple[float, dict[int, list[int]]] | None = None
-        self._loadavg_started_at: float | None = None
-        self._cpu_minute: int | None = None
-        self._cpu_minute_sum = 0.0
-        self._cpu_minute_count = 0
         self._cpu_reading_usable = False
 
     def sample(
@@ -198,10 +204,11 @@ class ResourceSampler:
         :param interval_s: Sampling interval this snapshot is taken under.
         :returns: The snapshot frame.
         """
-        sampled_at = datetime.now(UTC).isoformat(timespec="seconds")
+        now_wall = time.time()
+        sampled_at = datetime.fromtimestamp(now_wall, UTC).isoformat(timespec="seconds")
         self.sample_load_per_core = None
         try:
-            machine = self._machine_metrics()
+            machine = self._machine_metrics(interval_s=interval_s)
             roots = self._collect_roots(runner_sessions, zygote_pid)
             self._fresh_proc_cache = {}
             try:
@@ -210,6 +217,17 @@ class ResourceSampler:
                 # Drop vanished pids' baselines: the fresh cache holds only
                 # the pids that answered this sample.
                 self._proc_cache = self._fresh_proc_cache
+            hooks = [
+                HostStatusEntry(
+                    writer=entry.writer,
+                    label=entry.label,
+                    value=entry.value,
+                    reason=entry.reason,
+                    since=entry.since,
+                    expires_at=entry.expires_at,
+                )
+                for entry in read_status_hooks(self._data_dir, now=now_wall)
+            ]
             return HostResourceSnapshotFrame(
                 sampled_at=sampled_at,
                 interval_s=interval_s,
@@ -218,6 +236,7 @@ class ResourceSampler:
                 runner_count=len(runner_sessions),
                 sampler_cpu_ms=self.last_cpu_ms,
                 monitor_rss_delta=self._monitor_rss_delta(),
+                status_entries=hooks,
             )
         except Exception:
             _logger.debug("resource sample failed; sending an empty snapshot", exc_info=True)
@@ -343,19 +362,30 @@ class ResourceSampler:
         self._fallback_tree = (now, mapping)
         return mapping
 
-    def _machine_metrics(self) -> ResourceMachine:
-        cpu_pct = self._machine_cpu_pct()
-        minute = int(time.time() // 60)
-        if self._cpu_minute != minute:
-            self._cpu_minute = minute
-            self._cpu_minute_sum = 0.0
-            self._cpu_minute_count = 0
-        if self._cpu_reading_usable:
-            self._cpu_minute_sum += cpu_pct
-            self._cpu_minute_count += 1
-        cpu_minute_pct = (
-            self._cpu_minute_sum / self._cpu_minute_count if self._cpu_minute_count else None
+    def _machine_metrics(self, *, interval_s: int = 60) -> ResourceMachine:
+        telemetry_snap = (
+            self._telemetry.snapshot(time.monotonic()) if self._telemetry is not None else None
         )
+        cpu_pct_10s: float | None = None
+        cpu_pct_60s: float | None = None
+        gpu_frame: ResourceGpu | None = None
+        user_idle_s: float | None = None
+        if telemetry_snap is not None:
+            cpu_pct_10s = telemetry_snap.cpu_pct_10s
+            cpu_pct_60s = telemetry_snap.cpu_pct_60s
+            preferred = cpu_pct_60s if interval_s >= 30 else cpu_pct_10s
+            fallback = cpu_pct_10s if interval_s >= 30 else cpu_pct_60s
+            cpu_pct = preferred if preferred is not None else (fallback or 0.0)
+            self._cpu_reading_usable = preferred is not None or fallback is not None
+            if telemetry_snap.gpu is not None:
+                gpu_frame = ResourceGpu(
+                    util_pct=telemetry_snap.gpu.util_pct,
+                    vram_used_mb=telemetry_snap.gpu.vram_used_mb,
+                    vram_total_mb=telemetry_snap.gpu.vram_total_mb,
+                )
+            user_idle_s = telemetry_snap.user_idle_s
+        else:
+            cpu_pct = self._machine_cpu_pct()
         try:
             cpu_count = psutil.cpu_count(logical=True)
         except Exception:  # noqa: BLE001 — independent optional metric
@@ -383,29 +413,18 @@ class ResourceSampler:
             disk_total = 0
         load1: float | None = None
         if IS_POSIX:
-            try:
-                load1 = float(os.getloadavg()[0])
-            except OSError:
-                _logger.debug("resource sampler could not read load", exc_info=True)
-                load1 = None
-        else:
-            try:
-                load1 = float(psutil.getloadavg()[0])
-                now = time.monotonic()
-                if self._loadavg_started_at is None:
-                    self._loadavg_started_at = now
-                if now - self._loadavg_started_at < _LOADAVG_WARMUP_S:
+            getloadavg = getattr(os, "getloadavg", None)
+            if getloadavg is not None:
+                try:
+                    load1 = float(getloadavg()[0])
+                except OSError:
+                    _logger.debug("resource sampler could not read load", exc_info=True)
                     load1 = None
-            except Exception:
-                _logger.debug("resource sampler could not read emulated load", exc_info=True)
-                load1 = None
-        equivalent = load_equiv(load1, cpu_minute_pct, cpu_count, windows=not IS_POSIX)
-        sample_equivalent = load_equiv(
-            load1, cpu_pct if self._cpu_reading_usable else None, cpu_count, windows=not IS_POSIX
-        )
-        self.sample_load_per_core = (
-            sample_equivalent / cpu_count if sample_equivalent is not None and cpu_count else None
-        )
+        # Windows classifies directly from measured 1 Hz CPU %; drop the
+        # emulated ready-queue estimate so it never masks saturation.
+        equivalent = load_equiv(load1, None, cpu_count, windows=False) if IS_POSIX else None
+        per_core = equivalent / cpu_count if equivalent is not None and cpu_count else None
+        self.sample_load_per_core = per_core
         return ResourceMachine(
             cpu_pct=cpu_pct,
             mem_used=mem_used,
@@ -414,11 +433,15 @@ class ResourceSampler:
             disk_total=disk_total,
             load1=load1,
             cpu_count=cpu_count,
-            load_per_core=equivalent / cpu_count if equivalent is not None and cpu_count else None,
+            load_per_core=per_core,
             swap_used=swap_used,
             swap_total=swap_total,
             load_equiv=equivalent,
-            estimate=not IS_POSIX,
+            estimate=False,
+            cpu_pct_10s=cpu_pct_10s,
+            cpu_pct_60s=cpu_pct_60s,
+            gpu=gpu_frame,
+            user_idle_s=user_idle_s,
         )
 
     def _machine_cpu_pct(self) -> float:
@@ -452,18 +475,7 @@ class ResourceSampler:
 
 def _cpu_busy_total(times: object) -> tuple[float, float]:
     """Return ``(busy, total)`` CPU seconds from a psutil cpu_times tuple."""
-    if not isinstance(times, tuple):
-        return 0.0, 0.0
-    values = [float(value) for value in times if isinstance(value, (int, float))]
-    total = sum(values)
-    if sys.platform.startswith("linux"):
-        # On Linux guest / guest_nice are already counted in user / nice
-        # (psutil's own _cpu_tot_time subtracts them), so summing every
-        # field would count them twice.
-        for field_name in ("guest", "guest_nice"):
-            total -= float(getattr(times, field_name, 0.0))
-    idle = float(getattr(times, "idle", 0.0)) + float(getattr(times, "iowait", 0.0))
-    return total - idle, total
+    return cpu_busy_total(times)
 
 
 def _apply_payload_cap(
