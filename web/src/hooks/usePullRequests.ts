@@ -1,6 +1,6 @@
 import { createComment, type Comment } from "./useComments";
 import {
-  isPollingBackoffStatus,
+  errorHttpStatus,
   RECOVERABLE_POLL_BACKOFF_MS,
   useAuthPollingRecovery,
 } from "./useAuthPollingPaused";
@@ -450,6 +450,8 @@ export function pullRequestNotFoundReason(
     : "no_os_env";
 }
 
+const pullRequestHttpStatus = new WeakMap<PullRequestInfo, number>();
+
 export async function fetchPullRequestInfo(
   conversationId: string,
   prUrl?: string,
@@ -473,19 +475,23 @@ export async function fetchPullRequestInfo(
     } catch {
       // Non-JSON body — fall back to the generic reason.
     }
-    return normalizePullRequestInfo({
+    const notFound = normalizePullRequestInfo({
       object: "session.github.info",
       available: false,
       reason: pullRequestNotFoundReason(message),
       // The host answered without naming a provider, so none is assumed.
       provider: null,
     });
+    pullRequestHttpStatus.set(notFound, 404);
+    return notFound;
   }
   if (res.status === 503 && (await isRunnerUnavailable503(res))) {
     throw new RunnerOfflineError();
   }
   if (!res.ok) throw await errorFromResponse(res);
-  return normalizePullRequestInfo((await res.json()) as PullRequestInfo);
+  const info = normalizePullRequestInfo((await res.json()) as PullRequestInfo);
+  pullRequestHttpStatus.set(info, res.status);
+  return info;
 }
 
 /** Poll cadence while the panel is open and the GitHub state can still change.
@@ -750,9 +756,12 @@ function pullRequestInfoQueryOptions(
                     ? 10_000
                     : computePullRequestPollInterval(info);
             if (baseInterval === false) return false;
+            const infoStatus = info ? (pullRequestHttpStatus.get(info) ?? null) : null;
+            const status = errorHttpStatus(query.state.error) ?? infoStatus;
             if (
               query.state.error instanceof RunnerOfflineError ||
-              isPollingBackoffStatus(query.state.error)
+              status === 404 ||
+              status === 409
             ) {
               return Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS);
             }

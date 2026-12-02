@@ -1,6 +1,7 @@
+import { useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  isPollingBackoffStatus,
+  errorHttpStatus,
   RECOVERABLE_POLL_BACKOFF_MS,
   useAuthPollingRecovery,
 } from "@/hooks/useAuthPollingPaused";
@@ -52,12 +53,20 @@ export function useLinkedTerminals(sessionId: string | null) {
   const enabled = Boolean(serverId);
   const queryKey = linkedTerminalsKey(serverId ?? "");
   const authPaused = useAuthPollingRecovery(queryKey, enabled);
+  const lastHttpStatusRef = useRef<{ id: string | null; status: number | null }>({
+    id: serverId,
+    status: null,
+  });
+  if (lastHttpStatusRef.current.id !== serverId) {
+    lastHttpStatusRef.current = { id: serverId, status: null };
+  }
   return useQuery({
     queryKey,
     enabled,
     retry: false,
     queryFn: async ({ signal }) => {
       const res = await authenticatedFetch(linkedTerminalsPath(serverId!), { signal });
+      lastHttpStatusRef.current = { id: serverId, status: res.status };
       if (res.status === 404) return [];
       if (!res.ok) throw await apiErrorFromResponse(res);
       const body = (await res.json()) as { terminals: LinkedTerminal[]; complete: boolean };
@@ -68,8 +77,10 @@ export function useLinkedTerminals(sessionId: string | null) {
     },
     refetchInterval:
       enabled && !authPaused
-        ? (query) =>
-            isPollingBackoffStatus(query.state.error) ? RECOVERABLE_POLL_BACKOFF_MS : 15_000
+        ? (query) => {
+            const status = errorHttpStatus(query.state.error) ?? lastHttpStatusRef.current.status;
+            return status === 404 || status === 409 ? RECOVERABLE_POLL_BACKOFF_MS : 15_000;
+          }
         : false,
   });
 }

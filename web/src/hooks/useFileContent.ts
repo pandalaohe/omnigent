@@ -251,6 +251,12 @@ function cancelResponseBody(response: Response): void {
   void response.body?.cancel().catch(() => {});
 }
 
+function httpStatusError(response: Response): Error & { status: number } {
+  return Object.assign(new Error(`${response.status} ${response.statusText}`), {
+    status: response.status,
+  });
+}
+
 /**
  * Read a raw `?download=true` response into a `Blob` up to `maxBytes`.
  *
@@ -421,7 +427,7 @@ export async function fetchWorkspaceBinaryPreview(
         throw new RawDownloadUnavailableError(`${res.status} ${res.statusText}`);
       }
       cancelResponseBody(res);
-      throw new Error(`${res.status} ${res.statusText}`);
+      throw httpStatusError(res);
     } else if (res.status === 206) {
       const parsed = parseContentRangeHeader(res.headers?.get("content-range"));
       if (parsed && parsed.start === 0) {
@@ -512,7 +518,7 @@ export async function fetchWorkspaceBinaryPreview(
         throw new RawDownloadUnavailableError(`${fullRes.status} ${fullRes.statusText}`);
       }
       cancelResponseBody(fullRes);
-      throw new Error(`${fullRes.status} ${fullRes.statusText}`);
+      throw httpStatusError(fullRes);
     }
     if (fullRes.status !== 200) {
       cancelResponseBody(fullRes);
@@ -537,7 +543,7 @@ export async function fetchWorkspaceBinaryPreview(
       throw new RawDownloadUnavailableError(`${res.status} ${res.statusText}`);
     }
     cancelResponseBody(res);
-    throw new Error(`${res.status} ${res.statusText}`);
+    throw httpStatusError(res);
   }
   const result = await readBoundedBinaryPreviewResponse(res, path, { signal, maxBytes });
   recordResponseEtag(result, res);
@@ -585,7 +591,7 @@ async function fetchFileContentConditional(
     recordResponseEtag(cached, res);
     return cached;
   }
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw httpStatusError(res);
   // Older servers ignore scope; automatic previews must fail closed there.
   if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
     throw new Error("Workspace-constrained file reads are unavailable");
@@ -957,9 +963,10 @@ export function useFileContent(
               query.state.status === "error",
             );
             if (baseInterval === false) return false;
+            // Deleted-file 404 keeps FILE_CONTENT_FAILING_POLL_MS (30 s); 409/offline back off to 60 s.
             if (
               query.state.error instanceof RunnerOfflineError ||
-              isPollingBackoffStatus(query.state.error)
+              isPollingBackoffStatus(query.state.error, [409])
             ) {
               return Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS);
             }
@@ -1050,7 +1057,7 @@ export function useBinaryFilePreview(
       recordResponseEtag(cached, res);
       return cached;
     }
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    if (!res.ok) throw httpStatusError(res);
     const data = (await res.json()) as FileContentResponse;
     const contentType = previewMimeTypeForPath(path!, data.content_type);
     const previewKind = resolveBinaryPreviewKind(path!, contentType);

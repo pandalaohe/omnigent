@@ -4,7 +4,6 @@ import {
   RECOVERABLE_POLL_BACKOFF_MS,
   useAuthPollingRecovery,
 } from "@/hooks/useAuthPollingPaused";
-import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
@@ -167,11 +166,9 @@ export function useWorktreeStatus(
 ) {
   const info = useServerInfo();
   const serverId = isTempConvId(sessionId) ? null : (sessionId ?? null);
-  const serveable = useWorkspaceServeable(serverId ?? undefined);
   const supported =
     info !== "loading" && "worktree_status" in info && info.worktree_status === true;
-  const enabled =
-    supported && Boolean(serverId) && serveable !== false && (options?.enabled ?? true);
+  const enabled = supported && Boolean(serverId) && (options?.enabled ?? true);
   const server = getOmnigentServerIdentity() ?? "unidentified";
   const generation = getOmnigentHostGeneration();
   const queryKey = ["session-worktree-status", server, generation, serverId] as const;

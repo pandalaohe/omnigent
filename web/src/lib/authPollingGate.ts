@@ -5,6 +5,7 @@
 let activeConnectionId: string | null = null;
 let pausedConnectionId: string | null = null;
 let authRecoveryEpoch = 0;
+let authPauseRevision = 0;
 const authPollingListeners = new Set<() => void>();
 let authRecoveryHook: ((connectionId: string | null) => void) | null = null;
 
@@ -49,6 +50,11 @@ export function registerAuthRecoveryHook(hook: (connectionId: string | null) => 
   notifyAuthRecoveryHook();
 }
 
+/** Monotonic counter incremented each time a 401 pause is recorded. */
+export function getAuthPauseRevision(): number {
+  return authPauseRevision;
+}
+
 /**
  * Pause background polling for *connectionId* after a 401.
  * Late responses for a previous server connection are ignored.
@@ -59,6 +65,7 @@ export function pauseAuthPolling(connectionId: string): boolean {
   } else if (connectionId !== activeConnectionId) {
     return false;
   }
+  authPauseRevision += 1;
   const changed = pausedConnectionId !== connectionId;
   pausedConnectionId = connectionId;
   notifyAuthRecoveryHook();
@@ -69,11 +76,18 @@ export function pauseAuthPolling(connectionId: string): boolean {
 /**
  * Clear an active 401 pause for *connectionId* after an authenticated identity
  * response succeeds, bumping {@link getAuthRecoveryEpoch} so paused queries
- * invalidate once. Late completions for an earlier server are ignored.
+ * invalidate once. Late completions for an earlier server or a pause recorded
+ * after *observedPauseRevision* are ignored.
  */
-export function clearAuthPollingOnRecovery(connectionId: string): boolean {
+export function clearAuthPollingOnRecovery(
+  connectionId: string,
+  observedPauseRevision?: number,
+): boolean {
   if (activeConnectionId !== null && connectionId !== activeConnectionId) return false;
   if (pausedConnectionId !== connectionId) return false;
+  if (observedPauseRevision !== undefined && authPauseRevision !== observedPauseRevision) {
+    return false;
+  }
   pausedConnectionId = null;
   authRecoveryEpoch += 1;
   notifyAuthRecoveryHook();

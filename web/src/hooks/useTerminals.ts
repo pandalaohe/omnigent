@@ -3,7 +3,7 @@ import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from "@tansta
 
 import { authenticatedFetch } from "../lib/identity";
 import {
-  isPollingBackoffStatus,
+  errorHttpStatus,
   RECOVERABLE_POLL_BACKOFF_MS,
   useAuthPollingRecovery,
 } from "@/hooks/useAuthPollingPaused";
@@ -251,7 +251,10 @@ export async function fetchTerminals(conversationId: string): Promise<TerminalIn
 export const TERMINAL_LIST_TIMEOUT_MS = 30_000;
 
 /** {@link fetchTerminals}, but null when the runner could not answer (a soft status). */
-async function fetchTerminalList(conversationId: string): Promise<TerminalInfo[] | null> {
+async function fetchTerminalList(
+  conversationId: string,
+  onStatus?: (status: number) => void,
+): Promise<TerminalInfo[] | null> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -262,7 +265,10 @@ async function fetchTerminalList(conversationId: string): Promise<TerminalInfo[]
     }, TERMINAL_LIST_TIMEOUT_MS);
   });
   try {
-    return await Promise.race([readTerminalList(conversationId, controller.signal), deadline]);
+    return await Promise.race([
+      readTerminalList(conversationId, controller.signal, onStatus),
+      deadline,
+    ]);
   } finally {
     clearTimeout(timer);
   }
@@ -271,13 +277,19 @@ async function fetchTerminalList(conversationId: string): Promise<TerminalInfo[]
 async function readTerminalList(
   conversationId: string,
   signal: AbortSignal,
+  onStatus?: (status: number) => void,
 ): Promise<TerminalInfo[] | null> {
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(conversationId)}/resources/terminals?order=asc&limit=1000`,
     { signal },
   );
+  onStatus?.(res.status);
   if (SOFT_TERMINAL_LIST_STATUSES.has(res.status)) return null;
-  if (!res.ok) throw new Error(`terminals fetch failed: ${res.status} ${res.statusText}`);
+  if (!res.ok) {
+    throw Object.assign(new Error(`terminals fetch failed: ${res.status} ${res.statusText}`), {
+      status: res.status,
+    });
+  }
   const json = (await res.json()) as { data?: unknown };
   const rows = Array.isArray(json.data) ? json.data : [];
   const out: TerminalInfo[] = [];
@@ -683,6 +695,13 @@ export function useTerminals(
       ? ["conversation", null, "terminals"]
       : terminalsQueryKey(conversationId);
   const authPaused = useAuthPollingRecovery(queryKey, conversationId !== null);
+  const lastHttpStatusRef = useRef<{ id: string | null; status: number | null }>({
+    id: conversationId,
+    status: null,
+  });
+  if (lastHttpStatusRef.current.id !== conversationId) {
+    lastHttpStatusRef.current = { id: conversationId, status: null };
+  }
   const { data, isLoading, isFetching, error } = useQuery({
     queryKey,
     queryFn: async ({ signal }) => {
@@ -711,7 +730,9 @@ export function useTerminals(
       });
       signal.addEventListener("abort", unsubscribe, { once: true });
       try {
-        const list = await fetchTerminalList(conversationId!);
+        const list = await fetchTerminalList(conversationId!, (status) => {
+          lastHttpStatusRef.current = { id: conversationId, status };
+        });
         if (list !== null) completeTerminalListAt.set(conversationId!, Date.now());
         const byId = readCache();
         for (const terminal of list ?? []) {
@@ -738,7 +759,8 @@ export function useTerminals(
         findAgentTerminal(query.state.data ?? []) !== null,
       );
       if (baseInterval === false) return false;
-      return isPollingBackoffStatus(query.state.error)
+      const status = errorHttpStatus(query.state.error) ?? lastHttpStatusRef.current.status;
+      return status === 404 || status === 409
         ? Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS)
         : baseInterval;
     },

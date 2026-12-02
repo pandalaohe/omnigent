@@ -640,7 +640,9 @@ def _os_env_key(harness: str) -> str:
     return f"HARNESS_{prefix}_OS_ENV"
 
 
-def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
+def _build_harness_spawn_env(
+    env: dict[str, str] | None, *, harness: str | None = None
+) -> dict[str, str]:
     """
     Build the environment for a spawned harness subprocess.
 
@@ -655,13 +657,16 @@ def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
     :param env: Per-spawn overrides merged over ``os.environ`` (caller
         keys win), e.g. ``{"HARNESS_CLAUDE_SDK_MODEL": "claude-opus-4-6"}``.
         ``None`` means no overrides.
+    :param harness: Optional target harness name; when ``"pi"``, strips
+        inherited synthetic-session opt-outs before layering *env*.
     :returns: The harness environment with explicit desktop grants and no runner-auth secrets.
     """
     merged = strip_desktop_session_env(os.environ)
-    # Never inherit Pi synthetic-session opt-outs from the runner's ambient env;
-    # only an explicit per-spawn override (background titles) may pass them.
-    merged.pop("HARNESS_PI_PERMISSION_CONTROLLED", None)
-    merged.pop("HARNESS_PI_USAGE_REPORTING", None)
+    if harness and canonicalize_harness(harness) == "pi":
+        # Never inherit Pi synthetic-session opt-outs from the runner's ambient env;
+        # only an explicit per-spawn override (background titles) may pass them.
+        merged.pop("HARNESS_PI_PERMISSION_CONTROLLED", None)
+        merged.pop("HARNESS_PI_USAGE_REPORTING", None)
     if env:
         merged.update(env)
     return strip_runner_auth_secrets(merged)
@@ -2016,7 +2021,7 @@ class HarnessProcessManager:
         # control-plane auth secret is stripped first so the agent
         # payload running in the harness can't impersonate the runner.
         # See ``_build_harness_spawn_env``.
-        effective_env: dict[str, str] = _build_harness_spawn_env(env)
+        effective_env: dict[str, str] = _build_harness_spawn_env(env, harness=harness)
         # S1 (security): on Windows the harness IPC is a loopback-TCP listener
         # reachable by any local process, so mint a fresh per-spawn bearer token
         # as the access boundary the uid-isolated UDS provides on POSIX. This is

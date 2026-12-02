@@ -19,6 +19,7 @@ import { isFramePath } from "./boardFrame";
 import {
   clearAuthPollingOnRecovery,
   clearAuthPollingPaused,
+  getAuthPauseRevision,
   hasAuthPollingSubscribers,
   isAuthPollingPaused,
   isAuthPollingPausedFor,
@@ -433,9 +434,17 @@ export { clearAuthPollingPaused, isAuthPollingPaused, subscribeAuthPollingPaused
 
 const AUTH_RECOVERY_INITIAL_MS = 5_000;
 const AUTH_RECOVERY_MAX_MS = 60_000;
+const AUTH_RECOVERY_TIMEOUT_MS = 10_000;
 const IDENTITY_ENDPOINT_RE = /(?:^|\/)v1\/me(?:[?#]|$)/;
 
+interface IdentityPayload {
+  user_id: string | null;
+  is_admin?: boolean;
+  preferences?: unknown | null;
+}
+
 let authRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+let authRecoveryController: AbortController | null = null;
 let authRecoveryConnectionId: string | null = null;
 let authRecoveryGeneration = 0;
 let authRecoveryDelayMs = AUTH_RECOVERY_INITIAL_MS;
@@ -445,10 +454,52 @@ function isIdentityEndpoint(url: string): boolean {
   return IDENTITY_ENDPOINT_RE.test(url);
 }
 
+/**
+ * True only when `/v1/me` reports an authenticated viewer (non-null, non-empty
+ * `user_id`). Header mode can return HTTP 200 with `{ user_id: null }` while
+ * signed out, which must not clear a 401 polling pause.
+ */
+function isAuthenticatedIdentityPayload(
+  data: unknown,
+): data is IdentityPayload & { user_id: string } {
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    "user_id" in data &&
+    typeof (data as { user_id?: unknown }).user_id === "string" &&
+    (data as { user_id: string }).user_id.trim().length > 0
+  );
+}
+
+async function adoptIdentityPayload(
+  epoch: number,
+  connectionId: string,
+  stablePreferenceServerId: string,
+  data: IdentityPayload,
+  isStillCurrent: () => boolean = () => identityIsCurrent(epoch, connectionId),
+): Promise<boolean> {
+  if (!isStillCurrent()) return false;
+  currentUserId = data.user_id;
+  currentIsAdmin = data.is_admin ?? false;
+  await initializeUserPreferencesSync(
+    data.preferences,
+    authenticatedFetch,
+    data.user_id,
+    stablePreferenceServerId,
+    connectionId,
+    () => identityIsCurrent(epoch, connectionId),
+  );
+  return isStillCurrent();
+}
+
 function cancelAuthRecoveryProbe(): void {
   if (authRecoveryTimer !== null) {
     clearTimeout(authRecoveryTimer);
     authRecoveryTimer = null;
+  }
+  if (authRecoveryController !== null) {
+    authRecoveryController.abort();
+    authRecoveryController = null;
   }
   authRecoveryGeneration += 1;
   authRecoveryConnectionId = null;
@@ -461,9 +512,9 @@ function pauseAuthForConnection(connectionId: string): void {
   pauseAuthPolling(connectionId);
 }
 
-function clearAuthForConnection(connectionId: string): void {
+function clearAuthForConnection(connectionId: string, observedPauseRevision?: number): void {
   syncAuthConnectionId(currentIdentityConnectionId());
-  clearAuthPollingOnRecovery(connectionId);
+  clearAuthPollingOnRecovery(connectionId, observedPauseRevision);
 }
 
 function scheduleAuthRecoveryProbe(connectionId: string): void {
@@ -492,37 +543,67 @@ async function runAuthRecoveryProbe(connectionId: string, gen: number): Promise<
   if (gen !== authRecoveryGeneration || !isAuthPollingPausedFor(connectionId)) {
     return false;
   }
+  const pauseRevAtStart = getAuthPauseRevision();
+  const stablePreferenceServerId = getOmnigentServerIdentity() ?? "__default__";
+  const controller = new AbortController();
+  authRecoveryController = controller;
   authRecoveryInFlight = true;
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<null>((resolve) => {
+    deadlineTimer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, AUTH_RECOVERY_TIMEOUT_MS);
+  });
+  const fetchAndDecode = (async (): Promise<unknown> => {
+    const res = await hostFetch(
+      "/v1/me",
+      { cache: "no-store", signal: controller.signal },
+      { hostless: true },
+    );
+    if (!res.ok) return null;
+    try {
+      return await res.json();
+    } catch {
+      return null;
+    }
+  })().catch(() => null);
+
   try {
-    const res = await hostFetch("/v1/me", { cache: "no-store" }, { hostless: true });
+    const data = await Promise.race([fetchAndDecode, timedOut]);
     if (gen !== authRecoveryGeneration || !isAuthPollingPausedFor(connectionId)) {
       return false;
     }
-    if (res.ok) {
-      let data: unknown = null;
-      try {
-        data = await res.json();
-      } catch {
-        data = null;
-      }
-      if (gen !== authRecoveryGeneration || !isAuthPollingPausedFor(connectionId)) {
-        return false;
-      }
-      if (typeof data === "object" && data !== null && "user_id" in data) {
-        const record = data as { user_id?: string | null; is_admin?: boolean };
+    if (isAuthenticatedIdentityPayload(data)) {
+      if (identityConnectionId !== connectionId) {
         identityConnectionId = connectionId;
-        currentUserId = record.user_id ?? null;
-        currentIsAdmin = record.is_admin ?? false;
-        identityResolved = true;
-        for (const listener of identityListeners) listener();
-        authRecoveryInFlight = false;
-        clearAuthPollingOnRecovery(connectionId);
-        return true;
+        identityEpoch += 1;
       }
+      const epoch = identityEpoch;
+      const adopted = await adoptIdentityPayload(
+        epoch,
+        connectionId,
+        stablePreferenceServerId,
+        data,
+        () =>
+          gen === authRecoveryGeneration &&
+          isAuthPollingPausedFor(connectionId) &&
+          identityIsCurrent(epoch, connectionId),
+      );
+      if (!adopted) return false;
+      identityResolved = true;
+      for (const listener of identityListeners) listener();
+      authRecoveryInFlight = false;
+      clearAuthForConnection(connectionId, pauseRevAtStart);
+      return true;
     }
   } catch {
     // Still unreachable or unauthenticated; back off and retry.
   } finally {
+    clearTimeout(deadlineTimer);
+    if (authRecoveryController === controller) {
+      authRecoveryController = null;
+    }
     if (gen === authRecoveryGeneration) {
       authRecoveryInFlight = false;
     }
@@ -653,6 +734,7 @@ async function probeIdentity(
   connectionId: string,
   stablePreferenceServerId: string,
 ): Promise<boolean | null> {
+  const pauseRevAtStart = getAuthPauseRevision();
   try {
     const res = await hostFetch("/v1/me", undefined, { hostless: true });
     if (!identityIsCurrent(epoch, connectionId)) return null;
@@ -680,24 +762,17 @@ async function probeIdentity(
       return true;
     }
     if (res.ok) {
-      const data = (await res.json()) as {
-        user_id: string | null;
-        is_admin?: boolean;
-        preferences?: unknown | null;
-      };
-      if (!identityIsCurrent(epoch, connectionId)) return null;
-      currentUserId = data.user_id;
-      currentIsAdmin = data.is_admin ?? false;
-      clearAuthForConnection(connectionId);
-      await initializeUserPreferencesSync(
-        data.preferences,
-        authenticatedFetch,
-        data.user_id,
-        stablePreferenceServerId,
+      const data = (await res.json()) as IdentityPayload;
+      const adopted = await adoptIdentityPayload(
+        epoch,
         connectionId,
-        () => identityIsCurrent(epoch, connectionId),
+        stablePreferenceServerId,
+        data,
       );
-      if (!identityIsCurrent(epoch, connectionId)) return null;
+      if (!adopted) return null;
+      if (isAuthenticatedIdentityPayload(data)) {
+        clearAuthForConnection(connectionId, pauseRevAtStart);
+      }
       return true;
     }
     return !isTransientIdentityStatus(res.status);
@@ -751,9 +826,9 @@ export async function resolveIdentity(): Promise<string | null> {
     identityRetryDelayMs = IDENTITY_RETRY_INITIAL_MS;
     identityRetryAfter = 0;
     cancelIdentityRetry();
-    cancelAuthRecoveryProbe();
+    // Drop any pause belonging to a previous server connection while keeping
+    // a pause already recorded for `preferenceConnectionId` before boot lookup.
     syncAuthConnectionId(preferenceConnectionId);
-    clearAuthPollingPaused();
   }
   if (identityResolved) return currentUserId;
   if (identityPromise) return identityPromise;
@@ -1051,6 +1126,7 @@ export async function authenticatedFetch(
     headers.delete("X-Forwarded-Email");
   }
   const dispatchConnectionId = currentIdentityConnectionId();
+  const pauseRevAtStart = getAuthPauseRevision();
   const recoverySessionId = sessionIdForRecovery(url, init?.method);
   const sentRouting = recoverySessionId === null ? null : getSessionHostRouting(recoverySessionId);
   // Bypass the browser HTTP cache for all API calls. Session
@@ -1233,8 +1309,15 @@ export async function authenticatedFetch(
     return res;
   }
   const urlString = input.toString();
-  if (res.ok && isIdentityEndpoint(urlString)) {
-    clearAuthForConnection(dispatchConnectionId);
+  if (res.ok && isIdentityEndpoint(urlString) && isAuthPollingPausedFor(dispatchConnectionId)) {
+    try {
+      const body = await res.clone().json();
+      if (isAuthenticatedIdentityPayload(body)) {
+        clearAuthForConnection(dispatchConnectionId, pauseRevAtStart);
+      }
+    } catch {
+      // Non-JSON or unreadable clone cannot prove an authenticated identity.
+    }
   }
   handleUnauthorizedResponse(input, res, dispatchConnectionId);
   return res;
