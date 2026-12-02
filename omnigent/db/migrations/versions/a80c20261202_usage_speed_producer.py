@@ -77,6 +77,28 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    connection = op.get_bind()
+    if connection.dialect.name == "mysql":
+        from omnigent.db.migrations.versions.a71c20261113_usage_renewal import (
+            validated_downgrade_cards,
+        )
+
+        migration_context = op.get_context()
+        script = migration_context.script
+        if (
+            script is None
+            or not {"destination_rev", "starting_heads"} <= migration_context.opts.keys()
+        ):
+            raise RuntimeError("cannot validate subscription downgrade target")
+        steps = script.iterate_revisions(
+            migration_context.opts["starting_heads"],
+            migration_context.opts["destination_rev"],
+            select_for_downgrade=True,
+        )
+        # MySQL commits DDL before a later migration can refuse its downgrade.
+        if any(step.revision == "a71c20261113" for step in steps):
+            validated_downgrade_cards(connection)
+
     old_columns = [sa.column(column) for column in _OLD_PK]
     collision = (
         sa.select(*old_columns)
