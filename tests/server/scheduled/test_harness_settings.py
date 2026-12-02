@@ -588,6 +588,7 @@ def test_creator_mode_needs_the_same_harness(
     [
         ("cursor-native", ["--yolo"], "yolo"),
         ("devin-native", ["--permission-mode", "smart"], "smart"),
+        ("native-devin", ["--permission-mode", "smart"], None),
         # Text after ``--`` is the prompt, not an option.
         ("cursor-native", ["--", "--yolo"], None),
     ],
@@ -645,9 +646,56 @@ def test_codex_session_info_requires_the_observed_runner(runner_id: str | None) 
         ("ag-acp", {"omnigent.acp.session_mode": "auto_edit"}, "auto_edit"),
         ("acp:neutral", {"omnigent.acp.session_mode": "review"}, "review"),
         ("ag-acp", {}, None),
+        ("pi", {"omnigent.pi.permission_tier": "auto"}, "auto"),
+        ("pi", {"omnigent.pi.permission_tier": "full"}, "full"),
+        ("pi", {"omnigent.pi.permission_tier": "accept-edits"}, "accept-edits"),
+        (
+            "pi",
+            {
+                "omnigent.pi.permission_tier": "auto",
+                "omnigent.permission_tier.state": (
+                    '{"revision":2,"status":"switching","transaction_id":"live-1"}'
+                ),
+            },
+            "unknown",
+        ),
+        (
+            "pi",
+            {
+                "omnigent.pi.permission_tier": "auto",
+                "omnigent.permission_tier.state": (
+                    '{"revision":2,"status":"blocked","transaction_id":"live-1"}'
+                ),
+            },
+            "unknown",
+        ),
+        ("pi", {}, "ask"),
+        ("pi-native", {"omnigent.pi.permission_tier": "plan"}, "plan"),
+        ("native-pi", {"omnigent.pi.permission_tier": "ask"}, "ask"),
+        ("codex", {"omnigent.codex_sdk.approval_mode": "approve-for-me"}, "approve-for-me"),
+        ("codex", {"omnigent.codex_sdk.approval_mode": "ask-for-approval"}, "ask-for-approval"),
+        ("codex", {"omnigent.codex_sdk.approval_mode": "full-access"}, "full-access"),
+        ("codex", {"omnigent.codex_sdk.approval_mode": "read-only"}, "read-only"),
+        ("codex", {"omnigent.codex_sdk.approval_mode": "default"}, "ask-for-approval"),
+        ("codex", {"omnigent.codex_sdk.approval_mode": " read-only "}, None),
+        ("codex", {"omnigent.codex_sdk.approval_mode": "unsupported"}, None),
+        ("codex", {}, None),
+        ("claude-sdk", {"omnigent.claude_sdk.permission_mode": "auto"}, "auto"),
+        ("claude-sdk", {"omnigent.claude_sdk.permission_mode": "plan"}, "plan"),
+        (
+            "claude-sdk",
+            {"omnigent.claude_sdk.permission_mode": "bypassPermissions"},
+            "bypassPermissions",
+        ),
+        ("claude-sdk", {"omnigent.claude_sdk.permission_mode": "default"}, "default"),
+        ("claude-sdk", {"omnigent.claude_sdk.permission_mode": " plan "}, None),
+        ("claude-sdk", {"omnigent.claude_sdk.permission_mode": "unsupported"}, None),
+        ("claude-sdk", {}, None),
+        ("claude", {"omnigent.claude_sdk.permission_mode": "acceptEdits"}, "acceptEdits"),
+        ("grok-build", {"omnigent.acp.session_mode": "review"}, None),
     ],
 )
-def test_acp_session_permission_mode_reports_tier_or_vendor_mode(
+def test_session_permission_mode_reports_tier_vendor_and_sdk_labels(
     harness: str, labels: dict[str, str], expected: str | None
 ) -> None:
     session = SimpleNamespace(labels=labels, terminal_launch_args=None)

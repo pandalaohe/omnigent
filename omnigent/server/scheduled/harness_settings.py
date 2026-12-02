@@ -235,19 +235,40 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
             return "unknown"
         return observed.mode if observed.runner_id == session.runner_id else "unknown"
     from omnigent.acp_cli_harnesses import is_acp_harness
-    from omnigent.sdk_permission_modes import ACP_SESSION_MODE_LABEL_KEY
-    from omnigent.server.permission_tiers import permission_tier_active, read_permission_state
+    from omnigent.sdk_permission_modes import (
+        ACP_SESSION_MODE_LABEL_KEY,
+        CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY,
+        CODEX_SDK_APPROVAL_MODE_LABEL_KEY,
+        CODEX_SDK_APPROVAL_MODES,
+    )
+    from omnigent.server.permission_tiers import (
+        TIER_HARNESSES,
+        permission_tier_active,
+        read_permission_state,
+    )
 
+    canonical = canonicalize_harness(harness) or harness
+    tier_harness = canonical if canonical in TIER_HARNESSES else harness
+    if permission_tier_active(tier_harness, session.labels):
+        try:
+            state = read_permission_state(session.labels, harness=tier_harness)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            pass
+        else:
+            return state.tier if state.status == "ready" else "unknown"
     if is_acp_harness(harness):
-        if permission_tier_active(harness, session.labels):
-            try:
-                state = read_permission_state(session.labels, harness=harness)
-            except (ValueError, TypeError, json.JSONDecodeError):
-                pass
-            else:
-                return state.tier if state.status == "ready" else "unknown"
         mode = session.labels.get(ACP_SESSION_MODE_LABEL_KEY)
         return mode.strip() if isinstance(mode, str) and mode.strip() else None
+    if canonical == "codex":
+        mode = session.labels.get(CODEX_SDK_APPROVAL_MODE_LABEL_KEY)
+        if isinstance(mode, str) and mode in CODEX_SDK_APPROVAL_MODES:
+            return "ask-for-approval" if mode == "default" else mode
+        return None
+    if canonical == "claude-sdk":
+        mode = session.labels.get(CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY)
+        if isinstance(mode, str) and mode in PERMISSION_LAUNCH_ARGS["claude-native"]:
+            return mode
+        return None
     return _inheritable_permission_mode(session, harness)
 
 

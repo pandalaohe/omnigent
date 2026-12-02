@@ -742,15 +742,33 @@ async def test_codex_helper_pending_stop_saves_restriction_without_effective_eve
 
 
 @pytest.mark.parametrize(
-    ("harness", "field", "value", "label_key"),
+    ("harness", "field", "value", "label_key", "expected_permission_mode"),
     [
-        ("claude-sdk", "permission_mode", "plan", "omnigent.claude_sdk.permission_mode"),
-        ("codex", "approval_mode", "read-only", "omnigent.codex_sdk.approval_mode"),
-        ("codex", "approval_mode", "approve-for-me", "omnigent.codex_sdk.approval_mode"),
+        ("claude-sdk", "permission_mode", "plan", "omnigent.claude_sdk.permission_mode", "plan"),
+        ("codex", "approval_mode", "read-only", "omnigent.codex_sdk.approval_mode", "read-only"),
+        (
+            "codex",
+            "approval_mode",
+            "approve-for-me",
+            "omnigent.codex_sdk.approval_mode",
+            "approve-for-me",
+        ),
+        (
+            "codex",
+            "approval_mode",
+            "default",
+            "omnigent.codex_sdk.approval_mode",
+            "ask-for-approval",
+        ),
     ],
 )
 async def test_create_sdk_permission_label(
-    client: httpx.AsyncClient, harness: str, field: str, value: str, label_key: str
+    client: httpx.AsyncClient,
+    harness: str,
+    field: str,
+    value: str,
+    label_key: str,
+    expected_permission_mode: str,
 ) -> None:
     agent = await create_test_agent(
         client, executor={"type": "omnigent", "config": {"harness": harness}}
@@ -758,6 +776,9 @@ async def test_create_sdk_permission_label(
     response = await client.post("/v1/sessions", json={"agent_id": agent["id"], field: value})
     assert response.status_code == 201, response.text
     assert response.json()["labels"][label_key] == value
+    snapshot = await client.get(f"/v1/sessions/{response.json()['id']}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["permission_mode"] == expected_permission_mode
 
 
 async def test_create_sdk_permission_uses_harness_override(client: httpx.AsyncClient) -> None:
@@ -16776,6 +16797,7 @@ async def test_patch_sdk_permission_forward_controls_label(
         assert response.status_code == 200, response.text
         assert response.json()["labels"][label_key] == value
         assert snapshot.json()["labels"][label_key] == value
+        assert snapshot.json()["permission_mode"] == value
         assert [event[field] for _, event in published if event["type"] == sse_type] == [value]
     else:
         assert response.status_code >= 400, response.text
@@ -16783,6 +16805,7 @@ async def test_patch_sdk_permission_forward_controls_label(
             assert response.status_code == 503, response.text
             assert "not applied" in response.text
         assert label_key not in snapshot.json()["labels"]
+        assert snapshot.json()["permission_mode"] is None
         assert all(event["type"] != sse_type for _, event in published)
 
 
@@ -16908,6 +16931,11 @@ _APPROVE_FOR_ME = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         pytest.param(
             "devin-native", None, ["--permission-mode", "smart"], None, "smart", id="devin"
         ),
+        pytest.param("pi", None, [], None, "auto", id="pi-default"),
+        pytest.param("pi", None, [], "plan", "plan", id="pi-explicit-tier"),
+        pytest.param("pi-native", None, [], "accept-edits", "accept-edits", id="pi-native-tier"),
+        pytest.param("codex", None, [], None, None, id="codex-sdk-unset"),
+        pytest.param("claude-sdk", None, [], None, None, id="claude-sdk-unset"),
         pytest.param(None, "read-only", _APPROVE_FOR_ME, None, None, id="harness-without-modes"),
     ],
 )
