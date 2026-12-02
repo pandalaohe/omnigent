@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 from urllib.parse import urlsplit
 
+from omnigent.tools.exposure import CALL_TOOL, unwrap_meta_call
+
 PermissionTier: TypeAlias = Literal["ask", "plan", "accept-edits", "auto", "full"]
 DenialSource: TypeAlias = Literal["policy", "permission mode", "sandbox", "rule"]
 _logger = logging.getLogger(__name__)
@@ -364,6 +366,7 @@ _READ_NO_PATH = frozenset(
         "search_marketplace",
         "list_permissions",
         "list_plugin_accounts",
+        "search_tools",
     )
 )
 # These operations retain server authorization and must not bypass the plan gate.
@@ -1003,6 +1006,9 @@ def _adapt_unbound_call(
             detail="Malformed tool call",
         )
     try:
+        if name == CALL_TOOL:
+            name, unwrapped = unwrap_meta_call(name, arguments)
+            arguments = dict(unwrapped)
         digest = _digest(arguments)
         native = None
         try:

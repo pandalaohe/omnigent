@@ -499,6 +499,42 @@ def test_antigravity_mcp_calls_classify_the_omnigent_target(
         assert decision(tier, "call_mcp_tool", wrapper).action == action
 
 
+def test_call_tool_permissions_use_the_inner_call_and_search_is_read() -> None:
+    for name, args in (
+        ("sys_session_list", {}),
+        ("sys_session_send", {"session_id": "child-session", "message": "Inspect"}),
+        ("sys_instruction_layer_update", {}),
+    ):
+        for tier in PERMISSION_TIERS:
+            direct = decision(tier, name, args)
+            wrapped = decision(
+                tier,
+                "call_tool",
+                {"name": name, "arguments": args},
+            )
+            assert wrapped.action == direct.action
+            assert wrapped.reason == direct.reason
+
+    for tier in PERMISSION_TIERS:
+        assert decision(tier, "search_tools", {"query": "host load"}).action == Verdict.ALLOW
+    assert (
+        adapt_tool_call(
+            "call_tool",
+            {"name": "sys_session_list", "arguments": {}},
+            posix_host(),
+        ).name
+        == "sys_session_list"
+    )
+    assert (
+        adapt_tool_call(
+            "call_tool",
+            {"name": "call_tool", "arguments": {}},
+            posix_host(),
+        ).status
+        == "invalid"
+    )
+
+
 @pytest.mark.parametrize(
     ("name", "auto_action"),
     [

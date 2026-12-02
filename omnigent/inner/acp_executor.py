@@ -132,6 +132,7 @@ from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
 from omnigent.startup_evidence import claim_startup_boundary, opening_settled
 from omnigent.startup_protocol import ContextEvidenceV2
+from omnigent.tools.exposure import CALL_TOOL, SEARCH_TOOL, unwrap_meta_call
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -3886,6 +3887,12 @@ class AcpExecutor(Executor):
 
     async def _dispatch_bridge_tool(self, name: str, arguments: _AcpJsonObject) -> _AcpJsonObject:
         """Review and execute the same advertised MCP request."""
+        if name == CALL_TOOL:
+            try:
+                name, unwrapped = unwrap_meta_call(name, arguments)
+            except ValueError as exc:
+                return {"error": str(exc)}
+            arguments = dict(unwrapped)
         if self._keep_warm_active:
             self._keep_warm_tool_attempted = True
             return {"error": "Tools are disabled during keep-warm ping."}
@@ -4121,7 +4128,8 @@ class AcpExecutor(Executor):
         if not isinstance(args, dict):
             cached = self._tool_inputs.get(call_id) if call_id else None
             args = cached if isinstance(cached, dict) else {}
-        return str(name), args
+        bound = self._bound_omnigent_call({"title": str(name), "rawInput": args})
+        return bound if bound is not None else (str(name), args)
 
     @property
     def _bypass_permissions(self) -> bool:
@@ -4499,8 +4507,9 @@ class AcpExecutor(Executor):
         if is_agy:
             agy_tool = self._validate_agy_permission_tool(kind, observed.get("name"), arguments)
             if self._managed_agy and (agy_tool is None or agy_tool[0] == "unknown"):
-                bridge_tool = self._bound_omnigent_tool(observed)
-                if bridge_tool is not None:
+                bound_omnigent = self._bound_omnigent_call(observed)
+                if bound_omnigent is not None:
+                    bridge_tool, arguments = bound_omnigent
                     if bridge_tool in _ACP_OMNIGENT_OS_KINDS:
                         from omnigent.tools.builtins.os_env import OS_ENV_TOOL_TYPES
 
@@ -4542,8 +4551,8 @@ class AcpExecutor(Executor):
             **({"bridge_tool": True} if bridge_tool is not None else {}),
         }
 
-    def _bound_omnigent_tool(self, observed: _AcpJsonObject) -> str | None:
-        """Resolve a pending identity against the bridge advertised for this session."""
+    def _bound_omnigent_call(self, observed: _AcpJsonObject) -> tuple[str, _AcpJsonObject] | None:
+        """Resolve a bridge call to its inner name and arguments."""
         name = observed.get("name")
         title = observed.get("title")
         alias = (
@@ -4555,15 +4564,25 @@ class AcpExecutor(Executor):
         )
         if not isinstance(alias, str) or alias not in self._bridge_tool_aliases:
             return None
+        tool = alias
         for prefix in _ACP_OMNIGENT_PREFIXES:
             if alias.startswith(prefix):
                 tool = alias.removeprefix(prefix)
-                return tool if tool.startswith("sys_") else None
-        # An explicit machine name may be unqualified. Display text alone
-        # must exactly match a qualified bridge alias.
-        if name is not None and alias.startswith("sys_"):
-            return alias
-        return None
+                break
+        arguments = observed.get("rawInput")
+        arguments = arguments if isinstance(arguments, dict) else {}
+        if tool == CALL_TOOL:
+            try:
+                inner_name, inner_arguments = unwrap_meta_call(tool, arguments)
+            except ValueError:
+                return tool, arguments
+            return inner_name, dict(inner_arguments)
+        return tool, arguments
+
+    def _bound_omnigent_tool(self, observed: _AcpJsonObject) -> str | None:
+        """Resolve a pending identity against the bridge advertised for this session."""
+        bound = self._bound_omnigent_call(observed)
+        return bound[0] if bound is not None else None
 
     @staticmethod
     def _validate_agy_permission_tool(
@@ -5611,7 +5630,7 @@ class AcpExecutor(Executor):
         """
         if not self._bridge_tool_aliases:
             return False
-        if self._managed_agy and self._bound_omnigent_tool(update) is not None:
+        if self._is_agy_acp and self._bound_omnigent_tool(update) is not None:
             return True
         raw = update.get("rawInput")
         raw_tool = str(raw.get("tool", "")) if isinstance(raw, dict) else ""
@@ -5757,7 +5776,11 @@ class AcpExecutor(Executor):
             raw_input = update.get("rawInput")
             args: _AcpJsonObject = raw_input if isinstance(raw_input, dict) else {}
             is_bridge = self._is_bridge_tool_call(str(raw_title_name), update)
-            if self._is_agy_acp and not is_bridge:
+            bound_bridge = self._bound_omnigent_call(update) if is_bridge else None
+            if bound_bridge is not None:
+                name, norm_args = bound_bridge
+                raw_name = ""
+            elif self._is_agy_acp and not is_bridge:
                 locations = update.get("locations")
                 name, raw_name = _resolve_agy_tool_name(update, args, locations)
                 norm_args = _normalize_agy_tool_args(args, locations, tool_name=name)
@@ -5767,8 +5790,8 @@ class AcpExecutor(Executor):
                 norm_args = args
             if isinstance(call_id, str) and call_id:
                 # Keep raw title/input for unmanaged _extract_tool_call policy fallback.
-                self._tool_names[call_id] = str(raw_title_name)
-                self._tool_inputs[call_id] = args
+                self._tool_names[call_id] = str(name) if is_bridge else str(raw_title_name)
+                self._tool_inputs[call_id] = norm_args if is_bridge else args
                 active_prompt_id = (
                     self._active_turn_prompt_id
                     if turn_prompt_id is _UNSET_PROMPT_ID
@@ -5797,7 +5820,7 @@ class AcpExecutor(Executor):
                 # An agent-native tool ran inside the agent's own loop and never
                 # round-trips Omnigent dispatch. Leaving its id in the correlation
                 # queue would mis-pair the next bridge completion.
-                if not is_bridge:
+                if not is_bridge or name == SEARCH_TOOL:
                     metadata["internally_executed"] = True
                 events.append(ToolCallRequest(name=str(name), args=norm_args, metadata=metadata))
         elif update_type == _UPDATE_TOOL_CALL_UPDATE:

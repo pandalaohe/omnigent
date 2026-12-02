@@ -20,6 +20,8 @@ app; component checks use their own isolated test environment.
   independent row paging, sticky modifiers and terminal input.
 - [Antigravity delegation](features/antigravity-delegation.md): host proof, child
   permission checks, native tree stops and approval withdrawal.
+- [On-demand tool loading](features/on-demand-tool-loading.md): ag-acp core+meta
+  exposure, inner-tool attribution, legacy rollback and bilingual agy acceptance.
 - [Browser shared page](features/browser-shared-page.md): per-tab activity,
   Stop through chat interrupt, and window-owned action claims.
 

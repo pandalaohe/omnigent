@@ -63,6 +63,13 @@ from omnigent.inner.sandbox import HarnessSandboxValidationError
 from omnigent.spec.types import AgentSpec
 from omnigent.tools import ToolManager
 
+
+@pytest.fixture(autouse=True)
+def _legacy_agy_tool_exposure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep this pre-existing fitted-catalog suite on its explicit legacy path."""
+    monkeypatch.setenv("OMNIGENT_TOOL_EXPOSURE", "legacy")
+
+
 # ---------------------------------------------------------------------------
 # Construction / argv
 # ---------------------------------------------------------------------------
