@@ -165,7 +165,6 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
             "sys_instruction_layer*",
             "sys_project_settings_*",
             "sys_session_choice_*",
-            "sys_keep_warm_*",
             "sys_session_get_startup_observation_v1",
         )
     ),
@@ -181,6 +180,12 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         )
     ),
     _CatalogTier(("sys_os_*",)),
+    # Optional settings tools sit below every tool the server instructions or a
+    # runtime notice requires, so adding one can never evict a required tool or
+    # re-inflate a surviving description: the budget is already saturated by
+    # required prose (667b9d901b), and any byte a new tool adds comes out of a
+    # survivor rather than out of an optional tool.
+    _CatalogTier(("sys_keep_warm_*",)),
 )
 _REGISTRY_MCP_TIER_INDEX = next(
     index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*__*" in tier.patterns

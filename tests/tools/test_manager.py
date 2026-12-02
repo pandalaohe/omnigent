@@ -149,6 +149,11 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_project_settings_update",
         "sys_session_choice_read",
         "sys_session_choice_update",
+        # Keep-warm settings tools are registered for every agent and harness, so
+        # every non-agy harness advertises them. agy is the exception: its fitted
+        # MCP catalog sits at the 52 KB budget, so sys_keep_warm_* holds the last
+        # optional tier and is dropped there until on-demand tool loading ships
+        # (26ACP-020, tests/inner/test_acp_executor.py covers the agy side).
         "sys_keep_warm_read",
         "sys_keep_warm_update",
         "sys_quota_floor",

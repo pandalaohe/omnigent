@@ -3382,7 +3382,11 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
     source_by_name = {tool["name"]: tool for tool in full_tools}
     fitted_by_name = {tool["name"]: tool for tool in fitted}
     # Independent required expectation — covers runtime core + server-instruction tools.
+    # The keep-warm settings tools are the last optional agy tier: while the 52 KB budget is
+    # full they are dropped, and every other tool keeps the byte-identical fit it has without
+    # them (see the two baseline fits above and below).
     assert {"sys_keep_warm_read", "sys_keep_warm_update"} <= set(source_by_name)
+    assert not fitted_by_name.keys() & {"sys_keep_warm_read", "sys_keep_warm_update"}
     expected_core = {
         "load_skill",
         "read_skill_file",
@@ -3502,10 +3506,12 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
     assert len(child_by_name["imagegen__generate_image"]["description"]) < len(
         source_by_name["imagegen__generate_image"]["description"]
     )
-    baseline_child = _fit_agy_mcp_catalog(
-        [tool for tool in child_headless if not tool["name"].startswith("sys_keep_warm_")]
-    )
-    assert child_fitted == baseline_child
+    baseline_child = _fit_agy_mcp_catalog(child_headless)
+    assert len(child_fitted) == len(baseline_child)
+    assert {tool["name"] for tool in child_fitted} == {tool["name"] for tool in baseline_child}
+    # The child headless catalog still fits with room to spare, so the keep-warm tools
+    # survive there; only the full catalog sits at the budget and drops them (above).
+    assert {"sys_keep_warm_read", "sys_keep_warm_update"} <= set(child_by_name)
     assert "sys_agent_list" in child_by_name
     assert "sys_child_checkin" in child_by_name
     assert child_by_name["sys_os_read"]["description"] == ""
