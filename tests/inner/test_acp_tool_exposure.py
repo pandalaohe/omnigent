@@ -165,12 +165,15 @@ async def test_dispatch_bridge_tool_unwraps_before_review_and_execution() -> Non
     ex._active_prompt_request_id = 7
     ex._evaluate_permission = AsyncMock(return_value=(True, None, None))  # type: ignore[method-assign]
 
+    ex._handle_session_update(_wrapper_update())
     result = await ex._dispatch_bridge_tool(
         CALL_TOOL, {"name": "sys_host_load", "arguments": {"value": "inner"}}
     )
 
     assert result == {"ok": True}
-    ex._tool_executor.assert_awaited_once_with("sys_host_load", {"value": "inner"})
+    ex._tool_executor.assert_awaited_once_with(
+        "sys_host_load", {"value": "inner"}, call_id="call-1"
+    )
     await_args = ex._evaluate_permission.await_args
     assert await_args is not None
     bound_call = await_args.args[1]
@@ -419,6 +422,140 @@ async def test_rejected_wrapper_cannot_misattribute_the_next_valid_result(
 
     await adapter._stable_tool_executor("sys_host_load", {"value": "inner"})
     assert list(adapter._pending_mcp_call_ids) == []
+
+
+@pytest.mark.asyncio
+async def test_id_only_rejected_wrapper_is_revalidated_before_policy() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    ex._handle_session_update(_wrapper_update(CALL_TOOL, "rejected-id"))
+    ex._policy_evaluator = AsyncMock(
+        return_value=SimpleNamespace(action="POLICY_ACTION_DENY", reason="Denied")
+    )
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    allowed, option_id = await ex._decide_permission(
+        {"toolCall": {"toolCallId": "rejected-id"}, "options": []}
+    )
+
+    assert (allowed, option_id) == (False, None)
+    ex._policy_evaluator.assert_not_called()
+    ex._elicitation_handler.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_managed_dispatch_real_evaluator_applies_inner_deny_policy() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    ex._tool_executor = AsyncMock(return_value={"ok": True})
+    ex._session_id = "session-1"
+    ex._active_prompt_request_id = 7
+    seen: list[dict[str, object]] = []
+
+    async def deny_inner(_phase: str, data: dict[str, object]) -> SimpleNamespace:
+        seen.append(data)
+        return SimpleNamespace(action="POLICY_ACTION_DENY", reason="Denied by policy: inner")
+
+    ex._policy_evaluator = deny_inner  # type: ignore[method-assign]
+    result = await ex._dispatch_bridge_tool(
+        CALL_TOOL, {"name": "sys_host_load", "arguments": {"value": "inner"}}
+    )
+
+    assert "Denied by policy: inner" in result["error"]
+    assert seen == [{"name": "sys_host_load", "arguments": {"value": "inner"}}]
+    ex._tool_executor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unbound_non_agy_machine_name_keeps_base_plan_classification() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="other acp"))
+    ex._turn_permission_tier = "plan"
+
+    allowed, _, _ = await ex._evaluate_permission(
+        {
+            "toolCall": {
+                "name": "write_file",
+                "kind": "other",
+                "rawInput": {"path": "neutral.txt"},
+            },
+            "options": [],
+        }
+    )
+
+    assert allowed is False
+
+
+def test_legacy_real_search_tool_is_not_marked_internal() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex, meta_exposure=False)
+
+    request = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "legacy-search",
+            "name": "mcp_omnigent_search_tools",
+            "kind": "other",
+            "rawInput": {"query": "host"},
+        }
+    )[0]
+
+    assert isinstance(request, ToolCallRequest)
+    assert request.metadata == {"call_id": "legacy-search"}
+
+
+@pytest.mark.asyncio
+async def test_dispatch_uses_originating_ids_when_callbacks_and_terminals_reorder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.runtime.harnesses._executor_adapter as adapter_module
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    _seed_bridge(ex)
+    ex._session_id = "session-1"
+    ex._active_prompt_request_id = 7
+    ex._evaluate_permission = AsyncMock(return_value=(True, None, None))  # type: ignore[method-assign]
+    adapter = ExecutorAdapter(executor_factory=lambda: ex)
+    ex._tool_executor = adapter._stable_tool_executor
+    ctx = _RecordingCtx()
+    adapter._current_ctx = ctx  # type: ignore[assignment]
+    adapter._current_agent = "test-model"
+    dispatched: list[tuple[str, str]] = []
+
+    async def record_dispatch(
+        _ctx: object,
+        _agent: str,
+        name: str,
+        _args: dict[str, object],
+        *,
+        call_id: str,
+    ) -> dict[str, object]:
+        dispatched.append((call_id, name))
+        return {"ok": True}
+
+    monkeypatch.setattr(adapter_module, "_bridge_one_dispatch", record_dispatch)
+    first = ex._handle_session_update(_wrapper_update("sys_host_load", "call-1"))[0]
+    second = ex._handle_session_update(_wrapper_update("sys_session_create", "call-2"))[0]
+    adapter._translate_event(first, ctx)  # type: ignore[arg-type]
+    adapter._translate_event(second, ctx)  # type: ignore[arg-type]
+
+    await ex._dispatch_bridge_tool(
+        CALL_TOOL, {"name": "sys_session_create", "arguments": {"value": "inner"}}
+    )
+    terminal = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "completed",
+            "rawOutput": {"ok": True},
+        }
+    )[0]
+    adapter._translate_event(terminal, ctx)  # type: ignore[arg-type]
+    await ex._dispatch_bridge_tool(
+        CALL_TOOL, {"name": "sys_host_load", "arguments": {"value": "inner"}}
+    )
+
+    assert dispatched == [("call-2", "sys_session_create"), ("call-1", "sys_host_load")]
 
 
 @pytest.mark.asyncio

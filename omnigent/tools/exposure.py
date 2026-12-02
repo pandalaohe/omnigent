@@ -160,7 +160,9 @@ def search_catalog(deferred: Sequence[ToolSchema], query: str, limit: int = 8) -
         name = schema.get("name")
         if not isinstance(name, str) or not name:
             continue
-        if trimmed_query == name.lower() or normalized_query == name.lower():
+        if trimmed_query == name.lower():
+            score = 101_000
+        elif normalized_query == name.lower():
             score = 100_000
         elif (
             not query_words

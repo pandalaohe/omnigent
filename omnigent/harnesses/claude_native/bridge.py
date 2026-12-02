@@ -1874,18 +1874,16 @@ class ClaudeNativeToolRelay:
                 if isinstance(current, list)
                 else []
             )
-        relay_info = {
-            **self._relay_info,
-            "tools": advertised,
-            "updated_at": time.time(),
-        }
+        relay_info = {**self._relay_info, "tools": advertised}
         if allowed is None:
             relay_info.pop("allowed_tools", None)
             relay_info.pop("meta_exposure", None)
         else:
             relay_info["allowed_tools"] = allowed
             relay_info["meta_exposure"] = True
-        _publish_tool_relay(self._bridge_dir, relay_info)
+        # Catalog publication is the final fallible step. Connection metadata and
+        # its env file stay byte-stable across a catalog-only refresh.
+        _publish_tool_relay(self._bridge_dir, relay_info, write_connection=False)
         self._relay_info = relay_info
         self._allowed_tool_names = _relay_allowed_tool_names(relay_info)
         self._meta_exposure = allowed is not None
@@ -10889,15 +10887,20 @@ def _session_tool_relay_file(bridge_dir: Path, session_id: object) -> Path | Non
     return bridge_dir / f"tool_relay.{digest}.json"
 
 
-def _activate_tool_relay(bridge_dir: Path, relay_info: _JsonObject) -> None:
+def _activate_tool_relay(
+    bridge_dir: Path, relay_info: _JsonObject, *, write_connection: bool = True
+) -> None:
     _write_json_file(bridge_dir / _TOOL_RELAY_FILE, relay_info)
-    _write_private_file(
-        bridge_dir / _TOOL_RELAY_ENV_FILE,
-        f"OMNIGENT_RELAY_URL='{relay_info['url']}'\nOMNIGENT_RELAY_TOKEN='{relay_info['token']}'\n",
-    )
+    if write_connection:
+        _write_private_file(
+            bridge_dir / _TOOL_RELAY_ENV_FILE,
+            f"OMNIGENT_RELAY_URL='{relay_info['url']}'\nOMNIGENT_RELAY_TOKEN='{relay_info['token']}'\n",
+        )
 
 
-def _publish_tool_relay(bridge_dir: Path, relay_info: _JsonObject) -> None:
+def _publish_tool_relay(
+    bridge_dir: Path, relay_info: _JsonObject, *, write_connection: bool = True
+) -> None:
     with _bridge_metadata_write_lock(bridge_dir):
         config = _read_json_file(bridge_dir / _CONFIG_FILE)
         active = config.get("active_session_id") or config.get("conversation_id")
@@ -10908,7 +10911,7 @@ def _publish_tool_relay(bridge_dir: Path, relay_info: _JsonObject) -> None:
             _write_json_file(candidate, relay_info)
             if active != relay_info["session_id"]:
                 return
-        _activate_tool_relay(bridge_dir, relay_info)
+        _activate_tool_relay(bridge_dir, relay_info, write_connection=write_connection)
 
 
 def start_tool_relay(
@@ -12678,24 +12681,29 @@ def _handle_and_write_mcp_request(
     :param request_slots: Concurrency slot released after the response.
     :returns: None after the response is written.
     """
-    # Resolve before heartbeat: search and refused wrappers never start one.
-    resolved_call = _resolve_mcp_tool_call(params, bridge_dir) if method == "tools/call" else None
-    progress_token = (
-        _extract_progress_token(params)
-        if isinstance(resolved_call, _ResolvedMcpCall)
-        and not (resolved_call.meta_exposure and resolved_call.name == SEARCH_TOOL)
-        else None
-    )
-    heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
     if state is None:
         state = _McpRequestState(release_slot=request_slots.release)
-    state.heartbeat = heartbeat
     if state.cancelled.is_set():
         state.finish()
         return
-    context_token = _MCP_REQUEST_STATE.set(state)
-    cancel_token = _MCP_CALL_CANCEL_EVENT.set(state.cancelled)
+    context_token = None
+    cancel_token = None
     try:
+        # Resolution is fallible metadata I/O. Keep it inside the request's
+        # error/cleanup boundary, but construct heartbeat only after it succeeds.
+        resolved_call = (
+            _resolve_mcp_tool_call(params, bridge_dir) if method == "tools/call" else None
+        )
+        progress_token = (
+            _extract_progress_token(params)
+            if isinstance(resolved_call, _ResolvedMcpCall)
+            and not (resolved_call.meta_exposure and resolved_call.name == SEARCH_TOOL)
+            else None
+        )
+        heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
+        state.heartbeat = heartbeat
+        context_token = _MCP_REQUEST_STATE.set(state)
+        cancel_token = _MCP_CALL_CANCEL_EVENT.set(state.cancelled)
         with heartbeat:
             result = _handle_mcp_request(method, params, bridge_dir, resolved_call=resolved_call)
         response: _JsonObject = {
@@ -12713,8 +12721,10 @@ def _handle_and_write_mcp_request(
         if not state.cancelled.is_set():
             _write_jsonrpc(response, stdout_lock, framed=framed)
     finally:
-        _MCP_CALL_CANCEL_EVENT.reset(cancel_token)
-        _MCP_REQUEST_STATE.reset(context_token)
+        if cancel_token is not None:
+            _MCP_CALL_CANCEL_EVENT.reset(cancel_token)
+        if context_token is not None:
+            _MCP_REQUEST_STATE.reset(context_token)
         state.finish()
 
 
@@ -12860,7 +12870,14 @@ def _call_mcp_tool(
         query = arguments["query"]
         limit = arguments.get("limit", 8)
         try:
-            _, deferred = split_catalog(_read_relay_allowed_tool_specs(bridge_dir), CORE_TOOLS)
+            advertised_names = {
+                tool_name
+                for spec in _read_relay_tool_specs(bridge_dir)
+                if isinstance((tool_name := spec.get("name")), str)
+            }
+            _, deferred = split_catalog(
+                _read_relay_allowed_tool_specs(bridge_dir), tuple(advertised_names)
+            )
             matches = search_catalog(deferred, query, limit)
         except ValueError as exc:
             return _mcp_error(str(exc))

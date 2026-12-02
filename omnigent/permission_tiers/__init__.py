@@ -1061,7 +1061,7 @@ def _adapt_unbound_call(
             if not re.sub(r"[\s\ufeff]+", "", _required_text(arguments, "query")):
                 raise ValueError("Empty search_tools query")
             _validate_optional_number(arguments, "limit", integer_only=True)
-            return ToolIntent(ToolKind.READ, name, digest, context, detail="tool-search")
+            return ToolIntent(ToolKind.READ, name, digest, context, detail="acp-tool-search")
         if name == "call_mcp_tool":
             _validate_agy_argument_keys(name, arguments)
             server = _required_text(arguments, "ServerName")
@@ -4438,6 +4438,9 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                     explanation = _explanation(intent.command, context.platform, rules.signatures)
                     return TierDecision(Verdict.ASK, f"{name}: {explanation or reason}", rule_id)
         # User-chosen plan tier: reads/delegates/framework questions allowed; mutations denied.
+        # Pi's builtin tool_search may activate deferred tools and stays plan-denied.
+        if intent.detail == "tool-search" and tier == "plan":
+            return TierDecision(Verdict.DENY, "Plan tier cannot activate deferred tools")
         if intent.kind in (ToolKind.READ, ToolKind.DELEGATE) or intent.detail in (
             "framework-question",
             "framework-control",

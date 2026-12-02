@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
+import io
 import json
 import threading
 from pathlib import Path
@@ -300,6 +303,81 @@ async def test_legacy_real_meta_named_tool_is_not_intercepted(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_core_tool_enabled_later_becomes_searchable(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+    bridge_dir = tmp_path / "bridge"
+    initial = [tool for tool in _catalog() if tool["name"] != "sys_session_rename"]
+    relay = await _start_relay(bridge_dir, initial, calls)
+    try:
+        relay.update_tools(
+            [*initial, _tool("sys_session_rename")],
+            relay._tool_executor,
+            meta_exposure=True,
+        )
+        result = await asyncio.to_thread(
+            claude_native_bridge._call_mcp_tool,
+            {"name": SEARCH_TOOL, "arguments": {"query": "sys_session_rename"}},
+            bridge_dir,
+        )
+        assert _result_payload(result)["tools"][0]["name"] == "sys_session_rename"
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_refresh_preserves_connection_metadata_and_skips_env_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+    bridge_dir = tmp_path / "bridge"
+    relay = await _start_relay(bridge_dir, _catalog(), calls)
+    before = copy.deepcopy(relay._relay_info)
+    real_write = claude_native_bridge._write_private_file
+    try:
+
+        def unexpected_env_write(path: str | Path, *args: object, **kwargs: object) -> None:
+            if Path(path).name == claude_native_bridge._TOOL_RELAY_ENV_FILE:
+                raise AssertionError("refresh rewrote unchanged connection metadata")
+            real_write(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(claude_native_bridge, "_write_private_file", unexpected_env_write)
+        relay.update_tools(
+            [*_catalog(), _tool("sys_flow_list")],
+            relay._tool_executor,
+            meta_exposure=True,
+        )
+        assert relay._relay_info["url"] == before["url"]
+        assert relay._relay_info["updated_at"] == before["updated_at"]
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_catalog_publish_leaves_live_state_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+    bridge_dir = tmp_path / "bridge"
+    relay = await _start_relay(bridge_dir, _catalog(), calls)
+    before = copy.deepcopy(relay._relay_info)
+    try:
+
+        def fail_publish(*_args: object, **_kwargs: object) -> None:
+            raise OSError("catalog publish failed")
+
+        monkeypatch.setattr(claude_native_bridge, "_publish_tool_relay", fail_publish)
+        with pytest.raises(OSError, match="catalog publish failed"):
+            relay.update_tools(
+                [*_catalog(), _tool("sys_flow_list")],
+                relay._tool_executor,
+                meta_exposure=True,
+            )
+        assert relay._relay_info == before
+    finally:
+        relay.close()
+
+
+@pytest.mark.asyncio
 async def test_heartbeat_starts_only_after_a_valid_dispatch_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -342,6 +420,34 @@ async def test_heartbeat_starts_only_after_a_valid_dispatch_resolution(
         assert started == ["valid"]
     finally:
         relay.close()
+
+
+def test_metadata_read_error_answers_and_releases_the_request_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_resolve(*_args: object, **_kwargs: object) -> None:
+        raise OSError("metadata read failed")
+
+    monkeypatch.setattr(claude_native_bridge, "_resolve_mcp_tool_call", fail_resolve)
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        claude_native_bridge._handle_and_write_mcp_request(
+            "broken-metadata",
+            "tools/call",
+            {"name": "sys_host_load", "arguments": {}},
+            tmp_path / "bridge",
+            threading.Lock(),
+            False,
+            slots,
+        )
+
+    assert slots.acquire(blocking=False)
+    slots.release()
+    response = json.loads(output.getvalue())
+    assert response["id"] == "broken-metadata"
+    assert "metadata read failed" in response["error"]["message"]
 
 
 @pytest.mark.asyncio

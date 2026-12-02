@@ -114,6 +114,15 @@ def test_search_catalog_validates_limit_before_blank_and_matches_cjk_substrings(
     assert search_catalog(deferred, "主机负载")[0]["name"] == "sys_host_load"
 
 
+def test_search_catalog_literal_name_outranks_normalized_name() -> None:
+    deferred = [
+        _tool("custom_tool", "Normalized spelling"),
+        _tool("custom tool", "Literal spelling"),
+    ]
+
+    assert search_catalog(deferred, "custom tool")[0]["name"] == "custom tool"
+
+
 def test_unwrap_meta_call_passes_direct_calls_and_rejects_nested_meta() -> None:
     direct_arguments = {"verbose": True}
     assert unwrap_meta_call("sys_host_load", direct_arguments) == (
