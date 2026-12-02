@@ -2591,7 +2591,7 @@ def create_runner_app(
         )
         return entry if provenance[1] == selected else None
 
-    # session_id → effective revision of the bundle and MCP selections
+    # session_id → effective revision of the agent-derived session state
     _session_agent_revisions: dict[str, str] = {}
     _session_snapshot_cache: dict[str, _SessionSnapshot] = {}  # session_id → snapshot
     _session_snapshot_locks: dict[str, asyncio.Lock] = {}  # session_id → snapshot fetch lock
@@ -5347,6 +5347,11 @@ def create_runner_app(
             _observe_cancel_generation(
                 session_id, init_context.envelope.snapshot.cancel_generation
             )
+        # A harness override can evict the effective spec without evicting
+        # its derived caches. Remember whether this init found an existing spec.
+        had_cached_spec = (
+            session_id in _session_spec_cache or session_id in _session_root_spec_cache
+        )
         if init_context.envelope is not None and _note_session_harness_override(
             session_id, init_context.envelope.snapshot.harness_override
         ):
@@ -5495,6 +5500,21 @@ def create_runner_app(
             # this entry; skip the memoization so the reset wins. Init still
             # runs on what it resolved — the next spec read re-resolves.
             if _session_cache_generation_is_current(session_id, spec_cache_generation):
+                revision = (
+                    spec_entry.agent_revision if isinstance(spec_entry, ResolvedSpec) else None
+                )
+                if revision is None:
+                    # An older server did not identify the replacement spec.
+                    _session_agent_revisions.pop(session_id, None)
+                elif (
+                    not had_cached_spec
+                    and session_id not in _session_spec_cache
+                    and session_id not in _session_root_spec_cache
+                    and session_id not in _session_skills_cache
+                ):
+                    # A warm re-init can replace the spec while other caches
+                    # still describe the old revision. Seed only a cold cache.
+                    _session_agent_revisions.setdefault(session_id, revision)
                 _session_spec_cache[session_id] = spec_entry
                 _session_spec_start_harness[session_id] = (spec_entry, harness_name)
         else:
@@ -18375,6 +18395,10 @@ def create_runner_app(
         """
         prior_id = _session_agent_ids.get(session_id)
         prior_revision = _session_agent_revisions.get(session_id)
+        cached_entry = _session_spec_cache.get(session_id)
+        cached_revision = (
+            cached_entry.agent_revision if isinstance(cached_entry, ResolvedSpec) else None
+        )
         if agent_id and prior_id is not None and prior_id != agent_id:
             _logger.info(
                 "agent switch detected for %s: %s -> %s; resetting session caches",
@@ -18384,13 +18408,15 @@ def create_runner_app(
                 extra={"session_id": session_id},
             )
             await _invalidate_session_agent_state(session_id)
-        elif (
-            revision
-            and revision != prior_revision
-            and (
-                prior_revision is not None
-                or session_id in _session_spec_cache
-                or session_id in _session_root_spec_cache
+        elif revision and (
+            (cached_revision is not None and revision != cached_revision)
+            or (
+                revision != prior_revision
+                and (
+                    prior_revision is not None
+                    or cached_entry is not None
+                    or session_id in _session_root_spec_cache
+                )
             )
         ):
             _logger.info(

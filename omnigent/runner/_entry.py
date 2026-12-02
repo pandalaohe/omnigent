@@ -1630,7 +1630,11 @@ def _load_agent_spec_bundle(
         without_scheduled_task_tools,
         without_user_inbox_tools,
     )
-    from omnigent.mcp_selection import MCP_SELECTION_HEADER, selected_mcp_spec
+    from omnigent.mcp_selection import (
+        AGENT_REVISION_HEADER,
+        MCP_SELECTION_HEADER,
+        selected_mcp_spec,
+    )
     from omnigent.memory_availability import (
         MEMORY_HEADER,
         MEMORY_SEARCH_HEADER,
@@ -1685,7 +1689,9 @@ def _load_agent_spec_bundle(
     except Exception:
         shutil.rmtree(dest, ignore_errors=True)
         raise
-    return ResolvedSpec(spec=spec, workdir=dest)
+    return ResolvedSpec(
+        spec=spec, workdir=dest, agent_revision=resp.headers.get(AGENT_REVISION_HEADER)
+    )
 
 
 async def _resolve_agent_spec_from_server(
