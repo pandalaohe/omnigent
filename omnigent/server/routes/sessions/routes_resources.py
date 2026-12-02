@@ -17,7 +17,7 @@ import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, TypeVar, cast
 
 import httpx
 from fastapi import (
@@ -36,7 +36,7 @@ from PIL import Image
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from omnigent.db.utils import now_epoch
+from omnigent.db.utils import generate_file_id, now_epoch
 from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.entities import (
     Conversation,
@@ -329,6 +329,34 @@ def _stream_local_file_content(
     )
 
 
+_ThreadT = TypeVar("_ThreadT")
+
+
+async def drain_shielded_task(task: asyncio.Task[_ThreadT]) -> _ThreadT:
+    """Await *task* under ``asyncio.shield`` and drain it to completion on cancellation."""
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        while not task.done():
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(task)
+        if not task.cancelled():
+            with contextlib.suppress(BaseException):
+                task.exception()
+        raise
+
+
+async def await_thread_shielded(
+    fn: Callable[..., _ThreadT],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> _ThreadT:
+    """Run blocking *fn* in a worker thread, draining on cancellation before returning."""
+    task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+    return await drain_shielded_task(task)
+
+
 def _delete_failed_upload(
     file_store: FileStore,
     artifact_store: ArtifactStore,
@@ -508,6 +536,409 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
     return f"{detail}."
 
 
+class _AsyncStreamAdapter:
+    """Adapt a sync ``BinaryIO`` stream to ``UploadFile.read`` for ``_read_upload_capped``."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+
+    async def read(self, size: int = -1) -> bytes:
+        """Read *size* bytes on a worker thread."""
+        return await asyncio.to_thread(self._stream.read, size)
+
+
+async def require_filesystem_attachment_support(
+    request: Request,
+    conv: Conversation,
+    *,
+    conversation_store: ConversationStore,
+    host_registry: HostRegistry | None = None,
+    runner_router: RunnerRouter | None = None,
+    capability: str | None = None,
+) -> None:
+    """Ensure the session's bound runner/host supports filesystem attachments."""
+    resolved_hosts = (
+        host_registry
+        if host_registry is not None
+        else getattr(request.app.state, "host_registry", None)
+    )
+    resolved_router = (
+        runner_router
+        if runner_router is not None
+        else getattr(request.app.state, "runner_router", None)
+    )
+    tracker = getattr(request.app.state, "managed_launches", None)
+    launch = tracker.get(conv.id) if tracker is not None else None
+    if launch is not None and conv.host_id is None and conv.runner_id is None:
+        await _await_settled_managed_launch(launch)
+        refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+        if refreshed is None:
+            raise _session_not_found()
+        conv = refreshed
+    tunnel_registry = getattr(request.app.state, "tunnel_registry", None)
+    if (
+        conv.host_id is not None
+        and resolved_hosts is not None
+        and resolved_hosts.get(conv.host_id) is None
+        and (
+            conv.runner_id is None
+            or tunnel_registry is None
+            or tunnel_registry.get(conv.runner_id) is None
+        )
+        and not (
+            resolved_router is not None
+            and await asyncio.to_thread(resolved_router.host_is_on_another_replica, conv.host_id)
+        )
+    ):
+        # Upload can be the first action after a managed sandbox sleeps.
+        _, conv = await ensure_runner_connected(
+            session_id=conv.id,
+            conv=conv,
+            app_state=request.app.state,
+            request=request,
+            conversation_store=conversation_store,
+            runner_router=resolved_router,
+        )
+    await asyncio.to_thread(
+        require_filesystem_attachment_runtime,
+        host_id=conv.host_id,
+        runner_id=conv.runner_id,
+        host_registry=resolved_hosts,
+        tunnel_registry=tunnel_registry,
+        runner_router=resolved_router,
+        capability=capability,
+    )
+
+
+async def store_session_attachment(
+    *,
+    request: Request,
+    conv: Conversation,
+    session_id: str,
+    filename: str | None,
+    declared_content_type: str | None,
+    stream: BinaryIO,
+    reader: UploadFile | None = None,
+    file_store: FileStore | None,
+    artifact_store: ArtifactStore | None,
+    conversation_store: ConversationStore,
+    host_registry: HostRegistry | None = None,
+    runner_router: RunnerRouter | None = None,
+    initial_input: bool = False,
+    initial_size: int | None = None,
+) -> dict[str, Any]:
+    """Validate, enforce limits/quota, persist bytes + row, and emit resource event."""
+    if file_store is None or artifact_store is None:
+        raise HTTPException(
+            status_code=501,
+            detail="file store not configured",
+        )
+    if not filename:
+        raise OmnigentError(
+            "filename is required",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    from omnigent.inner.native_attachments import (
+        CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
+        CAP_FILESYSTEM_ATTACHMENTS,
+    )
+    from omnigent.runtime.content_resolver import (
+        _COMPRESSIBLE_IMAGE_MIMES,
+        ImageCompressionError,
+        _resolve_content_type,
+        attachment_delivery,
+        attachment_text_type_for_extension,
+        attachment_upload_limit,
+        compress_image_attachment,
+        image_filename_for_content_type,
+        image_needs_compression,
+    )
+    from omnigent.server.server_config import (
+        attachment_limits,
+        filesystem_attachment_upload_limit,
+    )
+
+    content_type = _resolve_content_type(declared_content_type, filename)
+    policy = _filesystem_attachment_policy(request.app.state)
+    delivery = attachment_delivery(filename, declared_content_type, policy)
+    filesystem_required = delivery == "filesystem"
+    animated_gif = False
+    if content_type == "image/gif" or Path(filename).suffix.lower() == ".gif":
+        async with _get_image_compression_gate():
+            animated_gif = await asyncio.to_thread(_is_animated_gif, stream)
+        if animated_gif:
+            filesystem_required = True
+            content_type = "image/gif"
+    type_limit = None if filesystem_required else attachment_upload_limit(content_type)
+    if type_limit is None and not filesystem_required:
+        ext_type = attachment_text_type_for_extension(filename)
+        if ext_type is not None:
+            content_type = ext_type
+            type_limit = attachment_upload_limit(content_type)
+    if delivery is None and not animated_gif:
+        raise HTTPException(
+            status_code=415, detail=_unsupported_attachment_detail(content_type, policy)
+        )
+    if initial_size is None:
+        stream.seek(0, os.SEEK_END)
+        upload_size = stream.tell()
+        stream.seek(0)
+    else:
+        upload_size = initial_size
+        stream.seek(0)
+
+    use_filesystem = type_limit is None
+    inline_read_limit: int | None = None
+    per_file_inline_limit: int | None = None
+    if use_filesystem:
+        if not animated_gif:
+            content_type = _resolve_content_type("application/octet-stream", filename)
+        if not initial_input:
+            await require_filesystem_attachment_support(
+                request,
+                conv,
+                conversation_store=conversation_store,
+                host_registry=host_registry,
+                runner_router=runner_router,
+                capability=(
+                    CAP_FILESYSTEM_ATTACHMENTS
+                    if filesystem_required
+                    else CAP_FILESYSTEM_ATTACHMENT_DELIVERY
+                ),
+            )
+    else:
+        limits = attachment_limits()
+        if content_type.startswith("image/"):
+            limit_key = (
+                "image_bytes"
+                if content_type in _COMPRESSIBLE_IMAGE_MIMES
+                else "uncompressed_image_bytes"
+            )
+        elif content_type == "application/pdf":
+            limit_key = "pdf_bytes"
+        else:
+            limit_key = "text_bytes"
+        inline_read_limit = limits[limit_key]
+        per_file_inline_limit = limits["file_bytes"]
+        if per_file_inline_limit is not None and upload_size > per_file_inline_limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Attachment exceeds the {_human_limit_label(per_file_inline_limit)} limit.",
+            )
+        if inline_read_limit is not None and upload_size > inline_read_limit:
+            policy_allows_filesystem = policy.all_types or policy.matches(filename)
+            if not policy_allows_filesystem:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"Attachment exceeds the {_human_limit_label(inline_read_limit)} "
+                        "inline limit for this file type."
+                    ),
+                )
+            if not initial_input or conv.host_id is not None or conv.runner_id is not None:
+                try:
+                    await require_filesystem_attachment_support(
+                        request,
+                        conv,
+                        conversation_store=conversation_store,
+                        host_registry=host_registry,
+                        runner_router=runner_router,
+                        capability=CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
+                    )
+                except OmnigentError as exc:
+                    if exc.code == ErrorCode.CONFLICT:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=(
+                                f"Attachment exceeds the {_human_limit_label(inline_read_limit)} "
+                                "inline limit for this file type, and this session does not "
+                                "support filesystem attachments."
+                            ),
+                        ) from exc
+                    raise
+            use_filesystem = True
+
+    attachment_lock = (
+        _attachment_upload_lock(session_id) if use_filesystem else contextlib.nullcontext()
+    )
+    async with attachment_lock:
+        final_filename = filename
+        if use_filesystem:
+            quota_cap = await asyncio.to_thread(
+                _enforce_filesystem_attachment_policy,
+                [final_filename],
+                session_id=session_id,
+                file_store=file_store,
+                sizes=[upload_size],
+            )
+            file_id = generate_file_id()
+            # Stream directly into the artifact store capped by `min(per_file, remaining)` so a
+            # concurrently growing stream cannot overrun quota; persist DB metadata using the
+            # actual byte count written.
+            put_task = asyncio.create_task(
+                asyncio.to_thread(
+                    artifact_store.put_stream,
+                    file_id,
+                    stream,
+                    max_bytes=quota_cap,
+                )
+            )
+            try:
+                written_bytes = await drain_shielded_task(put_task)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception):
+                    await await_thread_shielded(artifact_store.delete, file_id)
+                raise
+            except ValueError as exc:
+                with contextlib.suppress(Exception):
+                    await await_thread_shielded(artifact_store.delete, file_id)
+                per_file = filesystem_attachment_upload_limit()
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"Attachment exceeds the {_human_limit_label(quota_cap)} "
+                        "limit for this file type."
+                        if quota_cap is not None
+                        else (
+                            f"Attachment exceeds the {_human_limit_label(per_file)} "
+                            "limit for this file type."
+                            if per_file is not None
+                            else "Attachment exceeds the configured size limit."
+                        )
+                    ),
+                ) from exc
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    await await_thread_shielded(artifact_store.delete, file_id)
+                raise OmnigentError(
+                    "Failed to upload file. Please try again.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                ) from exc
+
+            create_task = asyncio.create_task(
+                asyncio.to_thread(
+                    file_store.create,
+                    session_id=session_id,
+                    filename=final_filename,
+                    bytes=written_bytes,
+                    content_type=content_type,
+                    file_id=file_id,
+                    source_metadata={"delivery": "filesystem"},
+                )
+            )
+            try:
+                stored = await drain_shielded_task(create_task)
+            except asyncio.CancelledError:
+                await await_thread_shielded(
+                    _delete_failed_upload,
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    file_id=file_id,
+                )
+                raise
+            except Exception as exc:
+                await await_thread_shielded(
+                    _delete_failed_upload,
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    file_id=file_id,
+                )
+                raise OmnigentError(
+                    "Failed to upload file. Please try again.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                ) from exc
+        else:
+            effective_caps = [
+                c for c in (inline_read_limit, per_file_inline_limit) if c is not None
+            ]
+            read_limit = min(effective_caps) if effective_caps else None
+            capped_reader = (
+                reader if reader is not None else cast(UploadFile, _AsyncStreamAdapter(stream))
+            )
+            source_dims: tuple[int, int] | None = None
+            if content_type in _COMPRESSIBLE_IMAGE_MIMES:
+                async with _get_image_compression_gate():
+                    content = await _read_upload_capped(capped_reader, read_limit)
+                    if image_needs_compression(len(content), content_type):
+                        try:
+                            compressed, resolved_type, source_dims = await asyncio.to_thread(
+                                compress_image_attachment, content, content_type
+                            )
+                        except ImageCompressionError as exc:
+                            raise HTTPException(status_code=413, detail=str(exc)) from exc
+                        if resolved_type != content_type:
+                            final_filename = image_filename_for_content_type(
+                                final_filename, resolved_type
+                            )
+                        content, content_type = compressed, resolved_type
+            else:
+                content = await _read_upload_capped(capped_reader, read_limit)
+            source_metadata: dict[str, object] | None = (
+                {"width": source_dims[0], "height": source_dims[1]}
+                if source_dims is not None
+                else None
+            )
+            create_task = asyncio.create_task(
+                asyncio.to_thread(
+                    file_store.create,
+                    session_id=session_id,
+                    filename=final_filename,
+                    bytes=len(content),
+                    content_type=content_type,
+                    source_metadata=source_metadata,
+                )
+            )
+            try:
+                stored = await drain_shielded_task(create_task)
+            except asyncio.CancelledError:
+                if create_task.done() and not create_task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        created = create_task.result()
+                        with contextlib.suppress(Exception):
+                            await await_thread_shielded(
+                                file_store.delete,
+                                created.id,
+                                session_id=session_id,
+                            )
+                raise
+            try:
+                await await_thread_shielded(artifact_store.put, stored.id, content)
+            except asyncio.CancelledError:
+                await await_thread_shielded(
+                    _delete_failed_upload,
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    file_id=stored.id,
+                )
+                raise
+            except Exception as exc:
+                await await_thread_shielded(
+                    _delete_failed_upload,
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    file_id=stored.id,
+                )
+                raise OmnigentError(
+                    "Failed to upload file. Please try again.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                ) from exc
+
+        resource = _stored_file_to_resource(session_id, stored)
+        _publish_and_persist_resource_event(
+            session_id,
+            "session.resource.created",
+            resource_id=stored.id,
+            resource_type="file",
+            conversation_store=conversation_store,
+            resource=resource,
+        )
+        return resource
+
+
 def register_resources_routes(
     router: APIRouter,
     *,
@@ -529,44 +960,11 @@ def register_resources_routes(
     async def _require_filesystem_attachment_support(
         request: Request, conv: Conversation, capability: str | None = None
     ) -> None:
-        tracker = getattr(request.app.state, "managed_launches", None)
-        launch = tracker.get(conv.id) if tracker is not None else None
-        if launch is not None and conv.host_id is None and conv.runner_id is None:
-            await _await_settled_managed_launch(launch)
-            refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
-            if refreshed is None:
-                raise _session_not_found()
-            conv = refreshed
-        tunnel_registry = getattr(request.app.state, "tunnel_registry", None)
-        if (
-            conv.host_id is not None
-            and host_registry is not None
-            and host_registry.get(conv.host_id) is None
-            and (
-                conv.runner_id is None
-                or tunnel_registry is None
-                or tunnel_registry.get(conv.runner_id) is None
-            )
-            and not (
-                runner_router is not None
-                and await asyncio.to_thread(runner_router.host_is_on_another_replica, conv.host_id)
-            )
-        ):
-            # Upload can be the first action after a managed sandbox sleeps.
-            _, conv = await ensure_runner_connected(
-                session_id=conv.id,
-                conv=conv,
-                app_state=request.app.state,
-                request=request,
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-            )
-        await asyncio.to_thread(
-            require_filesystem_attachment_runtime,
-            host_id=conv.host_id,
-            runner_id=conv.runner_id,
+        await require_filesystem_attachment_support(
+            request,
+            conv,
+            conversation_store=conversation_store,
             host_registry=host_registry,
-            tunnel_registry=tunnel_registry,
             runner_router=runner_router,
             capability=capability,
         )
@@ -2678,274 +3076,21 @@ def register_resources_routes(
         request: Request, session_id: str, file: UploadFile, *, initial_input: bool = False
     ) -> dict[str, Any]:
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
-        if file_store is None or artifact_store is None:
-            raise HTTPException(
-                status_code=501,
-                detail="file store not configured",
-            )
-        if not file.filename:
-            raise OmnigentError(
-                "filename is required",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        from omnigent.inner.native_attachments import (
-            DELIVERY_KEY,
-            FILESYSTEM_DELIVERY,
-            filesystem_attachment_capability,
-            requires_filesystem,
-        )
-        from omnigent.runtime.content_resolver import (
-            _COMPRESSIBLE_IMAGE_MIMES,
-            ImageCompressionError,
-            _resolve_content_type,
-            attachment_delivery,
-            attachment_text_type_for_extension,
-            attachment_upload_limit,
-            compress_image_attachment,
-            image_filename_for_content_type,
-            image_needs_compression,
-        )
-        from omnigent.server.server_config import (
-            attachment_limits,
-            filesystem_attachment_upload_limit,
-        )
-
-        # Validate the type and limits before buffering the file.
-        content_type = _resolve_content_type(
-            file.content_type,
-            file.filename,
-        )
-        # Check the filename first so a misleading MIME cannot make a legacy
-        # filesystem format look inline.
-        policy = _filesystem_attachment_policy(request.app.state)
-        delivery = attachment_delivery(file.filename, file.content_type, policy)
-        filesystem_required = delivery == "filesystem"
-        animated_gif = False
-        if content_type == "image/gif" or Path(file.filename).suffix.lower() == ".gif":
-            async with _get_image_compression_gate():
-                animated_gif = await asyncio.to_thread(_is_animated_gif, file.file)
-            if animated_gif:
-                filesystem_required = True
-                content_type = "image/gif"
-        type_limit = None if filesystem_required else attachment_upload_limit(content_type)
-        if type_limit is None and not filesystem_required:
-            # The browser/OS can mislabel a text/code file as binary (e.g. a
-            # .csv reported as application/vnd.ms-excel on Windows). Fall back
-            # to the extension — matching the web client's allowlist — and
-            # normalize the type so the resolver inlines it as text.
-            ext_type = attachment_text_type_for_extension(file.filename)
-            if ext_type is not None:
-                content_type = ext_type
-                type_limit = attachment_upload_limit(content_type)
-        # Files selected for path delivery are persisted for the agent host
-        # and streamed there by the runner, never gated by harness.
-        if delivery is None and not animated_gif:
-            raise HTTPException(
-                status_code=415, detail=_unsupported_attachment_detail(content_type, policy)
-            )
-        file.file.seek(0, os.SEEK_END)
-        upload_size = file.file.tell()
-        file.file.seek(0)
-        use_filesystem = type_limit is None
-        inline_read_limit: int | None = None
-        if use_filesystem:
-            # Keep image/gif for animations, including unnamed browser uploads.
-            # Other path files discard a misleading declared text type.
-            if not animated_gif:
-                content_type = _resolve_content_type("application/octet-stream", file.filename)
-            if not initial_input:
-                await _require_filesystem_attachment_support(request, conv)
-        else:
-            limits = attachment_limits()
-            if content_type.startswith("image/"):
-                limit_key = (
-                    "image_bytes"
-                    if content_type in _COMPRESSIBLE_IMAGE_MIMES
-                    else "uncompressed_image_bytes"
-                )
-            elif content_type == "application/pdf":
-                limit_key = "pdf_bytes"
-            else:
-                limit_key = "text_bytes"
-            inline_read_limit = limits[limit_key]
-            per_file_limit = limits["file_bytes"]
-            # Enforce the unified per-file cap across every type before routing
-            # or buffering bytes in memory.
-            if per_file_limit is not None and upload_size > per_file_limit:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"Attachment exceeds the {_human_limit_label(per_file_limit)} limit.",
-                )
-            if inline_read_limit is not None and upload_size > inline_read_limit:
-                # Deliver oversized inline-eligible files (image/PDF/text) by
-                # path when the deployment policy and session runtime support it,
-                # skipping in-memory buffering and Pillow decode.
-                policy_allows_filesystem = policy.all_types or policy.matches(file.filename)
-                if not policy_allows_filesystem:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=(
-                            f"Attachment exceeds the {_human_limit_label(inline_read_limit)} "
-                            "inline limit for this file type."
-                        ),
-                    )
-                # Check already-selected hosts even on initial create; only pending
-                # managed-sandbox provisioning (no host/runner yet) defers validation.
-                if not initial_input or conv.host_id is not None or conv.runner_id is not None:
-                    try:
-                        await _require_filesystem_attachment_support(request, conv)
-                    except OmnigentError as exc:
-                        if exc.code == ErrorCode.CONFLICT:
-                            raise HTTPException(
-                                status_code=413,
-                                detail=(
-                                    f"Attachment exceeds the {_human_limit_label(inline_read_limit)} "
-                                    "inline limit for this file type, and this session does not "
-                                    "support filesystem attachments."
-                                ),
-                            ) from exc
-                        raise
-                use_filesystem = True
-        # Hold the quota check through the store below, so parallel uploads can't
-        # all spend the same remaining allowance.
-        attachment_lock = (
-            _attachment_upload_lock(session_id) if use_filesystem else contextlib.nullcontext()
-        )
-        async with attachment_lock:
-            filename = file.filename
-            if use_filesystem:
-                # By-path files stream straight from the parser's spool into the
-                # artifact store: the size is already known from the spool and the
-                # bytes never materialize in memory. The route class above has
-                # already bounded the whole request, and the policy check sees the
-                # exact size.
-                _enforce_filesystem_attachment_policy(
-                    [filename],
-                    session_id=session_id,
-                    file_store=file_store,
-                    sizes=[upload_size],
-                )
-                stored = file_store.create(
-                    session_id=session_id,
-                    filename=filename,
-                    bytes=upload_size,
-                    content_type=content_type,
-                    source_metadata={"delivery": "filesystem"},
-                )
-                per_file = filesystem_attachment_upload_limit()
-                # Shield the worker so a client disconnect cannot cancel the
-                # thread mid-write while the rollback deletes the blob it is
-                # still os.replace-ing into place.
-                put_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        artifact_store.put_stream,
-                        stored.id,
-                        file.file,
-                        max_bytes=per_file,
-                    )
-                )
-                try:
-                    await asyncio.shield(put_task)
-                except asyncio.CancelledError:
-                    # The worker thread keeps writing, so wait it out before
-                    # rolling back; deleting now would race its final os.replace.
-                    while not put_task.done():
-                        try:
-                            await asyncio.shield(put_task)
-                        except asyncio.CancelledError:
-                            continue
-                        except Exception:
-                            break
-                    _delete_failed_upload(
-                        file_store, artifact_store, session_id=session_id, file_id=stored.id
-                    )
-                    raise
-                except ValueError as exc:
-                    _delete_failed_upload(
-                        file_store, artifact_store, session_id=session_id, file_id=stored.id
-                    )
-                    raise HTTPException(
-                        status_code=413,
-                        detail=(
-                            f"Attachment exceeds the {_human_limit_label(per_file)} "
-                            "limit for this file type."
-                            if per_file is not None
-                            else "Attachment exceeds the configured size limit."
-                        ),
-                    ) from exc
-                except Exception as exc:
-                    _delete_failed_upload(
-                        file_store, artifact_store, session_id=session_id, file_id=stored.id
-                    )
-                    raise OmnigentError(
-                        "Failed to upload file. Please try again.",
-                        code=ErrorCode.INTERNAL_ERROR,
-                    ) from exc
-            else:
-                read_limit = inline_read_limit
-                # Persist original dimensions only after a downscale.
-                source_dims: tuple[int, int] | None = None
-                if content_type in _COMPRESSIBLE_IMAGE_MIMES:
-                    # Compressible images carry the large cap and the decode, so they are
-                    # the server's peak upload memory. The body is already spooled to
-                    # disk by the multipart parser, so gate the in-memory read + the
-                    # decode/re-encode behind the admission semaphore: a burst of
-                    # concurrent uploads waits (each holding only a disk-backed temp
-                    # file), instead of every one buffering the full image in RAM and
-                    # decoding at once. This bounds peak memory to the gate size × the
-                    # per-upload cost, without serializing the network transfer.
-                    async with _get_image_compression_gate():
-                        content = await _read_upload_capped(file, read_limit)
-                        if image_needs_compression(len(content), content_type):
-                            try:
-                                compressed, resolved_type, source_dims = await asyncio.to_thread(
-                                    compress_image_attachment, content, content_type
-                                )
-                            except ImageCompressionError as exc:
-                                raise HTTPException(status_code=413, detail=str(exc)) from exc
-                            # A re-encode (e.g. PNG → JPEG) changes the type; realign the
-                            # filename extension so name, bytes, and MIME stay consistent.
-                            if resolved_type != content_type:
-                                filename = image_filename_for_content_type(
-                                    file.filename, resolved_type
-                                )
-                            content, content_type = compressed, resolved_type
-                else:
-                    # PDF/text/SVG and other non-compressed types use their smaller
-                    # per-type caps and aren't decoded, so they read outside the gate.
-                    content = await _read_upload_capped(file, read_limit)
-                source_metadata: dict[str, object] | None = (
-                    {"width": source_dims[0], "height": source_dims[1]}
-                    if source_dims is not None
-                    else None
-                )
-                stored = file_store.create(
-                    session_id=session_id,
-                    filename=filename,
-                    bytes=len(content),
-                    content_type=content_type,
-                    source_metadata=source_metadata,
-                )
-                try:
-                    artifact_store.put(stored.id, content)
-                except Exception as exc:
-                    _delete_failed_upload(
-                        file_store, artifact_store, session_id=session_id, file_id=stored.id
-                    )
-                    raise OmnigentError(
-                        "Failed to upload file. Please try again.",
-                        code=ErrorCode.INTERNAL_ERROR,
-                    ) from exc
-        resource = _stored_file_to_resource(session_id, stored)
-        _publish_and_persist_resource_event(
-            session_id,
-            "session.resource.created",
-            resource_id=stored.id,
-            resource_type="file",
+        return await store_session_attachment(
+            request=request,
+            conv=conv,
+            session_id=session_id,
+            filename=file.filename,
+            declared_content_type=file.content_type,
+            stream=file.file,
+            reader=file,
+            file_store=file_store,
+            artifact_store=artifact_store,
             conversation_store=conversation_store,
-            resource=resource,
+            host_registry=host_registry,
+            runner_router=runner_router,
+            initial_input=initial_input,
         )
-        return resource
 
     router.include_router(upload_router)
 
