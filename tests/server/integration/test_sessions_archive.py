@@ -58,6 +58,8 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from tests.server.helpers import CapturingRunnerClient, create_test_session
+from tests.server.routes.test_projects_crud import project_app as project_app
+from tests.server.routes.test_projects_crud import project_client as project_client
 
 pytestmark = pytest.mark.asyncio
 
@@ -2603,16 +2605,17 @@ async def test_archive_requests_child_interrupt_during_undo_grace(
 
 @pytest.mark.parametrize("move_project", [False, True], ids=["archive-only", "archive-and-move"])
 async def test_archive_conflicts_if_its_snapshot_precedes_an_undo(
-    client: httpx.AsyncClient,
+    project_client: httpx.AsyncClient,
     db_uri: str,
     move_project: bool,
 ) -> None:
+    client = project_client
     session = await create_test_session(client, name="archive-concurrent-undo")
     session_id = session["id"]
-    patch_body = {"archived": True}
+    patch_body: dict[str, str | bool] = {"archived": True}
     if move_project:
         project = await client.post("/v1/projects", json={"name": "Archive target"})
-        assert project.status_code == 201, project.text
+        assert project.status_code == 200, project.text
         patch_body["project_id"] = project.json()["id"]
     store = SqlAlchemyConversationStore(db_uri)
     store.update_conversation(session_id, archived=True)
