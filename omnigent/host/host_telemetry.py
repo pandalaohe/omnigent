@@ -841,8 +841,6 @@ class LivePlayHookCache:
         try:
             dir_st = os.lstat(hook_dir)
             if _is_symlink_or_reparse(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
-                self._stat_key = None
-                self._cached = None
                 return False, None, None
             file_st = os.lstat(hook_path)
             if (
@@ -850,12 +848,10 @@ class LivePlayHookCache:
                 or not stat.S_ISREG(file_st.st_mode)
                 or file_st.st_size > STATUS_HOOK_MAX_BYTES
             ):
-                self._stat_key = None
-                self._cached = None
                 return False, None, None
         except OSError:
-            self._stat_key = None
-            self._cached = None
+            # Transient lstat error or temporary absence: treat this tick as
+            # inactive without clearing any cached version's deadline or expired latch.
             return False, None, None
 
         key = (

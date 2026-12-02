@@ -512,6 +512,7 @@ _RESOURCE_SNAPSHOT_INTERVAL_S = 60.0
 _RESOURCE_SNAPSHOT_FAST_INTERVAL_S = 10.0
 _TELEMETRY_TICK_INTERVAL_S = 1.0
 _HOST_LOAD_PUBLISH_INTERVAL_S = 5.0
+_TELEMETRY_SHUTDOWN_DRAIN_S = 2.0
 _GPU_POLL_INTERVAL_S = 5.0
 _GPU_BACKOFF_INTERVAL_S = 60.0
 _GPU_FAILURES_BEFORE_BACKOFF = 3
@@ -1705,6 +1706,7 @@ class HostProcess:
         self._live_play_cache = LivePlayHookCache()
         self._presence_snapshot: PresenceSnapshot | None = None
         self._presence_reading_at: float | None = None
+        self._last_publish_write_ok = True
         self._active_cpu_share_stat: tuple[int, int] | None = None
         self._active_cpu_share_value: float = DEFAULT_ACTIVE_CPU_SHARE
         # Number of host-owned ``subprocess`` operations (e.g. the git worktree
@@ -7331,6 +7333,18 @@ class HostProcess:
         snapshot_task: asyncio.Task[None] | None = None
         snapshot_urgent = False
         snapshot_lease_woke = False
+        pending_transition_publish = False
+        in_flight_telemetry: concurrent.futures.Future[bool] | None = None
+
+        async def _run_on_telemetry(fn: Callable[[], bool]) -> bool:
+            nonlocal in_flight_telemetry
+            cf_fut = self._telemetry_executor_for().submit(fn)
+            in_flight_telemetry = cf_fut
+            try:
+                return await asyncio.wrap_future(cf_fut, loop=loop)
+            finally:
+                if in_flight_telemetry is cf_fut and cf_fut.done():
+                    in_flight_telemetry = None
 
         async def _run_one_snapshot(
             runner_sessions: dict[int, str | None],
@@ -7376,13 +7390,12 @@ class HostProcess:
                 try:
                     now_mono = time.monotonic()
                     if now_mono >= next_tick:
-                        presence_changed = await loop.run_in_executor(
-                            self._telemetry_executor_for(), self._tick_telemetry
-                        )
+                        presence_changed = await _run_on_telemetry(self._tick_telemetry)
                         now_mono = time.monotonic()
                         next_tick = now_mono + _TELEMETRY_TICK_INTERVAL_S
                         if presence_changed:
                             # Escalation/transition publishes host-load.json immediately (<= 2 s).
+                            pending_transition_publish = True
                             next_publish = 0.0
                             if snapshot_task is not None:
                                 snapshot_urgent = True
@@ -7393,11 +7406,19 @@ class HostProcess:
                                 next_snapshot = min(next_snapshot, earliest_push)
 
                     if now_mono >= next_publish:
-                        level_changed = await loop.run_in_executor(
-                            self._telemetry_executor_for(), self._publish_local_load
-                        )
+                        level_changed = await _run_on_telemetry(self._publish_local_load)
                         now_mono = time.monotonic()
-                        next_publish = now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                        if self._last_publish_write_ok:
+                            pending_transition_publish = False
+                            next_publish = now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                        else:
+                            if level_changed:
+                                pending_transition_publish = True
+                            next_publish = (
+                                next_tick
+                                if pending_transition_publish
+                                else now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                            )
                         if level_changed:
                             if snapshot_task is not None:
                                 snapshot_urgent = True
@@ -7427,7 +7448,11 @@ class HostProcess:
                     if next_tick <= now_mono:
                         next_tick = now_mono + _TELEMETRY_TICK_INTERVAL_S
                     if next_publish <= now_mono:
-                        next_publish = now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                        next_publish = (
+                            next_tick
+                            if pending_transition_publish
+                            else now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                        )
                     if snapshot_task is None and next_snapshot <= now_mono:
                         next_snapshot = now_mono + self._resource_interval()
 
@@ -7452,9 +7477,24 @@ class HostProcess:
                 snapshot_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await snapshot_task
-            if self._telemetry_executor is not None:
-                self._telemetry_executor.shutdown(wait=False)
-                self._telemetry_executor = None
+            executor = self._telemetry_executor
+            self._telemetry_executor = None
+            if executor is not None:
+                if in_flight_telemetry is not None and not in_flight_telemetry.done():
+                    done_evt = asyncio.Event()
+
+                    def _notify_done(_fut: object) -> None:
+                        with contextlib.suppress(RuntimeError):
+                            loop.call_soon_threadsafe(done_evt.set)
+
+                    in_flight_telemetry.add_done_callback(_notify_done)
+                    if not in_flight_telemetry.done():
+                        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                            await asyncio.wait_for(
+                                done_evt.wait(), timeout=_TELEMETRY_SHUTDOWN_DRAIN_S
+                            )
+                drained = in_flight_telemetry is None or in_flight_telemetry.done()
+                executor.shutdown(wait=drained, cancel_futures=True)
 
     def _step_presence(self, now_mono: float, now_wall: float) -> bool:
         user_idle_s = self._telemetry.refresh_user_idle()
@@ -7517,7 +7557,9 @@ class HostProcess:
             self._active_cpu_share_stat = stat_key if cacheable else None
         return share
 
-    def _resolved_presence_report(self, now_wall: float) -> HostPresenceReport | None:
+    def _resolved_presence_report(
+        self, now_wall: float | None = None
+    ) -> HostPresenceReport | None:
         lock = getattr(self, "_state_lock", None)
         if lock is not None:
             with lock:
@@ -7528,8 +7570,11 @@ class HostProcess:
             pres_read = getattr(self, "_presence_reading_at", None)
         if pres_snap is None:
             return None
+        # Sample wall clock AFTER copying the presence pair under _state_lock so a
+        # concurrent telemetry update cannot produce a negative age (spurious unknown).
+        eval_wall = time.time() if now_wall is None else now_wall
         if pres_snap.state != "unknown" and (
-            pres_read is None or not 0.0 <= now_wall - pres_read <= PRESENCE_MAX_AGE_S
+            pres_read is None or not 0.0 <= eval_wall - pres_read <= PRESENCE_MAX_AGE_S
         ):
             return HostPresenceReport(state="unknown", since=None, reading_at=None, signals=None)
         return HostPresenceReport(
@@ -7705,7 +7750,7 @@ class HostProcess:
                     else self._load_state.reading_at
                 )
             )
-            self._write_host_load_file(
+            wrote_ok = self._write_host_load_file(
                 now_wall=now_wall,
                 reading_at=reading_at,
                 cpu_count=cpu_count,
@@ -7721,6 +7766,7 @@ class HostProcess:
                 presence=presence_dict,
                 active_cpu_share=active_cpu_share,
             )
+            self._last_publish_write_ok = bool(wrote_ok)
             if previous is None:
                 return report.level != "unknown"
             return (previous.level, previous.reason) != (report.level, report.reason)
@@ -7801,7 +7847,7 @@ class HostProcess:
         report: LoadLevelReport,
         presence: dict[str, Any] | None = None,
         active_cpu_share: float | None = None,
-    ) -> None:
+    ) -> bool:
         path = data_dir() / "run" / "host-load.json"
         cpu_lines = getattr(self, "_cpu_load_lines", FACTORY_CPU_LINES)
         payload: dict[str, object] = {
@@ -7843,7 +7889,7 @@ class HostProcess:
             for attempt in range(4):
                 try:
                     atomic_write_json(path, payload)
-                    break
+                    return True
                 except PermissionError:
                     # Windows readers without FILE_SHARE_DELETE can briefly block os.replace;
                     # scope the retry to host-load.json so atomic_json stays untouched.
@@ -7852,6 +7898,8 @@ class HostProcess:
                     time.sleep(0.015)
         except OSError:
             _logger.debug("Host load file publication failed", exc_info=True)
+            return False
+        return False
 
     def _sample_resource_snapshot(
         self,
@@ -7911,8 +7959,7 @@ class HostProcess:
                         decision_cpu_pct=None,
                     )
             frame.load_level = report
-            now_p = time.time()
-            frame.presence = HostProcess._resolved_presence_report(self, now_p)
+            frame.presence = HostProcess._resolved_presence_report(self)
             if hasattr(self, "_config_path"):
                 frame.active_cpu_share = HostProcess._current_active_cpu_share(self)
         else:
@@ -7945,7 +7992,7 @@ class HostProcess:
                     else self._load_state.reading_at
                 )
             frame.load_level = report
-            pres_report = HostProcess._resolved_presence_report(self, now)
+            pres_report = HostProcess._resolved_presence_report(self)
             frame.presence = pres_report
             active_cpu_share = (
                 HostProcess._current_active_cpu_share(self)

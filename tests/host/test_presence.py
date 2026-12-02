@@ -784,6 +784,66 @@ def test_live_play_hook_monotonic_deadline_prevents_clock_rollback_revival(
     assert cache.read(tmp_path, now=t0 + 10.0) == (False, None, None)
 
 
+def test_live_play_hook_transient_lstat_preserves_deadline_and_expired_latch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 M1: transient lstat OSError treats tick as inactive without wiping deadline or latch."""
+    import time as time_mod
+
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+    hook_path = hook_dir / "live-play.json"
+    t0 = 1_800_000_000.0
+    hook_path.write_text(
+        json.dumps(
+            {
+                "label": "live_play",
+                "value": "on",
+                "reason": "latch.exe",
+                "since": _utc_iso(t0 - 2),
+                "expires_at": _utc_iso(t0 + 30),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mono_now = [500.0]
+    monkeypatch.setattr(time_mod, "monotonic", lambda: mono_now[0])
+    real_lstat = host_telemetry.os.lstat
+    fail_lstat = [False]
+
+    def flaky_lstat(path: object, *args: object, **kwargs: object) -> object:
+        if fail_lstat[0] and str(path).endswith("live-play.json"):
+            raise PermissionError("transient lstat failure")
+        return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(host_telemetry.os, "lstat", flaky_lstat)
+
+    # (a) Expired latch survives a transient lstat error and still blocks wall-clock rollback.
+    cache = host_telemetry.LivePlayHookCache()
+    assert cache.read(tmp_path, now=t0)[0] is True
+    mono_now[0] = 535.0
+    assert cache.read(tmp_path, now=t0 + 35.0) == (False, None, None)
+    fail_lstat[0] = True
+    mono_now[0] = 536.0
+    assert cache.read(tmp_path, now=t0 + 36.0) == (False, None, None)
+    fail_lstat[0] = False
+    mono_now[0] = 537.0
+    assert cache.read(tmp_path, now=t0 + 10.0) == (False, None, None)
+
+    # (b) Active deadline is not extended after a transient lstat error + backward wall step.
+    cache2 = host_telemetry.LivePlayHookCache()
+    mono_now[0] = 600.0
+    assert cache2.read(tmp_path, now=t0)[0] is True  # deadline_mono = 630.0
+    fail_lstat[0] = True
+    mono_now[0] = 610.0
+    assert cache2.read(tmp_path, now=t0 + 10.0) == (False, None, None)
+    fail_lstat[0] = False
+    # Wall stepped backward to t0 + 5 while mono reached 631 (> original 630 deadline).
+    mono_now[0] = 631.0
+    assert cache2.read(tmp_path, now=t0 + 5.0) == (False, None, None)
+
+
 def test_live_play_hook_retries_transient_io_error_but_caches_parse_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

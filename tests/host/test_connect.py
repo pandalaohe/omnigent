@@ -15501,6 +15501,7 @@ async def test_presence_escalation_publishes_within_2s_while_snapshot_blocks(
     sampler = _FakeResourceSampler()
     orig_sample = sampler.sample
     snapshot_entered = threading.Event()
+    snapshot_exited = threading.Event()
     release_snapshot = threading.Event()
     sample_count = 0
 
@@ -15509,7 +15510,10 @@ async def test_presence_escalation_publishes_within_2s_while_snapshot_blocks(
         sample_count += 1
         if sample_count == 1:
             snapshot_entered.set()
-            release_snapshot.wait(timeout=5.0)
+            try:
+                release_snapshot.wait()
+            finally:
+                snapshot_exited.set()
         return orig_sample(**kwargs)
 
     monkeypatch.setattr(sampler, "sample", blocking_sample)
@@ -15565,10 +15569,306 @@ async def test_presence_escalation_publishes_within_2s_while_snapshot_blocks(
                     break
             await asyncio.sleep(0.05)
         assert escalated is not None, "blocked snapshot prevented <= 2 s presence escalation"
+        assert not snapshot_exited.is_set(), "snapshot worker exited before escalation completed"
         assert not release_snapshot.is_set()
     finally:
         release_snapshot.set()
         await _cancel(run_task)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
+        if snapshot_entered.is_set():
+            assert snapshot_exited.wait(timeout=5.0), "blocked snapshot worker failed to join"
+        _cleanup_host(host)
+
+
+async def test_presence_escalation_meets_2s_deadline_at_production_1hz_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 L1: production 1 Hz tick cadence publishes live-play escalation within <= 2 s."""
+    from collections import namedtuple
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.identity import HostIdentity
+
+    assert connect_mod._TELEMETRY_TICK_INTERVAL_S == 1.0
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 50\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_1hz_deadline", name="1hz-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    _stub_host_for_run(host, monkeypatch)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+    monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
+
+    load_path = tmp_path / "run" / "host-load.json"
+    run_task = asyncio.create_task(host.run())
+    try:
+        deadline = time.monotonic() + 3.0
+        while not load_path.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert load_path.exists()
+        assert json.loads(load_path.read_text(encoding="utf-8"))["presence"]["state"] == "away"
+
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        now_w = time.time()
+        t_drop = time.monotonic()
+        (hook_dir / "live-play.json").write_text(
+            json.dumps(
+                {
+                    "label": "live_play",
+                    "value": "on",
+                    "reason": "prod_1hz.exe",
+                    "since": datetime.fromtimestamp(now_w, UTC).isoformat(),
+                    "expires_at": datetime.fromtimestamp(now_w + 30.0, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        escalated_at: float | None = None
+        while time.monotonic() - t_drop <= 2.0:
+            data = json.loads(load_path.read_text(encoding="utf-8"))
+            if data.get("presence", {}).get("state") == "live_play":
+                escalated_at = time.monotonic() - t_drop
+                break
+            await asyncio.sleep(0.05)
+        assert escalated_at is not None and escalated_at <= 2.0
+    finally:
+        await _cancel(run_task)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
+        _cleanup_host(host)
+
+
+async def test_host_stop_drains_inflight_telemetry_write_before_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 H3: cancelling publisher drains an in-flight host-load.json write before returning."""
+    import threading
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 50\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_drain_test", name="drain-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 5.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+
+    write_started = threading.Event()
+    write_finished = threading.Event()
+    orig_write = host._write_host_load_file
+
+    def slow_write(**kwargs: Any) -> Any:
+        write_started.set()
+        time.sleep(0.25)
+        try:
+            return orig_write(**kwargs)
+        finally:
+            write_finished.set()
+
+    monkeypatch.setattr(host, "_write_host_load_file", slow_write)
+    pub_task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        deadline = time.monotonic() + 3.0
+        while not write_started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert write_started.is_set()
+        pub_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pub_task
+        assert write_finished.is_set(), (
+            "publisher returned while telemetry write was still in flight"
+        )
+    finally:
+        assert write_finished.wait(timeout=3.0)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
+        _cleanup_host(host)
+
+
+async def test_snapshot_presence_freshness_reads_clock_after_state_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 #2: WS snapshot copies presence under _state_lock BEFORE reading wall clock."""
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host.identity import HostIdentity
+    from omnigent.host.presence import PresenceSignals, PresenceSnapshot
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 50\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_clock_race", name="race-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    iso = datetime.fromtimestamp(1000.005, UTC).isoformat()
+    host._presence_snapshot = PresenceSnapshot(
+        state="active",
+        since=iso,
+        reading_at=iso,
+        signals=PresenceSignals(
+            user_idle_s=1.0, display_required=False, session_locked=False, live_play=False
+        ),
+    )
+    host._presence_reading_at = 1000.000
+
+    # Simulate the exact cross-thread race on the presence _state_lock acquisition
+    # (2nd lock entry, after _load_report copy): wall clock is 1000.000 before lock,
+    # telemetry thread updates _presence_reading_at=1000.005 right before snapshot
+    # enters _resolved_presence_report's lock, and wall clock is 1000.010 after lock.
+    wall_now = [1000.000]
+    real_lock = host._state_lock
+    lock_entries = [0]
+
+    class _RacingLock:
+        def __enter__(self) -> None:
+            real_lock.acquire()
+            lock_entries[0] += 1
+            if lock_entries[0] == 2:
+                host._presence_reading_at = 1000.005
+                wall_now[0] = 1000.010
+
+        def __exit__(self, *exc: object) -> None:
+            real_lock.release()
+
+    host._state_lock = _RacingLock()  # type: ignore[assignment]
+    monkeypatch.setattr(connect_mod.time, "time", lambda: wall_now[0])
+    try:
+        frame = decode_host_frame(
+            host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+        )
+        assert isinstance(frame, HostResourceSnapshotFrame)
+        assert frame.presence is not None
+        assert frame.presence.state == "active"
+    finally:
+        host._state_lock = real_lock
+        _cleanup_host(host)
+
+
+async def test_failed_presence_transition_write_retries_on_next_telemetry_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 #4: a transition write failing through retries stays pending and retries next tick."""
+    from collections import namedtuple
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 50\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_retry_write", name="retry-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+    monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
+    monkeypatch.setattr(connect_mod, "_TELEMETRY_TICK_INTERVAL_S", 0.1)
+
+    orig_atomic = connect_mod.atomic_write_json
+    fail_live_play_attempts = [4]  # Fail all 4 retries of the transition publish, then succeed.
+
+    def flaky_atomic(path: Path, payload: dict[str, Any]) -> None:
+        if (
+            payload.get("presence", {}).get("state") == "live_play"
+            and fail_live_play_attempts[0] > 0
+        ):
+            fail_live_play_attempts[0] -= 1
+            raise PermissionError("simulated Windows reader lock")
+        orig_atomic(path, payload)
+
+    monkeypatch.setattr(connect_mod, "atomic_write_json", flaky_atomic)
+
+    load_path = tmp_path / "run" / "host-load.json"
+    pub_task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        deadline = time.monotonic() + 3.0
+        while not load_path.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert json.loads(load_path.read_text(encoding="utf-8"))["presence"]["state"] == "away"
+
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        now_w = time.time()
+        t_drop = time.monotonic()
+        (hook_dir / "live-play.json").write_text(
+            json.dumps(
+                {
+                    "label": "live_play",
+                    "value": "on",
+                    "reason": "retry_write.exe",
+                    "since": datetime.fromtimestamp(now_w, UTC).isoformat(),
+                    "expires_at": datetime.fromtimestamp(now_w + 30.0, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        recovered = None
+        while time.monotonic() - t_drop < 1.5:
+            data = json.loads(load_path.read_text(encoding="utf-8"))
+            if data.get("presence", {}).get("state") == "live_play":
+                recovered = data
+                break
+            await asyncio.sleep(0.05)
+        assert fail_live_play_attempts[0] == 0
+        assert recovered is not None, "failed transition write was not retried on next tick"
+    finally:
+        await _cancel(pub_task)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
         _cleanup_host(host)
 
 
