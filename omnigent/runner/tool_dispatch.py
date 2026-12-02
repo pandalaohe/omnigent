@@ -420,11 +420,16 @@ _CHOICE_READ_ALLOWED_ARGS = frozenset({"target_host", "project", "profile"})
 
 def _optional_receipt_fields(data: Mapping[str, object]) -> dict[str, object]:
     """Return non-null startup, host_load, and paused receipt fields when present."""
-    return {
-        key: data[key]
-        for key in ("startup", "startup_hold", "host_load", "paused")
-        if data.get(key) is not None
-    }
+    from omnigent.entities.session_startup import public_startup_receipt
+
+    fields: dict[str, object] = {}
+    startup = public_startup_receipt(data.get("startup"))
+    if startup is not None:
+        fields["startup"] = startup
+    for key in ("startup_hold", "host_load", "paused"):
+        if data.get(key) is not None:
+            fields[key] = data[key]
+    return fields
 
 
 def _normalized_choice_refusal(detail: Mapping[str, object]) -> dict[str, object]:
@@ -432,13 +437,28 @@ def _normalized_choice_refusal(detail: Mapping[str, object]) -> dict[str, object
     code = detail["code"]
     normalized: dict[str, object] = {"error": code, **detail}
     skipped = normalized.get("skipped")
-    if code == "agent_paused" or (
+    if (
         isinstance(skipped, list)
         and skipped
         and all(isinstance(item, dict) and item.get("why") == "paused" for item in skipped)
     ):
         normalized.setdefault("paused", True)
     return normalized
+
+
+def _is_known_create_409(resp: httpx.Response) -> bool:
+    """Return whether a 409 response carries a known structured project/choice refusal code."""
+    try:
+        payload = resp.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    err = payload.get("error")
+    if isinstance(err, dict) and err.get("code") == "agent_blocked_for_project":
+        return True
+    detail = payload.get("detail")
+    return isinstance(detail, dict) and detail.get("code") in _KNOWN_CHOICE_409_CODES
 
 
 def _pending_created_session(
@@ -6897,6 +6917,8 @@ async def _complete_created_session(
                 "detail": registration_error,
             }
 
+    from omnigent.entities.session_startup import public_startup_receipt
+
     if initial_message is not None and initial_message.get("status") in {"failed", "pending"}:
         initial_message["guidance"] = _UNCONFIRMED_FIRST_TASK_GUIDANCE
 
@@ -6926,7 +6948,17 @@ async def _complete_created_session(
             "harness": _optional_string(meta.get("harness")) if meta is not None else None,
             **({"initial_message": initial_message} if initial_message is not None else {}),
             **({"host_load": data["host_load"]} if "host_load" in data else {}),
-            **({"startup": data["startup"]} if "startup" in data else {}),
+            **(
+                {
+                    "startup": (
+                        _public_startup
+                        if (_public_startup := public_startup_receipt(data["startup"])) is not None
+                        else data["startup"]
+                    )
+                }
+                if "startup" in data
+                else {}
+            ),
             **(
                 {"permission_tier": data["permission_tier"]}
                 if data.get("permission_tier") is not None
@@ -7030,7 +7062,7 @@ async def _execute_session_open_tool(
         if isinstance(payload, dict) and isinstance(payload.get("detail"), dict):
             detail = payload["detail"]
             code = detail.get("code")
-            if isinstance(code, str) and code:
+            if isinstance(code, str) and code in _KNOWN_CHOICE_409_CODES:
                 return json.dumps(_normalized_choice_refusal(detail), separators=(",", ":"))
     return response.text
 
@@ -7486,6 +7518,7 @@ async def _execute_session_create_impl(
             or args.get("project_name") is not None
             or permission_mode is not None
             or workflow_id is not None
+            or require_work_type
         ):
             info = await server_client.get("/v1/info", timeout=_SESSION_CREATE_TIMEOUT)
             info.raise_for_status()
@@ -7543,6 +7576,16 @@ async def _execute_session_create_impl(
                         "to load the workflow itself."
                     }
                 )
+        if require_work_type and info_data.get("session_create_require_work_type") is not True:
+            return json.dumps(
+                {
+                    "error": "work_type_unsupported",
+                    "message": (
+                        "This Omnigent server does not support require_work_type; "
+                        "no session was created."
+                    ),
+                }
+            )
         if placement_mode == "managed":
             if (
                 info_data.get("sibling_sessions") is True
@@ -7628,13 +7671,7 @@ async def _execute_session_create_impl(
         from omnigent.runner.session_requests import is_wrong_replica
 
         # Host loss can be reported before persistence or during the later launch.
-        if is_wrong_replica(resp) or (
-            resp.status_code == 409
-            and not any(
-                code in resp.text
-                for code in (*_KNOWN_CHOICE_409_CODES, "agent_blocked_for_project")
-            )
-        ):
+        if is_wrong_replica(resp) or (resp.status_code == 409 and not _is_known_create_409(resp)):
             return json.dumps(unconfirmed_creation)
     if placement_mode != "child" and resp.status_code in (404, 405):
         return json.dumps(
@@ -7701,6 +7738,11 @@ async def _execute_session_create_impl(
                 else {}
             ),
             **_optional_receipt_fields(data),
+            **(
+                {"choice_source": data["choice_source"]}
+                if data.get("choice_source") is not None
+                else {}
+            ),
             **({"session_choice": data["session_choice"]} if data.get("session_choice") else {}),
             **({"warnings": data["warnings"]} if data.get("warnings") else {}),
             **({"notes": data["notes"]} if data.get("notes") else {}),

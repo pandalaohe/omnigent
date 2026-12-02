@@ -152,12 +152,16 @@ def _problem(
     return result
 
 
-_CHOICE_REFUSAL_CODES = frozenset(
+_F1_CHOICE_REFUSAL_CODES = frozenset(
     {
         "session_choice_ask",
         "agent_busy",
         "agent_exhausted",
         "agent_paused",
+    }
+)
+_CHOICE_REFUSAL_CODES = _F1_CHOICE_REFUSAL_CODES | frozenset(
+    {
         "agent_stopped",
         "agent_reserved",
         "agent_excluded",
@@ -176,22 +180,23 @@ def _open_receipt_extras(
     used_default: bool,
 ) -> dict[str, Any]:
     """Normalize additive startup, host_load, paused, and choice_source fields."""
-    from pydantic import BaseModel
-
+    from omnigent.entities.session_startup import public_startup_receipt
     from omnigent.server.host_load_queue import host_load_summary
 
-    extras: dict[str, Any] = {
-        "choice_source": (
+    created_choice_source = getattr(created, "choice_source", None)
+    choice_source = (
+        created_choice_source
+        if created_choice_source in {"session_choice", "project_default", "explicit_agent"}
+        else (
             "session_choice"
             if selected is not None
             else ("project_default" if used_default else "explicit_agent")
         )
-    }
-    startup = getattr(created, "startup", None)
+    )
+    extras: dict[str, Any] = {"choice_source": choice_source}
+    startup = public_startup_receipt(getattr(created, "startup", None))
     if startup is not None:
-        extras["startup"] = (
-            startup.model_dump(mode="json") if isinstance(startup, BaseModel) else startup
-        )
+        extras["startup"] = startup
     startup_hold = getattr(created, "startup_hold", None)
     if startup_hold is not None:
         extras["startup_hold"] = startup_hold
@@ -655,6 +660,7 @@ def register_open_routes(
                 and exc.detail.get("code") in _CHOICE_REFUSAL_CODES
             ):
                 detail = dict(exc.detail)
+                code = detail["code"]
                 skipped = detail.get("skipped")
                 if (
                     isinstance(skipped, list)
@@ -664,7 +670,15 @@ def register_open_routes(
                     )
                 ):
                     detail.setdefault("paused", True)
-                return {"error": detail["code"], **detail}
+                if code in _F1_CHOICE_REFUSAL_CODES:
+                    return {"error": code, **detail}
+                message = str(detail.get("message") or detail.get("reason") or code)
+                return {
+                    **_problem("refused", code, message),
+                    **{k: v for k, v in detail.items() if k not in {"state", "reason", "message"}},
+                    "error": code,
+                    "code": code,
+                }
             detail = str(exc)
             reason = (
                 "branch_exists"

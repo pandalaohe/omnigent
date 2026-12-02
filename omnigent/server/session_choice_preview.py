@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from omnigent.server.session_choice import (
     SLOT_LABEL,
+    ChoiceState,
     Link,
     RunningSnapshot,
     SessionChoice,
@@ -26,13 +27,13 @@ from omnigent.server.session_choice import (
     ordered_links,
     parse_session_choice,
     paused_summary,
+    peek_state_for,
     pool_limits,
     pool_of,
     resolve_binding_caps,
     resolve_work_type,
     revalidate_drain_locks,
     rule_limits,
-    state_for,
 )
 from omnigent.server.session_choice_runtime import (
     authorize_agents,
@@ -41,6 +42,8 @@ from omnigent.server.session_choice_runtime import (
     limit_receipt,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
+
+_UNSET = object()
 
 
 def read_preview_settings(store, owner, *, draft=None):
@@ -534,6 +537,14 @@ async def _resolve_scoped_host(
     )
     if inferred is None and project_obj is not None:
         raw_host = (project_obj.config or {}).get("host_id")
+        if raw_host == "__sandbox__":
+            raise HTTPException(
+                400,
+                {
+                    "code": "sandbox_host_unsupported",
+                    "message": "Sandbox projects do not have a local host.",
+                },
+            )
         if isinstance(raw_host, str) and raw_host:
             inferred = raw_host
     if inferred is None and host_store is not None:
@@ -553,12 +564,24 @@ async def _resolve_scoped_host(
                 return row.host_id, row
     if inferred is None:
         return None, None
+    if inferred == "__sandbox__":
+        raise HTTPException(
+            400,
+            {
+                "code": "sandbox_host_unsupported",
+                "message": "Sandbox projects do not have a local host.",
+            },
+        )
+    if not _is_store_id(inferred):
+        raise HTTPException(404, "Host not found")
     host_row = (
-        await asyncio.to_thread(host_store.get_host, inferred)
-        if host_store is not None and _is_store_id(inferred)
-        else None
+        await asyncio.to_thread(host_store.get_host, inferred) if host_store is not None else None
     )
-    if host_row is not None and enforce_host_owner and getattr(host_row, "user_id", None) != owner:
+    if host_store is not None and (
+        host_row is None
+        or getattr(host_row, "deleted_at", None) is not None
+        or (enforce_host_owner and getattr(host_row, "user_id", None) != owner)
+    ):
         raise HTTPException(404, "Host not found")
     return inferred, host_row
 
@@ -568,6 +591,7 @@ async def scoped_choice_diagnostics(
     owner: str,
     store: Any,
     *,
+    user_id: Any = _UNSET,
     target_host: str | None = None,
     project: str | None = None,
     profile: str | None = None,
@@ -581,6 +605,7 @@ async def scoped_choice_diagnostics(
     from omnigent.server.session_collab import collab_owner_for
     from omnigent.stores.host_store import host_is_live
 
+    auth_user = owner if user_id is _UNSET else user_id
     settings, saved = await asyncio.to_thread(read_preview_settings, store, owner)
     stored = await asyncio.to_thread(store.session_choice, owner, include_runtime=True)
     conv_store = getattr(app.state, "conversation_store", None)
@@ -596,9 +621,9 @@ async def scoped_choice_diagnostics(
         ):
             raise HTTPException(404, "Session not found")
         if perm_store is not None:
-            await require_access(owner, caller.id, LEVEL_READ, perm_store, conv_store)
+            await require_access(auth_user, caller.id, LEVEL_READ, perm_store, conv_store)
 
-    project_obj = await _resolve_scoped_project(app, owner, project, caller)
+    project_obj = await _resolve_scoped_project(app, auth_user, project, caller)
     host_id, host_row = await _resolve_scoped_host(
         app,
         owner,
@@ -671,13 +696,15 @@ async def scoped_choice_diagnostics(
         host_id,
         settings,
         caller,
-        user_id=owner,
+        user_id=auth_user,
         preview=True,
         project_config=project_obj.config if project_obj is not None else None,
         pin=pin,
         block_host=host_id,
         use_block_host=True,
         independent=False,
+        refresh_catalogs=False,
+        prune_exclusions=False,
     )
     choice_request = await authorize_agents(app, choice_request)
     now = time.time()
@@ -686,12 +713,16 @@ async def scoped_choice_diagnostics(
     paused_items, paused_agents = paused_summary(
         settings, host_id, choice_request.products, choice_request.provider_groups
     )
-    state = state_for(app)
-    cooldowns = {
-        pool: until
-        for (user, pool), until in state.cooldowns.items()
-        if user == owner and until > now
-    }
+    state = peek_state_for(app)
+    cooldowns = (
+        {
+            pool: until
+            for (user, pool), until in state.cooldowns.items()
+            if user == owner and until > now
+        }
+        if state is not None
+        else {}
+    )
     floors_view = {
         pool: {
             **asdict(entry),
@@ -718,16 +749,13 @@ async def scoped_choice_diagnostics(
         reason = "unknown_work_type"
     elif not settings.enabled:
         reason = "session_choice_disabled"
-    elif not settings.hosts.get(host_id) and pin is None:
+    elif not active_on(settings, host_id):
         reason = "host_unconfigured"
-    elif (
-        matched_wt is not None
-        and pin is None
-        and not settings.hosts.get(host_id, {}).get(matched_wt.id)
-    ):
+    elif matched_wt is not None and not settings.hosts.get(host_id, {}).get(matched_wt.id):
         reason = "profile_unconfigured_on_host"
     elif matched_wt is not None:
-        plan = state.select(
+        selector_state = state if state is not None else ChoiceState()
+        plan = selector_state.select(
             settings,
             matched_wt.id,
             choice_request,
@@ -752,28 +780,10 @@ async def scoped_choice_diagnostics(
                 now,
             )
             selection.update(selected_receipt)
-            tiers = settings.hosts.get(host_id, {}).get(matched_wt.id, ())
-            row_preset = pin
-            if row_preset is None and choice.tier is not None and 1 <= choice.tier <= len(tiers):
-                matching_row = next(
-                    (
-                        r
-                        for r in tiers[choice.tier - 1]
-                        if any(
-                            _candidate_link(settings, item, choice_request).agent_id
-                            == choice.link.agent_id
-                            and _candidate_link(settings, item, choice_request).model
-                            == choice.link.model
-                            for item in r.links
-                        )
-                    ),
-                    None,
-                )
-                row_preset = matching_row.preset if matching_row is not None else None
             resolved_row = {
                 "work_type": choice.work_type,
                 "tier": choice.tier,
-                "preset": row_preset,
+                "preset": choice.preset if choice.preset is not None else pin,
                 "agent": choice.link.agent_id,
                 "model": choice.link.model,
                 "effort": choice.link.effort,

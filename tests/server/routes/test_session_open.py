@@ -1612,3 +1612,219 @@ async def test_f2_open_choice_refusals_surface_stop_reserve_exclude_paused_witho
     if code in {"agent_paused", "session_choice_ask"}:
         assert data["paused"] is True
     assert len(env["conversations"].list_conversations().data) == before
+
+
+@pytest.mark.asyncio
+async def test_r1_f6_open_choice_refusal_keeps_state_reason_message_and_legacy_shape(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New choice refusals keep state/reason/message; legacy F1 codes stay byte-for-byte."""
+    env = open_env
+    # F1 legacy paused detail without skipped keeps exact F1 {"error": code, **detail} shape.
+    _patch_create(
+        env,
+        monkeypatch,
+        error=HTTPException(409, {"code": "agent_paused", "message": "Paused on host"}),
+    )
+    async with await _client(env) as client:
+        legacy_paused = await _post(client, env["sender"].id, env["sender_token"])
+    assert legacy_paused == {
+        "error": "agent_paused",
+        "code": "agent_paused",
+        "message": "Paused on host",
+    }
+
+    # New F2 refusal codes preserve the standard _problem refusal envelope plus extra keys.
+    _patch_create(
+        env,
+        monkeypatch,
+        error=HTTPException(
+            409,
+            {
+                "code": "agent_stopped",
+                "reason": "Quota stop threshold reached",
+                "savedRevision": "rev-1",
+            },
+        ),
+    )
+    async with await _client(env) as client:
+        stopped = await _post(client, env["sender"].id, env["sender_token"])
+    assert stopped["state"] == "refused"
+    assert stopped["reason"] == "agent_stopped"
+    assert stopped["message"] == "Quota stop threshold reached"
+    assert stopped["error"] == "agent_stopped"
+    assert stopped["code"] == "agent_stopped"
+    assert stopped["savedRevision"] == "rev-1"
+
+
+@pytest.mark.asyncio
+async def test_r1_f7_open_choice_source_reflects_effective_admission_not_ignored_hint(
+    open_env: dict[str, Any], db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ignored agent hint under active choice reports project_default, never explicit_agent."""
+    from types import SimpleNamespace
+
+    from omnigent.calling_defaults import default_agent_for_host_or_legacy
+    from omnigent.server.child_cap import ChildCapLocks
+    from omnigent.server.routes import _session_create_validation
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    env = open_env
+    default_agent_id = generate_agent_id()
+    env["agents"].create(default_agent_id, "default-agent", "test:///default")
+    hint_agent_id = generate_agent_id()
+    env["agents"].create(hint_agent_id, "hint-agent", "test:///hint")
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    prefs.replace_session_choice(
+        ALICE,
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {HOST_ID: {"work": [[{"links": [{"agent": env["agent_id"]}]}]]}},
+        },
+        prefs.session_choice(ALICE)["revision"],
+    )
+    env["app"].state.user_preferences_store = prefs
+    env["app"].state.project_store = env["projects"]
+    env["app"].state.agent_store = env["agents"]
+    env["app"].state.conversation_store = env["conversations"]
+    env["app"].state.permission_store = env["permissions"]
+    env["app"].state.child_cap_locks = ChildCapLocks()
+    host_row = env["host_store"].get_host(HOST_ID)
+    assert host_row is not None
+    monkeypatch.setattr(host_row, "configured_harnesses", None, raising=False)
+    monkeypatch.setattr(
+        env["host_registry"],
+        "get",
+        lambda hid: (
+            SimpleNamespace(
+                configured_harnesses=None,
+                hello=SimpleNamespace(configured_harnesses=None, capabilities=()),
+            )
+            if hid == HOST_ID
+            else None
+        ),
+    )
+    from omnigent.spec.types import AgentSpec
+
+    fake_spec = AgentSpec(spec_version=1)
+    fake_cache = SimpleNamespace(load=lambda *_a, **_k: SimpleNamespace(spec=fake_spec))
+    orig_create = routes_open._create_session_from_existing_agent
+
+    async def create_with_cache(*args: Any, **kwargs: Any) -> Any:
+        kwargs["agent_cache"] = fake_cache
+        return await orig_create(*args, **kwargs)
+
+    async def fake_validate_ws(*_args: Any, **kwargs: Any) -> str:
+        return kwargs.get("workspace") or kwargs.get("path") or "/repo"
+
+    monkeypatch.setattr(routes_open, "_create_session_from_existing_agent", create_with_cache)
+    monkeypatch.setattr(orchestration, "validate_workspace", fake_validate_ws)
+    monkeypatch.setattr(
+        _session_create_validation,
+        "_canonical_workspace_or_invalid_input",
+        fake_validate_ws,
+    )
+    monkeypatch.setattr(
+        orchestration,
+        "_create_resolved_harness",
+        lambda *_a, **_k: "claude-sdk",
+    )
+
+    env["projects"].update(
+        env["project"].id,
+        user_id=ALICE,
+        config={
+            **env["project"].config,
+            "calling_defaults": {HOST_ID: {"agent_id": default_agent_id}},
+        },
+    )
+    assert (
+        default_agent_for_host_or_legacy(
+            env["projects"].get(env["project"].id, user_id=ALICE).config, HOST_ID
+        )
+        == default_agent_id
+    )
+
+    async def fake_runner_client(*_a: Any, **_k: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(orchestration, "_get_runner_client", fake_runner_client)
+
+    async with await _client(env) as client:
+        resp = await client.post(
+            f"/v1/sessions/{env['sender'].id}/open",
+            headers={**_headers(env["sender_token"]), "x-omnigent-session-choice": "1"},
+            json={"project": "Target", "host": HOST_NAME, "agent": "hint-agent"},
+        )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["state"] == "opened", data
+    assert data["agent"] == "default-agent"
+    assert data["choice_source"] == "project_default"
+
+
+@pytest.mark.asyncio
+async def test_r1_f8_open_startup_receipt_strips_internal_ids(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Open receipt projects public startup fields only and excludes id/attempt_id/input_id."""
+    from omnigent.entities.session_startup import SessionStartupStatus, StartupEvidence
+
+    env = open_env
+
+    async def fake_create(*args: Any, **kwargs: Any) -> Any:
+        body = args[3]
+        sid = kwargs["conversation_id"]
+        conv = env["conversations"].create_conversation(
+            conversation_id=sid,
+            agent_id=env["agent_id"],
+            title="opened",
+            host_id=body.host_id,
+            workspace=body.workspace,
+            project_id=body.project_id,
+            runner_id=token_bound_runner_id(secrets.token_hex(16)),
+        )
+        resp = SessionResponse(
+            id=sid,
+            agent_id=env["agent_id"],
+            agent_name="test-agent",
+            status="idle",
+            created_at=int(time.time()),
+            startup=SessionStartupStatus(
+                id="s_internal_id",
+                host_id=HOST_ID,
+                attempt_id="a_internal_id",
+                input_id="i_internal_id",
+                state="verifying",
+                reason="waiting_runtime",
+                elapsed_seconds=2,
+                evidence=StartupEvidence(
+                    runtime_ready=True,
+                    tools_ready=False,
+                    input_accepted=False,
+                    work_started=False,
+                ),
+            ),
+            startup_hold={"reason": "host_load", "host_id": HOST_ID, "since": 1},
+        )
+        return resp, conv, body
+
+    monkeypatch.setattr(routes_open, "_create_session_from_existing_agent", fake_create)
+    async with await _client(env) as client:
+        data = await _post(client, env["sender"].id, env["sender_token"], agent=None)
+    startup = data["startup"]
+    assert "id" not in startup
+    assert "attempt_id" not in startup
+    assert "input_id" not in startup
+    assert startup["state"] == "verifying"
+    assert startup["reason"] == "waiting_runtime"
+    assert startup["evidence"] == {
+        "runtime_ready": True,
+        "tools_ready": False,
+        "input_accepted": False,
+        "work_started": False,
+    }
+    assert data["startup_hold"] == {"reason": "host_load", "host_id": HOST_ID, "since": 1}

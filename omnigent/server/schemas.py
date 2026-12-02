@@ -3163,6 +3163,8 @@ class SessionResponse(BaseModel):
     startup: SessionStartupStatus | dict[str, Any] | None = None
     startup_hold: dict[str, Any] | None = None
     host_load: dict[str, Any] | None = None
+    # Effective source that selected the created session's agent.
+    choice_source: Literal["session_choice", "project_default", "explicit_agent"] | None = None
     # Per-MCP-server startup state for native harness sessions
     # (codex-native), present while the harness boots its MCP servers or
     # when servers were cancelled/failed. ``None`` otherwise. Sourced from

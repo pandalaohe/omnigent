@@ -429,6 +429,8 @@ class ServerInfoResponse(BaseModel):
     session_create_permission_modes: bool = True
     # Session creates accept ``workflow_id``; older servers ignore it.
     session_create_workflow_id: bool = True
+    # Session creates accept ``require_work_type``; older servers ignore it.
+    session_create_require_work_type: bool = True
     scripted_sessions: bool = False
     # Scheduled tasks accept explicit modes that skip approval; servers that omit
     # this may reject them, so clients hide those modes.

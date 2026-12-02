@@ -1838,6 +1838,7 @@ class Skipped:
     running: tuple[str, ...] = ()
     rule_id: str | None = None
     model_was_omitted: bool = field(default=False, compare=False)
+    preset: str | None = field(default=None, compare=False)
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -1870,6 +1871,7 @@ class Choice:
     permission_tier_source: PermissionTierSource | None = None
     effort_source: Literal["explicit", "link", "project_host"] | None = None
     model_was_omitted: bool = field(default=False, compare=False)
+    preset: str | None = field(default=None, compare=False)
 
     def payload(self) -> dict[str, Any]:
         link_payload = (
@@ -2220,7 +2222,11 @@ def plan_choice(
                 )
                 if failure is not None:
                     skipped.append(
-                        replace(failure, model_was_omitted=row.links[slot].model is None)
+                        replace(
+                            failure,
+                            model_was_omitted=row.links[slot].model is None,
+                            preset=row.preset,
+                        )
                     )
                 else:
                     survivors.append((index, position, row, link, len(tier) - position))
@@ -2344,6 +2350,7 @@ def plan_choice(
                 notes=model_notes(link, request),
                 work_types=tuple(w.id for w in settings.work_types),
                 model_was_omitted=saved_link.model is None,
+                preset=row.preset,
             ),
             credits,
             tuple(drops),
@@ -2383,6 +2390,7 @@ def plan_choice(
                 clears_at=first.until,
                 work_types=tuple(w.id for w in settings.work_types),
                 model_was_omitted=first.model_was_omitted,
+                preset=first.preset,
             ),
             drops=tuple(drops),
         )
@@ -2675,7 +2683,9 @@ class ChoiceState:
         if request.link_exclusions is None:
             request = replace(
                 request,
-                link_exclusions=self.external_admission.active(settings, request, None, None, now),
+                link_exclusions=self.external_admission.active(
+                    settings, request, None, None, now, prune=not request.preview
+                ),
             )
         counters = self.counters
         if request.preview:
@@ -2721,6 +2731,13 @@ def state_for(app: Any) -> ChoiceState:
     if states is None:
         states = app.state.session_choice_states = {}
     return states.setdefault(current_workspace_id(), ChoiceState())
+
+
+def peek_state_for(app: Any) -> ChoiceState | None:
+    from omnigent.db.db_models import current_workspace_id
+
+    states = getattr(app.state, "session_choice_states", None)
+    return states.get(current_workspace_id()) if isinstance(states, dict) else None
 
 
 def holds_slot(session: Conversation, now: float) -> bool:

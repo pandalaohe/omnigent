@@ -32,6 +32,7 @@ from omnigent.server.session_choice import (
     SLOT_LABEL,
     Choice,
     ChoiceRequest,
+    ChoiceState,
     DrainLock,
     Link,
     PermissionTierSource,
@@ -53,6 +54,7 @@ from omnigent.server.session_choice import (
     needs_route_model,
     ordered_links,
     parse_session_choice,
+    peek_state_for,
     pool_limits,
     pool_of,
     pool_of_session,
@@ -921,12 +923,22 @@ def external_route_inputs(app, owner, host, now):
     return readings, floors
 
 
-def external_link_exclusions(app, settings, request, now):
-    state = state_for(app).external_admission
-    state.prune(now)
+_UNSET = object()
+
+
+def external_link_exclusions(app, settings, request, now, *, prune: bool = True):
+    choice_state = state_for(app) if prune else peek_state_for(app)
+    if choice_state is None:
+        return {}
+    state = choice_state.external_admission
+    if prune:
+        state.prune(now)
     readings, floors = (
         external_route_inputs(app, request.owner, request.host, now)
-        if any(scope[:2] == (request.owner, request.host) for scope in state.exclusions)
+        if any(
+            scope[:2] == (request.owner, request.host) and item.until > now
+            for scope, item in state.exclusions.items()
+        )
         else (None, None)
     )
     saved = (
@@ -940,7 +952,9 @@ def external_link_exclusions(app, settings, request, now):
         if request.preview
         else None
     )
-    return state.active(settings, request, readings, floors, now, saved_settings=saved)
+    return state.active(
+        settings, request, readings, floors, now, saved_settings=saved, prune=prune
+    )
 
 
 def _read(app: Any, owner: str, name: str, operation: Any, default: Any):
@@ -966,6 +980,8 @@ async def context_request(
     *,
     user_id: str | None = None,
     project_config: dict | None = None,
+    refresh_catalogs: bool = True,
+    prune_exclusions: bool = True,
     **options: Any,
 ) -> ChoiceRequest:
     """Verify missing candidate models against the host when its cache is stale."""
@@ -976,12 +992,15 @@ async def context_request(
     from omnigent.server.routes.calling_defaults import _sync_pair
 
     options["project_config"] = project_config
+    options["prune_exclusions"] = prune_exclusions
     if settings.schema_version == 2:
         options["master"] = await load_master(owner, app.state.user_preferences_store)
 
     request = await asyncio.to_thread(
         _context_request, app, owner, host, settings, caller, **options
     )
+    if not refresh_catalogs:
+        return request
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
     registry = getattr(app.state, "host_registry", None)
     connection = registry.get(host) if registry is not None else None
@@ -1067,6 +1086,7 @@ def _context_request(
     additional_agents: tuple[str, ...] = (),
     catalog_harness_override: str | None = None,
     catalog_override_agent: str | None = None,
+    prune_exclusions: bool = True,
 ) -> ChoiceRequest:
     from omnigent.harness_availability import harness_launch_availability
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl, _resolve_llm_model
@@ -1209,7 +1229,10 @@ def _context_request(
         blocked=blocked_agents(project_config, block_host if use_block_host else host),
     )
     return replace(
-        request, link_exclusions=external_link_exclusions(app, settings, request, time.time())
+        request,
+        link_exclusions=external_link_exclusions(
+            app, settings, request, time.time(), prune=prune_exclusions
+        ),
     )
 
 
@@ -1342,7 +1365,8 @@ def inputs(app: Any, settings: SessionChoice, request: ChoiceRequest, now: float
         if prefs
         else {}
     )
-    readings = state_for(app).quota_readings(request.owner, readings, now, request.provider_groups)
+    choice_state = (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
+    readings = choice_state.quota_readings(request.owner, readings, now, request.provider_groups)
     floors = canonical_pool_values(floors, request.provider_groups)
     return readings, running, floors
 
@@ -1731,6 +1755,8 @@ async def admit_create(
     body: Any,
     caller: Conversation | None,
     user_id: str | None,
+    *,
+    project: Any = _UNSET,
 ) -> AsyncIterator[CreateChoice | _AdmitBodyOverride | None]:
     from omnigent.calling_defaults import default_agent_for_host_or_legacy
     from omnigent.runner.routing import routing_host_id
@@ -1748,9 +1774,16 @@ async def admit_create(
             },
         )
     if caller is None or body.sub_agent_name is not None or body.harness_override == "auto":
-        if require_work_type and (
-            body.sub_agent_name is not None or body.harness_override == "auto"
-        ):
+        if require_work_type:
+            if caller is None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_unavailable",
+                        "reason": "Caller session was not found for strict work-type selection",
+                        "message": "Strict work-type selection requires a live caller session.",
+                    },
+                )
             raise HTTPException(
                 409,
                 {
@@ -1780,9 +1813,12 @@ async def admit_create(
             )
         yield None
         return
-    project_id = body.project_id if "project_id" in body.model_fields_set else caller.project_id
-    projects = getattr(app.state, "project_store", None)
-    project = projects.get(project_id, user_id=user_id) if projects and project_id else None
+    if project is _UNSET:
+        project_id = (
+            body.project_id if "project_id" in body.model_fields_set else caller.project_id
+        )
+        projects = getattr(app.state, "project_store", None)
+        project = projects.get(project_id, user_id=user_id) if projects and project_id else None
     override = (
         (project.config.get("orchestration") or {}).get("session_choice") if project else None
     )

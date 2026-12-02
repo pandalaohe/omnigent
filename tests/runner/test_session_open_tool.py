@@ -263,3 +263,20 @@ async def test_f2_open_tool_schema_and_choice_refusal_handling() -> None:
     assert out["error"] == "agent_stopped"
     assert out["code"] == "agent_stopped"
     assert "session_id" not in out
+
+
+@pytest.mark.asyncio
+async def test_r1_f6_open_tool_does_not_unwrap_arbitrary_coded_409() -> None:
+    """Arbitrary non-choice 409 responses on open stay untouched rather than being unwrapped."""
+    raw_body = json.dumps({"detail": {"code": "arbitrary_domain_conflict", "msg": "keep"}})
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, text=raw_body)
+
+    async with _client(handler) as client:
+        out = await _execute_session_open_tool(
+            {"project": "Target", "host": "host-one"},
+            server_client=client,
+            conversation_id=_CALLER,
+        )
+    assert out == raw_body

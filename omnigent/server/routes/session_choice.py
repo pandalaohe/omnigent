@@ -496,7 +496,8 @@ def create_session_choice_router(
         ):
             if value is not None and not value.strip():
                 raise HTTPException(422, f"{key} must be non-empty")
-        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        auth_user = require_user(request, auth_provider)
+        owner = auth_user or RESERVED_USER_LOCAL
         if target_host is None and project is None and profile is None:
             result = await asyncio.to_thread(
                 preferences().session_choice, owner, include_runtime=True
@@ -515,6 +516,7 @@ def create_session_choice_router(
             request.app,
             owner,
             preferences(),
+            user_id=auth_user,
             target_host=target_host.strip() if target_host is not None else None,
             project=project.strip() if project is not None else None,
             profile=profile.strip() if profile is not None else None,

@@ -1126,3 +1126,197 @@ async def test_f2_scoped_read_matches_preview_and_includes_reserve_stop_exclude_
     assert body["exclusions"][agent2.id] >= now + 300
     assert body["cooldowns"]["pool-cool"] >= now + 400
     assert body["pausedAgents"][agent3.id]["paused_models"] == ["model-x"]
+
+
+@pytest.mark.asyncio
+async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
+    preview_env, monkeypatch
+):
+    """Scoped GET is strictly read-only: no catalog sync/upsert or exclusion pruning."""
+    from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
+    from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice_external import ExternalAdmission, ExternalRefusal
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    env = preview_env
+    agents: SqlAlchemyAgentStore = env.app.state.agent_store
+    agent2 = agents.create("a" * 31 + "2", "agent-two", "test:///two")
+    now = time.time()
+
+    # Persisted catalog is intentionally stale (>300s old) with online host advertising capability.
+    env.catalogs.upsert(
+        HOST,
+        "codex-native",
+        [{"id": "model-persisted", "isDefault": True}],
+        1,
+    )
+    env.app.state.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(
+                hello=SimpleNamespace(
+                    configured_harnesses=None,
+                    capabilities=(CAP_CACHED_MODEL_OPTIONS,),
+                )
+            )
+            if hid == HOST
+            else None
+        )
+    )
+    upsert_calls = []
+    orig_upsert = env.catalogs.upsert
+
+    def spy_upsert(*args, **kwargs):
+        upsert_calls.append(args)
+        return orig_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(env.catalogs, "upsert", spy_upsert)
+
+    async def forbid_sync(*_args, **_kwargs):
+        raise AssertionError("_sync_pair must not run on scoped GET")
+
+    from omnigent.server.routes import calling_defaults
+
+    monkeypatch.setattr(calling_defaults, "_sync_pair", forbid_sync)
+
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": "p0",
+                "name": "P0",
+                "links": [
+                    {"agent": env.agent, "model": "model-persisted"},
+                    {"agent": agent2.id, "model": "model-missing-in-stale-cache"},
+                ],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [
+                                {"agent": env.agent, "model": "model-persisted"},
+                                {"agent": agent2.id, "model": "model-missing-in-stale-cache"},
+                            ],
+                        }
+                    ]
+                ]
+            }
+        },
+        "limitRules": [],
+        "externalAdmission": [
+            {"host": HOST, "agent": env.agent, "admittedByRouter": True, "routeTiles": ["p0"]}
+        ],
+    }
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+
+    state = state_for(env.app)
+    ext_rule = settings["externalAdmission"][0]
+    parsed_rule = ExternalAdmission.model_validate(ext_rule)
+    active_key = (OWNER, HOST, env.agent)
+    expired_key = (OWNER, HOST, agent2.id)
+    pending_expired_key = ("resp-expired", "err-expired")
+    state.external_admission.exclusions[active_key] = ExternalRefusal(
+        active_key, parsed_rule, now + 400, None
+    )
+    state.external_admission.exclusions[expired_key] = ExternalRefusal(
+        expired_key, parsed_rule, now - 10, None
+    )
+    state.external_admission.pending[pending_expired_key] = ExternalRefusal(
+        expired_key, parsed_rule, now - 10, None
+    )
+
+    scoped = await env.client.get(URL, params={"target_host": HOST, "profile": "work"})
+    assert scoped.status_code == 200, scoped.text
+    assert upsert_calls == []
+    assert (
+        next(row for row in env.catalogs.list([HOST]) if row["harness"] == "codex-native")[
+            "fetched_at"
+        ]
+        == 1
+    )
+    assert active_key in state.external_admission.exclusions
+    assert expired_key in state.external_admission.exclusions
+    assert pending_expired_key in state.external_admission.pending
+    assert env.agent in scoped.json()["exclusions"]
+    assert agent2.id not in scoped.json()["exclusions"]
+    assert callable(session_choice_runtime.context_request)
+
+
+@pytest.mark.asyncio
+async def test_r1_f9_resolved_preset_carries_winning_row_identity_not_agent_model_rematch(
+    preview_env,
+):
+    """resolvedRow.preset uses winning selector row identity over shared agent+model rows."""
+    env = preview_env
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "strategy": "drain",
+        "workTypes": [{"id": "review", "label": "Review"}],
+        "presets": [
+            {
+                "id": "preset-capped",
+                "name": "Capped",
+                "links": [{"agent": env.agent, "model": "model-x", "meter": "meter-busy"}],
+            },
+            {
+                "id": "preset-winner",
+                "name": "Winner",
+                "links": [{"agent": env.agent, "model": "model-x", "meter": "meter-free"}],
+            },
+        ],
+        "hosts": {
+            HOST: {
+                "review": [
+                    [
+                        {
+                            "preset": "preset-capped",
+                            "links": [
+                                {"agent": env.agent, "model": "model-x", "meter": "meter-busy"}
+                            ],
+                        },
+                        {
+                            "preset": "preset-winner",
+                            "links": [
+                                {"agent": env.agent, "model": "model-x", "meter": "meter-free"}
+                            ],
+                        },
+                    ]
+                ]
+            }
+        },
+        "limits": {"meter-busy": {"maxRunning": 1}, "meter-free": {"maxRunning": 2}},
+        "limitRules": [],
+    }
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+    # Occupy meter-busy so Row 0 is skipped and Row 1 (same agent + model) wins.
+    from omnigent.server.session_choice import CHOICE_LABEL
+
+    env.app.state.conversation_store.create_conversation(
+        agent_id=env.agent,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        model_override="model-x",
+        parent_conversation_id=env.parent,
+        labels={
+            SLOT_LABEL: f"admitted@{HOST}@meter-busy@{int(time.time())}",
+            CHOICE_LABEL: json.dumps({"pool": "meter-busy", "model": "model-x"}),
+        },
+    )
+    scoped = await env.client.get(URL, params={"target_host": HOST, "profile": "review"})
+    assert scoped.status_code == 200, scoped.text
+    body = scoped.json()
+    assert body["available"] is True
+    assert body["resolvedRow"]["preset"] == "preset-winner"

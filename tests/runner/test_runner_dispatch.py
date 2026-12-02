@@ -20608,6 +20608,8 @@ async def test_f2_create_schema_exposes_require_work_type_and_refusal_codes() ->
 
     async def _handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if request.method == "GET" and path == "/v1/info":
+            return httpx.Response(200, json={"session_create_require_work_type": True})
         if request.method == "GET" and path == "/v1/sessions/conv_caller":
             return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
         if request.method == "GET" and path == "/v1/hosts":
@@ -20775,6 +20777,8 @@ async def test_f2_child_create_lost_and_queued_delivery_preserves_startup_host_l
 
     async def _handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if request.method == "GET" and path == "/v1/info":
+            return httpx.Response(200, json={"session_create_require_work_type": True})
         if request.method == "GET" and path == "/v1/sessions/conv_caller":
             return httpx.Response(200, json={"id": "conv_caller", "agent_id": "ag_x"})
         if request.method == "POST" and path in {"/v1/sessions", "/v1/sessions/orchestrated"}:
@@ -20843,3 +20847,212 @@ async def test_f2_child_create_lost_and_queued_delivery_preserves_startup_host_l
     assert pending["conversation_id"] == "conv_pending"
     assert pending["startup"] == {"status": "queued", "reason": "host_load"}
     assert pending["host_load"]["level"] == "new_session_hold"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("advertised", [True, False, None])
+async def test_r1_f1_runner_strict_create_gates_on_info_capability(
+    advertised: bool | None,
+) -> None:
+    """Runner gates require_work_type=True on GET /v1/info before POST /v1/sessions."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    posts: list[dict[str, Any]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
+        if request.method == "GET" and path == "/v1/info":
+            info: dict[str, Any] = {}
+            if advertised is not None:
+                info["session_create_require_work_type"] = advertised
+            return httpx.Response(200, json=info)
+        if request.method == "POST" and path == "/v1/sessions":
+            posts.append(json.loads(request.content))
+            return httpx.Response(201, json={"id": "conv_worker", "agent_id": "ag_x"})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"work_type": "review", "require_work_type": True}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+
+    if advertised is True:
+        assert out["conversation_id"] == "conv_worker"
+        assert len(posts) == 1
+        assert posts[0]["require_work_type"] is True
+    else:
+        assert out["error"] == "work_type_unsupported"
+        assert posts == [], "older/incapable server must refuse before POST"
+
+
+@pytest.mark.asyncio
+async def test_r1_f6_create_preserves_legacy_paused_409_and_unconfirmed_envelopes() -> None:
+    """Legacy F1 409/unconfirmed error shapes stay byte-for-byte without injected keys."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    mode = "paused"
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
+        if request.method == "POST" and path in {"/v1/sessions", "/v1/sessions/orchestrated"}:
+            if mode == "paused":
+                return httpx.Response(
+                    409,
+                    json={
+                        "detail": {"code": "agent_paused", "reason": "Paused (maxRunning is 0)"}
+                    },
+                )
+            return httpx.Response(409, json={"detail": "host lost during replica failover"})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        paused_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "ag_x", "user_named": True}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+        mode = "wrong_replica_substring"
+        unconfirmed_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": "ag_x", "placement": "same_host"}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+
+    assert paused_out == {
+        "error": "agent_paused",
+        "code": "agent_paused",
+        "reason": "Paused (maxRunning is 0)",
+    }
+    assert set(unconfirmed_out) == {"error", "agent_id", "title"}
+
+
+@pytest.mark.asyncio
+async def test_r1_f7_independent_create_receipt_exposes_choice_source() -> None:
+    """Independent sys_session_create forwards server choice_source in returned handle."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    indep_id = "c1" * 16
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
+        if request.method == "GET" and path == "/v1/projects":
+            return httpx.Response(200, json={"projects": []})
+        if request.method == "POST" and path == "/v1/sessions/orchestrated":
+            return httpx.Response(
+                201,
+                json={
+                    "id": indep_id,
+                    "agent_id": "ag_default",
+                    "status": "idle",
+                    "choice_source": "project_default",
+                },
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"placement": "same_host", "agent_id": "ag_hint"}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+    assert out["choice_source"] == "project_default"
+
+
+@pytest.mark.asyncio
+async def test_r1_f8_create_startup_receipts_strip_internal_ids() -> None:
+    """Create startup receipts expose public fields only and omit id/attempt_id/input_id."""
+    from omnigent.runner.tool_dispatch import _pending_created_session, execute_tool
+
+    indep_id = "c2" * 16
+    raw_startup = {
+        "id": "internal_startup_row_id",
+        "attempt_id": "internal_attempt_id",
+        "input_id": "internal_input_id",
+        "host_id": "host_a",
+        "state": "verifying",
+        "reason": "waiting_runtime",
+        "elapsed_seconds": 4,
+        "evidence": {
+            "runtime_ready": True,
+            "tools_ready": False,
+            "input_accepted": False,
+            "work_started": False,
+        },
+    }
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/v1/sessions/conv_caller":
+            return httpx.Response(200, json={"id": "conv_caller", "host_id": "host_a"})
+        if request.method == "GET" and path == "/v1/projects":
+            return httpx.Response(200, json={"projects": []})
+        if request.method == "POST" and path == "/v1/sessions/orchestrated":
+            return httpx.Response(
+                201,
+                json={
+                    "id": indep_id,
+                    "agent_id": "ag_x",
+                    "status": "idle",
+                    "startup": raw_startup,
+                    "startup_hold": {"reason": "host_load", "host_id": "host_a", "since": 1},
+                },
+            )
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        indep_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"placement": "same_host", "agent_id": "ag_x"}),
+                server_client=client,
+                conversation_id="conv_caller",
+            )
+        )
+    pending_out = json.loads(
+        _pending_created_session(
+            {
+                "id": "conv_pending_startup",
+                "agent_id": "ag_x",
+                "startup": raw_startup,
+                "startup_hold": {"reason": "host_load", "host_id": "host_a", "since": 2},
+            },
+            {"title": "t", "message": "go"},
+        )
+    )
+    for receipt in (indep_out, pending_out):
+        startup = receipt["startup"]
+        assert "id" not in startup
+        assert "attempt_id" not in startup
+        assert "input_id" not in startup
+        assert startup["state"] == "verifying"
+        assert startup["reason"] == "waiting_runtime"
+        assert startup["evidence"]["runtime_ready"] is True
+        assert receipt["startup_hold"]["reason"] == "host_load"
