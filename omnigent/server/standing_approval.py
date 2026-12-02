@@ -18,7 +18,6 @@ from cachetools import TTLCache
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN, current_workspace_id
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harness_aliases import canonicalize_harness, native_terminal_name
 from omnigent.server.session_collab import collab_owner_for
 from omnigent.server.user_preferences_store import (
     SqlAlchemyUserPreferencesStore,
@@ -187,24 +186,6 @@ def mutate_standing_approval(
     raise StandingApprovalConflict("standing approval changed during all 5 mutation attempts")
 
 
-_STARTUP_APPROVAL_HARNESSES = frozenset(
-    {"claude-native", "codex-native", "pi", "pi-native", "antigravity-native", "ag-acp"}
-)
-
-
-def standing_approval_startup_delivered(harness: str | None) -> bool:
-    """Whether this harness delivers init text through its proven startup channel.
-
-    Native CLI adapters use their startup instruction channel. Batch 59's
-    ag-acp path appends the same init snapshot through ACP's native
-    ``_meta.antigravity.systemPrompt.append``; generic ACP/SDK paths do not
-    share that proof and keep the first-input compatibility copy.
-    """
-    return canonicalize_harness(harness) in _STARTUP_APPROVAL_HARNESSES or (
-        native_terminal_name(harness) in {"claude", "codex", "pi", "antigravity"}
-    )
-
-
 def standing_approval_line(record: StandingApproval) -> str:
     revoked = sorted(
         {kind for event in record["events"] if event["op"] == "revoke" for kind in event["kinds"]}
@@ -285,7 +266,7 @@ class StandingApprovalService:
             conversation = parent
         return conversation
 
-    def resolve(self, conversation: Conversation) -> StandingApproval:
+    def _resolve(self, conversation: Conversation, *, persist: bool) -> StandingApproval:
         root = self.root(conversation)
         raw = _record_text(root.labels)
         if raw is not None:
@@ -307,10 +288,10 @@ class StandingApprovalService:
         if predecessor_id and (prepared or receipt is not None):
             if predecessor is None:
                 raise ValueError("standing approval predecessor no longer exists")
-            initial = deepcopy(self.resolve(predecessor))
-            if receipt is None:
-                # Prepared successors may initialize before the source is frozen.
-                # Read through until succession locks the predecessor's final pass.
+            initial = deepcopy(self._resolve(predecessor, persist=persist))
+            if receipt is None or not persist:
+                # Prepared successors may initialize before the source is frozen,
+                # and read-only previews never materialize labels.
                 return initial
             op, source = "carry", predecessor_id
         else:
@@ -348,17 +329,28 @@ class StandingApprovalService:
         initial["events"].append(
             {"op": op, "kinds": list(initial["kinds"]), "source": source, "at": int(time.time())}
         )
+        if not persist:
+            return initial
         return mutate_standing_approval(self.store, root.id, lambda current: current or initial)
+
+    def resolve(self, conversation: Conversation) -> StandingApproval:
+        return self._resolve(conversation, persist=True)
+
+    def preview_resolve(self, conversation: Conversation) -> StandingApproval:
+        """Project the session's effective standing approval without writing labels."""
+        return self._resolve(conversation, persist=False)
 
     def line(self, conversation: Conversation) -> str:
         return standing_approval_line(self.resolve(conversation))
+
+    def preview_line(self, conversation: Conversation) -> str:
+        """Render the standing-approval line without persisting initial labels."""
+        return standing_approval_line(self.preview_resolve(conversation))
 
     def first_message(
         self,
         conversation: Conversation,
         body: SessionEventInput,
-        *,
-        startup_harness: str | None = None,
     ) -> SessionEventInput:
         if (
             conversation.parent_conversation_id is None
@@ -366,8 +358,6 @@ class StandingApprovalService:
             or body.data.get("role", "user") != "user"
             or self.store.list_items(conversation.id, type="message", limit=1).data
         ):
-            return body
-        if standing_approval_startup_delivered(startup_harness):
             return body
         line = self.line(conversation)
         content = body.data.get("content", [])

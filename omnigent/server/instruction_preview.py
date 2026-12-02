@@ -13,6 +13,7 @@ from omnigent.runtime.instruction_layers import (
     select_role_layers,
 )
 from omnigent.runtime.prompt import (
+    WORKSPACE_IMAGE_INSTRUCTION,
     InstructionPart,
     instruction_parts,
     native_startup_instruction_parts,
@@ -76,6 +77,7 @@ def preview_instructions(
     choice_line: str = "",
     standing_approval_line: str = "",
     session_prompt: str = "",
+    browser_tools_advertised: bool | None = None,
 ) -> dict[str, Any]:
     """Render known delivery bytes and label every visible revision."""
     candidates = _route_layers(revisions, host_id, agent_key)
@@ -84,6 +86,10 @@ def preview_instructions(
     role_layers = select_role_layers(revisions, role, host_id, agent_key) if role else []
     role_text = compose_role(role_layers)
     sent_layers = list(effective.revisions) + role_layers
+    if has_parent or not spawn:
+        choice_line = ""
+    if choice_line:
+        quota_line = ""
     global_text = compose_session_text(
         effective.text,
         has_parent=has_parent,
@@ -92,9 +98,9 @@ def preview_instructions(
         child_text=role_text if role == "child" else "",
         quota_line=quota_line,
     )
-    if has_parent or not spawn:
-        choice_line = ""
-    global_text = "\n\n".join(part for part in (global_text, choice_line) if part)
+    global_text = "\n\n".join(
+        part for part in (global_text, choice_line, standing_approval_line) if part
+    )
     global_text = compose_session_text(
         global_text,
         has_parent=False,
@@ -102,7 +108,7 @@ def preview_instructions(
         session_text=session_prompt,
     )
     sent_user_parts = [_layer_part(r, sent=True) for r in sent_layers]
-    if role == "parent" and role_layers and quota_line:
+    if role == "parent" and role_text.strip() and quota_line:
         sent_user_parts.append(_framework_part(InstructionPart("quota_line", quota_line)))
     if choice_line:
         sent_user_parts.append(_framework_part(InstructionPart("session_choice", choice_line)))
@@ -131,21 +137,29 @@ def preview_instructions(
     terminal = native_terminal_name(harness)
     canonical = canonicalize_harness(harness)
     native = terminal is not None and terminal != "opencode"
+    browser_unresolved = False
     if native:
         delivered = native_startup_instruction_parts(
             spec,
             session,
             has_parent=has_parent and terminal in {"claude", "codex", "pi", "antigravity"},
             peer_messaging_enabled=peer,
+            browser_tools_advertised=browser_tools_advertised,
         )
     else:
-        # SDK/OpenCode receives one runner-folded session block. The builder
+        # SDK/OpenCode/ACP receives one runner-folded session block. The builder
         # strips only its outer whitespace; never strip each user layer.
         folded = "\n\n".join(p.text for p in session if p.text is not None)
+        preview_tools = (
+            [{"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}]
+            if browser_tools_advertised is True
+            else []
+        )
+        browser_unresolved = browser_tools_advertised is None and bool(spec.tool_groups.browser)
         delivered = instruction_parts(
             spec,
             None,
-            [],
+            preview_tools,
             framework_instructions=[InstructionPart("user_layers", folded)] if folded else [],
             has_parent=has_parent,
             fallback=terminal != "opencode" and canonical not in {"hermes", "kimi"},
@@ -186,6 +200,13 @@ def preview_instructions(
                         sent[-1]["chars"] = len(sent[-1]["text"])
             parts.extend(expanded)
         else:
+            if (
+                browser_unresolved
+                and part.kind == "framework"
+                and part.text == WORKSPACE_IMAGE_INSTRUCTION
+            ):
+                parts.append(_framework_part(InstructionPart("browser_guidance", None)))
+                browser_unresolved = False
             parts.append(_framework_part(part))
     if not inserted_turn_placeholders:
         parts.extend(turn_placeholders)

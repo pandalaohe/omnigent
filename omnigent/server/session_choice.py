@@ -1932,20 +1932,70 @@ _WORK_TYPE_HINT_GROUPS = (
 )
 
 
+_GENERATED_LINE_MAX_CHARS = 600
+_CHOICE_LINE_PREFIX = "Session choice: use sys_session_create(work_type=<"
+_CHOICE_LINE_MID = (
+    ">); the server picks agent/model/effort. Do not read quota to choose. "
+    "Name agent_id only for user_named=true or with choice_reason."
+)
+_CHOICE_LINE_FULL_TAIL = "Read sys_session_choice_read/sys_agent_list for diagnostics."
+_CHOICE_LINE_MORE_TAIL = "Read sys_session_choice_read for remaining types/diagnostics."
+
+
 def generated_line(settings: SessionChoice) -> str:
-    """Render intent-only launch guidance; live routing diagnostics stay on demand."""
-    enabled = {work.id for work in settings.work_types}
-    ids = "|".join(work.id for work in settings.work_types)
-    parts = [
-        f"Session choice: use sys_session_create(work_type=<{ids}>); "
-        "the server picks agent/model/effort. Do not read quota to choose. "
-        "Name agent_id only for user_named=true or with choice_reason."
-    ]
+    """Render intent-only launch guidance bounded at 600 chars; diagnostics stay on demand."""
+    all_ids = [work.id for work in settings.work_types]
+    full_header = f"{_CHOICE_LINE_PREFIX}{'|'.join(all_ids)}{_CHOICE_LINE_MID}"
+    if len(full_header) + 1 + len(_CHOICE_LINE_FULL_TAIL) <= _GENERATED_LINE_MAX_CHARS:
+        enabled = set(all_ids)
+        group_segments = [
+            f"{label}: {', '.join(present)}."
+            for label, hints in _WORK_TYPE_HINT_GROUPS
+            if (present := [f"{work_id}={hint}" for work_id, hint in hints if work_id in enabled])
+        ]
+        full = " ".join([full_header, *group_segments, _CHOICE_LINE_FULL_TAIL])
+        if len(full) <= _GENERATED_LINE_MAX_CHARS:
+            return full
+        parts = [full_header]
+        used = len(full_header)
+        for segment in group_segments:
+            if (
+                used + 1 + len(segment) + 1 + len(_CHOICE_LINE_MORE_TAIL)
+                <= _GENERATED_LINE_MAX_CHARS
+            ):
+                parts.append(segment)
+                used += 1 + len(segment)
+        parts.append(_CHOICE_LINE_MORE_TAIL)
+        return " ".join(parts)
+
+    id_budget = (
+        _GENERATED_LINE_MAX_CHARS
+        - len(_CHOICE_LINE_PREFIX)
+        - len(_CHOICE_LINE_MID)
+        - 1
+        - len(_CHOICE_LINE_MORE_TAIL)
+    )
+    fitted_ids: list[str] = []
+    for work_id in all_ids:
+        candidate = "|".join([*fitted_ids, work_id, "..."])
+        if len(candidate) <= id_budget:
+            fitted_ids.append(work_id)
+        else:
+            break
+    ids_text = "|".join([*fitted_ids, "..."]) if fitted_ids else "..."
+    header = f"{_CHOICE_LINE_PREFIX}{ids_text}{_CHOICE_LINE_MID}"
+    fitted_set = set(fitted_ids)
+    parts = [header]
+    used = len(header)
     for label, hints in _WORK_TYPE_HINT_GROUPS:
-        present = [f"{work_id}={hint}" for work_id, hint in hints if work_id in enabled]
-        if present:
-            parts.append(f"{label}: {', '.join(present)}.")
-    parts.append("Read sys_session_choice_read/sys_agent_list for diagnostics.")
+        present = [f"{work_id}={hint}" for work_id, hint in hints if work_id in fitted_set]
+        if not present:
+            continue
+        segment = f"{label}: {', '.join(present)}."
+        if used + 1 + len(segment) + 1 + len(_CHOICE_LINE_MORE_TAIL) <= _GENERATED_LINE_MAX_CHARS:
+            parts.append(segment)
+            used += 1 + len(segment)
+    parts.append(_CHOICE_LINE_MORE_TAIL)
     return " ".join(parts)
 
 

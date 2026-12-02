@@ -135,31 +135,45 @@ def test_preview_matches_composer_with_untrimmed_inner_layers(harness: str, quot
     )
 
 
-def test_preview_matches_init_dynamic_lines_and_child_choice_gate() -> None:
-    spec = AgentSpec(spec_version=1, spawn=True)
-    layers = [_revision("shared", "Route"), _revision("child", "Child")]
-    common = {
-        "host_id": None,
-        "agent_key": None,
-        "spec": spec,
-        "name": "Test",
-        "harness": "claude-sdk",
-        "spawn": True,
-        "peer": False,
-        "choice_line": "Choice",
-        "standing_approval_line": "Pass",
-        "session_prompt": "Prompt",
-    }
-    parent = preview_instructions(layers, has_parent=False, **common)
-    child = preview_instructions(layers, has_parent=True, **common)
-    assert parent["text"].endswith("Route\n\nChoice\n\nPass\n\nPrompt")
-    assert "Route\n\nChild\n\nPass\n\nPrompt" in child["text"]
-    assert "Choice" not in child["text"]
-    assert [part["kind"] for part in parent["parts"][-4:-1]] == [
-        "session_choice",
-        "standing_approval",
-        "session_prompt",
-    ]
+@pytest.mark.parametrize("harness", ["claude-sdk", "opencode-native", "ag-acp"])
+def test_non_native_preview_marks_browser_guidance_unresolved_when_catalog_unknown(
+    harness: str,
+) -> None:
+    from omnigent.runtime.prompt import EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+    from omnigent.spec.types import ToolGroupsConfig
+
+    enabled = preview_instructions(
+        [_revision("shared", "Route")],
+        host_id=None,
+        agent_key=None,
+        spec=AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(browser=True)),
+        name="Test",
+        harness=harness,
+        has_parent=False,
+        spawn=False,
+        peer=False,
+    )
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in enabled["text"]
+    assert {
+        "kind": "browser_guidance",
+        "text": None,
+        "chars": 0,
+        "sent": True,
+        "readonly": True,
+    } in enabled["parts"]
+
+    disabled = preview_instructions(
+        [_revision("shared", "Route")],
+        host_id=None,
+        agent_key=None,
+        spec=AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(browser=False)),
+        name="Test",
+        harness=harness,
+        has_parent=False,
+        spawn=False,
+        peer=False,
+    )
+    assert all(part["kind"] != "browser_guidance" for part in disabled["parts"])
 
 
 def test_independent_replaced_layers_are_visible_but_not_sent() -> None:

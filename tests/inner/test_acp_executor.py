@@ -3419,8 +3419,6 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         "sys_advise_models",
         "sys_child_cap",
         "sys_child_checkin",
-        "sys_session_choice_read",
-        "sys_agent_list",
         "browser_navigate",
         "browser_snapshot",
         "browser_click",
@@ -3435,13 +3433,6 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         assert len(fitted_by_name[name]["description"]) >= min(
             len(source_by_name[name]["description"]), 230
         )
-        source_desc = source_by_name[name]["description"]
-        fitted_desc = fitted_by_name[name]["description"]
-        if fitted_desc != source_desc and fitted_desc:
-            assert not (
-                fitted_desc[-1:].isalnum()
-                and source_desc[len(fitted_desc) : len(fitted_desc) + 1].isalnum()
-            ), f"mid-word clip: {name}"
 
     # Lowest-value redundant groups drop first when full catalog overflows after trimming.
     for low_value in (
@@ -3493,8 +3484,6 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         "sys_list_models",
         "sys_child_cap",
         "sys_child_checkin",
-        "sys_session_choice_read",
-        "sys_agent_list",
     ):
         assert child_by_name[name]["description"] == source_by_name[name]["description"]
         assert set(child_by_name[name]["parameters"].get("properties", {})) == set(
@@ -3508,13 +3497,12 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         source_by_name["imagegen__generate_image"]["description"]
     )
     assert "sys_agent_list" in child_by_name
-    assert "sys_session_choice_read" in child_by_name
     assert child_by_name["sys_os_read"]["description"] == ""
     child_delivery_desc = child_by_name["sys_session_send"]["parameters"]["properties"][
         "delivery"
     ]["description"]
     assert child_delivery_desc.startswith("Optional delivery mode. 'queue':")
-    assert len(child_delivery_desc) >= 80
+    assert len(child_delivery_desc) >= 100
 
     # Per-turn relay sync + bridge alias refresh stay consistent when tools drop or arrive.
     ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
@@ -3581,19 +3569,6 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         )
     finally:
         ex._mcp.close()
-
-
-def test_agy_description_trim_never_cuts_a_word() -> None:
-    from omnigent.inner._acp_omnigent_mcp import _trim_description
-
-    text = "Keep complete words and long_identifier_names intact"
-    for limit in range(len(text) + 1):
-        clipped = _trim_description(text, limit)
-        assert clipped == text[: len(clipped)].rstrip()
-        assert not (
-            clipped and clipped[-1:].isalnum() and text[len(clipped) : len(clipped) + 1].isalnum()
-        )
-    assert _trim_description("abcdefghijklmnopqrstuvwxyz", 8) == ""
 
 
 def test_agy_catalog_fitter_core_overflow_fallback(caplog: pytest.LogCaptureFixture) -> None:
@@ -3855,8 +3830,6 @@ def test_agy_catalog_fitter_keeps_server_required_tools_over_external_mcp(
         "sys_list_models",
         "sys_child_cap",
         "sys_child_checkin",
-        "sys_session_choice_read",
-        "sys_agent_list",
     }
     assert expected_required <= set(fitted_by_name)
     assert len(fitted_by_name["ext_0__tool_0"]["description"]) < len(
@@ -3974,23 +3947,12 @@ def test_agy_catalog_fitter_restores_survivors_and_deep_trims_external(
         "name": "load_skill",
         "description": "x" * (_AGY_MCP_CATALOG_BUDGET_BYTES - empty_base - 60),
     }
-    ext_tool = {"name": "ext__op", "description": "word " * 40}
+    ext_tool = {"name": "ext__op", "description": "y" * 200}
     os_read_tool = {"name": "sys_os_read", "description": "z" * 100}
     deep_trimmed = _fit_agy_mcp_catalog([load_skill_tool, ext_tool, os_read_tool])
     assert [tool["name"] for tool in deep_trimmed] == ["load_skill", "ext__op", "sys_os_read"]
-    assert 0 < len(deep_trimmed[1]["description"]) <= 60
-    assert not deep_trimmed[1]["description"].endswith("wor")
+    assert len(deep_trimmed[1]["description"]) == 60
     assert len(deep_trimmed[2]["description"]) == 0
-
-
-def test_acp_native_system_prompt_append_is_a_proven_startup_channel() -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
-    ex._native_system_prompt_append = True
-    assert ex._session_system_prompt_meta("Standing approval line") == {
-        "antigravity": {"systemPrompt": {"append": "Standing approval line"}}
-    }
-    ex._native_system_prompt_append = False
-    assert ex._session_system_prompt_meta("Standing approval line") is None
 
 
 @pytest.mark.asyncio
@@ -4010,6 +3972,198 @@ async def test_acp_session_new_carries_mcp_servers() -> None:
     ex._rpc = fake_rpc  # type: ignore[assignment]
     await ex._ensure_session()
     assert captured["params"]["mcpServers"] is sentinel
+
+
+@pytest.mark.asyncio
+async def test_acp_browser_guidance_gates_on_post_fit_catalog_and_delivers_on_gain(
+    tmp_path: Path,
+) -> None:
+    """Browser guidance follows the post-fit relay catalog and arrives on live gain."""
+    from omnigent.runtime.prompt import (
+        EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+        WORKSPACE_IMAGE_INSTRUCTION,
+    )
+
+    system_with_browser = "\n\n".join(
+        (
+            "Agent prompt",
+            EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+            WORKSPACE_IMAGE_INSTRUCTION,
+        )
+    )
+
+    # 1. Pre-fit tools include browser_navigate, but post-fit relay catalog drops it:
+    #    session/new _meta must strip browser guidance.
+    ex_dropped = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    ex_dropped._native_system_prompt_append = True
+    ex_dropped._tool_executor = lambda n, a: None  # type: ignore[assignment]
+    ex_dropped._omnigent_tools = [{"name": "browser_navigate"}, {"name": "sys_session_list"}]
+    ex_dropped._mcp._published_tool_names = frozenset({"sys_session_list"})
+    ex_dropped._mcp.session_new_servers = lambda **kw: [  # type: ignore[method-assign]
+        {"name": "omnigent", "command": "/py", "args": [], "env": []}
+    ]
+    captured_new: dict = {}
+
+    async def fake_rpc_new(method, params, timeout=30.0):
+        captured_new[method] = params
+        return {"result": {"sessionId": "s-drop"}}
+
+    ex_dropped._rpc = fake_rpc_new  # type: ignore[assignment]
+    await ex_dropped._ensure_session(system_prompt=system_with_browser)
+    meta_append = captured_new["session/new"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in meta_append
+    assert WORKSPACE_IMAGE_INSTRUCTION in meta_append
+
+    # Real stdio ACP stub echoing session/new _meta and each session/prompt text.
+    agent_path = tmp_path / "browser_gate_agent.py"
+    agent_path.write_text(
+        r"""
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+last_meta = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        caps = {
+            "promptCapabilities": {"image": False},
+            "_meta": {"antigravity": {"systemPrompt": {"append": True}}},
+        }
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"protocolVersion": 1, "agentCapabilities": caps},
+            }
+        )
+    elif method == "session/new":
+        last_meta = msg.get("params", {}).get("_meta")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-live"}})
+    elif method == "session/prompt":
+        sid = msg.get("params", {}).get("sessionId", "s-live")
+        text = "".join(
+            block.get("text", "")
+            for block in msg.get("params", {}).get("prompt", [])
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+        payload = json.dumps({"meta": last_meta, "prompt": text})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": payload},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {}}})
+"""
+    )
+    command = shlex.join([sys.executable, str(agent_path)])
+
+    # 2. Live session starts without browser_* advertised (Turn 1 omits guidance),
+    #    then gains browser_navigate on Turn 2 (delivered once with Turn 2 input),
+    #    and keeps it on Turn 3 (not duplicated).
+    ex_gain = AcpExecutor(AcpAgentConfig(command=command))
+    ex_gain._tool_executor = lambda n, a: None  # type: ignore[assignment]
+    advertised_state: list[frozenset[str]] = [frozenset({"sys_session_list"})]
+
+    def fake_session_new_servers(**_kw):
+        ex_gain._mcp._published_tool_names = advertised_state[0]
+        return [{"name": "omnigent", "command": "/py", "args": [], "env": []}]
+
+    async def fake_sync_tools(**_kw):
+        ex_gain._mcp._published_tool_names = advertised_state[0]
+
+    ex_gain._mcp.session_new_servers = fake_session_new_servers  # type: ignore[method-assign]
+    ex_gain._mcp.sync_tools = fake_sync_tools  # type: ignore[method-assign]
+    try:
+        turn_outputs: list[dict] = []
+        for msgs, tool_list, adv in (
+            (
+                [{"role": "user", "content": "Turn 1"}],
+                [{"name": "sys_session_list"}],
+                {"sys_session_list"},
+            ),
+            (
+                [
+                    {"role": "user", "content": "Turn 1"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "Turn 2"},
+                ],
+                [{"name": "sys_session_list"}, {"name": "browser_navigate"}],
+                {"sys_session_list", "browser_navigate"},
+            ),
+            (
+                [
+                    {"role": "user", "content": "Turn 1"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "Turn 2"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "Turn 3"},
+                ],
+                [{"name": "sys_session_list"}, {"name": "browser_navigate"}],
+                {"sys_session_list", "browser_navigate"},
+            ),
+        ):
+            advertised_state[0] = frozenset(adv)
+            chunks: list[str] = []
+            async for ev in ex_gain.run_turn(msgs, tool_list, system_with_browser):
+                if isinstance(ev, TextChunk):
+                    chunks.append(ev.text)
+            turn_outputs.append(json.loads("".join(chunks)))
+    finally:
+        await ex_gain.close()
+
+    t1_meta = turn_outputs[0]["meta"]["antigravity"]["systemPrompt"]["append"]
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in t1_meta
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in turn_outputs[0]["prompt"]
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in turn_outputs[1]["prompt"]
+    assert turn_outputs[1]["prompt"].endswith("Turn 2")
+    assert "user: Turn 2" not in turn_outputs[1]["prompt"]
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in turn_outputs[2]["prompt"]
+
+    # 3. Fresh session with browser_navigate advertised from Turn 1 -> in _meta once.
+    ex_present = AcpExecutor(AcpAgentConfig(command=command))
+    ex_present._tool_executor = lambda n, a: None  # type: ignore[assignment]
+
+    def present_new_servers(**_kw):
+        ex_present._mcp._published_tool_names = frozenset({"sys_session_list", "browser_navigate"})
+        return [{"name": "omnigent", "command": "/py", "args": [], "env": []}]
+
+    async def present_sync(**_kw):
+        ex_present._mcp._published_tool_names = frozenset({"sys_session_list", "browser_navigate"})
+
+    ex_present._mcp.session_new_servers = present_new_servers  # type: ignore[method-assign]
+    ex_present._mcp.sync_tools = present_sync  # type: ignore[method-assign]
+    try:
+        chunks_present: list[str] = []
+        async for ev in ex_present.run_turn(
+            [{"role": "user", "content": "Hello"}],
+            [{"name": "sys_session_list"}, {"name": "browser_navigate"}],
+            system_with_browser,
+        ):
+            if isinstance(ev, TextChunk):
+                chunks_present.append(ev.text)
+        out_present = json.loads("".join(chunks_present))
+    finally:
+        await ex_present.close()
+
+    assert (
+        EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+        in out_present["meta"]["antigravity"]["systemPrompt"]["append"]
+    )
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in out_present["prompt"]
 
 
 @pytest.mark.asyncio

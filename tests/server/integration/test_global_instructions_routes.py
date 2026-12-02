@@ -828,3 +828,151 @@ async def test_acp_descriptor_drives_save_preview_size_and_runtime(
             json={"scope": "agent", "agent_key": key, "text": "refused"},
         )
         assert rejected.status_code == 400, rejected.text
+
+
+async def test_preview_routes_match_startup_gates_standing_only_and_read_only(
+    auth_app, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.standing_approval import STANDING_APPROVAL_LABEL_KEY
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from tests.server.helpers import create_test_agent
+
+    _make_user(db_uri, "admin@example.com", is_admin=True)
+    headers = _headers("admin@example.com")
+    HostStore(db_uri).upsert_on_connect(_OWN_HOST, "laptop", "admin@example.com")
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    monkeypatch.setattr(auth_app.state, "user_preferences_store", prefs)
+    monkeypatch.setattr(auth_app.state.standing_approval_service, "prefs_store", prefs)
+    monkeypatch.setattr(auth_app.state.agent_quota_service, "preferences", prefs)
+    prefs.patch_namespace(
+        "admin@example.com",
+        "session_collab",
+        {"standingApprovalDefault": ["install", "merge"]},
+    )
+    agent = await create_test_agent(
+        auth_client,
+        name="preview-spawn-agent",
+        executor={"type": "omnigent", "config": {"harness": "claude-sdk"}},
+        user="admin@example.com",
+    )
+    # Give the agent spawn=True via a clean spec override on the cached bundle.
+    agent_row = auth_app.state.agent_store.get(agent["id"])
+    assert agent_row is not None
+    spec = auth_app.state.agent_cache.load(agent_row.id, agent_row.bundle_location).spec
+    monkeypatch.setattr(spec, "spawn", True)
+    monkeypatch.setattr(
+        "omnigent.server.instruction_layers.get_agent_store", lambda: auth_app.state.agent_store
+    )
+    monkeypatch.setattr(
+        "omnigent.server.instruction_layers.get_agent_cache", lambda: auth_app.state.agent_cache
+    )
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    root = conv_store.create_conversation(
+        host_id=_OWN_HOST,
+        workspace="/opt/work/project",
+        agent_id=agent["id"],
+        harness_override="claude-sdk",
+    )
+    perm_store.grant("admin@example.com", root.id, 4)
+    assert STANDING_APPROVAL_LABEL_KEY not in conv_store.get_conversation(root.id).labels
+
+    # Standing approval is the ONLY global text (no saved layers, no session choice).
+    # Both preview routes must include it AND must NOT persist initial labels on GET.
+    legacy_only = await auth_client.get(
+        "/v1/global-instructions", params={"session_id": root.id}, headers=headers
+    )
+    assert legacy_only.status_code == 200, legacy_only.text
+    assert "Standing approval (this parent session" in legacy_only.json()["text"]
+    assert STANDING_APPROVAL_LABEL_KEY not in conv_store.get_conversation(root.id).labels
+
+    preview_only = await auth_client.get(
+        "/v1/instruction-layers/preview", params={"session_id": root.id}, headers=headers
+    )
+    assert preview_only.status_code == 200, preview_only.text
+    preview_body = preview_only.json()
+    assert "Standing approval (this parent session" in preview_body["text"]
+    assert any(part["kind"] == "standing_approval" for part in preview_body["parts"])
+    assert {
+        "kind": "browser_guidance",
+        "text": None,
+        "chars": 0,
+        "sent": True,
+        "readonly": True,
+    } in preview_body["parts"]
+    assert STANDING_APPROVAL_LABEL_KEY not in conv_store.get_conversation(root.id).labels
+
+    # Enable session choice + a saved parent layer + a legacy quota line:
+    # preview must match startup by suppressing legacy quota on the parent
+    # and suppressing session choice on a child session (even with spawn=True).
+    saved_parent = await auth_client.put(
+        "/v1/instruction-layers",
+        headers=headers,
+        json={"scope": "parent", "text": "Parent rule"},
+    )
+    assert saved_parent.status_code == 200, saved_parent.text
+    monkeypatch.setattr(
+        auth_app.state.agent_quota_service,
+        "line",
+        lambda *_a, **_kw: "Quota: legacy-should-be-suppressed",
+    )
+    monkeypatch.setattr(
+        auth_app.state.agent_quota_service,
+        "context_line",
+        lambda *_a, **_kw: "Quota: legacy-should-be-suppressed",
+    )
+    current_choice = auth_app.state.user_preferences_store.session_choice("admin@example.com")
+    auth_app.state.user_preferences_store.replace_session_choice(
+        "admin@example.com",
+        {
+            "enabled": True,
+            "workTypes": [{"id": "implementation", "label": "Implementation"}],
+            "hosts": {
+                _OWN_HOST: {
+                    "implementation": [[{"links": [{"agent": agent["id"]}]}]],
+                }
+            },
+        },
+        current_choice["revision"],
+    )
+
+    parent_legacy = (
+        await auth_client.get(
+            "/v1/global-instructions", params={"session_id": root.id}, headers=headers
+        )
+    ).json()
+    assert "Session choice:" in parent_legacy["text"]
+    assert "Quota: legacy-should-be-suppressed" not in parent_legacy["text"]
+
+    parent_preview = (
+        await auth_client.get(
+            "/v1/instruction-layers/preview", params={"session_id": root.id}, headers=headers
+        )
+    ).json()
+    assert "Session choice:" in parent_preview["text"]
+    assert "Quota: legacy-should-be-suppressed" not in parent_preview["text"]
+    assert all(part["kind"] != "quota_line" for part in parent_preview["parts"])
+
+    child = conv_store.create_conversation(
+        parent_conversation_id=root.id,
+        kind="sub_agent",
+        host_id=_OWN_HOST,
+        workspace="/opt/work/project",
+        agent_id=agent["id"],
+        harness_override="claude-sdk",
+    )
+    perm_store.grant("admin@example.com", child.id, 4)
+    child_legacy = (
+        await auth_client.get(
+            "/v1/global-instructions", params={"session_id": child.id}, headers=headers
+        )
+    ).json()
+    assert "Session choice:" not in child_legacy["text"]
+    child_preview = (
+        await auth_client.get(
+            "/v1/instruction-layers/preview", params={"session_id": child.id}, headers=headers
+        )
+    ).json()
+    assert "Session choice:" not in child_preview["text"]
+    assert all(part["kind"] != "session_choice" for part in child_preview["parts"])

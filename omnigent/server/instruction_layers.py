@@ -110,7 +110,9 @@ def route_session_text(
         if role
         else ""
     )
-    if role == "parent" and role_text.strip() and quota_resolver is not None and not choice_line:
+    if choice_line:
+        quota_line = ""
+    elif role == "parent" and role_text.strip() and quota_resolver is not None:
         quota_line = quota_resolver()
     result = compose_session_text(
         text,

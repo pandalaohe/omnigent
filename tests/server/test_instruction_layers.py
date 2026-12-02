@@ -142,6 +142,50 @@ def test_generated_choice_hint_covers_nine_live_ids_within_budget():
         assert fragment in line
 
 
+def test_generated_choice_hint_bounds_24_long_ids_at_600_chars():
+    from omnigent.server.session_choice import generated_line, parse_session_choice
+
+    long_ids = [f"work-type-long-identifier-{i:02d}-xyz" for i in range(24)]
+    assert all(len(work_id) == 32 for work_id in long_ids)
+    settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": work_id, "label": work_id} for work_id in long_ids],
+        }
+    )
+    line = generated_line(settings)
+    assert len(line) <= 600
+    assert "sys_session_choice_read" in line
+    marker_start = line.index("work_type=<") + len("work_type=<")
+    marker_end = line.index(">", marker_start)
+    rendered_tokens = line[marker_start:marker_end].split("|")
+    assert rendered_tokens[-1] == "..."
+    assert len(rendered_tokens) > 1
+    assert all(token in long_ids for token in rendered_tokens[:-1])
+
+    mixed_ids = [
+        "design",
+        "small-design",
+        "implementation",
+        "debug",
+        "review",
+        "research",
+        "mechanical",
+        "security",
+        "writing",
+        *[f"custom-work-type-long-id-{i:02d}-abcd" for i in range(15)],
+    ]
+    mixed_settings = parse_session_choice(
+        {
+            "enabled": True,
+            "workTypes": [{"id": work_id, "label": work_id} for work_id in mixed_ids],
+        }
+    )
+    mixed_line = generated_line(mixed_settings)
+    assert len(mixed_line) <= 600
+    assert "sys_session_choice_read" in mixed_line
+
+
 @pytest.mark.asyncio
 async def test_child_create_refusal_suppresses_choice_even_with_spawn_spec(instructions):
     from omnigent.server.instruction_layers import InstructionRoute, route_session_text

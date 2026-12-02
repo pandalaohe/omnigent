@@ -9257,6 +9257,7 @@ async def _execute_session_choice_tool(
     tool_name: str,
     arguments: str,
     *,
+    conversation_id: str | None = None,
     server_client: httpx.AsyncClient | None,
 ) -> str:
     if server_client is None:
@@ -9280,7 +9281,8 @@ async def _execute_session_choice_tool(
             else:
                 if args:
                     raise ValueError("read takes no arguments")
-                response = await server_client.get(url, timeout=60.0)
+                params = {"session_id": conversation_id} if conversation_id else None
+                response = await server_client.get(url, params=params, timeout=60.0)
         except httpx.TimeoutException:
             if tool_name in {"sys_session_choice_update", "sys_quota_floor"}:
                 return await _uncertain_control_write(
@@ -13928,7 +13930,10 @@ async def execute_tool(
             )
         elif tool_name in _SESSION_CHOICE_TOOLS:
             output = await _execute_session_choice_tool(
-                tool_name, arguments, server_client=server_client
+                tool_name,
+                arguments,
+                conversation_id=conversation_id,
+                server_client=server_client,
             )
         elif tool_name in _PROJECT_SETTINGS_TOOLS:
             output = await _execute_project_settings_tool(

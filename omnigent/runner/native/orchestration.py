@@ -9671,7 +9671,14 @@ def _opencode_session_instructions(
     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
     if spec is None:
         return native_startup_instructions(None, global_instructions=global_instructions)
-    return build_instructions_nullable(spec, None, [], framework_instructions=global_framework)
+    browser_tools = (
+        [{"type": "function", "function": {"name": "browser_navigate", "parameters": {}}}]
+        if spec.tool_groups.browser
+        else []
+    )
+    return build_instructions_nullable(
+        spec, None, browser_tools, framework_instructions=global_framework
+    )
 
 
 async def _native_startup_instructions(

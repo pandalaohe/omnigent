@@ -2611,6 +2611,7 @@ class AcpExecutor(Executor):
         self._load_supported: bool = False
         self._native_system_prompt_append: bool = False
         self._native_system_prompt_sent: bool = False
+        self._browser_guidance_sent: bool = False
         self._replaying_load: bool = False
         self._last_session_title: str | None = None
         self._pending_auto_title: str | None = None
@@ -3619,6 +3620,25 @@ class AcpExecutor(Executor):
         await self._authenticate(method_id, timeout=rpc_timeout)
         return await self._rpc(method, params, timeout=rpc_timeout)
 
+    def _has_advertised_browser_tools(self) -> bool:
+        """Whether the live post-fit Omnigent MCP relay advertises any ``browser_*`` tool."""
+        names = self._mcp.advertised_tool_names
+        return bool(names and any(name.startswith("browser_") for name in names))
+
+    def _effective_system_prompt(self, system_prompt: str) -> str:
+        """Gate embedded-browser guidance on the post-fit advertised relay catalog."""
+        if not system_prompt or self._has_advertised_browser_tools():
+            return system_prompt
+        from omnigent.runtime.prompt import EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+
+        if EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in system_prompt:
+            return system_prompt
+        return "\n\n".join(
+            part
+            for part in system_prompt.split("\n\n")
+            if part != EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+        )
+
     def _session_system_prompt_meta(self, system_prompt: str) -> _AcpJsonObject | None:
         """Build native ``_meta`` system-prompt append payload when advertised."""
         if (
@@ -3709,7 +3729,14 @@ class AcpExecutor(Executor):
             return self._session_id
 
         mcp_servers = self._session_mcp_servers()
-        sp_meta = self._session_system_prompt_meta(system_prompt)
+        effective_system_prompt = self._effective_system_prompt(system_prompt)
+        sp_meta = self._session_system_prompt_meta(effective_system_prompt)
+        from omnigent.runtime.prompt import EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+
+        sp_carries_browser_guidance = (
+            sp_meta is not None
+            and EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in effective_system_prompt
+        )
         candidate_id = resume_session_id or self._last_session_id
 
         if candidate_id:
@@ -3761,6 +3788,8 @@ class AcpExecutor(Executor):
                     self._session_context_established = True
                     self._system_prompt_sent = True
                     self._native_system_prompt_sent = sp_meta is not None
+                    if sp_carries_browser_guidance:
+                        self._browser_guidance_sent = True
                     return session_id
                 logger.info(
                     "acp[%s] session/resume failed for %s (%s); trying fallback",
@@ -3819,6 +3848,8 @@ class AcpExecutor(Executor):
                     self._session_context_established = True
                     self._system_prompt_sent = True
                     self._native_system_prompt_sent = sp_meta is not None
+                    if sp_carries_browser_guidance:
+                        self._browser_guidance_sent = True
                     return session_id
                 logger.info(
                     "acp[%s] session/load failed for %s (%s); falling back to cold session/new",
@@ -3864,6 +3895,8 @@ class AcpExecutor(Executor):
             method=_AGENT_METHOD_SESSION_NEW,
         )
         self._native_system_prompt_sent = sp_meta is not None
+        if sp_carries_browser_guidance:
+            self._browser_guidance_sent = True
         return session_id
 
     def _note_session_models(self, models: object) -> None:
@@ -5776,6 +5809,7 @@ class AcpExecutor(Executor):
         self._model_options = []
         self._system_prompt_sent = False
         self._native_system_prompt_sent = False
+        self._browser_guidance_sent = False
         self._replaying_load = False
         self._last_session_title = None
         self._pending_auto_title = None
@@ -7408,6 +7442,7 @@ class AcpExecutor(Executor):
         # thread. A ``/model`` switch no longer respawns — it reconfigures the
         # live session (see ``_apply_model_override``) — so it never reaches here.
         fresh_context_parts: list[str] = []
+        has_history_prefix = False
         if (
             not is_compact_turn
             and fresh_session
@@ -7417,6 +7452,7 @@ class AcpExecutor(Executor):
             history_prefix = self._history_prefix(messages[:latest_user_idx])
             if history_prefix:
                 fresh_context_parts.append(history_prefix)
+                has_history_prefix = True
 
         # ACP has no system-prompt field. When inject_system_prompt is enabled
         # (the default), fold the Omnigent system prompt into the first turn so
@@ -7424,39 +7460,38 @@ class AcpExecutor(Executor):
         # Pi forks like omp that fully own their own system prompt), skip the
         # injection to avoid prepending text that confuses the agent's internal
         # Claude model into emitting XML tool-call fragments (#4917).
+        from omnigent.runtime.prompt import EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+
+        effective_system_prompt = self._effective_system_prompt(system_prompt)
         if not is_compact_turn and fresh_session:
             if (
-                system_prompt
+                effective_system_prompt
                 and self._config.inject_system_prompt
                 and not self._native_system_prompt_sent
             ):
-                fresh_context_parts.insert(0, system_prompt)
+                fresh_context_parts.insert(0, effective_system_prompt)
+                if EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in effective_system_prompt:
+                    self._browser_guidance_sent = True
             self._system_prompt_sent = True
+        elif (
+            not is_compact_turn
+            and not self._browser_guidance_sent
+            and self._config.inject_system_prompt
+            and self._has_advertised_browser_tools()
+            and EMBEDDED_BROWSER_PRIORITY_INSTRUCTION in system_prompt
+        ):
+            # A live ACP session that started without browser tools receives the
+            # browser routing guidance once on the first turn those tools appear
+            # in the post-fit advertised catalog.
+            fresh_context_parts.insert(0, EMBEDDED_BROWSER_PRIORITY_INSTRUCTION)
+            self._browser_guidance_sent = True
 
         if not is_compact_turn and fresh_context_parts and not is_advertised_command:
-            if len(fresh_context_parts) == 2:
-                joined_prefix = f"{fresh_context_parts[0]}\n\n{fresh_context_parts[1]}"
+            joined_prefix = "\n\n".join(fresh_context_parts)
+            if has_history_prefix:
                 user_text = f"{joined_prefix}\n\nuser: {user_text}" if user_text else joined_prefix
-            elif (
-                latest_user_idx is not None
-                and latest_user_idx > 0
-                and not (
-                    system_prompt
-                    and self._config.inject_system_prompt
-                    and not self._native_system_prompt_sent
-                )
-            ):
-                user_text = (
-                    f"{fresh_context_parts[0]}\n\nuser: {user_text}"
-                    if user_text
-                    else fresh_context_parts[0]
-                )
             else:
-                user_text = (
-                    f"{fresh_context_parts[0]}\n\n{user_text}"
-                    if user_text
-                    else fresh_context_parts[0]
-                )
+                user_text = f"{joined_prefix}\n\n{user_text}" if user_text else joined_prefix
 
         if is_compact_turn:
             prompt_blocks = [{"type": "text", "text": compact_command or "/compact"}]

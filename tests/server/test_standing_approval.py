@@ -519,38 +519,210 @@ async def test_initial_items_seed_gets_pass_and_later_messages_do_not(app, clien
 
 
 @pytest.mark.parametrize(
-    "harness,suppress",
+    ("delivered_flag", "expect_suppressed"),
     [
-        ("claude-native", True),
-        ("native-codex", True),
-        ("pi", True),
-        ("pi-native", True),
-        ("antigravity-native", True),
-        ("ag-acp", True),
-        ("codex", False),
-        ("claude-sdk", False),
-        ("acp:neutral", False),
+        (True, True),
+        (False, False),
         (None, False),
     ],
 )
-def test_first_message_copy_is_unique_only_on_proven_startup_paths(passes, harness, suppress):
-    from omnigent.server.schemas import SessionEventInput
+async def test_first_input_suppressed_only_when_session_startup_confirms_delivery(
+    app, client, monkeypatch, delivered_flag, expect_suppressed
+):
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_events
 
-    root = passes.store.create_conversation()
-    passes.change(root, "grant", ["install"], "approval:fixture")
-    child = passes.store.create_conversation(parent_conversation_id=root.id, kind="sub_agent")
-    body = SessionEventInput(
-        type="message",
-        data={"role": "user", "content": [{"type": "input_text", "text": "Task"}]},
+    agent = await create_test_agent(client)
+    service = app.state.standing_approval_service
+    root = service.store.get_conversation(agent["_session_id"])
+    service.store.set_runner_id(root.id, "runner-confirmed-test")
+    root = service.store.get_conversation(root.id)
+    service.change(root, "grant", ["install"], "approval:fixture")
+
+    init_payloads: list[dict] = []
+    event_payloads: list[dict] = []
+
+    def handle_runner(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else {}
+        if request.url.path == "/v1/sessions":
+            init_payloads.append(body)
+            resp: dict = {
+                "id": body.get("session_id"),
+                "agent_id": body.get("agent_id"),
+                "status": "idle",
+            }
+            if delivered_flag is not None:
+                resp["global_instructions_delivered"] = delivered_flag
+            return httpx.Response(201, json=resp)
+        if request.url.path.endswith("/events"):
+            event_payloads.append(body)
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(200, json={})
+
+    runner = httpx.AsyncClient(
+        base_url="http://runner", transport=httpx.MockTransport(handle_runner)
     )
-    result = passes.first_message(child, body, startup_harness=harness)
-    if suppress:
-        assert result == body
-    else:
-        assert result.data["content"][0]["text"].startswith(
-            "Standing approval (this parent session"
+    monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=runner))
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay_ready", AsyncMock())
+    monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=runner))
+    monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock())
+
+    try:
+        # Path 1: POST /v1/sessions with initial_items
+        created_with_init = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": root.id,
+                "runner_id": "runner-confirmed-test",
+                "initial_items": [
+                    {
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Kickoff task"}],
+                        },
+                    }
+                ],
+            },
         )
-        assert result.data["content"][1]["text"] == "Task"
+        assert created_with_init.status_code == 201, created_with_init.text
+        from omnigent.runner.session_init_protocol import parse_runner_session_init_envelope
+
+        assert init_payloads
+        envelope = parse_runner_session_init_envelope(init_payloads[-1])
+        assert envelope is not None
+        assert "Standing approval (this parent session" in (
+            envelope.snapshot.global_instructions or ""
+        )
+        child_id_1 = created_with_init.json()["id"]
+        content_1 = service.store.list_items(child_id_1, type="message").data[0].data.content
+        if expect_suppressed:
+            assert content_1 == [{"type": "input_text", "text": "Kickoff task"}]
+        else:
+            assert content_1[0]["text"].startswith("Standing approval (this parent session")
+            assert content_1[1]["text"] == "Kickoff task"
+
+        # Path 2: POST /v1/sessions/{id}/events after session init
+        created_empty = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": root.id,
+                "runner_id": "runner-confirmed-test",
+            },
+        )
+        assert created_empty.status_code == 201, created_empty.text
+        child_id_2 = created_empty.json()["id"]
+        child_conv_2 = service.store.get_conversation(child_id_2)
+        await app.state.runner_session_initializer.initialize(
+            child_conv_2, runner, timeout=5.0, suppress_recovery_turn=True
+        )
+        sent = await client.post(
+            f"/v1/sessions/{child_id_2}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Second-path task"}],
+                },
+            },
+        )
+        assert sent.status_code == 202, sent.text
+        content_2 = service.store.list_items(child_id_2, type="message").data[0].data.content
+        if expect_suppressed:
+            assert content_2 == [{"type": "input_text", "text": "Second-path task"}]
+        else:
+            assert content_2[0]["text"].startswith("Standing approval (this parent session")
+            assert content_2[1]["text"] == "Second-path task"
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.parametrize(
+    ("harness", "config_extra", "env_inject", "native_ok", "expected_delivered"),
+    [
+        ("ag-acp", {}, None, False, True),
+        ("ag-acp", {"inject_system_prompt": False}, None, False, False),
+        ("ag-acp", {}, "0", False, False),
+        ("opencode-native", {}, None, True, True),
+        ("opencode-native", {}, None, False, False),
+        ("claude-native", {}, None, True, True),
+    ],
+)
+async def test_runner_init_confirms_startup_delivery_per_session_path(
+    monkeypatch, harness, config_extra, env_inject, native_ok, expected_delivered
+):
+    from omnigent.entities import Conversation
+    from omnigent.runner import app as runner_app_mod
+    from omnigent.runner.native.orchestration import _opencode_session_instructions
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    if env_inject is not None:
+        monkeypatch.setenv("HARNESS_ACP_INJECT_SYSTEM_PROMPT", env_inject)
+    else:
+        monkeypatch.delenv("HARNESS_ACP_INJECT_SYSTEM_PROMPT", raising=False)
+
+    class _FakeProcessManager:
+        async def get_client(self, *_args, **_kwargs):
+            return object()
+
+        async def release(self, *_args, **_kwargs):
+            return None
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="path-check-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness, **config_extra}),
+    )
+
+    async def resolve_spec(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    monkeypatch.setattr(
+        runner_app_mod,
+        "_launch_native_terminal",
+        AsyncMock(return_value=native_ok),
+    )
+    server_stub = httpx.AsyncClient(
+        base_url="http://server",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"data": []})),
+    )
+    runner_app = runner_app_mod.create_runner_app(
+        process_manager=_FakeProcessManager(),
+        spec_resolver=resolve_spec,
+        server_client=server_stub,
+    )
+    conv = Conversation(
+        id=f"conv-{harness}-{expected_delivered}",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="root-1",
+        parent_conversation_id="root-1",
+        agent_id="agent-1",
+        harness_override=harness,
+        workspace="/opt/work/project",
+    )
+    standing_line = 'Standing approval (this parent session, since 2026-12-02): "install".'
+    payload = build_runner_session_init_payload(
+        conv,
+        server_version="0.24.0",
+        global_instructions=standing_line,
+        suppress_recovery_turn=True,
+    )
+    if harness == "opencode-native":
+        opencode_text = _opencode_session_instructions(spec, global_instructions=standing_line)
+        assert opencode_text is not None and standing_line in opencode_text
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runner_app), base_url="http://runner"
+        ) as runner_client:
+            resp = await runner_client.post("/v1/sessions", json=payload)
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["global_instructions_delivered"] is expected_delivered
+    finally:
+        await server_stub.aclose()
 
 
 def test_succession_started_before_cas_blocks_late_mutation(passes, monkeypatch):

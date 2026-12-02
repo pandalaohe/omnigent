@@ -260,8 +260,23 @@ def create_global_instructions_router(
                 await asyncio.gather(*(built_in_subject(a.key, descriptors) for a in descriptors))
             )
         results: list[dict[str, Any]] = []
+        quota_service = (
+            getattr(request.app.state, "agent_quota_service", None) if request else None
+        )
         for host_id in sorted(host_ids):
-            line = await current_quota(request, user_id, host_id) if request else ""
+            choice = (
+                await asyncio.to_thread(
+                    quota_service.context_session_choice_line,
+                    QuotaContext(user_id or "local", host_id),
+                )
+                if quota_service is not None
+                else ""
+            )
+            line = (
+                ""
+                if choice
+                else (await current_quota(request, user_id, host_id) if request else "")
+            )
             for descriptor, (name, harness, spec) in zip(descriptors, subjects, strict=True):
                 sizes = [
                     preview_instructions(
@@ -275,6 +290,7 @@ def create_global_instructions_router(
                         spawn=bool(spec and spec.spawn),
                         peer=True,
                         quota_line=line,
+                        choice_line=choice,
                     )
                     for child in (False, True)
                 ]
@@ -347,11 +363,13 @@ def create_global_instructions_router(
                 store,
                 route,
                 has_parent=conv.parent_conversation_id is not None,
-                quota_line=await current_quota(request, user_id, route.host_id, conv),
+                quota_line=""
+                if choice_line
+                else await current_quota(request, user_id, route.host_id, conv),
                 choice_line=choice_line,
             )
             pass_line = (
-                await asyncio.to_thread(approval_service.line, conv)
+                await asyncio.to_thread(approval_service.preview_line, conv)
                 if approval_service is not None
                 else ""
             )
@@ -376,13 +394,25 @@ def create_global_instructions_router(
             parent_text = (
                 compose_role(select_role_layers(layers, "parent", host_id, agent)) if spawn else ""
             )
+            quota_service = getattr(request.app.state, "agent_quota_service", None)
+            choice_line = (
+                await asyncio.to_thread(
+                    quota_service.context_session_choice_line,
+                    QuotaContext(user_id or "local", host_id),
+                )
+                if spawn and host_id and quota_service is not None
+                else ""
+            )
             text = compose_session_text(
                 route_text,
                 has_parent=False,
                 spawn=spawn,
                 parent_text=parent_text,
-                quota_line=await current_quota(request, user_id, host_id) if spawn else "",
+                quota_line=""
+                if choice_line
+                else (await current_quota(request, user_id, host_id) if spawn else ""),
             )
+            text = "\n\n".join(part for part in (text, choice_line) if part)
             result = _to_response(None)
             result["text"] = text
             return result
@@ -535,6 +565,21 @@ def create_global_instructions_router(
             layers = await visible_layers(user_id)
         quota_service = getattr(request.app.state, "agent_quota_service", None)
         approval_service = getattr(request.app.state, "standing_approval_service", None)
+        if not child and spawn and quota_service is not None:
+            choice_line = (
+                await asyncio.to_thread(quota_service.session_choice_line, conv)
+                if conv is not None
+                else (
+                    await asyncio.to_thread(
+                        quota_service.context_session_choice_line,
+                        QuotaContext(user_id or "local", host_id),
+                    )
+                    if host_id
+                    else ""
+                )
+            )
+        else:
+            choice_line = ""
         result = preview_instructions(
             layers,
             host_id=host_id,
@@ -546,17 +591,17 @@ def create_global_instructions_router(
             spawn=bool(spawn),
             peer=peer,
             quota_line=(
-                await current_quota(request, user_id, host_id, conv if session_id else None)
-                if not child and spawn
-                else ""
+                ""
+                if choice_line
+                else (
+                    await current_quota(request, user_id, host_id, conv if session_id else None)
+                    if not child and spawn
+                    else ""
+                )
             ),
-            choice_line=(
-                await asyncio.to_thread(quota_service.session_choice_line, conv)
-                if conv is not None and quota_service is not None and not child and spawn
-                else ""
-            ),
+            choice_line=choice_line,
             standing_approval_line=(
-                await asyncio.to_thread(approval_service.line, conv)
+                await asyncio.to_thread(approval_service.preview_line, conv)
                 if conv is not None and approval_service is not None
                 else ""
             ),
