@@ -47,9 +47,10 @@ class SysKeepWarmUpdateTool(_KeepWarmTool):
     tool_name = "sys_keep_warm_update"
     tool_description = (
         "Partially update keep-warm preferences (layers and/or hostOfflineArchiveSeconds) "
-        "after sys_keep_warm_read. Untouched levels survive; null or {} clears a level. "
-        "Optional expected_revision guards stale saves (409). Asks approval by default; "
-        "returns the saved document and previous values."
+        "after sys_keep_warm_read. Untouched hosts, agent rows, cells, and fields survive; "
+        "pass null or {} for a level record to clear it. Optional expected_revision guards "
+        "stale saves (409). Requires user approval by default; returns the saved document "
+        "and previous values."
     )
     properties = {
         "layers": {
@@ -57,8 +58,9 @@ class SysKeepWarmUpdateTool(_KeepWarmTool):
             "additionalProperties": True,
             "description": (
                 "Partial layers patch: corner, hosts[host], agents[row], cells[host][row] "
-                "(main, child, intervalSeconds, maxSeconds, coldAfterSeconds; null clears a "
-                "level or non-coldAfterSeconds field), and hostWins[host] booleans."
+                "(main, child, intervalSeconds, maxSeconds, coldAfterSeconds where 0 means "
+                "never cold and null sets the platform rule; null clears other fields or a "
+                "level), and hostWins[host] booleans."
             ),
         },
         "hostOfflineArchiveSeconds": {

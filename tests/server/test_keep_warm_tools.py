@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from jsonschema import ValidationError as JsonSchemaValidationError
 from jsonschema import validate
 
@@ -27,7 +28,11 @@ from omnigent.runtime.policies.builder import (
 )
 from omnigent.server.app import create_app
 from omnigent.server.auth import AuthProvider
-from omnigent.server.routes.keep_warm import keep_warm_bounds, keep_warm_update_error
+from omnigent.server.routes.keep_warm import (
+    create_keep_warm_router,
+    keep_warm_bounds,
+    keep_warm_update_error,
+)
 from omnigent.server.user_preferences_store import (
     KEEP_WARM_ANTIGRAVITY_DEFAULT_INTERVAL_S,
     KEEP_WARM_ANTIGRAVITY_INTERVAL_BOUNDS_S,
@@ -39,10 +44,12 @@ from omnigent.server.user_preferences_store import (
     KEEP_WARM_DEFAULT_HOST_OFFLINE_ARCHIVE_S,
     KEEP_WARM_DEFAULT_MAX_S,
     KEEP_WARM_MAX_BOUNDS_S,
+    KeepWarmIdentity,
     ResolvedAgentKeepWarm,
     SqlAlchemyUserPreferencesStore,
     keep_warm_for_agent,
     keep_warm_row,
+    migrate_legacy_keep_warm,
     read_keep_warm_settings,
 )
 from omnigent.spec import AgentSpec
@@ -538,6 +545,8 @@ async def test_keep_warm_route_and_preferences_route_share_identical_validation(
         "true",
         "null",
         "{not-json",
+        '{"a":' * 1500 + "1" + "}" * 1500,
+        "[" * 1500 + "]" * 1500,
     ],
 )
 async def test_keep_warm_patch_non_object_or_malformed_body_returns_422(
@@ -546,7 +555,8 @@ async def test_keep_warm_patch_non_object_or_malformed_body_returns_422(
     tmp_path: Path,
     raw_body: str,
 ) -> None:
-    """Non-object JSON bodies (including JSON strings) and malformed JSON return 422, never 500."""
+    """Non-object, malformed, and deeply nested JSON bodies return 422, never 500."""
+    assert keep_warm_update_error(raw_body) is not None
     app = _app(db_uri, tmp_path)
     headers = {"x-test-user": OWNER, "content-type": "application/json"}
     async with httpx.AsyncClient(
@@ -554,6 +564,294 @@ async def test_keep_warm_patch_non_object_or_malformed_body_returns_422(
     ) as client:
         resp = await client.patch("/v1/me/keep-warm", headers=headers, content=raw_body)
         assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_keep_warm_malformed_partial_map_returns_422_and_null_clear_works(
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+) -> None:
+    """Non-object map values return 422; explicit null clears keep their documented behaviour."""
+    app = _app(db_uri, tmp_path)
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    user = "malformed-map@example.test"
+    headers = {"x-test-user": user}
+    seeded = {
+        "layers": {
+            "corner": {"main": True},
+            "hosts": {"host-a": {"maxSeconds": 7200}, "host-b": {"maxSeconds": 10800}},
+            "agents": {
+                "harness:claude-native": {"main": True, "child": True},
+                "harness:codex-native": {"main": True},
+            },
+            "cells": {
+                "host-a": {
+                    "harness:ag-acp": {"main": False, "coldAfterSeconds": 0},
+                    "harness:claude-native": {"maxSeconds": 28800},
+                },
+                "host-b": {"harness:ag-acp": {"coldAfterSeconds": 0}},
+            },
+            "hostWins": {"host-a": True},
+        }
+    }
+    store.patch_namespace(user, "keep_warm", seeded)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for bad_patch in (
+            {"layers": "compact"},
+            {"layers": {"corner": "on"}},
+            {"layers": {"hosts": ["host-a"]}},
+            {"layers": {"hosts": {"host-a": "on"}}},
+            {"layers": {"agents": "claude"}},
+            {"layers": {"agents": {"harness:ag-acp": 123}}},
+            {"layers": {"cells": "host-a"}},
+            {"layers": {"cells": {"host-a": "ag-acp"}}},
+            {"layers": {"cells": {"host-a": {"harness:ag-acp": "off"}}}},
+            {"layers": {"hostWins": ["host-a"]}},
+        ):
+            assert keep_warm_update_error(bad_patch) is not None
+            resp = await client.patch("/v1/me/keep-warm", headers=headers, json=bad_patch)
+            assert resp.status_code == 422, (bad_patch, resp.status_code, resp.text)
+
+        # Stored document is unchanged after every rejected patch.
+        assert store.get(user)["settings"]["keep_warm"] == seeded
+
+        # Explicit null clears target levels while preserving untouched entries.
+        clear_resp = await client.patch(
+            "/v1/me/keep-warm",
+            headers=headers,
+            json={
+                "layers": {
+                    "corner": None,
+                    "hosts": {"host-a": None},
+                    "agents": {"harness:codex-native": None},
+                    "cells": {"host-a": {"harness:ag-acp": None}, "host-b": None},
+                }
+            },
+        )
+        assert clear_resp.status_code == 200, clear_resp.text
+        layers = clear_resp.json()["layers"]
+        assert layers["corner"] == {}
+        assert layers["hosts"] == {"host-b": {"maxSeconds": 10800}}
+        assert layers["agents"] == {"harness:claude-native": {"main": True, "child": True}}
+        assert layers["cells"] == {"host-a": {"harness:claude-native": {"maxSeconds": 28800}}}
+        assert layers["hostWins"] == {"host-a": True}
+
+
+@pytest.mark.asyncio
+async def test_keep_warm_empty_patch_writes_nothing_and_first_write_carries_legacy_collab(
+    db_uri: str,
+    runtime_init: None,
+) -> None:
+    """Empty patch writes no namespace; any first write carries legacy session_collab rows."""
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    snapshot_calls: list[str] = []
+
+    def _snapshot(
+        owner: str,
+    ) -> tuple[set[KeepWarmIdentity], set[str], list[tuple[str, str]]]:
+        snapshot_calls.append(owner)
+        return (
+            {KeepWarmIdentity("agent-claude", "claude-native")},
+            {"host-a"},
+            [("agent-claude", "claude")],
+        )
+
+    app = FastAPI()
+    app.include_router(
+        create_keep_warm_router(store, _HeaderAuth(), conversion_snapshot=_snapshot),
+        prefix="/v1",
+    )
+
+    # 1. Empty patch creates no keep_warm namespace and does not suppress legacy migration.
+    empty_user = "empty-patch@example.test"
+    store.patch_namespace(
+        empty_user,
+        "session_collab",
+        {
+            "enabled": True,
+            "childKeepWarmEnabled": True,
+            "childKeepWarmClaudeIntervalSeconds": 2400,
+        },
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        empty_resp = await client.patch(
+            "/v1/me/keep-warm", headers={"x-test-user": empty_user}, json={}
+        )
+        assert empty_resp.status_code == 200, empty_resp.text
+        assert empty_resp.json()["present"] is False
+        assert empty_resp.json()["document"] is None
+        assert snapshot_calls == []
+        assert "keep_warm" not in store.get(empty_user)["settings"]
+        assert (
+            migrate_legacy_keep_warm(store, empty_user, [("agent-claude", "claude")], 1700000000)
+            is True
+        )
+
+        # 2. First write with only hostOfflineArchiveSeconds carries legacy session_collab rows.
+        archive_user = "archive-only@example.test"
+        store.patch_namespace(
+            archive_user,
+            "session_collab",
+            {
+                "enabled": True,
+                "childKeepWarmEnabled": True,
+                "childKeepWarmClaudeIntervalSeconds": 2400,
+            },
+        )
+        archive_resp = await client.patch(
+            "/v1/me/keep-warm",
+            headers={"x-test-user": archive_user},
+            json={"hostOfflineArchiveSeconds": 7200},
+        )
+        assert archive_resp.status_code == 200, archive_resp.text
+        assert snapshot_calls == [archive_user]
+        doc = store.get(archive_user)["settings"]["keep_warm"]
+        assert doc["hostOfflineArchiveSeconds"] == 7200
+        assert "migratedFromLegacyAt" in doc
+        assert doc["agents"]["agent-claude"]["child"] is True
+        assert doc["agents"]["agent-claude"]["intervalSeconds"] == 2400
+        resolved = read_keep_warm_settings(store, archive_user)
+        assert resolved.host_offline_archive_s == 7200
+        claude_row = keep_warm_row(resolved, agent_id="agent-claude", harness="claude-native")
+        assert claude_row.child is True
+        assert claude_row.interval_s == 2400
+
+
+@pytest.mark.asyncio
+async def test_keep_warm_patch_conversion_decides_under_lock_across_concurrent_shape_change(
+    db_uri: str,
+    runtime_init: None,
+) -> None:
+    """Locked write converts with real inputs even if the doc changes shape after request start."""
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    identities = {
+        KeepWarmIdentity("agent-claude", "claude-native"),
+        KeepWarmIdentity("agent-ag", "ag-acp"),
+    }
+    hosts = {"host-a"}
+
+    def _snapshot(
+        _owner: str,
+    ) -> tuple[set[KeepWarmIdentity], set[str], list[tuple[str, str]]]:
+        return (identities, hosts, [("agent-claude", "claude")])
+
+    original_update = store.update_keep_warm
+    pre_lock_hook: list[Any] = []
+
+    def _raced_update(*args: Any, **kwargs: Any) -> tuple[Any, Any]:
+        if pre_lock_hook:
+            hook = pre_lock_hook.pop(0)
+            hook()
+        return original_update(*args, **kwargs)
+
+    store.update_keep_warm = _raced_update  # type: ignore[method-assign]
+    app = FastAPI()
+    app.include_router(
+        create_keep_warm_router(store, _HeaderAuth(), conversion_snapshot=_snapshot),
+        prefix="/v1",
+    )
+
+    ag_patch = {
+        "layers": {
+            "cells": {
+                "host-a": {
+                    "harness:ag-acp": {"main": False, "child": False, "coldAfterSeconds": 0}
+                }
+            }
+        }
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # 1. Starts layered, flips to legacy before the locked write -> converts with real inputs.
+        user_a = "race-to-legacy@example.test"
+        store.patch_namespace(
+            user_a,
+            "keep_warm",
+            {"layers": {"corner": {}, "hosts": {}, "agents": {}, "cells": {}, "hostWins": {}}},
+        )
+
+        def _flip_to_legacy() -> None:
+            legacy_doc = {
+                "agents": {
+                    "agent-claude": {
+                        "main": True,
+                        "child": True,
+                        "intervalSeconds": 3000,
+                        "maxSeconds": 14400,
+                    }
+                }
+            }
+            with store._write_session("test_flip_to_legacy") as session:
+                store._upsert_row(
+                    session,
+                    user_id=user_a,
+                    key="settings.keep_warm",
+                    value=json.dumps(legacy_doc),
+                )
+                session.commit()
+
+        pre_lock_hook.append(_flip_to_legacy)
+        resp_a = await client.patch(
+            "/v1/me/keep-warm", headers={"x-test-user": user_a}, json=ag_patch
+        )
+        assert resp_a.status_code == 200, resp_a.text
+        resolved_a = read_keep_warm_settings(store, user_a)
+        assert resolved_a.layers is not None
+        claude_a = keep_warm_row(
+            resolved_a, host_id="host-a", agent_id="agent-claude", harness="claude-native"
+        )
+        assert claude_a.main is True
+        assert claude_a.child is True
+        assert claude_a.interval_s == 3000
+        ag_a = keep_warm_row(resolved_a, host_id="host-a", agent_id="agent-ag", harness="ag-acp")
+        assert ag_a.main is False
+        assert ag_a.child is False
+        assert ag_a.cold_after_s == 0
+
+        # 2. Starts legacy, flips to layered before the locked write -> merges into layered doc.
+        user_b = "race-to-layered@example.test"
+        store.patch_namespace(
+            user_b,
+            "keep_warm",
+            {"agents": {"agent-claude": {"main": False, "child": False}}},
+        )
+
+        def _flip_to_layered() -> None:
+            store.patch_namespace(
+                user_b,
+                "keep_warm",
+                {
+                    "layers": {
+                        "corner": {"keepMeta": "layered"},
+                        "hosts": {},
+                        "agents": {"agent-claude": {"main": True, "child": True}},
+                        "cells": {},
+                        "hostWins": {},
+                    }
+                },
+            )
+
+        pre_lock_hook.append(_flip_to_layered)
+        resp_b = await client.patch(
+            "/v1/me/keep-warm", headers={"x-test-user": user_b}, json=ag_patch
+        )
+        assert resp_b.status_code == 200, resp_b.text
+        doc_b = store.get(user_b)["settings"]["keep_warm"]
+        assert doc_b["layers"]["corner"]["keepMeta"] == "layered"
+        resolved_b = read_keep_warm_settings(store, user_b)
+        claude_b = keep_warm_row(
+            resolved_b, host_id="host-a", agent_id="agent-claude", harness="claude-native"
+        )
+        assert claude_b.main is True
+        assert claude_b.child is True
 
 
 @pytest.mark.asyncio

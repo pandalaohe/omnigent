@@ -2020,12 +2020,60 @@ def _check_keep_warm_stale_shape(existing: Any, value: Any) -> None:
         )
 
 
-def validate_keep_warm_patch(value: Any, *, existing: Any = None) -> None:
+def _validate_keep_warm_partial_layers(layers: Any) -> None:
+    """Validate map positions in a partial ``layers`` patch, preserving explicit null clears."""
+    if not isinstance(layers, Mapping):
+        raise UserPreferencesValidationError("keep_warm.layers must be an object")
+    if "corner" in layers:
+        corner = layers["corner"]
+        if corner is not None and not isinstance(corner, Mapping):
+            raise UserPreferencesValidationError(
+                "keep_warm.layers.corner must be an object or null"
+            )
+    for section in ("hosts", "agents"):
+        if section not in layers:
+            continue
+        entries = layers[section]
+        if not isinstance(entries, Mapping):
+            raise UserPreferencesValidationError(f"keep_warm.layers.{section} must be an object")
+        for key, record in entries.items():
+            if record is not None and not isinstance(record, Mapping):
+                raise UserPreferencesValidationError(
+                    f"keep_warm.layers.{section}.{key} must be an object or null"
+                )
+    if "cells" in layers:
+        cells = layers["cells"]
+        if not isinstance(cells, Mapping):
+            raise UserPreferencesValidationError("keep_warm.layers.cells must be an object")
+        for host_id, rows in cells.items():
+            if rows is None:
+                continue
+            if not isinstance(rows, Mapping):
+                raise UserPreferencesValidationError(
+                    f"keep_warm.layers.cells.{host_id} must be an object or null"
+                )
+            for row_key, record in rows.items():
+                if record is not None and not isinstance(record, Mapping):
+                    raise UserPreferencesValidationError(
+                        f"keep_warm.layers.cells.{host_id}.{row_key} must be an object or null"
+                    )
+    if "hostWins" in layers and not isinstance(layers["hostWins"], Mapping):
+        raise UserPreferencesValidationError("keep_warm.layers.hostWins must be an object")
+
+
+def validate_keep_warm_patch(value: Any, *, existing: Any = None, partial: bool = False) -> None:
     """Validate one keep_warm patch payload using the shared preferences rules."""
     if existing is not None:
         _check_keep_warm_stale_shape(existing, value)
     if value is None:
+        if partial:
+            raise UserPreferencesValidationError("keep_warm patch must be an object")
         return
+    if partial:
+        if not isinstance(value, Mapping):
+            raise UserPreferencesValidationError("keep_warm patch must be an object")
+        if "layers" in value:
+            _validate_keep_warm_partial_layers(value["layers"])
     _validate_json(value)
     try:
         serialized = json.dumps(
@@ -3196,48 +3244,50 @@ class SqlAlchemyUserPreferencesStore:
         identities: Iterable[KeepWarmIdentity] = (),
         hosts: Iterable[str] = (),
         legacy_native_agents: Iterable[tuple[str, str]] = (),
-    ) -> tuple[Any, dict[str, Any]]:
+    ) -> tuple[Any, Any]:
         """Atomically validate, losslessly convert if needed, merge, and persist keep_warm."""
         identities = tuple(identities)
         hosts = tuple(hosts)
         legacy_native_agents = tuple(legacy_native_agents)
 
-        def write(session: Session) -> tuple[Any, dict[str, Any]]:
+        def write(session: Session) -> tuple[Any, Any]:
             _require_user_row(session, user_id, create_if_missing)
-            self._upsert_row(
-                session,
-                user_id=user_id,
-                key=_ENVELOPE_VERSION_KEY,
-                value=_encode_value(USER_PREFERENCE_VERSION),
-            )
             namespaces, _ = _read_settings(session, user_id)
             previous = deepcopy(namespaces.get(KEEP_WARM_NAMESPACE))
             if expected_revision is not None and keep_warm_revision(previous) != expected_revision:
                 raise KeepWarmRevisionConflict(
                     "Keep-warm preferences changed. Read them again before saving."
                 )
-            validate_keep_warm_patch(patch, existing=previous)
+            validate_keep_warm_patch(patch, existing=previous, partial=True)
+            if not patch:
+                return previous, deepcopy(previous)
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_ENVELOPE_VERSION_KEY,
+                value=_encode_value(USER_PREFERENCE_VERSION),
+            )
             base_namespace: Any = deepcopy(previous)
+            if not isinstance(base_namespace, dict):
+                base_namespace = {}
+            had_prior = bool(base_namespace)
+            if KEEP_WARM_NAMESPACE not in namespaces:
+                collab = _parse_collab_settings(namespaces.get(SESSION_COLLAB_NAMESPACE))
+                if collab.enabled and collab.keep_warm_enabled:
+                    base_namespace = _legacy_keep_warm_namespace(
+                        collab, legacy_native_agents, int(time.time())
+                    )
+                    had_prior = True
             converted_layers: dict[str, Any] | None = None
-            if "layers" in patch and isinstance(patch["layers"], Mapping):
-                if not (
-                    isinstance(base_namespace, dict)
-                    and isinstance(base_namespace.get("layers"), dict)
-                ):
-                    if not isinstance(base_namespace, dict):
-                        base_namespace = {}
-                    had_prior = bool(base_namespace)
-                    if KEEP_WARM_NAMESPACE not in namespaces:
-                        collab = _parse_collab_settings(namespaces.get(SESSION_COLLAB_NAMESPACE))
-                        if collab.enabled and collab.keep_warm_enabled:
-                            base_namespace = _legacy_keep_warm_namespace(
-                                collab, legacy_native_agents, int(time.time())
-                            )
-                            had_prior = True
-                    parsed = _parse_keep_warm_settings(base_namespace)
-                    converted_layers = _convert_keep_warm_layers(parsed, identities, hosts)
-                    if had_prior:
-                        base_namespace.setdefault("migratedToLayersAt", int(time.time()))
+            if (
+                "layers" in patch
+                and isinstance(patch["layers"], Mapping)
+                and not isinstance(base_namespace.get("layers"), dict)
+            ):
+                parsed = _parse_keep_warm_settings(base_namespace)
+                converted_layers = _convert_keep_warm_layers(parsed, identities, hosts)
+                if had_prior:
+                    base_namespace.setdefault("migratedToLayersAt", int(time.time()))
             updated = merge_fn(base_namespace, patch, converted_layers)
             validate_keep_warm_patch(updated, existing=previous)
             namespaces[KEEP_WARM_NAMESPACE] = updated

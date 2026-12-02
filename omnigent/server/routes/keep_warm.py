@@ -96,7 +96,7 @@ def keep_warm_update_error(args: Any) -> str | None:
     if isinstance(args, str):
         try:
             args = json.loads(args)
-        except ValueError:
+        except (ValueError, RecursionError):
             return "malformed JSON arguments"
     if not isinstance(args, Mapping):
         return "arguments must be an object"
@@ -106,7 +106,7 @@ def keep_warm_update_error(args: Any) -> str | None:
         return "expected_revision must be a string"
     patch = {key: value for key, value in args.items() if key != "expected_revision"}
     try:
-        validate_keep_warm_patch(patch)
+        validate_keep_warm_patch(patch, partial=True)
     except UserPreferencesValidationError as exc:
         return str(exc)
     return None
@@ -330,7 +330,7 @@ def create_keep_warm_router(
         payload = await read_preference_payload(request, _KEEP_WARM_HTTP_MAX_BYTES)
         try:
             body = json.loads(payload)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise HTTPException(422, "Invalid keep-warm update: malformed JSON") from exc
         if not isinstance(body, dict):
             raise HTTPException(422, "Invalid keep-warm update: body must be a JSON object")
@@ -344,21 +344,10 @@ def create_keep_warm_router(
         identities: set[KeepWarmIdentity] = set()
         hosts: set[str] = set()
         legacy_native_agents: list[tuple[str, str]] = []
-        if (
-            conversion_snapshot is not None
-            and "layers" in patch
-            and isinstance(patch["layers"], Mapping)
-        ):
-            try:
-                raw_existing = await asyncio.to_thread(_read_raw_keep_warm, pref_store, owner)
-            except UserPreferencesValidationError:
-                raw_existing = None
-            if not (
-                isinstance(raw_existing, dict) and isinstance(raw_existing.get("layers"), dict)
-            ):
-                identities, hosts, legacy_native_agents = await asyncio.to_thread(
-                    conversion_snapshot, owner
-                )
+        if conversion_snapshot is not None and patch:
+            identities, hosts, legacy_native_agents = await asyncio.to_thread(
+                conversion_snapshot, owner
+            )
 
         try:
             previous, saved = await asyncio.to_thread(
