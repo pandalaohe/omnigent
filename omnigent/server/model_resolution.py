@@ -318,19 +318,30 @@ async def resolve_session_model(
     catalogs: Any = None,
 ) -> Any:
     """Resolve effective model ids at the shared create/resume boundary."""
-    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl, _resolve_llm_model
+    from omnigent.server.routes._sessions.helpers import (
+        _resolve_harness_impl,
+        _resolve_llm_model,
+        effective_host_id,
+    )
     from omnigent.server.session_collab import collab_owner_for
 
     if not conversation.agent_id:
         return conversation
+    session_host = conversation.host_id
+    if (
+        session_host is None
+        and getattr(conversation, "parent_conversation_id", None) is not None
+        and callable(getattr(conversations, "get_conversation", None))
+    ):
+        session_host = await asyncio.to_thread(effective_host_id, conversations, conversation)
     has_members = any(key.startswith(MEMBER_LABEL_PREFIX) for key in conversation.labels)
-    if not conversation.host_id and not has_members and not conversation.model_override:
+    if not session_host and not has_members and not conversation.model_override:
         return conversation
     owner = await asyncio.to_thread(collab_owner_for, conversation, conversations, permissions)
     prior_mapped, prior_fallbacks = prior_resolution_selections(conversation.labels)
 
     context = await resolution_context(
-        host=conversation.host_id,
+        host=session_host,
         owner=owner,
         preferences=preferences,
         catalogs=catalogs,
@@ -348,7 +359,7 @@ async def resolve_session_model(
         _resolve_llm_model, conversation, agent_store=agents, agent_cache=agent_cache
     )
     session_resolved_model: str | None = None
-    if saved and (conversation.host_id or conversation.model_override):
+    if saved and (session_host or conversation.model_override):
         result = context.resolve(harness, saved, "session")
         session_resolved_model = result.model
         if result.model != saved:
@@ -357,10 +368,8 @@ async def resolve_session_model(
             )
             conversation.model_override = result.model
 
-    contexts: dict[str, ResolutionContext] = (
-        {conversation.host_id: context} if conversation.host_id else {}
-    )
-    if not conversation.host_id and context.notes:
+    contexts: dict[str, ResolutionContext] = {session_host: context} if session_host else {}
+    if not session_host and context.notes:
         contexts[""] = context
     labels = {}
     for key, raw in conversation.labels.items():
@@ -373,7 +382,7 @@ async def resolve_session_model(
             or not isinstance(entry.get("harness"), str)
         ):
             continue
-        host = entry.get("host") or conversation.host_id
+        host = entry.get("host") or session_host
         if not isinstance(host, str) or not host:
             continue
         if host not in contexts:

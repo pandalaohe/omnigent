@@ -893,19 +893,53 @@ def test_mutate_session_resolution_notes_is_atomic_on_group():
 
 
 async def test_native_model_rejection_retries_once_with_original_selection(
-    db_uri, monkeypatch: pytest.MonkeyPatch
+    db_uri, tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
+    from uuid import uuid4
+
     from omnigent.entities import ErrorData
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.bundles import bundle_location
     from omnigent.server.model_resolution import notes_from_labels, resolution_labels
     from omnigent.server.routes._sessions.helpers import _NativeTerminalEnsureOutcome
     from omnigent.server.routes._sessions.orchestration import (
         _ensure_native_terminal_with_model_fallback,
     )
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.server.helpers import build_agent_bundle
 
     store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    agent_id = uuid4().hex
+    bundle = build_agent_bundle(
+        name="codex-native-fallback",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    loc = bundle_location(agent_id, bundle)
+    artifact_store.put(loc, bundle)
+    agent_store.create_user_agent(agent_id, "codex-native-fallback", loc, RESERVED_USER_LOCAL)
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex-native": {"model": {"map": {"original-model": "retired-model"}}}},
+        },
+    )
+
+    host_id = "1" * 32
     conv = store.create_conversation(
-        agent_id="ag_00000000000000000000000000000001",
+        agent_id=agent_id,
+        host_id=host_id,
+        workspace="/opt/work/example",
         model_override="retired-model",
         labels=resolution_labels(
             [
@@ -914,7 +948,7 @@ async def test_native_model_rejection_retries_once_with_original_selection(
                     "saved": "original-model",
                     "model": "retired-model",
                     "outcome": "mapped",
-                    "host": "host-a",
+                    "host": host_id,
                 }
             ]
         ),
@@ -943,10 +977,10 @@ async def test_native_model_rejection_retries_once_with_original_selection(
         conv,
         store,
         runner_router=None,
-        preferences_store=None,
+        preferences_store=prefs,
         permission_store=None,
-        agent_store=None,
-        agent_cache=None,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
     )
 
     assert attempted == ["retired-model", "original-model"]
@@ -960,6 +994,128 @@ async def test_native_model_rejection_retries_once_with_original_selection(
             "saved": "original-model",
             "model": "original-model",
             "outcome": "fallback",
-            "host": "host-a",
+            "host": host_id,
         }
     ]
+    controls, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
+    assert controls is not None
+    assert "model:original-model" in controls["failures"]["codex-native"]
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        ("workspace_missing", "This session's workspace is no longer available."),
+        ("harness_not_configured", "Native Codex requires the 'codex' CLI on PATH."),
+    ],
+)
+async def test_native_non_model_failure_skips_retry_restore_and_failure_record(
+    db_uri, tmp_path, monkeypatch: pytest.MonkeyPatch, code: str, message: str
+):
+    from uuid import uuid4
+
+    from omnigent.entities import ErrorData
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.bundles import bundle_location
+    from omnigent.server.model_resolution import notes_from_labels, resolution_labels
+    from omnigent.server.routes._sessions.helpers import _NativeTerminalEnsureOutcome
+    from omnigent.server.routes._sessions.orchestration import (
+        _ensure_native_terminal_with_model_fallback,
+        _persist_native_terminal_failure,
+    )
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.server.helpers import build_agent_bundle
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    agent_id = uuid4().hex
+    bundle = build_agent_bundle(
+        name="codex-native-non-model",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    loc = bundle_location(agent_id, bundle)
+    artifact_store.put(loc, bundle)
+    agent_store.create_user_agent(agent_id, "codex-native-non-model", loc, RESERVED_USER_LOCAL)
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex-native": {"model": {"map": {"original-model": "mapped-model"}}}},
+        },
+    )
+
+    host_id = "1" * 32
+    note = {
+        "setting": "session",
+        "saved": "original-model",
+        "model": "mapped-model",
+        "outcome": "mapped",
+        "host": host_id,
+    }
+    conv = store.create_conversation(
+        agent_id=agent_id,
+        host_id=host_id,
+        workspace="/opt/work/example",
+        model_override="mapped-model",
+        labels=resolution_labels([note]),
+    )
+    attempted: list[str | None] = []
+    terminal_error = ErrorData(source="execution", code=code, message=message)
+
+    async def ensure(_client, _session_id, current, **_kwargs):
+        attempted.append(current.model_override)
+        return _NativeTerminalEnsureOutcome(error=terminal_error)
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready",
+        ensure,
+    )
+    final_conv, outcome = await _ensure_native_terminal_with_model_fallback(
+        object(),
+        conv.id,
+        conv,
+        store,
+        runner_router=None,
+        preferences_store=prefs,
+        permission_store=None,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+    )
+
+    assert attempted == ["mapped-model"]
+    assert outcome.error == terminal_error
+    assert final_conv.model_override == "mapped-model"
+    assert outcome.error is not None
+    await _persist_native_terminal_failure(
+        conv.id,
+        final_conv,
+        SessionEventInput(
+            type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        ),
+        store,
+        outcome.error,
+        None,
+        created_by=RESERVED_USER_LOCAL,
+        preferences_store=prefs,
+        permission_store=None,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+    )
+
+    saved = store.get_conversation(conv.id)
+    assert saved is not None and saved.model_override == "mapped-model"
+    assert notes_from_labels(saved.labels) == [note]
+    controls, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
+    assert controls is not None
+    assert controls.get("failures", {}) == {}

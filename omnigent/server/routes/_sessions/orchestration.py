@@ -258,6 +258,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _MANAGED_RESUMABLE_TUNNEL_STALE_S,
     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
     _MODEL_TOKEN_KEYS,
+    _NATIVE_TERMINAL_ENSURE_FAILED_CODE,
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
     _RUNNER_FORWARD_TIMEOUT,
     _RUNNER_RELAY_READY_TIMEOUT_S,
@@ -10489,6 +10490,62 @@ async def _ensure_native_terminal_ready(
     return _native_terminal_failure_from_runner_response(resp, display_name=display_name)
 
 
+_NATIVE_MODEL_REJECTION_CODES = frozenset(
+    {
+        "model_not_found",
+        "unsupported_model",
+        "model_not_allowed",
+        "invalid_model",
+        "claude_native_model_unsupported",
+    }
+)
+_NATIVE_NON_MODEL_ERROR_CODES = frozenset(
+    {
+        ErrorCode.WORKSPACE_MISSING.lower(),
+        ErrorCode.SESSION_AGENT_MISSING.lower(),
+        ErrorCode.NOT_FOUND.lower(),
+        ErrorCode.RUNNER_UNAVAILABLE.lower(),
+        ErrorCode.HOST_OFFLINE.lower(),
+        ErrorCode.UNAUTHORIZED.lower(),
+        ErrorCode.FORBIDDEN.lower(),
+        ErrorCode.RUNNER_CAPABILITY_MISMATCH.lower(),
+        _NATIVE_TERMINAL_ENSURE_FAILED_CODE.lower(),
+    }
+)
+_NATIVE_MODEL_REJECTION_RE = re.compile(
+    r"\bmodel\b[^\n]{0,120}\b(?:rejected|unsupported|"
+    r"not\s+(?:supported|offered|available|found|allowed|in\s+the\s+configured)|"
+    r"unknown|invalid|unavailable|denied)\b"
+    r"|\b(?:rejected|unsupported|unknown|invalid|unavailable|unrecognized|cannot\s+use)\b"
+    r"[^\n]{0,120}\bmodel\b"
+    r"|claude_native_model_unsupported",
+    re.IGNORECASE,
+)
+
+
+def _is_native_model_rejection_error(error: ErrorData) -> bool:
+    """Return True only when a native ensure failure is a model rejection."""
+    code = (error.code or "").strip().lower()
+    if code in _NATIVE_NON_MODEL_ERROR_CODES:
+        return False
+    if code in _NATIVE_MODEL_REJECTION_CODES:
+        return True
+    message = (error.message or "").strip()
+    if not message:
+        return False
+    lowered = message.lower()
+    if "is not in the configured model list" in lowered or "does not offer model" in lowered:
+        return True
+    from omnigent.runner.launch_failure import (
+        _is_model_unavailable,
+        diagnose_codex_model_rejection,
+    )
+
+    if _is_model_unavailable(message) or diagnose_codex_model_rejection(message) is not None:
+        return True
+    return bool(_NATIVE_MODEL_REJECTION_RE.search(message))
+
+
 async def _ensure_native_terminal_with_model_fallback(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -10508,7 +10565,7 @@ async def _ensure_native_terminal_with_model_fallback(
         conv,
         runner_router=runner_router,
     )
-    if outcome.error is None:
+    if outcome.error is None or not _is_native_model_rejection_error(outcome.error):
         return conv, outcome
     from omnigent.server.model_resolution import (
         record_mapped_model_failure,
@@ -10631,7 +10688,7 @@ async def _persist_native_terminal_failure(
         failure_origin="native_terminal_boot_failed",
         failure_context=failure_context,
     )
-    if preferences_store is not None:
+    if preferences_store is not None and _is_native_model_rejection_error(error):
         from omnigent.server.model_resolution import record_mapped_model_failure
 
         await asyncio.to_thread(

@@ -889,3 +889,111 @@ async def test_bundle_create_carries_calling_default_mapping_provenance(referenc
         for note in body["notes"]
     )
     assert all(note["model"] != "final/c" for note in body["notes"])
+
+
+async def test_child_session_with_host_id_none_resolves_prior_labels_against_effective_host(
+    references_env, db_uri
+):
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.model_resolution import (
+        ResolutionNote,
+        notes_from_labels,
+        resolution_labels,
+        resolve_session_model,
+    )
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    env = references_env
+    conversations = env.app.state.conversation_store
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(OWNER)
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {
+                "codex": {
+                    "model": {
+                        "map": {
+                            "requested/a": "resolved/b",
+                            "resolved/b": "final/c",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    env.catalogs.upsert(
+        HOST, "codex", [{"id": "requested/a"}, {"id": "resolved/b"}, {"id": "final/c"}], 5
+    )
+
+    parent = conversations.create_conversation(
+        agent_id=env.agent,
+        host_id=HOST,
+        workspace="/opt/work/example",
+    )
+    permissions.grant(OWNER, parent.id, LEVEL_OWNER)
+
+    mapped_child = conversations.create_conversation(
+        agent_id=env.agent,
+        host_id=None,
+        parent_conversation_id=parent.id,
+        model_override="resolved/b",
+        labels=resolution_labels(
+            [ResolutionNote("session", "requested/a", "resolved/b", "mapped", HOST).payload()]
+        ),
+    )
+    await resolve_session_model(
+        mapped_child,
+        conversations=conversations,
+        permissions=permissions,
+        agents=env.app.state.agent_store,
+        agent_cache=env.app.state.agent_cache,
+        preferences=env.prefs,
+        catalogs=env.catalogs,
+    )
+    saved_mapped = conversations.get_conversation(mapped_child.id)
+    assert saved_mapped is not None
+    assert saved_mapped.host_id is None
+    assert saved_mapped.model_override == "resolved/b"
+    assert notes_from_labels(saved_mapped.labels) == [
+        {
+            "setting": "session",
+            "saved": "requested/a",
+            "model": "resolved/b",
+            "outcome": "mapped",
+            "host": HOST,
+        }
+    ]
+
+    fallback_child = conversations.create_conversation(
+        agent_id=env.agent,
+        host_id=None,
+        parent_conversation_id=parent.id,
+        model_override="requested/a",
+        labels=resolution_labels(
+            [ResolutionNote("session", "requested/a", "requested/a", "fallback", HOST).payload()]
+        ),
+    )
+    await resolve_session_model(
+        fallback_child,
+        conversations=conversations,
+        permissions=permissions,
+        agents=env.app.state.agent_store,
+        agent_cache=env.app.state.agent_cache,
+        preferences=env.prefs,
+        catalogs=env.catalogs,
+    )
+    saved_fallback = conversations.get_conversation(fallback_child.id)
+    assert saved_fallback is not None
+    assert saved_fallback.model_override == "requested/a"
+    assert notes_from_labels(saved_fallback.labels) == [
+        {
+            "setting": "session",
+            "saved": "requested/a",
+            "model": "requested/a",
+            "outcome": "fallback",
+            "host": HOST,
+        }
+    ]
