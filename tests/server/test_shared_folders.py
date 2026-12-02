@@ -7,6 +7,7 @@ import io
 import os
 import stat
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -402,31 +403,70 @@ def test_fifo_nonblocking_rejected_and_recursive_delete_confined(
     assert not folder_to_del.exists()
     assert (outside / "secret.txt").read_text(encoding="utf-8") == "top-secret"
 
-    # Moving an open dir outside root before unlink aborts without unlinking outside files.
+    # Inject rename at item.stat() boundary to prove post-stat verify precedes os.unlink.
     moving = root / "moving_victim"
     (moving / "inner").mkdir(parents=True)
     (moving / "inner" / "keep.txt").write_text("stay", encoding="utf-8")
     moved_dst = outside / "moved_victim"
-    inner_ino = os.stat(moving / "inner").st_ino
-    orig_verify = shared_folders_mod._verify_dir_beneath_root
-    orig_fstat = os.fstat
-    inner_checks = 0
+    orig_scandir = shared_folders_mod.os.scandir
+    stat_moved = False
 
-    def _move_before_inner_unlink(dir_fd: int, root_id: tuple[int, int]) -> None:
-        nonlocal inner_checks
-        if orig_fstat(dir_fd).st_ino == inner_ino:
-            inner_checks += 1
-            # 1: enter inner; 2: inner loop start; 3: post-stat immediately before unlink.
-            if inner_checks == 3 and moving.exists():
+    class _StatTriggerEntry:
+        def __init__(self, wrapped: os.DirEntry[str]) -> None:
+            self._wrapped = wrapped
+
+        @property
+        def name(self) -> str:
+            return self._wrapped.name
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            nonlocal stat_moved
+            st = self._wrapped.stat(follow_symlinks=follow_symlinks)
+            if self._wrapped.name == "keep.txt" and moving.exists():
+                stat_moved = True
                 os.rename(moving, moved_dst)
-        orig_verify(dir_fd, root_id)
+            return st
 
-    monkeypatch.setattr(shared_folders_mod, "_verify_dir_beneath_root", _move_before_inner_unlink)
+    class _HookedScandir:
+        def __init__(self, fd: int) -> None:
+            self._cm = orig_scandir(fd)
+
+        def __enter__(self) -> Iterator[Any]:
+            return (_StatTriggerEntry(entry) for entry in self._cm.__enter__())
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._cm.__exit__(*args)
+
+    monkeypatch.setattr(shared_folders_mod.os, "scandir", _HookedScandir)
     with pytest.raises(OmnigentError) as esc_exc:
         service.delete_entry(fid, "moving_victim", recursive=True)
+    monkeypatch.undo()
     assert esc_exc.value.code == ErrorCode.INVALID_INPUT
-    assert inner_checks == 3
+    assert stat_moved
     assert (moved_dst / "inner" / "keep.txt").read_text(encoding="utf-8") == "stay"
+
+    # Inject rename at rmdir's _lstat_at boundary to prove post-identity verify precedes os.rmdir.
+    empty_moving = root / "empty_moving"
+    (empty_moving / "leaf").mkdir(parents=True)
+    empty_moved = outside / "empty_moved"
+    orig_lstat_at = shared_folders_mod._lstat_at
+    lstat_moved = False
+
+    def _move_after_rmdir_lstat(dir_fd: int, name: str) -> os.stat_result:
+        nonlocal lstat_moved
+        st = orig_lstat_at(dir_fd, name)
+        if name == "leaf" and empty_moving.exists():
+            lstat_moved = True
+            os.rename(empty_moving, empty_moved)
+        return st
+
+    monkeypatch.setattr(shared_folders_mod, "_lstat_at", _move_after_rmdir_lstat)
+    with pytest.raises(OmnigentError) as rmdir_exc:
+        service.delete_entry(fid, "empty_moving", recursive=True)
+    monkeypatch.undo()
+    assert rmdir_exc.value.code == ErrorCode.INVALID_INPUT
+    assert lstat_moved
+    assert (empty_moved / "leaf").is_dir()
 
 
 def test_search_excludes_git_base_symlink_and_dedups_real_dir(tmp_path: Path) -> None:
@@ -551,76 +591,132 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     finally:
         renamed_staging.rename(staging_path)
 
-    # Nested mount simulation: distinct st_dev stages upload/copy on dst mount and retires cleanly.
+    # Nested mount simulation: stage directly in dst parent, even with read-only mount root.
     mnt_dir = root / "nested_mnt"
-    mnt_dir.mkdir()
+    mnt_sub = mnt_dir / "work_sub"
+    mnt_replace = mnt_dir / "replace_sub"
+    mnt_tamper = mnt_dir / "tamper_sub"
+    mnt_sub.mkdir(parents=True)
+    mnt_replace.mkdir(parents=True)
+    mnt_tamper.mkdir(parents=True)
     mnt_src = root / "src_tree"
     mnt_src.mkdir()
     (mnt_src / "file.txt").write_text("hello-mnt", encoding="utf-8")
-    mnt_inode = os.stat(mnt_dir).st_ino
+    submount_inos = {
+        os.stat(mnt_dir).st_ino,
+        os.stat(mnt_sub).st_ino,
+        os.stat(mnt_replace).st_ino,
+        os.stat(mnt_tamper).st_ino,
+    }
     orig_fstat = shared_folders_mod.os.fstat
 
     def _submount_fstat(fd: int) -> os.stat_result:
         st = orig_fstat(fd)
-        if st.st_ino == mnt_inode:
+        if st.st_ino in submount_inos:
             return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 999, *st[3:]))
         return st
 
     monkeypatch.setattr(shared_folders_mod.os, "fstat", _submount_fstat)
-    mnt_upload = service.prepare_upload_target(fid, "nested_mnt", "up.txt")
-    mnt_upload.write_chunk(b"on-mount")
-    assert mnt_upload.temp_path.parent == (mnt_dir.resolve() / ".omnigent-tmp-staging")
-    service.finalize_upload(mnt_upload)
-    assert (mnt_dir / "up.txt").read_bytes() == b"on-mount"
-    assert not (mnt_dir / ".omnigent-tmp-staging").exists()
+    os.chmod(mnt_dir, 0o555)
+    try:
+        mnt_upload = service.prepare_upload_target(fid, "nested_mnt/work_sub", "up.txt")
+        mnt_upload.write_chunk(b"on-mount")
+        assert mnt_upload.temp_path.parent == (mnt_sub.resolve() / ".omnigent-tmp-staging")
+        service.finalize_upload(mnt_upload)
+        assert (mnt_sub / "up.txt").read_bytes() == b"on-mount"
+        assert not (mnt_sub / ".omnigent-tmp-staging").exists()
 
-    service.copy(fid, "src_tree/file.txt", "nested_mnt/copied.txt")
-    assert (mnt_dir / "copied.txt").read_text(encoding="utf-8") == "hello-mnt"
-    assert not (mnt_dir / ".omnigent-tmp-staging").exists()
+        service.copy(fid, "src_tree/file.txt", "nested_mnt/work_sub/copied.txt")
+        assert (mnt_sub / "copied.txt").read_text(encoding="utf-8") == "hello-mnt"
+        assert not (mnt_sub / ".omnigent-tmp-staging").exists()
 
-    service.copy(fid, "src_tree", "nested_mnt/copied_dir")
-    assert (mnt_dir / "copied_dir" / "file.txt").read_text(encoding="utf-8") == "hello-mnt"
-    assert not (mnt_dir / ".omnigent-tmp-staging").exists()
+        service.copy(fid, "src_tree", "nested_mnt/work_sub/copied_dir")
+        assert (mnt_sub / "copied_dir" / "file.txt").read_text(encoding="utf-8") == "hello-mnt"
+        assert not (mnt_sub / ".omnigent-tmp-staging").exists()
+    finally:
+        os.chmod(mnt_dir, 0o755)
 
-    # After retirement, empty subdirectories on the nested mount can be deleted or replaced.
-    service.delete_entry(fid, "nested_mnt/up.txt")
-    service.delete_entry(fid, "nested_mnt/copied.txt")
-    service.delete_entry(fid, "nested_mnt/copied_dir", recursive=True)
-    (mnt_dir / "empty_sub").mkdir()
-    (mnt_dir / "empty_sub2").mkdir()
-    service.delete_entry(fid, "nested_mnt/empty_sub", recursive=False)
-    assert not (mnt_dir / "empty_sub").exists()
-    service.copy(fid, "src_tree", "nested_mnt/empty_sub2", on_conflict="replace")
-    assert (mnt_dir / "empty_sub2" / "file.txt").read_text(encoding="utf-8") == "hello-mnt"
-    assert not (mnt_dir / ".omnigent-tmp-staging").exists()
+    # Emptied destination subdirectories on the nested mount can be deleted or replaced.
+    service.delete_entry(fid, "nested_mnt/work_sub/up.txt")
+    service.delete_entry(fid, "nested_mnt/work_sub/copied.txt")
+    service.delete_entry(fid, "nested_mnt/work_sub/copied_dir", recursive=True)
+    service.delete_entry(fid, "nested_mnt/work_sub", recursive=False)
+    assert not mnt_sub.exists()
+
+    rep_up = service.prepare_upload_target(fid, "nested_mnt/replace_sub", "temp.txt")
+    rep_up.write_chunk(b"tmp")
+    service.finalize_upload(rep_up)
+    service.delete_entry(fid, "nested_mnt/replace_sub/temp.txt")
+    assert not (mnt_replace / ".omnigent-tmp-staging").exists()
+    service.copy(fid, "src_tree", "nested_mnt/replace_sub", on_conflict="replace")
+    assert (mnt_replace / "file.txt").read_text(encoding="utf-8") == "hello-mnt"
+
+    # Tampered staging dir: if replaced on disk, retirement skips decoy rmdir and keeps ID.
+    tamper_up = service.prepare_upload_target(fid, "nested_mnt/tamper_sub", "t.txt")
+    tamper_stg_id = tamper_up.staging_dir_id
+    assert tamper_stg_id is not None and tamper_stg_id in service._staging_ids()
+    real_tamper_stg = mnt_tamper / ".omnigent-tmp-staging"
+    swapped_stg = outside / "swapped_staging"
+    real_tamper_stg.rename(swapped_stg)
+    real_tamper_stg.mkdir()
+    service.abort_upload(tamper_up)
+    assert real_tamper_stg.is_dir()
+    assert swapped_stg.is_dir()
+    assert tamper_stg_id in service._staging_ids()
 
 
-def test_bind_mount_same_dev_distinct_mnt_id_stages_locally(
+def test_bind_mount_same_dev_distinct_mnt_id_stages_locally_and_mkdir_races_staging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    service, fid, root, _ = _service_with_root(tmp_path)
+    chown_calls: list[tuple[Path, int, int]] = []
+    service, fid, root, _ = _service_with_root(tmp_path, is_root=True, chown_calls=chown_calls)
     bind_dir = root / "nested_bind"
-    bind_dir.mkdir()
-    bind_ino = os.stat(bind_dir).st_ino
+    bind_sub = bind_dir / "sub"
+    bind_sub.mkdir(parents=True)
+    bind_inos = {os.stat(bind_dir).st_ino, os.stat(bind_sub).st_ino}
     orig_fstat = os.fstat
     orig_open = builtins.open
 
     def _fdinfo_open(file: Any, *args: Any, **kwargs: Any) -> Any:
         if isinstance(file, str) and file.startswith("/proc/self/fdinfo/"):
             fd = int(file.rsplit("/", 1)[1])
-            mnt_id = 902 if orig_fstat(fd).st_ino == bind_ino else 101
+            mnt_id = 902 if orig_fstat(fd).st_ino in bind_inos else 101
             return io.StringIO(f"pos:\t0\nflags:\t02000000\nmnt_id:\t{mnt_id}\n")
         return orig_open(file, *args, **kwargs)
 
     monkeypatch.setattr(shared_folders_mod.sys, "platform", "linux")
     monkeypatch.setattr(builtins, "open", _fdinfo_open)
 
-    staged = service.prepare_upload_target(fid, "nested_bind", "bind.txt")
+    staged = service.prepare_upload_target(fid, "nested_bind/sub", "bind.txt")
     staged.write_chunk(b"same-dev-bind")
-    assert staged.temp_path.parent == (bind_dir.resolve() / ".omnigent-tmp-staging")
+    assert staged.temp_path.parent == (bind_sub.resolve() / ".omnigent-tmp-staging")
     service.finalize_upload(staged)
-    assert (bind_dir / "bind.txt").read_bytes() == b"same-dev-bind"
-    assert not (bind_dir / ".omnigent-tmp-staging").exists()
+    assert (bind_sub / "bind.txt").read_bytes() == b"same-dev-bind"
+    assert not (bind_sub / ".omnigent-tmp-staging").exists()
+    monkeypatch.undo()
+
+    # mkdir(parents=True): replacing just-created child with staging inode blocks chown.
+    root_prep = service.prepare_upload_target(fid, "", "seed.txt")
+    root_prep.write_chunk(b"seed")
+    service.finalize_upload(root_prep)
+    root_staging = root / ".omnigent-tmp-staging"
+    assert root_staging.is_dir()
+    orig_mkdir = shared_folders_mod.os.mkdir
+
+    def _swap_created_child(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        orig_mkdir(path, mode, dir_fd=dir_fd)
+        if path == "b" and dir_fd is not None:
+            os.rmdir("b", dir_fd=dir_fd)
+            root_staging.rename(root / "a" / "b")
+
+    monkeypatch.setattr(shared_folders_mod.os, "mkdir", _swap_created_child)
+    chown_calls.clear()
+    with pytest.raises(OmnigentError) as mk_exc:
+        service.mkdir(fid, "a/b/c", parents=True)
+    monkeypatch.undo()
+    assert mk_exc.value.code == ErrorCode.INVALID_INPUT
+    assert all(p.name != "b" for p, _, _ in chown_calls)
+    (root / "a" / "b").rename(root_staging)
 
 
 def test_cross_instance_settings_cas_uses_shared_lock(
