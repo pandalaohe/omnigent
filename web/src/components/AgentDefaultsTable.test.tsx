@@ -546,4 +546,42 @@ describe("agent layered defaults", () => {
     expect(screen.getByTestId("layered-row-acp")).toBeVisible();
     expect(screen.getByTestId("layered-row-openai-agents")).toBeVisible();
   });
+
+  it("shows a host-config unmapped hint for custom ACP modes without permission_concepts", () => {
+    const customHost: Host = {
+      host_id: "mac-host",
+      name: "Workstation Mac",
+      owner: "local",
+      status: "online",
+      platform: "darwin",
+      configured_harnesses: { "acp:opencode": true },
+    };
+    render(
+      <AgentDefaultsTable
+        hosts={[customHost]}
+        master={{ "*": { "acp:opencode": { permission: "raw-mode" } } }}
+        field="permission"
+        catalogs={[
+          {
+            host_id: "mac-host",
+            harness: "acp:opencode",
+            models: [],
+            permission_options: [{ value: "raw-mode", label: "raw-mode" }],
+            fetched_at: null,
+            stale: false,
+            error: null,
+          },
+        ]}
+        harnesses={["acp:opencode"]}
+        names={{ "acp:opencode": "OpenCode" }}
+        onChange={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("layered-row-acp:opencode"));
+    expect(
+      screen.getByText(
+        "Sets the agent's own mode. Unmapped in host config; excluded from shared permission defaults.",
+      ),
+    ).toBeVisible();
+  });
 });

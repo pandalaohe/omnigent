@@ -61,6 +61,20 @@ export const CLAUDE_NATIVE_PERMISSION_MODES: ClaudePermissionModeOption[] = [
   },
 ];
 
+/**
+ * Claude SDK auto pre-approves Omnigent relay MCP tools (`mcp__omnigent__*`)
+ * while Claude's classifier continues checking other actions.
+ */
+export const CLAUDE_SDK_PERMISSION_MODES: ClaudePermissionModeOption[] =
+  CLAUDE_NATIVE_PERMISSION_MODES.map((mode) =>
+    mode.value === "auto"
+      ? {
+          ...mode,
+          description: "Auto-runs; a classifier blocks risky actions; pre-approves Omnigent tools",
+        }
+      : mode,
+  );
+
 /** Modes a running session can be switched to (shift+tab-reachable). */
 export const CLAUDE_NATIVE_SWITCHABLE_PERMISSION_MODES: ClaudePermissionModeOption[] =
   CLAUDE_NATIVE_PERMISSION_MODES.filter((mode) =>

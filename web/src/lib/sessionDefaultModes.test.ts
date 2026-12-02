@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { sessionDefaultModeOptions, sessionModeHandler } from "./sessionDefaultModes";
+import {
+  ACP_HOST_TIER_OPTIONS,
+  acpPermissionOptionDescription,
+  sessionDefaultModeOptions,
+  sessionModeHandler,
+} from "./sessionDefaultModes";
+import { HOST_TIER_AUTO_DESCRIPTION } from "./nativeHarnessModes";
 import {
   callingDefaultHarnesses,
   callingDefaultHasModels,
@@ -57,6 +63,15 @@ describe("declared mode contexts and calling defaults", () => {
       "host-tier:auto",
       "host-tier:full",
     ]);
+    expect(
+      ACP_HOST_TIER_OPTIONS.find((option) => option.value === "host-tier:auto")?.description,
+    ).toBe(HOST_TIER_AUTO_DESCRIPTION);
+    expect(acpPermissionOptionDescription({ concept: "manual" })).toBe(
+      "Sets the agent's own mode. What it covers is up to the agent.",
+    );
+    expect(acpPermissionOptionDescription({})).toBe(
+      "Sets the agent's own mode. Unmapped in host config; excluded from shared permission defaults.",
+    );
     expect(
       sessionDefaultModeOptions("acp:example", "permission", [], null, "create", capabilities),
     ).toEqual([]);

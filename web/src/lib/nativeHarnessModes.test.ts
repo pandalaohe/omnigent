@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   AGY_NATIVE_PERMISSION_TIERS,
   AGY_NATIVE_DEFAULT_PERMISSION_TIER,
+  HOST_TIER_AUTO_DESCRIPTION,
+  PI_PERMISSION_TIERS,
   agyPermissionTierFromSession,
   normalizeAgyPermissionTier,
   CODEX_NATIVE_APPROVAL_MODES,
@@ -175,5 +177,14 @@ describe("shared Pi and Antigravity tiers", () => {
     ["full", "full-access"],
   ])("presents %s with its shared concept", (tier, concept) => {
     expect(permissionModeConcept("antigravity-native", tier)).toBe(concept);
+  });
+
+  it("distinguishes Antigravity official Auto from Pi Omni auto host rules", () => {
+    expect(AGY_NATIVE_PERMISSION_TIERS.find((t) => t.value === "auto")?.description).toBe(
+      "Antigravity's official Auto mode",
+    );
+    expect(PI_PERMISSION_TIERS.find((t) => t.value === "auto")?.description).toBe(
+      HOST_TIER_AUTO_DESCRIPTION,
+    );
   });
 });

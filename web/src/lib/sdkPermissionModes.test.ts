@@ -35,6 +35,13 @@ describe("sdkPermissionModes", () => {
     expect(sdkInitialPermissionMode("codex")).toBe("ask-for-approval");
   });
 
+  it("notes Omnigent relay tool pre-approval on Claude SDK auto", () => {
+    const autoOption = sdkPermissionOptions("claude-sdk")?.find((o) => o.value === "auto");
+    expect(autoOption?.description).toBe(
+      "Auto-runs; a classifier blocks risky actions; pre-approves Omnigent tools",
+    );
+  });
+
   describe("sdkPermissionModeFromSession", () => {
     it("reads the legacy default Codex label back as ask-for-approval", () => {
       expect(

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  CODEX_CONFIGURED_PERMISSION_OPTION,
   CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
   CODEX_NATIVE_RUNTIME_APPROVAL_PRESETS,
   codexApprovalModeFromSession,
@@ -414,6 +415,12 @@ describe("codexApprovalMode", () => {
       "full-access",
       "read-only",
     ]);
+    expect(
+      CODEX_NATIVE_RUNTIME_APPROVAL_PRESETS.find((m) => m.value === "read-only")?.description,
+    ).toBe("Read files only; approval required to edit files or access the internet");
+    expect(CODEX_CONFIGURED_PERMISSION_OPTION.description).toBe(
+      "Uses your own ~/.codex/config.toml as-is with no Omnigent sandbox or approval overrides",
+    );
   });
 
   describe("codexApprovalModeLabel", () => {

@@ -876,7 +876,7 @@ def _builtin_description(harness: str, entry_id: str) -> str:
             "ask-for-approval": "Ask before running commands outside workspace rules",
             "approve-for-me": "Codex's official Auto approval reviewer",
             "full-access": "No sandbox and no approval prompts",
-            "read-only": "Read-only sandbox",
+            "read-only": "Read files only; approval required to edit files or access the internet",
             "bypass": "Bypass approvals and command sandbox",
         },
         "antigravity-native": {
@@ -890,7 +890,7 @@ def _builtin_description(harness: str, entry_id: str) -> str:
             "ask": "Ask before each tool call",
             "plan": "Planning and read-only tools only",
             "accept-edits": "Approve workspace edits automatically; ask for other actions",
-            "auto": "Allow tools except actions matched by severe risk rules",
+            "auto": "Allow tools by default and ask on severe-risk actions; no OS sandbox",
             "full": "Skip tier approvals and rules",
         },
         "cursor-native": {
@@ -910,6 +910,8 @@ def _builtin_description(harness: str, entry_id: str) -> str:
     if harness == "pi":
         return descriptions["pi-native"].get(entry_id, "")
     if harness == "claude-sdk":
+        if entry_id == "auto":
+            return "Auto-runs; a classifier blocks risky actions; pre-approves Omnigent tools"
         return descriptions["claude-native"].get(entry_id, "")
     if harness == "codex":
         return descriptions["codex-native"].get(entry_id, "")
