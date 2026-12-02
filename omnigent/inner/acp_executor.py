@@ -4929,9 +4929,7 @@ class AcpExecutor(Executor):
                         tool_name,
                     )
                     return True, allow_once, None
-                allow, option_id = await self._ask_user(
-                    tool_name, tool_input, params, policy_ask=True
-                )
+                allow, option_id = await self._ask_user(tool_name, tool_input, params)
                 return allow, option_id, None
             if decision.action == Verdict.DENY:
                 return (

@@ -787,6 +787,146 @@ async def test_acp_policy_ask_preserves_user_decision_without_parent_offer(tree,
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize(
+    ("tier", "command", "decision"),
+    [
+        ("auto", "rm -rf /etc/test", "approve"),
+        ("auto", "rm -rf /etc/test", "decline"),
+        ("accept-edits", "Remove-Item -Recurse tmp/scratch", "approve"),
+    ],
+)
+async def test_acp_tiered_ask_offers_parent_once(tree, tmp_path, tier, command, decision):
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: None, harness_label="AG ACP", startup_source="acp"
+    )
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    executor._elicitation_choice_handler = adapter._stable_elicitation_choice_handler
+    executor._elicitation_handler = adapter._stable_elicitation_handler
+    executor._policy_elicitation_handler = adapter._stable_policy_elicitation_handler
+    executor._turn_permission_tier = tier
+    seen = []
+
+    async def elicit(eid, params):
+        seen.append(eid)
+        return await orchestration._publish_and_wait_for_harness_elicitation(
+            None,
+            session_id=tree.child_id,
+            params=params,
+            timeout_s=5,
+            conversation_store=tree.store,
+            elicitation_id=eid,
+        )
+
+    adapter._current_ctx = SimpleNamespace(elicit=elicit, cancelled=asyncio.Event())
+    task = asyncio.create_task(
+        executor._decide_permission(
+            {
+                "toolCall": {
+                    "title": "Run a command",
+                    "kind": "execute",
+                    "rawInput": {"CommandLine": command},
+                },
+                "options": [
+                    {"optionId": "always", "name": "Allow Always", "kind": "allow_always"},
+                    {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                ],
+            }
+        )
+    )
+    try:
+        await poll_until_async(
+            lambda: seen and pending_elicitations.lookup(seen[0], conversation_id=tree.child_id),
+            timeout_s=5,
+        )
+        params = pending_elicitations.lookup(seen[0], conversation_id=tree.child_id)[1]["params"]
+        assert params["phase"] == "acp_permission"
+        assert params["policy_name"] == "acp_permission"
+        assert params["command"] == command
+        assert params["acp_allow_once"] == "Allow"
+        assert params.get("triage", {}).get("mode") == "answer"
+        await poll_until_async(lambda: tree.offer.await_count > 0, timeout_s=5)
+        assert command in str(tree.offer.call_args)
+        assert await _answer(tree, decision, elicitation_id=seen[0]) == {"status": "answered"}
+        assert await asyncio.wait_for(task, 5) == (
+            (True, "once") if decision == "approve" else (False, None)
+        )
+        assert not adapter._current_ctx.cancelled.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_acp_tier_ask_and_policy_ask_keep_repl_caches_separate(tmp_path):
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.repl._repl import _ApprovalState
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: None, harness_label="AG ACP", startup_source="acp"
+    )
+    seen_params = []
+
+    async def elicit(_eid, params):
+        seen_params.append(params)
+        return ElicitationResult(action="accept", content={"answer": "Allow"})
+
+    adapter._current_ctx = SimpleNamespace(elicit=elicit, cancelled=asyncio.Event())
+    executor = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    executor._elicitation_choice_handler = adapter._stable_elicitation_choice_handler
+    executor._elicitation_handler = adapter._stable_elicitation_handler
+    executor._policy_elicitation_handler = adapter._stable_policy_elicitation_handler
+
+    payload = {
+        "toolCall": {
+            "title": "Run a command",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "rm -rf /etc/test"},
+        },
+        "options": [
+            {"optionId": "always", "name": "Allow Always", "kind": "allow_always"},
+            {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+        ],
+    }
+
+    executor._turn_permission_tier = "auto"
+    assert await executor._decide_permission(payload) == (True, "once")
+
+    executor._policy_evaluator = AsyncMock(
+        return_value=SimpleNamespace(action="POLICY_ACTION_ASK")
+    )
+    assert await executor._decide_permission(payload) == (True, "once")
+
+    tier_params, policy_params = seen_params
+    assert (tier_params.policy_name, tier_params.phase) == ("acp_permission", "acp_permission")
+    assert (policy_params.policy_name, policy_params.phase) == (
+        "ag acp_sdk_permission",
+        "policy_ask",
+    )
+    assert approvals.classify_card(tier_params.model_dump()) == "answer"
+    assert approvals.classify_card(policy_params.model_dump()) is None
+
+    tier_cache = _ApprovalState()
+    tier_cache.remember_always(tier_params.policy_name or "", tier_params.phase or "")
+    assert tier_cache.is_pre_approved("acp_permission", "acp_permission") is True
+    assert (
+        tier_cache.is_pre_approved(policy_params.policy_name or "", policy_params.phase or "")
+        is False
+    )
+
+    policy_cache = _ApprovalState()
+    policy_cache.remember_always(policy_params.policy_name or "", policy_params.phase or "")
+    assert (
+        policy_cache.is_pre_approved(policy_params.policy_name or "", policy_params.phase or "")
+        is True
+    )
+    assert policy_cache.is_pre_approved("acp_permission", "acp_permission") is False
+
+
 @pytest.fixture(autouse=True)
 async def _offer_tasks():
     yield
