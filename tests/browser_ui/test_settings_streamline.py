@@ -329,6 +329,8 @@ def test_legacy_links_open_the_new_group(
     page: Page, appearance_url: str, browser_contract: BrowserContract, old: str, destination: str
 ) -> None:
     browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
+    if destination.startswith("/settings/general"):
+        browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": False})
     if old == "keep-warm":
         browser_contract.json(
             "/v1/me/preferences/keep_warm/convert",
