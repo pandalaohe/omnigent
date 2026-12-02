@@ -149,6 +149,8 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_project_settings_update",
         "sys_session_choice_read",
         "sys_session_choice_update",
+        "sys_keep_warm_read",
+        "sys_keep_warm_update",
         "sys_quota_floor",
         "sys_standing_approval",
         "sys_standing_approval_read",

@@ -160,6 +160,15 @@ _SESSION_CHOICE_UPDATE_APPROVAL_SPEC = FunctionPolicySpec(
     ),
 )
 
+_KEEP_WARM_UPDATE_APPROVAL_SPEC = FunctionPolicySpec(
+    name="__ask_on_keep_warm_update",
+    on=None,
+    function=FunctionRef(
+        path="omnigent.policies.builtins.safety.ask_on_keep_warm_update",
+        arguments=None,
+    ),
+)
+
 # The policy caches below are pure caches over the DB and are reached from
 # ``asyncio.to_thread`` workers, so they reset themselves if the backing
 # cache ever raises instead of turning every evaluation into a deny.
@@ -180,7 +189,7 @@ _POLICY_SPECS_CACHE_TTL_S = 30.0
 # so a no-policy answer can say how old it is (see policy_specs_cache_age).
 _CachedPolicySpecs = tuple[list[PolicySpec], float]
 
-_DefaultPolicyConfiguration = tuple[list[PolicySpec], bool, bool, bool]
+_DefaultPolicyConfiguration = tuple[list[PolicySpec], bool, bool, bool, bool]
 _CachedDefaultPolicyConfiguration = tuple[_DefaultPolicyConfiguration, float]
 
 # TTL cache of the DB-stored default policies, one entry per workspace
@@ -524,6 +533,7 @@ def any_policies_apply(
             "sys_instruction_layer_update",
             "sys_project_settings_update",
             "sys_session_choice_update",
+            "sys_keep_warm_update",
             "sys_quota_floor",
             "sys_standing_approval",
             "sys_standing_pass",
@@ -727,6 +737,7 @@ def build_policy_engine(
         instruction_approval_configured,
         project_settings_approval_configured,
         session_choice_approval_configured,
+        keep_warm_approval_configured,
     ) = _load_default_policy_configuration(policy_store)
     admin_policy_specs: list[PolicySpec] = db_default_policy_specs + list(default_policies or [])
     all_policy_specs = session_policy_specs + agent_policy_specs + admin_policy_specs
@@ -892,6 +903,16 @@ def build_policy_engine(
     )
     if not choice_configured:
         all_policy_specs.append(_SESSION_CHOICE_UPDATE_APPROVAL_SPEC)
+    assert _KEEP_WARM_UPDATE_APPROVAL_SPEC.function is not None
+    keep_warm_handler = _KEEP_WARM_UPDATE_APPROVAL_SPEC.function.path
+    keep_warm_configured = keep_warm_approval_configured or any(
+        isinstance(policy, FunctionPolicySpec)
+        and policy.function is not None
+        and policy.function.path == keep_warm_handler
+        for policy in admin_policy_specs
+    )
+    if not keep_warm_configured:
+        all_policy_specs.append(_KEEP_WARM_UPDATE_APPROVAL_SPEC)
     root_conv = (
         conv
         if root_conversation_id == conversation_id
@@ -1909,7 +1930,7 @@ def _load_default_policy_configuration(
     :raises OmnigentError: If an enabled policy has an unsupported type.
     """
     if policy_store is None:
-        return [], False, False, False
+        return [], False, False, False, False
     with _POLICY_SPECS_CACHE_LOCK:
         cached = _DEFAULT_POLICY_SPECS_CACHE.get(_DEFAULT_POLICY_SPECS_KEY)
         generation = _POLICY_SPECS_CACHE_GENERATION
@@ -1920,6 +1941,7 @@ def _load_default_policy_configuration(
     instruction_approval_configured = False
     project_settings_approval_configured = False
     session_choice_approval_configured = False
+    keep_warm_approval_configured = False
     for policy in policy_store.list_defaults():
         if policy.handler == "omnigent.policies.builtins.safety.ask_on_instruction_layer_update":
             instruction_approval_configured = True
@@ -1927,6 +1949,8 @@ def _load_default_policy_configuration(
             project_settings_approval_configured = True
         if policy.handler == "omnigent.policies.builtins.safety.ask_on_session_choice_update":
             session_choice_approval_configured = True
+        if policy.handler == "omnigent.policies.builtins.safety.ask_on_keep_warm_update":
+            keep_warm_approval_configured = True
         if not policy.enabled:
             continue
         if policy.type != "python":
@@ -1964,6 +1988,7 @@ def _load_default_policy_configuration(
                     instruction_approval_configured,
                     project_settings_approval_configured,
                     session_choice_approval_configured,
+                    keep_warm_approval_configured,
                 ),
                 loaded_at,
             )
@@ -1972,6 +1997,7 @@ def _load_default_policy_configuration(
         instruction_approval_configured,
         project_settings_approval_configured,
         session_choice_approval_configured,
+        keep_warm_approval_configured,
     )
 
 

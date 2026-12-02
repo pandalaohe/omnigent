@@ -31109,6 +31109,50 @@
         "summary": "Report Quota"
       }
     },
+    "/v1/me/keep-warm": {
+      "get": {
+        "operationId": "read_keep_warm_v1_me_keep_warm_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Read Keep Warm V1 Me Keep Warm Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Keep Warm",
+        "tags": [
+          "keep_warm"
+        ]
+      },
+      "patch": {
+        "operationId": "update_keep_warm_v1_me_keep_warm_patch",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Keep Warm V1 Me Keep Warm Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Update Keep Warm",
+        "tags": [
+          "keep_warm"
+        ]
+      }
+    },
     "/v1/me/preferences": {
       "put": {
         "description": "Initialize the caller's full preference envelope exactly once.",

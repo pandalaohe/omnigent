@@ -5373,12 +5373,18 @@ def create_app(
             )
         return user_preferences_store
 
+    from omnigent.server.routes.keep_warm import create_keep_warm_router
     from omnigent.server.routes.session_choice import create_session_choice_router
 
     app.include_router(
         create_session_choice_router(user_preferences_store, auth_provider),
         prefix="/v1",
         tags=["session_choice"],
+    )
+    app.include_router(
+        create_keep_warm_router(user_preferences_store, auth_provider),
+        prefix="/v1",
+        tags=["keep_warm"],
     )
 
     def _preferences_owner(request: Request) -> tuple[str, bool]:

@@ -344,6 +344,10 @@ class UserPreferencesUserNotFoundError(LookupError):
     """The authenticated account no longer has a backing user row."""
 
 
+class KeepWarmRevisionConflict(Exception):
+    """The keep-warm document changed since the caller read it."""
+
+
 CHILD_IDLE_NAMESPACE = "child_idle"
 
 
@@ -1987,6 +1991,24 @@ def _convert_keep_warm_cells(
 WORKTREE_LOCATION_NAMESPACE = "worktree_location"
 
 
+def _check_keep_warm_stale_shape(existing: Any, value: Any) -> None:
+    if (
+        isinstance(existing, dict)
+        and "layers" in existing
+        and (
+            value is None
+            or not isinstance(value, dict)
+            or (
+                "layers" not in value
+                and any(key in value for key in ("agents", "default", "cells"))
+            )
+        )
+    ):
+        raise UserPreferencesValidationError(
+            "This page is out of date. Reload it to change keep-warm settings."
+        )
+
+
 def _validate_worktree_location(value: Any) -> None:
     """Validate one incoming ``worktree_location`` namespace value.
 
@@ -2723,22 +2745,8 @@ class SqlAlchemyUserPreferencesStore:
             )
             settings, _initialized = _read_settings(session, user_id, skip_namespaces=skip)
             existing = settings.get(namespace)
-            if (
-                namespace == KEEP_WARM_NAMESPACE
-                and isinstance(existing, dict)
-                and "layers" in existing
-                and (
-                    value is None
-                    or not isinstance(value, dict)
-                    or (
-                        "layers" not in value
-                        and any(key in value for key in ("agents", "default", "cells"))
-                    )
-                )
-            ):
-                raise UserPreferencesValidationError(
-                    "This page is out of date. Reload it to change keep-warm settings."
-                )
+            if namespace == KEEP_WARM_NAMESPACE:
+                _check_keep_warm_stale_shape(existing, value)
             if value is None:
                 if (
                     namespace == SESSION_COLLAB_NAMESPACE
@@ -3142,6 +3150,41 @@ class SqlAlchemyUserPreferencesStore:
             }
 
         return run_write_transaction(self._write_session, "replace_session_choice", write)
+
+    def update_keep_warm(
+        self,
+        user_id: str,
+        transform: Callable[[Any], dict[str, Any]],
+        *,
+        create_if_missing: bool = True,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Atomically read, merge, validate, and persist keep_warm under the owner lock."""
+
+        def write(session: Session) -> tuple[Any, dict[str, Any]]:
+            _require_user_row(session, user_id, create_if_missing)
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_ENVELOPE_VERSION_KEY,
+                value=_encode_value(USER_PREFERENCE_VERSION),
+            )
+            settings, _ = _read_settings(session, user_id)
+            previous = deepcopy(settings.get(KEEP_WARM_NAMESPACE))
+            updated = transform(deepcopy(previous))
+            _validate_json(updated)
+            _check_keep_warm_stale_shape(previous, updated)
+            settings[KEEP_WARM_NAMESPACE] = updated
+            merged = _assemble_envelope(settings, validate_choice_size=False)
+            saved = merged["settings"][KEEP_WARM_NAMESPACE]
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_settings_key(KEEP_WARM_NAMESPACE),
+                value=_encode_namespace(KEEP_WARM_NAMESPACE, saved),
+            )
+            return previous, saved
+
+        return run_write_transaction(self._write_session, "update_keep_warm", write)
 
     def convert_keep_warm(
         self,

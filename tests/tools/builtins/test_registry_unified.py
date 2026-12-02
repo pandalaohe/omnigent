@@ -176,6 +176,8 @@ def test_builtin_names_size_matches_registry() -> None:
                 "sys_instruction_layer_update",
                 "sys_project_settings_read",
                 "sys_project_settings_update",
+                "sys_keep_warm_read",
+                "sys_keep_warm_update",
                 "sys_host_restart",
                 "sys_standing_approval",
                 "sys_standing_approval_read",
