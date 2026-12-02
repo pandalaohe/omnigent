@@ -146,7 +146,7 @@ async def test_pi_rpc_relay_is_ready_before_permission_bootstrap(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_os_env", [True, False])
 async def test_pi_rpc_relay_dispatches_only_spec_enabled_os_tools(tmp_path, with_os_env):
-    """Scoped /pi/rpc relay is retired; tool_relay.json excludes OS tools and /pi/rpc refuses."""
+    """Scoped /pi/rpc relay is removed; tool_relay.json skips OS tools and /pi/rpc 404s."""
     from omnigent.inner.datamodel import OSEnvSpec
     from omnigent.server.permission_tiers import tier_label_key
 
@@ -178,8 +178,7 @@ async def test_pi_rpc_relay_dispatches_only_spec_enabled_os_tools(tmp_path, with
                 headers={"Authorization": f"Bearer {relay['token']}"},
                 json={"payload": json.dumps({"name": "sys_os_shell"})},
             )
-            assert resp.status_code == 403
-            assert resp.json()["reason"] == "rpc_refused"
+            assert resp.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -684,7 +683,6 @@ def _launch_ctx(**overrides: Any) -> NativeLaunchContext:
                 "peer_messaging_enabled",
                 "session_open_enabled",
                 "global_instructions",
-                "pi_bootstrap",
             },
         ),
         (

@@ -3,7 +3,6 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { pathToFileURL, fileURLToPath } = require("node:url");
 const nodeModule = require("node:module");
-const {bridgeFailure} = require("./scoped_client.cjs");
 
 // Generated parent/child extensions share actual SDK-object keys, not names or payload flags.
 const key = Symbol.for("omnigent.pi.native-support.v2");
@@ -638,11 +637,6 @@ function closeNativeSession(manager) {
   record.scopedClient?.seal("installation_closed");
   return record.scopedClient?.close();
 }
-function hasScopedEvaluator(ctx) { return typeof store.bindings.get(ctx?.sessionManager)?.evaluateScope === "function"; }
-function hasScopedClient(ctx) {
-  const record = store.bindings.get(ctx?.sessionManager);
-  return !!record && !record.closed && record.isInstalled() && typeof record.scopedClient?.bridge === "function";
-}
 function policyVerdict(value) {
   if (!plain(value) || typeof value.block !== "boolean") return {block:true, reason:"Native scoped policy returned no usable verdict"};
   return value.block ? {block:true, reason:typeof value.reason === "string" ? value.reason : "Blocked by native scoped policy"} : undefined;
@@ -653,10 +647,4 @@ async function evaluateNativeCall(event, ctx, support) {
   try { return policyVerdict(await record.evaluateScope(event, ctx, support)); }
   catch (_error) { return {block:true, reason:"Scoped native policy could not be evaluated"}; }
 }
-function callScopedBridge(event, ctx, port) {
-  const record=store.bindings.get(ctx?.sessionManager);
-  if(!record || record.closed || !record.isInstalled() || typeof record.scopedClient?.bridge!=="function")
-    return Promise.resolve(bridgeFailure("binding_unavailable"));
-  return record.scopedClient.bridge(event,port);
-}
-module.exports = {bindNativeSession, classifyNativeCall, requireNativeSession, prepareNativeSession, semanticAction, snapshot, loadPackageApi, getNativeState, closeNativeSession, hasScopedEvaluator, hasScopedClient, evaluateNativeCall, policyVerdict, createInputGuard, callScopedBridge};
+module.exports = {bindNativeSession, classifyNativeCall, requireNativeSession, prepareNativeSession, semanticAction, snapshot, loadPackageApi, getNativeState, closeNativeSession, evaluateNativeCall, policyVerdict, createInputGuard};

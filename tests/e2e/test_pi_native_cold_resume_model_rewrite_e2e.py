@@ -94,36 +94,6 @@ def _tmux_type(metadata: dict, text: str) -> None:
     )
 
 
-def _scope_snapshots(bridge: Path) -> list[dict]:
-    root = bridge / "pi-scopes"
-    if not root.is_dir():
-        return []
-    snapshots = []
-    for directory in root.iterdir():
-        expected = directory / "permission_expected.json"
-        registry = directory / "permission_tools.json"
-        if expected.is_file() and registry.is_file():
-            snapshots.append(json.loads(expected.read_text()))
-    return snapshots
-
-
-def _await_scope_count(bridge: Path, count: int) -> list[dict]:
-    deadline = time.monotonic() + 30
-    snapshots = []
-    while time.monotonic() < deadline:
-        snapshots = _scope_snapshots(bridge)
-        if len(snapshots) == count:
-            assert all(
-                snapshot.get("harness") == "pi-native"
-                and snapshot.get("origin") == "parent"
-                and snapshot.get("scope_protocol_version") == 2
-                for snapshot in snapshots
-            )
-            return snapshots
-        time.sleep(0.2)
-    raise AssertionError(f"Expected {count} native root scopes, got {snapshots}")
-
-
 def _await_permission_ready(bridge: Path) -> None:
     deadline = time.monotonic() + 30
     state = {}
@@ -327,7 +297,6 @@ os_env:
             )
             for marker in _CONTEXT_MARKERS:
                 assert (marker in first_prompt["prompt"]) is (context_files is not False)
-            initial_scopes = _await_scope_count(bridge, 1)
             _await_permission_ready(bridge)
             assert _node_option_pids(bridge) == [first_prompt["pid"]]
             old_pane = terminal.json()["metadata"]
@@ -339,13 +308,6 @@ os_env:
             )
             reloaded_prompt = json.loads(prompts.read_text().splitlines()[-1])
             assert reloaded_prompt["pid"] == first_prompt["pid"]
-            # /reload keeps the Node incarnation but revokes and replaces the
-            # scoped client; registry files retain that revoked installation's history.
-            reloaded_scopes = _await_scope_count(bridge, 2)
-            assert len({scope["launch_epoch"] for scope in reloaded_scopes}) == 1
-            assert {scope["scope_id"] for scope in initial_scopes} < {
-                scope["scope_id"] for scope in reloaded_scopes
-            }
             http_client.delete(f"{terminal_url}/terminal_pi_main", timeout=30).raise_for_status()
             deadline = time.monotonic() + 30
             while _pane_command(old_pane).returncode == 0:
@@ -401,12 +363,6 @@ os_env:
             )
             resumed_prompt = json.loads(prompts.read_text().splitlines()[-1])
             assert resumed_prompt["pid"] != first_prompt["pid"]
-            resumed_scopes = _await_scope_count(bridge, 3)
-            assert len({scope["launch_epoch"] for scope in resumed_scopes}) == 2
-            assert len({scope["scope_id"] for scope in resumed_scopes}) == 3
-            assert {scope["scope_id"] for scope in reloaded_scopes} < {
-                scope["scope_id"] for scope in resumed_scopes
-            }
             assert _node_option_pids(bridge) == [first_prompt["pid"], resumed_prompt["pid"]]
             if provider_managed:
                 assert resumed_prompt["agentDir"] == first_prompt["agentDir"]

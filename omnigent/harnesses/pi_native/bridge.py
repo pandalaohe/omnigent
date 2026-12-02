@@ -81,24 +81,6 @@ PERMISSION_ACK_FILE = "permission_ack.json"
 PERMISSION_SWITCH_ACK_TIMEOUT_S = 5.0
 PERMISSION_TOOLS_FILE = "permission_tools.json"
 TERMINAL_ACCESS_FILE = "terminal_access.json"
-PI_PERMISSION_INSTALLATION_FIELDS = frozenset(
-    {
-        HOST_PERMISSION_STATE_FILE,
-        PERMISSION_EXPECTED_FILE,
-        PERMISSION_INSTALLATION_FILE,
-        "version",
-        "installation_id",
-        "session_id",
-        "harness",
-        "extension_sha256",
-        "tier",
-        "revision",
-        "tools_verified",
-        "active_tools",
-        "extension_path",
-        "extension_file_sha256",
-    }
-)
 
 
 def bridge_root() -> Path:
@@ -998,24 +980,9 @@ def _extension_source() -> str:
     reviewable without embedding JS syntax in a Python raw string.
     """
     resource = files(_EXTENSION_PACKAGE).joinpath(_EXTENSION_FILE)
-    return (
-        resource.read_text(encoding="utf-8")
-        .replace('require("./permission_tool_registry.cjs")', permission_tool_registry_source())
-        .replace('require("./native_support.cjs")', native_support_source())
+    return resource.read_text(encoding="utf-8").replace(
+        'require("./permission_tool_registry.cjs")', permission_tool_registry_source()
     )
-
-
-def native_support_source() -> str:
-    """Keep generated native hooks on the same source and semantic classifier."""
-    source = files(_EXTENSION_PACKAGE).joinpath("native_support.cjs").read_text()
-    client = files(_EXTENSION_PACKAGE).joinpath("scoped_client.cjs").read_text()
-    source = source.replace(
-        'require("./scoped_client.cjs")',
-        "(() => { const module = { exports: {} };\n" + client + "\nreturn module.exports; })()",
-    )
-    policy = files("omnigent.permission_tiers").joinpath("native_support_rules.json").read_text()
-    source = source.replace('require("../../permission_tiers/native_support_rules.json")', policy)
-    return "(() => { const module = { exports: {} };\n" + source + "\nreturn module.exports; })()"
 
 
 def permission_tool_registry_source() -> str:

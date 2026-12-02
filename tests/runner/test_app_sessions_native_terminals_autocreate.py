@@ -182,26 +182,6 @@ async def test_auto_create_agy_terminal_allows_user_pre_tool_hook(tmp_path, monk
 _PI_SESSION_ID = "47f049b9d13df4db397c7f46859b825f"
 
 
-class _FakePiBootstrap:
-    def __init__(self, root: Path) -> None:
-        self.root = root
-
-    def launcher_descriptor(self) -> dict[str, object]:
-        return {}
-
-    def handle_launcher(self, payload: dict[str, object]) -> dict[str, object]:
-        operation = payload["op"]
-        if operation == "reserve":
-            return {"handoff": str(self.root / "pi-bootstrap" / f"{payload['launch_id']}.json")}
-        if operation == "publish":
-            return {"published": True}
-        if operation == "confirm":
-            return {"ready": True}
-        if operation == "revoke":
-            return {"revoked": True}
-        raise AssertionError(operation)
-
-
 async def _no_op_forwarder(**kwargs: Any) -> None:
     del kwargs
 
@@ -470,48 +450,10 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
 
     captured: dict[str, Any] = {}
 
-    final_frame = [None]
-
-    async def alive():
-        if instruction_spec == "posix-final":
-            final_frame[0] = "pi-subagents is missing ./native-child-lifecycle"
-        return instruction_spec not in {"dead", "posix-final"}
-
-    class _FakeTerminalRegistry:
-        def get(self, *_args: Any) -> Any:
-            if instruction_spec in {"conpty-live", "conpty-exited"}:
-                from omnigent.terminals.conpty import ConPtyTerminalInstance
-
-                terminal = ConPtyTerminalInstance(
-                    name="pi",
-                    session_key="main",
-                    private_dir=tmp_path,
-                    socket_path=tmp_path / "unused",
-                    running=True,
-                )
-                terminal._process = SimpleNamespace(
-                    pid=os.getpid(),
-                    exit_code=lambda: 1 if instruction_spec == "conpty-exited" else None,
-                )
-                with terminal._output_lock:
-                    terminal._output.append(b"\x1b[31mpi-subagents is missing ")
-                    terminal._output.append(b"./native-child-lifecycle\x1b[0m\r\n")
-                assert terminal._last_pane_snapshot is None
-                return terminal
-            return SimpleNamespace(
-                pane_pid_sync=lambda: os.getpid(),
-                is_alive=alive,
-                startup_diagnostic_text=lambda: (
-                    "pi-subagents is missing ./native-child-lifecycle"
-                    if instruction_spec == "missing-lifecycle"
-                    else final_frame[0]
-                ),
-            )
-
     class _FakeResourceRegistry(SessionResourceRegistry):
         """Record required-terminal launches without opening an OS terminal."""
 
-        terminal_registry = _FakeTerminalRegistry()
+        terminal_registry = None
 
         async def launch_required_terminal(
             self,
@@ -538,34 +480,6 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
 
     published: list[dict[str, Any]] = []
 
-    from omnigent.runner.native import orchestration
-
-    offset = [0.0]
-    verifications = []
-
-    class StartupClock:
-        def __getattr__(self, name):
-            return getattr(asyncio, name)
-
-        def get_running_loop(self):
-            return SimpleNamespace(time=lambda: loop.time() + offset[0])
-
-    def installed_after_old_deadline(*_args):
-        verifications.append(offset[0])
-        if len(verifications) == 1:
-            offset[0] = 45.0
-            return False
-        return True
-
-    monkeypatch.setattr(orchestration, "asyncio", StartupClock())
-    monkeypatch.setattr(
-        pi_native_bridge, "verify_pi_permission_installation", installed_after_old_deadline
-    )
-    bootstrap = _FakePiBootstrap(tmp_path)
-
-    async def provide_bootstrap() -> _FakePiBootstrap:
-        return bootstrap
-
     seed_pi_permission_state(tmp_path, "47f049b9d13df4db397c7f46859b825f", permission_tier)
     instructions = "  Follow the authored role. π\nKeep this whitespace.\r\nExactly.  "
     reject_replace = instruction_spec in ("sdk-missing-replace", "resolved-sdk-empty-replace")
@@ -575,14 +489,7 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
     elif instruction_spec in ("empty", "resolved-sdk-empty-replace"):
         authored_instructions = "   "
     agent_spec = None
-    if instruction_spec not in {
-        "missing",
-        "missing-lifecycle",
-        "dead",
-        "conpty-live",
-        "conpty-exited",
-        "posix-final",
-    }:
+    if instruction_spec != "missing":
         agent_spec = AgentSpec(
             spec_version=1,
             name="pi",
@@ -602,32 +509,6 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
     instructions_path = bridge_dir / "agent_instructions.md"
     instructions_path.write_text("Stale role")
 
-    if permission_tier != "full" and instruction_spec in (
-        "missing-lifecycle",
-        "dead",
-        "conpty-live",
-        "conpty-exited",
-        "posix-final",
-    ):
-        from omnigent.inner.pi_executor import PiPermissionBootstrapError
-
-        with pytest.raises(PiPermissionBootstrapError) as failure:
-            await _auto_create_pi_terminal(
-                _PI_SESSION_ID,
-                _FakeResourceRegistry(),  # type: ignore[arg-type]
-                lambda _sid, evt: published.append(evt),
-                server_client=NullServerClient(),  # type: ignore[arg-type]
-                agent_spec=agent_spec,
-                pi_bootstrap=provide_bootstrap,
-            )
-        assert failure.value.reason == (
-            "dependency_missing (code=native_child_lifecycle)"
-            if instruction_spec != "dead"
-            else "process_exit (status=None)"
-        )
-        assert not verifications
-        return
-
     with (
         pytest.raises(
             ValueError, match="system_prompt_mode='replace' requires non-empty instructions"
@@ -641,7 +522,6 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
             lambda _sid, evt: published.append(evt),
             server_client=NullServerClient(),  # type: ignore[arg-type]
             agent_spec=agent_spec,
-            pi_bootstrap=provide_bootstrap,
         )
     if reject_replace:
         assert not captured
@@ -1153,17 +1033,11 @@ async def test_pi_launcher_uses_pi_executable_for_all_tiers(
     session_id = "47f049b9d13df4db397c7f46859b825f"
     seed_pi_permission_state(tmp_path, session_id, permission_tier)
 
-    bootstrap = _FakePiBootstrap(tmp_path)
-
-    async def provide_bootstrap() -> _FakePiBootstrap:
-        return bootstrap
-
     await _auto_create_pi_terminal(
         session_id,
         captured["registry"],
         lambda _sid, _event: None,
         server_client=NullServerClient(),  # type: ignore[arg-type]
-        pi_bootstrap=provide_bootstrap,
     )
     assert captured["spec"].command == str(executable)
 

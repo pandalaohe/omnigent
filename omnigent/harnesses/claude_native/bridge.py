@@ -60,7 +60,7 @@ import unicodedata
 import urllib.parse
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future
 from contextvars import ContextVar
@@ -116,8 +116,7 @@ from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.models import model_metadata as _model_metadata
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.native.failure_telemetry import FailureContext
-from omnigent.permission_tiers.pi_private import pi_bridge_failure, redact_pi_authority
-from omnigent.pi_timeouts import BOOTSTRAP_CONTROL_TIMEOUT_S, CONTROL_TIMEOUT_S
+from omnigent.permission_tiers.pi_private import redact_pi_authority
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.shell_timeouts import shell_dispatch_timeout
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -128,7 +127,6 @@ if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.llms.context_window import ModelPricing
     from omnigent.native.auto_retry import PromptAdmission
-    from omnigent.runner.pi_scope_relay import PiScopeRelay
 
 from omnigent.inner.hook_scripts.subagent_router import (
     AGENT_TOOL_MATCHER as CLAUDE_SUBAGENT_TOOL_MATCHER,
@@ -1808,9 +1806,7 @@ class ClaudeNativeToolRelay:
         relay_info: _JsonObject,
         tool_executor: ToolExecutor,
         policy_stop: threading.Event,
-        on_close: Callable[[], None] | None = None,
         closed: threading.Event,
-        scoped_only_tool_names: frozenset[str] = frozenset(),
     ) -> None:
         """
         Initialize the relay handle.
@@ -1831,28 +1827,19 @@ class ClaudeNativeToolRelay:
         # writable by the session user, so editing the file must not widen
         # what the relay runs.
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
-        self._scoped_only_tool_names = scoped_only_tool_names
         self._tool_executor = tool_executor
         self._policy_stop = policy_stop
-        self._on_close = on_close
         self._closed = closed
-
-    @property
-    def scoped_only_tool_names(self) -> frozenset[str]:
-        return self._scoped_only_tool_names
 
     def update_tools(
         self,
         tools: list[_JsonObject],
         tool_executor: ToolExecutor,
-        *,
-        scoped_only_tool_names: frozenset[str] = frozenset(),
     ) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
 
         :param tools: Replacement tool schemas.
         :param tool_executor: Callback dispatching against the updated spec.
-        :param scoped_only_tool_names: Additional names callable only by scoped Pi RPC.
         """
         relay_info = {
             **self._relay_info,
@@ -1862,7 +1849,6 @@ class ClaudeNativeToolRelay:
         _publish_tool_relay(self._bridge_dir, relay_info)
         self._relay_info = relay_info
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
-        self._scoped_only_tool_names = scoped_only_tool_names
         self._tool_executor = tool_executor
 
     def close(self) -> None:
@@ -1881,9 +1867,6 @@ class ClaudeNativeToolRelay:
         :returns: None.
         """
         self._policy_stop.set()
-        if self._on_close is not None:
-            self._on_close()
-            self._on_close = None
         relay_file = self._bridge_dir / _TOOL_RELAY_FILE
         # A newer relay that overwrote the file advertises a different url
         # (this relay's socket is still bound, so its port is unique), so the
@@ -10875,8 +10858,6 @@ def start_tool_relay(
     session_id: str | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
     permission_tier_control: Callable[[_JsonObject], Awaitable[_JsonObject]] | None = None,
-    pi_scope_relay: PiScopeRelay | None = None,
-    scoped_only_tool_names: frozenset[str] = frozenset(),
 ) -> ClaudeNativeToolRelay:
     """
     Start the shared relay for native-harness Omnigent tool calls.
@@ -10903,7 +10884,6 @@ def start_tool_relay(
         for each ``/hook/observe-tool`` payload; the runner uses it to
         record native file-mutating tool calls in the session's filesystem
         registry.
-    :param scoped_only_tool_names: Additional names callable only by scoped Pi RPC.
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
@@ -10926,22 +10906,6 @@ def start_tool_relay(
 
     policy_stop = threading.Event()
 
-    async def _execute_scoped_rpc(authorization: str | None, payload: object) -> _JsonObject:
-        assert pi_scope_relay is not None
-        tool_names = set(relay.scoped_only_tool_names)
-        raw = relay._relay_info.get("tools")
-        if isinstance(raw, list):
-            tool_names.update(
-                name
-                for item in raw
-                if isinstance(item, dict)
-                if isinstance(name := item.get("name"), str)
-            )
-        # Take the allowlist and its executor together on the runner loop.
-        return await pi_scope_relay.execute_rpc(
-            authorization, payload, relay._tool_executor, tool_names
-        )
-
     handler_cls = _tool_relay_handler_factory(
         token,
         _execute_current_tool,
@@ -10953,14 +10917,8 @@ def start_tool_relay(
         file_change_observer=file_change_observer,
         permission_tier_control=permission_tier_control,
         policy_stop=policy_stop,
-        pi_scope_relay=pi_scope_relay,
-        scoped_rpc_executor=_execute_scoped_rpc if pi_scope_relay is not None else None,
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
-    if pi_scope_relay is not None:
-        # Existing wildcard/LAN relays retain their legacy surface only.
-        with contextlib.suppress(ValueError):
-            pi_scope_relay.bootstrap.attach_listener(httpd, advertised_url)
     relay_info: _JsonObject = {
         "url": advertised_url,
         "token": token,
@@ -10972,8 +10930,6 @@ def start_tool_relay(
         relay_info["session_id"] = session_id
         if policy_client is not None:
             relay_info["permission_tiers_v1"] = True
-    if pi_scope_relay is not None:
-        relay_info["pi_scopes_v2"] = True
     _publish_tool_relay(bridge_dir, relay_info)
     relay = ClaudeNativeToolRelay(
         bridge_dir=bridge_dir,
@@ -10982,9 +10938,7 @@ def start_tool_relay(
         relay_info=relay_info,
         tool_executor=tool_executor,
         policy_stop=policy_stop,
-        on_close=pi_scope_relay.bootstrap.close if pi_scope_relay is not None else None,
         closed=closed,
-        scoped_only_tool_names=scoped_only_tool_names,
     )
     thread = threading.Thread(
         target=httpd.serve_forever,
@@ -11248,76 +11202,6 @@ _POLICY_PROXY_ERROR_DETAIL_MAX = 400
 # waiting never stalls other relay traffic.
 _FILE_CHANGE_OBSERVER_TIMEOUT_S = 10.0
 
-# Five minutes is when a user watching an unresponsive Pi child would consider it stuck.
-_PI_CONTINUITY_STUCK_BACKSTOP_S = 5 * 60.0
-# Above the downstream MCP proxy's 7260-second read budget, with time to return its error.
-_PI_RPC_WAIT_BACKSTOP_S = 7290.0
-
-
-def _wait_for_pi_bootstrap_frame(
-    future: Future[_JsonObject],
-    loop: asyncio.AbstractEventLoop,
-    connection: socket.socket,
-    closed: threading.Event | None,
-) -> _JsonObject:
-    """Wait for fresh validation, stopping on lost liveness or a stuck runner."""
-    deadline = time.monotonic() + _PI_CONTINUITY_STUCK_BACKSTOP_S
-    try:
-        while True:
-            if closed is not None and closed.is_set():
-                raise ConnectionAbortedError("Pi bootstrap relay closed")
-            if loop.is_closed() or not loop.is_running():
-                raise ConnectionAbortedError("Pi bootstrap runner loop stopped")
-            if select.select([connection], [], [], 0)[0]:
-                raise ConnectionAbortedError("Pi bootstrap watch peer disconnected")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Pi bootstrap continuity stuck beyond user-wait backstop")
-            try:
-                return future.result(timeout=min(0.1, remaining))
-            except TimeoutError:
-                # Completion can race the wait timeout; retrieve the actual
-                # value or coroutine exception rather than rethrowing the wait.
-                if future.done():
-                    return future.result()
-    finally:
-        future.cancel()
-
-
-def _wait_for_pi_rpc_result(
-    future: Future[_JsonObject],
-    loop: asyncio.AbstractEventLoop,
-    connection: socket.socket,
-    closed: threading.Event | None,
-) -> _JsonObject:
-    """Bound the relay waiter independently of the retained host operation."""
-    deadline = time.monotonic() + _PI_RPC_WAIT_BACKSTOP_S
-    try:
-        while True:
-            if future.done():
-                return future.result()
-            if closed is not None and closed.is_set():
-                raise ConnectionAbortedError("Pi RPC relay closed")
-            if loop.is_closed() or not loop.is_running():
-                raise ConnectionAbortedError("Pi RPC runner loop stopped")
-            try:
-                peer_gone = bool(select.select([connection], [], [], 0)[0])
-            except (OSError, ValueError):
-                raise ConnectionAbortedError("Pi RPC peer unavailable") from None
-            if peer_gone:
-                raise ConnectionAbortedError("Pi RPC peer disconnected")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Pi RPC reply backstop exceeded")
-            try:
-                return future.result(timeout=min(0.1, remaining))
-            except TimeoutError:
-                if future.done():
-                    return future.result()
-    finally:
-        # This cancels the proxy waiter; McpExecutionRegistry shields host execution.
-        future.cancel()
-
 
 def _tool_relay_handler_factory(
     token: str,
@@ -11331,9 +11215,6 @@ def _tool_relay_handler_factory(
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
     permission_tier_control: Callable[[_JsonObject], Awaitable[_JsonObject]] | None = None,
     policy_stop: threading.Event,
-    pi_scope_relay: PiScopeRelay | None = None,
-    scoped_rpc_executor: Callable[[str | None, object], Coroutine[object, object, _JsonObject]]
-    | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -11367,18 +11248,6 @@ def _tool_relay_handler_factory(
     # Remember a cancellation that races ahead of its /tool request.
     cancelled_ids: deque[str] = deque(maxlen=_MAX_CONCURRENT_MCP_REQUESTS * 2)
 
-    async def _bootstrap_request(
-        authorization: str | None, payload: _JsonObject | None = None, *, launcher: bool = False
-    ) -> _JsonObject:
-        if pi_scope_relay is None:
-            raise ValueError("Pi bootstrap unavailable")
-        broker = pi_scope_relay.bootstrap
-        if launcher:
-            broker.authenticate_launcher(authorization)
-            return {} if payload is None else broker.handle_launcher(payload)
-        actor = broker.authenticate(authorization)
-        return broker.frame(actor) if payload is None else broker.handle(actor, payload)
-
     class _ToolRelayHandler(BaseHTTPRequestHandler):
         """HTTP handler for active Omnigent tool relay calls."""
 
@@ -11393,172 +11262,12 @@ def _tool_relay_handler_factory(
             """
             del format, args
 
-        def do_GET(self) -> None:
-            if self.path != "/pi/bootstrap/watch" or pi_scope_relay is None:
-                self.send_error(HTTPStatus.NOT_FOUND)
-                return
-            authorization = self.headers.get("Authorization")
-            future = asyncio.run_coroutine_threadsafe(_bootstrap_request(authorization), loop)
-            try:
-                frame = future.result(timeout=BOOTSTRAP_CONTROL_TIMEOUT_S)
-            except Exception as exc:  # noqa: BLE001 - no private frame or exception text
-                future.cancel()
-                _logger.warning(
-                    "Pi bootstrap watch ended: stage=authentication exception=%s",
-                    type(exc).__name__,
-                )
-                self.send_error(HTTPStatus.FORBIDDEN)
-                return
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/x-ndjson")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.connection.settimeout(CONTROL_TIMEOUT_S)
-            while True:
-                stage = "write"
-                try:
-                    self.wfile.write(json.dumps(frame).encode() + b"\n")
-                    self.wfile.flush()
-                    time.sleep(0.1)
-                    stage = "continuity"
-                    future = asyncio.run_coroutine_threadsafe(
-                        _bootstrap_request(authorization), loop
-                    )
-                    # A busy runner loop is not a lost attestor. Await this check
-                    # without publishing an unvalidated frame or replacing its future.
-                    frame = _wait_for_pi_bootstrap_frame(future, loop, self.connection, closed)
-                except Exception as exc:  # noqa: BLE001 - EOF/error seals the private client
-                    future.cancel()
-                    _logger.warning(
-                        "Pi bootstrap watch ended: stage=%s exception=%s",
-                        stage,
-                        type(exc).__name__,
-                    )
-                    return
-
-        def _handle_bootstrap(self, *, launcher: bool = False) -> None:
-            deadline = time.monotonic() + BOOTSTRAP_CONTROL_TIMEOUT_S
-            authorization = self.headers.get("Authorization")
-            future = asyncio.run_coroutine_threadsafe(
-                _bootstrap_request(authorization, launcher=launcher), loop
-            )
-            try:
-                future.result(timeout=max(0.0, deadline - time.monotonic()))
-            except Exception as exc:  # noqa: BLE001 - authenticate before body decoding
-                future.cancel()
-                _logger.warning(
-                    "Pi bootstrap rejected: stage=authentication exception=%s",
-                    type(exc).__name__,
-                )
-                self.send_error(HTTPStatus.FORBIDDEN)
-                return
-            payload = self._read_json_body()
-            if payload is None:
-                self.send_error(HTTPStatus.BAD_REQUEST)
-                return
-            future = asyncio.run_coroutine_threadsafe(
-                _bootstrap_request(authorization, payload, launcher=launcher), loop
-            )
-            try:
-                response = future.result(timeout=max(0.0, deadline - time.monotonic()))
-            except Exception as exc:  # noqa: BLE001 - no exception or authority in public diagnostics
-                future.cancel()
-                _logger.warning(
-                    "Pi bootstrap rejected: stage=operation exception=%s", type(exc).__name__
-                )
-                self.send_error(HTTPStatus.FORBIDDEN)
-                return
-            self._send_json(response)
-
-        def _handle_pi_rpc(self) -> None:
-            from omnigent.runner.pi_scope_relay import PiRpcExecutionError, PiRpcRefused
-
-            authorization = self.headers.get("Authorization")
-
-            def refuse(
-                reason: str,
-                stage: str,
-                code: str,
-                status: HTTPStatus = HTTPStatus.FORBIDDEN,
-            ) -> None:
-                # Fixed codes only: exceptions and frames can carry private authority.
-                _logger.warning(
-                    "Pi RPC failed: path=/pi/rpc status=%d reason=%s stage=%s code=%s",
-                    status,
-                    reason,
-                    stage,
-                    code,
-                )
-                raw = json.dumps(pi_bridge_failure(reason)).encode("utf-8")
-                with contextlib.suppress(OSError):
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-
-            async def authenticate() -> None:
-                if pi_scope_relay is None:
-                    raise PiRpcRefused("authentication", "relay_unavailable")
-                pi_scope_relay.authenticate_rpc(authorization)
-
-            future = asyncio.run_coroutine_threadsafe(authenticate(), loop)
-            try:
-                future.result(timeout=5.0)
-            except PiRpcRefused as refusal:
-                refuse("rpc_refused", refusal.stage, refusal.code)
-                return
-            except Exception:  # noqa: BLE001 - no untrusted body decoding or fallback
-                future.cancel()
-                refuse("rpc_refused", "authentication", "authentication_failed")
-                return
-            payload = self._read_json_body()
-            if payload is None or set(payload) != {"payload"} or scoped_rpc_executor is None:
-                refuse("rpc_refused", "payload", "invalid_envelope", HTTPStatus.BAD_REQUEST)
-                return
-            result = asyncio.run_coroutine_threadsafe(
-                scoped_rpc_executor(authorization, payload["payload"]),
-                loop,
-            )
-            try:
-                response = _wait_for_pi_rpc_result(result, loop, self.connection, closed)
-            except TimeoutError:
-                refuse("rpc_timeout", "execution", "wait_timeout")
-                return
-            except PiRpcRefused as refusal:
-                refuse("rpc_refused", refusal.stage, refusal.code)
-                return
-            except ValueError:
-                refuse("rpc_refused", "pre_dispatch", "validation_failed")
-                return
-            except PiRpcExecutionError:
-                refuse("rpc_execution_failed", "execution", "tool_failed")
-                return
-            except Exception:  # noqa: BLE001 - scoped transport errors contain no raw tool exception
-                refuse("rpc_delivery_failed", "delivery", "wait_failed")
-                return
-            try:
-                self._send_json(response)
-            except Exception:  # noqa: BLE001 - do not expose result or exception text
-                _logger.warning(
-                    "Pi RPC failed: path=/pi/rpc reason=rpc_delivery_failed stage=reply"
-                )
-
         def do_POST(self) -> None:
             """
             Accept one MCP tool call or policy evaluation from the Claude helper process.
 
             :returns: None.
             """
-            if (
-                self.path in ("/pi/bootstrap", "/pi/bootstrap/launcher")
-                and pi_scope_relay is not None
-            ):
-                self._handle_bootstrap(launcher=self.path == "/pi/bootstrap/launcher")
-                return
-            if self.path == "/pi/rpc":
-                self._handle_pi_rpc()
-                return
             if self.path not in (
                 "/tool",
                 "/tool/cancel",
@@ -11574,23 +11283,9 @@ def _tool_relay_handler_factory(
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
             authorization = self.headers.get("Authorization")
-            scoped = None
-            legacy = hmac.compare_digest(
-                (authorization or "").encode(), f"Bearer {token}".encode()
-            ) and (
-                pi_scope_relay is None
-                or self.path in ("/hook/pi/extension-ui", "/pi/session-usage")
-                or pi_scope_relay.legacy_allowed()
-            )
-            if not legacy:
-                if pi_scope_relay is None:
-                    self.send_error(HTTPStatus.UNAUTHORIZED)
-                    return
-                try:
-                    scoped = pi_scope_relay.authenticate(authorization, self.path)
-                except ValueError:
-                    self.send_error(HTTPStatus.UNAUTHORIZED)
-                    return
+            if not hmac.compare_digest((authorization or "").encode(), f"Bearer {token}".encode()):
+                self.send_error(HTTPStatus.UNAUTHORIZED)
+                return
             if self.path == "/tool/cancel":
                 payload = self._read_json_body()
                 request_id = payload.get("request_id") if payload is not None else None
@@ -11621,16 +11316,6 @@ def _tool_relay_handler_factory(
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
                 return
-            if scoped is not None and pi_scope_relay is not None:
-                future = asyncio.run_coroutine_threadsafe(
-                    pi_scope_relay.prepare(scoped, self.path, payload), loop
-                )
-                try:
-                    payload = future.result(timeout=5.0)
-                except Exception:  # noqa: BLE001 - scoped failure never falls back to parent
-                    future.cancel()
-                    self.send_error(HTTPStatus.FORBIDDEN)
-                    return
             if self.path == "/pi/session-usage":
                 self._handle_pi_session_usage(payload)
                 return
@@ -12196,8 +11881,9 @@ def _tool_relay_handler_factory(
             except ValueError:
                 return None
             if (
-                self.path == "/hook/observe-tool" or pi_scope_relay is not None
-            ) and not 0 <= length <= _NATIVE_RELAY_BODY_MAX_BYTES:
+                self.path == "/hook/observe-tool"
+                and not 0 <= length <= _NATIVE_RELAY_BODY_MAX_BYTES
+            ):
                 return None
             try:
                 payload = json.loads(self.rfile.read(length) or b"{}")

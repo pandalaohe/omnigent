@@ -28,18 +28,6 @@ _Settings: TypeAlias = dict[str, object]
 DEFAULT_PI_AGENT_DIR = Path.home() / ".pi" / "agent"
 
 
-class PiSdkLoaderUnavailableError(ValueError):
-    """A fixed, client-safe failure when extension ordering cannot be proved."""
-
-    code = "pi_sdk_loader_unavailable"
-
-    def __init__(self) -> None:
-        super().__init__(
-            "Pi cannot prove extension ordering: this CLI installation does not expose "
-            "the supported Pi SDK loader"
-        )
-
-
 PI_CONTEXT_FILE_NAMES = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
 _PI_RESOURCE_SETTINGS = ("extensions", "skills", "prompts", "themes")
 _PI_AGENT_RESOURCE_DIRS = ("npm", "git", *_PI_RESOURCE_SETTINGS)

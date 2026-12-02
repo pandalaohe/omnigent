@@ -40,7 +40,6 @@ from omnigent.runner.mcp_execution_registry import (
     McpExecutionRegistry,
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
-from omnigent.runner.pi_scope_relay import PiMcpExecution, current_pi_mcp_execution
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
 from omnigent.spec.types import AgentSpec
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -346,28 +345,25 @@ class ProxyMcpManager:
                 c.name for c in spec.mcp_servers if c.transport == "registry"
             }
 
-        scoped = current_pi_mcp_execution(self._session_id, tool_name, arguments)
-        operation_id = scoped.operation_id if scoped else f"mcpop_{uuid.uuid4().hex}"
-        retained_id = scoped.retained_operation_id if scoped else operation_id
+        operation_id = f"mcpop_{uuid.uuid4().hex}"
         registry = self._execution_registry
         if registry is not None:
-            registry.retain_operation(self._session_id, retained_id)
+            registry.retain_operation(self._session_id, operation_id)
         try:
-            return await self._call_tool_with_operation(tool_name, arguments, operation_id, scoped)
+            return await self._call_tool_with_operation(tool_name, arguments, operation_id)
         finally:
             if registry is not None:
-                registry.release_operation(self._session_id, retained_id)
+                registry.release_operation(self._session_id, operation_id)
 
     async def _call_tool_with_operation(
         self,
         tool_name: str,
         arguments: _JsonObject,
         operation_id: str,
-        scoped: PiMcpExecution | None = None,
     ) -> str:
         """Run one proxy call under an already-retained operation id."""
         request_id = 1
-        retained_id = scoped.retained_operation_id if scoped else operation_id
+        retained_id = operation_id
         registry_prefixes = [
             service for service in self._registry_services if tool_name.startswith(service + "__")
         ]
@@ -429,7 +425,6 @@ class ProxyMcpManager:
                     "name": wire_name,
                     "arguments": arguments,
                     MCP_OPERATION_ID_PARAM: operation_id,
-                    **(scoped.proxy_params() if scoped else {}),
                 },
             }
 
@@ -629,7 +624,6 @@ class ProxyMcpManager:
                         "name": wire_name,
                         "arguments": arguments,
                         MCP_OPERATION_ID_PARAM: operation_id,
-                        **(scoped.proxy_params() if scoped else {}),
                         "requestState": request_state,
                         "inputResponses": {
                             elicitation_id: _input_response(

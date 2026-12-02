@@ -4,7 +4,6 @@ const path = require("path");
 const crypto = require("crypto");
 const { spawnSync } = require("child_process");
 const permissionToolSources = require("./permission_tool_registry.cjs");
-const nativeSupport = require("./native_support.cjs");
 let permissionToolRegistry = null;
 
 // Tuning for the TOOL_CALL policy long-poll (see evalNativePolicyHttp).
@@ -244,12 +243,6 @@ function writePermissionControlFile(config, name, payload) {
 }
 
 function permissionExtensionOrderProven() {
-  if (process.env.OMNIGENT_PI_PERMISSION_INLINE) {
-    try {
-      return fs.realpathSync(process.env.OMNIGENT_PI_PERMISSION_INLINE) ===
-        fs.realpathSync(__filename);
-    } catch (_err) { return false; }
-  }
   const argv = process.argv;
   if (!argv.includes("--no-extensions") && !argv.includes("-ne")) return false;
   let lastExtension = null;
@@ -2581,33 +2574,7 @@ module.exports = function (pi) {
           description,
           promptSnippet: description ? description.slice(0, 120) : name,
           parameters,
-          async execute(toolCallId, params, _signal, _onUpdate, ctx) {
-            if (nativeSupport.hasScopedEvaluator(ctx)) {
-              const event = { type: "tool_call", toolCallId, toolName: name, input: params || {} };
-              const response = await nativeSupport.callScopedBridge(event, ctx, 0);
-              if (response && typeof response === "object" && !response.error && "result" in response) {
-                const value = response.result;
-                const unwrapped =
-                  value &&
-                  typeof value === "object" &&
-                  !Array.isArray(value) &&
-                  Object.keys(value).length === 1 &&
-                  typeof value.result === "string"
-                    ? value.result
-                    : value;
-                const text = typeof unwrapped === "string" ? unwrapped : JSON.stringify(unwrapped);
-                return { content: [{ type: "text", text }], details: {} };
-              }
-              const message =
-                response && typeof response.error === "string"
-                  ? response.error
-                  : "Scoped Pi bridge unavailable";
-              return {
-                content: [{ type: "text", text: `Tool Error: ${message}` }],
-                details: {},
-                isError: true,
-              };
-            }
+          async execute(toolCallId, params, _signal, _onUpdate, _ctx) {
             return callOmnigentTool(config, name, params || {}, toolCallId);
           },
         });
@@ -3395,9 +3362,6 @@ module.exports = function (pi) {
     restoreTaskList(ctx);
     if (taskList.length) await publishTaskList();
     setOmnigentStatus(config, ctx, "linked");
-    // This extension runs after user registrations. Acknowledge scoped startup
-    // before input or metadata HTTP can wait on the runner that is launching us.
-    if (nativeSupport.getNativeState(ctx)) await nativeSupport.prepareNativeSession(ctx);
     startInboxPoller(
       pi,
       config,

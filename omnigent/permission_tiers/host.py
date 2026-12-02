@@ -137,20 +137,6 @@ def local_host_context(
     )
 
 
-def trusted_permission_control_paths(
-    state_path: Path,
-    *,
-    installed_paths: tuple[Path, ...] = (),
-) -> tuple[str, ...]:
-    """Protect the active bridge and installed policy from tool-side edits."""
-    paths = (
-        state_path.parent,
-        Path(__file__).resolve().parent,
-        *installed_paths,
-    )
-    return tuple(dict.fromkeys(str(path) for path in paths))
-
-
 def _log_relaxed_auto(intent: ToolIntent, decision: TierDecision) -> TierDecision:
     if decision.action == Verdict.ALLOW and decision.reason.startswith("relaxed-auto:"):
         logger.info(
