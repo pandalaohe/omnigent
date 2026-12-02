@@ -658,7 +658,7 @@ async def test_discovery_process_captures_stderr_in_memory(
     # Registry side effects are covered by the dedicated tests below; this
     # stderr-shape test stays hermetic.
     monkeypatch.setattr(
-        codex_native_app_server, "reconcile_codex_native_process_registry", lambda: None
+        codex_native_app_server, "reconcile_codex_native_process_registry", lambda **_k: None
     )
     monkeypatch.setattr(
         codex_native_app_server, "acquire_codex_native_process_owner_lock", lambda: None
@@ -1493,13 +1493,13 @@ async def test_cancelled_probe_stop_finishes_owner_close_and_stderr(
             queued.set()
             close_observed.set()
             await release.wait()
-            owner.close()
+            owner.close(*args, **kwargs)
             closed.set()
             return None
         return await to_thread(function, *args, **kwargs)
 
     # The base calls close synchronously. Signal the same observer on that path.
-    owner.close.side_effect = lambda: loop.call_soon(close_observed.set)
+    owner.close.side_effect = lambda **_k: loop.call_soon(close_observed.set)
     monkeypatch.setattr(asyncio, "to_thread", queued_close)
     monkeypatch.setattr(app_server, "_reap_process_group_survivors", AsyncMock(return_value=False))
 
@@ -1562,7 +1562,7 @@ async def test_cancelled_windows_probe_keeps_registry_while_force_kill_runs(
     monkeypatch.setattr(app_server, "_reap_process_group_survivors", AsyncMock(return_value=False))
     monkeypatch.setattr(app_server, "unregister_codex_native_process", unregister)
     owner = Mock()
-    owner.close.side_effect = lambda: loop.call_soon_threadsafe(closed.set)
+    owner.close.side_effect = lambda **_k: loop.call_soon_threadsafe(closed.set)
     discovery = app_server._CodexModelDiscoveryProcess(
         process=process,
         stderr_tail=asyncio.create_task(asyncio.sleep(0, result="")),
@@ -1644,3 +1644,58 @@ async def test_provider_attribution_probes_only_when_codex_may_pick_the_provider
     assert provider["name"] == "inactive_gateway"
     assert provider["base_url"] == "https://gateway.example.test/ai-gateway/codex/v1"
     assert provider["auth"] == {"command": "provider-secret-helper"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows owner cleanup checks registry lock")
+async def test_discovery_stop_unregisters_with_owner_path_and_skips_second_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery teardown deletes Windows owner evidence during unregister with one lock."""
+    import contextlib
+
+    from omnigent.harnesses.codex_native import app_server, process_registry
+
+    monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(tmp_path / "state"))
+    reg_path = process_registry.codex_native_process_registry_path()
+    owner = process_registry.acquire_codex_native_process_owner_lock()
+    assert owner is not None
+    tag = "codex-probe-single-lock"
+    assert process_registry.register_codex_native_process(
+        pid=4321,
+        pgid=4321,
+        session_tag=tag,
+        owner_lock_path=owner.path,
+        registry_path=reg_path,
+    )
+    owner_marker = owner.path.with_name(owner.path.name + ".owner")
+    assert owner_marker.exists()
+
+    lock_acquires = 0
+    orig_lock = process_registry._registry_lock
+
+    @contextlib.contextmanager
+    def _counting_lock(path: Path, *, deadline: float | None = None):
+        nonlocal lock_acquires
+        lock_acquires += 1
+        with orig_lock(path, deadline=deadline):
+            yield
+
+    monkeypatch.setattr(process_registry, "_registry_lock", _counting_lock)
+    monkeypatch.setattr(app_server, "_reap_process_group_survivors", AsyncMock(return_value=True))
+    monkeypatch.setattr(app_server, "reap_windows_tagged_processes", lambda *_a, **_k: True)
+
+    process = Mock(returncode=0)
+    discovery = app_server._CodexModelDiscoveryProcess(
+        process=process,
+        stderr_tail=asyncio.create_task(asyncio.sleep(0, result="")),
+        session_tag=tag,
+        owner_lock=owner,
+        process_group_id=4321,
+    )
+    await app_server._stop_codex_model_discovery_process(discovery)
+
+    assert lock_acquires == 1
+    assert not owner_marker.exists()
+    assert not owner.path.exists()
+    assert process_registry._read_registry(reg_path) == []

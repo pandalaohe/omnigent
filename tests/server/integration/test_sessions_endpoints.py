@@ -14826,7 +14826,7 @@ async def test_pending_codex_restriction_survives_relaunch_arguments(
     backend.process_group_id = process.pid
     backend.process_registry_tag = "release-permission-lifecycle"
     monkeypatch.setattr(app_server, "_tagged_process_group_members", lambda *_: [])
-    monkeypatch.setattr(app_server, "unregister_codex_native_process", lambda *_: None)
+    monkeypatch.setattr(app_server, "unregister_codex_native_process", lambda *_, **_k: None)
     monkeypatch.setattr(orchestration, "_AUTO_CODEX_APP_SERVERS", {session_id: backend})
     monkeypatch.setattr(orchestration, "_AUTO_CODEX_BRIDGE_DIRS", {session_id: home})
     bridge.write_bridge_state(
