@@ -9035,9 +9035,31 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
         assert pi_decision.action == expected, (
             f"pi mismatch for tier={tier} case={label}: got {pi_decision}"
         )
-        if acp_verdict != pi_decision.action:
-            mismatches.append(f"{label}: acp={acp_verdict.value} vs pi={pi_decision.action.value}")
-    assert not mismatches, f"ag-acp mismatch vs pi under tier={tier}: {mismatches}"
+        # Under ask, ag-acp keeps its stricter base prompt for reads rather than
+        # trusting agy-supplied read metadata without tool-identity verification.
+        expected_acp = Verdict.ASK if (tier == "ask" and label == "read") else pi_decision.action
+        if acp_verdict != expected_acp:
+            mismatches.append(f"{label}: acp={acp_verdict.value} vs expected={expected_acp.value}")
+    assert not mismatches, f"ag-acp mismatch under tier={tier}: {mismatches}"
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_ask_does_not_allow_write_with_read_kind(
+    tmp_path: Path,
+) -> None:
+    """Conflicting write args + kind=read must still prompt (never ALLOW) under ask."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "ask"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+
+    conflicting = _acp_perm_params(
+        name="read_file",
+        kind="read",
+        raw_input={"Path": str(tmp_path / "a.txt"), "Content": "overwrite"},
+    )
+    allow, option_id, reason = await ex._decide_permission_detail(conflicting)
+    assert (allow, option_id, reason) == (False, None, None)
+    ex._elicitation_handler.assert_awaited_once()
 
 
 @pytest.mark.asyncio
