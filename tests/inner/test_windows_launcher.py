@@ -1017,7 +1017,9 @@ def test_resolve_windows_command_argv_is_hermetic_to_spawn_env(
 def test_windows_short_temp_dir_survives_broken_gettempdir_and_pi_version_forwards_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    from omnigent.harnesses import pi_cli
     from omnigent.harnesses.pi_native import main as pi_main
+    from omnigent.inner import _proc
 
     local_appdata = tmp_path / "l"
     local_appdata.mkdir()
@@ -1025,8 +1027,9 @@ def test_windows_short_temp_dir_survives_broken_gettempdir_and_pi_version_forwar
     def _broken_gettempdir() -> str:
         raise FileNotFoundError("no usable temp dir")
 
-    monkeypatch.setattr(wl.tempfile, "gettempdir", _broken_gettempdir)
-    created, _ = wl.windows_short_temp_dir("og-ag", env={"LOCALAPPDATA": str(local_appdata)})
+    with monkeypatch.context() as tempdir_failure:
+        tempdir_failure.setattr(wl.tempfile, "gettempdir", _broken_gettempdir)
+        created, _ = wl.windows_short_temp_dir("og-ag", env={"LOCALAPPDATA": str(local_appdata)})
     assert created.parent == local_appdata
 
     # pi_version forwards pnpm shim NODE_PATH when probing --version.
@@ -1047,11 +1050,8 @@ def test_windows_short_temp_dir_survives_broken_gettempdir_and_pi_version_forwar
         return SimpleNamespace(returncode=0, stdout="0.81.0\n", stderr="")
 
     monkeypatch.setattr(_platform, "IS_WINDOWS", True)
-    monkeypatch.setattr(pi_main, "IS_WINDOWS", True)
-    import omnigent.harnesses.pi_cli as pi_cli
-
     monkeypatch.setattr(pi_cli, "IS_WINDOWS", True)
-    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr(_proc, "run_isolated", _fake_run)
     assert pi_main.pi_version(str(shim)) == (0, 81, 0)
     assert isinstance(seen_env[-1], dict)
     assert seen_env[-1]["NODE_PATH"].endswith(r"global\5\node_modules")

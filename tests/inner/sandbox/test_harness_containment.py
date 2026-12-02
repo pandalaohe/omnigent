@@ -647,6 +647,8 @@ async def test_codex_provider_discovery_runs_inside_requested_sandbox(
 ) -> None:
     from omnigent.harnesses.codex_native import app_server
 
+    # The containment assertions exercise a cold interpreter and WebSocket server.
+    monkeypatch.setattr(app_server, "_PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS", 10.0)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     executable = tmp_path / "install" / "bin" / "codex"

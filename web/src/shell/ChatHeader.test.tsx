@@ -890,7 +890,7 @@ describe("ChatHeader — the switch in the chat pane's strip", () => {
     expect(switchIn(spot)).toHaveAttribute("data-variant", "pane");
     // One switch, so its chord stays bound once.
     expect(
-      screen.getAllByRole("group", { name: /switch between chat and terminal/i }),
+      screen.getAllByRole("radiogroup", { name: /switch between chat and terminal/i }),
     ).toHaveLength(1);
 
     act(() => releaseChatPaneViewToggleHost("sess-1", spot));

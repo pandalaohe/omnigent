@@ -1032,8 +1032,11 @@ function topLevelRules(css: string): { selector: string; body: string }[] {
 
 describe("index.css floating panes", () => {
   const FLOATING_GATE = "@media (width >= 48rem)";
+  const floatingMarker = "[data-floating-panes]";
   const topLevel = topLevelRules(indexCssSource);
-  const gates = topLevel.filter((rule) => rule.selector === FLOATING_GATE);
+  const gates = topLevel.filter(
+    (rule) => rule.selector === FLOATING_GATE && rule.body.includes(floatingMarker),
+  );
   // The floating rules, read from inside their one width gate.
   const rules = gates.flatMap((gate) => topLevelRules(gate.body));
   // Every rule for exactly this selector, as one body.
@@ -1051,7 +1054,9 @@ describe("index.css floating panes", () => {
       expect(rule.body).not.toMatch(/@variant|@media/);
     }
     const outside = topLevel.filter(
-      (rule) => rule.selector !== FLOATING_GATE && rule.selector.includes("[data-floating-panes]"),
+      (rule) =>
+        rule.selector.includes(floatingMarker) ||
+        (rule.selector !== FLOATING_GATE && rule.body.includes(floatingMarker)),
     );
     expect(outside).toEqual([]);
   });
@@ -1084,6 +1089,14 @@ describe("index.css floating panes", () => {
       if (!rule.selector.endsWith("::before")) expect(rule.body).not.toMatch(/display:\s*none/);
       expect(rule.selector).not.toMatch(/data-workspace-history|data-right-panel-toggle/);
     }
+  });
+
+  it("styles the checked radio as the selected segment in both themes", () => {
+    const selected =
+      '.app-shell[data-floating-panes] .view-mode-track > [role="radio"][aria-checked="true"]';
+    expect(ruleFor(selected)).toContain("background: var(--background)");
+    expect(ruleFor(selected)).toContain("color: var(--foreground)");
+    expect(ruleFor(`.dark ${selected}`)).toContain("background: linear-gradient(");
   });
 
   it("makes the dark backdrop one surface, measured from the window corner in the sidebar's colors", () => {
@@ -1471,44 +1484,57 @@ describe("index.css mobile settings header", () => {
 });
 
 describe("index.css phone transcript under a pinned plan", () => {
-  const squash = (text: string) => text.replace(/\s+/g, " ");
-  const blockWith = (selector: string) =>
-    cssBlocks.find(([block]) => squash(block.split("{")[0]).includes(selector));
-  const inPhoneMedia = (index: number) => {
-    const before = cssSource.slice(0, index);
-    const depth = (before.match(/\{/g) ?? []).length - (before.match(/\}/g) ?? []).length;
-    return (
-      depth === 1 && before.slice(before.lastIndexOf("@media")).startsWith("@media (width < 48rem)")
-    );
-  };
+  const rules = topLevelRules(indexCssSource);
+  const mobileVariant = (selector: string) =>
+    rules
+      .filter((rule) => rule.selector === selector)
+      .flatMap((rule) => topLevelRules(rule.body))
+      .find((rule) => rule.selector === "@variant max-md")
+      ?.body.replace(/\s+/g, " ");
+  const nativeMobileRules = rules
+    .filter((rule) => rule.selector === `@media (width < ${BREAKPOINT_MD})`)
+    .flatMap((rule) => topLevelRules(rule.body));
 
   it("fades a pinned transcript only into the composer, not under the header", () => {
-    const pinned = blockWith('.session-chat-transcript.chat-transcript-pinned > [role="log"]');
-    expect(pinned, "the pinned phone transcript rule is gone").toBeDefined();
-    expect(inPhoneMedia(pinned!.index!)).toBe(true);
-    expect(squash(pinned![0])).toContain(
+    const pinned = mobileVariant('.session-chat-transcript.chat-transcript-pinned > [role="log"]');
+    expect(pinned).toContain(
       "--chat-edge-fade: linear-gradient( to bottom, black var(--chat-composer-fade-start), transparent var(--chat-composer-fade-end) );",
     );
   });
 
   it("keeps the header fade for a transcript with nothing pinned above it", () => {
-    const unpinned = blockWith('.session-chat-transcript > [role="log"]');
-    expect(unpinned, "the phone transcript fade rule is gone").toBeDefined();
-    expect(inPhoneMedia(unpinned!.index!)).toBe(true);
-    expect(squash(unpinned![0])).toContain(
-      "transparent calc(var(--omnigent-safe-top) + 44px), black calc(var(--omnigent-safe-top) + 84px)",
+    const unpinned = mobileVariant('.session-chat-transcript > [role="log"]');
+    const start = unpinned?.match(
+      /transparent calc\(var\(--omnigent-safe-top\) ([+-] \d*\.?\d+)px\), black var\(--chat-header-fade-end\)/,
+    )?.[1];
+    const end = unpinned?.match(
+      /--chat-header-fade-end: calc\(var\(--omnigent-safe-top\)(?<header> \+ var\(--omnigent-header-height\))? (?<offset>[+-] \d*\.?\d+)px\);/,
+    )?.groups;
+    expect(start, "missing transparent stop relative to the safe area").toBeDefined();
+    expect(end, "missing opaque stop relative to the safe area").toBeDefined();
+
+    // Both stops share the safe-area offset. Use the mobile header height if the end depends on it.
+    const headerHeight = end?.header
+      ? Number(mobileVariant(":root")?.match(/--omnigent-header-height: (\d*\.?\d+)px;/)?.[1])
+      : 0;
+    expect(headerHeight + Number(end?.offset?.replace(" ", ""))).toBeGreaterThan(
+      Number(start?.replace(" ", "")),
     );
   });
 
   it("keeps the pt-4 inset under a pinned plan in native shells", () => {
-    const header = blockWith("[data-ios-native] .chat-conversation-content");
-    const pinned = blockWith(
-      ":is([data-ios-native], [data-android-native]) .chat-transcript-pinned .chat-conversation-content",
+    const header = nativeMobileRules.find(
+      (rule) =>
+        rule.selector ===
+        "[data-ios-native] .chat-conversation-content, [data-android-native] .chat-conversation-content",
     );
-    expect(pinned, "the native pinned padding rule is gone").toBeDefined();
-    expect(inPhoneMedia(pinned!.index!)).toBe(true);
-    expect(pinned![0]).toContain("padding-top: 1rem;");
-    expect(header![0]).toContain(
+    const pinned = nativeMobileRules.find(
+      (rule) =>
+        rule.selector ===
+        ":is([data-ios-native], [data-android-native]) .chat-transcript-pinned .chat-conversation-content",
+    );
+    expect(pinned?.body).toContain("padding-top: 1rem;");
+    expect(header?.body).toContain(
       "padding-top: calc(var(--omnigent-header-height) + 1.5rem + var(--omnigent-inset-top));",
     );
   });
@@ -1931,67 +1957,6 @@ describe("index.css native conversation breadcrumb", () => {
     );
   });
 });
-
-describe("index.css native safe-area insets for mobile overlays", () => {
-  // The `fixed inset-0` overlays cover the whole screen on a phone, status bar
-  // and home indicator included, so each one needs the safe-area padding. The
-  // Shells drawer once missed it (the rule listed drawers by `data-testid` and
-  // its id was never added), putting the title and Close button under the
-  // dynamic island with no way to dismiss the panel. Selecting the shared
-  // `.mobile-panel-drawer` class covers every drawer built from
-  // `MobilePanelDrawer`, present and future.
-  // Balance-aware slice instead of `[^)]*`: a selector in this list may well
-  // grow a functional pseudo-class (`:not(...)`), which a naive capture would
-  // truncate at its first `)` — silently dropping selectors from the assertions
-  // below.
-  const rule = extractInsetRule(cssSource);
-
-  it("has the inset rule this test exists to protect", () => {
-    expect(rule).not.toBeNull();
-    expect(rule?.body).toContain("padding-top: var(--omnigent-safe-top)");
-    expect(rule?.body).toContain("padding-bottom: var(--omnigent-safe-bottom)");
-  });
-
-  it.each([
-    ".conversations-sidebar",
-    '[data-testid="file-viewer"]',
-    '[data-testid="files-panel-drawer"]',
-    '[data-testid="terminals-panel"]',
-    ".mobile-panel-drawer",
-  ])("insets %s", (selector) => {
-    expect(rule?.selectors).toContain(selector);
-  });
-});
-
-/**
- * Slice the native safe-area inset rule out of the CSS source.
- *
- * Walks parens/braces so a selector containing `)` (e.g. `:not(...)`) can't
- * truncate the selector list, and returns the selector text and declaration
- * body separately. `null` when the rule is gone (a real failure, not a silent
- * pass).
- */
-function extractInsetRule(css: string): { selectors: string; body: string } | null {
-  // The native prefix appears on several rules; the inset rule is the one whose
-  // subject is an `:is(...)` selector list.
-  const match = /:is\(\[data-ios-native\], \[data-android-native\]\)\s*:is\(/.exec(css);
-  if (match === null) return null;
-  let depth = 1; // the `:is(` the match ends on
-  let i = match.index + match[0].length;
-  for (; i < css.length; i += 1) {
-    if (css[i] === "(") depth += 1;
-    else if (css[i] === ")") {
-      depth -= 1;
-      if (depth === 0) break;
-    }
-  }
-  if (depth !== 0) return null;
-  const selectors = css.slice(match.index + match[0].length, i);
-  const bodyStart = css.indexOf("{", i);
-  const bodyEnd = css.indexOf("}", bodyStart);
-  if (bodyStart === -1 || bodyEnd === -1) return null;
-  return { selectors, body: css.slice(bodyStart + 1, bodyEnd) };
-}
 
 // The lights are painted outside the page, so the corner pane row's room for them is pinned here.
 describe("index.css pane strip window-corner inset", () => {

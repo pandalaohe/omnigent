@@ -1612,19 +1612,20 @@ aside[aria-label="Workspace"][data-maximized] {
       inset 0 0 0 1px color-mix(in srgb, var(--foreground) 6%, transparent),
       0 1px 0 color-mix(in srgb, var(--foreground) 4%, transparent);
   }
-  .app-shell[data-floating-panes] .view-mode-segment {
+  .app-shell[data-floating-panes] .view-mode-track > [role="radio"] {
     transition:
       background-color 150ms ease,
       box-shadow 150ms ease,
       color 150ms ease;
   }
-  .app-shell[data-floating-panes] .view-mode-segment[data-active] {
+  .app-shell[data-floating-panes] .view-mode-track > [role="radio"][aria-checked="true"] {
     background: var(--background);
+    color: var(--foreground);
     box-shadow:
       0 1px 2px rgb(0 0 0 / 14%),
       0 0 0 0.5px color-mix(in srgb, var(--foreground) 10%, transparent);
   }
-  .dark .app-shell[data-floating-panes] .view-mode-segment[data-active] {
+  .dark .app-shell[data-floating-panes] .view-mode-track > [role="radio"][aria-checked="true"] {
     background: linear-gradient(
       color-mix(in srgb, var(--foreground) 16%, transparent),
       color-mix(in srgb, var(--foreground) 10%, transparent)
@@ -1633,7 +1634,7 @@ aside[aria-label="Workspace"][data-maximized] {
       0 1px 2px rgb(0 0 0 / 60%),
       inset 0 0.5px 0 color-mix(in srgb, var(--foreground) 18%, transparent);
   }
-  .app-shell[data-floating-panes] .view-mode-segment:not([data-active]):hover {
+  .app-shell[data-floating-panes] .view-mode-track > [role="radio"][aria-checked="false"]:hover {
     background: color-mix(in srgb, var(--foreground) 5%, transparent);
   }
 

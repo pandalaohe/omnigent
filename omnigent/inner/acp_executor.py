@@ -3642,7 +3642,9 @@ class AcpExecutor(Executor):
             )
         if not self._context_source.accepts_reply(attempt):
             raise RuntimeError(f"ACP {method} crossed process generation")
-        self._context_source.bind(attempt, server_session_id or session_id)
+        # A new client-assigned ID can route the session before the agent confirms it.
+        observed_id = server_session_id if method == _AGENT_METHOD_SESSION_NEW else session_id
+        self._context_source.bind(attempt, observed_id)
         self._session_id = session_id
         if self._startup_session_updates:
             buffered = list(self._startup_session_updates)
