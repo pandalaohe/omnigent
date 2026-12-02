@@ -16,6 +16,8 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 import uuid
 from collections.abc import (
@@ -40,6 +42,7 @@ from cachetools import TTLCache
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.models import model_catalog
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 from omnigent.util.codex_home_lock import (
@@ -110,6 +113,7 @@ from omnigent.harnesses.codex_native.process_registry import (
     codex_model_probe_session_tag,
     codex_native_process_alive_for_state_dir,
     codex_native_session_tag_cmdline_arg,
+    reap_windows_tagged_processes,
     reconcile_codex_native_process_registry,
     register_codex_native_process,
     unregister_codex_native_process,
@@ -210,7 +214,7 @@ _PICKER_CATALOG_WAIT_SECONDS = 2.0
 # config/read. The request stays short even when the server takes time to start.
 _PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS = 2.0
 _PROVIDER_PROBE_READ_TIMEOUT_SECONDS = 1.0
-_PROVIDER_ATTRIBUTION_LOCK_TIMEOUT_SECONDS = 0.1
+_PROVIDER_ATTRIBUTION_WRITE_TIMEOUT_SECONDS = 0.1
 _MODEL_DISCOVERY_CACHE_SECONDS = 300.0
 _CONTEXT_CATALOG_TIMEOUT_SECONDS = 2.0
 _MODEL_DISCOVERY_STDERR_TAIL_BYTES = 64 * 1024
@@ -218,6 +222,7 @@ _MODEL_DISCOVERY_STDERR_LINE_CHARS = 500
 _DISCOVERY_CLIENT_CLOSE_TIMEOUT_SECONDS = 1.0
 # Allow a process-group TERM/KILL sweep and stderr drain before deferring to crash reaping.
 _DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS = 8.0
+_discovery_cleanup_tasks: set[asyncio.Task[None]] = set()
 # ``codex`` is a wrapper that can exit on SIGTERM while the tree it started
 # keeps running, so teardown finishes on the recorded process group: SIGTERM,
 # wait out the grace, then SIGKILL whatever is left.
@@ -2061,6 +2066,9 @@ async def _discovery_app_server_client(
                 cwd=cwd,
                 config_overrides=config_overrides,
                 launch_args=launch_args,
+                registry_deadline=(
+                    time.monotonic() + startup_timeout if startup_timeout is not None else None
+                ),
             )
             await _wait_for_discovery_listener(discovery, port)
             client = CodexAppServerClient(ws_url=listen_url, client_name=client_name)
@@ -2086,20 +2094,40 @@ async def _finish_discovery_cleanup(
 ) -> None:
     """Bound the caller's wait, even while cleanup unwinds after cancellation."""
 
-    async def run() -> None:
+    async def supervise() -> None:
+        worker = _own_discovery_cleanup(cleanup, name=f"codex-discovery-{phase.replace(' ', '-')}")
         try:
-            await cleanup
+            done, _ = await asyncio.wait({worker}, timeout=timeout)
+            if worker not in done:
+                _logger.info("Codex discovery %s timed out after %.1fs", phase, timeout)
+            elif worker.cancelled():
+                _logger.info("Codex discovery %s failed (CancelledError)", phase)
+            else:
+                worker.result()
         except Exception as exc:  # noqa: BLE001 - cleanup must preserve the probe's result
             _logger.info("Codex discovery %s failed (%s)", phase, type(exc).__name__)
+        finally:
+            if not worker.done():
+                worker.cancel()
 
-    task = asyncio.create_task(run(), name=f"codex-discovery-{phase.replace(' ', '-')}")
-    try:
-        done, _ = await asyncio.wait({task}, timeout=timeout)
-        if not done:
-            _logger.info("Codex discovery %s timed out after %.1fs", phase, timeout)
-    finally:
-        if not task.done():
-            task.cancel()
+    supervisor = _own_discovery_cleanup(supervise(), name="codex-discovery-cleanup")
+    await asyncio.shield(supervisor)
+
+
+def _own_discovery_cleanup(
+    cleanup: Coroutine[None, None, None], *, name: str
+) -> asyncio.Task[None]:
+    """Keep mandatory cleanup alive after the launch stops waiting for it."""
+    task = asyncio.create_task(cleanup, name=name)
+    _discovery_cleanup_tasks.add(task)
+
+    def finished(task: asyncio.Task[None]) -> None:
+        _discovery_cleanup_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    task.add_done_callback(finished)
+    return task
 
 
 async def _start_codex_model_discovery_process(
@@ -2110,11 +2138,13 @@ async def _start_codex_model_discovery_process(
     cwd: Path,
     config_overrides: Sequence[str] = (),
     launch_args: Sequence[str] = (),
+    registry_deadline: float | None = None,
 ) -> _CodexModelDiscoveryProcess:
     """Start the isolated Codex process used only for model discovery."""
-    # A crashed host never runs probe teardown, so reconcile here: the next
-    # probe reaps a previous host's orphaned discovery tree.
-    await asyncio.to_thread(reconcile_codex_native_process_registry)
+    # The native launch reconciles independently. A probe must not leave a
+    # reconciliation worker holding the registry lock when that launch starts.
+    if registry_deadline is None:
+        registry_deadline = time.monotonic() + _CONNECT_TIMEOUT_SECONDS
     session_tag = codex_model_probe_session_tag()
     executable, *spawn_args = _configured_app_server_command() or (codex_path, *launch_args)
     argv = _build_native_codex_app_server_argv(
@@ -2154,25 +2184,21 @@ async def _start_codex_model_discovery_process(
         if liveness_fd is not None:
             os.close(liveness_fd)
         if owner_lock is not None:
-            owner_lock.close()
+            finalizer = _own_discovery_cleanup(
+                asyncio.to_thread(owner_lock.close), name="codex-discovery-spawn-cleanup"
+            )
+            await asyncio.wait({finalizer}, timeout=_DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS)
         raise
     finally:
         if read_fd is not None:
             os.close(read_fd)
-    process_group_id = _process_group_id(process)
-    if owner_lock is not None:
-        register_codex_native_process(
-            pid=process.pid,
-            pgid=process_group_id,
-            session_tag=session_tag,
-            owner_lock_path=owner_lock.path,
-        )
     assert process.stderr is not None
     stderr_tail = asyncio.create_task(
         _capture_codex_discovery_stderr_tail(process.stderr),
         name="codex-model-discovery-stderr",
     )
-    return _CodexModelDiscoveryProcess(
+    process_group_id = _process_group_id(process)
+    discovery = _CodexModelDiscoveryProcess(
         process=process,
         stderr_tail=stderr_tail,
         session_tag=session_tag,
@@ -2180,6 +2206,31 @@ async def _start_codex_model_discovery_process(
         process_group_id=process_group_id,
         liveness_fd=liveness_fd,
     )
+    if owner_lock is not None:
+        registration = asyncio.create_task(
+            asyncio.to_thread(
+                register_codex_native_process,
+                pid=process.pid,
+                pgid=process_group_id,
+                session_tag=session_tag,
+                owner_lock_path=owner_lock.path,
+                lock_deadline=registry_deadline,
+            ),
+            name="codex-discovery-registration",
+        )
+        try:
+            if not await asyncio.wait_for(
+                asyncio.shield(registration), max(0.0, registry_deadline - time.monotonic())
+            ):
+                raise OSError("Codex probe process could not be registered")
+        except BaseException:
+            await _finish_discovery_cleanup(
+                _stop_codex_model_discovery_process(discovery, failed_registration=registration),
+                "process stop",
+                _DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS,
+            )
+            raise
+    return discovery
 
 
 async def _capture_codex_discovery_stderr_tail(
@@ -2206,15 +2257,31 @@ async def _capture_codex_discovery_stderr_tail(
     return redact_log_text(text.splitlines()[-1].strip())[:_MODEL_DISCOVERY_STDERR_LINE_CHARS]
 
 
-async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryProcess) -> None:
+async def _stop_codex_model_discovery_process(
+    discovery: _CodexModelDiscoveryProcess,
+    *,
+    failed_registration: asyncio.Task[bool] | None = None,
+) -> None:
     """Terminate a discovery process and finish draining its stderr pipe."""
+    used_kill_tree = False
+    kill_worker: asyncio.Task[None] | None = None
+
+    async def kill_owned_tree() -> None:
+        nonlocal used_kill_tree, kill_worker
+        used_kill_tree = True
+        kill_worker = asyncio.create_task(asyncio.to_thread(_proc.kill_tree, discovery.process))
+        await asyncio.shield(kill_worker)
+
     try:
         if discovery.liveness_fd is not None:
             liveness_fd, discovery.liveness_fd = discovery.liveness_fd, None
             with contextlib.suppress(OSError):
                 os.close(liveness_fd)
         process = discovery.process
-        if process.returncode is None:
+        if failed_registration is not None:
+            # No registry ownership could be confirmed. Signal this exact tree directly.
+            await kill_owned_tree()
+        elif process.returncode is None:
             if os.name == "posix":
                 await _reap_process_group_survivors(
                     discovery.process_group_id, discovery.session_tag
@@ -2225,34 +2292,66 @@ async def _stop_codex_model_discovery_process(discovery: _CodexModelDiscoveryPro
                 await asyncio.wait_for(process.wait(), timeout=5.0)
             except TimeoutError:
                 if os.name != "posix":
-                    await asyncio.to_thread(_proc.kill_tree, process)
+                    await kill_owned_tree()
                     await process.wait()
     finally:
-        # Lock always released so an orphan is never mistaken for a sibling;
-        # the entry is kept unless the child exited AND its process group is
-        # empty, so reconcile can still reap a tree the wrapper left behind.
-        group_empty = False
-        try:
-            group_empty = await _reap_process_group_survivors(
-                discovery.process_group_id, discovery.session_tag
+        finalizer = _own_discovery_cleanup(
+            _finalize_codex_model_discovery_process(
+                discovery, used_kill_tree, kill_worker, failed_registration
+            ),
+            name="codex-discovery-finalizer",
+        )
+        await asyncio.shield(finalizer)
+
+
+async def _finalize_codex_model_discovery_process(
+    discovery: _CodexModelDiscoveryProcess,
+    used_kill_tree: bool,
+    kill_worker: asyncio.Task[None] | None,
+    registration: asyncio.Task[bool] | None,
+) -> None:
+    # A timed-out launch may leave these workers running. Keep the owner lock
+    # and registry entry until their final state is known.
+    try:
+        if kill_worker is not None:
+            await kill_worker
+        if registration is not None:
+            with contextlib.suppress(Exception):
+                await registration
+        group_empty = await _reap_process_group_survivors(
+            discovery.process_group_id, discovery.session_tag
+        )
+        if (
+            os.name != "posix"
+            and IS_WINDOWS
+            and discovery.session_tag is not None
+            and discovery.process.returncode is not None
+            and not (used_kill_tree and _proc.has_unresolved_identities(discovery.process))
+        ):
+            group_empty = await asyncio.to_thread(
+                reap_windows_tagged_processes,
+                discovery.session_tag,
+                owner_lock_path=(
+                    discovery.owner_lock.path if discovery.owner_lock is not None else None
+                ),
             )
+        if (
+            discovery.session_tag is not None
+            and discovery.process.returncode is not None
+            and group_empty
+        ):
+            await asyncio.to_thread(unregister_codex_native_process, discovery.session_tag)
+    finally:
+        try:
+            if discovery.owner_lock is not None:
+                await asyncio.to_thread(discovery.owner_lock.close)
         finally:
             try:
-                if (
-                    discovery.session_tag is not None
-                    and discovery.process.returncode is not None
-                    and group_empty
-                ):
-                    await asyncio.to_thread(unregister_codex_native_process, discovery.session_tag)
+                await asyncio.wait({discovery.stderr_tail}, timeout=1.0)
             finally:
-                if discovery.owner_lock is not None:
-                    await asyncio.to_thread(discovery.owner_lock.close)
-                try:
-                    await asyncio.wait({discovery.stderr_tail}, timeout=1.0)
-                finally:
-                    discovery.stderr_tail.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await discovery.stderr_tail
+                discovery.stderr_tail.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await discovery.stderr_tail
 
 
 def _allocate_loopback_port() -> int:
@@ -2556,10 +2655,19 @@ async def prepare_codex_provider_config(
     if not isinstance(providers, dict) or not providers:
         return overrides
 
+    cancelled = threading.Event()
+    publish_deadline = time.monotonic() + _PROVIDER_ATTRIBUTION_WRITE_TIMEOUT_SECONDS
+
+    def check_publish() -> None:
+        if cancelled.is_set() or time.monotonic() >= publish_deadline:
+            raise TimeoutError("Codex provider attribution publication deadline expired")
+
     def write_attribution() -> list[str]:
+        check_publish()
         with home_lock(
-            codex_home / "config.toml", timeout=_PROVIDER_ATTRIBUTION_LOCK_TIMEOUT_SECONDS
+            codex_home / "config.toml", timeout=max(0.0, publish_deadline - time.monotonic())
         ):
+            check_publish()
             return materialize_codex_provider_config(
                 codex_home,
                 overrides,
@@ -2567,15 +2675,21 @@ async def prepare_codex_provider_config(
                 source_home=source_home,
                 client_surface=client_surface,
                 effective_providers=providers,
+                check_publish=check_publish,
             )
 
     try:
-        return await asyncio.to_thread(write_attribution)
+        return await asyncio.wait_for(
+            asyncio.to_thread(write_attribution),
+            max(0.0, publish_deadline - time.monotonic()),
+        )
     except Exception as exc:  # noqa: BLE001 - the required write already supplied safe overrides
         _logger.info(
             "Codex provider attribution skipped: config write failed (%s)", type(exc).__name__
         )
         return overrides
+    finally:
+        cancelled.set()
 
 
 def _codex_may_inherit_provider(
@@ -3988,6 +4102,8 @@ class CodexNativeAppServer:
         :returns: None.
         """
         group_empty = False
+        windows_reaped = False
+        used_kill_tree = False
         process = self.proc
         try:
             if self.proc is not None and self.proc.returncode is None:
@@ -4001,6 +4117,7 @@ class CodexNativeAppServer:
                     await asyncio.wait_for(self.proc.wait(), timeout=5.0)
                 except TimeoutError:
                     if os.name != "posix":
+                        used_kill_tree = True
                         _kill_process_tree(self.proc)
                         await self.proc.wait()
             # The npm wrapper can exit while the tree it started survives, so
@@ -4008,9 +4125,26 @@ class CodexNativeAppServer:
             group_empty = await _reap_process_group_survivors(
                 self.process_group_id, self.process_registry_tag
             )
+            if (
+                os.name != "posix"
+                and IS_WINDOWS
+                and self.process_registry_tag is not None
+                and process is not None
+                and process.returncode is not None
+                and not (used_kill_tree and _proc.has_unresolved_identities(process))
+            ):
+                windows_reaped = await asyncio.to_thread(
+                    reap_windows_tagged_processes,
+                    self.process_registry_tag,
+                    owner_lock_path=(
+                        self.process_owner_lock.path
+                        if self.process_owner_lock is not None
+                        else None
+                    ),
+                )
         finally:
             group_exit_confirmed = os.name == "posix" and group_empty
-            if self.process_registry_tag is not None and group_exit_confirmed:
+            if self.process_registry_tag is not None and (group_exit_confirmed or windows_reaped):
                 unregister_codex_native_process(self.process_registry_tag)
             if self.process_owner_lock is not None:
                 self.process_owner_lock.close()
@@ -4047,7 +4181,7 @@ class CodexNativeAppServer:
                     self.context_catalog_task = None
                     self.process_owner_lock = None
                     # Retain the exact recorded target while its exit is unknown.
-                    if group_exit_confirmed:
+                    if group_exit_confirmed or windows_reaped:
                         self.process_registry_tag = None
                         self.process_group_id = None
                     self.agent_pid = None

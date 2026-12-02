@@ -1828,6 +1828,7 @@ def materialize_codex_provider_config(
     source_home: Path | None = None,
     effective_providers: Mapping[str, object] | None = None,
     client_surface: str | None = None,
+    check_publish: Callable[[], None] | None = None,
 ) -> list[str]:
     """Move generated provider definitions into a private Codex config.
 
@@ -1849,6 +1850,7 @@ def materialize_codex_provider_config(
         missing from a reused private home. Existing private provider tables win.
     :param effective_providers: Provider tables resolved by Codex's ``config/read``.
         Only display names and attribution headers are copied from inherited providers.
+    :param check_publish: Optional deadline check under the home lock before publication.
     :returns: Overrides safe to retain in subprocess arguments.
     """
     codex_home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2031,7 +2033,7 @@ def materialize_codex_provider_config(
         os.chmod(tmp_name, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(tomlkit.dumps(document))
-        replace_config(tmp_name, config_path)
+        replace_config(tmp_name, config_path, check_publish=check_publish)
         os.chmod(config_path, 0o600)
     finally:
         with suppress(FileNotFoundError):

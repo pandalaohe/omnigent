@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -11,7 +12,7 @@ import signal
 import subprocess
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -190,7 +191,8 @@ def register_codex_native_process(
     owner_lock_path: Path | str | None,
     tmux_session_name: str | None = None,
     registry_path: Path | None = None,
-) -> None:
+    lock_deadline: float | None = None,
+) -> bool:
     """
     Add or replace one native Codex process registry entry.
 
@@ -200,10 +202,11 @@ def register_codex_native_process(
     :param owner_lock_path: Lock file held by the launcher process.
     :param tmux_session_name: Optional tmux session name owned by the child.
     :param registry_path: Test override for the registry file path.
-    :returns: None.
+    :param lock_deadline: Optional monotonic deadline for probe registration.
+    :returns: Whether the entry was written.
     """
     if pid <= 0 or pgid <= 0 or not session_tag:
-        return
+        return False
     entry = CodexNativeProcessEntry(
         pid=pid,
         pgid=pgid,
@@ -213,13 +216,13 @@ def register_codex_native_process(
         owner_lock_path=str(owner_lock_path) if owner_lock_path is not None else None,
     )
     path = registry_path or codex_native_process_registry_path()
-    with _registry_lock(path):
+    with _registry_lock(path, deadline=lock_deadline):
         current = _read_registry(path)
-        if current is None:
-            return
+        if current is None or (lock_deadline is not None and time.monotonic() >= lock_deadline):
+            return False
         entries = [existing for existing in current if existing.session_tag != session_tag]
         entries.append(entry)
-        _write_registry(path, entries)
+        return _write_registry(path, entries)
 
 
 def unregister_codex_native_process(
@@ -263,12 +266,22 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
         entries = _read_registry(path)
         if entries is None:
             return 0
+        windows_scan_loaded = False
+        windows_scan: _WindowsTaggedScan | None = None
+
+        def _cached_windows_scan() -> _WindowsTaggedScan | None:
+            nonlocal windows_scan_loaded, windows_scan
+            if not windows_scan_loaded:
+                windows_scan = _scan_windows_tagged_processes()
+                windows_scan_loaded = True
+            return windows_scan
+
         for entry in entries:
             if _owner_lock_held(entry.owner_lock_path):
                 survivors.append(entry)
                 continue
             if IS_WINDOWS:
-                result = _reap_windows_entry(entry)
+                result = _reap_windows_entry(entry, get_scan=_cached_windows_scan)
                 if result is None:
                     survivors.append(entry)
                 elif result:
@@ -298,10 +311,13 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
             _reap_tmux_session(entry.tmux_session_name)
         saved = _write_registry(path, survivors)
         if saved and IS_WINDOWS:
+            surviving_locks = {
+                survivor.owner_lock_path
+                for survivor in survivors
+                if survivor.owner_lock_path is not None
+            }
             for entry in entries:
-                if entry.owner_lock_path and not any(
-                    survivor.owner_lock_path == entry.owner_lock_path for survivor in survivors
-                ):
+                if entry.owner_lock_path and entry.owner_lock_path not in surviving_locks:
                     lock_path = Path(entry.owner_lock_path)
                     with contextlib.suppress(OSError):
                         lock_path.with_name(lock_path.name + ".owner").unlink()
@@ -313,7 +329,145 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
     return reaped
 
 
-def _reap_windows_entry(entry: CodexNativeProcessEntry) -> bool | None:
+@dataclass(frozen=True)
+class _WindowsTaggedScan:
+    """One process-table snapshot of same-user processes carrying teardown tags."""
+
+    by_tag: dict[str, list[tuple[int, float]]]
+    complete: bool
+
+
+def _scan_windows_tagged_processes() -> _WindowsTaggedScan | None:
+    """Scan same-user Windows processes once for crash-teardown tag arguments.
+
+    Protected/system/other-account processes routinely raise ``AccessDenied`` on
+    ``username()`` on Windows and can never belong to this launcher, so they
+    are skipped. ``AccessDenied`` on ``cmdline()`` or ``create_time()`` after
+    confirming the process belongs to the current user marks the scan
+    incomplete so reconciliation retains the entry for retry.
+    """
+    try:
+        username = windows_processes.psutil.Process().username()
+        by_tag: dict[str, list[tuple[int, float]]] = {}
+        complete = True
+        own_pid = os.getpid()
+        for process in windows_processes.psutil.process_iter():
+            if process.pid == own_pid:
+                continue
+            try:
+                proc_user = process.username()
+            except (windows_processes.psutil.NoSuchProcess, windows_processes.psutil.AccessDenied):
+                continue
+            if proc_user != username:
+                continue
+            try:
+                cmdline = process.cmdline()
+            except windows_processes.psutil.NoSuchProcess:
+                continue
+            except windows_processes.psutil.AccessDenied:
+                complete = False
+                continue
+            matched_args = {arg for arg in cmdline if _TAG_ARG_PREFIX in arg}
+            if not matched_args:
+                continue
+            try:
+                started = process.create_time()
+            except windows_processes.psutil.NoSuchProcess:
+                continue
+            except windows_processes.psutil.AccessDenied:
+                complete = False
+                continue
+            for arg in matched_args:
+                by_tag.setdefault(arg, []).append((process.pid, started))
+        return _WindowsTaggedScan(by_tag=by_tag, complete=complete)
+    except windows_processes.psutil.Error:
+        return None
+
+
+def _windows_tagged_matches(scan: _WindowsTaggedScan, session_tag: str) -> list[tuple[int, float]]:
+    needles = (
+        f"{_TAG_ARG_PREFIX}{session_tag}",
+        codex_native_session_tag_cmdline_arg(session_tag),
+    )
+    seen: dict[tuple[int, float], None] = {}
+    for needle in needles:
+        for match in scan.by_tag.get(needle, ()):
+            seen[match] = None
+    return list(seen)
+
+
+def _record_members(record_path: Path | None) -> set[tuple[int, float]]:
+    if record_path is None:
+        return set()
+    try:
+        data = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    members = data.get("members") if isinstance(data, dict) else None
+    if not isinstance(members, list):
+        return set()
+    result: set[tuple[int, float]] = set()
+    for item in members:
+        if isinstance(item, dict):
+            pid, birth = item.get("pid"), item.get("create_time")
+            if type(pid) is int and isinstance(birth, (int, float)):
+                result.add((pid, float(birth)))
+    return result
+
+
+def _reap_windows_tagged_matches(
+    matches: list[tuple[int, float]],
+    *,
+    lock_path: Path | None,
+) -> bool:
+    complete = True
+    reaped_members: set[tuple[int, float]] = set()
+    for pid, started in matches:
+        if (pid, float(started)) in reaped_members:
+            continue
+        record = (
+            lock_path.with_name(f"{lock_path.name}.{pid}.tree.json")
+            if lock_path is not None
+            else None
+        )
+        if not windows_processes.reap_tree(pid, started, record_path=record):
+            complete = False
+        else:
+            reaped_members.update(_record_members(record))
+    return complete
+
+
+def reap_windows_tagged_processes(
+    session_tag: str,
+    *,
+    owner_lock_path: Path | str | None = None,
+) -> bool:
+    """Confirm no same-user Windows process still carries *session_tag*, reaping survivors.
+
+    :param session_tag: Exact teardown tag embedded in child argv.
+    :param owner_lock_path: Optional launcher lock path used for durable tree census files.
+    :returns: ``True`` only when the scan completed and no tagged survivor remains.
+    """
+    if not IS_WINDOWS or not session_tag:
+        return False
+    lock_path = Path(owner_lock_path) if owner_lock_path is not None else None
+    if lock_path is not None:
+        for record in lock_path.parent.glob(f"{lock_path.name}.*.tree.json"):
+            if not windows_processes.reap_record(record):
+                return False
+    scan = _scan_windows_tagged_processes()
+    if scan is None:
+        return False
+    matches = _windows_tagged_matches(scan, session_tag)
+    reaped_ok = _reap_windows_tagged_matches(matches, lock_path=lock_path)
+    return scan.complete and reaped_ok
+
+
+def _reap_windows_entry(
+    entry: CodexNativeProcessEntry,
+    *,
+    get_scan: Callable[[], _WindowsTaggedScan | None] = _scan_windows_tagged_processes,
+) -> bool | None:
     """Use a qualified dead owner and whole argv tags instead of POSIX groups."""
     if not entry.owner_lock_path:
         return None
@@ -333,39 +487,26 @@ def _reap_windows_entry(entry: CodexNativeProcessEntry) -> bool | None:
             return None
         reaped = True
     if _pid_alive(entry.pid):
-        record = lock_path.with_name(f"{lock_path.name}.{entry.pid}.tree.json")
-        return True if windows_processes.reap_tree(entry.pid, birth, record_path=record) else None
-    # The launcher shim may have exited while the tagged app-server survived.
-    try:
-        username = windows_processes.psutil.Process().username()
-        matches = []
-        complete = True
-        for process in windows_processes.psutil.process_iter():
-            try:
-                if process.username() == username and any(
-                    arg
-                    in (
-                        f"{_TAG_ARG_PREFIX}{entry.session_tag}",
-                        codex_native_session_tag_cmdline_arg(entry.session_tag),
-                    )
-                    for arg in process.cmdline()
-                ):
-                    matches.append((process.pid, process.create_time()))
-            except windows_processes.psutil.NoSuchProcess:
-                continue
-            except windows_processes.psutil.AccessDenied:
-                complete = False
-        for pid, started in matches:
-            record = lock_path.with_name(f"{lock_path.name}.{pid}.tree.json")
-            if not windows_processes.reap_tree(pid, started, record_path=record):
-                complete = False
-        return bool(matches) or reaped if complete else None
-    except windows_processes.psutil.Error:
+        current_identity = _process_start_identity(entry.pid)
+        if current_identity is None:
+            if _pid_alive(entry.pid):
+                return None
+        elif current_identity == entry.process_start_identity:
+            record = lock_path.with_name(f"{lock_path.name}.{entry.pid}.tree.json")
+            return (
+                True if windows_processes.reap_tree(entry.pid, birth, record_path=record) else None
+            )
+    # The launcher shim exited (or its PID was reused), but a tagged app-server may survive.
+    scan = get_scan()
+    if scan is None:
         return None
+    matches = _windows_tagged_matches(scan, entry.session_tag)
+    reaped_ok = _reap_windows_tagged_matches(matches, lock_path=lock_path)
+    return bool(matches) or reaped if scan.complete and reaped_ok else None
 
 
 @contextlib.contextmanager
-def _registry_lock(path: Path) -> Generator[None, None, None]:
+def _registry_lock(path: Path, *, deadline: float | None = None) -> Generator[None, None, None]:
     """
     Serialize the read-modify-write on the shared registry file.
 
@@ -377,27 +518,47 @@ def _registry_lock(path: Path) -> Generator[None, None, None]:
     when locking is unavailable (Windows, or a lock-file failure).
 
     :param path: Registry file path being mutated.
+    :param deadline: Monotonic deadline for a probe. Other callers use their existing lock mode.
     :returns: Context manager guarding the mutation.
     """
     if IS_WINDOWS:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with FileLock(str(path) + ".lock", timeout=10):
+        timeout = 10 if deadline is None else max(0.0, deadline - time.monotonic())
+        with FileLock(str(path) + ".lock").acquire(
+            timeout=timeout, poll_interval=0.05 if deadline is None else 0.01
+        ):
             yield
         return
     if fcntl is None:
+        if deadline is not None:
+            raise OSError("Codex probe registry lock is unavailable")
         yield
         return
     fd = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    time.sleep(min(0.01, remaining))
+            else:
+                raise TimeoutError("Codex probe registry lock timed out")
     except OSError:
-        _logger.warning("codex-native process registry lock failed", exc_info=True)
         if fd is not None:
             with contextlib.suppress(OSError):
                 os.close(fd)
             fd = None
+        if deadline is not None:
+            raise
+        _logger.warning("codex-native process registry lock failed", exc_info=True)
     try:
         yield
     finally:

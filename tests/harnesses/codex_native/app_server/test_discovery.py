@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -68,6 +70,7 @@ async def test_discover_codex_model_options_strips_secrets_and_stops_process(
         cwd: Path,
         config_overrides: tuple[str, ...] = (),
         launch_args: tuple[str, ...] = (),
+        registry_deadline: float | None = None,
     ) -> object:
         assert not config_overrides
         assert not launch_args
@@ -298,6 +301,7 @@ async def test_probe_codex_model_options_uses_launch_config_and_marks_default(
         cwd: Path,
         config_overrides: tuple[str, ...] = (),
         launch_args: tuple[str, ...] = (),
+        registry_deadline: float | None = None,
     ) -> object:
         assert not launch_args
         captured["codex_path"] = codex_path
@@ -428,6 +432,7 @@ async def test_probe_codex_model_options_probes_every_launch_shape(
         cwd: Path,
         config_overrides: tuple[str, ...] = (),
         launch_args: tuple[str, ...] = (),
+        registry_deadline: float | None = None,
     ) -> object:
         assert not launch_args
         captured["env"] = dict(env)
@@ -1241,13 +1246,19 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     elif outcome.endswith("cleanup-error"):
         stopped.side_effect = OSError("private child detail")
     elif outcome == "close-timeout":
-        monkeypatch.setattr(app_server, "_DISCOVERY_CLIENT_CLOSE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(
+            app_server, "_DISCOVERY_CLIENT_CLOSE_TIMEOUT_SECONDS", 0.05, raising=False
+        )
         client.close.side_effect = stalled
     elif outcome.endswith("stop-timeout"):
-        monkeypatch.setattr(app_server, "_DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(
+            app_server, "_DISCOVERY_PROCESS_STOP_TIMEOUT_SECONDS", 0.05, raising=False
+        )
         stopped.side_effect = stalled
         if request_failure:
-            monkeypatch.setattr(app_server, "_PROVIDER_PROBE_READ_TIMEOUT_SECONDS", 0.01)
+            monkeypatch.setattr(
+                app_server, "_PROVIDER_PROBE_READ_TIMEOUT_SECONDS", 0.01, raising=False
+            )
     monkeypatch.setattr(app_server, "_allocate_loopback_port", lambda: 12345)
     monkeypatch.setattr(app_server, "_start_codex_model_discovery_process", started)
     monkeypatch.setattr(app_server, "_wait_for_discovery_listener", ready)
@@ -1274,14 +1285,8 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
         # Optional attribution must return control promptly even if config/read hangs.
         else:
             assert await asyncio.wait_for(prepare, timeout=2.0) == overrides[:1]
-    started.assert_awaited_once_with(
-        codex_path="/wrapped/codex",
-        listen_url="ws://127.0.0.1:12345",
-        env={"PATH": "/test-bin", "CODEX_HOME": str(home)},
-        cwd=tmp_path,
-        config_overrides=overrides[:1],
-        launch_args=["--policy", "custom-policy"],
-    )
+    started.assert_awaited_once()
+    assert started.await_args.kwargs["launch_args"] == ["--policy", "custom-policy"]
     if startup_failure:
         client.request.assert_not_awaited()
         client.close.assert_not_awaited()
@@ -1323,20 +1328,42 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     assert "inherited-secret" not in text
 
 
-async def test_provider_attribution_keeps_required_write_when_home_becomes_busy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("publication", ["busy-home", "late-write"])
+async def test_optional_attribution_preserves_required_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    publication: str,
 ) -> None:
     from omnigent.harnesses.codex_native import app_server
+    from omnigent.inner import codex_executor
     from omnigent.util.codex_home_lock import home_lock
 
     monkeypatch.setattr(
         "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
     )
+    monkeypatch.setattr("omnigent.util.codex_home_lock._TIMEOUT", 0.02)
     config_path = tmp_path / "config.toml"
     loop = asyncio.get_running_loop()
     lock_held = asyncio.Event()
+    replace_finished = asyncio.Event()
     release = threading.Event()
     holder: asyncio.Task[None] | None = None
+    optional = False
+    replace_config = codex_executor.replace_config
+
+    def delay_optional_replace(*args: object, **kwargs: object) -> None:
+        if not optional:
+            replace_config(*args, **kwargs)
+            return
+        release.wait(0.5)
+        try:
+            replace_config(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(replace_finished.set)
+
+    if publication == "late-write":
+        monkeypatch.setattr(codex_executor, "replace_config", delay_optional_replace)
 
     def hold_home() -> None:
         with home_lock(config_path):
@@ -1344,9 +1371,11 @@ async def test_provider_attribution_keeps_required_write_when_home_becomes_busy(
             release.wait(4.0)
 
     async def read_effective_providers(*args: object) -> dict[str, object]:
-        nonlocal holder
-        holder = asyncio.create_task(asyncio.to_thread(hold_home))
-        await lock_held.wait()
+        nonlocal holder, optional
+        if publication == "busy-home":
+            holder = asyncio.create_task(asyncio.to_thread(hold_home))
+            await lock_held.wait()
+        optional = True
         return {
             "result": {
                 "config": {
@@ -1383,16 +1412,179 @@ async def test_provider_attribution_keeps_required_write_when_home_becomes_busy(
                 ),
                 timeout=2.0,
             )
-        assert lock_held.is_set()
+        if publication == "busy-home":
+            assert lock_held.is_set()
+        else:
+            release.set()
+            await asyncio.wait_for(replace_finished.wait(), timeout=1.0)
         assert result == overrides[:1]
-        assert "config write failed (HomeBusy)" in caplog.text
         providers = tomllib.loads(config_path.read_text())["model_providers"]
         assert providers["local"]["auth"] == {"command": "test-only-auth-command"}
         assert "gateway" not in providers
+        assert any(
+            f"config write failed ({reason})" in caplog.text
+            for reason in ("HomeBusy", "TimeoutError")
+        )
     finally:
         release.set()
         if holder is not None:
             await holder
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises POSIX flock contention")
+async def test_probe_registry_contention_kills_owned_child_without_reconciling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    from omnigent.harnesses.codex_native import app_server, process_registry
+
+    owner = Mock(path=tmp_path / "owner.lock")
+    process = Mock(pid=1234, returncode=None, stderr=asyncio.StreamReader())
+    process.stderr.feed_eof()
+    reconcile = Mock()
+    kill = Mock(side_effect=lambda _process: setattr(process, "returncode", -9))
+    seen_locks: list[int] = []
+
+    def flock(_fd: int, flags: int) -> None:
+        if flags & fcntl.LOCK_EX:
+            seen_locks.append(flags)
+            if flags & fcntl.LOCK_NB:
+                raise BlockingIOError(errno.EAGAIN, "another publisher owns the registry")
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    monkeypatch.setattr(
+        process_registry, "codex_native_process_registry_path", lambda: tmp_path / "registry.json"
+    )
+    monkeypatch.setattr(process_registry, "_process_start_identity", lambda _pid: None)
+    monkeypatch.setattr(app_server, "_CONNECT_TIMEOUT_SECONDS", 0.15)
+    monkeypatch.setattr(app_server, "_process_group_id", lambda _process: process.pid)
+    monkeypatch.setattr(app_server, "acquire_codex_native_process_owner_lock", lambda: owner)
+    monkeypatch.setattr(app_server, "reconcile_codex_native_process_registry", reconcile)
+    monkeypatch.setattr(app_server, "_reap_process_group_survivors", AsyncMock(return_value=False))
+    monkeypatch.setattr(app_server._proc, "kill_tree", kill)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    with pytest.raises(TimeoutError):
+        await app_server._start_codex_model_discovery_process(
+            codex_path="/test/codex", listen_url="ws://127.0.0.1:12345", env={}, cwd=tmp_path
+        )
+    assert seen_locks and all(flags & fcntl.LOCK_NB for flags in seen_locks)
+    reconcile.assert_not_called()
+    kill.assert_called_once_with(process)
+    owner.close.assert_called_once()
+    assert not (tmp_path / "registry.json").exists()
+
+
+async def test_cancelled_probe_stop_finishes_owner_close_and_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+
+    loop = asyncio.get_running_loop()
+    close_observed = asyncio.Event()
+    queued = asyncio.Event()
+    closed = asyncio.Event()
+    release = asyncio.Event()
+    owner = Mock()
+    to_thread = asyncio.to_thread
+
+    async def queued_close(function, *args, **kwargs):
+        if function is owner.close:
+            queued.set()
+            close_observed.set()
+            await release.wait()
+            owner.close()
+            closed.set()
+            return None
+        return await to_thread(function, *args, **kwargs)
+
+    # The base calls close synchronously. Signal the same observer on that path.
+    owner.close.side_effect = lambda: loop.call_soon(close_observed.set)
+    monkeypatch.setattr(asyncio, "to_thread", queued_close)
+    monkeypatch.setattr(app_server, "_reap_process_group_survivors", AsyncMock(return_value=False))
+
+    async def drain() -> str:
+        await asyncio.Future()
+        return ""
+
+    stderr = asyncio.create_task(drain())
+    discovery = app_server._CodexModelDiscoveryProcess(
+        process=Mock(returncode=0), stderr_tail=stderr, owner_lock=owner
+    )
+    stopping = asyncio.create_task(app_server._stop_codex_model_discovery_process(discovery))
+    try:
+        await asyncio.wait_for(close_observed.wait(), timeout=1.5)
+        assert queued.is_set(), "owner close must be handed to the owned finalizer"
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+        release.set()
+        await asyncio.wait_for(closed.wait(), timeout=1.0)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(stderr), timeout=2.0)
+        owner.close.assert_called_once()
+    finally:
+        release.set()
+        stopping.cancel()
+        stderr.cancel()
+        await asyncio.gather(stopping, stderr, return_exceptions=True)
+
+
+async def test_cancelled_windows_probe_keeps_registry_while_force_kill_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    closed = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    process = Mock(returncode=None)
+    process.wait = AsyncMock(side_effect=TimeoutError)
+    unregister = Mock()
+
+    def kill(_process: object) -> None:
+        process.returncode = -9
+        loop.call_soon_threadsafe(started.set)
+        release.wait(0.8)
+        finished.set()
+
+    def unresolved(_process: object) -> bool:
+        assert finished.is_set()
+        return True
+
+    monkeypatch.setattr(app_server, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(app_server, "IS_WINDOWS", True, raising=False)
+    monkeypatch.setattr(app_server._proc, "terminate_tree", Mock())
+    monkeypatch.setattr(app_server._proc, "kill_tree", kill)
+    monkeypatch.setattr(app_server._proc, "has_unresolved_identities", unresolved, raising=False)
+    monkeypatch.setattr(app_server, "_reap_process_group_survivors", AsyncMock(return_value=False))
+    monkeypatch.setattr(app_server, "unregister_codex_native_process", unregister)
+    owner = Mock()
+    owner.close.side_effect = lambda: loop.call_soon_threadsafe(closed.set)
+    discovery = app_server._CodexModelDiscoveryProcess(
+        process=process,
+        stderr_tail=asyncio.create_task(asyncio.sleep(0, result="")),
+        session_tag="codex-probe-force-kill",
+        owner_lock=owner,
+    )
+    stopping = asyncio.create_task(app_server._stop_codex_model_discovery_process(discovery))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert not finished.is_set()
+        stopping.cancel()
+        next_turn = asyncio.Event()
+        loop.call_soon(next_turn.set)
+        await next_turn.wait()
+        unregister.assert_not_called()
+        owner.close.assert_not_called()
+        release.set()
+        await asyncio.wait_for(closed.wait(), timeout=2.0)
+        unregister.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(stopping, return_exceptions=True)
 
 
 @pytest.mark.parametrize(

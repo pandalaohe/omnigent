@@ -167,7 +167,9 @@ def config_writer(
     return decorate
 
 
-def replace_config(temporary: str | Path, path: Path) -> None:
+def replace_config(
+    temporary: str | Path, path: Path, *, check_publish: Callable[[], None] | None = None
+) -> None:
     """Compare against the read under the home lock immediately before replacing."""
     key = path.parent.resolve() / path.name
     snapshots = _snapshots()
@@ -177,6 +179,8 @@ def replace_config(temporary: str | Path, path: Path) -> None:
     for attempt in range(_REPLACE_ATTEMPTS):
         if _read(path) != snapshots[key]:
             raise ConfigChanged
+        if check_publish is not None:
+            check_publish()
         if snapshots[key] is None:
             try:
                 os.link(temporary, path)

@@ -65,7 +65,7 @@ def test_populate_syncs_approved_value_and_restart_is_noop(
     source, target = homes
     path = target / "config.toml"
     if existing is not None:
-        path.write_text(existing)
+        path.write_bytes(existing.encode())
     _populate_codex_home_config(target, source)
     result = path.read_bytes()
     parsed = tomllib.loads(result.decode())
@@ -640,6 +640,7 @@ def test_fresh_conflict_retains_base_copy_behavior(
 @pytest.fixture
 def route_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     route_dir = tmp_path / ".codex-route"
     route_dir.mkdir()
     return route_dir / "current.toml"
@@ -825,3 +826,63 @@ async def test_native_startup_keeps_current_route_and_source_stance(
         assert (source / "config.toml").read_text() == original
     finally:
         await server.close()
+
+
+def test_windows_lstat_fstat_ctime_divergence_syncs_and_still_detects_concurrent_change(
+    homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows lstat/fstat ctime mismatch must not fail sync, while real changes still fail."""
+    from types import SimpleNamespace
+
+    source, target = homes
+    source_path = source / "config.toml"
+    target_path = target / "config.toml"
+    monkeypatch.setattr(codex_config_sync, "IS_WINDOWS", True)
+
+    real_fstat = os.fstat
+
+    def _divergent_fstat(fd: int) -> object:
+        st = real_fstat(fd)
+        return SimpleNamespace(
+            st_dev=st.st_dev,
+            st_ino=st.st_ino,
+            st_mode=st.st_mode,
+            st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns,
+            st_ctime_ns=st.st_ctime_ns + 5_000_000,
+        )
+
+    monkeypatch.setattr(codex_config_sync.os, "fstat", _divergent_fstat)
+    assert (
+        codex_config_sync.sync_codex_config(
+            source_path, target_path, minimal_config=False, include_credentials=True
+        )
+        == "created"
+    )
+    assert tomllib.loads(target_path.read_text())["auto_review"]["extra_policy"] == "abc"
+    assert (
+        codex_config_sync.sync_codex_config(
+            source_path, target_path, minimal_config=False, include_credentials=True
+        )
+        == "unchanged"
+    )
+
+    # A ctime change between opened fstat and after fstat (same handle) still rejects.
+    calls = 0
+
+    def _mutated_during_read_fstat(fd: int) -> object:
+        nonlocal calls
+        calls += 1
+        st = real_fstat(fd)
+        return SimpleNamespace(
+            st_dev=st.st_dev,
+            st_ino=st.st_ino,
+            st_mode=st.st_mode,
+            st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns,
+            st_ctime_ns=st.st_ctime_ns + calls * 1_000,
+        )
+
+    monkeypatch.setattr(codex_config_sync.os, "fstat", _mutated_during_read_fstat)
+    with pytest.raises(ValueError, match="CONCURRENT_CHANGE"):
+        codex_config_sync._snapshot(source_path)

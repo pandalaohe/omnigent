@@ -61,18 +61,20 @@ def _isolated_discovery_registry(
         pgid: int,
         session_tag: str,
         owner_lock_path: object,
+        lock_deadline: float | None = None,
         **kwargs: object,
-    ) -> None:
+    ) -> bool:
         del kwargs
         calls["pid"] = pid
         calls["pgid"] = pgid
         calls["session_tag"] = session_tag
-        real_register(
+        return real_register(
             pid=pid,
             pgid=pgid,
             session_tag=session_tag,
             owner_lock_path=owner_lock_path,  # type: ignore[arg-type]
             registry_path=registry_path,
+            lock_deadline=lock_deadline,
         )
 
     def _unregister(session_tag: str, **kwargs: object) -> None:
@@ -145,7 +147,7 @@ async def test_model_discovery_spawn_registers_crash_safe_entry(
         config_overrides=('model="probe-model"',),
     )
     try:
-        assert calls["reconciled"] == 1
+        assert calls["reconciled"] == 0
         assert isinstance(captured["args"], list)
         assert isinstance(captured["kwargs"], dict)
         args = [str(arg) for arg in captured["args"]]
@@ -1173,7 +1175,7 @@ async def test_model_discovery_spawn_failure_releases_owner_lock(
     assert len(acquired) == 1
     assert not acquired[0].exists()
     assert _read_discovery_registry_entries(registry_path) == []
-    assert calls["reconciled"] == 1
+    assert calls["reconciled"] == 0
 
 
 @pytest.mark.posix_only
