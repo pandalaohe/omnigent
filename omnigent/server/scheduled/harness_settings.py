@@ -17,6 +17,7 @@ from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    PERMISSION_MODE_CONCEPTS,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.common import (
@@ -49,6 +50,10 @@ def unattended_permission_mode_allowed(mode: str | None) -> bool:
     except OmnigentError:
         return False
     return True
+
+
+# Pi harnesses have fork-managed tiers rather than upstream's no-approval behavior.
+_PI_HARNESSES: frozenset[str] = frozenset({"pi", "pi-native"})
 
 
 def _permission_mode_choices(harness: str | None) -> str:
@@ -283,6 +288,62 @@ def _inheritable_permission_mode(session: Conversation, harness: str) -> str | N
     ):
         return reported
     return _launch_permission_mode(session, harness)
+
+
+def _confirmed_pi_tier_skips_scheduled_review(session: Conversation, harness: str) -> bool:
+    """Only an explicit auto/full tier with a well-formed ready record skips review."""
+    from omnigent.server.permission_tiers import PERMISSION_STATE_LABEL_KEY, tier_label_key
+
+    if session.labels.get(tier_label_key(harness)) not in {"auto", "full"}:
+        return False
+    raw = session.labels.get(PERMISSION_STATE_LABEL_KEY)
+    if not isinstance(raw, str):
+        return False
+    try:
+        state = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(state, dict):
+        return False
+    revision = state.get("revision")
+    return (
+        type(revision) is int
+        and revision >= 1
+        and state.get("status") == "ready"
+        and state.get("transaction_id") is None
+    )
+
+
+def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:
+    """Whether *session* may change scheduled tasks without Omnigent's review.
+
+    A session may when its harness doesn't ask a person either: in a mode that skips
+    approval, in an automatic mode, where the harness's own reviewer decides (Claude
+    Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or in a confirmed
+    Pi ``auto`` or ``full`` tier with a well-formed ready state record. Pi's user-chosen
+    asking tiers, invalid tiers, and missing or malformed state records keep the review.
+    Session origin adds no anti-tamper review under the fork's default-allow permission baseline.
+    For other harnesses the mode comes from launch settings, which only the owner or
+    runner set, or from a confirmed switch pinned by the native readback. A reported
+    mode, which editors can write too, can only keep the review: one that keeps approval
+    wins over stale launch flags, as :func:`session_permission_mode` reads it.
+
+    :param session: The calling session, freshly read.
+    :param harness: The harness it runs, e.g. ``"claude-native"``.
+    :returns: Whether the scheduled-task review gives way to its check.
+    """
+    harness = canonicalize_harness(harness)
+    if harness is None:
+        return False
+    if harness in _PI_HARNESSES:
+        return _confirmed_pi_tier_skips_scheduled_review(session, harness)
+    mode = _launch_permission_mode(session, harness)
+    if mode is None or session_permission_mode(session, harness) != mode:
+        return False
+    return (
+        mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        or PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
+    )
 
 
 def creator_session_launch_options(

@@ -708,6 +708,8 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                 request=httpx.Request("GET", url),
             )
 
+    relay_ready = False
+
     class _FakeCodexAppServer:
         """Minimal app-server object used by ``codex_terminal_env``."""
 
@@ -740,6 +742,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
                 "Codex resume rollout must be synthesized in app-server CODEX_HOME "
                 "before app-server start"
             )
+            assert relay_ready, "MCP relay must precede app-server startup"
             self.started = True
 
         async def close(self) -> None:
@@ -901,6 +904,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :returns: None.
         """
+        assert relay_ready, "MCP relay must precede thread resume"
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "stale bridge state must be cleared until the new app-server has "
             "loaded the resume thread"
@@ -988,6 +992,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
 
     async def _write_resume_relay(sid: str, **kwargs: Any) -> None:
         """Publish the resumed session's real schemas for MCP enumeration."""
+        nonlocal relay_ready
         assert sid == session_id
         assert kwargs == {"explicit_bridge_dir": bridge_dir, "await_notify": False}
         (bridge_dir / "tool_relay.json").write_text(
@@ -1000,6 +1005,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             ),
             encoding="utf-8",
         )
+        relay_ready = True
 
     # runner.app composes the peer grant into the global text channel; the
     # codex developer-instructions list must not add it a second time.
@@ -2465,7 +2471,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     rotated: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The tool relay is started at session creation, non-blocking.
+    """The first MCP tool list sees the relay without waiting for a notification.
 
     Root-cause fix for the ~30s first-turn stall: the relay (which writes
     ``tool_relay.json`` codex reads via serve-mcp) must be started when the
@@ -2475,6 +2481,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
     on codex's MCP bridge ``server.json`` — a file that only appears once
     codex runs the turn — until ``post_tools_changed``'s 30s timeout.
 
+    The app-server can list tools as soon as it starts.
     Asserts ``_auto_create_codex_terminal`` invokes the injected
     ``ensure_comment_relay`` exactly once, for this session's bridge dir,
     with ``await_notify=False``. If the call regressed to the first-turn

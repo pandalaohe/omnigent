@@ -23,22 +23,25 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import io
 import json
 import logging
 import mimetypes
 import os
 import re
+import stat
+import tarfile
 import tempfile
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.util.json_serialization import json_dumps_transport_safe
@@ -7662,14 +7665,34 @@ async def _execute_session_create_impl(
     )
 
 
-def _bundle_local_agent_source(source: Path) -> bytes:
+_BUNDLE_WALK_BENEATH_SUPPORTED = (
+    all(fn in os.supports_dir_fd for fn in (os.open, os.stat, os.readlink))
+    and os.listdir in os.supports_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
+_BUNDLE_DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+# O_NONBLOCK keeps a FIFO swapped in after the lstat from hanging the open.
+_BUNDLE_FILE_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def _bundle_local_agent_source(root: Path, source: Path) -> bytes:
     """
     Build gzipped agent-bundle bytes from a local source path.
 
     Handles the same source shapes as the CLI bundler: a standalone
-    agent YAML file or an agent directory is materialized into a
-    uniform bundle directory and tarred; any other file (e.g. a
-    pre-built ``.tar.gz``) passes through as raw bytes for the
+    agent YAML file or an agent directory is tarred; any other file
+    (e.g. a pre-built ``.tar.gz``) passes through as raw bytes for the
     server's bundle validation to accept or reject.
 
     Unlike the CLI bundler, no ``${VAR}`` env expansion is performed:
@@ -7677,30 +7700,164 @@ def _bundle_local_agent_source(source: Path) -> bytes:
     secrets into the uploaded bundle. Configs with unresolved env
     references fail loud in the server's spec validation instead.
 
-    :param source: Local agent config YAML, agent directory, or
-        bundle file, e.g.
+    The source is agent-controlled, so no symlink is followed: nested
+    links are packed as link members, which the server refuses, and a
+    component swapped for a symlink after resolution fails the walk.
+    Platforms without ``dir_fd`` traversal retain the legacy bundler and log
+    the fallback, matching the fork's allow+log permission baseline.
+
+    :param root: Resolved os_env cwd containing ``source``, e.g.
+        ``Path("/work")``.
+    :param source: Resolved local agent config YAML, agent directory,
+        or bundle file under ``root``, e.g.
         ``Path("/work/.omnigent/agent-configs/helper.yaml")``.
     :returns: Gzipped tarball bytes for the multipart ``bundle`` part.
-    :raises FileNotFoundError: If ``source`` does not exist.
+    :raises OSError: If a component is missing or was swapped for a symlink,
+        or the source contains a special file such as a FIFO.
     """
-    import io
-    import tarfile
-
-    from omnigent.spec import materialize_bundle
-
-    if source.is_file() and source.suffix.lower() not in {".yaml", ".yml"}:
-        return source.read_bytes()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        bundle_dir = materialize_bundle(source, Path(tmpdir) / "bundle")
+    if not _BUNDLE_WALK_BENEATH_SUPPORTED:
+        _logger.warning(
+            "Safe directory traversal is unavailable; using legacy local agent bundling "
+            "(allow+log permission baseline)"
+        )
+        return _bundle_local_agent_source_legacy(root, source)
+    parts = source.relative_to(root).parts
+    name = parts[-1] if parts else "."
+    parent_fd = os.open(root, _BUNDLE_DIR_OPEN_FLAGS)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, _BUNDLE_DIR_OPEN_FLAGS, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = next_fd
+        entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISREG(entry.st_mode) and source.suffix.lower() not in {".yaml", ".yml"}:
+            with _open_bundle_file(name, parent_fd) as (handle, _):
+                return handle.read()
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for file_path in sorted(bundle_dir.rglob("*")):
-                if file_path.is_file():
-                    tf.add(
-                        str(file_path),
-                        arcname=str(file_path.relative_to(bundle_dir)),
-                    )
+            _add_bundle_entry(
+                tf, name, parent_fd, "" if stat.S_ISDIR(entry.st_mode) else source.name
+            )
         return buf.getvalue()
+    finally:
+        os.close(parent_fd)
+
+
+def _add_bundle_entry(tf: tarfile.TarFile, name: str, dir_fd: int, arcname: str) -> None:
+    """
+    Add one bundle-source entry to ``tf``, recursing into directories.
+
+    :param tf: Open tarball being written.
+    :param name: Entry name relative to ``dir_fd``.
+    :param dir_fd: Descriptor of the already-opened parent directory.
+    :param arcname: Bundle member name, ``""`` for the root directory,
+        e.g. ``"skills/review/SKILL.md"``.
+    """
+    entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    if stat.S_ISLNK(entry.st_mode):
+        link = tarfile.TarInfo(arcname)
+        link.type = tarfile.SYMTYPE
+        link.linkname = os.readlink(name, dir_fd=dir_fd)
+        tf.addfile(link)
+        return
+    if stat.S_ISDIR(entry.st_mode):
+        child_dir_fd = os.open(name, _BUNDLE_DIR_OPEN_FLAGS, dir_fd=dir_fd)
+        try:
+            for child in sorted(os.listdir(child_dir_fd)):
+                child_arcname = f"{arcname}/{child}" if arcname else child
+                _add_bundle_entry(tf, child, child_dir_fd, child_arcname)
+        finally:
+            os.close(child_dir_fd)
+        return
+    if not stat.S_ISREG(entry.st_mode):
+        raise OSError(f"agent config contains an unsupported file type: {arcname}")
+    with _open_bundle_file(name, dir_fd) as (handle, opened):
+        member = tarfile.TarInfo(arcname)
+        member.size = opened.st_size
+        member.mtime = int(opened.st_mtime)
+        member.mode = stat.S_IMODE(opened.st_mode)
+        tf.addfile(member, handle)
+
+
+@contextlib.contextmanager
+def _open_bundle_file(name: str, dir_fd: int) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+    """
+    Open a regular file without following a final symlink.
+
+    :yields: The open file and its ``fstat``, so callers stream the
+        verified descriptor instead of reopening the path.
+    :raises OSError: If the file is a symlink or not a regular file.
+    """
+    fd = os.open(name, _BUNDLE_FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError(f"agent config contains an unsupported file type: {name}")
+        yield handle, opened
+
+
+def _path_is_link_or_junction(path: Path) -> bool:
+    """Whether *path* is a link, junction, or another Windows reparse point."""
+    if os.path.islink(path) or path.is_junction():
+        return True
+    attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+    reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_point and attributes & reparse_point)
+
+
+def _checked_legacy_entry(workspace: Path, path: Path) -> Path:
+    """Resolve one legacy-fallback entry after proving link and workspace safety."""
+    if _path_is_link_or_junction(path):
+        raise OSError(f"local agent config contains a symlink or junction: {path}")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(workspace):
+        raise OSError(f"local agent config escapes the workspace: {path}")
+    # An entry can be replaced after these checks and before the subsequent open.
+    # That residual race is accepted: the agent errs but is not hostile.
+    return resolved
+
+
+def _add_legacy_bundle_file(tf: tarfile.TarFile, source: Path, arcname: str) -> None:
+    """Add one already-checked regular file to the legacy fallback tarball."""
+    opened = source.stat()
+    member = tarfile.TarInfo(arcname)
+    member.size = opened.st_size
+    member.mtime = int(opened.st_mtime)
+    member.mode = stat.S_IMODE(opened.st_mode)
+    with source.open("rb") as handle:
+        tf.addfile(member, handle)
+
+
+def _add_legacy_bundle_tree(
+    tf: tarfile.TarFile, workspace: Path, source: Path, arc_root: str = ""
+) -> None:
+    """Walk a bundle tree without following links or copying through them."""
+    for entry in sorted(source.iterdir(), key=lambda item: item.name):
+        checked = _checked_legacy_entry(workspace, entry)
+        arcname = f"{arc_root}/{entry.name}" if arc_root else entry.name
+        if checked.is_dir():
+            _add_legacy_bundle_tree(tf, workspace, entry, arcname)
+        elif checked.is_file():
+            _add_legacy_bundle_file(tf, checked, arcname)
+        else:
+            raise OSError(f"agent config contains an unsupported file type: {arcname}")
+
+
+def _bundle_local_agent_source_legacy(root: Path, source: Path) -> bytes:
+    """Bundle with explicit containment where descriptor traversal is unavailable."""
+    workspace = root.resolve(strict=True)
+    checked_source = _checked_legacy_entry(workspace, source)
+    if checked_source.is_file() and source.suffix.lower() not in {".yaml", ".yml"}:
+        return checked_source.read_bytes()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        if checked_source.is_dir():
+            _add_legacy_bundle_tree(tf, workspace, source)
+        elif checked_source.is_file():
+            _add_legacy_bundle_file(tf, checked_source, source.name)
+        else:
+            raise OSError(f"agent config contains an unsupported file type: {source}")
+    return buf.getvalue()
 
 
 async def _bundle_model_override_unsupported(server_client: httpx.AsyncClient) -> str | None:
@@ -7812,7 +7969,7 @@ async def _upload_config_bundle(
     if not source.exists():
         return json.dumps({"error": "config_not_found", "config_path": config_path})
     try:
-        bundle_bytes = await asyncio.to_thread(_bundle_local_agent_source, source)
+        bundle_bytes = await asyncio.to_thread(_bundle_local_agent_source, resolved_cwd, source)
     except Exception as exc:  # noqa: BLE001 — disk/tar errors become a typed tool error.
         return json.dumps({"error": f"sys_session_create failed to bundle config: {exc}"})
 
@@ -11514,7 +11671,7 @@ def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
     of the os_env cwd), extracting ``name`` and ``description`` for the
     listing. Files that don't parse to a mapping are skipped (defensive —
     a stray non-config YAML shouldn't break the scan). Returns ``[]``
-    when the directory doesn't exist yet (no configs authored).
+    when the directory is missing or cannot be scanned safely.
 
     :param configs_dir: The agent-config directory to scan, e.g.
         ``<cwd>/.omnigent/agent-configs``.
@@ -11522,12 +11679,66 @@ def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
     """
     import yaml
 
+    if not _BUNDLE_WALK_BENEATH_SUPPORTED:
+        _logger.warning(
+            "Safe directory traversal is unavailable; using legacy local config discovery "
+            "(allow+log permission baseline)"
+        )
+        return _scan_local_agent_configs_legacy(configs_dir)
+    entries: list[_JsonObject] = []
+    try:
+        # Both writable components (.omnigent and agent-configs) must refuse links.
+        parent_fd = os.open(configs_dir.parent, _BUNDLE_DIR_OPEN_FLAGS)
+        try:
+            configs_fd = os.open(configs_dir.name, _BUNDLE_DIR_OPEN_FLAGS, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    except OSError:
+        return []
+    try:
+        for name in sorted(os.listdir(configs_fd)):
+            if not name.endswith(".yaml"):
+                continue
+            try:
+                with _open_bundle_file(name, configs_fd) as (handle, _):
+                    loaded = yaml.safe_load(handle.read().decode("utf-8"))
+            except (OSError, yaml.YAMLError):
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            entries.append(
+                {
+                    "name": loaded.get("name"),
+                    "path": str(configs_dir / name),
+                    "description": loaded.get("description"),
+                }
+            )
+    except OSError:
+        return []
+    finally:
+        os.close(configs_fd)
+    return entries
+
+
+def _scan_local_agent_configs_legacy(configs_dir: Path) -> list[_JsonObject]:
+    """Discover configs with explicit containment where descriptors are unavailable."""
+    import yaml
+
+    workspace = configs_dir.parent.parent.resolve()
+    try:
+        for component in (configs_dir.parent, configs_dir):
+            _checked_legacy_entry(workspace, component)
+    except OSError:
+        return []
     if not configs_dir.is_dir():
         return []
     entries: list[_JsonObject] = []
     for path in sorted(configs_dir.glob("*.yaml")):
         try:
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            checked = _checked_legacy_entry(workspace, path)
+            if not checked.is_file():
+                continue
+            loaded = yaml.safe_load(checked.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError):
             continue
         if not isinstance(loaded, dict):
