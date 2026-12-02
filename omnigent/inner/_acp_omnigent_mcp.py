@@ -165,6 +165,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
             "sys_instruction_layer*",
             "sys_project_settings_*",
             "sys_session_choice_*",
+            "sys_keep_warm_*",
             "sys_session_get_startup_observation_v1",
         )
     ),

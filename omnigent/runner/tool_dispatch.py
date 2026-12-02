@@ -600,6 +600,7 @@ _PROJECT_SETTINGS_TOOLS = frozenset({"sys_project_settings_read", "sys_project_s
 _SESSION_CHOICE_TOOLS = frozenset(
     {"sys_session_choice_read", "sys_session_choice_update", "sys_quota_floor"}
 )
+_KEEP_WARM_TOOLS = frozenset({"sys_keep_warm_read", "sys_keep_warm_update"})
 _STANDING_APPROVAL_TOOLS = frozenset(
     {"sys_standing_approval", "sys_standing_pass", "sys_standing_approval_read"}
 )
@@ -714,6 +715,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _INSTRUCTION_LAYER_TOOLS
     | _PROJECT_SETTINGS_TOOLS
     | _SESSION_CHOICE_TOOLS
+    | _KEEP_WARM_TOOLS
     | _STANDING_APPROVAL_TOOLS
     | _APPROVAL_ANSWER_TOOLS
     | _SCHEDULED_TASK_TOOLS
@@ -1350,6 +1352,7 @@ _ALL_LOCAL_TOOLS = (
     | _INSTRUCTION_LAYER_TOOLS
     | _PROJECT_SETTINGS_TOOLS
     | _SESSION_CHOICE_TOOLS
+    | _KEEP_WARM_TOOLS
     | _STANDING_APPROVAL_TOOLS
     | _APPROVAL_ANSWER_TOOLS
     | _SCHEDULED_TASK_TOOLS
@@ -9453,6 +9456,46 @@ async def _execute_session_choice_tool(
         return json.dumps({"error": f"{tool_name}: {exc}"})
 
 
+async def _execute_keep_warm_tool(
+    tool_name: str,
+    arguments: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+) -> str:
+    if server_client is None:
+        return json.dumps({"error": f"{tool_name} requires server access"})
+    try:
+        args = json.loads(arguments) if arguments.strip() else {}
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+        url = "/v1/me/keep-warm"
+        try:
+            if tool_name == "sys_keep_warm_update":
+                from omnigent.server.routes.keep_warm import keep_warm_update_error
+
+                error = keep_warm_update_error(args)
+                if error is not None:
+                    return json.dumps({"error": f"{tool_name}: {error}"})
+                response = await server_client.patch(url, json=args, timeout=60.0)
+            else:
+                if args:
+                    raise ValueError("read takes no arguments")
+                response = await server_client.get(url, timeout=60.0)
+        except httpx.TimeoutException:
+            if tool_name == "sys_keep_warm_update":
+                return await _uncertain_control_write(
+                    server_client, url, args.get("expected_revision")
+                )
+            raise
+        if response.status_code != 200:
+            return json.dumps(
+                {"error": f"server returned {response.status_code}", "details": response.text}
+            )
+        return json.dumps(response.json())
+    except (ValueError, httpx.HTTPError) as exc:
+        return json.dumps({"error": f"{tool_name}: {exc}"})
+
+
 async def _execute_policy_tool(
     tool_name: str,
     arguments: str,
@@ -14139,6 +14182,10 @@ async def execute_tool(
             )
         elif tool_name in _SESSION_CHOICE_TOOLS:
             output = await _execute_session_choice_tool(
+                tool_name, arguments, server_client=server_client
+            )
+        elif tool_name in _KEEP_WARM_TOOLS:
+            output = await _execute_keep_warm_tool(
                 tool_name, arguments, server_client=server_client
             )
         elif tool_name in _PROJECT_SETTINGS_TOOLS:

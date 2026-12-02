@@ -598,6 +598,26 @@ def ask_on_session_choice_update(event: PolicyEvent) -> PolicyResponse:
     }
 
 
+def ask_on_keep_warm_update(event: PolicyEvent) -> PolicyResponse:
+    """Changing the owner's keep-warm preferences asks by default, like session choice."""
+    if event.get("type") != "tool_call" or event.get("target") != "sys_keep_warm_update":
+        return _ALLOW
+    data = event.get("data")
+    args = data.get("arguments") if isinstance(data, dict) else None
+    from omnigent.server.routes.keep_warm import keep_warm_update_error
+
+    error = keep_warm_update_error(args)
+    if error is not None:
+        return {
+            "result": "DENY",
+            "reason": f"Invalid keep-warm update: {error}",
+        }
+    return {
+        "result": "ASK",
+        "reason": "Change your keep-warm preferences across your hosts. Approve?",
+    }
+
+
 # Agent tools that create or reshape unattended work. The builder injects
 # ``ask_on_scheduled_task_change`` into every engine and exempts these names
 # from its no-policy fast path; both read this set so they cannot drift.
@@ -1372,6 +1392,14 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "kind": "callable",
         "name": "Project Settings Update Approval",
         "description": "Asks before changing future project session defaults. Enabled by default. "
+        "A deployment admin can disable it in default policy settings.",
+        "params_schema": None,
+    },
+    {
+        "handler": "omnigent.policies.builtins.safety.ask_on_keep_warm_update",
+        "kind": "callable",
+        "name": "Keep-Warm Preferences Update Approval",
+        "description": "Asks before changing keep-warm preferences. Enabled by default. "
         "A deployment admin can disable it in default policy settings.",
         "params_schema": None,
     },

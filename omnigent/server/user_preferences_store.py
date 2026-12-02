@@ -11,6 +11,7 @@ defence-in-depth boundary for non-HTTP callers.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -342,6 +343,10 @@ class TerminalKeyboardConflictError(UserPreferencesValidationError):
 
 class UserPreferencesUserNotFoundError(LookupError):
     """The authenticated account no longer has a backing user row."""
+
+
+class KeepWarmRevisionConflict(Exception):
+    """The keep-warm document changed since the caller read it."""
 
 
 CHILD_IDLE_NAMESPACE = "child_idle"
@@ -1987,6 +1992,105 @@ def _convert_keep_warm_cells(
 WORKTREE_LOCATION_NAMESPACE = "worktree_location"
 
 
+def keep_warm_revision(document: Any) -> str:
+    """Return a stable content-hash revision for the stored keep_warm namespace."""
+    if document is None:
+        return "empty"
+    encoded = json.dumps(
+        document, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def _check_keep_warm_stale_shape(existing: Any, value: Any) -> None:
+    if (
+        isinstance(existing, dict)
+        and "layers" in existing
+        and (
+            value is None
+            or not isinstance(value, dict)
+            or (
+                "layers" not in value
+                and any(key in value for key in ("agents", "default", "cells"))
+            )
+        )
+    ):
+        raise UserPreferencesValidationError(
+            "This page is out of date. Reload it to change keep-warm settings."
+        )
+
+
+def _validate_keep_warm_partial_layers(layers: Any) -> None:
+    """Validate map positions in a partial ``layers`` patch, preserving explicit null clears."""
+    if not isinstance(layers, Mapping):
+        raise UserPreferencesValidationError("keep_warm.layers must be an object")
+    if "corner" in layers:
+        corner = layers["corner"]
+        if corner is not None and not isinstance(corner, Mapping):
+            raise UserPreferencesValidationError(
+                "keep_warm.layers.corner must be an object or null"
+            )
+    for section in ("hosts", "agents"):
+        if section not in layers:
+            continue
+        entries = layers[section]
+        if not isinstance(entries, Mapping):
+            raise UserPreferencesValidationError(f"keep_warm.layers.{section} must be an object")
+        for key, record in entries.items():
+            if record is not None and not isinstance(record, Mapping):
+                raise UserPreferencesValidationError(
+                    f"keep_warm.layers.{section}.{key} must be an object or null"
+                )
+    if "cells" in layers:
+        cells = layers["cells"]
+        if not isinstance(cells, Mapping):
+            raise UserPreferencesValidationError("keep_warm.layers.cells must be an object")
+        for host_id, rows in cells.items():
+            if rows is None:
+                continue
+            if not isinstance(rows, Mapping):
+                raise UserPreferencesValidationError(
+                    f"keep_warm.layers.cells.{host_id} must be an object or null"
+                )
+            for row_key, record in rows.items():
+                if record is not None and not isinstance(record, Mapping):
+                    raise UserPreferencesValidationError(
+                        f"keep_warm.layers.cells.{host_id}.{row_key} must be an object or null"
+                    )
+    if "hostWins" in layers and not isinstance(layers["hostWins"], Mapping):
+        raise UserPreferencesValidationError("keep_warm.layers.hostWins must be an object")
+
+
+def validate_keep_warm_patch(value: Any, *, existing: Any = None, partial: bool = False) -> None:
+    """Validate one keep_warm patch payload using the shared preferences rules."""
+    if existing is not None:
+        _check_keep_warm_stale_shape(existing, value)
+    if value is None:
+        if partial:
+            raise UserPreferencesValidationError("keep_warm patch must be an object")
+        return
+    if partial:
+        if not isinstance(value, Mapping):
+            raise UserPreferencesValidationError("keep_warm patch must be an object")
+        if "layers" in value:
+            _validate_keep_warm_partial_layers(value["layers"])
+    _validate_json(value)
+    try:
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise UserPreferencesValidationError("preferences strings must be valid UTF-8") from exc
+    if len(serialized) > USER_PREFERENCES_MAX_BYTES:
+        raise UserPreferencesValidationError(
+            f"preferences exceed the {USER_PREFERENCES_MAX_BYTES // 1024} KiB limit"
+        )
+
+
 def _validate_worktree_location(value: Any) -> None:
     """Validate one incoming ``worktree_location`` namespace value.
 
@@ -2723,22 +2827,8 @@ class SqlAlchemyUserPreferencesStore:
             )
             settings, _initialized = _read_settings(session, user_id, skip_namespaces=skip)
             existing = settings.get(namespace)
-            if (
-                namespace == KEEP_WARM_NAMESPACE
-                and isinstance(existing, dict)
-                and "layers" in existing
-                and (
-                    value is None
-                    or not isinstance(value, dict)
-                    or (
-                        "layers" not in value
-                        and any(key in value for key in ("agents", "default", "cells"))
-                    )
-                )
-            ):
-                raise UserPreferencesValidationError(
-                    "This page is out of date. Reload it to change keep-warm settings."
-                )
+            if namespace == KEEP_WARM_NAMESPACE:
+                validate_keep_warm_patch(value, existing=existing)
             if value is None:
                 if (
                     namespace == SESSION_COLLAB_NAMESPACE
@@ -3142,6 +3232,76 @@ class SqlAlchemyUserPreferencesStore:
             }
 
         return run_write_transaction(self._write_session, "replace_session_choice", write)
+
+    def update_keep_warm(
+        self,
+        user_id: str,
+        patch: Mapping[str, Any],
+        *,
+        merge_fn: Callable[[Any, Mapping[str, Any], dict[str, Any] | None], dict[str, Any]],
+        expected_revision: str | None = None,
+        create_if_missing: bool = True,
+        identities: Iterable[KeepWarmIdentity] = (),
+        hosts: Iterable[str] = (),
+        legacy_native_agents: Iterable[tuple[str, str]] = (),
+    ) -> tuple[Any, Any]:
+        """Atomically validate, losslessly convert if needed, merge, and persist keep_warm."""
+        identities = tuple(identities)
+        hosts = tuple(hosts)
+        legacy_native_agents = tuple(legacy_native_agents)
+
+        def write(session: Session) -> tuple[Any, Any]:
+            _require_user_row(session, user_id, create_if_missing)
+            namespaces, _ = _read_settings(session, user_id)
+            previous = deepcopy(namespaces.get(KEEP_WARM_NAMESPACE))
+            if expected_revision is not None and keep_warm_revision(previous) != expected_revision:
+                raise KeepWarmRevisionConflict(
+                    "Keep-warm preferences changed. Read them again before saving."
+                )
+            validate_keep_warm_patch(patch, existing=previous, partial=True)
+            if not patch:
+                return previous, deepcopy(previous)
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_ENVELOPE_VERSION_KEY,
+                value=_encode_value(USER_PREFERENCE_VERSION),
+            )
+            base_namespace: Any = deepcopy(previous)
+            if not isinstance(base_namespace, dict):
+                base_namespace = {}
+            had_prior = bool(base_namespace)
+            if KEEP_WARM_NAMESPACE not in namespaces:
+                collab = _parse_collab_settings(namespaces.get(SESSION_COLLAB_NAMESPACE))
+                if collab.enabled and collab.keep_warm_enabled:
+                    base_namespace = _legacy_keep_warm_namespace(
+                        collab, legacy_native_agents, int(time.time())
+                    )
+                    had_prior = True
+            converted_layers: dict[str, Any] | None = None
+            if (
+                "layers" in patch
+                and isinstance(patch["layers"], Mapping)
+                and not isinstance(base_namespace.get("layers"), dict)
+            ):
+                parsed = _parse_keep_warm_settings(base_namespace)
+                converted_layers = _convert_keep_warm_layers(parsed, identities, hosts)
+                if had_prior:
+                    base_namespace.setdefault("migratedToLayersAt", int(time.time()))
+            updated = merge_fn(base_namespace, patch, converted_layers)
+            validate_keep_warm_patch(updated, existing=previous)
+            namespaces[KEEP_WARM_NAMESPACE] = updated
+            merged = _assemble_envelope(namespaces, validate_choice_size=False)
+            saved = merged["settings"][KEEP_WARM_NAMESPACE]
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_settings_key(KEEP_WARM_NAMESPACE),
+                value=_encode_namespace(KEEP_WARM_NAMESPACE, saved),
+            )
+            return previous, saved
+
+        return run_write_transaction(self._write_session, "update_keep_warm", write)
 
     def convert_keep_warm(
         self,

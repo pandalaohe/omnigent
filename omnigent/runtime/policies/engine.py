@@ -390,6 +390,17 @@ class PolicyEngine:
                     reason=f"Invalid session choice update: {error}",
                     deciding_policies=["__validate_tool_call"],
                 )
+        if ctx.phase == Phase.TOOL_CALL and ctx.tool_name == "sys_keep_warm_update":
+            from omnigent.server.routes.keep_warm import keep_warm_update_error
+
+            args = ctx.content.get("arguments") if isinstance(ctx.content, dict) else None
+            error = keep_warm_update_error(args)
+            if error is not None:
+                return PolicyResult(
+                    action=PolicyAction.DENY,
+                    reason=f"Invalid keep-warm update: {error}",
+                    deciding_policies=["__validate_tool_call"],
+                )
         ctx = self._inject_user_daily_cost(ctx)
         ctx = self._inject_model(ctx)
         ctx = self._inject_labels(ctx)

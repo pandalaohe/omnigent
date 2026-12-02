@@ -5731,6 +5731,18 @@ def create_app(
         except UserPreferencesValidationError as exc:
             raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc
 
+    from omnigent.server.routes.keep_warm import create_keep_warm_router
+
+    app.include_router(
+        create_keep_warm_router(
+            user_preferences_store,
+            auth_provider,
+            conversion_snapshot=_keep_warm_conversion_snapshot,
+        ),
+        prefix="/v1",
+        tags=["keep_warm"],
+    )
+
     @app.post(
         "/v1/me/preferences/worktree_archive/migrate",
         dependencies=[Depends(require_json_content_type)],

@@ -3374,9 +3374,15 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
     )
     assert fitted_bytes <= _AGY_MCP_CATALOG_BUDGET_BYTES
 
+    baseline_full = _fit_agy_mcp_catalog(
+        [tool for tool in full_tools if not tool["name"].startswith("sys_keep_warm_")]
+    )
+    assert fitted == baseline_full
+
     source_by_name = {tool["name"]: tool for tool in full_tools}
     fitted_by_name = {tool["name"]: tool for tool in fitted}
     # Independent required expectation — covers runtime core + server-instruction tools.
+    assert {"sys_keep_warm_read", "sys_keep_warm_update"} <= set(source_by_name)
     expected_core = {
         "load_skill",
         "read_skill_file",
@@ -3496,7 +3502,12 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
     assert len(child_by_name["imagegen__generate_image"]["description"]) < len(
         source_by_name["imagegen__generate_image"]["description"]
     )
+    baseline_child = _fit_agy_mcp_catalog(
+        [tool for tool in child_headless if not tool["name"].startswith("sys_keep_warm_")]
+    )
+    assert child_fitted == baseline_child
     assert "sys_agent_list" in child_by_name
+    assert "sys_child_checkin" in child_by_name
     assert child_by_name["sys_os_read"]["description"] == ""
     child_delivery_desc = child_by_name["sys_session_send"]["parameters"]["properties"][
         "delivery"

@@ -66,6 +66,8 @@ _CURSOR_AUTO_APPROVE_TOOLS = [
     "sys_project_settings_update",
     "sys_session_choice_read",
     "sys_session_choice_update",
+    "sys_keep_warm_read",
+    "sys_keep_warm_update",
     "sys_quota_floor",
     "sys_session_archive",
     "sys_project_list",
