@@ -21677,6 +21677,47 @@ async def test_pi_force_refresh_drops_live_observation_when_host_refresh_fails(
     assert "piSettings" not in row and "isActive" not in row
 
 
+async def test_pi_pending_refresh_preserves_live_model_observation(client, monkeypatch):
+    """A warming runtime never strips the last confirmed picker state."""
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "harness_override": "pi", "permission_tier": "auto"},
+    )
+    assert created.status_code == 201, created.text
+    path = f"/v1/sessions/{created.json()['id']}"
+    rows = [
+        {
+            "id": "example/model",
+            "isActive": True,
+            "efforts": ["low"],
+            "piSettings": {"state": "observed", "model": "example/model", "effort": "low"},
+        }
+    ]
+    pending = False
+
+    def handler(request):
+        if pending:
+            return httpx.Response(200, json={"models": [], "ready": False})
+        return httpx.Response(200, json={"models": rows})
+
+    async with _runtime_runner(handler) as runner:
+        _route_to_runner(monkeypatch, runner)
+        live = await client.get(f"{path}/model-options?refresh=force")
+        assert live.status_code == 200
+        assert (await client.get(path)).json()["pi_settings"]["effort"] == "low"
+        pending = True
+        refused = await client.get(f"{path}/model-options?refresh=force")
+        assert refused.status_code == 503, refused.text
+        snapshot = (await client.get(path)).json()
+
+    assert snapshot["pi_settings"]["effort"] == "low"
+    [row] = snapshot["model_options"]
+    assert row["id"] == "example/model"
+    assert row["isActive"] is True
+    assert row["piSettings"]["effort"] == "low"
+
+
 _PI_MODEL_NOT_FOUND = (
     'Pi model error: 404 {"type":"error","error":{"type":"not_found_error",'
     '"message":"model: anthropic/claude-opus-4-8"}}'

@@ -19,6 +19,7 @@ import os
 import re
 import stat
 import subprocess
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
@@ -42,6 +43,9 @@ from omnigent.spec.skill_files import read_scoped_skill_text
 from omnigent.spec.types import AgentSpec, SkillSpec
 
 _log = logging.getLogger(__name__)
+
+_PLUGIN_NOT_DIRECTORY_WARNED_PATHS: set[str] = set()
+_PLUGIN_NOT_DIRECTORY_WARN_LOCK = threading.Lock()
 
 _SKILL_FAMILIES = frozenset({"claude", "codex", "cursor", "pi", "antigravity", "devin"})
 
@@ -725,9 +729,17 @@ def _plugin_install_paths(
                 )
                 continue
             if not is_dir:
-                _log.warning(
-                    "Skipping entry for plugin %r: installPath %r is not a directory", key, path
-                )
+                path_key = str(resolved)
+                with _PLUGIN_NOT_DIRECTORY_WARN_LOCK:
+                    should_warn = path_key not in _PLUGIN_NOT_DIRECTORY_WARNED_PATHS
+                    if should_warn:
+                        _PLUGIN_NOT_DIRECTORY_WARNED_PATHS.add(path_key)
+                if should_warn:
+                    _log.warning(
+                        "Skipping entry for plugin %r: installPath %r is not a directory",
+                        key,
+                        path,
+                    )
                 continue
             out[key] = resolved
             break

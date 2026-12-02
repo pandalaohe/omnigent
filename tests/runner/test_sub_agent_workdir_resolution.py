@@ -16,6 +16,7 @@ with the parent's.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,56 @@ def test_unknown_sub_agent_name_returns_none(bundle: Path) -> None:
     entry = ResolvedSpec(spec=parse(bundle), workdir=bundle)
 
     assert _resolve_sub_agent_spec_entry(entry, "nope") is None
+
+
+def test_claude_builtin_lookup_miss_logs_debug_once_per_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Claude's built-in fallback names stay quiet; genuine misses still WARN."""
+    from omnigent.runner.native import orchestration
+
+    monkeypatch.setattr(orchestration, "_CLAUDE_BUILTIN_SUBAGENT_DEBUG_SEEN", set(), raising=False)
+    caplog.set_level(logging.DEBUG, logger="omnigent.runner.app")
+    entry = ResolvedSpec(spec=AgentSpec(spec_version=1, name="claude-native-ui"), workdir=None)
+
+    for _ in range(2):
+        assert _resolve_sub_agent_spec_entry(entry, "Explore") is None
+        assert _resolve_sub_agent_spec_entry(entry, "general-purpose") is None
+    assert _resolve_sub_agent_spec_entry(entry, "not-declared") is None
+
+    records = [record for record in caplog.records if "Sub-agent" in record.getMessage()]
+    debug = [record for record in records if record.levelno == logging.DEBUG]
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    assert len(debug) == 2
+    assert {record.getMessage().split("'")[1] for record in debug} == {
+        "Explore",
+        "general-purpose",
+    }
+    assert len(warnings) == 1
+    assert "not-declared" in warnings[0].getMessage()
+
+
+def test_claude_builtin_caller_fallback_warns_only_for_genuine_misses(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Caller-side fallback logging uses the same built-in classification."""
+    from omnigent.runner.app import _warn_unresolved_sub_agent
+    from omnigent.runner.native import orchestration
+
+    monkeypatch.setattr(orchestration, "_CLAUDE_BUILTIN_SUBAGENT_DEBUG_SEEN", set(), raising=False)
+    caplog.set_level(logging.DEBUG, logger="omnigent.runner.app")
+    spec = AgentSpec(spec_version=1, name="claude-native-ui")
+
+    for _ in range(2):
+        _warn_unresolved_sub_agent("session", "Explore", spec)
+        _warn_unresolved_sub_agent("session", "general-purpose", spec)
+    _warn_unresolved_sub_agent("session", "not-declared", spec)
+
+    records = [record for record in caplog.records if "Sub-agent" in record.getMessage()]
+    assert len([record for record in records if record.levelno == logging.DEBUG]) == 2
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "not-declared" in warnings[0].getMessage()
 
 
 def test_synthetic_web_researcher_gets_no_workdir(bundle: Path) -> None:

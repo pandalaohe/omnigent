@@ -3114,6 +3114,53 @@ async def test_session_snapshot_retries_empty_model_options(
 
 
 @pytest.mark.asyncio
+async def test_pending_model_options_retries_even_when_empty_is_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit pending never replaces a live catalog, even for generic ACP."""
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    session_id = "conv_acp_pending_catalog"
+    _helpers._acp_effort_options_cache.clear()
+    _helpers._acp_effort_options_cache[session_id] = [{"id": "live-old"}]
+    monkeypatch.setattr(_mod, "_MODEL_OPTIONS_RETRY_DELAYS_S", (0.0,))
+
+    class _FakeResponse:
+        def __init__(self, payload: dict[str, object]) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def json(self) -> dict[str, object]:
+            return self._payload
+
+    class _FakeRunner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get(self, _url: str, timeout: float = 5.0) -> _FakeResponse:
+            del timeout
+            self.calls += 1
+            if self.calls == 1:
+                return _FakeResponse({"models": [], "ready": False})
+            return _FakeResponse({"models": [{"id": "live-new", "efforts": ["high"]}]})
+
+    runner = _FakeRunner()
+    await _mod._load_model_options(
+        runner,  # type: ignore[arg-type]
+        session_id,
+        "/v1/sessions/conv_acp_pending_catalog/model-options",
+        accept_empty=True,
+        acp_effort_only=True,
+    )
+
+    assert runner.calls == 2
+    assert _helpers._acp_effort_options_cache[session_id] == [
+        {"id": "live-new", "efforts": ["high"]}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_session_snapshot_retries_503_model_options(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

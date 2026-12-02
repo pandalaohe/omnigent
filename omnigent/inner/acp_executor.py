@@ -270,6 +270,9 @@ _AGY_READ_TOOLS = frozenset({"read_file", "view_file", "client_view_file"})
 _AGY_NON_FILE_READ_TOOLS = frozenset(
     {"list_dir", "list_directory", "grep_search", "code_search", "find_by_name"}
 )
+_AGY_EMPTY_OUTPUT_TOOLS = frozenset(
+    {"manage_task", "update_steps", "enter_plan_mode", "exit_plan_mode"}
+)
 _AGY_TITLE_TOOL_RE = re.compile(r"^(?:Running|Run)\s+([A-Za-z0-9_]+)\??$")
 _AGY_WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]")
 _AGY_WINDOWS_LEADING_SLASH_RE = re.compile(r"^/([A-Za-z]:[/\\].*)$")
@@ -957,7 +960,7 @@ def _normalize_agy_tool_args(
     return out
 
 
-def _normalize_agy_tool_output(update: _AcpJsonObject, *, is_shell: bool) -> Any:  # type: ignore[explicit-any]
+def _normalize_agy_tool_output(update: _AcpJsonObject, *, is_shell: bool, tool_name: str) -> Any:  # type: ignore[explicit-any]
     """Normalize AG ACP tool completion payload without altering structured ACP content."""
     content = update.get("content")
     if content:
@@ -993,6 +996,8 @@ def _normalize_agy_tool_output(update: _AcpJsonObject, *, is_shell: bool) -> Any
         if isinstance(cleaned.get("imagePath"), str):
             cleaned["imagePath"] = _normalize_agy_path(cleaned["imagePath"])
         return cleaned
+    if raw_output is None and tool_name in _AGY_EMPTY_OUTPUT_TOOLS:
+        return ""
     return raw_output
 
 
@@ -5932,7 +5937,9 @@ class AcpExecutor(Executor):
                         if isinstance(display_name, str) and display_name
                         else raw_fallback_name
                     )
-                    result = _normalize_agy_tool_output(update, is_shell=(name == "shell"))
+                    result = _normalize_agy_tool_output(
+                        update, is_shell=(name == "shell"), tool_name=name
+                    )
                     if _agy_read_body_missing(result):
                         if authorized_read is not None:
                             backfill_tool, backfill_args = authorized_read

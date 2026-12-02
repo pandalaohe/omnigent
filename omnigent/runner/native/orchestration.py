@@ -139,6 +139,9 @@ from omnigent.startup_protocol import SourceEvidenceV2
 
 _logger = logging.getLogger("omnigent.runner.app")
 
+_CLAUDE_NATIVE_UI_BUILTIN_SUBAGENTS = frozenset({"Explore", "general-purpose"})
+_CLAUDE_BUILTIN_SUBAGENT_DEBUG_SEEN: set[tuple[str, str]] = set()
+
 #: Root of the installed ``omnigent`` package, for locating packaged assets
 #: (e.g. ``onboarding/agent/skills/``) independently of this module's depth.
 _OMNIGENT_PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -14076,6 +14079,26 @@ def _sub_agent_bundle_workdir(parent_entry: Any, parent_spec: Any, child_spec: A
     return workdir if workdir.is_dir() else None
 
 
+def _quiet_claude_builtin_subagent_miss(parent_spec: Any, sub_agent_name: str) -> bool:
+    """Log a Claude built-in lookup miss once at DEBUG; leave genuine misses alone."""
+    spec_name = getattr(parent_spec, "name", None)
+    if (
+        spec_name != "claude-native-ui"
+        or sub_agent_name not in _CLAUDE_NATIVE_UI_BUILTIN_SUBAGENTS
+    ):
+        return False
+    debug_key = (spec_name, sub_agent_name)
+    if debug_key not in _CLAUDE_BUILTIN_SUBAGENT_DEBUG_SEEN:
+        _CLAUDE_BUILTIN_SUBAGENT_DEBUG_SEEN.add(debug_key)
+        _logger.debug(
+            "Sub-agent %r not found under spec %r; no workdir resolved",
+            sub_agent_name,
+            spec_name,
+            extra={"session_id": runner_primary_session_id()},
+        )
+    return True
+
+
 def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> ResolvedSpec | None:
     """Resolve a sub-agent by name into a spec entry rooted at its own bundle dir.
 
@@ -14097,12 +14120,14 @@ def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> Res
         # Callers in runtime/workflow.py keep the parent spec on a lookup
         # miss, which boots the child as a clone of the parent. Unsafe, but
         # pre-existing and out of scope here — tracked separately.
-        _logger.warning(
-            "Sub-agent %r not found under spec %r; no workdir resolved",
-            sub_agent_name,
-            getattr(parent_spec, "name", None),
-            extra={"session_id": runner_primary_session_id()},
-        )
+        spec_name = getattr(parent_spec, "name", None)
+        if not _quiet_claude_builtin_subagent_miss(parent_spec, sub_agent_name):
+            _logger.warning(
+                "Sub-agent %r not found under spec %r; no workdir resolved",
+                sub_agent_name,
+                spec_name,
+                extra={"session_id": runner_primary_session_id()},
+            )
         return None
     return ResolvedSpec(
         spec=child_spec,

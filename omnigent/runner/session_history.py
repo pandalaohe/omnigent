@@ -359,7 +359,7 @@ def build_session_history(
         _skipped_types: list[str] = []
         for item in remaining:
             item_type = item.get("type")
-            if item_type not in _HISTORY_INPUT_ITEM_TYPES:
+            if item_type not in _HISTORY_INPUT_ITEM_TYPES and item_type != "resource_event":
                 _skipped_types.append(str(item_type))
             if item_type == "message":
                 if item.get("workflow_run_id") is not None:

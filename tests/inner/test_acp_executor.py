@@ -5252,6 +5252,40 @@ def test_agy_acp_read_file_backfill_guards(tmp_path: Path) -> None:
     assert _run_read(non_ag, "c_non_ag", str(inside)).result is None
 
 
+@pytest.mark.parametrize(
+    "tool_name", ["manage_task", "update_steps", "enter_plan_mode", "exit_plan_mode"]
+)
+def test_agy_acp_builtin_without_output_has_empty_result_not_warning(
+    caplog: pytest.LogCaptureFixture, tool_name: str
+) -> None:
+    """AG's side-effect-only built-ins complete with an ordinary empty result."""
+    from omnigent.runtime.harnesses._executor_adapter import _serialize_tool_result
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": f"call_{tool_name}",
+            "name": tool_name,
+            "kind": "other",
+            "rawInput": {},
+        }
+    )
+    completed = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": f"call_{tool_name}",
+            "status": "completed",
+        }
+    )
+
+    assert len(completed) == 1 and isinstance(completed[0], ToolCallComplete)
+    assert completed[0].result == ""
+    with caplog.at_level(logging.WARNING):
+        assert _serialize_tool_result(completed[0]) == ""
+    assert "had neither result nor error" not in caplog.text
+
+
 def test_agy_acp_normalizes_tool_fields_and_preserves_bridge_and_non_ag() -> None:
     """AG ACP tool calls normalize names, args, and shell rawOutput to Omnigent's shared shape."""
     ex = AcpExecutor(AcpAgentConfig(command="agy.exe acp --stdio"))
@@ -9118,6 +9152,26 @@ async def test_acp_keep_warm_skips_when_idle_or_busy_and_reports_usage() -> None
     late_fs_reply = next(r for r in cancel_responses if r.get("id") == 101)
     assert late_fs_reply["error"]["code"] == -32000
     closed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_harness_cold_model_options_marks_pending() -> None:
+    """The real cold ACP harness route exposes readiness without a 503."""
+    import httpx
+
+    from omnigent.inner import acp_harness
+
+    app = acp_harness.create_app()
+    app.state.harness_auth_token = "harness-secret"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v1/model-options", headers={"Authorization": "Bearer harness-secret"}
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"models": [], "ready": False}
 
 
 @pytest.mark.asyncio

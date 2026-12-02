@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from omnigent.entities.session_resources import SessionResourceView
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
@@ -1646,6 +1647,103 @@ async def test_codex_native_model_options_returns_503_until_bridge_state_exists(
         "error": "codex_native_model_options_failed",
         "detail": "Codex-native model options are not ready yet.",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["runtime", "http-status"])
+async def test_pi_model_options_transient_readiness_uses_bounded_empty_retry(
+    failure_kind: str,
+) -> None:
+    """Warming yields a pending marker; real HTTP failures retain their 503."""
+    rows = [{"id": "model-a", "displayName": "Model A"}]
+    calls: list[str] = []
+
+    async def runtime_options(session_id: str) -> list[dict[str, object]]:
+        calls.append(session_id)
+        if len(calls) == 1:
+            if failure_kind == "http-status":
+                request = httpx.Request("GET", "http://harness/v1/model-options")
+                raise httpx.HTTPStatusError(
+                    "unauthorized", request=request, response=httpx.Response(401, request=request)
+                )
+            raise RuntimeError("runtime is warming")
+        return rows
+
+    app = FastAPI()
+    model_option_routes.register_model_option_routes(
+        app,
+        _claude_model_options_rows={},
+        _codex_native_model_options=AsyncMock(),
+        _opencode_native_model_options=AsyncMock(),
+        _resolve_session_agent_spec=AsyncMock(return_value=None),
+        _resolve_session_claude_launch_config=AsyncMock(return_value=None),
+        _resolve_session_skills=AsyncMock(return_value=[]),
+        _session_cursor_model_names={},
+        _session_harness_name=lambda _session_id: "pi",
+        _session_spec_cache={},
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        _runtime_model_options=runtime_options,
+    )
+
+    async with _runner_client(app) as client:
+        pending = await client.get("/v1/sessions/conv_pi_warming/model-options")
+        ready = await client.get("/v1/sessions/conv_pi_warming/model-options")
+
+    expected_status = 200 if failure_kind == "runtime" else 503
+    assert pending.status_code == expected_status, pending.text
+    expected_body = {"models": [], "ready": False} if failure_kind == "runtime" else {"models": []}
+    assert pending.json() == expected_body
+    assert ready.status_code == 200, ready.text
+    assert calls == ["conv_pi_warming", "conv_pi_warming"]
+    assert ready.json() == {"models": rows}
+
+
+@pytest.mark.asyncio
+async def test_pi_model_options_forwards_real_harness_pending_and_http_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unified runner preserves harness readiness and genuine HTTP failures."""
+    spec = _harness_spec("pi")
+    registered: dict[str, Any] = {}
+    real_register = model_option_routes.register_model_option_routes
+
+    def capture_registration(app: FastAPI, **kwargs: Any) -> None:
+        registered.update(kwargs)
+        real_register(app, **kwargs)
+
+    monkeypatch.setattr("omnigent.runner.app.register_model_option_routes", capture_registration)
+    app, pm = await _build_app_for_spec(spec)
+    registered["_session_spec_cache"]["child"] = spec
+    replies = iter(
+        [
+            httpx.Response(200, json={"models": [], "ready": False}),
+            httpx.Response(200, json={"models": [{"id": "model-a"}]}),
+            httpx.Response(503, json={"models": []}),
+        ]
+    )
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return next(replies)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://harness"
+    ) as harness:
+        pm._client = harness
+        async with _runner_client(app) as client:
+            pending = await client.get("/v1/sessions/child/model-options")
+            ready = await client.get("/v1/sessions/child/model-options")
+            failed = await client.get("/v1/sessions/child/model-options")
+
+    assert pending.status_code == 200, pending.text
+    assert pending.json() == {"models": [], "ready": False}
+    assert ready.status_code == 200, ready.text
+    assert ready.json() == {"models": [{"id": "model-a"}]}
+    assert failed.status_code == 503, failed.text
+    assert failed.json() == {"models": []}
+    assert len(calls) == 3
 
 
 @pytest.mark.asyncio

@@ -2045,7 +2045,12 @@ def register_core_routes(
                         )
                     if response.status_code != 404 or not pi_rpc:
                         response.raise_for_status()
-                        rows = response.json().get("models")
+                        payload = response.json()
+                        if payload.get("ready") is False:
+                            raise HTTPException(
+                                status_code=503, detail="session model options are not ready"
+                            )
+                        rows = payload.get("models")
                 except (httpx.HTTPError, ValueError, AttributeError) as exc:
                     raise HTTPException(
                         status_code=502, detail="session model refresh failed"
