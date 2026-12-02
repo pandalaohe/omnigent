@@ -52,8 +52,8 @@ def unattended_permission_mode_allowed(mode: str | None) -> bool:
     return True
 
 
-# Native harnesses with no tool approval of their own: they never ask a person.
-_HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi", "pi-native"})
+# Pi harnesses have fork-managed tiers rather than upstream's no-approval behavior.
+_PI_HARNESSES: frozenset[str] = frozenset({"pi", "pi-native"})
 
 
 def _permission_mode_choices(harness: str | None) -> str:
@@ -298,11 +298,10 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     Code ``auto``, Codex ``approve-for-me``, Cursor ``auto-review``), or in a confirmed
     Pi ``auto`` or ``full`` tier. Pi's user-chosen asking tiers keep the review. Session
     origin adds no anti-tamper review under the fork's default-allow permission baseline.
-    The mode comes from the launch settings, which only the owner or runner set, and where
-    a confirmed switch
-    is pinned. A reported mode, which editors can write too, can only keep the review:
-    one that keeps approval wins over stale launch flags, as
-    :func:`session_permission_mode` reads it.
+    For other harnesses the mode comes from launch settings, which only the owner or
+    runner set, or from a confirmed switch pinned by the native readback. A reported
+    mode, which editors can write too, can only keep the review: one that keeps approval
+    wins over stale launch flags, as :func:`session_permission_mode` reads it.
 
     :param session: The calling session, freshly read.
     :param harness: The harness it runs, e.g. ``"claude-native"``.
@@ -311,7 +310,7 @@ def session_skips_scheduled_task_review(session: Conversation, harness: str | No
     harness = canonicalize_harness(harness)
     if harness is None:
         return False
-    if harness in _HARNESSES_WITHOUT_APPROVAL:
+    if harness in _PI_HARNESSES:
         return session_permission_mode(session, harness) in {"auto", "full"}
     mode = _launch_permission_mode(session, harness)
     if mode is None or session_permission_mode(session, harness) != mode:

@@ -7703,7 +7703,8 @@ def _bundle_local_agent_source(root: Path, source: Path) -> bytes:
     The source is agent-controlled, so no symlink is followed: nested
     links are packed as link members, which the server refuses, and a
     component swapped for a symlink after resolution fails the walk.
-    Platforms without ``dir_fd`` traversal are refused outright.
+    Platforms without ``dir_fd`` traversal retain the legacy bundler and log
+    the fallback, matching the fork's allow+log permission baseline.
 
     :param root: Resolved os_env cwd containing ``source``, e.g.
         ``Path("/work")``.
@@ -7711,9 +7712,8 @@ def _bundle_local_agent_source(root: Path, source: Path) -> bytes:
         or bundle file under ``root``, e.g.
         ``Path("/work/.omnigent/agent-configs/helper.yaml")``.
     :returns: Gzipped tarball bytes for the multipart ``bundle`` part.
-    :raises OSError: If the platform lacks ``dir_fd`` traversal, a
-        component is missing or was swapped for a symlink, or the source
-        contains a special file such as a FIFO.
+    :raises OSError: If a component is missing or was swapped for a symlink,
+        or the source contains a special file such as a FIFO.
     """
     if not _BUNDLE_WALK_BENEATH_SUPPORTED:
         _logger.warning(
