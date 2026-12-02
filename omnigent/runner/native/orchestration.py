@@ -51,7 +51,6 @@ if TYPE_CHECKING:
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
     from omnigent.inner.terminal import TerminalInstance
-    from omnigent.runner.pi_bootstrap import PiBootstrapBroker
     from omnigent.runner.subagent_routing import SubagentRouter
     from omnigent.runner.turn_routing import TurnRouter
     from omnigent.spec.types import MCPServerConfig
@@ -3832,7 +3831,6 @@ async def _auto_create_pi_terminal(
     peer_messaging_enabled: bool = False,
     session_open_enabled: bool = False,
     global_instructions: str | None = None,
-    pi_bootstrap: Callable[[], Awaitable[PiBootstrapBroker]] | None = None,
 ) -> SessionResourceView:
     """
     Auto-create a Pi terminal for a pi-native session.
@@ -4160,7 +4158,6 @@ async def _auto_create_pi_terminal(
             else:
                 if effort is not None:
                     pi_args.extend(["--thinking", to_pi_thinking_level(effort)])
-    del pi_bootstrap
     # Inherit the agent's os_env so its sandbox (e.g. ``type: none``),
     # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
     # and ``parent_os_env`` below, launch_required_terminal falls back to
@@ -13062,7 +13059,6 @@ class NativeLaunchContext:
     server_client: httpx.AsyncClient | None = None
     event_dispatcher: RunnerEventDispatcher | None = None
     ensure_comment_relay: _EnsureCommentRelay | None = None
-    pi_bootstrap: Callable[[], Awaitable[PiBootstrapBroker]] | None = None
     agent_spec: AgentSpec | ResolvedSpec | None = None
     bundle_dir: Path | None = None
     skills_filter: str | list[str] = "all"
@@ -13118,7 +13114,6 @@ async def _launch_pi(ctx: NativeLaunchContext) -> SessionResourceView:
         peer_messaging_enabled=ctx.peer_messaging_enabled,
         session_open_enabled=ctx.session_open_enabled,
         global_instructions=ctx.global_instructions,
-        pi_bootstrap=ctx.pi_bootstrap,
     )
 
 

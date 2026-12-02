@@ -2772,7 +2772,6 @@ def create_runner_app(
     _session_comment_relays: dict[str, _CommentRelayBinding] = {}
     _pending_codex_releases: dict[str, _CodexReleaseSnapshot] = {}
     _active_codex_release_captures: set[int] = set()
-    _session_pi_bootstraps: dict[str, tuple[httpx.AsyncClient, object | None, bool]] = {}
 
     # Process-lifetime monotonic fill-generation counter per session id.
     # Incremented (never popped) at delete_session so a fill parked across a
@@ -4368,10 +4367,6 @@ def create_runner_app(
         # app-server turn; the native-terminal ensure path can recreate it.
         if event.lifecycle != TerminalLifecycle.REQUIRED:
             return
-        if event.terminal_name == "pi" and event.session_key == "main":
-            binding = _session_comment_relays.get(event.session_id)
-            if binding is not None and binding.pi_scope_relay is not None:
-                binding.pi_scope_relay.bootstrap.invalidate()
 
         # Omnigent killed this pane after a delivery timeout. The turn's own
         # error is the failure; a terminal-exit failure would be a second one.
@@ -5602,19 +5597,6 @@ def create_runner_app(
             # relay (pi/opencode route their policy hook through it).
             _launch_locks = _native_terminal_ensure_locks[_native_agent.key]
 
-            async def _pi_native_bootstrap():
-                from omnigent.harnesses.pi_native.bridge import bridge_dir_for_session_id
-
-                await _ensure_comment_relay_started(
-                    session_id,
-                    explicit_bridge_dir=bridge_dir_for_session_id(session_id),
-                    session_labels=init_context.labels,
-                )
-                binding = _session_comment_relays.get(session_id)
-                if binding is None or binding.pi_scope_relay is None:
-                    raise ValueError("Pi scoped permission relay unavailable")
-                return binding.pi_scope_relay.bootstrap
-
             _launch_ctx = NativeLaunchContext(
                 session_id=session_id,
                 resource_registry=resource_registry,
@@ -5622,7 +5604,6 @@ def create_runner_app(
                 server_client=server_client,
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
-                pi_bootstrap=_pi_native_bootstrap,
                 peer_messaging_enabled=_session_peer_messaging_enabled.get(session_id, False),
                 session_open_enabled=_session_open_enabled.get(session_id, False),
                 global_instructions=_session_global_instructions.get(session_id),
@@ -6883,7 +6864,6 @@ def create_runner_app(
         _session_mcp_spec_hash.pop(session_id, None)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
-        _session_pi_bootstraps.pop(session_id, None)
         if _binding := _session_comment_relays.pop(session_id, None):
             _binding.relay.close()
         _session_histories.pop(session_id, None)
@@ -10659,9 +10639,7 @@ def create_runner_app(
         peer_for_relay = _session_peer_messaging_enabled.get(session_id, False)
         open_for_relay = _session_open_enabled.get(session_id, False)
         allow_terminals_for_relay = _session_allow_terminals.get(session_id, True)
-        pi_scoped_relay = False
         relay_spec = _unwrap_spec_entry(spec_entry)
-        scoped_only_tool_names: frozenset[str] = frozenset()
         current = _session_comment_relays.get(session_id)
         if (
             current is not None
@@ -10669,8 +10647,6 @@ def create_runner_app(
             and current.peer_messaging_enabled == peer_for_relay
             and current.session_open_enabled == open_for_relay
             and current.allow_terminals == allow_terminals_for_relay
-            and (current.pi_scope_relay is not None) == pi_scoped_relay
-            and current.relay.scoped_only_tool_names == scoped_only_tool_names
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and known_bridge_dir is None
@@ -10711,8 +10687,6 @@ def create_runner_app(
             and current.peer_messaging_enabled == peer_for_relay
             and current.session_open_enabled == open_for_relay
             and current.allow_terminals == allow_terminals_for_relay
-            and (current.pi_scope_relay is not None) == pi_scoped_relay
-            and current.relay.scoped_only_tool_names == scoped_only_tool_names
             and not (retry_mcp_discovery and current.mcp_discovery_failed)
         ):
             return
@@ -10731,22 +10705,6 @@ def create_runner_app(
             skill_registry=skill_registry,
             terminal_access_requests_enabled=server_client is not None,
         )
-        if pi_scoped_relay and relay_spec is not None and relay_spec.local_tools:
-            existing_names = {
-                name for item in relay_schemas if isinstance((name := item.get("name")), str)
-            }
-            for local_tool in relay_spec.local_tools:
-                if not local_tool.name or local_tool.name in existing_names:
-                    continue
-                existing_names.add(local_tool.name)
-                relay_schemas.append(
-                    {
-                        "name": local_tool.name,
-                        "description": local_tool.description or "",
-                        "parameters": local_tool.parameters
-                        or {"type": "object", "properties": {}},
-                    }
-                )
         relay_schemas = filter_workflow_tool_schemas(relay_schemas, enabled=workflows_enabled)
         relay_schemas = filter_terminal_tool_schemas(
             relay_schemas, enabled=allow_terminals_for_relay
@@ -10782,8 +10740,6 @@ def create_runner_app(
                 and current.peer_messaging_enabled == peer_for_relay
                 and current.session_open_enabled == open_for_relay
                 and current.allow_terminals == allow_terminals_for_relay
-                and (current.pi_scope_relay is not None) == pi_scoped_relay
-                and current.relay.scoped_only_tool_names == scoped_only_tool_names
                 and not (retry_mcp_discovery and current.mcp_discovery_failed)
             ):
                 return
@@ -10919,11 +10875,7 @@ def create_runner_app(
                         name=cast(str, event.get("name")),
                         arguments=arguments,
                         expected_revision=cast(int, event.get("expected_revision")),
-                        local_execution=permission_tiers.pi_execution_kind(
-                            _captured_session_id,
-                            event.get("pi_origin_receipt"),
-                            legacy_local_execution=True,
-                        ),
+                        local_execution=True,
                         origin_receipt=event.get("pi_origin_receipt"),
                         execution_operation_id=event.get("execution_operation_id"),
                     )
@@ -10987,25 +10939,11 @@ def create_runner_app(
             return {"error": "invalid_input"}
 
         try:
-            if (
-                current is not None
-                and current.bridge_dir == bridge_dir
-                and (current.pi_scope_relay is not None) == pi_scoped_relay
-            ):
+            if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
                 relay = current.relay
-                pi_scope_relay = current.pi_scope_relay
-                relay.update_tools(
-                    relay_schemas,
-                    _relay_tool_executor,
-                    scoped_only_tool_names=scoped_only_tool_names,
-                )
+                relay.update_tools(relay_schemas, _relay_tool_executor)
             else:
-                from omnigent.runner.pi_scope_relay import PiScopeRelay
-
-                pi_scope_relay = (
-                    PiScopeRelay(permission_tiers, session_id) if pi_scoped_relay else None
-                )
                 with scheduled_run_scope(None, session_id=session_id):
                     relay = start_tool_relay(
                         bridge_dir=bridge_dir,
@@ -11016,8 +10954,6 @@ def create_runner_app(
                         session_id=session_id,
                         file_change_observer=_observe_native_file_changes,
                         permission_tier_control=_permission_tier_control,
-                        pi_scope_relay=pi_scope_relay,
-                        scoped_only_tool_names=scoped_only_tool_names,
                     )
         except (OSError, RuntimeError):
             _logger.warning(
@@ -11028,8 +10964,6 @@ def create_runner_app(
             )
             return
         superseded = _session_comment_relays.get(session_id)
-        if superseded is not None and superseded.pi_scope_relay is not pi_scope_relay:
-            _session_pi_bootstraps.pop(session_id, None)
         _session_comment_relays[session_id] = _CommentRelayBinding(
             relay=relay,
             spec_entry=spec_entry,
@@ -11037,7 +10971,6 @@ def create_runner_app(
             peer_messaging_enabled=peer_for_relay,
             session_open_enabled=open_for_relay,
             allow_terminals=allow_terminals_for_relay,
-            pi_scope_relay=pi_scope_relay,
             mcp_discovery_failed=mcp_discovery_failed,
             workflows_enabled=workflows_enabled,
             routing_available=relay_routing,
@@ -11048,9 +10981,6 @@ def create_runner_app(
         # keeps the new file.
         if superseded is not None and superseded.relay is not relay:
             superseded.relay.close()
-
-        if pi_scoped_relay:
-            return
 
         async def _notify_tools_changed() -> None:
             from threading import Event
@@ -16378,11 +16308,7 @@ def create_runner_app(
                     name=body["name"],
                     arguments=body["arguments"],
                     expected_revision=body["expected_revision"],
-                    local_execution=permission_tiers.pi_execution_kind(
-                        conversation_id,
-                        body.get("pi_origin_receipt"),
-                        legacy_local_execution=local_execution,
-                    ),
+                    local_execution=local_execution,
                     origin_receipt=body.get("pi_origin_receipt"),
                     execution_operation_id=body.get("execution_operation_id"),
                     registry_tool=request.headers.get(REGISTRY_TOOL_INSPECTION_HEADER) == "1",

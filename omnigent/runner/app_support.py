@@ -33,7 +33,6 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
-    from omnigent.runner.pi_scope_relay import PiScopeRelay
 
 _logger = logging.getLogger("omnigent.runner.app")
 
@@ -177,7 +176,6 @@ class _CommentRelayBinding:
     peer_messaging_enabled: bool = False
     session_open_enabled: bool = False
     allow_terminals: bool = True
-    pi_scope_relay: PiScopeRelay | None = dataclasses.field(default=None, repr=False)
     mcp_discovery_failed: bool = False
     workflows_enabled: bool = False
     routing_available: bool = False

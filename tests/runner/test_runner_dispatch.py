@@ -3062,8 +3062,6 @@ async def test_runner_cancels_dispatch_with_turn(
             return Stream([])
 
         async def post(self, *args: object, **kwargs: object) -> httpx.Response:
-            if args and args[0] == "/v1/permission-tier/bootstrap":
-                return httpx.Response(200, json={"installed": True})
             interrupted.set()
             return httpx.Response(200, json={})
 

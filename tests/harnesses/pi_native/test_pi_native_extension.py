@@ -4103,7 +4103,7 @@ fs.writeFileSync(path.join(bridgeDir, "config.json"), JSON.stringify({
   planVisibleTools: [], permissionInstallationId: installationId,
 }));
 process.env.OMNIGENT_PI_NATIVE_CONFIG = path.join(bridgeDir, "config.json");
-process.env.OMNIGENT_PI_PERMISSION_INLINE = extensionPath;
+process.argv.push("--no-extensions", "--extension", extensionPath);
 const handlers = {};
 let pollInbox;
 let activeTools = ["read", "bash"];

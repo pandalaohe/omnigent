@@ -21,7 +21,6 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from fastapi.testclient import TestClient
 
 from omnigent.inner import pi_harness
 from omnigent.runtime.harnesses import _HARNESS_MODULES
@@ -183,115 +182,7 @@ def test_create_app_returns_fastapi_with_required_routes() -> None:
     # discriminated-event endpoint per §The Harness API Subset.
     assert "/health" in paths
     assert "/v1/sessions/{conversation_id}/events" in paths
-    assert "/v1/permission-tier/bootstrap" in paths
-
-
-def test_permission_bootstrap_requires_harness_auth() -> None:
-    app = pi_harness.create_app()
-    app.state.conversation_id = "test-session"
-    app.state.harness_auth_token = "test-token"
-    with TestClient(app) as client:
-        response = client.post(
-            "/v1/permission-tier/bootstrap", json={"session_id": "test-session"}
-        )
-    assert response.status_code == 401
-
-
-@pytest.mark.parametrize("phase", ["prepare", "configure"])
-def test_scoped_prepare_uses_authenticated_harness_route_without_returning_capability(
-    tmp_path, monkeypatch, phase
-):
-    from omnigent.inner.pi_executor import PiExecutor
-
-    executor = PiExecutor(pi_path="/opt/bin/pi", permission_controlled=True)
-    calls = []
-
-    async def prepare(session_id, locator):
-        calls.append((session_id, locator))
-        return {"pid": 123, "started_at": 10.0, "handoff": str(locator)}
-
-    async def configure(session_id, descriptor):
-        calls.append((session_id, descriptor))
-
-    async def bootstrap(_session_id):
-        return True
-
-    monkeypatch.setattr(executor, "prepare_scoped_bootstrap", prepare)
-    monkeypatch.setattr(executor, "configure_scoped_bootstrap", configure)
-    monkeypatch.setattr(executor, "bootstrap_permission_tier", bootstrap)
-    monkeypatch.setattr(pi_harness, "_build_pi_executor", lambda: executor)
-    app = pi_harness.create_app()
-    app.state.conversation_id = "test-session"
-    app.state.harness_auth_token = "test-token"
-    locator = tmp_path / ("a" * 32 + ".json")
-    value = str(locator) if phase == "prepare" else {"process_capability": "nonsecret-fixture"}
-    payload = {
-        "session_id": "test-session",
-        "phase": phase,
-        "handoff" if phase == "prepare" else "launcher": value,
-    }
-    with TestClient(app) as client:
-        denied = client.post(
-            "/v1/permission-tier/bootstrap",
-            json=payload,
-        )
-        assert denied.status_code == 401
-        assert calls == []
-        response = client.post(
-            "/v1/permission-tier/bootstrap",
-            headers={"Authorization": "Bearer test-token"},
-            json=payload,
-        )
-    assert response.status_code == 200
-    if phase == "prepare":
-        assert response.json() == {"pid": 123, "started_at": 10.0, "handoff": str(locator)}
-        assert calls == [("test-session", locator)]
-    else:
-        assert response.json() == {"installed": True}
-        assert calls == [("test-session", value)]
-
-
-@pytest.mark.parametrize("failure", ["sdk", "ack", "scoped", "private", "unknown"])
-def test_permission_bootstrap_reports_safe_startup_failure(tmp_path, monkeypatch, failure):
-    from omnigent.inner.pi_executor import PiExecutor, PiPermissionBootstrapError
-    from omnigent.inner.pi_settings import PiSdkLoaderUnavailableError
-
-    executor = PiExecutor(pi_path="/opt/bin/pi", permission_controlled=True)
-
-    async def fail_start(*args, **kwargs):
-        if failure == "sdk":
-            raise PiSdkLoaderUnavailableError
-        if failure == "ack":
-            raise PiPermissionBootstrapError("ack_mismatch (field=extension_sha256)")
-        if failure == "scoped":
-            raise PiPermissionBootstrapError("Pi scoped launcher transport unavailable")
-        if failure == "private":
-            raise PiPermissionBootstrapError("private host path and credential")
-        raise OSError("private host path and credential must stay in logs")
-
-    monkeypatch.setattr(executor, "_ensure_rpc", fail_start)
-    monkeypatch.setattr(pi_harness, "_build_pi_executor", lambda: executor)
-    app = pi_harness.create_app()
-    app.state.conversation_id = "test-session"
-    with TestClient(app) as client:
-        response = client.post(
-            "/v1/permission-tier/bootstrap", json={"session_id": "test-session"}
-        )
-    assert response.status_code == 503
-    body = response.json()
-    assert body["installed"] is False
-    if failure == "sdk":
-        assert body["error"] == "pi_sdk_loader_unavailable"
-    elif failure == "ack":
-        assert body["error"] == "pi_permission_bootstrap_failed"
-        assert body["reason"] == "ack_mismatch (field=extension_sha256)"
-    elif failure in ("scoped", "private"):
-        assert body["error"] == "pi_permission_bootstrap_failed"
-        assert body["reason"] == (
-            "Pi scoped launcher transport unavailable" if failure == "scoped" else "unknown"
-        )
-    else:
-        assert "private host path" not in response.text
+    assert "/v1/permission-tier/bootstrap" not in paths
 
 
 @pytest.mark.asyncio

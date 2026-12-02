@@ -148,10 +148,6 @@ def runner_boot() -> None:
             harness_app = Echo().build()
             harness_app.state.conversation_id = conversation_id
 
-            @harness_app.post("/v1/permission-tier/bootstrap")
-            async def bootstrap():
-                return {"installed": True}
-
             mount = f"/harness/{conversation_id}"
             control.mount(mount, harness_app)
             # Admission needs SSE frames before the turn completes.

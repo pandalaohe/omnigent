@@ -91,11 +91,8 @@ from omnigent.inner.executor import Executor, ExecutorConfig
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.inner.pi_executor import (
     PiExecutor,
-    PiPermissionBootstrapError,
     _pi_thinking_from_config,
-    _PiScopedLauncher,
 )
-from omnigent.inner.pi_settings import PiSdkLoaderUnavailableError
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.util.json_types import JsonValue
 from omnigent.util.reasoning_effort import PI_EFFORTS
@@ -321,10 +318,7 @@ def create_app() -> FastAPI:
         FastAPI app-boot crash).
     """
 
-    scoped_launcher: _PiScopedLauncher | None = None
-
     def build_executor() -> Executor:
-        # A restarted harness has not seen bootstrap; its runner binding is stable.
         session_id = getattr(app.state, "conversation_id", None)
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("Pi requires a trusted conversation binding")
@@ -341,8 +335,6 @@ def create_app() -> FastAPI:
 
         if isinstance(executor, PiExecutor):
             executor._pi_session_event = report_pi_session_event
-            if scoped_launcher is not None:
-                executor._scoped_launchers[session_id] = scoped_launcher
         return executor
 
     adapter = ExecutorAdapter(executor_factory=build_executor)
@@ -454,61 +446,6 @@ def create_app() -> FastAPI:
                 )
             return JSONResponse({"applied": True})
 
-    async def bootstrap_permission_tier(request: Request) -> Response:
-        nonlocal scoped_launcher
-        denied = adapter._check_auth(request)
-        if denied is not None:
-            return denied
-        try:
-            payload = await request.json()
-        except ValueError:
-            return JSONResponse({"installed": False}, status_code=400)
-        session_id = payload.get("session_id") if isinstance(payload, dict) else None
-        if not isinstance(session_id, str) or not session_id:
-            return JSONResponse({"installed": False}, status_code=400)
-        adapter._check_conversation_id(request, session_id)
-        adapter._session_key = session_id
-        try:
-            executor = adapter._ensure_executor()
-            if payload.get("phase") == "configure":
-                descriptor = payload.get("launcher")
-                if (
-                    adapter._in_flight
-                    or not isinstance(executor, PiExecutor)
-                    or not isinstance(descriptor, dict)
-                ):
-                    return JSONResponse({"installed": False}, status_code=400)
-                await executor.configure_scoped_bootstrap(session_id, descriptor)
-            if payload.get("phase") == "prepare":
-                locator = payload.get("handoff")
-                if not isinstance(executor, PiExecutor) or not isinstance(locator, str):
-                    return JSONResponse({"installed": False}, status_code=400)
-                return JSONResponse(
-                    await executor.prepare_scoped_bootstrap(session_id, Path(locator))
-                )
-            if payload.get("phase") not in (None, "confirm", "configure"):
-                return JSONResponse({"installed": False}, status_code=400)
-            installed = isinstance(
-                executor, PiExecutor
-            ) and await executor.bootstrap_permission_tier(session_id)
-            if installed and isinstance(executor, PiExecutor):
-                scoped_launcher = executor._scoped_launchers.get(session_id)
-        except PiPermissionBootstrapError as exc:
-            _logger.warning("Pi permission bootstrap failed: %s", exc)
-            return JSONResponse(
-                {"installed": False, "error": exc.code, "reason": exc.reason}, status_code=503
-            )
-        except PiSdkLoaderUnavailableError:
-            _logger.warning("Pi permission bootstrap failed", exc_info=True)
-            return JSONResponse(
-                {"installed": False, "error": PiSdkLoaderUnavailableError.code}, status_code=503
-            )
-        except Exception:
-            _logger.warning("Pi permission bootstrap failed", exc_info=True)
-            installed = False
-        return JSONResponse({"installed": installed}, status_code=200 if installed else 503)
-
-    app.add_api_route("/v1/permission-tier/bootstrap", bootstrap_permission_tier, methods=["POST"])
     return app
 
 

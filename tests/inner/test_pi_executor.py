@@ -78,33 +78,6 @@ from omnigent.server.schemas import ElicitationResult
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reason", ["rpc_timeout", "rpc_refused", "rpc_execution_failed", "rpc_response_invalid"]
-)
-async def test_scoped_tcp_forward_retains_safe_rpc_failure(tmp_path, monkeypatch, reason):
-    client_type = httpx.AsyncClient
-
-    def respond(request):
-        assert request.extensions["timeout"]["read"] is None
-        if reason == "rpc_timeout":
-            raise httpx.ReadTimeout("private fixture authority")
-        if reason == "rpc_response_invalid":
-            return httpx.Response(200, content=b"not JSON")
-        return httpx.Response(403, json={"error": "private fixture authority", "reason": reason})
-
-    monkeypatch.setattr(
-        "omnigent.inner.pi_executor.httpx.AsyncClient",
-        lambda **kwargs: client_type(transport=httpx.MockTransport(respond), **kwargs),
-    )
-    (tmp_path / "tool_relay.json").write_text(json.dumps({"url": "http://127.0.0.1:12345"}))
-    server = _ToolServer()
-    server._permission_bridge_dir = tmp_path
-    result = await server._forward_scoped_rpc("fixture", "{}")
-    assert result["reason"] == reason
-    assert "private fixture authority" not in json.dumps(result)
-    assert ("not dispatched" if reason == "rpc_refused" else "may have run") in result["error"]
-
-
-@pytest.mark.parametrize(
     ("method", "reply", "expected"),
     [
         (
@@ -380,111 +353,6 @@ class _FakeProcess:
         return self.returncode or 0
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "windows,ack_at,expected",
-    [
-        (False, 45.0, None),
-        (True, 45.0, None),
-        (False, None, "missing_ack"),
-        (True, None, "missing_ack"),
-        (False, None, "ack_mismatch (field=permission_expected.json)"),
-        (False, None, "process_exit (status=7)"),
-        (False, None, "dependency_missing (code=ERR_MODULE_NOT_FOUND)"),
-        (False, None, "dependency_missing (code=native_child_lifecycle)"),
-        (False, None, "state_changed"),
-    ],
-)
-async def test_permission_bootstrap_waits_for_live_process_and_reports_safe_reason(
-    tmp_path,
-    monkeypatch,
-    caplog,
-    windows,
-    ack_at,
-    expected,
-):
-    from omnigent.inner import pi_executor as module
-    from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
-
-    bridge = tmp_path / "bridge"
-    bridge.mkdir()
-    write_host_permission_state(
-        bridge / "permission_state.json",
-        HostPermissionState(
-            session_id="cold-pi",
-            host_id="host",
-            workspace=str(tmp_path),
-            tier="auto",
-            revision=1,
-            status="blocked",
-        ),
-    )
-    if expected and expected.startswith("ack_mismatch"):
-        (bridge / "permission_installation.json").write_text("{}")
-    rpc = _PiRpcSession()
-    rpc.process = _FakeProcess()
-    if expected and expected.startswith("process_exit"):
-        rpc.process.returncode = 7
-    rpc._stderr_lines = [
-        "private prompt and credentials",
-        "Error [ERR_MODULE_NOT_FOUND]: private path"
-        if expected and "ERR_MODULE_NOT_FOUND" in expected
-        else "pi-subagents is missing ./native-child-lifecycle. private path"
-        if expected and "native_child_lifecycle" in expected
-        else "private output",
-    ]
-    clock = [0.0]
-    sleeps = []
-
-    async def sleep(delay):
-        clock[0] += delay
-        sleeps.append(delay)
-        if expected == "state_changed":
-            write_host_permission_state(
-                bridge / "permission_state.json",
-                HostPermissionState("cold-pi", "host", str(tmp_path), "auto", 2, "blocked"),
-            )
-
-    # Patch only this module's clock/sleep view, leaving pytest's loop intact.
-    monkeypatch.setattr(
-        module,
-        "asyncio",
-        SimpleNamespace(
-            get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]),
-            sleep=sleep,
-        ),
-    )
-    monkeypatch.setattr(module, "IS_WINDOWS", windows)
-    monkeypatch.setattr(module, "bridge_dir_for_session_id", lambda _: bridge)
-    monkeypatch.setattr(
-        module,
-        "verify_pi_permission_installation",
-        lambda *_: ack_at is not None and clock[0] >= ack_at,
-    )
-    executor = object.__new__(PiExecutor)
-    if expected is None:
-        await executor._await_permission_installation("cold-pi", rpc)
-        assert ack_at <= clock[0] < ack_at + 0.1
-        assert not caplog.records
-    else:
-        with pytest.raises(
-            module.PiPermissionBootstrapError,
-            match=expected.replace("(", r"\(").replace(")", r"\)"),
-        ):
-            await executor._await_permission_installation("cold-pi", rpc)
-        assert expected in caplog.text
-        if "ERR_MODULE_NOT_FOUND" in expected:
-            assert "ERR_MODULE_NOT_FOUND" in caplog.text
-        assert "private" not in caplog.text
-        if expected.startswith(("process_exit", "dependency_missing")):
-            assert not sleeps
-        elif expected == "state_changed":
-            assert len(sleeps) == 1
-        else:
-            bound = 180.0
-            assert bound <= clock[0] < bound + 0.1
-
-
 @pytest.fixture
 async def context_v2_pi(monkeypatch):
     from omnigent.inner import pi_executor as module
@@ -521,94 +389,6 @@ async def context_v2_pi(monkeypatch):
         yield executor, spawn, create, processes
     finally:
         await executor.close()
-
-
-async def test_scoped_prepare_waits_for_startup_lock_before_spawning(
-    context_v2_pi, tmp_path, monkeypatch
-):
-    from omnigent.inner import pi_executor as module
-
-    executor, spawn, _, _ = context_v2_pi
-    executor._permission_controlled = True
-    write_host_permission_state(
-        tmp_path / "permission_state.json",
-        HostPermissionState("scoped", "host", str(tmp_path), "auto", 1, "ready"),
-    )
-    monkeypatch.setattr(module, "bridge_dir_for_session_id", lambda _: tmp_path)
-    monkeypatch.setattr("omnigent.runner.pi_bootstrap.process_identity", lambda pid: (pid, 10.0))
-    proof = AsyncMock(side_effect=AssertionError("prepare must wait for runner attestation"))
-    monkeypatch.setattr(executor, "_await_permission_installation", proof)
-    lock = executor._session_startup_locks.setdefault("scoped", asyncio.Lock())
-    locator = tmp_path / "pi-bootstrap" / ("a" * 32 + ".json")
-    async with lock:
-        preparation = asyncio.create_task(executor.prepare_scoped_bootstrap("scoped", locator))
-        await asyncio.sleep(0)
-        assert not preparation.done()
-        spawn.assert_not_called()
-    identity = await asyncio.wait_for(preparation, 2)
-    assert identity == {"pid": 2**22 + 1, "started_at": 10.0, "handoff": str(locator)}
-    spawn.assert_awaited_once()
-    proof.assert_not_awaited()
-    rpc = executor._session_states["scoped"].rpc
-    assert rpc is not None
-    proof.side_effect = None
-    assert await executor._ensure_rpc("scoped", "", None, [], permission_bootstrap=True) is rpc
-    proof.assert_awaited_once_with("scoped", rpc)
-    spawn.assert_awaited_once()
-
-
-@pytest.mark.parametrize("concurrent_close", [False, True], ids=["replace", "close-during-switch"])
-async def test_full_tier_rpc_switch_respects_close_requests(
-    context_v2_pi, tmp_path, monkeypatch, concurrent_close
-):
-    from omnigent.inner import pi_executor as module
-
-    executor, spawn, _, _ = context_v2_pi
-    old = await executor._ensure_rpc("switch-full", "system", None, [])
-    executor._permission_controlled = True
-    executor._scoped_handoffs["switch-full"] = tmp_path / "retired.json"
-    write_host_permission_state(
-        tmp_path / "permission_state.json",
-        HostPermissionState("switch-full", "host", str(tmp_path), "full", 2, "ready"),
-    )
-    monkeypatch.setattr(module, "bridge_dir_for_session_id", lambda _: tmp_path)
-    monkeypatch.setattr(executor, "_await_permission_installation", AsyncMock())
-    entered, release = asyncio.Event(), asyncio.Event()
-    close = old._close_unobserved
-
-    async def pending_close():
-        entered.set()
-        await release.wait()
-        await close()
-
-    monkeypatch.setattr(old, "_close_unobserved", pending_close)
-    switching = asyncio.create_task(executor._ensure_rpc("switch-full", "system", None, []))
-    closing = None
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        if concurrent_close:
-            closing = asyncio.create_task(executor.close_session("switch-full"))
-            await asyncio.sleep(0)
-            assert executor._session_states["switch-full"].closing
-        release.set()
-        if concurrent_close:
-            with pytest.raises(RuntimeError, match=r"owner.*closing|owner changed"):
-                await asyncio.wait_for(switching, 2)
-            await asyncio.wait_for(closing, 2)
-            assert "switch-full" not in executor._session_states
-            assert spawn.await_count == 1
-        else:
-            current = await asyncio.wait_for(switching, 2)
-            assert current is not old
-            assert executor._session_states["switch-full"].rpc is current
-            assert spawn.await_count == 2
-        assert old.process is None
-        assert "switch-full" not in executor._scoped_handoffs
-    finally:
-        release.set()
-        await asyncio.gather(
-            *(task for task in (switching, closing) if task is not None), return_exceptions=True
-        )
 
 
 async def test_concurrent_permission_bootstrap_reuses_one_proven_process(
@@ -663,8 +443,7 @@ async def test_concurrent_permission_bootstrap_reuses_one_proven_process(
                 node,
                 "-e",
                 "const handlers = {}; global.setInterval = () => 0;"
-                "process.env.OMNIGENT_PI_PERMISSION_INLINE = "
-                "require('fs').realpathSync(process.argv[1]);"
+                "process.argv.push('--no-extensions', '--extension', process.argv[1]);"
                 "require(process.argv[1])({ on: (n, h) => handlers[n] = h,"
                 "registerTool() {}, getAllTools: () => [],"
                 "getActiveTools: () => ['read'], setActiveTools() {} });"
@@ -679,11 +458,11 @@ async def test_concurrent_permission_bootstrap_reuses_one_proven_process(
 
     spawn.side_effect = start
     results = await asyncio.gather(
-        executor.bootstrap_permission_tier("same-key"),
-        executor.bootstrap_permission_tier("same-key"),
+        executor._ensure_rpc("same-key", "", None, []),
+        executor._ensure_rpc("same-key", "", None, []),
         return_exceptions=True,
     )
-    assert results == [True, True]
+    assert len(results) == 2 and results[0] is results[1]
     assert verify_pi_permission_installation(bridge, "auto")
     assert len(launches) == 1
     lifecycle = [
@@ -702,25 +481,23 @@ async def test_concurrent_permission_bootstrap_reuses_one_proven_process(
         assert str(tmp_path) not in message and "test-token" not in message
 
 
-@pytest.mark.parametrize("failure", ["proof", "startup", "cancelled"])
+@pytest.mark.parametrize("failure", ["startup", "cancelled"])
 async def test_permission_bootstrap_logs_end_before_failed_launch_cleanup(
     context_v2_pi, monkeypatch, caplog, failure
 ):
     from omnigent.inner import pi_executor as module
 
-    executor, _, _, _ = context_v2_pi
+    executor, spawn, _, _ = context_v2_pi
     executor._permission_controlled = True
     error = (
-        module.PiPermissionBootstrapError("ack_mismatch (field=extension_sha256)")
-        if failure == "proof"
-        else asyncio.CancelledError()
+        asyncio.CancelledError()
         if failure == "cancelled"
         else OSError("private path and credential")
     )
-    monkeypatch.setattr(executor, "_await_permission_installation", AsyncMock(side_effect=error))
+    spawn.side_effect = error
     caplog.set_level(logging.INFO, logger=module.__name__)
     with pytest.raises(type(error)):
-        await executor.bootstrap_permission_tier("failed-log")
+        await executor._ensure_rpc("failed-log", "", None, [])
     lifecycle = [
         record.getMessage()
         for record in caplog.records
@@ -730,13 +507,8 @@ async def test_permission_bootstrap_logs_end_before_failed_launch_cleanup(
     assert "bootstrap started:" in lifecycle[0] and "bootstrap ended:" in lifecycle[1]
     expected = "cancelled" if failure == "cancelled" else "failed"
     assert f"status={expected}" in lifecycle[1]
-    assert (
-        "reason=ack_mismatch (field=extension_sha256)"
-        if failure == "proof"
-        else "reason=cancelled"
-        if failure == "cancelled"
-        else "reason=startup_error"
-    ) in lifecycle[1]
+    reason = "reason=cancelled" if failure == "cancelled" else "reason=startup_error"
+    assert reason in lifecycle[1]
     assert "private" not in " ".join(lifecycle)
 
 
@@ -967,56 +739,6 @@ async def test_finished_pi_sessions_release_startup_locks(context_v2_pi):
     gc.collect()
     assert executor._session_states == {}
     assert len(executor._session_startup_locks) == 0
-
-
-async def test_reused_rpc_proof_cannot_return_owner_marked_closing(context_v2_pi, monkeypatch):
-    executor, spawn, _, _ = context_v2_pi
-    old = await executor._ensure_rpc("closing-proof", "system", None, [])
-    executor._permission_controlled = True
-    proof_entered, proof_release = asyncio.Event(), asyncio.Event()
-    close_entered, close_release = asyncio.Event(), asyncio.Event()
-    close = old._close_unobserved
-
-    async def pending_proof(session_key, rpc, *, deadline=None):
-        if rpc is old:
-            proof_entered.set()
-            await proof_release.wait()
-
-    async def pending_close():
-        close_entered.set()
-        await close_release.wait()
-        await close()
-
-    monkeypatch.setattr(executor, "_await_permission_installation", pending_proof)
-    monkeypatch.setattr(old, "_close_unobserved", pending_close)
-    reuse = asyncio.create_task(executor._ensure_rpc("closing-proof", "system", None, []))
-    closing = replacement = None
-    try:
-        await asyncio.wait_for(proof_entered.wait(), 2)
-        closing = asyncio.create_task(executor.close_session("closing-proof"))
-        await asyncio.sleep(0)
-        assert executor._session_states["closing-proof"].closing
-        replacement = asyncio.create_task(
-            executor._ensure_rpc("closing-proof", "system", None, [])
-        )
-        proof_release.set()
-        with pytest.raises(RuntimeError, match="owner changed"):
-            await asyncio.wait_for(reuse, 2)
-        await asyncio.wait_for(close_entered.wait(), 2)
-        assert not replacement.done() and spawn.await_count == 1
-        close_release.set()
-        await asyncio.wait_for(closing, 2)
-        current = await asyncio.wait_for(replacement, 2)
-        assert current is not old and old.process is None
-        assert executor._session_states["closing-proof"].rpc is current
-        assert spawn.await_count == 2
-    finally:
-        proof_release.set()
-        close_release.set()
-        await asyncio.gather(
-            *(task for task in (reuse, closing, replacement) if task is not None),
-            return_exceptions=True,
-        )
 
 
 async def test_context_v2_pi_late_start_preserves_replacement_identity_and_usage_token(
@@ -4072,33 +3794,6 @@ class TestResolveModel(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # PiExecutor._build_env_and_dir tests
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("tier", "status"), [("full", "ready"), ("auto", "blocked")])
-async def test_scoped_prepare_requires_ready_restricted_state_before_spawn(
-    tmp_path, monkeypatch, tier, status
-):
-    from omnigent.inner.pi_executor import PiPermissionBootstrapError
-
-    monkeypatch.setattr("omnigent.inner.pi_executor._find_pi_cli", lambda: "/opt/bin/pi")
-    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda _: (1, 3, 0))
-    monkeypatch.setattr("omnigent.inner.pi_executor.bridge_dir_for_session_id", lambda _: tmp_path)
-    write_host_permission_state(
-        tmp_path / "permission_state.json",
-        HostPermissionState("session", "host", str(tmp_path), tier, 3, status),
-    )
-    executor = PiExecutor(cwd=str(tmp_path), permission_controlled=True)
-
-    async def forbidden(*args, **kwargs):
-        raise AssertionError("scoped preparation must refuse before spawn")
-
-    monkeypatch.setattr(executor, "_ensure_rpc", forbidden)
-    with pytest.raises(PiPermissionBootstrapError):
-        await executor.prepare_scoped_bootstrap(
-            "session", tmp_path / "pi-bootstrap" / ("a" * 32 + ".json")
-        )
-    assert executor._scoped_handoffs == {}
 
 
 @pytest.mark.parametrize("permission_tier", ["ask", "full"])
