@@ -3572,7 +3572,7 @@ async def test_f2_read_bare_vs_scoped_diagnostics(db_uri, tmp_path):
         "1" * 31 + "c",
         "BlockProject",
         OWNER,
-        {"orchestration": {"blocked_agents": {host_a: [agent_a]}}},
+        {"blocked_agents": {host_a: [agent_a]}},
     )
     other_proj = projects.create("1" * 31 + "d", "OtherProject", "other@example.test", {})
 
