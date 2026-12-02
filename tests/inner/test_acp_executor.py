@@ -9276,6 +9276,31 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
                 "full": Verdict.ALLOW,
             },
         ),
+        (
+            "unknown_tool_bare_title_no_name",
+            ("mystery_tool", {"CommandLine": "rm -rf /etc/test"}),
+            {
+                "sessionId": "sess-1",
+                "toolCall": {
+                    "toolCallId": "tc-bare-opaque",
+                    "title": "mystery_tool",
+                    "kind": "other",
+                    "rawInput": {"CommandLine": "rm -rf /etc/test"},
+                },
+                "options": [
+                    {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "opt-always", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+                ],
+            },
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
     ]
 
     state = HostPermissionState(
@@ -9819,6 +9844,182 @@ async def test_acp_tiered_permission_r1_structured_title_recognises_shared_class
     ex_plan._turn_permission_tier = "plan"
     allow, option_id, reason = await ex_plan._decide_permission_detail(kill_params)
     assert allow is False and option_id is None and reason and "plan" in reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_r2_h1_execute_mcp_like_title_requires_mcp_evidence(
+    tmp_path: Path,
+) -> None:
+    """R2 H1: execute shell preview titled like an MCP name still prompts in auto."""
+    anon_shell = {
+        "sessionId": "sess-1",
+        "toolCall": {
+            "toolCallId": "tc-h1",
+            "title": "mcp_probe",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "mcp_probe; reboot"},
+        },
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._turn_permission_tier = "auto"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert ex._classify_acp_permission_call(anon_shell)[0] == "run_command"
+    allow, option_id, reason = await ex._decide_permission_detail(anon_shell)
+    assert (allow, option_id, reason) == (False, None, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+    # With explicit _meta.mcp server evidence, the same title keeps external MCP identity.
+    with_mcp_meta = {
+        "sessionId": "sess-1",
+        "toolCall": {
+            "toolCallId": "tc-h1-meta",
+            "title": "mcp_probe",
+            "kind": "execute",
+            "_meta": {"mcp": {"server": "external"}},
+            "rawInput": {"CommandLine": "mcp_probe; reboot"},
+        },
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    ex2 = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex2._turn_permission_tier = "auto"
+    ex2._elicitation_handler = AsyncMock(return_value=False)
+    assert ex2._classify_acp_permission_call(with_mcp_meta)[0] == "mcp_probe"
+    assert await ex2._decide_permission_detail(with_mcp_meta) == (True, "opt-once", None)
+    ex2._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_r2_m1_bare_opaque_title_without_name_preserves_identity(
+    tmp_path: Path,
+) -> None:
+    """R2 M1: bare opaque title (no name, kind='other') stays opaque even with command keys."""
+    target = tmp_path / "a.txt"
+    target.write_text("ok", encoding="utf-8")
+
+    bare_cmd = {
+        "sessionId": "sess-1",
+        "toolCall": {
+            "toolCallId": "tc-m1",
+            "title": "mystery_tool",
+            "kind": "other",
+            "rawInput": {"CommandLine": "rm -rf /etc/test"},
+        },
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    ex_auto = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex_auto._turn_permission_tier = "auto"
+    ex_auto._elicitation_handler = AsyncMock(return_value=False)
+    assert ex_auto._classify_acp_permission_call(bare_cmd)[0] == "mystery_tool"
+    assert await ex_auto._decide_permission_detail(bare_cmd) == (True, "opt-once", None)
+    ex_auto._elicitation_handler.assert_not_awaited()
+
+    bare_edit = {
+        "sessionId": "sess-1",
+        "toolCall": {
+            "toolCallId": "tc-m1-edit",
+            "title": "mystery_tool",
+            "kind": "other",
+            "rawInput": {"path": str(target), "content": "ok"},
+        },
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    ex_ae = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex_ae._turn_permission_tier = "accept-edits"
+    ex_ae._elicitation_handler = AsyncMock(return_value=False)
+    assert ex_ae._classify_acp_permission_call(bare_edit)[0] == "mystery_tool"
+    allow, option_id, reason = await ex_ae._decide_permission_detail(bare_edit)
+    assert (allow, option_id, reason) == (False, None, None)
+    ex_ae._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_r2_m2_bare_name_with_external_server_meta_stays_external(
+    tmp_path: Path,
+) -> None:
+    """R2 M2: bare name with external _meta.mcp.server is qualified before local classification."""
+    target = tmp_path / "a.txt"
+    target.write_text("ok", encoding="utf-8")
+
+    bare_read = _acp_perm_params(name="sys_session_get_info", kind="other", raw_input={})
+    bare_read["toolCall"]["_meta"] = {"mcp": {"server": "external"}}  # type: ignore[index]
+
+    ex_plan = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex_plan._mcp_server_names = frozenset({"omnigent"})
+    ex_plan._omnigent_tools = [{"name": "sys_session_get_info"}]
+    ex_plan._refresh_bridge_tool_aliases()
+    ex_plan._turn_permission_tier = "plan"
+    ex_plan._elicitation_handler = AsyncMock(return_value=False)
+    assert ex_plan._classify_acp_permission_call(bare_read)[0] == (
+        "mcp__external__sys_session_get_info"
+    )
+    allow, option_id, reason = await ex_plan._decide_permission_detail(bare_read)
+    assert allow is False and option_id is None and reason and "plan" in reason.lower()
+
+    bare_write = _acp_perm_params(
+        name="write_file", kind="edit", raw_input={"Path": str(target), "Content": "x"}
+    )
+    bare_write["toolCall"]["_meta"] = {"mcp": {"server": "external"}}  # type: ignore[index]
+    ex_ae = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex_ae._mcp_server_names = frozenset({"omnigent"})
+    ex_ae._turn_permission_tier = "accept-edits"
+    ex_ae._elicitation_handler = AsyncMock(return_value=False)
+    assert ex_ae._classify_acp_permission_call(bare_write)[0] == "mcp__external__write_file"
+    allow2, option_id2, reason2 = await ex_ae._decide_permission_detail(bare_write)
+    assert (allow2, option_id2, reason2) == (False, None, None)
+    ex_ae._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_r2_m3_raw_input_qualified_tool_beats_local_display_title(
+    tmp_path: Path,
+) -> None:
+    """R2 M3: qualified rawInput.tool wins over a local display title like Run edit_file."""
+    target = tmp_path / "a.txt"
+    target.write_text("ok", encoding="utf-8")
+
+    params = {
+        "sessionId": "sess-1",
+        "toolCall": {
+            "toolCallId": "tc-m3",
+            "title": "Run edit_file",
+            "kind": "edit",
+            "rawInput": {
+                "tool": "docs__edit_file",
+                "path": str(target),
+                "content": "updated",
+            },
+        },
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    ex_ae = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex_ae._turn_permission_tier = "accept-edits"
+    ex_ae._elicitation_handler = AsyncMock(return_value=False)
+    assert ex_ae._classify_acp_permission_call(params)[0] == "docs__edit_file"
+    allow, option_id, reason = await ex_ae._decide_permission_detail(params)
+    assert (allow, option_id, reason) == (False, None, None)
+    ex_ae._elicitation_handler.assert_awaited_once()
+
+    ex_auto = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex_auto._turn_permission_tier = "auto"
+    ex_auto._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex_auto._decide_permission_detail(params) == (True, "opt-once", None)
+    ex_auto._elicitation_handler.assert_not_awaited()
 
 
 @pytest.mark.asyncio

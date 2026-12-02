@@ -226,6 +226,7 @@ _ACP_OMNIGENT_OS_KINDS = {
 _ACP_OMNIGENT_PREFIXES = ("mcp__omnigent__", "mcp_omnigent_", "omnigent__")
 _ACP_TITLE_TOOL_RE = re.compile(r"^(?:Running|Run)\s+([A-Za-z0-9_.:-]+)\??$")
 _ACP_TOOL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_ACP_GENERIC_TOOL_TITLES = frozenset({"tool", "other", "execute"})
 _ACP_LOCAL_EXEC_TOOLS = frozenset(
     {"run_command", "bash", "powershell", "pwsh", "shell", "execute_command", "exec"}
 )
@@ -5045,17 +5046,39 @@ class AcpExecutor(Executor):
         token: str,
         raw_args: _AcpJsonObject,
         *,
+        kinds: frozenset[str],
         server_name: str | None = None,
     ) -> bool:
         """True when a display title token names a recognised tool or alias, not a command."""
+        has_shell_payload = self._extract_exec_call(raw_args) is not None
+        require_mcp_evidence = ("execute" in kinds or not kinds) and has_shell_payload
         if self._resolve_omnigent_mcp_alias(token, server_name=server_name) is not None:
             return True
         if self._is_external_mcp_tool_name(token):
-            return True
+            return not (require_mcp_evidence and server_name is None)
         lower = token.lower()
         if lower not in _shared_classifier_native_tools():
             return False
-        return lower in _ACP_LOCAL_EXEC_TOOLS or self._extract_exec_call(raw_args) is None
+        return lower in _ACP_LOCAL_EXEC_TOOLS or not has_shell_payload
+
+    def _is_opaque_bare_title(
+        self,
+        token: str,
+        raw_args: _AcpJsonObject,
+        *,
+        kinds: frozenset[str],
+    ) -> bool:
+        """True when an unrecognised bare title keeps opaque identity (no local exec evidence)."""
+        lower = token.lower()
+        if (
+            lower in _ACP_GENERIC_TOOL_TITLES
+            or lower in _shared_classifier_native_tools()
+            or self._is_external_mcp_tool_name(token)
+        ):
+            return False
+        if "execute" in kinds or bool(kinds & _ACP_MUTATING_KINDS):
+            return False
+        return bool(kinds) or self._extract_exec_call(raw_args) is None
 
     def _extract_acp_tool_identity(
         self,
@@ -5064,9 +5087,11 @@ class AcpExecutor(Executor):
         call_id: str | None,
         raw_args: _AcpJsonObject,
         *,
+        kinds: frozenset[str],
         server_name: str | None = None,
     ) -> str | None:
         """Extract a concrete tool identifier when present, leaving display phrases anonymous."""
+        # 1. Explicit machine names.
         for explicit in (
             tool_call.get("name"),
             observed.get("name") if isinstance(observed, dict) else None,
@@ -5076,6 +5101,16 @@ class AcpExecutor(Executor):
             if isinstance(explicit, str) and explicit.strip():
                 return explicit.strip()
 
+        # 2. Qualified MCP names in rawInput.tool take precedence over display titles.
+        raw_tool = raw_args.get("tool")
+        if isinstance(raw_tool, str) and raw_tool.strip():
+            stripped_tool = raw_tool.strip()
+            if self._resolve_omnigent_mcp_alias(
+                stripped_tool, server_name=server_name
+            ) is not None or self._is_external_mcp_tool_name(stripped_tool):
+                return stripped_tool
+
+        # 3. Display titles (structured "Run <tool>" or bare single-token identifiers).
         for raw_title in (
             tool_call.get("title"),
             observed.get("title") if isinstance(observed, dict) else None,
@@ -5087,20 +5122,18 @@ class AcpExecutor(Executor):
             title_match = _ACP_TITLE_TOOL_RE.match(stripped)
             if title_match is not None:
                 token = title_match.group(1)
-                if self._is_recognised_title_tool(token, raw_args, server_name=server_name):
+                if self._is_recognised_title_tool(
+                    token, raw_args, kinds=kinds, server_name=server_name
+                ):
                     return token
-            elif _ACP_TOOL_TOKEN_RE.fullmatch(stripped) and self._is_recognised_title_tool(
-                stripped, raw_args, server_name=server_name
+            elif _ACP_TOOL_TOKEN_RE.fullmatch(stripped) and (
+                self._is_recognised_title_tool(
+                    stripped, raw_args, kinds=kinds, server_name=server_name
+                )
+                or self._is_opaque_bare_title(stripped, raw_args, kinds=kinds)
             ):
                 return stripped
 
-        raw_tool = raw_args.get("tool")
-        if isinstance(raw_tool, str) and raw_tool.strip():
-            stripped_tool = raw_tool.strip()
-            if self._resolve_omnigent_mcp_alias(
-                stripped_tool, server_name=server_name
-            ) is not None or self._is_external_mcp_tool_name(stripped_tool):
-                return stripped_tool
         return None
 
     def _classify_acp_permission_call(
@@ -5128,7 +5161,7 @@ class AcpExecutor(Executor):
         req_kind = req_kind_raw if isinstance(req_kind_raw, str) and req_kind_raw else None
         obs_kind_raw = observed.get("kind") if isinstance(observed, dict) else None
         obs_kind = obs_kind_raw if isinstance(obs_kind_raw, str) and obs_kind_raw else None
-        kinds = {k for k in (req_kind, obs_kind) if k is not None}
+        kinds = frozenset(k for k in (req_kind, obs_kind) if k is not None)
         if req_kind in _ACP_MUTATING_KINDS or req_kind == "execute":
             kind: str | None = req_kind
         elif obs_kind in _ACP_MUTATING_KINDS or obs_kind == "execute":
@@ -5138,7 +5171,7 @@ class AcpExecutor(Executor):
 
         server_name = self._extract_mcp_server_name(tool_call, observed)
         candidate_name = self._extract_acp_tool_identity(
-            tool_call, observed, call_id, raw_args, server_name=server_name
+            tool_call, observed, call_id, raw_args, kinds=kinds, server_name=server_name
         )
 
         # 1. Omnigent MCP aliases evaluate under their canonical tool name with original args.
@@ -5149,6 +5182,12 @@ class AcpExecutor(Executor):
             return canonical_omnigent, raw_args, kind
 
         # 2. External MCP tools keep their identity before any local shell/file interpretation.
+        if server_name is not None and server_name not in self._mcp_server_names:
+            if candidate_name is None:
+                return f"mcp__{server_name}__unknown", raw_args, kind
+            if self._is_external_mcp_tool_name(candidate_name):
+                return candidate_name, raw_args, kind
+            return f"mcp__{server_name}__{candidate_name}", raw_args, kind
         if candidate_name is not None and self._is_external_mcp_tool_name(candidate_name):
             return candidate_name, raw_args, kind
 
