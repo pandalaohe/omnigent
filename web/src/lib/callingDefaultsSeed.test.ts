@@ -442,4 +442,127 @@ describe("calling-defaults model mapping seed", () => {
     expect(cleared.effort).toBe("xhigh");
     expect(cleared.speed).toBe("fast");
   });
+
+  it("keeps unmapped alias equivalents rejected on restored/carry picks when model_map is empty", async () => {
+    resolveCallingDefaultsMock.mockResolvedValue({
+      agent_id: "ag_codex",
+      harness: "codex",
+      model: "new/model",
+      effort: null,
+      speed: null,
+      permission: null,
+      sources: { agent: "calling_defaults", model: "calling_defaults", effort: "none" },
+      problems: [],
+      notes: [],
+    });
+    listCatalogsMock.mockResolvedValue([
+      {
+        host_id: "host-a",
+        harness: "codex",
+        fetched_at: 10,
+        error: null,
+        stale: false,
+        models: [{ id: "new/model", model: "new/model", displayName: "New Model" }],
+      },
+    ]);
+
+    const seeded = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: "host-a",
+      hostLabel: "Alpha",
+      current: { agentId: "ag_codex", model: "", effort: "" },
+      touched: { agent: false, model: false, effort: false },
+      carryEnabled: true,
+      carry: {
+        last_agent_id: "ag_codex",
+        agents: {
+          ag_codex: { harness: "codex", model: "old/model", effort: "", at: 100 },
+        },
+      },
+      agentControls: {
+        version: 1,
+        unreadable: false,
+        warnings: [],
+        document: { version: 1 },
+        tiers: {},
+        provider_aliases: { old: ["new", "old"] },
+        agents: {
+          codex: {
+            harness: "codex",
+            customized: false,
+            supports_composite: false,
+            composite_relabel_only: false,
+            known_modes: [],
+            entries: [],
+            model_map: {},
+          },
+        },
+      },
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+
+    expect(seeded.model).toBe("new/model");
+  });
+
+  it("keeps saved requested model A when server resolve returns B with an unverified or missing note (H3)", async () => {
+    resolveCallingDefaultsMock.mockResolvedValue({
+      agent_id: "ag_codex",
+      harness: "codex",
+      model: "mapped/b",
+      effort: null,
+      speed: null,
+      permission: null,
+      sources: { agent: "calling_defaults", model: "calling_defaults", effort: "none" },
+      problems: [
+        {
+          field: "model",
+          setting: "master",
+          message: 'Model "mapped/b" (from mapping saved/a → mapped/b) is not offered.',
+        },
+      ],
+      notes: [
+        {
+          setting: "master",
+          saved: "saved/a",
+          model: "mapped/b",
+          outcome: "unverified",
+          host: "host-a",
+        },
+      ],
+    });
+    listCatalogsMock.mockResolvedValue([]);
+
+    const seeded = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: null,
+      hostLabel: "Sandbox",
+      current: { agentId: "ag_codex", model: "", effort: "" },
+      touched: { agent: false, model: false, effort: false },
+      carryEnabled: false,
+      carry: null,
+      agentControls: {
+        version: 1,
+        unreadable: false,
+        warnings: [],
+        document: { version: 1 },
+        tiers: {},
+        agents: {
+          codex: {
+            harness: "codex",
+            customized: false,
+            supports_composite: false,
+            composite_relabel_only: false,
+            known_modes: [],
+            entries: [],
+            model_map: { "saved/a": "mapped/b" },
+          },
+        },
+      },
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+
+    expect(seeded.model).toBe("saved/a");
+  });
 });

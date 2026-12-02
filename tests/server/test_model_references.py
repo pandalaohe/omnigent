@@ -1981,3 +1981,108 @@ async def test_executor_model_default_and_hostless_multipart_reach_model_map(
         child_resp.json()["session_id"]
     )
     assert child_saved is not None and child_saved.model_override == "new/x"
+
+
+async def test_managed_session_choice_empty_map_keeps_base_host_candidate_and_alias_selection(
+    references_env, monkeypatch
+):
+    import time
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.session_choice import choose, parse_session_choice
+    from omnigent.server.session_choice_runtime import context_request
+    from tests.server.helpers import create_test_agent
+
+    env = references_env
+    env.prefs.patch_namespace(OWNER, "calling_defaults", None)
+    env.prefs.patch_namespace(OWNER, ALIASES_NAMESPACE, {"pairs": [["old", "new"]]})
+    env.catalogs.upsert(
+        HOST,
+        "codex",
+        [{"id": "host/default", "isDefault": True}, {"id": "new/x"}],
+        int(time.time()),
+    )
+    host = SimpleNamespace(
+        hello=SimpleNamespace(configured_harnesses={"codex": True}, capabilities=[])
+    )
+    monkeypatch.setattr(env.app.state.host_registry, "get", lambda _: host)
+    catalog = AsyncMock(
+        return_value={
+            "status": "ready",
+            "default_model": "sandbox/default",
+            "models": [
+                {"id": "sandbox/default", "isDefault": True},
+                {"id": "sandbox/only"},
+            ],
+        }
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sandbox_inference.resolve_sandbox_catalog", catalog
+    )
+    agent = await create_test_agent(
+        env.client,
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+    )
+    agent_id = agent["id"]
+    presets = [
+        {"id": name, "name": name, "links": [{"agent": agent_id, **model}]}
+        for name, model in (
+            ("sandbox_only", {"model": "sandbox/only"}),
+            ("default", {}),
+            ("alias", {"model": "old/x"}),
+            ("mapped", {"model": "saved/model"}),
+        )
+    ]
+    settings = parse_session_choice(
+        {
+            "schemaVersion": 2,
+            "enabled": True,
+            "strategy": "drain",
+            "workTypes": [{"id": "work", "label": "Work", "aliases": []}],
+            "defaultWorkType": "work",
+            "presets": presets,
+            "hosts": {
+                HOST: {
+                    "work": [
+                        [{"preset": preset["id"], "links": preset["links"], "weight": 1}]
+                        for preset in presets
+                    ]
+                }
+            },
+            "limits": {},
+            "limitRules": [],
+        }
+    )
+    for model_map in ({}, {"saved/model": "sandbox/only"}):
+        env.prefs.patch_namespace(
+            OWNER,
+            "agent_controls",
+            {"version": 1, "agents": {"codex": {"model": {"map": model_map}}}},
+        )
+        request = await context_request(
+            env.app, OWNER, HOST, settings, None, load_controls=True, managed=True
+        )
+        default = choose(
+            settings, "work", replace(request, pin="default"), {}, {}, {}, {}, {}, now=100.0
+        )
+        assert default.link is not None and default.link.model == "host/default"
+        alias = choose(
+            settings, "work", replace(request, pin="alias"), {}, {}, {}, {}, {}, now=100.0
+        )
+        assert alias.link is not None and alias.link.model == "new/x"
+        sandbox_only = choose(
+            settings, "work", replace(request, pin="sandbox_only"), {}, {}, {}, {}, {}, now=100.0
+        )
+        assert sandbox_only.link is not None and sandbox_only.link.model == "sandbox/only"
+        assert sandbox_only.notes[0]["outcome"] == "missing"
+        if model_map:
+            mapped = choose(
+                settings, "work", replace(request, pin="mapped"), {}, {}, {}, {}, {}, now=100.0
+            )
+            assert mapped.link is not None and mapped.link.model == "sandbox/only"
+            assert mapped.notes[0]["saved"] == "saved/model"
+            assert mapped.notes[0]["outcome"] == "mapped"
+        else:
+            catalog.assert_not_awaited()

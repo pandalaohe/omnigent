@@ -954,6 +954,20 @@ def _read(app: Any, owner: str, name: str, operation: Any, default: Any):
         return default
 
 
+def _has_model_mappings(controls_doc: Mapping[str, Any] | None) -> bool:
+    if not isinstance(controls_doc, Mapping):
+        return False
+    agents = controls_doc.get("agents")
+    if not isinstance(agents, Mapping):
+        return False
+    return any(
+        isinstance(row, Mapping)
+        and isinstance(row.get("model"), Mapping)
+        and bool(row["model"].get("map"))
+        for row in agents.values()
+    )
+
+
 async def context_request(
     app: Any,
     owner: str,
@@ -977,14 +991,14 @@ async def context_request(
 
     options["project_config"] = project_config
     options["load_controls"] = load_controls
-    options["managed"] = managed
     if settings.schema_version == 2:
         options["master"] = await load_master(owner, app.state.user_preferences_store)
 
     request = await asyncio.to_thread(
         _context_request, app, owner, host, settings, caller, **options
     )
-    if managed:
+    managed_models: dict[str, frozenset[str] | None] | None = None
+    if managed and load_controls and _has_model_mappings(request.controls):
         from omnigent.server.routes.sandbox_inference import (
             actual_harness,
             resolve_sandbox_catalog,
@@ -995,7 +1009,7 @@ async def context_request(
         override = options.get("catalog_harness_override")
         override_agent = options.get("catalog_override_agent")
         managed_user_id = user_id if user_id is not None else owner
-        managed_records: dict[str, dict[str, Any]] = {}
+        managed_models = {}
         catalog_by_key: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
         for agent_id, harness in request.harnesses.items():
             if agent_id in request.unavailable:
@@ -1037,27 +1051,18 @@ async def context_request(
                     auth=auth,
                 )
             cat = catalog_by_key[key]
-            if cat.get("status") == "ready":
-                managed_records[agent_id] = {
-                    "models": cat.get("models", []),
-                    "default_model": cat.get("default_model"),
-                    "error": None,
-                }
-            else:
-                managed_records[agent_id] = {
+            record = (
+                {"models": cat.get("models", []), "error": None}
+                if cat.get("status") == "ready"
+                else {
                     "models": [],
-                    "default_model": None,
                     "error": cat.get("error") or cat.get("status") or "unavailable",
                 }
-        return await asyncio.to_thread(
-            _context_request,
-            app,
-            owner,
-            host,
-            settings,
-            caller,
-            managed_records=managed_records,
-            **options,
+            )
+            managed_models[agent_id] = usable_catalog(record)
+        options["managed_models"] = managed_models
+        request = await asyncio.to_thread(
+            _context_request, app, owner, host, settings, caller, **options
         )
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
     registry = getattr(app.state, "host_registry", None)
@@ -1076,6 +1081,11 @@ async def context_request(
             or link.agent_id in request.unavailable
             or saved_model in request.models.get(link.agent_id, ())
             or link.model in request.models.get(link.agent_id, ())
+            or (
+                managed_models is not None
+                and link._model_resolution is not None
+                and link._model_resolution.target is not None
+            )
         ):
             continue
         probe = Conversation(
@@ -1134,8 +1144,7 @@ def _context_request(
     pin: str | None = None,
     preview: bool = False,
     load_controls: bool = False,
-    managed: bool = False,
-    managed_records: Mapping[str, Mapping[str, Any]] | None = None,
+    managed_models: Mapping[str, frozenset[str] | None] | None = None,
     exclude: tuple[str, ...] = (),
     differ_from: str | None = None,
     named_agent: str | None = None,
@@ -1225,27 +1234,18 @@ def _context_request(
         else harness
         for agent, harness in harnesses.items()
     }
-    if managed:
-        records_by_agent = managed_records or {}
-        models = {
-            agent: ids
-            for agent in catalog_harnesses
-            if (ids := usable_catalog(records_by_agent.get(agent))) is not None
-        }
-        catalog = {}
-    else:
-        catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
-        records = {row["harness"]: row for row in catalogs.list([host])} if catalogs else {}
-        catalog = {
-            harness: row["models"]
-            for harness, row in records.items()
-            if usable_catalog(row) is not None
-        }
-        models = {
-            agent: ids
-            for agent, harness in catalog_harnesses.items()
-            if (ids := usable_catalog(records.get(harness or ""))) is not None
-        }
+    catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
+    records = {row["harness"]: row for row in catalogs.list([host])} if catalogs else {}
+    catalog = {
+        harness: row["models"]
+        for harness, row in records.items()
+        if usable_catalog(row) is not None
+    }
+    models = {
+        agent: ids
+        for agent, harness in catalog_harnesses.items()
+        if (ids := usable_catalog(records.get(harness or ""))) is not None
+    }
     effective_models = {}
     if settings.schema_version == 2:
         from omnigent.calling_defaults import resolve_calling
@@ -1262,24 +1262,11 @@ def _context_request(
             probe = Conversation(
                 id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=agent
             )
-            if managed:
-                agent_record = (managed_records or {}).get(agent) or {}
-                defaults = (
-                    [agent_record["default_model"]]
-                    if agent_record.get("default_model")
-                    else [
-                        entry.get("id") or entry.get("model")
-                        for entry in agent_record.get("models", ())
-                        if entry.get("isDefault") is True
-                        and (entry.get("id") or entry.get("model"))
-                    ]
-                )
-            else:
-                defaults = [
-                    entry.get("id") or entry.get("model")
-                    for entry in catalog.get(catalog_harnesses[agent], ())
-                    if entry.get("isDefault") is True and (entry.get("id") or entry.get("model"))
-                ]
+            defaults = [
+                entry.get("id") or entry.get("model")
+                for entry in catalog.get(catalog_harnesses[agent], ())
+                if entry.get("isDefault") is True and (entry.get("id") or entry.get("model"))
+            ]
             agent_llm_default = _resolve_llm_model(probe, agent_store=agents, agent_cache=cache)
             if agent_llm_default is None and load_controls:
                 exec_candidate = _resolve_llm_model(
@@ -1353,6 +1340,7 @@ def _context_request(
         blocked=blocked_agents(project_config, block_host if use_block_host else host),
         harnesses=catalog_harnesses,
         controls=controls_doc,
+        managed_models=managed_models,
     )
     return replace(
         request, link_exclusions=external_link_exclusions(app, settings, request, time.time())

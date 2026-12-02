@@ -1228,6 +1228,7 @@ class ChoiceRequest:
     blocked: frozenset[str] = frozenset()
     harnesses: Mapping[str, str | None] = field(default_factory=dict)
     controls: Mapping[str, Any] | None = None
+    managed_models: Mapping[str, frozenset[str] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -1545,6 +1546,25 @@ def needs_route_model(
     )
 
 
+def _catalog_for_model_lookup(
+    agent_id: str,
+    harness: str | None,
+    saved: str,
+    request: ChoiceRequest,
+) -> frozenset[str] | None:
+    if request.managed_models is not None and harness and request.controls is not None:
+        from omnigent.agent_controls import effective_controls
+
+        if (
+            effective_controls(
+                harness, request.controls, provider_groups=request.provider_groups
+            ).map_model(saved)
+            != saved
+        ):
+            return request.managed_models.get(agent_id)
+    return request.models.get(agent_id)
+
+
 def resolved_link(settings: SessionChoice, link: Link, request: ChoiceRequest) -> Link:
     if needs_route_model(
         settings, link, request.products.get(link.agent_id), request.provider_groups
@@ -1553,8 +1573,8 @@ def resolved_link(settings: SessionChoice, link: Link, request: ChoiceRequest) -
     if link.model is not None:
         from omnigent.server.model_resolution import resolve_catalog_model
 
-        catalog = request.models.get(link.agent_id)
         harness = request.harnesses.get(link.agent_id) or request.products.get(link.agent_id)
+        catalog = _catalog_for_model_lookup(link.agent_id, harness, link.model, request)
         result = resolve_catalog_model(
             link.model,
             catalog,
@@ -1594,9 +1614,10 @@ def _resolve_required_model(link: Link, required_model: str, request: ChoiceRequ
 
     product = request.products.get(link.agent_id, link.agent_id)
     harness = request.harnesses.get(link.agent_id) or product
+    catalog = _catalog_for_model_lookup(link.agent_id, harness, required_model, request)
     return resolve_catalog_model(
         required_model,
-        request.models.get(link.agent_id),
+        catalog,
         request.provider_groups,
         harness,
         allow_substitution=False,

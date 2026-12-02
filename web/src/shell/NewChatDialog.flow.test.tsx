@@ -5006,6 +5006,167 @@ describe("NewChatLandingScreen create flow", () => {
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string).agent_id).toBe("ag_hello");
   });
+
+  it("drops unmapped alias-equivalent remembered picks when model_map is empty", async () => {
+    const { useAgentControls } = await import("@/lib/agentControlsApi");
+    vi.mocked(useAgentControls).mockReturnValue({
+      data: {
+        version: 1,
+        unreadable: false,
+        warnings: [],
+        document: { version: 1 },
+        tiers: {},
+        provider_aliases: { old: ["new", "old"] },
+        agents: {
+          "codex-native": {
+            harness: "codex-native",
+            customized: false,
+            supports_composite: false,
+            composite_relabel_only: false,
+            known_modes: [],
+            entries: [],
+            model_map: {},
+          },
+        },
+      },
+      isLoading: false,
+      isError: false,
+    } as unknown as ReturnType<typeof useAgentControls>);
+    setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [{ id: "new/gpt-b", displayName: "New GPT B", isDefault: true }],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useHostModelOptions>);
+    localStorage.setItem(
+      "omnigent:last-mode-by-harness",
+      JSON.stringify({ "codex-native": { model: "old/gpt-b" } }),
+    );
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_empty_map" }),
+    } as Response);
+
+    try {
+      renderLanding();
+      await waitForWorkspaceSeed();
+      typeMessage("empty map unmapped alias");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+      const body = JSON.parse(
+        (vi.mocked(authenticatedFetch).mock.calls[0][1] as RequestInit).body as string,
+      );
+      expect(body.model_override).toBeUndefined();
+    } finally {
+      vi.mocked(useAgentControls).mockReturnValue({
+        data: undefined,
+        isLoading: false,
+        isError: false,
+      } as unknown as ReturnType<typeof useAgentControls>);
+    }
+  });
+
+  it.each(["unconfigured", "ready"] as const)(
+    "blocks sandbox submit with the hostless mapped default when the catalog is %s (H3)",
+    async (status) => {
+      const { useAgentControls } = await import("@/lib/agentControlsApi");
+      const { useSandboxModelOptions } = await import("@/hooks/useSandboxModelOptions");
+      vi.mocked(useAgentControls).mockReturnValue({
+        data: {
+          version: 1,
+          unreadable: false,
+          warnings: [],
+          document: { version: 1 },
+          tiers: {},
+          agents: {
+            "codex-native": {
+              harness: "codex-native",
+              customized: false,
+              supports_composite: false,
+              composite_relabel_only: false,
+              known_modes: [],
+              entries: [],
+              model_map: { "gateway/main": "gateway/missing" },
+            },
+          },
+        },
+        isLoading: false,
+        isError: false,
+      } as unknown as ReturnType<typeof useAgentControls>);
+      vi.mocked(useSandboxModelOptions).mockReturnValue({
+        data: {
+          configured: status === "ready",
+          status,
+          models: status === "ready" ? [{ id: "gateway/other", isDefault: true }] : [],
+          configuration_revision: null,
+          provider_label: null,
+          default_model: status === "ready" ? "gateway/other" : null,
+        },
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof useSandboxModelOptions>);
+      vi.mocked(resolveCallingDefaults).mockImplementation(async ({ hostId } = {}) => ({
+        agent_id: "ag_codex",
+        harness: "codex-native",
+        model: hostId === null ? "gateway/missing" : null,
+        effort: null,
+        permission: "approve-for-me",
+        sources: { agent: "master", model: "master" },
+        problems: [],
+        notes:
+          hostId === null
+            ? [
+                {
+                  setting: "master",
+                  saved: "gateway/main",
+                  model: "gateway/missing",
+                  outcome: "unverified",
+                  host: "",
+                },
+              ]
+            : [],
+      }));
+      setAgents([agent({ id: "ag_codex", name: "codex-native-ui", display_name: "Codex" })]);
+
+      try {
+        renderLanding([], {
+          managed_sandboxes_enabled: true,
+          sandbox_provider: "test-sandbox",
+          sandbox_provider_capabilities: { "test-sandbox": { inference_models: true } },
+        });
+        fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+        fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+        expect(
+          await screen.findByText(
+            /from mapping gateway\/main → gateway\/missing.*sandbox provider/,
+          ),
+        ).toBeInTheDocument();
+        expect(resolveCallingDefaults).toHaveBeenCalledWith(
+          expect.objectContaining({ hostId: null }),
+        );
+        typeMessage("try sandbox submit");
+        expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+        expect(authenticatedFetch).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(useSandboxModelOptions).mockReturnValue({
+          data: {
+            configured: false,
+            status: "unconfigured",
+            models: [],
+            configuration_revision: null,
+            provider_label: null,
+            default_model: null,
+          },
+          isLoading: false,
+          error: null,
+        } as unknown as ReturnType<typeof useSandboxModelOptions>);
+        vi.mocked(useAgentControls).mockReturnValue({
+          data: undefined,
+          isLoading: false,
+          isError: false,
+        } as unknown as ReturnType<typeof useAgentControls>);
+      }
+    },
+  );
 });
 
 describe("sanitizeInitialPrompt", () => {

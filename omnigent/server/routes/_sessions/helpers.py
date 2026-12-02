@@ -14480,6 +14480,24 @@ def _reject_reserved_cost_control_label_seed(labels: dict[str, str]) -> None:
         )
 
 
+def _reject_model_resolution_label_seed(labels: dict[str, str] | None) -> None:
+    """Reject client-supplied ``omnigent.model_resolution*`` labels."""
+    if not labels:
+        return
+    from omnigent.server.model_resolution import RESOLUTION_LABEL
+    from omnigent.stores.conversation_store import _may_collate_to
+
+    if any(
+        _may_collate_to(key, RESOLUTION_LABEL, prefix=False)
+        or _may_collate_to(key, f"{RESOLUTION_LABEL}.", prefix=True)
+        for key in labels
+    ):
+        raise OmnigentError(
+            f"label {RESOLUTION_LABEL!r} is server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None,
     *,
@@ -14507,7 +14525,7 @@ def _reject_server_reserved_label_seed(
         ACP_SESSION_MODE_SELECTION_LABEL_KEY,
         AUTO_TITLE_DISABLED_LABEL_KEY,
     )
-    from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL, RESOLUTION_LABEL
+    from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
     from omnigent.server.startup_inputs import STARTUP_WITHDRAWN_MOVE_PREFIX
     from omnigent.stores.conversation_store import (
         HISTORY_CLEAR_AFTER_LABEL_KEY,
@@ -14532,15 +14550,8 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    if not allow_model_resolution and any(
-        _may_collate_to(key, RESOLUTION_LABEL, prefix=False)
-        or _may_collate_to(key, f"{RESOLUTION_LABEL}.", prefix=True)
-        for key in labels
-    ):
-        raise OmnigentError(
-            f"label {RESOLUTION_LABEL!r} is server-internal and cannot be set by clients",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    if not allow_model_resolution:
+        _reject_model_resolution_label_seed(labels)
 
     if any(
         _may_collate_to(key, reserved, prefix=False)
@@ -17413,6 +17424,7 @@ __all__ = [
     "_record_usage_hours",
     "_recorded_token_total",
     "_registered_runner_id",
+    "_reject_model_resolution_label_seed",
     "_reject_reserved_cost_control_label_seed",
     "_reject_server_reserved_label_seed",
     "_relay_persist",

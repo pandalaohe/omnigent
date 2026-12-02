@@ -286,6 +286,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_session_superseded,
     _publish_speed_tier,
     _publish_terminal_pending,
+    _reject_model_resolution_label_seed,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _remove_session_worktree_best_effort,
@@ -4294,7 +4295,7 @@ def register_core_routes(
             parsed_metadata = parsed_metadata.model_copy(
                 update={"labels": {**parsed_metadata.labels, SPEED_TIER_LABEL_KEY: spec_speed}}
             )
-        _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        _reject_model_resolution_label_seed(parsed_metadata.labels)
         project_resolution = await resolve_project_session_create(
             body=parsed_metadata,
             user_id=user_id,

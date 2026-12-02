@@ -119,7 +119,13 @@ function requestedCallingModel(resolution: CallingDefaultsResolution): string | 
   const resolved = resolution.model;
   if (resolved === null) return null;
   for (const note of [...(resolution.notes ?? [])].reverse()) {
-    if (note.outcome === "mapped" && note.model === resolved && note.saved) return note.saved;
+    if (
+      (note.outcome === "mapped" || note.outcome === "unverified" || note.outcome === "missing") &&
+      note.model === resolved &&
+      note.saved
+    ) {
+      return note.saved;
+    }
   }
   return resolved;
 }
@@ -249,8 +255,7 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
         candidate,
       );
     }
-    const resolved = effectiveModelFor(candidate) ?? candidate;
-    return isModelOffered(catalog, candidate) || isModelOffered(catalog, resolved);
+    return isModelOffered(catalog, candidate);
   };
 
   let model: string | null;

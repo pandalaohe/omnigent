@@ -272,6 +272,9 @@ export function isCatalogModelAvailable(
 ): boolean {
   if (!model) return false;
   const target = mappedModelForHarness(snapshot, harness, model) ?? model;
+  if (target === model) {
+    return rows.some((row) => row.id === model);
+  }
   return findCatalogRow(rows, target, snapshot?.provider_aliases) !== undefined;
 }
 

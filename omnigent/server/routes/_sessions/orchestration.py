@@ -429,6 +429,7 @@ from omnigent.server.routes._sessions.helpers import (
     _record_native_hours,
     _record_usage_hours,
     _recorded_token_total,
+    _reject_model_resolution_label_seed,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _relay_persist,
@@ -17834,9 +17835,9 @@ async def _create_session_from_existing_agent_impl(
         and body.sub_agent_name is None
         and "agent_id" not in request_fields_set
     )
-    # Validate client-supplied reserved labels before project/model resolution
-    # writes server-owned notes (e.g. omnigent.model_resolution).
-    _reject_server_reserved_label_seed(body.labels, at_creation=True)
+    # Validate client-supplied model_resolution labels before project/model
+    # resolution writes server-owned notes; general reserved labels run after strip.
+    _reject_model_resolution_label_seed(body.labels)
     calling_warnings: list[str] = []
     project_resolution = await resolve_project_session_create(
         body=body,

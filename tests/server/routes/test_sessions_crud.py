@@ -1756,6 +1756,29 @@ async def test_create_and_patch_reject_worktree_fence_aliases(
         assert current is not None and key not in current.labels
 
 
+async def test_multipart_create_strips_copied_permission_authority_labels(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    from omnigent.server.permission_tiers import PERMISSION_LABEL_KEYS
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    store = SqlAlchemyConversationStore(db_uri)
+    bundle = build_agent_bundle(name="multipart-perm-label-agent")
+    for key in (*PERMISSION_LABEL_KEYS, "OMNIGENT.PI.PERMISSION_TIER"):
+        created = await post_session_bundle(
+            client.post,
+            "/v1/sessions",
+            bundle,
+            metadata={"labels": {key: "full"}},
+        )
+        assert created.status_code == 201, created.text
+        saved = store.get_conversation(created.json()["session_id"])
+        assert saved is not None
+        assert not any(k.lower() == key.lower() for k in saved.labels)
+
+
 @pytest.mark.parametrize(
     "key",
     [
