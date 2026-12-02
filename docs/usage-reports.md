@@ -233,15 +233,21 @@ nonnegative, strictly increasing, with at most 256 bounds. Histogram sums are
 not required. Use `gen_ai.response.model` (fallback `gen_ai.request.model`),
 `omnigent.usage.account` as for activity, and optional point attribute
 `omnigent.usage.coverage` (`complete` or `partial`). `Metric.description`
-(up to 256 characters) states the producer's sample filter.
+(up to 256 characters) states the producer's sample filter. Resource attribute
+`host.name` identifies the producer (up to 128 characters), falling back to
+`service.name`; points without either use the legacy empty producer.
 
 Speed is accepted from any resource, including managed resources and services
 whose activity counters are excluded. It creates no activity account or writer
-claim. Replay replaces the same account/model/metric/interval, independently of
-the activity receiver's two-hour deduplication. A complete row holds a partial
-replay or lower count; the OTLP partial-success message warns with no added
-rejection count. An intentional correction sets the boolean point attribute
-`omnigent.usage.correction` to true. Invalid points increase the rejection count.
+claim. Replay replaces the same account/model/producer/metric/interval,
+independently of the activity receiver's two-hour deduplication. Producers on
+the same account, model and interval store separately and merge when read.
+The first accepted named replay of a pre-producer row adopts that legacy row
+instead of adding a duplicate, so its later correction keeps working.
+A complete row holds a partial replay or lower count for that producer; the
+OTLP partial-success message warns with no added rejection count. An intentional
+correction sets the boolean point attribute `omnigent.usage.correction` to true.
+Invalid points increase the rejection count.
 
 Read `GET /v1/me/usage/speed?range=h24&tz=UTC` with optional `account`, `model`
 and `by=model|account` (default `model`, combining accounts). Range and custom
@@ -252,7 +258,8 @@ and `by=model|account` (default `model`, combining accounts). Range and custom
 `explicit_bounds`, `bucket_counts` and `count`; identical bounds are summed.
 The earliest interval chooses each metric's bounds; incompatible intervals are
 excluded with reason `bounds-changed`. Requests stay null if any included
-interval lacks them. Quantiles and tokens/second conversion belong to consumers.
+interval or one of its producers lacks them. Quantiles and tokens/second
+conversion belong to consumers.
 Read and write require usage scope and use the authenticated owner and current
 workspace. Account/user removal and daily retention also clear speed evidence.
 

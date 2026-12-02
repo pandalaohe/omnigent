@@ -1,5 +1,6 @@
 """The additive speed migration round trips without losing source evidence."""
 
+import pytest
 import sqlalchemy as sa
 from alembic.config import Config
 from alembic.script import ScriptDirectory
@@ -22,7 +23,16 @@ def test_speed_migration_roundtrip(db_uri):
         _alembic_command(db_uri, migration_engine, "upgrade", "head")
         assert sa.inspect(engine).get_pk_constraint("usage_speed_points")[
             "constrained_columns"
-        ] == ["workspace_id", "owner_id", "account_id", "model", "metric", "start_utc", "end_utc"]
+        ] == [
+            "workspace_id",
+            "owner_id",
+            "account_id",
+            "model",
+            "producer",
+            "metric",
+            "start_utc",
+            "end_utc",
+        ]
         config = Config()
         config.set_main_option("script_location", "omnigent/db/migrations")
         script = ScriptDirectory.from_config(config)
@@ -31,5 +41,50 @@ def test_speed_migration_roundtrip(db_uri):
         lineage = {revision.revision for revision in script.iterate_revisions(heads[0], "base")}
         assert "a67c20261112" in lineage
         assert script.get_revision("a67c20261112").down_revision == "a65c20261112"
+        assert script.get_revision("a80c20261202").down_revision == "a79c20261130"
+
+        _alembic_command(db_uri, migration_engine, "downgrade", "a67c20261112")
+        legacy = sa.Table("usage_speed_points", sa.MetaData(), autoload_with=engine)
+        with engine.begin() as connection:
+            connection.execute(
+                legacy.insert().values(
+                    workspace_id=0,
+                    owner_id="owner@example.test",
+                    account_id="a",
+                    model="model-a",
+                    metric="ttft",
+                    start_utc=1,
+                    end_utc=3601,
+                    unit="s",
+                    bounds=[0.1],
+                    bucket_counts=[1, 0],
+                    count=1,
+                    coverage="complete",
+                    description="legacy",
+                    updated_at=1,
+                )
+            )
+        _alembic_command(db_uri, migration_engine, "upgrade", "a80c20261202")
+        migrated = sa.Table("usage_speed_points", sa.MetaData(), autoload_with=engine)
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(migrated.c.producer)).scalar_one() == ""
+
+        with engine.begin() as connection:
+            values = dict(connection.execute(sa.select(migrated)).mappings().one())
+            for producer in ("host-a", "host-b"):
+                connection.execute(migrated.insert().values(**(values | {"producer": producer})))
+        with pytest.raises(RuntimeError, match="multiple producers"):
+            _alembic_command(db_uri, migration_engine, "downgrade", "a79c20261130")
+        assert (
+            sa.inspect(engine).get_pk_constraint("usage_speed_points")["constrained_columns"][4]
+            == "producer"
+        )
+        version = sa.Table("alembic_version", sa.MetaData(), autoload_with=engine)
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(version)).scalar_one() == "a80c20261202"
+            assert (
+                connection.execute(sa.select(sa.func.count()).select_from(migrated)).scalar_one()
+                == 3
+            )
     finally:
         _alembic_command(db_uri, migration_engine, "upgrade", "head")

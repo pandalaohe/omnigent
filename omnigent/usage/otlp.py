@@ -326,9 +326,18 @@ def _normalize_speed(message: ExportMetricsServiceRequest, result: NormalizedExp
                     )
                     coverage = attributes.get("omnigent.usage.coverage")
                     correction = attributes.get("omnigent.usage.correction", False)
+                    host = attrs.get("host.name")
+                    service = attrs.get("service.name")
+                    if (host is not None and not isinstance(host, str)) or (
+                        service is not None and not isinstance(service, str)
+                    ):
+                        raise ValueError("Invalid speed dimensions")
+                    producer = host or service or ""
                     if (
                         not isinstance(model, str)
                         or len(model) > 128
+                        or len(producer) > 128
+                        or "\x00" in producer
                         or coverage not in {None, "complete", "partial"}
                         or type(correction) is not bool
                         or len(metric.description) > 256
@@ -375,6 +384,7 @@ def _normalize_speed(message: ExportMetricsServiceRequest, result: NormalizedExp
                             coverage,
                             metric.description or None,
                             correction,
+                            producer=producer,
                         )
                     )
                 except ValueError as exc:

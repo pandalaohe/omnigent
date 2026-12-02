@@ -37,6 +37,7 @@ def payload():
                 "resource": {
                     "attributes": [
                         attribute("service.name", "litellm"),
+                        attribute("host.name", "host-a"),
                         attribute("launch_mode", "omni"),
                         attribute("omnigent.usage.account", "a"),
                     ]
@@ -139,8 +140,59 @@ async def test_speed_intake_replay_warning_correction_and_read(request, db_uri, 
     assert not any(key.startswith("usage.account.") for key in usage.snapshot_store.read(OWNER))
 
 
+async def test_speed_intake_merges_producers(request, db_uri):
+    _, usage, _ = request.getfixturevalue("receiver")
+    store = UsageEvidenceStore(db_uri)
+    evidence = UsageEvidenceService(store)
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(
+            usage, auth_provider=None, host_store=None, evidence_service=evidence
+        ),
+        prefix="/v1",
+    )
+    body = payload()
+    other = deepcopy(body)
+    attributes = other["resourceMetrics"][0]["resource"]["attributes"]
+    next(item for item in attributes if item["key"] == "host.name")["value"] = {
+        "stringValue": "host-b"
+    }
+    other_point = histogram(other)["dataPoints"][0]
+    other_point.update(count="5", bucketCounts=[2, 3, 0])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for current in (body, other, other):
+            response = await client.post(
+                "/v1/me/usage/otlp/v1/metrics",
+                content=encode(current, "metrics", "application/json"),
+                headers={"Content-Type": "application/json"},
+            )
+            assert response.status_code == 200
+        [row] = (await client.get("/v1/me/usage/speed?range=h24")).json()["rows"]
+    end = now_epoch() // 3600 * 3600
+    stored = store.read_speed(OWNER, end - 3600, end)
+    assert len(stored) == 2
+    assert {row["producer"] for row in stored} == {"host-a", "host-b"}
+    assert row["ttft"]["count"] == 8
+    assert row["ttft"]["bucket_counts"] == [3, 5, 0]
+    assert row["hours"] == 1
+
+
 @pytest.mark.parametrize(
-    "change", ["count", "bounds", "nonfinite", "cumulative", "unit", "interval", "description"]
+    "change",
+    [
+        "count",
+        "bounds",
+        "nonfinite",
+        "cumulative",
+        "unit",
+        "interval",
+        "description",
+        "producer",
+        "producer-type",
+        "producer-nul",
+    ],
 )
 def test_malformed_speed_is_rejected_without_activity(change):
     body = payload()
@@ -158,8 +210,21 @@ def test_malformed_speed_is_rejected_without_activity(change):
         metric["unit"] = "ms"
     elif change == "interval":
         point["startTimeUnixNano"] = point["timeUnixNano"]
-    else:
+    elif change == "description":
         metric["description"] = "x" * 257
+    elif change == "producer":
+        body["resourceMetrics"][0]["resource"]["attributes"].append(
+            attribute("host.name", "x" * 129)
+        )
+    else:
+        host = next(
+            item
+            for item in body["resourceMetrics"][0]["resource"]["attributes"]
+            if item["key"] == "host.name"
+        )
+        host["value"] = (
+            {"intValue": 0} if change == "producer-type" else {"stringValue": "host\x00a"}
+        )
     result = normalize_export(ParseDict(body, ExportMetricsServiceRequest()), set(), set())
     assert result.rejected == 1
     assert not result.speed and not result.deltas and not result.rejected_accounts
@@ -192,4 +257,16 @@ def test_tpot_and_requests_need_no_histogram_sum():
     result = normalize_export(ParseDict(body, ExportMetricsServiceRequest()), set(), set())
     assert [p.metric for p in result.speed] == ["ttft", "tpot", "requests"]
     assert result.speed[-1].count == 5
+    assert {p.producer for p in result.speed} == {"host-a"}
     assert not result.deltas and result.rejected == 0
+
+
+def test_speed_producer_falls_back_to_service_then_legacy_default():
+    body = payload()
+    attributes = body["resourceMetrics"][0]["resource"]["attributes"]
+    attributes[:] = [item for item in attributes if item["key"] != "host.name"]
+    result = normalize_export(ParseDict(body, ExportMetricsServiceRequest()), set(), set())
+    assert [p.producer for p in result.speed] == ["litellm"]
+    attributes[:] = [item for item in attributes if item["key"] != "service.name"]
+    result = normalize_export(ParseDict(body, ExportMetricsServiceRequest()), set(), set())
+    assert [p.producer for p in result.speed] == [""]

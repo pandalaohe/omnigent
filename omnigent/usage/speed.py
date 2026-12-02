@@ -21,6 +21,7 @@ class SpeedPoint:
     coverage: str | None = None
     description: str | None = None
     correction: bool = False
+    producer: str = ""
 
     def values(self) -> dict[str, Any]:
         result = asdict(self)
@@ -46,7 +47,10 @@ def aggregate_speed(points: list[dict[str, Any]], by: str) -> list[dict[str, Any
             intervals.items(), key=lambda item: (item[0][1], item[0][2], item[0][0])
         ):
             histograms = [p for p in interval if p["metric"] != "requests"]
-            if any(
+            schemas: dict[str, set[tuple[float, ...]]] = defaultdict(set)
+            for point in histograms:
+                schemas[point["metric"]].add(tuple(point["bounds"]))
+            if any(len(bounds) > 1 for bounds in schemas.values()) or any(
                 merged[p["metric"]] is not None
                 and merged[p["metric"]]["explicit_bounds"] != p["bounds"]
                 for p in histograms
@@ -73,10 +77,14 @@ def aggregate_speed(points: list[dict[str, Any]], by: str) -> list[dict[str, Any
                         a + b
                         for a, b in zip(hist["bucket_counts"], point["bucket_counts"], strict=True)
                     ]
-        requests = [
-            next((p["count"] for p in interval if p["metric"] == "requests"), None)
-            for interval in included
-        ]
+        requests = []
+        for interval in included:
+            request_points = [p for p in interval if p["metric"] == "requests"]
+            producers = {p.get("producer", "") for p in interval}
+            request_producers = {p.get("producer", "") for p in request_points}
+            requests.append(
+                sum(p["count"] for p in request_points) if request_producers == producers else None
+            )
         complete = sum(all(p["coverage"] == "complete" for p in interval) for interval in included)
         partial = sum(any(p["coverage"] == "partial" for p in interval) for interval in included)
         rows.append(

@@ -208,9 +208,14 @@ class UsageEvidenceStore:
                     owner_id=owner,
                     updated_at=now_epoch(),
                 )
-                existing = session.get(
-                    table, tuple(values[column.name] for column in table.__table__.primary_key)
-                )
+                key = tuple(values[column.name] for column in table.__table__.primary_key)
+                existing = session.get(table, key)
+                if existing is None and row.producer:
+                    legacy_key = tuple(
+                        "" if column.name == "producer" else values[column.name]
+                        for column in table.__table__.primary_key
+                    )
+                    existing = session.get(table, legacy_key)
                 if (
                     existing is not None
                     and existing.coverage == "complete"
@@ -219,6 +224,10 @@ class UsageEvidenceStore:
                 ):
                     held += 1
                     continue
+                if existing is not None and not existing.producer and row.producer:
+                    # The first accepted named replay adopts its pre-producer row.
+                    session.delete(existing)
+                    session.flush()
                 self._write(session, table, values)
                 session.expire_all()
             return held
