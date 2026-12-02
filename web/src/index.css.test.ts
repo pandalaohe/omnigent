@@ -1474,9 +1474,21 @@ describe("index.css phone transcript under a pinned plan", () => {
 
   it("keeps the header fade for a transcript with nothing pinned above it", () => {
     const unpinned = mobileVariant('.session-chat-transcript > [role="log"]');
-    expect(unpinned).toMatch(/--chat-header-fade-end: calc\(var\(--omnigent-safe-top\) \+/);
-    expect(unpinned).toMatch(
-      /transparent calc\(var\(--omnigent-safe-top\) \+ \d+px\), black var\(--chat-header-fade-end\)/,
+    const start = unpinned?.match(
+      /transparent calc\(var\(--omnigent-safe-top\) ([+-] \d*\.?\d+)px\), black var\(--chat-header-fade-end\)/,
+    )?.[1];
+    const end = unpinned?.match(
+      /--chat-header-fade-end: calc\(var\(--omnigent-safe-top\)(?<header> \+ var\(--omnigent-header-height\))? (?<offset>[+-] \d*\.?\d+)px\);/,
+    )?.groups;
+    expect(start, "missing transparent stop relative to the safe area").toBeDefined();
+    expect(end, "missing opaque stop relative to the safe area").toBeDefined();
+
+    // Both stops share the safe-area offset. Use the mobile header height if the end depends on it.
+    const headerHeight = end?.header
+      ? Number(mobileVariant(":root")?.match(/--omnigent-header-height: (\d*\.?\d+)px;/)?.[1])
+      : 0;
+    expect(headerHeight + Number(end?.offset?.replace(" ", ""))).toBeGreaterThan(
+      Number(start?.replace(" ", "")),
     );
   });
 
