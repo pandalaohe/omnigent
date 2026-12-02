@@ -597,10 +597,14 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
     mnt_replace = mnt_dir / "replace_sub"
     mnt_tamper = mnt_dir / "tamper_sub"
     mnt_late = mnt_dir / "late_sub"
+    mnt_walk = mnt_dir / "walk_sub"
+    mnt_race = mnt_dir / "race_sub"
     mnt_sub.mkdir(parents=True)
     mnt_replace.mkdir(parents=True)
     mnt_tamper.mkdir(parents=True)
     mnt_late.mkdir(parents=True)
+    mnt_walk.mkdir(parents=True)
+    mnt_race.mkdir(parents=True)
     mnt_src = root / "src_tree"
     mnt_src.mkdir()
     (mnt_src / "file.txt").write_text("hello-mnt", encoding="utf-8")
@@ -611,6 +615,8 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
         os.stat(mnt_replace).st_ino,
         os.stat(mnt_tamper).st_ino,
         mnt_late_ino,
+        os.stat(mnt_walk).st_ino,
+        os.stat(mnt_race).st_ino,
     }
     orig_fstat = shared_folders_mod.os.fstat
 
@@ -690,9 +696,62 @@ def test_upload_overwrite_rejects_escaping_symlink_and_vanishing_dest_created(
 
     monkeypatch.setattr(shared_folders_mod, "_lstat_at", _move_anchor_after_lstat)
     service.abort_upload(late_up)
+    monkeypatch.undo()
     assert retire_lstat_moved
     assert (moved_late / ".omnigent-tmp-staging").is_dir()
     assert late_stg_id in service._staging_ids()
+
+    # Walk-window swap: replacing staging entry during ancestry walk is caught before rmdir.
+    monkeypatch.setattr(shared_folders_mod.os, "fstat", _submount_fstat)
+    walk_up = service.prepare_upload_target(fid, "nested_mnt/walk_sub", "w.txt")
+    walk_stg_id = walk_up.staging_dir_id
+    assert walk_stg_id is not None and walk_stg_id in service._staging_ids()
+    walk_stg = mnt_walk / ".omnigent-tmp-staging"
+    walk_swapped = root / "walk_swapped"
+    orig_verify_walk = shared_folders_mod._verify_dir_beneath_root
+    swapped_in_walk = False
+
+    def _swap_during_walk(dir_fd: int, root_id: tuple[int, int]) -> None:
+        nonlocal swapped_in_walk
+        orig_verify_walk(dir_fd, root_id)
+        if orig_fstat(dir_fd).st_ino == walk_stg_id[1] and walk_stg.exists():
+            swapped_in_walk = True
+            walk_stg.rename(walk_swapped)
+            walk_stg.mkdir()
+
+    monkeypatch.setattr(shared_folders_mod, "_verify_dir_beneath_root", _swap_during_walk)
+    service.abort_upload(walk_up)
+    monkeypatch.undo()
+    assert swapped_in_walk
+    assert walk_stg.is_dir()
+    assert walk_swapped.is_dir()
+    assert walk_stg_id in service._staging_ids()
+
+    # Microsecond swap inside rmdir: decoy removed, original staging still linked -> keep ID.
+    monkeypatch.setattr(shared_folders_mod.os, "fstat", _submount_fstat)
+    race_up = service.prepare_upload_target(fid, "nested_mnt/race_sub", "r.txt")
+    race_stg_id = race_up.staging_dir_id
+    assert race_stg_id is not None and race_stg_id in service._staging_ids()
+    race_stg = mnt_race / ".omnigent-tmp-staging"
+    race_escaped = root / "race_escaped"
+    orig_rmdir = shared_folders_mod.os.rmdir
+    swapped_before_rmdir = False
+
+    def _swap_right_at_rmdir(path: Any, *, dir_fd: int | None = None) -> None:
+        nonlocal swapped_before_rmdir
+        if path == ".omnigent-tmp-staging" and race_stg.exists():
+            swapped_before_rmdir = True
+            race_stg.rename(race_escaped)
+            race_stg.mkdir()
+        orig_rmdir(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(shared_folders_mod.os, "rmdir", _swap_right_at_rmdir)
+    service.abort_upload(race_up)
+    monkeypatch.undo()
+    assert swapped_before_rmdir
+    assert not race_stg.exists()
+    assert race_escaped.is_dir()
+    assert race_stg_id in service._staging_ids()
 
 
 def test_bind_mount_same_dev_distinct_mnt_id_stages_locally_and_mkdir_races_staging(
@@ -747,6 +806,33 @@ def test_bind_mount_same_dev_distinct_mnt_id_stages_locally_and_mkdir_races_stag
     assert mk_exc.value.code == ErrorCode.INVALID_INPUT
     assert all(p.name != "b" for p, _, _ in chown_calls)
     (root / "a" / "b").rename(root_staging)
+
+    # mkdir(parents=True): failure in os.fstat after opening child closes the child fd.
+    orig_open_dir_fd = shared_folders_mod._open_dir_fd
+    orig_mkdir_fstat = shared_folders_mod.os.fstat
+    opened_child_fds: list[int] = []
+
+    def _tracked_open_dir(
+        path_or_name: Any, *, dir_fd: int | None = None, follow_symlinks: bool = False
+    ) -> int:
+        fd = orig_open_dir_fd(path_or_name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if path_or_name == "z":
+            opened_child_fds.append(fd)
+        return fd
+
+    def _fail_child_fstat(fd: int) -> os.stat_result:
+        if fd in opened_child_fds:
+            raise OSError(5, "injected fstat error")
+        return orig_mkdir_fstat(fd)
+
+    monkeypatch.setattr(shared_folders_mod, "_open_dir_fd", _tracked_open_dir)
+    monkeypatch.setattr(shared_folders_mod.os, "fstat", _fail_child_fstat)
+    with pytest.raises(OSError):
+        service.mkdir(fid, "x/z/w", parents=True)
+    monkeypatch.undo()
+    assert len(opened_child_fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened_child_fds[0])
 
 
 def test_cross_instance_settings_cas_uses_shared_lock(
