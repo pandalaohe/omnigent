@@ -4342,24 +4342,30 @@ _SAFE_INLINE_PYTHON_MODULES = frozenset(
         "collections",
         "csv",
         "datetime",
-        "functools",
         "hashlib",
-        "html",
         "itertools",
         "json",
         "math",
-        "operator",
-        "pprint",
         "re",
         "statistics",
         "string",
         "sys",
         "textwrap",
+    }
+)
+_PIPE_DOWNSTREAM_WRAPPERS = frozenset(
+    {
         "time",
-        "tomllib",
-        "typing",
-        "urllib.parse",
-        "xml.etree.ElementTree",
+        "env",
+        "nice",
+        "nohup",
+        "stdbuf",
+        "timeout",
+        "xargs",
+        "command",
+        "exec",
+        "builtin",
+        "&",
     }
 )
 _BLOCKED_INLINE_PYTHON_NAMES = frozenset(
@@ -4533,6 +4539,8 @@ def _raw_token_is_complete_quoted(raw: str) -> bool:
     quote = raw[0]
     if quote == "'":
         return "'" not in raw[1:-1]
+    if "$(" in raw or "${" in raw or "`" in raw:
+        return False
     index = 1
     end = len(raw) - 1
     while index < end:
@@ -4552,43 +4560,43 @@ def _is_safe_inline_python_data_reader(source: str) -> bool:
     """Positively recognize pure-data Python inline scripts reading sys.stdin."""
     try:
         tree = ast.parse(source)
-    except SyntaxError:
+        if not tree.body:
+            return False
+        reads_sys_stdin = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname is not None or alias.name not in _SAFE_INLINE_PYTHON_MODULES:
+                        return False
+            elif isinstance(node, ast.ImportFrom):
+                if node.level != 0 or node.module not in _SAFE_INLINE_PYTHON_MODULES:
+                    return False
+                for alias in node.names:
+                    if alias.asname is not None or alias.name == "*" or alias.name.startswith("_"):
+                        return False
+                    if node.module == "sys" and alias.name not in _SAFE_INLINE_SYS_ATTRS:
+                        return False
+            elif isinstance(node, ast.Name):
+                if node.id.startswith("_") or node.id in _BLOCKED_INLINE_PYTHON_NAMES:
+                    return False
+            elif isinstance(node, ast.Attribute):
+                if node.attr.startswith("_") or node.attr in _BLOCKED_INLINE_PYTHON_NAMES:
+                    return False
+                if isinstance(node.value, ast.Name) and node.value.id == "sys":
+                    if node.attr not in _SAFE_INLINE_SYS_ATTRS:
+                        return False
+                    if node.attr == "stdin":
+                        reads_sys_stdin = True
+            elif isinstance(node, ast.Call):
+                if not isinstance(node.func, (ast.Name, ast.Attribute)):
+                    return False
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                lowered = node.value.casefold()
+                if any(path in lowered for path in _INLINE_STDIN_PATHS):
+                    return False
+        return reads_sys_stdin
+    except (SyntaxError, RecursionError, MemoryError, ValueError):
         return False
-    if not tree.body:
-        return False
-    reads_sys_stdin = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname is not None or alias.name not in _SAFE_INLINE_PYTHON_MODULES:
-                    return False
-        elif isinstance(node, ast.ImportFrom):
-            if node.level != 0 or node.module not in _SAFE_INLINE_PYTHON_MODULES:
-                return False
-            for alias in node.names:
-                if alias.asname is not None or alias.name == "*" or alias.name.startswith("_"):
-                    return False
-                if node.module == "sys" and alias.name not in _SAFE_INLINE_SYS_ATTRS:
-                    return False
-        elif isinstance(node, ast.Name):
-            if node.id.startswith("_") or node.id in _BLOCKED_INLINE_PYTHON_NAMES:
-                return False
-        elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("_") or node.attr in _BLOCKED_INLINE_PYTHON_NAMES:
-                return False
-            if isinstance(node.value, ast.Name) and node.value.id == "sys":
-                if node.attr not in _SAFE_INLINE_SYS_ATTRS:
-                    return False
-                if node.attr == "stdin":
-                    reads_sys_stdin = True
-        elif isinstance(node, ast.Call):
-            if not isinstance(node.func, (ast.Name, ast.Attribute)):
-                return False
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            lowered = node.value.casefold()
-            if any(path in lowered for path in _INLINE_STDIN_PATHS):
-                return False
-    return reads_sys_stdin
 
 
 def _is_safe_inline_node_data_reader(source: str) -> bool:
@@ -4708,128 +4716,155 @@ def _remote_exec_should_ask(command: str, pattern: re.Pattern[str]) -> bool:
     try:
         tokens, raw_tokens = _write_tokens(command, windows=False)
         segments = _shell_segments(tokens, raw_tokens, windows=False, posix_stdin=True)
-    except ValueError:
-        return True
 
-    exempt_any = False
-    unmasked_parts: list[str] = []
-    for seg_tokens, seg_raws, redirects, operator, stdin_connected in segments:
-        if operator == "|&":
-            return True
-        if operator == "|" and not seg_tokens:
-            return True
-        if any(_raw_token_has_expansion(target) or pattern.search(target) for target in redirects):
-            return True
-        if operator:
-            unmasked_parts.append(operator)
-        if not seg_tokens:
-            continue
-
-        # Check control-lead keyword commands as well (e.g. `| if true; then dash; fi`).
-        offset = _command_offset(seg_tokens)
-        if offset >= len(seg_tokens):
-            unmasked_parts.extend(seg_raws)
-            continue
-
-        # Preserve any leading assignments / keywords in unmasked_parts and check for expansions.
-        lead_end = offset
-        cmd_raw = seg_raws[lead_end]
-        if _raw_token_has_expansion(cmd_raw):
-            if stdin_connected:
+        exempt_any = False
+        exempt_interpreter_in_pipe = False
+        unmasked_parts: list[str] = []
+        for seg_tokens, seg_raws, redirects, operator, stdin_connected in segments:
+            if operator == "|&":
                 return True
-            unmasked_parts.extend(seg_raws)
-            continue
-        cmd = _command_name(seg_tokens[lead_end])
+            if operator == "|" and not seg_tokens:
+                return True
+            if operator == "&" and exempt_interpreter_in_pipe:
+                return True
+            if operator != "|":
+                exempt_interpreter_in_pipe = False
+            if any(
+                _raw_token_has_expansion(target) or pattern.search(target) for target in redirects
+            ):
+                return True
+            if operator:
+                unmasked_parts.append(operator)
+            if not seg_tokens:
+                continue
 
-        # Unwrap plain `env` (with optional literal VAR=val) on piped stages; never flags or sudo.
-        if stdin_connected and cmd == "env":
-            cursor = lead_end + 1
-            while cursor < len(seg_tokens) and _SHELL_ASSIGNMENT.fullmatch(seg_tokens[cursor]):
+            # Check wrapper names before _command_offset strips `command` / `builtin`.
+            assign_end = 0
+            while assign_end < len(seg_tokens) and _SHELL_ASSIGNMENT.fullmatch(
+                seg_tokens[assign_end]
+            ):
+                assign_end += 1
+            if assign_end < len(seg_tokens):
+                head_cmd = _command_name(seg_tokens[assign_end])
+                if exempt_interpreter_in_pipe and head_cmd in _PIPE_DOWNSTREAM_WRAPPERS:
+                    return True
+
+            # Check control-lead keyword commands as well (e.g. `| if true; then dash; fi`).
+            offset = _command_offset(seg_tokens)
+            if offset >= len(seg_tokens):
+                unmasked_parts.extend(seg_raws)
+                continue
+
+            # Preserve leading assignments/keywords in unmasked_parts and check for expansions.
+            lead_end = offset
+            cmd_raw = seg_raws[lead_end]
+            if _raw_token_has_expansion(cmd_raw):
+                if stdin_connected:
+                    return True
+                unmasked_parts.extend(seg_raws)
+                continue
+            cmd = _command_name(seg_tokens[lead_end])
+            if exempt_interpreter_in_pipe and cmd in _PIPE_DOWNSTREAM_WRAPPERS:
+                return True
+
+            # Unwrap plain `env` (with optional literal VAR=val) on piped stages; never flags/sudo.
+            if stdin_connected and cmd == "env":
+                cursor = lead_end + 1
+                while cursor < len(seg_tokens) and _SHELL_ASSIGNMENT.fullmatch(seg_tokens[cursor]):
+                    if _raw_token_has_expansion(seg_raws[cursor]):
+                        return True
+                    cursor += 1
+                if cursor >= len(seg_tokens) or seg_tokens[cursor].startswith("-"):
+                    return True
                 if _raw_token_has_expansion(seg_raws[cursor]):
                     return True
-                cursor += 1
-            if cursor >= len(seg_tokens) or seg_tokens[cursor].startswith("-"):
-                return True
-            if _raw_token_has_expansion(seg_raws[cursor]):
-                return True
-            lead_end = cursor
-            cmd_raw = seg_raws[lead_end]
-            cmd = _command_name(seg_tokens[lead_end])
+                lead_end = cursor
+                cmd_raw = seg_raws[lead_end]
+                cmd = _command_name(seg_tokens[lead_end])
 
-        args = seg_tokens[lead_end + 1 :]
-        arg_raws = seg_raws[lead_end + 1 :]
+            args = seg_tokens[lead_end + 1 :]
+            arg_raws = seg_raws[lead_end + 1 :]
 
-        # Piped interpreters: only positively recognized inline data readers pass; all others ASK.
-        is_python = bool(_INLINE_PYTHON_NAME.fullmatch(cmd))
-        is_node = cmd == "node"
-        if stdin_connected and (
-            is_python
-            or is_node
-            or cmd == "py"
-            or cmd in _AUTO_PIPE_SHELLS
-            or cmd in _AUTO_PRIVILEGE_WRAPPERS
-            or cmd in ("iex", "invoke-expression", "xargs", "exec", "command", "nohup")
-        ):
-            if is_python:
-                flag_i = 0
-                while flag_i < len(args) and args[flag_i] in _INLINE_PYTHON_SAFE_FLAGS:
-                    if _raw_token_has_expansion(arg_raws[flag_i]):
+            # Piped interpreters: only positively recognized inline data readers pass; others ASK.
+            is_python = bool(_INLINE_PYTHON_NAME.fullmatch(cmd))
+            is_node = cmd == "node"
+            if stdin_connected and (
+                is_python
+                or is_node
+                or cmd == "py"
+                or cmd in _AUTO_PIPE_SHELLS
+                or cmd in _AUTO_PRIVILEGE_WRAPPERS
+                or cmd in _PIPE_DOWNSTREAM_WRAPPERS
+                or cmd in ("iex", "invoke-expression")
+            ):
+                if is_python:
+                    flag_i = 0
+                    while flag_i < len(args) and args[flag_i] in _INLINE_PYTHON_SAFE_FLAGS:
+                        if _raw_token_has_expansion(arg_raws[flag_i]):
+                            return True
+                        flag_i += 1
+                    if (
+                        flag_i + 1 >= len(args)
+                        or args[flag_i] != "-c"
+                        or _raw_token_has_expansion(arg_raws[flag_i])
+                        or _raw_token_has_expansion(arg_raws[flag_i + 1])
+                    ):
                         return True
-                    flag_i += 1
-                if (
-                    flag_i + 1 >= len(args)
-                    or args[flag_i] != "-c"
-                    or _raw_token_has_expansion(arg_raws[flag_i])
-                    or _raw_token_has_expansion(arg_raws[flag_i + 1])
-                ):
-                    return True
-                code = args[flag_i + 1]
-                if not _is_safe_inline_python_data_reader(code) or pattern.search(code):
-                    return True
-                trailing_raws = arg_raws[flag_i + 2 :]
-                if any(_raw_token_has_expansion(r) or pattern.search(r) for r in trailing_raws):
-                    return True
-                exempt_any = True
-                unmasked_parts.extend(seg_raws[:lead_end])
-                unmasked_parts.append("cat")
-                unmasked_parts.extend(trailing_raws)
-                continue
-            if is_node:
-                if (
-                    len(args) != 2
-                    or args[0] not in _INLINE_NODE_EVAL_FLAGS
-                    or _raw_token_has_expansion(arg_raws[0])
-                    or _raw_token_has_expansion(arg_raws[1])
-                ):
-                    return True
-                code = args[1]
-                if not _is_safe_inline_node_data_reader(code) or pattern.search(code):
-                    return True
-                exempt_any = True
-                unmasked_parts.extend(seg_raws[:lead_end])
-                unmasked_parts.append("cat")
-                continue
-            return True
-
-        # Read-only search commands: mask only literal quoted pattern operands.
-        if cmd in _QUOTED_SEARCH_COMMANDS:
-            pat_indices = _search_pattern_indices(cmd, args)
-            if pat_indices is None:
-                return True
-            unmasked_parts.extend(seg_raws[: lead_end + 1])
-            for idx, raw_arg in enumerate(arg_raws):
-                if idx in pat_indices and _raw_token_is_complete_quoted(raw_arg):
+                    code = args[flag_i + 1]
+                    if not _is_safe_inline_python_data_reader(code) or pattern.search(code):
+                        return True
+                    trailing_raws = arg_raws[flag_i + 2 :]
+                    if any(
+                        _raw_token_has_expansion(r) or pattern.search(r) for r in trailing_raws
+                    ):
+                        return True
                     exempt_any = True
-                    unmasked_parts.append('""')
-                else:
-                    unmasked_parts.append(raw_arg)
-            continue
+                    exempt_interpreter_in_pipe = True
+                    unmasked_parts.extend(seg_raws[:lead_end])
+                    unmasked_parts.append("cat")
+                    unmasked_parts.extend(trailing_raws)
+                    continue
+                if is_node:
+                    if (
+                        len(args) != 2
+                        or args[0] not in _INLINE_NODE_EVAL_FLAGS
+                        or _raw_token_has_expansion(arg_raws[0])
+                        or _raw_token_has_expansion(arg_raws[1])
+                    ):
+                        return True
+                    code = args[1]
+                    if not _is_safe_inline_node_data_reader(code) or pattern.search(code):
+                        return True
+                    exempt_any = True
+                    exempt_interpreter_in_pipe = True
+                    unmasked_parts.extend(seg_raws[:lead_end])
+                    unmasked_parts.append("cat")
+                    continue
+                return True
 
-        unmasked_parts.extend(seg_raws)
+            # Read-only search commands: mask only literal quoted pattern operands.
+            if cmd in _QUOTED_SEARCH_COMMANDS:
+                pat_indices = _search_pattern_indices(cmd, args)
+                if pat_indices is None:
+                    return True
+                unmasked_parts.extend(seg_raws[: lead_end + 1])
+                for idx, raw_arg in enumerate(arg_raws):
+                    if idx in pat_indices and _raw_token_is_complete_quoted(raw_arg):
+                        exempt_any = True
+                        unmasked_parts.append('""')
+                    else:
+                        unmasked_parts.append(raw_arg)
+                continue
 
-    if not exempt_any:
+            unmasked_parts.extend(seg_raws)
+
+        if not exempt_any:
+            return True
+        return pattern.search(" ".join(unmasked_parts)) is not None
+    except (SyntaxError, RecursionError, MemoryError, ValueError):
         return True
-    return pattern.search(" ".join(unmasked_parts)) is not None
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _first_auto_shell_rule(

@@ -851,7 +851,9 @@ _AUTO_PRIVILEGE_WRAPPERS = frozenset(
 )
 _SSH_VALUE_OPTIONS = frozenset("-" + flag for flag in "BbcDEeFIiJLlmOopQRSWw")
 _SSH_SWITCH_OPTIONS = frozenset("46AaCfGgKkMNnqtTVvXxYy")
-_SSH_EXEC_OPTIONS = frozenset({"remotecommand", "proxycommand", "localcommand"})
+_SSH_EXEC_OPTIONS = frozenset(
+    {"remotecommand", "proxycommand", "localcommand", "knownhostscommand"}
+)
 _SSH_OPTION_SPLIT = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=|\s)\s*(.+?)\s*$", re.DOTALL)
 _AUTO_CONTROL_PREFIXES = frozenset(
     {"if", "then", "elif", "else", "do", "while", "until", "!", "{"}
@@ -1763,7 +1765,10 @@ def _statement_triggers_auto_floor(
     if lower_name in _AUTO_PRIVILEGE_WRAPPERS or lower_name == "runas":
         return True
     if lower_name == "ssh":
-        ssh_commands, unclassifiable = _ssh_extract_commands(arg_tokens)
+        try:
+            ssh_commands, unclassifiable = _ssh_extract_commands(arg_tokens)
+        except Exception:  # noqa: BLE001
+            return True
         for extracted in ssh_commands:
             pending_sources.append((extracted, True))
         if unclassifiable:

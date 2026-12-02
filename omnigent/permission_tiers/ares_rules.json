@@ -65,7 +65,7 @@
   {
    "id": "remote-exec",
    "name": "Downloaded code, reverse shell, or trusted-tool execution",
-   "pattern": "\\b(curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\\b[^|\\n]*\\|\\s*(?:[^|\\n;&]*\\|\\s*)*(?:(?:sudo|env)\\s+)?(?:[^\\s|;&]+[/\\\\])?(?:bash|sh|zsh|pwsh|powershell|python[23]?|py|node|iex|Invoke-Expression)\\b|\\b(iex|Invoke-Expression)\\b|\\b(certutil|bitsadmin)\\b[\\s\\S]*(?:urlcache|transfer|http)|\\b(nc|ncat|socat)\\b[^\\n]*(?:-e|exec)|\\b(mshta|rundll32|regsvr32|cmstp|installutil)\\b|\\bpowershell\\b[^\\n]*-e(?:nc\\w*)?\\s+[A-Za-z0-9+/=]{16,}",
+   "pattern": "\\b(curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\\b[^|\\n]*\\|\\s*(?:[^|\\n;&]*\\|\\s*)*(?:&\\s*)?(?:(?:sudo|env)\\s+)?(?:[^\\s|;&]+[/\\\\])?(?:bash|sh|zsh|pwsh|powershell|python[23]?|py|node|iex|Invoke-Expression)\\b|\\b(iex|Invoke-Expression)\\b|\\b(certutil|bitsadmin)\\b[\\s\\S]*(?:urlcache|transfer|http)|\\b(nc|ncat|socat)\\b[^\\n]*(?:-e|exec)|\\b(mshta|rundll32|regsvr32|cmstp|installutil)\\b|\\bpowershell\\b[^\\n]*-e(?:nc\\w*)?\\s+[A-Za-z0-9+/=]{16,}",
    "ignore_case": true,
    "reason": "Downloads and runs remote code or opens a remote shell. Download to a file, inspect it, then run a known local command."
   },

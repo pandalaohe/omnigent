@@ -1935,6 +1935,8 @@ async def test_parent_receipt_can_take_longer_than_five_seconds(tree, monkeypatc
         ("ssh -oRemoteCommand='rm -rf /etc' example.com", True),
         ("""ssh -o ProxyCommand='sh -c "sudo ls"' example.com""", True),
         ("ssh -o LocalCommand='git reset --hard' example.com ls", True),
+        ("ssh -o KnownHostsCommand='sudo ls' example.com ls", True),
+        ("ssh -oKnownHostsCommand='rm -rf /etc' example.com ls", True),
         (
             """ssh -o BatchMode=yes example.com "docker exec example node -e 'console.log(1)'" """,
             False,
@@ -2010,6 +2012,17 @@ def test_auto_floor_asks_only_for_narrow_destructive_classes(
     command: str, expected_ask: bool
 ) -> None:
     assert approvals.auto_floor_asks(command) is expected_ask
+
+
+@pytest.mark.parametrize("exc_type", [RecursionError, MemoryError, ValueError])
+def test_auto_floor_ssh_extractor_exception_keeps_ask(
+    monkeypatch: pytest.MonkeyPatch, exc_type: type[Exception]
+) -> None:
+    def _boom(_tokens: object) -> tuple[list[str], bool]:
+        raise exc_type("parse failure")
+
+    monkeypatch.setattr(approvals, "_ssh_extract_commands", _boom)
+    assert approvals.auto_floor_asks("ssh example.com ls") is True
 
 
 def test_floor_allows_shell_cmdlets_and_reserves_user_only_tools() -> None:
