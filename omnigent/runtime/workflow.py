@@ -1990,12 +1990,17 @@ def resolve_acp_flags(
     spec: AgentSpec | None,
     *,
     allow_host_config: bool = True,
+    selected_agent: Any = None,
 ) -> ResolvedAcpFlags:
     """Resolve ACP ``omnigent_mcp`` and ``inject_system_prompt`` with launch precedence.
 
     Shared by the ACP launch builders (``_build_acp_cli_spawn_env`` and
     ``_build_acp_spawn_env``) and instruction preview:
 
+    - When ``selected_agent`` is supplied by ``_build_acp_spawn_env``, flags
+      come directly from that already-selected generic ``AcpAgentEntry`` without
+      re-reading host config or falling back to a built-in CLI catalog row from
+      ``spec.executor.config["harness"]``.
     - Built-in ACP CLI rows (``ACP_CLI_HARNESSES``) use the catalog row only;
       ``spec.executor.config`` never overrides them.
     - Generic ACP (``acp`` / ``acp:<slug>``) prefers an embedded
@@ -2008,6 +2013,16 @@ def resolve_acp_flags(
     from omnigent.harness_aliases import canonicalize_harness
 
     cfg = getattr(spec.executor, "config", None) if spec is not None else None
+    if selected_agent is not None:
+        source = "embedded" if (isinstance(cfg, dict) and "acp_agent" in cfg) else "host_config"
+        return ResolvedAcpFlags(
+            omnigent_mcp=selected_agent.omnigent_mcp,
+            inject_system_prompt=selected_agent.inject_system_prompt,
+            source=source,
+            runner_env_can_disable_inject=selected_agent.inject_system_prompt is not False,
+            runner_env_can_disable_mcp=selected_agent.omnigent_mcp is not False,
+        )
+
     raw_harness = harness or (str(cfg.get("harness") or "") if isinstance(cfg, dict) else "")
     canonical = canonicalize_harness(raw_harness) or raw_harness
 
@@ -2109,7 +2124,7 @@ def _build_acp_cli_spawn_env(
     )
 
     row = ACP_CLI_HARNESSES[harness]
-    acp_flags = resolve_acp_flags(harness, spec, allow_host_config=True)
+    acp_flags = resolve_acp_flags(harness, spec, allow_host_config=False)
     executable = (
         resolve_harness_path(harness)
         or config_harness_path_override(harness, load_config())
@@ -2330,7 +2345,12 @@ def _build_acp_spawn_env(
             agent = agents[0] if agents else None
 
     if agent is not None:
-        acp_flags = resolve_acp_flags(raw_harness or "acp", spec, allow_host_config=True)
+        acp_flags = resolve_acp_flags(
+            "acp",
+            spec,
+            allow_host_config=False,
+            selected_agent=agent,
+        )
         env["HARNESS_ACP_COMMAND"] = agent.command
         env["HARNESS_ACP_NAME"] = agent.name
         env["HARNESS_ACP_SESSION_ID_MODE"] = agent.session_id_mode

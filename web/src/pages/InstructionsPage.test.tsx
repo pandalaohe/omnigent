@@ -1124,3 +1124,54 @@ it.each(["hosts", "agents"] as const)(
     });
   },
 );
+
+it("renders unresolved framework placeholders and saved layers with pending-delivery labels", () => {
+  mocks.preview = {
+    subject: { name: "AG ACP", harness: "ag-acp" },
+    route: { host_id: "host-a", agent_key: "codex", child: false, peer: true, spawn: false },
+    parts: [
+      {
+        kind: "browser_guidance",
+        text: null,
+        chars: 0,
+        sent: false,
+        unresolved: true,
+        readonly: true,
+      },
+      {
+        kind: "user_layers",
+        scope: "shared",
+        agent_key: "",
+        host_id: "",
+        text: "Shared text",
+        chars: 11,
+        sent: false,
+        unresolved: true,
+        readonly: false,
+      },
+      {
+        kind: "user_layers",
+        scope: "agent",
+        agent_key: "codex",
+        host_id: "",
+        text: "Replaced layer",
+        chars: 14,
+        sent: false,
+        readonly: false,
+      },
+    ],
+    text: "Shared text",
+    total_chars: 11,
+    framework_unavailable: false,
+  };
+  page("/settings/instructions?view=route");
+  expect(screen.getByText("Browser guidance")).toBeInTheDocument();
+  expect(screen.getAllByText(/Delivery resolved at launch/)).toHaveLength(2);
+  expect(screen.getByText("Shared text")).toBeInTheDocument();
+  const replacedHeading = screen.getByRole("heading", {
+    name: "Replaced by the independent setting",
+  });
+  const replacedSection = replacedHeading.closest("section")!;
+  expect(within(replacedSection).getByText("Replaced layer")).toBeInTheDocument();
+  expect(within(replacedSection).queryByText("Shared text")).not.toBeInTheDocument();
+});

@@ -605,3 +605,174 @@ async def test_runner_config_resolution_preserves_acp_selection(_isolate_config:
     )
     assert harness == "acp"
     assert env is not None and env["HARNESS_ACP_COMMAND"] == "goose acp"
+
+
+def test_acp_launch_spawn_env_matches_base_golden_outputs(
+    _isolate_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Launch spawn env stays byte-identical to base across all ACP shapes and override races."""
+    from omnigent.onboarding.acp_auth import AcpAgentEntry
+    from omnigent.runner.app import _build_spawn_env_from_spec
+    from omnigent.runtime.workflow import _build_acp_cli_spawn_env
+
+    # 1. Built-in ACP CLI rows (including conflicting spec config keys ignored at launch).
+    for cli_harness, expected_name, expected_mcp in (
+        ("jcode", "Jcode", "0"),
+        ("ag-acp", "AG ACP", "1"),
+        ("grok", "Grok Build", "1"),
+    ):
+        conflicting = _make_spec(
+            harness=cli_harness,
+            acp_agent={
+                "name": "Conflicting",
+                "command": "conflict --acp",
+                "omnigent_mcp": expected_mcp == "0",
+                "inject_system_prompt": False,
+            },
+        )
+        conflicting.executor.config["omnigent_mcp"] = expected_mcp == "0"
+        conflicting.executor.config["inject_system_prompt"] = False
+        cli_env = _build_acp_cli_spawn_env(conflicting, harness=cli_harness)
+        assert cli_env["HARNESS_ACP_NAME"] == expected_name
+        assert cli_env["HARNESS_ACP_OMNIGENT_MCP"] == expected_mcp
+        assert "HARNESS_ACP_INJECT_SYSTEM_PROMPT" not in cli_env
+
+    # 2. Generic ACP configured slugs, bare acp, and embedded acp_agent (golden base outputs).
+    agents = [
+        *_AGENTS,
+        {
+            "name": "Quiet",
+            "command": "quiet --acp",
+            "omnigent_mcp": True,
+            "inject_system_prompt": False,
+        },
+    ]
+    _write_acp_config(_isolate_config, agents)
+
+    assert _build_acp_spawn_env(_make_spec(harness="acp:goose")) == {
+        "HARNESS_ACP_COMMAND": "goose acp",
+        "HARNESS_ACP_NAME": "Goose",
+        "HARNESS_ACP_SESSION_ID_MODE": "client",
+        "HARNESS_ACP_INIT_TIMEOUT_S": "30.0",
+        "HARNESS_ACP_PERMISSION_CONCEPTS": "{}",
+        "HARNESS_ACP_OMNIGENT_MCP": "1",
+        "HARNESS_ACP_MODEL": "gpt-5.3",
+    }
+    assert _build_acp_spawn_env(_make_spec(harness="acp:openclaw")) == {
+        "HARNESS_ACP_COMMAND": "openclaw acp --url https://gateway --token token",
+        "HARNESS_ACP_NAME": "OpenClaw",
+        "HARNESS_ACP_SESSION_ID_MODE": "server",
+        "HARNESS_ACP_INIT_TIMEOUT_S": "30.0",
+        "HARNESS_ACP_PERMISSION_CONCEPTS": "{}",
+        "HARNESS_ACP_OMNIGENT_MCP": "0",
+    }
+    assert _build_acp_spawn_env(_make_spec(harness="acp:quiet")) == {
+        "HARNESS_ACP_COMMAND": "quiet --acp",
+        "HARNESS_ACP_NAME": "Quiet",
+        "HARNESS_ACP_SESSION_ID_MODE": "server",
+        "HARNESS_ACP_INIT_TIMEOUT_S": "30.0",
+        "HARNESS_ACP_PERMISSION_CONCEPTS": "{}",
+        "HARNESS_ACP_OMNIGENT_MCP": "1",
+        "HARNESS_ACP_INJECT_SYSTEM_PROMPT": "0",
+    }
+    assert _build_acp_spawn_env(_make_spec(harness="acp")) == {
+        "HARNESS_ACP_COMMAND": "gemini --experimental-acp",
+        "HARNESS_ACP_NAME": "Gemini CLI",
+        "HARNESS_ACP_SESSION_ID_MODE": "server",
+        "HARNESS_ACP_INIT_TIMEOUT_S": "30.0",
+        "HARNESS_ACP_PERMISSION_CONCEPTS": "{}",
+        "HARNESS_ACP_OMNIGENT_MCP": "1",
+    }
+    assert _build_acp_spawn_env(
+        _make_spec(
+            harness="acp:embedded",
+            acp_agent={
+                "name": "Embedded",
+                "command": "emb --acp",
+                "session_id_mode": "client",
+                "send_model": True,
+                "omnigent_mcp": False,
+                "inject_system_prompt": False,
+            },
+        )
+    ) == {
+        "HARNESS_ACP_COMMAND": "emb --acp",
+        "HARNESS_ACP_NAME": "Embedded",
+        "HARNESS_ACP_SESSION_ID_MODE": "client",
+        "HARNESS_ACP_INIT_TIMEOUT_S": "30.0",
+        "HARNESS_ACP_PERMISSION_CONCEPTS": "{}",
+        "HARNESS_ACP_SEND_MODEL": "1",
+        "HARNESS_ACP_OMNIGENT_MCP": "0",
+        "HARNESS_ACP_INJECT_SYSTEM_PROMPT": "0",
+    }
+
+    # 3. Case 1: generic `acp` session override on a spec declaring `jcode`, selecting a generic
+    #    agent with omnigent_mcp=True and inject_system_prompt=False. Must NOT inherit jcode flags.
+    _write_acp_config(
+        _isolate_config,
+        [
+            {
+                "name": "Generic Quiet",
+                "command": "generic-quiet --acp",
+                "omnigent_mcp": True,
+                "inject_system_prompt": False,
+            }
+        ],
+    )
+    jcode_spec = _make_spec(harness="jcode")
+    override_env = _build_spawn_env_from_spec(jcode_spec, "acp")
+    assert override_env == {
+        "HARNESS_ACP_COMMAND": "generic-quiet --acp",
+        "HARNESS_ACP_NAME": "Generic Quiet",
+        "HARNESS_ACP_SESSION_ID_MODE": "server",
+        "HARNESS_ACP_INIT_TIMEOUT_S": "30.0",
+        "HARNESS_ACP_PERMISSION_CONCEPTS": "{}",
+        "HARNESS_ACP_OMNIGENT_MCP": "1",
+        "HARNESS_ACP_INJECT_SYSTEM_PROMPT": "0",
+        "HARNESS_ACP_DEFAULT_MODEL": "",
+    }
+    assert _build_acp_spawn_env(jcode_spec) == {
+        "HARNESS_ACP_COMMAND": "generic-quiet --acp",
+        "HARNESS_ACP_NAME": "Generic Quiet",
+        "HARNESS_ACP_SESSION_ID_MODE": "server",
+        "HARNESS_ACP_INIT_TIMEOUT_S": "30.0",
+        "HARNESS_ACP_PERMISSION_CONCEPTS": "{}",
+        "HARNESS_ACP_OMNIGENT_MCP": "1",
+        "HARNESS_ACP_INJECT_SYSTEM_PROMPT": "0",
+    }
+
+    # 4. Case 2: host config changes between reads -> command and flags come from the same row
+    #    in a single read (never split across two config loads).
+    row_a = AcpAgentEntry(
+        slug="flip",
+        name="Flip A",
+        command="flip-a --acp",
+        omnigent_mcp=True,
+        inject_system_prompt=False,
+    )
+    row_b = AcpAgentEntry(
+        slug="flip",
+        name="Flip B",
+        command="flip-b --acp",
+        omnigent_mcp=False,
+        inject_system_prompt=True,
+    )
+    read_count = 0
+
+    def flipping_resolve(slug: str, config: dict[str, object] | None = None) -> AcpAgentEntry:
+        nonlocal read_count
+        del slug, config
+        read_count += 1
+        return row_a if read_count == 1 else row_b
+
+    monkeypatch.setattr("omnigent.onboarding.acp_auth.resolve_acp_agent", flipping_resolve)
+    flipped_env = _build_acp_spawn_env(_make_spec(harness="acp:flip"))
+    assert flipped_env == {
+        "HARNESS_ACP_COMMAND": "flip-a --acp",
+        "HARNESS_ACP_NAME": "Flip A",
+        "HARNESS_ACP_SESSION_ID_MODE": "server",
+        "HARNESS_ACP_INIT_TIMEOUT_S": "30.0",
+        "HARNESS_ACP_PERMISSION_CONCEPTS": "{}",
+        "HARNESS_ACP_OMNIGENT_MCP": "1",
+        "HARNESS_ACP_INJECT_SYSTEM_PROMPT": "0",
+    }

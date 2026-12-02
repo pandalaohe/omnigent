@@ -31,6 +31,8 @@ const LABELS: Record<string, string> = {
   peer_grant: "Peer messages",
   child_rule: "Child results",
   child_question: "Child questions",
+  browser_guidance: "Browser guidance",
+  panel_guidance: "Right panel guidance",
   routing_note: "Routing",
 };
 
@@ -50,8 +52,8 @@ export function RouteView({
     () => new Set(data.parts.flatMap((part, index) => (part.readonly ? [] : [index]))),
   );
   const [copyState, setCopyState] = useState("");
-  const sent = data.parts.filter((part) => part.sent);
-  const unsent = data.parts.filter((part) => !part.sent && part.scope);
+  const active = data.parts.filter((part) => part.sent || part.unresolved);
+  const unsent = data.parts.filter((part) => !part.sent && !part.unresolved && part.scope);
   const replaced = unsent.filter((part) => hasInstructionText(part.text));
   const empty = unsent.filter((part) => !hasInstructionText(part.text));
   const section = (part: InstructionPreview["parts"][number], index: number) => {
@@ -71,14 +73,24 @@ export function RouteView({
             return next;
           });
         }}
-        className={`group border-l-2 pl-5 ${part.sent ? "border-border" : "border-dashed opacity-60"}`}
+        className={`group border-l-2 pl-5 ${
+          part.sent
+            ? "border-border"
+            : part.unresolved
+              ? "border-dashed border-border"
+              : "border-dashed opacity-60"
+        }`}
       >
         <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm outline-offset-4 focus-visible:outline-2">
           <span className="font-medium">{label}</span>
           <span className="text-xs text-muted-foreground">
             {part.text === null ? "Set at launch" : `${part.chars.toLocaleString()} chars`}
             {part.readonly ? " · Read-only" : ""}
-            {!part.sent ? " · Not sent on this route" : ""}
+            {part.unresolved
+              ? " · Delivery resolved at launch"
+              : !part.sent
+                ? " · Not sent on this route"
+                : ""}
           </span>
           <span className="ml-auto text-xs text-muted-foreground group-open:hidden">Expand</span>
         </summary>
@@ -184,7 +196,7 @@ export function RouteView({
           preview is incomplete.
         </p>
       )}
-      <div className="space-y-3">{sent.map(section)}</div>
+      <div className="space-y-3">{active.map(section)}</div>
       {replaced.length > 0 && (
         <section className="space-y-3 border-t pt-5">
           <h3 className="text-sm font-medium">Replaced by the independent setting</h3>

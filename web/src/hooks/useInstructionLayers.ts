@@ -140,6 +140,7 @@ export interface InstructionPreview {
     text: string | null;
     chars: number;
     sent: boolean;
+    unresolved?: boolean;
     readonly: boolean;
   } & Partial<LayerKey> & { revision_id?: string })[];
   text: string;
