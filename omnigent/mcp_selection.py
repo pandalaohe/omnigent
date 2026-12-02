@@ -11,6 +11,7 @@ from omnigent.spec.types import AgentSpec, MCPServerConfig
 
 MCP_SELECTION_PREFIX = "omnigent.mcp_service."
 MCP_SELECTION_HEADER = "X-Omnigent-MCP-Selection"
+AGENT_REVISION_HEADER = "X-Omnigent-Agent-Revision"
 
 
 def mcp_selection_revision(bundle_location: str, labels: dict[str, str]) -> str:

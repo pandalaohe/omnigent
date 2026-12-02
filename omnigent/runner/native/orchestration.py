@@ -14010,6 +14010,7 @@ async def _session_labels_for_runner_spawn(
 class ResolvedSpec:
     spec: AgentSpec
     workdir: Path | None
+    agent_revision: str | None = None
 
     def __getattr__(self, name: str) -> Any:  # type: ignore[explicit-any]
         """Delegate compatibility attributes to the wrapped agent spec."""
@@ -14111,6 +14112,9 @@ def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> Res
     return ResolvedSpec(
         spec=child_spec,
         workdir=_sub_agent_bundle_workdir(parent_entry, parent_spec, child_spec),
+        agent_revision=(
+            parent_entry.agent_revision if isinstance(parent_entry, ResolvedSpec) else None
+        ),
     )
 
 
@@ -14156,7 +14160,7 @@ def _rewrap_like(previous: object, spec: AgentSpec, workdir: Path | None) -> Any
     if isinstance(previous, ResolvedSpec):
         if previous.spec is spec and previous.workdir == workdir:
             return previous
-        return ResolvedSpec(spec=spec, workdir=workdir)
+        return dataclasses.replace(previous, spec=spec, workdir=workdir)
     return spec
 
 

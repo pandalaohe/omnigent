@@ -608,6 +608,7 @@ async def test_selection_edits_reach_next_turn_when_immediate_reset_is_missed(
     source = await create_test_session(client)
     sid = source["id"]
     forwarded = []
+    downloaded_revisions = []
 
     def handler(request):
         if request.url.path.endswith("/events"):
@@ -628,6 +629,12 @@ async def test_selection_edits_reach_next_turn_when_immediate_reset_is_missed(
                 ).status_code == 200
             elif state == "removed":
                 assert (await client.delete(f"{url}/tracker")).status_code == 204
+            bundle = await client.get(
+                f"/v1/sessions/{sid}/agent/contents",
+                headers={"X-Omnigent-MCP-Selection": "1"},
+            )
+            assert bundle.is_success, bundle.text
+            downloaded_revisions.append(bundle.headers["X-Omnigent-Agent-Revision"])
             response = await client.post(
                 f"/v1/sessions/{sid}/events",
                 json={
@@ -638,6 +645,7 @@ async def test_selection_edits_reach_next_turn_when_immediate_reset_is_missed(
             assert response.is_success, response.text
     assert len(forwarded) == 3
     assert len({body["agent_revision"] for body in forwarded}) == 3
+    assert downloaded_revisions == [body["agent_revision"] for body in forwarded]
     assert [body["has_mcp_servers"] for body in forwarded] == [False, True, False]
 
 

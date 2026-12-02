@@ -33,6 +33,7 @@ from omnigent.entities import Conversation
 from omnigent.runner import create_runner_app
 from omnigent.runner.app import get_session_agent_id
 from omnigent.runner.mcp_manager import McpSchemasResult
+from omnigent.runner.native import ResolvedSpec
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
@@ -775,6 +776,7 @@ class _BlockingSpawnProcessManager(_FakeProcessManager):
     def __init__(self, client: _ScriptedHarnessClient) -> None:
         super().__init__(client)
         self.spawn_entered = asyncio.Event()
+        self.second_request_entered = asyncio.Event()
         self.release_spawn = asyncio.Event()
 
     async def get_client(
@@ -787,6 +789,8 @@ class _BlockingSpawnProcessManager(_FakeProcessManager):
         :param env: Spawn environment (forwarded to the parent).
         :returns: The scripted client, once released.
         """
+        if self.spawn_entered.is_set():
+            self.second_request_entered.set()
         self.spawn_entered.set()
         await self.release_spawn.wait()
         return await super().get_client(conversation_id, harness, env)
@@ -898,6 +902,124 @@ async def _wait_for_turn_completion(
         f"turn {expected_turns} for {session_id} never posted to the harness"
     )
     return _advertised_tool_names(harness_client.posted_bodies[expected_turns - 1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("init_revisions", "overlap", "override_on_reinit", "expected_resolves", "expect_release"),
+    [
+        (("agentinit/bundle-v1",), False, False, 1, False),
+        (("agentinit/bundle-v1",), True, False, 1, False),
+        (("agentinit/bundle-v0",), True, False, 2, True),
+        ((None,), False, False, 2, False),
+        (("agentinit/bundle-v1", "agentinit/bundle-v0"), False, False, 3, False),
+        (("agentinit/bundle-v0", "agentinit/bundle-v1"), False, False, 3, False),
+        (("agentinit/bundle-v1", None), False, False, 3, False),
+        ((None, "agentinit/bundle-v1"), False, True, 3, False),
+    ],
+    ids=[
+        "after-init",
+        "during-spawn",
+        "new-revision-during-spawn",
+        "unstamped-init",
+        "re-init-turn-matches-old",
+        "re-init-turn-matches-new",
+        "unstamped-re-init",
+        "override-on-re-init",
+    ],
+)
+async def test_first_turn_checks_init_spec_revision(
+    init_revisions: tuple[str | None, ...],
+    overlap: bool,
+    override_on_reinit: bool,
+    expected_resolves: int,
+    expect_release: bool,
+    request: pytest.FixtureRequest,
+) -> None:
+    session_id = f"cachefirstturn_{request.node.callspec.id}"
+    revision = "agentinit/bundle-v1"
+    resolver = AsyncMock(
+        side_effect=[
+            *[
+                ResolvedSpec(
+                    spec=_spec(f"init-{index}"), workdir=None, agent_revision=init_revision
+                )
+                for index, init_revision in enumerate(init_revisions)
+            ],
+            ResolvedSpec(spec=_spec("turn"), workdir=None, agent_revision=revision),
+        ],
+    )
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> ResolvedSpec:
+        return await resolver(agent_id, session_id)
+
+    harness_client = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+    process_manager = _BlockingSpawnProcessManager(harness_client)
+    app = create_runner_app(
+        process_manager=process_manager,  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=_SwitchableSnapshotServerClient(session_id, _AGENT_ID),  # type: ignore[arg-type]
+        resource_registry=SessionResourceRegistry(terminal_registry=None),
+    )
+
+    async with _runner_client(app) as client:
+        init_payload: dict[str, Any] = {"session_id": session_id, "agent_id": _AGENT_ID}
+        skills_path = f"/v1/sessions/{session_id}/skills/resolve"
+        for _ in init_revisions[:-1]:
+            process_manager.release_spawn.set()
+            init_resp = await client.post("/v1/sessions", json=init_payload)
+            assert init_resp.status_code == 201, init_resp.text
+            skills = await client.post(skills_path, json={"name": "missing-skill"})
+            assert skills.json()["available"] == ["marker-init-0"]
+        if override_on_reinit:
+            init_payload = build_runner_session_init_payload(
+                Conversation(
+                    id=session_id,
+                    agent_id=_AGENT_ID,
+                    harness_override="openai-agents",
+                    created_at=1234,
+                    updated_at=1234,
+                    root_conversation_id=session_id,
+                ),
+                server_version="0.24.0.dev0",
+            )
+        init_task = asyncio.create_task(client.post("/v1/sessions", json=init_payload))
+        try:
+            await asyncio.wait_for(process_manager.spawn_entered.wait(), timeout=10)
+            if not overlap:
+                process_manager.release_spawn.set()
+                init_resp = await asyncio.wait_for(asyncio.shield(init_task), timeout=10)
+                assert init_resp.status_code == 201, init_resp.text
+            response = await client.post(
+                f"/v1/sessions/{session_id}/events?stream=false",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": _AGENT_ID,
+                    "agent_revision": revision,
+                    "content": [{"type": "input_text", "text": "hello"}],
+                },
+            )
+            assert response.status_code == 202, response.text
+            await asyncio.wait_for(process_manager.second_request_entered.wait(), timeout=10)
+        finally:
+            process_manager.release_spawn.set()
+            init_resp = await asyncio.wait_for(init_task, timeout=10)
+        assert init_resp.status_code == 201, init_resp.text
+        await _wait_for_turn_completion(harness_client, session_id, 1)
+        if len(init_revisions) > 1:
+            skills = await client.post(skills_path, json={"name": "missing-skill"})
+            assert skills.json()["available"] == ["marker-turn"]
+
+    assert resolver.await_count == expected_resolves
+    assert [session for session, _ in process_manager.release_calls] == (
+        [session_id] if expect_release else []
+    )
 
 
 @pytest.mark.asyncio

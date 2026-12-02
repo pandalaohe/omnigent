@@ -4549,9 +4549,12 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
 
     bundle = build_agent_bundle("selected-agent")
     labels = [{MCP_SELECTION_PREFIX + "tracker": "1"}, {MCP_SELECTION_PREFIX + "tracker": "0"}, {}]
+    revisions = ["ag_selected/bundle:mcp:enabled", "ag_selected/bundle:mcp:disabled", None]
 
     def handler(request):
         assert request.headers[MCP_SELECTION_HEADER] == "1"
+        revision = revisions.pop(0)
+        headers = {"X-Omnigent-Agent-Revision": revision} if revision is not None else {}
         return httpx.Response(
             200,
             content=bundle,
@@ -4559,6 +4562,7 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
                 "X-Agent-Version": "1",
                 "X-Agent-Session-Scoped": "true",
                 MCP_SELECTION_HEADER: json.dumps(labels.pop(0)),
+                **headers,
             },
         )
 
@@ -4577,6 +4581,11 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
         [],
     ]
     assert len({result.workdir for result in results}) == 3
+    assert [result.agent_revision for result in results] == [
+        "ag_selected/bundle:mcp:enabled",
+        "ag_selected/bundle:mcp:disabled",
+        None,
+    ]
     assert "registry" not in (results[0].workdir / "config.yaml").read_text()
 
 

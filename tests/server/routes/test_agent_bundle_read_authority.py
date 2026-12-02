@@ -90,7 +90,10 @@ def test_read_only_agent_bundle_is_redacted(
     app.include_router(router, prefix="/v1")
     try:
         with TestClient(app, headers={"X-Forwarded-Email": "collaborator@example.com"}) as client:
-            response = client.get(f"/v1/sessions/{conversation.id}/agent/contents")
+            response = client.get(
+                f"/v1/sessions/{conversation.id}/agent/contents",
+                headers={"X-Omnigent-MCP-Selection": "1"},
+            )
         assert response.status_code == 200, response.text
         assert response.headers["cache-control"] == "no-store"
         # The runner takes handler authority from these headers.
@@ -100,6 +103,7 @@ def test_read_only_agent_bundle_is_redacted(
         assert response.headers["x-omnigent-local-single-user"] == "0"
         if level == LEVEL_READ:
             assert response.headers["x-agent-bundle-redacted"] == "true"
+            assert "x-omnigent-agent-revision" not in response.headers
             assert secret.encode() not in response.content
             with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:
                 assert archive.getnames() == ["config.yaml"]
@@ -115,6 +119,7 @@ def test_read_only_agent_bundle_is_redacted(
             assert redacted_spec.executor.harness_kind == "cursor"
         else:
             assert response.headers["x-agent-bundle-redacted"] == "false"
+            assert response.headers["x-omnigent-agent-revision"] == agent.bundle_location
             assert response.content == bundle
 
         workspace = tmp_path / "runner"
