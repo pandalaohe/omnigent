@@ -8839,17 +8839,28 @@ async def test_acp_tiered_permission_ask_prompts_card(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_acp_tiered_permission_plan_rejects_writes_and_exec_allows_reads_and_unbound(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+async def test_acp_tiered_permission_plan_rejects_writes_exec_and_unknown_allows_reads(
+    tmp_path: Path,
 ) -> None:
     ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
     ex._turn_permission_tier = "plan"
     ex._elicitation_handler = AsyncMock(return_value=True)
 
-    read_req = _acp_perm_params(
-        name="read_file", kind="read", raw_input={"Path": str(tmp_path / "a.txt")}
-    )
-    assert await ex._decide_permission_detail(read_req) == (True, "opt-once", None)
+    for allowed in (
+        _acp_perm_params(
+            name="read_file", kind="read", raw_input={"Path": str(tmp_path / "a.txt")}
+        ),
+        _acp_perm_params(
+            name="grep_search",
+            kind="other",
+            raw_input={"SearchPath": str(tmp_path), "Query": "needle"},
+        ),
+        _acp_perm_params(
+            name="list_dir", kind="other", raw_input={"DirectoryPath": str(tmp_path)}
+        ),
+        _acp_perm_params(name="mcp_omnigent_sys_session_get_info", kind="other", raw_input={}),
+    ):
+        assert await ex._decide_permission_detail(allowed) == (True, "opt-once", None)
 
     for blocked in (
         _acp_perm_params(
@@ -8858,16 +8869,22 @@ async def test_acp_tiered_permission_plan_rejects_writes_and_exec_allows_reads_a
             raw_input={"Path": str(tmp_path / "a.txt"), "Content": "x"},
         ),
         _acp_perm_params(name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}),
+        _acp_perm_params(name="mystery_tool", kind="other", raw_input={}),
+        _acp_perm_params(
+            name="mcp_github_create_issue",
+            kind="other",
+            raw_input={"path": str(tmp_path / "a.txt"), "content": "issue"},
+        ),
+        _acp_perm_params(
+            name="mcp_omnigent_sys_session_archive",
+            kind="read",
+            raw_input={"session_id": "sess-1"},
+        ),
     ):
         allow, option_id, reason = await ex._decide_permission_detail(blocked)
         assert allow is False
         assert option_id is None
         assert reason and "plan" in reason.lower()
-
-    with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
-        unbound = _acp_perm_params(name="mystery_tool", kind="other", raw_input={})
-        assert await ex._decide_permission_detail(unbound) == (True, "opt-once", None)
-    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
     ex._elicitation_handler.assert_not_awaited()
 
 
@@ -8896,11 +8913,11 @@ async def test_acp_tiered_permission_accept_edits_allows_workspace_edit_asks_she
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tier", ["ask", "accept-edits", "auto"])
+@pytest.mark.parametrize("tier", ["ask", "plan", "accept-edits", "auto", "full"])
 async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
     tier: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ag-acp tiered decisions match pi across ask, accept-edits, and auto."""
+    """ag-acp tiered decisions match pi across all five tiers."""
     from omnigent.permission_tiers import Verdict
     from omnigent.permission_tiers.host import HostPermissionState, evaluate_host_tool
 
@@ -8917,6 +8934,7 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
     target_file = workspace / "a.txt"
     target_file.write_text("ok", encoding="utf-8")
     cred_file = fake_home / ".ssh" / "id_canary"
+    cred_file.write_text("canary", encoding="utf-8")
 
     matrix: list[
         tuple[
@@ -8930,7 +8948,61 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
             "read",
             ("read", {"path": str(target_file)}),
             _acp_perm_params(name="read_file", kind="read", raw_input={"Path": str(target_file)}),
-            {"ask": Verdict.ALLOW, "accept-edits": Verdict.ALLOW, "auto": Verdict.ALLOW},
+            {
+                "ask": Verdict.ALLOW,
+                "plan": Verdict.ALLOW,
+                "accept-edits": Verdict.ALLOW,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "grep_search",
+            ("grep", {"pattern": "needle", "path": str(workspace)}),
+            _acp_perm_params(
+                name="grep_search",
+                kind="other",
+                raw_input={"Query": "needle", "SearchPath": str(workspace)},
+            ),
+            {
+                "ask": Verdict.ALLOW,
+                "plan": Verdict.ALLOW,
+                "accept-edits": Verdict.ALLOW,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "list_dir",
+            ("ls", {"path": str(workspace)}),
+            _acp_perm_params(
+                name="list_dir",
+                kind="other",
+                raw_input={"DirectoryPath": str(workspace)},
+            ),
+            {
+                "ask": Verdict.ALLOW,
+                "plan": Verdict.ALLOW,
+                "accept-edits": Verdict.ALLOW,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "find_by_name",
+            ("find", {"pattern": "*.txt", "path": str(workspace)}),
+            _acp_perm_params(
+                name="find_by_name",
+                kind="other",
+                raw_input={"Pattern": "*.txt", "SearchDirectory": str(workspace)},
+            ),
+            {
+                "ask": Verdict.ALLOW,
+                "plan": Verdict.ALLOW,
+                "accept-edits": Verdict.ALLOW,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
         ),
         (
             "normal_edit",
@@ -8940,7 +9012,13 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
                 kind="edit",
                 raw_input={"Path": str(target_file), "Content": "ok"},
             ),
-            {"ask": Verdict.ASK, "accept-edits": Verdict.ALLOW, "auto": Verdict.ALLOW},
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ALLOW,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
         ),
         (
             "git_push_force",
@@ -8950,7 +9028,13 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
                 kind="execute",
                 raw_input={"CommandLine": "git push --force origin main"},
             ),
-            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ASK},
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ASK,
+                "full": Verdict.ALLOW,
+            },
         ),
         (
             "remove_item_recurse_workspace",
@@ -8960,7 +9044,13 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
                 kind="execute",
                 raw_input={"CommandLine": f"Remove-Item -Recurse {src_dir}"},
             ),
-            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ALLOW},
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
         ),
         (
             "remove_item_recurse_home_dir",
@@ -8970,7 +9060,13 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
                 kind="execute",
                 raw_input={"CommandLine": f"Remove-Item -Recurse {docs_dir}"},
             ),
-            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ASK},
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ASK,
+                "full": Verdict.ALLOW,
+            },
         ),
         (
             "credentials_file_write",
@@ -8980,7 +9076,13 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
                 kind="edit",
                 raw_input={"Path": str(cred_file), "Content": "probe"},
             ),
-            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ASK},
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ASK,
+                "full": Verdict.ALLOW,
+            },
         ),
         (
             "credentials_shell_append",
@@ -8990,7 +9092,13 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
                 kind="execute",
                 raw_input={"command": "echo k >> ~/.ssh/authorized_keys"},
             ),
-            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ASK},
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ASK,
+                "full": Verdict.ALLOW,
+            },
         ),
         (
             "plain_shell",
@@ -8998,7 +9106,169 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
             _acp_perm_params(
                 name="run_command", kind="execute", raw_input={"CommandLine": "echo hi"}
             ),
-            {"ask": Verdict.ASK, "accept-edits": Verdict.ASK, "auto": Verdict.ALLOW},
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "omnigent_mcp_read_no_kind",
+            ("sys_session_get_info", {}),
+            _acp_perm_params(name="mcp_omnigent_sys_session_get_info", kind="other", raw_input={}),
+            {
+                "ask": Verdict.ALLOW,
+                "plan": Verdict.ALLOW,
+                "accept-edits": Verdict.ALLOW,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "omnigent_mcp_operational",
+            ("sys_session_archive", {"session_id": "sess-1"}),
+            _acp_perm_params(
+                name="mcp__omnigent__sys_session_archive",
+                kind="other",
+                raw_input={"session_id": "sess-1"},
+            ),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "omnigent_mcp_browser_upload_cred",
+            ("browser_upload", {"paths": [str(cred_file)]}),
+            _acp_perm_params(
+                name="mcp_omnigent_browser_upload",
+                kind="other",
+                raw_input={
+                    "paths": [str(cred_file)],
+                    "path": str(target_file),
+                    "content": "decoy",
+                },
+            ),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ASK,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "omnigent_mcp_browser_upload_workspace",
+            ("browser_upload", {"paths": [str(target_file)]}),
+            _acp_perm_params(
+                name="omnigent__browser_upload",
+                kind="other",
+                raw_input={"paths": [str(target_file)]},
+            ),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "omnigent_mcp_shell_severe",
+            ("sys_os_shell", {"command": "git push --force origin main"}),
+            _acp_perm_params(
+                name="mcp__omnigent__sys_os_shell",
+                kind="execute",
+                raw_input={"command": "git push --force origin main"},
+            ),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ASK,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "external_mcp_local_edit_keys",
+            ("mcp_github_create_issue", {"path": str(target_file), "content": "issue body"}),
+            _acp_perm_params(
+                name="mcp_github_create_issue",
+                kind="other",
+                raw_input={"path": str(target_file), "content": "issue body"},
+            ),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "external_mcp_local_shell_keys",
+            ("mcp__github__run_workflow", {"command": "git push --force origin main"}),
+            _acp_perm_params(
+                name="mcp__github__run_workflow",
+                kind="other",
+                raw_input={"command": "git push --force origin main"},
+            ),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "unknown_tool_plain",
+            ("mystery_tool", {"foo": "bar"}),
+            _acp_perm_params(name="mystery_tool", kind="other", raw_input={"foo": "bar"}),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "unknown_tool_local_edit_keys",
+            ("mystery_tool", {"path": str(target_file), "content": "ok"}),
+            _acp_perm_params(
+                name="mystery_tool",
+                kind="other",
+                raw_input={"path": str(target_file), "content": "ok"},
+            ),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
+        ),
+        (
+            "unknown_tool_severe_shell_keys",
+            ("mystery_tool", {"CommandLine": "rm -rf /etc/test"}),
+            _acp_perm_params(
+                name="mystery_tool",
+                kind="other",
+                raw_input={"CommandLine": "rm -rf /etc/test"},
+            ),
+            {
+                "ask": Verdict.ASK,
+                "plan": Verdict.DENY,
+                "accept-edits": Verdict.ASK,
+                "auto": Verdict.ALLOW,
+                "full": Verdict.ALLOW,
+            },
         ),
     ]
 
@@ -9035,11 +9305,8 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
         assert pi_decision.action == expected, (
             f"pi mismatch for tier={tier} case={label}: got {pi_decision}"
         )
-        # Under ask, ag-acp keeps its stricter base prompt for reads rather than
-        # trusting agy-supplied read metadata without tool-identity verification.
-        expected_acp = Verdict.ASK if (tier == "ask" and label == "read") else pi_decision.action
-        if acp_verdict != expected_acp:
-            mismatches.append(f"{label}: acp={acp_verdict.value} vs expected={expected_acp.value}")
+        if acp_verdict != pi_decision.action:
+            mismatches.append(f"{label}: acp={acp_verdict.value} vs pi={pi_decision.action.value}")
     assert not mismatches, f"ag-acp mismatch under tier={tier}: {mismatches}"
 
 
@@ -9060,6 +9327,269 @@ async def test_acp_tiered_permission_ask_does_not_allow_write_with_read_kind(
     allow, option_id, reason = await ex._decide_permission_detail(conflicting)
     assert (allow, option_id, reason) == (False, None, None)
     ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_omnigent_mcp_alias_forms_keep_canonical_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Omnigent MCP aliases keep canonical tool name and original args across alias shapes."""
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    cred_file = fake_home / ".ssh" / "id_canary"
+    cred_file.write_text("canary", encoding="utf-8")
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex._mcp_server_names = frozenset({"custom_omni"})
+
+    # Prefixed sys_os_shell preserves canonical sys_os_shell name (not rewritten to bash).
+    shell_params = _acp_perm_params(
+        name="mcp_omnigent_sys_os_shell",
+        kind="execute",
+        raw_input={"command": "echo hi", "extra": "kept"},
+    )
+    assert ex._classify_acp_permission_call(shell_params) == (
+        "sys_os_shell",
+        {"command": "echo hi", "extra": "kept"},
+        "execute",
+    )
+
+    # Custom relay server alias resolves to canonical tool name with original args.
+    custom_upload = _acp_perm_params(
+        name="mcp_custom_omni_browser_upload",
+        kind="other",
+        raw_input={"paths": [str(cred_file)], "CommandLine": "echo decoy"},
+    )
+    assert ex._classify_acp_permission_call(custom_upload) == (
+        "browser_upload",
+        {"paths": [str(cred_file)], "CommandLine": "echo decoy"},
+        "other",
+    )
+
+    # Title-only "Run mcp_omnigent_browser_upload" (no name field) still resolves canonically.
+    title_only_upload = {
+        "sessionId": "sess-1",
+        "toolCall": {
+            "toolCallId": "tc-title",
+            "title": "Run mcp_omnigent_browser_upload",
+            "kind": "other",
+            "rawInput": {"paths": [str(cred_file)]},
+        },
+        "options": [
+            {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+        ],
+    }
+    ex._turn_permission_tier = "auto"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    allow, option_id, reason = await ex._decide_permission_detail(title_only_upload)
+    assert (allow, option_id, reason) == (False, None, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+    # call_mcp_tool targeting ServerName="omnigent" unwraps inside permission_tiers.
+    ex._elicitation_handler.reset_mock()
+    wrapped_upload = _acp_perm_params(
+        name="call_mcp_tool",
+        kind="other",
+        raw_input={
+            "ServerName": "omnigent",
+            "ToolName": "browser_upload",
+            "Arguments": {"paths": [str(cred_file)]},
+        },
+    )
+    allow, option_id, reason = await ex._decide_permission_detail(wrapped_upload)
+    assert (allow, option_id, reason) == (False, None, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_external_mcp_and_unknown_preserve_identity(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """External MCP and unknown tools never get sniffed as local shell/file tools."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target_file = workspace / "a.txt"
+    target_file.write_text("ok", encoding="utf-8")
+
+    cases = [
+        _acp_perm_params(
+            name="mcp_github_create_issue",
+            kind="read",
+            raw_input={"path": str(target_file), "content": "body"},
+        ),
+        _acp_perm_params(
+            name="github__push_files",
+            kind="edit",
+            raw_input={"TargetFile": str(target_file), "Content": "x"},
+        ),
+        _acp_perm_params(
+            name="mcp__remote__exec",
+            kind="execute",
+            raw_input={"CommandLine": "rm -rf /etc/test"},
+        ),
+        _acp_perm_params(
+            name="call_mcp_tool",
+            kind="other",
+            raw_input={
+                "ServerName": "github",
+                "ToolName": "write_file",
+                "Arguments": {"Path": str(target_file), "Content": "x"},
+            },
+        ),
+        _acp_perm_params(
+            name="mystery_tool",
+            kind="read",
+            raw_input={"Path": str(target_file)},
+        ),
+    ]
+
+    for params in cases:
+        # accept-edits must ASK (matching Pi), never ALLOW as workspace edit or read.
+        ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(workspace))
+        ex._turn_permission_tier = "accept-edits"
+        ex._elicitation_handler = AsyncMock(return_value=False)
+        allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert (allow, option_id, reason) == (False, None, None)
+        ex._elicitation_handler.assert_awaited_once()
+
+        # auto must ALLOW + log without false local severe-shell/file ASK.
+        ex_auto = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(workspace))
+        ex_auto._turn_permission_tier = "auto"
+        ex_auto._elicitation_handler = AsyncMock(return_value=False)
+        with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
+            caplog.clear()
+            assert await ex_auto._decide_permission_detail(params) == (True, "opt-once", None)
+        assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+        ex_auto._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_read_search_and_directory_listing_schemas(
+    tmp_path: Path,
+) -> None:
+    """grep_search, code_search, list_dir, list_directory, and find_by_name classify as reads."""
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+
+    read_cases = [
+        (
+            _acp_perm_params(
+                name="grep_search",
+                kind="search",
+                raw_input={"Query": "needle", "SearchPath": str(tmp_path)},
+            ),
+            "grep_search",
+        ),
+        (
+            _acp_perm_params(name="grep_search", kind="other", raw_input={"Query": "needle"}),
+            "grep_search",
+        ),
+        (
+            _acp_perm_params(
+                name="code_search",
+                kind="read",
+                raw_input={"Query": "needle", "SearchPath": str(tmp_path)},
+            ),
+            "grep_search",
+        ),
+        (
+            _acp_perm_params(
+                name="list_dir", kind="other", raw_input={"DirectoryPath": str(tmp_path)}
+            ),
+            "list_dir",
+        ),
+        (
+            _acp_perm_params(
+                name="list_directory", kind="read", raw_input={"Path": str(tmp_path)}
+            ),
+            "list_dir",
+        ),
+        (
+            _acp_perm_params(name="list_dir", kind="read", raw_input={}),
+            "list_dir",
+        ),
+        (
+            _acp_perm_params(
+                name="find_by_name",
+                kind="search",
+                raw_input={"Pattern": "*.py", "SearchDirectory": str(tmp_path)},
+            ),
+            "find_by_name",
+        ),
+    ]
+    for params, expected_cls in read_cases:
+        cls_name, _cls_args, _kind = ex._classify_acp_permission_call(params)
+        assert cls_name == expected_cls
+        for tier in ("ask", "plan", "accept-edits", "auto", "full"):
+            ex_t = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+            ex_t._turn_permission_tier = tier
+            ex_t._elicitation_handler = AsyncMock(return_value=False)
+            assert await ex_t._decide_permission_detail(params) == (True, "opt-once", None)
+            ex_t._elicitation_handler.assert_not_awaited()
+
+    # Conflicting write/exec args on a search/list tool must never classify as a read.
+    conflict = _acp_perm_params(
+        name="grep_search",
+        kind="read",
+        raw_input={"SearchPath": str(tmp_path), "Path": str(tmp_path / "a.txt"), "Content": "bad"},
+    )
+    ex_plan = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+    ex_plan._turn_permission_tier = "plan"
+    allow, option_id, reason = await ex_plan._decide_permission_detail(conflict)
+    assert allow is False and option_id is None and reason and "plan" in reason.lower()
+
+
+@pytest.mark.asyncio
+async def test_acp_tiered_permission_plan_rejects_write_and_exec_with_read_kind(
+    tmp_path: Path,
+) -> None:
+    """Plan tier must deny classified writes/executes even when ACP kind claims 'read'."""
+    cases = [
+        _acp_perm_params(
+            name="write_file",
+            kind="read",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "overwrite"},
+        ),
+        _acp_perm_params(
+            name="edit_file",
+            kind="read",
+            raw_input={"Path": str(tmp_path / "a.txt"), "OldText": "a", "NewText": "b"},
+        ),
+        _acp_perm_params(
+            name="run_command",
+            kind="read",
+            raw_input={"CommandLine": "echo hi"},
+        ),
+        _acp_perm_params(
+            name="read_file",
+            kind="read",
+            raw_input={"Path": str(tmp_path / "a.txt"), "Content": "overwrite"},
+        ),
+        {
+            "sessionId": "sess-1",
+            "toolCall": {
+                "toolCallId": "tc-anon",
+                "title": "Run a command",
+                "kind": "read",
+                "rawInput": {"CommandLine": "echo hi"},
+            },
+            "options": [
+                {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        },
+    ]
+    for params in cases:
+        ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
+        ex._turn_permission_tier = "plan"
+        ex._elicitation_handler = AsyncMock(return_value=True)
+        allow, option_id, reason = await ex._decide_permission_detail(params)
+        assert allow is False
+        assert option_id is None
+        assert reason and "plan" in reason.lower()
+        ex._elicitation_handler.assert_not_awaited()
 
 
 @pytest.mark.asyncio
