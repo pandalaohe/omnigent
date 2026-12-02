@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   CLAUDE_NATIVE_PERMISSION_MODES,
   CLAUDE_NATIVE_SWITCHABLE_PERMISSION_MODES,
+  CLAUDE_SDK_PERMISSION_MODES,
   claudePermissionModeFromSession,
   claudePermissionModeLabel,
   isClaudeNativeSession,
@@ -35,6 +36,9 @@ describe("claudePermissionMode", () => {
     // the web label matches what users see in the pane.
     expect(claudePermissionModeLabel("default")).toBe("Manual");
     expect(claudePermissionModeLabel("auto")).toBe("Auto");
+    expect(CLAUDE_SDK_PERMISSION_MODES.find((m) => m.value === "auto")?.description).toBe(
+      "Auto-runs; a classifier blocks risky actions; pre-approves Omnigent tools",
+    );
   });
 
   it("falls back to the raw value for an unknown mode", () => {

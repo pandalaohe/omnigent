@@ -1,6 +1,14 @@
-import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
+import {
+  CLAUDE_NATIVE_PERMISSION_MODES,
+  CLAUDE_SDK_PERMISSION_MODES,
+} from "@/lib/claudePermissionMode";
 import { CODEX_APPROVAL_PRESETS } from "@/lib/codexApprovalMode";
-import { AGY_NATIVE_PERMISSION_TIERS, PI_PERMISSION_TIERS } from "@/lib/nativeHarnessModes";
+import { interfaceText } from "@/lib/interfaceText";
+import {
+  AGY_NATIVE_PERMISSION_TIERS,
+  HOST_TIER_AUTO_DESCRIPTION,
+  PI_PERMISSION_TIERS,
+} from "@/lib/nativeHarnessModes";
 import { speedOptionsForModel } from "@/lib/speedTiers";
 import type { HarnessCapability, SessionModeSet } from "@/lib/agentLabels";
 import { isAcpHarness } from "@/lib/agentLabels";
@@ -27,7 +35,7 @@ export const PERMISSION_DEFAULT_OPTIONS: Record<
   codex: CODEX_APPROVAL_PRESETS,
   "codex-native": CODEX_APPROVAL_PRESETS,
   "claude-native": CLAUDE_PERMISSION_OPTIONS,
-  "claude-sdk": CLAUDE_PERMISSION_OPTIONS,
+  "claude-sdk": CLAUDE_SDK_PERMISSION_MODES,
 };
 
 export type SessionModeContext = "default" | "create";
@@ -68,8 +76,16 @@ export function sessionModeHandler(
 export const ACP_HOST_TIER_OPTIONS = AGY_NATIVE_PERMISSION_TIERS.map((option) => ({
   value: `host-tier:${option.value}`,
   label: `Host tier · ${option.label}`,
-  description: option.description,
+  description: option.value === "auto" ? HOST_TIER_AUTO_DESCRIPTION : option.description,
 }));
+
+export function acpPermissionOptionDescription(option: {
+  description?: string | null;
+  concept?: string | null;
+}): string {
+  if (option.description) return option.description;
+  return interfaceText(option.concept ? "acpMappedModeDescription" : "acpUnmappedModeDescription");
+}
 
 export function sessionDefaultModeOptions(
   harness: string,

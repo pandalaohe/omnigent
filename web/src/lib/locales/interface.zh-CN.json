@@ -81,5 +81,7 @@
   "agentControlsAllowTerminalsDescription": "适用于所有主机。关闭后，此智能体的会话将移除终端启动、发送和申请访问工具，并拒绝直接调用；已有终端授权保持不变。",
   "agentControlsAllowTerminalsEnabledStatus": "已保存 · 已允许使用终端",
   "agentControlsAllowTerminalsDisabledStatus": "已保存 · 已关闭终端工具",
-  "agentControlsRefreshFailed": "保存前无法刷新当前智能体设置，请重试。"
+  "agentControlsRefreshFailed": "保存前无法刷新当前智能体设置，请重试。",
+  "acpMappedModeDescription": "设置智能体自身的模式，具体权限范围由该智能体决定。",
+  "acpUnmappedModeDescription": "设置智能体自身的模式。主机配置中未映射，不计入共享权限默认项。"
 }

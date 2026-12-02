@@ -122,8 +122,8 @@ export function permissionModeConcept(
 export const AGY_NATIVE_PERMISSION_TIER_LABEL_KEY = "omnigent.antigravity_native.permission_tier";
 export const AGY_NATIVE_DEFAULT_PERMISSION_TIER = "auto";
 export const AGY_NATIVE_FULL_PERMISSION_TIER = "full";
-export const AGY_RESTRICTED_HOOK_RULE =
-  'Restricted Antigravity modes check third-party PreToolUse hooks before launch. Enabled hooks or unreadable configuration block launch and identify the hook and file. Choose Full access or set the hook to "enabled": false in its source file. Plugin filters do not bypass this check. Other events do not block launch. Independent Omnigent policies still apply in every mode.';
+export const HOST_TIER_AUTO_DESCRIPTION =
+  "Allow tools by default and ask on severe-risk actions; no OS sandbox";
 export const AGY_NATIVE_PERMISSION_TIERS: NativeHarnessMode[] = [
   { value: "ask", label: "Ask every time", description: "Ask before each tool call", args: [] },
   { value: "plan", label: "Plan", description: "Planning and read-only tools only", args: [] },
@@ -136,7 +136,7 @@ export const AGY_NATIVE_PERMISSION_TIERS: NativeHarnessMode[] = [
   {
     value: "auto",
     label: "Auto",
-    description: "Allow tools except actions blocked by fixed risk rules; no OS sandbox",
+    description: "Antigravity's official Auto mode",
     args: [],
   },
   {
@@ -147,7 +147,9 @@ export const AGY_NATIVE_PERMISSION_TIERS: NativeHarnessMode[] = [
   },
 ];
 export const PI_PERMISSION_TIERS: NativeHarnessMode[] = AGY_NATIVE_PERMISSION_TIERS.map((option) =>
-  option.value === "auto" ? { ...option, label: "Omni auto" } : option,
+  option.value === "auto"
+    ? { ...option, label: "Omni auto", description: HOST_TIER_AUTO_DESCRIPTION }
+    : option,
 );
 export const PI_DEFAULT_PERMISSION_TIER = AGY_NATIVE_DEFAULT_PERMISSION_TIER;
 

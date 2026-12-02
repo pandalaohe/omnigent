@@ -322,6 +322,8 @@ import {
   useHarnessCapabilities,
 } from "@/lib/agentLabels";
 import {
+  ACP_HOST_TIER_OPTIONS,
+  acpPermissionOptionDescription,
   sessionDefaultModeOptions,
   sessionModeHandler,
   type HarnessCapabilityMap,
@@ -363,7 +365,6 @@ import {
   normalizeAgyPermissionTier,
   AGY_NATIVE_PERMISSION_TIERS,
   AGY_NATIVE_FULL_PERMISSION_TIER,
-  AGY_RESTRICTED_HOOK_RULE,
   AUTO_PERMISSION_MODE,
   CODEX_NATIVE_APPROVAL_MODES,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
@@ -4785,15 +4786,9 @@ function NewChatLandingContent({
             { value: "", label: "Default" },
             ...acpPermissionOptions.map((option) => ({
               ...option,
-              description:
-                option.description ??
-                "Sets the agent's own mode. What it covers is up to the agent.",
+              description: acpPermissionOptionDescription(option),
             })),
-            ...AGY_NATIVE_PERMISSION_TIERS.map((option) => ({
-              ...option,
-              value: `host-tier:${option.value}`,
-              label: `Host tier · ${option.label}`,
-            })),
+            ...ACP_HOST_TIER_OPTIONS,
           ]
         : selectionHarness
           ? effectivePermissionOptions(
@@ -10230,11 +10225,6 @@ function NewChatLandingContent({
             model={pickedModel}
             enabled={!sandboxSelected && !autoRoutingSelected}
           />
-          {selectedNativeHarness === "antigravity-native" && !autoRoutingSelected && (
-            <p role="note" className="text-xs text-muted-foreground">
-              {AGY_RESTRICTED_HOOK_RULE}
-            </p>
-          )}
           {supportsAgyPermissionTier &&
             !autoRoutingSelected &&
             agySkipMode === AGY_NATIVE_FULL_PERMISSION_TIER && (

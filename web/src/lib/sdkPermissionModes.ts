@@ -1,5 +1,5 @@
 import {
-  CLAUDE_NATIVE_PERMISSION_MODES,
+  CLAUDE_SDK_PERMISSION_MODES,
   type ClaudePermissionModeOption,
 } from "@/lib/claudePermissionMode";
 import { CODEX_APPROVAL_PRESETS } from "@/lib/codexApprovalMode";
@@ -11,7 +11,7 @@ const CODEX_SDK_APPROVAL_MODE_LABEL_KEY = "omnigent.codex_sdk.approval_mode";
 export function sdkPermissionOptions(
   harness: string | null | undefined,
 ): readonly ClaudePermissionModeOption[] | null {
-  if (harness === "claude-sdk") return CLAUDE_NATIVE_PERMISSION_MODES;
+  if (harness === "claude-sdk") return CLAUDE_SDK_PERMISSION_MODES;
   if (harness === "codex") return CODEX_APPROVAL_PRESETS;
   return null;
 }

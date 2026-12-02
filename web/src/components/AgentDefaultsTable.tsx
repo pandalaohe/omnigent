@@ -59,8 +59,12 @@ import {
 } from "@/lib/layeredValues";
 import { startEffortLevelsFor, reconcileEffortOnModelChange } from "@/lib/modelEffortOptions";
 import { reconcileSpeed } from "@/lib/speedTiers";
-import { sessionModeHandler, sessionDefaultModeOptions } from "@/lib/sessionDefaultModes";
-import type { HarnessCapabilityMap } from "@/lib/sessionDefaultModes";
+import {
+  acpPermissionOptionDescription,
+  sessionDefaultModeOptions,
+  sessionModeHandler,
+  type HarnessCapabilityMap,
+} from "@/lib/sessionDefaultModes";
 import { effortLevelsForFamily } from "@/lib/sessionCapabilities";
 
 export type AgentField = "permission" | "model" | "effort" | "speed";
@@ -322,8 +326,7 @@ function AgentLayerEditor({
       </div>
       {field === "permission" && acpHarness && value && (
         <p className="text-sm text-muted-foreground">
-          {options.find((option) => option.value === value)?.description ??
-            "Sets the agent's own mode. What it covers is up to the agent."}
+          {acpPermissionOptionDescription(options.find((option) => option.value === value) ?? {})}
         </p>
       )}
       {field === "model" && options.length > 0 && (

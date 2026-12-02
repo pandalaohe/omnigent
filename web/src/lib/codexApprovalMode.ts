@@ -38,7 +38,7 @@ export const CODEX_APPROVAL_PRESETS: readonly CodexRuntimeApprovalPreset[] = [
   {
     value: "read-only",
     label: "Read Only",
-    description: "Read workspace files, with approval required for edits or internet access",
+    description: "Read files only; approval required to edit files or access the internet",
   },
 ];
 
@@ -51,7 +51,8 @@ export const CODEX_CONFIGURED_PERMISSIONS_LABEL_KEY =
 export const CODEX_CONFIGURED_PERMISSION_OPTION = {
   value: "configured",
   label: "Configured permissions",
-  description: "Use the current Codex source configuration when starting a new session",
+  description:
+    "Uses your own ~/.codex/config.toml as-is with no Omnigent sandbox or approval overrides",
 } as const;
 
 /** Source configuration is selectable at launch; runtime callers disable its row. */

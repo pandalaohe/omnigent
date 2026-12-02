@@ -175,6 +175,7 @@ import {
   DEVIN_NATIVE_PERMISSION_MODES,
   agyPermissionTierFromSession,
 } from "@/lib/nativeHarnessModes";
+import { acpPermissionOptionDescription } from "@/lib/sessionDefaultModes";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { eventMatchesShortcutAction } from "@/lib/keyboardShortcutPreferences";
 import {
@@ -3411,8 +3412,7 @@ function ComposerImpl(
     (acpPermissionControl
       ? acpOptions.map((option) => ({
           ...option,
-          description:
-            option.description ?? "Sets the agent's own mode. What it covers is up to the agent.",
+          description: acpPermissionOptionDescription(option),
         }))
       : null) ??
     (sdkPermissionControl ? sdkPermissionOptions(sessionHarness) : null) ??
