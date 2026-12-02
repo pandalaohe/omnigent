@@ -612,7 +612,14 @@ async def _shuttle_ws_frames(
         except WebSocketDisconnect:
             return
         except RuntimeError as exc:
-            if "websocket.close" in str(exc) or "response already completed" in str(exc):
+            if any(
+                marker in str(exc)
+                for marker in (
+                    "websocket.close",
+                    "response already completed",
+                    "once a close message has been sent",
+                )
+            ):
                 return
             raise
         except ConnectionClosed as cc:

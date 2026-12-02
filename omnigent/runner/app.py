@@ -17868,7 +17868,10 @@ def create_runner_app(
             raise
         response = await client.get("/v1/model-options", timeout=13.0)
         response.raise_for_status()
-        rows = response.json().get("models", [])
+        payload = response.json()
+        if payload.get("ready") is False:
+            raise RuntimeError("Harness model options are not ready")
+        rows = payload.get("models", [])
         return [row for row in rows if isinstance(row, dict)]
 
     async def _runtime_available_commands_status(

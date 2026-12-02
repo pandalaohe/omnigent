@@ -8634,6 +8634,26 @@ async def test_acp_keep_warm_skips_when_idle_or_busy_and_reports_usage() -> None
 
 
 @pytest.mark.asyncio
+async def test_acp_harness_cold_model_options_marks_pending() -> None:
+    """The real cold ACP harness route exposes readiness without a 503."""
+    import httpx
+
+    from omnigent.inner import acp_harness
+
+    app = acp_harness.create_app()
+    app.state.harness_auth_token = "harness-secret"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v1/model-options", headers={"Authorization": "Bearer harness-secret"}
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"models": [], "ready": False}
+
+
+@pytest.mark.asyncio
 async def test_acp_harness_clear_route_auth_session_and_keep_warm_admission(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

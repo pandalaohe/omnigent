@@ -171,6 +171,28 @@ async def test_extension_ui_response(method, reply, expected, timeout):
         assert handler.call_args.args[0].ask_user_question["questions"][0]["header"] == "Editor"
 
 
+async def test_pi_harness_busy_model_options_marks_pending(monkeypatch):
+    """The real busy Pi harness route exposes readiness without a 503."""
+    from omnigent.inner import pi_harness
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(executor_factory=lambda: PiExecutor(pi_path="/usr/bin/pi"))
+    monkeypatch.setattr(pi_harness, "ExecutorAdapter", lambda **kwargs: adapter)
+    app = pi_harness.create_app()
+    app.state.harness_auth_token = "harness-secret"
+    adapter._in_flight["busy"] = SimpleNamespace()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v1/model-options", headers={"Authorization": "Bearer harness-secret"}
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"models": [], "ready": False}
+
+
 async def test_extension_ui_timeout_closes_prompt_and_drops_late_reply():
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext

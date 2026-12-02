@@ -13953,11 +13953,12 @@ async def _remove_session_worktree_best_effort(
             host_id,
         )
         return False
-    except WorktreeHostRefusalError:
+    except WorktreeHostRefusalError as exc:
         _logger.warning(
-            "Best-effort worktree removal (%s) refused for %s",
+            "Best-effort worktree removal (%s) refused for %s: %s",
             reason,
             worktree_path,
+            exc,
         )
         return False
     except WorktreeProxyError:

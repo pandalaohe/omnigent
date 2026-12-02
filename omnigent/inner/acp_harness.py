@@ -523,7 +523,7 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
             return denied
         async with adapter._lock:
             if executor is None or not executor.model_options_ready:
-                return JSONResponse({"models": []}, status_code=503)
+                return JSONResponse({"models": [], "ready": False})
             return JSONResponse({"models": executor.model_options(include_observation=True)})
 
     @app.post("/v1/sessions/{conversation_id}/clear")

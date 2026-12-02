@@ -355,7 +355,7 @@ def create_app() -> FastAPI:
         async with adapter._lock:
             executor = adapter._executor
             if adapter._in_flight:
-                return JSONResponse({"models": []}, status_code=503)
+                return JSONResponse({"models": [], "ready": False})
             if not isinstance(executor, PiExecutor):
                 return JSONResponse({"models": []})
             try:

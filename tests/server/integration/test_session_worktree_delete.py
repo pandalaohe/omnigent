@@ -1042,6 +1042,7 @@ async def test_safe_cleanup_fence_distinguishes_host_refusal_from_uncertain_resu
             if "Best-effort worktree removal" in record.getMessage()
         ]
         assert len(warnings) == 1
+        assert "worktree is dirty" in warnings[0].getMessage()
         assert warnings[0].exc_info is None
 
 

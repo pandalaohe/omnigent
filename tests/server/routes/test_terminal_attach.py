@@ -467,8 +467,9 @@ class _FakeRunnerWSFactory:
     [
         WebSocketDisconnect(),
         RuntimeError("Unexpected ASGI message 'websocket.send' after websocket.close"),
+        RuntimeError('Cannot call "send" once a close message has been sent.'),
     ],
-    ids=["disconnect", "asgi-send-after-close"],
+    ids=["disconnect", "asgi-send-after-close", "starlette-send-after-close"],
 )
 async def test_shuttle_ws_frames_browser_close_is_not_a_task_crash(
     caplog: pytest.LogCaptureFixture, close_error: Exception

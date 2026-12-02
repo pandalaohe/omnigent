@@ -1699,6 +1699,54 @@ async def test_pi_model_options_transient_readiness_uses_bounded_empty_retry(
 
 
 @pytest.mark.asyncio
+async def test_pi_model_options_forwards_real_harness_pending_and_http_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unified runner preserves harness readiness and genuine HTTP failures."""
+    spec = _harness_spec("pi")
+    registered: dict[str, Any] = {}
+    real_register = model_option_routes.register_model_option_routes
+
+    def capture_registration(app: FastAPI, **kwargs: Any) -> None:
+        registered.update(kwargs)
+        real_register(app, **kwargs)
+
+    monkeypatch.setattr("omnigent.runner.app.register_model_option_routes", capture_registration)
+    app, pm = await _build_app_for_spec(spec)
+    registered["_session_spec_cache"]["child"] = spec
+    replies = iter(
+        [
+            httpx.Response(200, json={"models": [], "ready": False}),
+            httpx.Response(200, json={"models": [{"id": "model-a"}]}),
+            httpx.Response(503, json={"models": []}),
+        ]
+    )
+
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return next(replies)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://harness"
+    ) as harness:
+        pm._client = harness
+        async with _runner_client(app) as client:
+            pending = await client.get("/v1/sessions/child/model-options")
+            ready = await client.get("/v1/sessions/child/model-options")
+            failed = await client.get("/v1/sessions/child/model-options")
+
+    assert pending.status_code == 200, pending.text
+    assert pending.json() == {"models": [], "ready": False}
+    assert ready.status_code == 200, ready.text
+    assert ready.json() == {"models": [{"id": "model-a"}]}
+    assert failed.status_code == 503, failed.text
+    assert failed.json() == {"models": []}
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("config_model", "expected_default"),
     [
