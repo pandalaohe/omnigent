@@ -20,6 +20,15 @@ export const ALWAYS_STEER_ENTRY = settingsEntry({
   keywords: ["composer", "queue", "follow-up", "send", "interrupt", "running turn"],
 });
 
+export const SEND_VIEWING_MARKER_ENTRY = settingsEntry({
+  id: "send-viewing-marker",
+  section: "general",
+  label: "Send active file with messages",
+  description:
+    "Include [Viewing: <path>] for the file open in the Files tab when sending a message. Click ✕ on the composer chip to skip it for one message.",
+  keywords: ["composer", "file", "files", "viewing", "marker", "path", "context"],
+});
+
 export const BACKGROUND_SESSION_TITLES_ENTRY = settingsEntry({
   id: "background-session-titles",
   section: "general",
@@ -285,6 +294,7 @@ export const SESSION_CHOICE_ENTRY = settingsEntry({
 export const GENERAL_SETTINGS = [
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   ALWAYS_STEER_ENTRY,
+  SEND_VIEWING_MARKER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   SESSION_CHOICE_ENTRY,

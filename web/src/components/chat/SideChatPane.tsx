@@ -144,7 +144,10 @@ import {
   type MentionState,
   type TaggedMentions,
 } from "@/lib/composerMentions";
+import { stripTrailingViewingMarkerFromDraft } from "@/lib/activeViewingTarget";
 import { clearLocalReviewContexts } from "@/lib/localReviewContext";
+import { useSessionViewingTarget } from "@/hooks/useSessionViewingTarget";
+import { ComposerViewingChip } from "@/components/composer/ComposerViewingChip";
 import {
   getSessionDraft,
   setSessionMentions,
@@ -220,7 +223,8 @@ function loadRecalledGridText(childId: string, text: string): void {
  * The caller writes `mentions` with `setSessionMentions` after the draft's text.
  */
 function recallGridQueuedDraft(message: Pick<QueuedMessage, "text" | "replyDraft">) {
-  const restored = restoreReplyDraft(message.text, message.replyDraft);
+  const stripped = stripTrailingViewingMarkerFromDraft(message.text, message.replyDraft);
+  const restored = restoreReplyDraft(stripped.text, stripped.replyDraft);
   const recalled = recallGridDraft(
     restored.text,
     restored.quotes.map((quote) => quote.before),
@@ -1295,6 +1299,7 @@ function SideChatComposer({
     enabled: !pending && ready,
     starting,
   });
+  const viewing = useSessionViewingTarget(gridCell && !pending ? childId : undefined);
   // /help lists what this side chat offers; shown locally, never sent as a turn.
   const showHelp = useCallback(() => {
     const lines = Object.entries(menuCommands).map(([name, desc]) => `${name} — ${desc}`);
@@ -1434,7 +1439,15 @@ function SideChatComposer({
     }
     // A grid cell sends what the full-screen composer sends: tags expanded, review comments kept.
     const composed = gridCell
-      ? buildOutgoingMessage({ quotes, text }, trimmed, sendContext, files)
+      ? buildOutgoingMessage(
+          { quotes, text },
+          trimmed,
+          {
+            ...sendContext,
+            viewingTarget: highlight.kind === "shell" ? null : viewing.activeTarget,
+          },
+          files,
+        )
       : {
           text: serializeReplyDraft({ quotes, text: trimmed }),
           replyDraft: snapshotReplyDraft({ quotes, text: trimmed }),
@@ -1459,7 +1472,10 @@ function SideChatComposer({
       )
     ) {
       clearComposer(composerKey);
-      if (gridCell) clearLocalReviewContexts(childId);
+      if (gridCell) {
+        clearLocalReviewContexts(childId);
+        viewing.consumeAfterSend();
+      }
       onSend();
       enqueueMessage(message, outgoing, parts, replyDraft, childId);
       return;
@@ -1467,7 +1483,10 @@ function SideChatComposer({
     // A running Codex chat refuses a steered /compact; keep the draft as the main composer does.
     if (isCompactControl(harness, message, outgoing) && rejectBusyCompact(childId)) return;
     clearComposer(composerKey);
-    if (gridCell) clearLocalReviewContexts(childId);
+    if (gridCell) {
+      clearLocalReviewContexts(childId);
+      viewing.consumeAfterSend();
+    }
     onSend();
     void send(message, agentId, outgoing, {
       pinnedConversationId: childId,
@@ -1547,6 +1566,13 @@ function SideChatComposer({
         <ComposerFeedbackRow data-testid="side-chat-command-notice" data-escape-owner="">
           {commandNotice}
         </ComposerFeedbackRow>
+      )}
+      {/* Active Files place chip for grid sessions — dismissed for one message via ✕. */}
+      {gridCell && !pending && (
+        <ComposerViewingChip
+          target={viewing.activeTarget}
+          onDismiss={viewing.dismissForNextMessage}
+        />
       )}
       {/* Its design tool requests still on their way (none yet for a chat not started). */}
       {!pending && <DesignOutboxStrip conversationId={childId} widthClassName="mx-3 w-auto" />}

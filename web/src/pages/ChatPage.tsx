@@ -2,8 +2,14 @@ import {
   listCallingDefaultCatalogs,
   type CallingDefaultsCatalogRow,
 } from "@/lib/callingDefaultsApi";
+import {
+  stripTrailingViewingMarker,
+  stripTrailingViewingMarkerFromDraft,
+} from "@/lib/activeViewingTarget";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
+import { useSessionViewingTarget } from "@/hooks/useSessionViewingTarget";
+import { ComposerViewingChip } from "@/components/composer/ComposerViewingChip";
 import {
   EditSentMessageContext,
   useEditSentMessage,
@@ -3391,6 +3397,7 @@ function ComposerImpl(
       : undefined);
   const openGithubTab = useOpenGithubTab();
   const tabsSidebar = useTabsSidebar();
+  const viewing = useSessionViewingTarget(composerSessionId ?? undefined);
   const lonePrUrl =
     composerGit.prCount === 1 && composerGit.prs.length === 1 ? composerGit.prs[0]!.url : null;
   // The tabs sidebar shows a lone PR in its own tab; the classic panel shows it by itself
@@ -4810,8 +4817,9 @@ function ComposerImpl(
     loadText: (text) => {
       setCommandError(null);
       dismissMention();
-      const sessionTokens = recallSessionMentions(text).sessions.map((it) => it.token!);
-      const recalled = recallFileMentions(text, sessionTokens);
+      const recalledSource = stripTrailingViewingMarker(text);
+      const sessionTokens = recallSessionMentions(recalledSource).sessions.map((it) => it.token!);
+      const recalled = recallFileMentions(recalledSource, sessionTokens);
       loadIntoComposer(recalled.text, [], { validateFiles: true });
       // After the load, which clears file mentions while restoring session mentions.
       setMentionedItems(recalled.files);
@@ -5138,10 +5146,12 @@ function ComposerImpl(
     // the harness's "[Attached: <path>]" wording (the vendor reads the on-disk
     // path; no upload), sessions as "[Session: …]". A tagged session also adds
     // one tool hint at the end.
+    // Snapshot the active file at send time (not queue/attach time); omit for `!` shell commands.
+    const sendViewingTarget = highlight.kind === "shell" ? null : viewing.activeTarget;
     const outgoing = buildOutgoingMessage(
       draft,
       goalMessage ?? authoredOutgoingText(fullText, trimmed),
-      sendContext,
+      { ...sendContext, viewingTarget: sendViewingTarget },
       files,
     );
     // Sending while a prior response is streaming is fine — the
@@ -5159,6 +5169,7 @@ function ComposerImpl(
     resetMentions();
     clearAttachments();
     if (conversationId) clearLocalReviewContexts(conversationId);
+    viewing.consumeAfterSend();
     setMention(null);
   };
 
@@ -5496,6 +5507,13 @@ function ComposerImpl(
             the header clearance down into a blank band, and here the overlays
             anchored to this form (background-task pill) float above it. */}
         <RunnerLogRunawayBanner labels={runnerLogLabels} fallbackLabels={runnerLogFallbackLabels} />
+        {/* Active Files place chip — dismissed for one message via ✕. */}
+        {!isReadOnly && (
+          <ComposerViewingChip
+            target={viewing.activeTarget}
+            onDismiss={viewing.dismissForNextMessage}
+          />
+        )}
         {/* Design tool requests still on their way to this session. */}
         <DesignOutboxStrip conversationId={conversationId} widthClassName="mx-3 w-auto" />
         {/* Queued messages — peeks above the workspace bar like the
@@ -5514,9 +5532,17 @@ function ComposerImpl(
             const target = queuedMessages.find((m) => m.queueId === queueId);
             if (!target) return;
             dequeueMessage(queueId);
-            loadIntoComposer(target.text, target.files ?? [], {
-              replyDraft: target.replyDraft,
-              source: target,
+            const recalledQueued = stripTrailingViewingMarkerFromDraft(
+              target.text,
+              target.replyDraft,
+            );
+            loadIntoComposer(recalledQueued.text, target.files ?? [], {
+              replyDraft: recalledQueued.replyDraft,
+              source: {
+                ...target,
+                text: recalledQueued.text,
+                replyDraft: recalledQueued.replyDraft,
+              },
             });
           }}
           onSteer={(queueId) => steerMessage(queueId)}

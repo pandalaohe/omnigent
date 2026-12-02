@@ -69,12 +69,72 @@ describe("buildOutgoingMessage", () => {
     expect(serializeReplyDraft(outgoing.replyDraft!)).toBe(outgoing.text);
     expect(outgoing.text).toContain("> quoted");
   });
+
+  it("snapshots the active viewing file at send time and preserves quote/part/session invariants", () => {
+    const first = buildOutgoingMessage(
+      { text: "explain this", quotes: [] },
+      "explain this",
+      { ...none, viewingTarget: { kind: "workspace", path: "src/old.ts" } },
+      [],
+    );
+    expect(first.text).toBe("explain this\n\n[Viewing: src/old.ts]");
+
+    const switched = buildOutgoingMessage(
+      { text: "explain this", quotes: [] },
+      "explain this",
+      { ...none, viewingTarget: { kind: "workspace", path: "src/new.ts" } },
+      [],
+    );
+    expect(switched.text).toBe("explain this\n\n[Viewing: src/new.ts]");
+
+    const dismissed = buildOutgoingMessage(
+      { text: "explain this", quotes: [] },
+      "explain this",
+      { ...none, viewingTarget: null },
+      [],
+    );
+    expect(dismissed.text).toBe("explain this");
+
+    const photo = new File([new Uint8Array(1)], "sample.png", { type: "image/png" });
+    assignLabels([photo], []);
+    const quotedAndTagged = buildOutgoingMessage(
+      {
+        text: "check @auth on [image 1]",
+        quotes: [{ id: "q", before: "", text: "quoted" }],
+      },
+      "ignored",
+      {
+        mentions: [session],
+        reviewComments: [comment],
+        viewingTarget: { kind: "workspace", path: "docs/design.md" },
+      },
+      [photo],
+    );
+    expect(quotedAndTagged.text).toBe(
+      `> quoted\n\ncheck ${session.marker} on \n\n` +
+        `${formatLocalReviewComments([comment], { includeInstruction: false })}\n\n` +
+        `[Viewing: docs/design.md]\n\n${SESSION_MENTION_HINT}`,
+    );
+    expect(composerPartsToText(quotedAndTagged.parts!)).toBe(quotedAndTagged.text);
+    expect(serializeReplyDraft(quotedAndTagged.replyDraft!)).toBe(quotedAndTagged.text);
+  });
+
+  it("formats shared-folder viewing targets cleanly when supplied", () => {
+    const outgoing = buildOutgoingMessage(
+      { text: "summarize", quotes: [] },
+      "summarize",
+      { ...none, viewingTarget: { kind: "shared", folderId: "sharebox", path: "outbox/note.md" } },
+      [],
+    );
+    expect(outgoing.text).toBe("summarize\n\n[Viewing: shared:sharebox/outbox/note.md]");
+  });
 });
 
 describe("carriesMessageContext", () => {
   const bare = { text: "/review", quotes: [] };
   it.each([
     ["nothing extra", bare, [], none, false],
+    ["a viewing target alone", bare, [], { ...none, viewingTarget: "src/app.ts" }, false],
     ["a quote", { ...bare, quotes: [{ id: "q", before: "", text: "x" }] }, [], none, true],
     ["a file", bare, [new File(["x"], "x.txt")], none, true],
     ["a tag", bare, [], { mentions: [file], reviewComments: [] }, true],

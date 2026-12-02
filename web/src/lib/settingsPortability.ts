@@ -51,6 +51,10 @@ import {
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
 } from "./workspaceTabPreferences";
+import {
+  FILE_BROWSER_STORAGE_KEY,
+  notifyFileBrowserPreferencesChanged,
+} from "./fileBrowserPreferences";
 
 /** localStorage keys that constitute exportable user preferences. */
 const EXPORTABLE_KEYS = [
@@ -66,6 +70,7 @@ const EXPORTABLE_KEYS = [
   "omnigent:default-workspace-panel",
   "omnigent:default-workspace-tab",
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
+  FILE_BROWSER_STORAGE_KEY,
   "omnigent:default-transcript-view",
   "omnigent:hide-unconfigured-harnesses",
   FOLD_ASSISTANT_NARRATION_STORAGE_KEY,
@@ -232,6 +237,7 @@ export function applyImportedSettings(imported: ExportedSettings): number {
   notifyCodeBlockWordWrapChanged();
   notifyPeerSessionMessageDisplayChanged();
   notifySessionRowQuickActionsChanged();
+  notifyFileBrowserPreferencesChanged();
   notifyTerminalThemeChanged();
   const nextPins = readPinnedWorkspaceTabs();
   const removedPins = previousPins.filter((tab) => !nextPins.includes(tab));

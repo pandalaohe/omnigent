@@ -3403,6 +3403,7 @@ function AppShellImpl() {
       workspaceRoot,
       workspaceHome,
       sessionHostId: activeSession?.hostId ?? null,
+      viewingFilePath: !tabsSidebar ? selectedFilePath : undefined,
     }),
     [
       openFileViewer,
@@ -3416,6 +3417,8 @@ function AppShellImpl() {
       workspaceRoot,
       workspaceHome,
       activeSession?.hostId,
+      tabsSidebar,
+      selectedFilePath,
     ],
   );
 

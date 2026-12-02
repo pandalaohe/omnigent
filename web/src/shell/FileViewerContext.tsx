@@ -77,6 +77,8 @@ interface FileViewerContextType {
   workspaceHome: string | null;
   /** Host running the session, so desktop-only file actions can check it is this machine. */
   sessionHostId?: string | null;
+  /** Active file path in classic (non-tabs) sidebars so the composer tracks it. */
+  viewingFilePath?: string | null;
 }
 
 export const FileViewerContext = createContext<FileViewerContextType | null>(null);

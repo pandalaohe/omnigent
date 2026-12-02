@@ -153,10 +153,12 @@ import {
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  SEND_VIEWING_MARKER_ENTRY,
   SESSION_CHOICE_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
 } from "@/pages/settings/search/catalog/general";
+import { useSendViewingMarker, writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
 import {
   APPEARANCE_DATA_ENTRY,
   CODE_FONT_FAMILY_ENTRY,
@@ -2376,6 +2378,29 @@ function AlwaysSteerControl() {
   );
 }
 
+/**
+ * Send the open Files tab path as `[Viewing: <path>]` with outgoing messages (on by default).
+ */
+function SendViewingMarkerControl() {
+  const enabled = useSendViewingMarker();
+  return (
+    <SettingsItem
+      entry={SEND_VIEWING_MARKER_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={SEND_VIEWING_MARKER_ENTRY} className="flex-1" note={null} />
+      <Switch
+        {...settingsControlProps(SEND_VIEWING_MARKER_ENTRY)}
+        checked={enabled}
+        onCheckedChange={writeSendViewingMarker}
+        data-testid="send-viewing-marker-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.send_viewing_marker"
+      />
+    </SettingsItem>
+  );
+}
+
 function ComposerSendShortcutControl() {
   const [enabled, setEnabled] = useState(() => readSubmitWithModEnter());
   const toggle = useCallback((next: boolean) => {
@@ -2673,6 +2698,9 @@ function GeneralSection() {
           <ComposerSendShortcutControl />
           <div className="mt-4 border-t border-border pt-4">
             <AlwaysSteerControl />
+          </div>
+          <div className="mt-4 border-t border-border pt-4">
+            <SendViewingMarkerControl />
           </div>
         </SettingsGroup>
         {isFeatureEnabled(info, "project_kanban") && (

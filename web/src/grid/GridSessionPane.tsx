@@ -425,6 +425,7 @@ export function GridSessionPane({
       workspaceHome: environment.data?.home ?? null,
       sessionHostId: session?.hostId,
       isChangedPath,
+      viewingFilePath: !tabsSidebar ? (workspace.selectedFilePath ?? null) : undefined,
     }),
     [
       tabsSidebar,
@@ -439,6 +440,7 @@ export function GridSessionPane({
       environment.data,
       session?.hostId,
       isChangedPath,
+      workspace.selectedFilePath,
     ],
   );
   const rightRailTab =

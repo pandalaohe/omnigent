@@ -1,4 +1,5 @@
 import type { Comment } from "@/hooks/useComments";
+import { formatViewingMarker, type ViewingTarget } from "@/lib/activeViewingTarget";
 import {
   expandMentionTokens,
   stripTrailingSessionMentionHint,
@@ -21,11 +22,14 @@ export interface ComposerSendContext {
   mentions: readonly InlineMention[];
   /** Local review comments attached to the draft. */
   reviewComments: Comment[];
+  /** Active open file snapshotted at send time as `[Viewing: <path>]`. */
+  viewingTarget?: ViewingTarget | string | null;
 }
 
 /**
  * Whether a send carries more than a bare command: a quote, an attachment, a
- * tag or a review comment makes slash-command text an ordinary message.
+ * tag or a review comment makes slash-command text an ordinary message. A passive
+ * viewing target never blocks slash commands or turns an empty draft sendable.
  */
 export function carriesMessageContext(
   draft: ReplyDraft,
@@ -39,14 +43,15 @@ export function carriesMessageContext(
 
 /**
  * The message a composer sends: each tag token becomes its marker where it
- * sits, review comments follow the authored text, and a tagged session adds
- * one tool hint at the end. *plainText* is the text sent when there are no
- * quotes; with quotes, the draft's own text and quote preambles are used.
+ * sits, review comments and the active `[Viewing: <path>]` marker follow the
+ * authored text, and a tagged session adds one tool hint at the end.
+ * *plainText* is the text sent when there are no quotes; with quotes, the
+ * draft's own text and quote preambles are used.
  */
 export function buildOutgoingMessage(
   draft: ReplyDraft,
   plainText: string,
-  { mentions, reviewComments }: ComposerSendContext,
+  { mentions, reviewComments, viewingTarget }: ComposerSendContext,
   files: readonly File[],
 ): ReturnType<typeof planComposerSend> {
   const hasAuthoredText = !!draft.text.trim() || draft.quotes.some((quote) => quote.before.trim());
@@ -54,10 +59,12 @@ export function buildOutgoingMessage(
     reviewComments.length > 0
       ? formatLocalReviewComments(reviewComments, { includeInstruction: !hasAuthoredText })
       : "";
+  const viewingMarker = formatViewingMarker(viewingTarget);
+  const trailingContext = [reviewContext, viewingMarker].filter(Boolean).join("\n\n");
   const tagsSessions = mentions.some((mention) => mention.marker.startsWith("[Session: "));
   const prepareText = (text: string) => {
     if (!tagsSessions) return text;
-    return reviewContext
+    return trailingContext
       ? (stripTrailingSessionMentionHint(text) ?? text)
       : withSessionMentionHint(text, true);
   };
@@ -68,11 +75,11 @@ export function buildOutgoingMessage(
     prepareText(plainText),
     { transformText: (text) => expandMentionTokens(text, mentions) },
   );
-  if (!reviewContext) return plan;
-  // Generated review text cannot claim an authored attachment token.
+  if (!trailingContext) return plan;
+  // Generated review/viewing text cannot claim an authored attachment token.
   const outgoing = appendReplyDraft(restoreReplyDraft(plan.text, plan.replyDraft), {
     quotes: [],
-    text: withSessionMentionHint(reviewContext, tagsSessions),
+    text: withSessionMentionHint(trailingContext, tagsSessions),
   });
   const text = serializeReplyDraft(outgoing);
   return {

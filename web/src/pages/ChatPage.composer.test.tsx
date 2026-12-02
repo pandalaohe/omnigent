@@ -11,6 +11,12 @@ import {
 } from "@/lib/localReviewContext";
 import { create } from "zustand";
 import {
+  resetWorkspaceTabsSessionsForTests,
+  workspaceTabsSession,
+} from "@/shell/workspaceTabs/workspaceTabsSessions";
+import { writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
+import { resetActiveViewingTargetsForTests } from "@/lib/activeViewingTarget";
+import {
   SHELL_MENTION_REFUSAL,
   SHELL_OWNER_REFUSAL,
   SHELL_QUOTE_REFUSAL,
@@ -12482,5 +12488,137 @@ describe("Composer model and effort in ⌘K", () => {
     expect(composerPaletteSettings.renders).toBe(0);
     expect(settingLabels()).not.toContain("Model");
     expect(settingLabels()).not.toContain("Reasoning Effort");
+  });
+});
+
+describe("Composer viewing marker", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    resetWorkspaceTabsSessionsForTests();
+    resetActiveViewingTargetsForTests();
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    resetWorkspaceTabsSessionsForTests();
+    resetActiveViewingTargetsForTests();
+  });
+
+  function renderViewingComposer(conversationId = "conv_viewing") {
+    const previous = useChatStore.getState();
+    onTestFinished(() => useChatStore.setState(previous, true));
+    setComposerState({ conversationId, skills: [] });
+    const onSend = vi.fn();
+    const props = composerProps({ onSend });
+    render(
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
+        }}
+      >
+        <QueryClientProvider client={new QueryClient()}>
+          <TooltipProvider>
+            <Composer {...props} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </CapabilitiesProvider>,
+    );
+    return { onSend, props };
+  }
+
+  it("snapshots the switched file at send time, drops on close, and respects ✕ for one message", async () => {
+    const { store } = workspaceTabsSession("conv_viewing");
+    const { onSend } = renderViewingComposer("conv_viewing");
+
+    // 1. Open file A, attach a file to the draft, then switch to file B before hitting send:
+    //    send snapshots file B (the open file at send time), never file A at attach/queue time.
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/first.ts" } }, { opener: "user" });
+    });
+    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/first.ts");
+
+    act(() => {
+      useChatStore.getState().addComposerAttachment({ path: "src/queued.ts", isDir: false });
+    });
+    fireEvent.change(textarea(), {
+      target: { value: `${textarea().value}review this` },
+    });
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "src/second.ts" } }, { opener: "user" });
+    });
+    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/second.ts");
+
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0]?.[0]).toBe(
+      "[Attached: src/queued.ts] review this\n\n[Viewing: src/second.ts]",
+    );
+
+    // 2. Clicking ✕ hides the chip for the next message only, then re-arms after sending.
+    fireEvent.click(screen.getByTestId("composer-viewing-dismiss"));
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "no marker message" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend.mock.calls[1]?.[0]).toBe("no marker message");
+
+    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/second.ts");
+    fireEvent.change(textarea(), { target: { value: "marker returns" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend.mock.calls[2]?.[0]).toBe("marker returns\n\n[Viewing: src/second.ts]");
+
+    // 3. Closing the active file clears the chip and omits any marker.
+    const tabId = store.selectedTabId()!;
+    await act(async () => {
+      await store.navigate(tabId, { kind: "files" }, { replace: true });
+    });
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "after close" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend.mock.calls[3]?.[0]).toBe("after close");
+  });
+
+  it("sends none when file_browser setting is off and keeps slash/shell commands clean", async () => {
+    const { store } = workspaceTabsSession("conv_viewing_setting");
+    await act(async () => {
+      await store.open({ place: { kind: "files", path: "README.md" } }, { opener: "user" });
+    });
+    const { sessionHarness } = useChatStore.getState();
+    onTestFinished(() => useChatStore.setState({ sessionHarness }));
+    setComposerState({ conversationId: "conv_viewing_setting", skills: [] });
+    useChatStore.setState({ sessionHarness: "codex-native" });
+    const onSend = vi.fn();
+    const props = composerProps({ isNativeWrapper: true, permissionLevel: null, onSend });
+    render(
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
+        }}
+      >
+        <QueryClientProvider client={new QueryClient()}>
+          <TooltipProvider>
+            <Composer {...props} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: README.md");
+
+    // Native `!` shell command does not append `[Viewing: ...]` into bash input.
+    fireEvent.change(textarea(), { target: { value: "!git status" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("!git status", undefined);
+
+    // Turning the setting off hides the chip and sends none.
+    act(() => {
+      writeSendViewingMarker(false);
+    });
+    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "explain readme" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend.mock.calls[1]?.[0]).toBe("explain readme");
   });
 });
