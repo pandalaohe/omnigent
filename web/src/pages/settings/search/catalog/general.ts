@@ -231,6 +231,21 @@ export const GLOBAL_SHORTCUT_ENTRIES = settingsEntryFamily({
     shortcut === "show" ? GLOBAL_SHORTCUT_ENTRY : FLOATING_COMPOSER_SHORTCUT_ENTRY,
 });
 
+export const VOICE_INPUT_ENTRY = settingsEntry({
+  id: "voice-input",
+  section: "general",
+  label: "Voice input",
+  description: "Speech-to-text provider, word list and cleanup instructions for voice dictation.",
+  keywords: ["voice", "speech", "dictation", "microphone", "transcription", "cleanup"],
+  focus: "speechSource",
+  parts: {
+    speechSource: "Speech source",
+  },
+  partChoices: {
+    speechSource: ["Built-in · server first", "Built-in · browser first", "Third-party provider"],
+  },
+});
+
 export const SESSION_POLLING_ENTRY = settingsEntry({
   id: "session-polling",
   section: "general",
@@ -238,11 +253,17 @@ export const SESSION_POLLING_ENTRY = settingsEntry({
   description:
     "Limits polling by recent session activity and controls background and Goal session ordering.",
   keywords: ["poll", "polling", "window", "background", "goal", "sessions", "navigation"],
+  focus: "window",
+  parts: {
+    window: "Polling window",
+    background: "Deprioritize background and Goal sessions while polling",
+  },
 });
 
 export const GENERAL_SETTINGS = [
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   ALWAYS_STEER_ENTRY,
+  VOICE_INPUT_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,

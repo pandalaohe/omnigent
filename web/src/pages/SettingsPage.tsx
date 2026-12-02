@@ -159,6 +159,7 @@ import {
   SESSION_POLLING_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
+  VOICE_INPUT_ENTRY,
 } from "@/pages/settings/search/catalog/general";
 import { MOBILE_CONTROLS_ENTRY } from "@/pages/settings/search/catalog/mobileControls";
 import {
@@ -172,6 +173,7 @@ import {
   SESSION_COLLAB_ENTRY,
 } from "@/pages/settings/search/catalog/multiSession";
 import {
+  COMPACT_PROGRESS_ENTRY,
   CONTEXT_USAGE_ENTRY,
   TASK_BOARD_ENTRY,
   USAGE_BOARD_ENTRY,
@@ -575,14 +577,18 @@ export function SettingsPage() {
   // login_url; gates the Account section so SSO users get it too.
   const hasAuthSession = info !== "loading" && info.login_url !== null;
   const { section } = useSettingsRoute();
+  const legacyDestination = settingsLegacyDestination(
+    location.pathname,
+    {
+      sessionCollab: isFeatureEnabled(info, "session_peer_messaging"),
+      usageBoard: usageBoardAvailable(info),
+      taskBoard: taskBoardAvailable(info),
+    },
+    location.hash,
+  );
   useEffect(() => {
-    const destination = settingsLegacyDestination(
-      location.pathname,
-      isFeatureEnabled(info, "session_peer_messaging"),
-      location.hash,
-    );
-    if (destination) {
-      const [path, anchor] = destination.split("#");
+    if (legacyDestination) {
+      const [path, anchor] = legacyDestination.split("#");
       const [pathname, destinationSearch] = path.split("?");
       const search = new URLSearchParams(location.search);
       for (const [key, value] of new URLSearchParams(destinationSearch)) search.set(key, value);
@@ -593,18 +599,21 @@ export function SettingsPage() {
         },
       );
     }
-  }, [info, location.pathname, location.search, location.hash, navigate]);
+  }, [legacyDestination, location.search, location.hash, navigate]);
   useEffect(() => {
+    if (legacyDestination) return;
     const id = location.hash.slice(1);
     if (!id) return;
     const target = document.getElementById(id);
     if (target instanceof HTMLDetailsElement) target.open = true;
     target?.scrollIntoView?.();
-  }, [location.hash, section]);
+  }, [legacyDestination, location.hash, section]);
   // Per-section page view: `settings.appearance`, `settings.account`, etc. The
   // hook re-keys on pathname, so switching sections re-fires under the new id.
   // `section` is a closed SettingsSectionId union (no PII / unbounded values).
   useOmnigentPageView(`settings.${section}`);
+
+  if (legacyDestination) return null;
 
   // Members / Policies / Global instructions / Sharing are admin-only
   // management surfaces that own their full layout (their own PageScroll +
@@ -1346,17 +1355,21 @@ function ColorThemeControl() {
 
 function CompactProgressIndicatorControl() {
   const enabled = useContextIndicatorMode() === "compact";
-  const labelId = useId();
   const toggle = useCallback((next: boolean) => {
     writeContextIndicatorMode(next ? "compact" : CONTEXT_INDICATOR_DEFAULT);
   }, []);
   return (
-    <div className="flex items-start justify-between gap-6">
+    <SettingsItem
+      entry={COMPACT_PROGRESS_ENTRY}
+      id={COMPACT_PROGRESS_ENTRY.id}
+      className="flex items-start justify-between gap-6"
+    >
       <div className="flex flex-col">
-        <span id={labelId} className="text-ui font-medium">
+        <span id={settingsLabelId(COMPACT_PROGRESS_ENTRY)} className="text-ui font-medium">
           Compact progress
         </span>
         <span
+          id={settingsDescriptionId(COMPACT_PROGRESS_ENTRY)}
           className="text-sm text-muted-foreground"
           title="Make the context ring reach 100% at the automatic Compact point instead of the full context total."
         >
@@ -1364,14 +1377,14 @@ function CompactProgressIndicatorControl() {
         </span>
       </div>
       <Switch
-        aria-labelledby={labelId}
+        {...settingsControlProps(COMPACT_PROGRESS_ENTRY)}
         checked={enabled}
         onCheckedChange={toggle}
         data-testid="compact-progress-indicator-toggle"
         className="mt-0.5 shrink-0"
         componentId="settings.context_usage.compact_progress_indicator"
       />
-    </div>
+    </SettingsItem>
   );
 }
 
@@ -2643,8 +2656,16 @@ function GeneralSection() {
             <ProjectKanbanBoardControl />
           </SettingsGroup>
         )}
-        <SettingsGroup title={interfaceText("voiceInput")} testId="settings-group-voice-input">
-          <VoiceInputSettings />
+        <SettingsItem entry={VOICE_INPUT_ENTRY} id={VOICE_INPUT_ENTRY.id}>
+          <SettingsGroup title={interfaceText("voiceInput")} testId="settings-group-voice-input">
+            <VoiceInputSettings />
+          </SettingsGroup>
+        </SettingsItem>
+        <SettingsGroup title="Terminal" testId="settings-group-terminal">
+          <TerminalClipboardControl />
+        </SettingsGroup>
+        <SettingsGroup title="Links" testId="settings-group-links">
+          <ArtifactSharingSettings />
         </SettingsGroup>
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
           <BackgroundSessionTitlesControl />
@@ -2665,18 +2686,12 @@ function GeneralSection() {
             </SettingsItem>
           </div>
         </SettingsGroup>
-        <SettingsGroup title="Terminal" testId="settings-group-terminal">
-          <TerminalClipboardControl />
-        </SettingsGroup>
-        <ProactiveAgentGroup />
         {desktopAppHandoffSupported() && (
           <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
             <OpenInDesktopAppControl />
           </SettingsGroup>
         )}
-        <SettingsGroup title="Links" testId="settings-group-links">
-          <ArtifactSharingSettings />
-        </SettingsGroup>
+        <ProactiveAgentGroup />
         <BrowserAgentToolsSettingsGroup />
         <TrustedRemoteHostsSettingsGroup />
         {(globalShortcut || widenWindowForRightSidebar) && (
@@ -2707,6 +2722,7 @@ function multiSessionTabForHash(
 ): MultiSessionTabId | undefined {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
   if (!raw) return undefined;
+  if (raw === "session-choice-limits") return "session-choice";
   if (raw === "child-idle") return "child-sessions";
   const target = parseSettingsHash(hash);
   const id = target?.id ?? raw;
@@ -2870,7 +2886,7 @@ function UsageSection() {
           >
             <div className="flex flex-col gap-6">
               <CompactProgressIndicatorControl />
-              <ContextUsageSettings />
+              <ContextUsageSettings deferPersistence />
             </div>
           </SettingsGroup>
         </SettingsItem>

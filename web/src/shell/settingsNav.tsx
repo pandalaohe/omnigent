@@ -158,12 +158,12 @@ export function settingsNavGroups(
     { id: "multi-session", label: "Multi-session", icon: LayersIcon },
     { id: "alerts", label: "Alerts & approvals", icon: BellIcon },
     { id: "usage", label: "Usage & boards", icon: GaugeIcon },
+    { id: "system", label: interfaceText("settingsSystem"), icon: MonitorIcon },
     { id: "appearance", label: "Appearance", icon: PaletteIcon },
     { id: "git", label: "Git", icon: GitBranchIcon },
     { id: "mobile-controls", label: "Mobile controls", icon: SmartphoneIcon },
     { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
-    { id: "system", label: interfaceText("settingsSystem"), icon: MonitorIcon },
   ];
   // Provider credentials and MCP accounts have separate settings pages.
   if (integrationsEnabled) {
@@ -174,7 +174,7 @@ export function settingsNavGroups(
     });
   }
   if (mcpEnabled) {
-    general.splice(general.findIndex((item) => item.id === "appearance") + 1, 0, {
+    general.splice(general.findIndex((item) => item.id === "system") + 1, 0, {
       id: "mcp",
       label: "MCP",
       icon: PlugIcon,
@@ -308,11 +308,24 @@ const LEGACY_SETTINGS_SECTIONS: Record<string, { section: SettingsSectionId; anc
   navigation: { section: "general", anchor: "session-polling" },
 };
 
+export interface SettingsLegacyRedirectFlags {
+  sessionCollab?: boolean;
+  usageBoard?: boolean;
+  taskBoard?: boolean;
+}
+
 const LEGACY_GENERAL_HASHES: Record<
   string,
-  { section: SettingsSectionId; anchor: string; requiresCollab?: boolean }
+  {
+    section: SettingsSectionId;
+    anchor: string;
+    requiresCollab?: boolean;
+    requiresUsageBoard?: boolean;
+    requiresTaskBoard?: boolean;
+  }
 > = {
   "session-choice": { section: "multi-session", anchor: "session-choice" },
+  "session-choice-limits": { section: "multi-session", anchor: "session-choice-limits" },
   "session-collab": {
     section: "multi-session",
     anchor: "session-collab",
@@ -323,15 +336,26 @@ const LEGACY_GENERAL_HASHES: Record<
   "child-idle": { section: "multi-session", anchor: "child-idle" },
   "keep-warm": { section: "multi-session", anchor: "keep-warm" },
   "context-usage": { section: "usage", anchor: "context-usage" },
-  "usage-settings": { section: "usage", anchor: "usage-settings" },
-  "task-board-settings": { section: "usage", anchor: "task-board-settings" },
+  "usage-settings": { section: "usage", anchor: "usage-settings", requiresUsageBoard: true },
+  "task-board-settings": {
+    section: "usage",
+    anchor: "task-board-settings",
+    requiresTaskBoard: true,
+  },
 };
 
 export function settingsLegacyDestination(
   pathname: string,
-  sessionCollabEnabled: boolean,
+  sessionCollabOrFlags: boolean | SettingsLegacyRedirectFlags,
   hash = "",
 ): string | null {
+  const flags: SettingsLegacyRedirectFlags =
+    typeof sessionCollabOrFlags === "boolean"
+      ? { sessionCollab: sessionCollabOrFlags }
+      : sessionCollabOrFlags;
+  const sessionCollabEnabled = Boolean(flags.sessionCollab);
+  const usageBoardEnabled = Boolean(flags.usageBoard);
+  const taskBoardEnabled = Boolean(flags.taskBoard);
   const segments = pathname.split("/");
   const index = segments.lastIndexOf("settings");
   if (index >= 0 && segments[index + 1] === "harnesses") {
@@ -356,7 +380,12 @@ export function settingsLegacyDestination(
     const base = separator === -1 ? rawHash : rawHash.slice(0, separator);
     const suffix = separator === -1 ? "" : rawHash.slice(separator);
     const hashTarget = LEGACY_GENERAL_HASHES[base];
-    if (hashTarget && (!hashTarget.requiresCollab || sessionCollabEnabled)) {
+    if (
+      hashTarget &&
+      (!hashTarget.requiresCollab || sessionCollabEnabled) &&
+      (!hashTarget.requiresUsageBoard || usageBoardEnabled) &&
+      (!hashTarget.requiresTaskBoard || taskBoardEnabled)
+    ) {
       return `${segments.slice(0, index + 1).join("/")}/${hashTarget.section}#${hashTarget.anchor}${suffix}`;
     }
   }

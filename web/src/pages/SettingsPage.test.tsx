@@ -44,6 +44,7 @@ import * as host from "@/lib/host";
 import * as adminView from "@/lib/adminView";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { UPDATE_MODE_ENTRY } from "@/pages/settings/search/catalog/updates";
+import { EMPTY_CHOICE } from "@/pages/settings/sessionChoice/sessionChoiceData";
 import { settingsDescriptionId } from "@/pages/settings/search/settingsControl";
 import { useSettingsAvailability } from "@/pages/settings/search/useSettingsAvailability";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
@@ -63,6 +64,7 @@ import { expectSettingsPages } from "@/test/settingsPaging";
 import {
   DEFAULT_USAGE_CONTEXT_PREFERENCES,
   usageContextLevelKey,
+  usageContextSourceKey,
   writeUsageContextPreferences,
 } from "@/lib/usageContextPreferences";
 
@@ -353,9 +355,9 @@ vi.mock("@/components/ui/select", async () => {
 vi.mock("@/components/ContextUsageSettings", async (importOriginal) => {
   const actual = await importOriginal<typeof ContextUsageModule>();
   return {
-    ContextUsageSettings: () =>
+    ContextUsageSettings: (props: Parameters<typeof actual.ContextUsageSettings>[0]) =>
       mocks.realContextUsage ? (
-        <actual.ContextUsageSettings />
+        <actual.ContextUsageSettings {...props} />
       ) : (
         <div data-testid="context-usage-settings">
           Context source and overrides
@@ -3740,7 +3742,7 @@ describe("Settings S3 placement moves", () => {
     mocks.taskBoardEnabled = false;
   });
 
-  it("orders General with Voice input after Composer and flagged Projects, without moved groups or anchor nav", () => {
+  it("orders General with Voice input after Composer and flagged Projects while preserving remaining group order", () => {
     renderPage("/settings/general");
     expect(screen.queryByRole("navigation", { name: "General settings sections" })).toBeNull();
     expect(screen.queryByTestId("settings-group-approvals")).toBeNull();
@@ -3748,18 +3750,46 @@ describe("Settings S3 placement moves", () => {
     expect(screen.queryByTestId("settings-group-context-usage")).toBeNull();
     expect(screen.queryByTestId("settings-group-usage-settings")).toBeNull();
     expect(screen.queryByTestId("settings-group-task-board")).toBeNull();
-    expect(screen.getByTestId("settings-group-composer").nextElementSibling).toBe(
-      screen.getByTestId("settings-group-voice-input"),
-    );
+    const voiceWrapper = screen
+      .getByTestId("settings-group-voice-input")
+      .closest('[data-settings-item="voice-input"]');
+    expect(voiceWrapper).not.toBeNull();
+    expect(screen.getByTestId("settings-group-composer").nextElementSibling).toBe(voiceWrapper);
+    const terminal = screen.getByTestId("settings-group-terminal");
+    const links = screen.getByTestId("settings-group-links");
+    const sessions = screen.getByTestId("settings-group-sessions");
+    expect(voiceWrapper?.nextElementSibling).toBe(terminal);
+    expect(terminal.nextElementSibling).toBe(links);
+    expect(links.nextElementSibling).toBe(sessions);
     cleanup();
 
     mocks.projectKanban = true;
+    mocks.advisorAvailable = true;
     renderPage("/settings/general");
     const composer = screen.getByTestId("settings-group-composer");
     const projects = screen.getByTestId("settings-group-projects");
-    const voiceInput = screen.getByTestId("settings-group-voice-input");
+    const voiceItem = screen
+      .getByTestId("settings-group-voice-input")
+      .closest('[data-settings-item="voice-input"]');
     expect(composer.nextElementSibling).toBe(projects);
-    expect(projects.nextElementSibling).toBe(voiceInput);
+    expect(projects.nextElementSibling).toBe(voiceItem);
+    const orderedTestIds = [
+      "settings-group-composer",
+      "settings-group-projects",
+      "settings-group-voice-input",
+      "settings-group-terminal",
+      "settings-group-links",
+      "settings-group-sessions",
+      "settings-group-conversation-links",
+      "settings-group-proactive-agent",
+    ].filter((id) => screen.queryByTestId(id) !== null);
+    for (let i = 0; i < orderedTestIds.length - 1; i++) {
+      const earlier = screen.getByTestId(orderedTestIds[i]);
+      const later = screen.getByTestId(orderedTestIds[i + 1]);
+      expect(
+        Boolean(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
+    }
   });
 
   it("renders Multi-session tabs without folds, gates Session collaboration, and switches tabs on later hash navigation", async () => {
@@ -3909,14 +3939,146 @@ describe("Settings S3 placement moves", () => {
     },
   );
 
-  it("keeps session-collab redirects gated when peer messaging is off", async () => {
+  it.each([
+    "/settings/general#session-collab",
+    "/settings/general#usage-settings",
+    "/settings/general#task-board-settings",
+  ])("keeps %s redirect gated when its feature flag is off", async (path) => {
     mocks.sessionCollabEnabled = false;
-    renderPage("/settings/general#session-collab", <FullLocationProbe />);
+    mocks.usageBoardEnabled = false;
+    mocks.taskBoardEnabled = false;
+
+    renderPage(path, <FullLocationProbe />);
+    await act(async () => {});
+    expect(screen.getByTestId("full-location").textContent).toBe(path);
+    expect(screen.queryByTestId("settings-group-session-collab")).toBeNull();
+    expect(screen.queryByTestId("settings-group-usage-settings")).toBeNull();
+    expect(screen.queryByTestId("settings-group-task-board")).toBeNull();
+  });
+
+  it("canonicalizes /settings/context-usage?ctx=... before mounting so ctx clears and stays cleared on reload", async () => {
+    mocks.realContextUsage = true;
+    writeUsageContextPreferences({
+      ...DEFAULT_USAGE_CONTEXT_PREFERENCES,
+      contextList: {
+        entries: [{ agentName: "claude", harness: "claude-native", model: "" }],
+        severalOpen: false,
+      },
+    });
+    const ctx = usageContextSourceKey({
+      hostId: "",
+      agentName: "claude",
+      harness: "claude-native",
+      model: "claude-opus-5-5",
+    });
+    const first = renderPage(
+      `/settings/context-usage?ctx=${encodeURIComponent(ctx)}&keep=1`,
+      <FullLocationProbe />,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        "/settings/usage?keep=1#context-usage",
+      ),
+    );
+    expect(await screen.findByRole("spinbutton", { name: /Context total/i })).toBeVisible();
+    const landedUrl = screen.getByTestId("full-location").textContent ?? "";
+    first.unmount();
+
+    // Reloading at the canonical URL does not reopen the model editor.
+    renderPage(landedUrl, <FullLocationProbe />);
     await act(async () => {});
     expect(screen.getByTestId("full-location").textContent).toBe(
-      "/settings/general#session-collab",
+      "/settings/usage?keep=1#context-usage",
     );
-    expect(screen.queryByTestId("settings-group-session-collab")).toBeNull();
+    expect(screen.queryByRole("spinbutton", { name: /Context total/i })).toBeNull();
+  });
+
+  it("redirects /settings/general#session-choice-limits and reveals Limits after the document loads", async () => {
+    let resolveChoice!: (response: Response) => void;
+    const choicePromise = new Promise<Response>((resolve) => {
+      resolveChoice = resolve;
+    });
+    mocks.authenticatedFetch.mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/v1/me/session-choice") && !url.includes("/meters")) {
+        return choicePromise;
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            connections: [],
+            preferences: { settings: {} },
+            meters: [],
+            running: {},
+            floors: {},
+            tiles: {},
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+    const scrollIntoView = vi.fn();
+    const originalScroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      renderPage("/settings/general#session-choice-limits", <FullLocationProbe />);
+      await waitFor(() =>
+        expect(screen.getByTestId("full-location").textContent).toBe(
+          "/settings/multi-session#session-choice-limits",
+        ),
+      );
+      expect(screen.getByRole("tab", { name: "Session choice" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      expect(document.getElementById("session-choice-limits")).toBeNull();
+
+      await act(async () => {
+        resolveChoice(
+          new Response(
+            JSON.stringify({
+              revision: "rev-1",
+              capabilities: { documentVersions: [1, 2], limitRules: true, effectiveLimits: true },
+              settings: { ...EMPTY_CHOICE, schemaVersion: 2 },
+            }),
+            { status: 200 },
+          ),
+        );
+      });
+      await waitFor(() => expect(document.getElementById("session-choice-limits")).not.toBeNull());
+      const limitsDetails = document.getElementById("session-choice-limits") as HTMLDetailsElement;
+      expect(limitsDetails.open).toBe(true);
+      expect(scrollIntoView).toHaveBeenCalled();
+    } finally {
+      Element.prototype.scrollIntoView = originalScroll;
+    }
+  });
+
+  it("reveals and focuses Voice input, Polling fields and Compact progress directly via hash", async () => {
+    renderPage("/settings/general#voice-input");
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "Speech source" })).toHaveFocus(),
+    );
+    cleanup();
+
+    renderPage("/settings/general#session-polling:window");
+    await waitFor(() => expect(screen.getByLabelText("Polling window")).toHaveFocus());
+    cleanup();
+
+    renderPage("/settings/general#session-polling:background");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", {
+          name: "Deprioritize background and Goal sessions while polling",
+        }),
+      ).toHaveFocus(),
+    );
+    cleanup();
+
+    renderPage("/settings/usage#compact-progress");
+    await waitFor(() =>
+      expect(screen.getByTestId("compact-progress-indicator-toggle")).toHaveFocus(),
+    );
   });
 
   it("persists moved polling and mobile-controls settings to their existing keys", () => {

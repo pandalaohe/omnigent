@@ -102,12 +102,29 @@ describe("settingsNavGroups", () => {
       "multi-session",
       "alerts",
       "usage",
+      "system",
       "appearance",
       "git",
       "mobile-controls",
       "shortcuts",
       "import",
+    ]);
+    const withConnections = settingsNavGroups(false, false, false, false, true, true, true).find(
+      (group) => group.title === "General",
+    );
+    expect(withConnections?.items.map((item) => item.id)).toEqual([
+      "general",
+      "multi-session",
+      "alerts",
+      "usage",
       "system",
+      "mcp",
+      "appearance",
+      "git",
+      "integrations",
+      "mobile-controls",
+      "shortcuts",
+      "import",
     ]);
     expect(
       settingsNavGroups(false, false, false, false, false, true)
@@ -685,6 +702,9 @@ describe("useSettingsRoute", () => {
     expect(settingsLegacyDestination("/settings/general", false, "#session-choice")).toBe(
       "/settings/multi-session#session-choice",
     );
+    expect(settingsLegacyDestination("/settings/general", false, "#session-choice-limits")).toBe(
+      "/settings/multi-session#session-choice-limits",
+    );
     expect(settingsLegacyDestination("/settings/general", false, "#session-choice:addGroup")).toBe(
       "/settings/multi-session#session-choice:addGroup",
     );
@@ -710,12 +730,18 @@ describe("useSettingsRoute", () => {
     expect(
       settingsLegacyDestination("/ml/omnigent-embed/settings/general", false, "#context-usage"),
     ).toBe("/ml/omnigent-embed/settings/usage#context-usage");
-    expect(settingsLegacyDestination("/settings/general", false, "#usage-settings")).toBe(
-      "/settings/usage#usage-settings",
-    );
-    expect(settingsLegacyDestination("/settings/general", false, "#task-board-settings")).toBe(
-      "/settings/usage#task-board-settings",
-    );
+    expect(
+      settingsLegacyDestination("/settings/general", { usageBoard: false }, "#usage-settings"),
+    ).toBeNull();
+    expect(
+      settingsLegacyDestination("/settings/general", { usageBoard: true }, "#usage-settings"),
+    ).toBe("/settings/usage#usage-settings");
+    expect(
+      settingsLegacyDestination("/settings/general", { taskBoard: false }, "#task-board-settings"),
+    ).toBeNull();
+    expect(
+      settingsLegacyDestination("/settings/general", { taskBoard: true }, "#task-board-settings"),
+    ).toBe("/settings/usage#task-board-settings");
     expect(settingsLegacyDestination("/settings/general", false, "#always-steer")).toBeNull();
   });
 

@@ -1,5 +1,13 @@
 import { settingsEntry } from "./types";
 
+export const COMPACT_PROGRESS_ENTRY = settingsEntry({
+  id: "compact-progress",
+  section: "usage",
+  label: "Compact progress",
+  description: "Fill the ring to the Compact point.",
+  keywords: ["compact", "progress", "ring", "context", "indicator"],
+});
+
 export const CONTEXT_USAGE_ENTRY = settingsEntry({
   id: "context-usage",
   section: "usage",
@@ -26,4 +34,9 @@ export const TASK_BOARD_ENTRY = settingsEntry({
   keywords: ["task", "board", "sources"],
 });
 
-export const USAGE_SETTINGS = [CONTEXT_USAGE_ENTRY, USAGE_BOARD_ENTRY, TASK_BOARD_ENTRY] as const;
+export const USAGE_SETTINGS = [
+  COMPACT_PROGRESS_ENTRY,
+  CONTEXT_USAGE_ENTRY,
+  USAGE_BOARD_ENTRY,
+  TASK_BOARD_ENTRY,
+] as const;

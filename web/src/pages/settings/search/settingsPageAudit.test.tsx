@@ -793,7 +793,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       },
       { url: "/v1/me/usage/lines?running=1", body: { tiles: {} } },
     ],
-    ready: [{ row: "session-choice" }],
+    ready: [{ row: "session-choice" }, "Save session choice"],
     states: { "session-choice": ["session choice open"] },
   },
   {

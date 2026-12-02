@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link } from "@/lib/routing";
+import { Link, useLocation } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
@@ -77,6 +77,7 @@ function ReserveExemptWorkTypes({
 
 export function SessionChoiceSettings() {
   const info = useServerInfo();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const dirty = useRef(false);
   const draftRevision = useRef("");
@@ -118,6 +119,12 @@ export function SessionChoiceSettings() {
       draftRevision.current = savedRevision;
     }
   }, [savedSettings, savedRevision]);
+  useEffect(() => {
+    if (!draft || location.hash !== "#session-choice-limits") return;
+    const target = globalThis.document.getElementById("session-choice-limits");
+    if (target instanceof HTMLDetailsElement) target.open = true;
+    target?.scrollIntoView?.();
+  }, [draft, location.hash, location.key]);
   const selectedHost = hosts.data?.find((item) => item.host_id === host);
   const hostIds = [
     ...new Set([

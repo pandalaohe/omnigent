@@ -8,6 +8,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { SettingRow } from "@/components/SettingsFields";
+import { SESSION_POLLING_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 export function SessionNavigationSettings() {
   const preferences = useSessionNavigationPreferences();
@@ -46,7 +48,7 @@ export function SessionNavigationSettings() {
       >
         <Input
           id="session-polling-active-window"
-          aria-label="Polling window"
+          {...settingsControlProps(SESSION_POLLING_ENTRY, "window")}
           type="number"
           inputMode="numeric"
           min={1}
@@ -66,7 +68,7 @@ export function SessionNavigationSettings() {
           hint="Keep unread sessions with background work or a Goal in polling order. Sessions waiting for your answer still come first."
         >
           <Switch
-            aria-label="Deprioritize background and Goal sessions while polling"
+            {...settingsControlProps(SESSION_POLLING_ENTRY, "background")}
             checked={preferences.deprioritizeBackgroundSessions}
             onCheckedChange={(enabled) =>
               writeSessionNavigationPreferences({

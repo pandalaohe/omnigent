@@ -22,7 +22,7 @@ def test_terminal_editor_pin_handle_clears_page_label(
     pinned: int,
 ) -> None:
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(f"{appearance_url}/settings/shortcuts")
+    page.goto(f"{appearance_url}/settings/mobile-controls")
     row = page.get_by_role("region", name="Top row", exact=True)
     count = row.get_by_test_id("terminal-bar-pinned-top")
     expect(count).to_have_text("0")

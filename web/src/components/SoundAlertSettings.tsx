@@ -268,14 +268,16 @@ export function SoundAlertSettings() {
         </p>
       )}
 
-      <div className="border-t border-border pt-3">
+      <div className="space-y-3 border-t border-border pt-3">
         <SettingRow label="Quiet hours">
           <Switch
             aria-label="Quiet hours"
             checked={account.quietHours.enabled}
             onCheckedChange={(enabled) => updateQuietHours({ enabled })}
           />
-          <div className="flex items-center gap-2">
+        </SettingRow>
+        <SettingRow label="Quiet hours window" indent={1}>
+          <div className="flex flex-wrap items-center gap-2">
             <Input
               type="time"
               aria-label="Quiet hours start"

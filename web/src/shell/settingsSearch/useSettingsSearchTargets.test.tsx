@@ -187,10 +187,15 @@ describe("useSettingsSearchTargets and S3 moved sections", () => {
     expect(firstPath("Approvals & Questions")).toBe("/settings/alerts#approvals-timeout");
     expect(firstPath("Sound alerts")).toBe("/settings/alerts#sound-alerts");
     expect(firstPath("Context limits")).toBe("/settings/usage#context-usage");
+    expect(firstPath("Compact progress")).toBe("/settings/usage#compact-progress");
     expect(firstPath("Usage board")).toBe("/settings/usage#usage-settings");
     expect(firstPath("Task board")).toBe("/settings/usage#task-board-settings");
     expect(firstPath("Mobile controls")).toBe("/settings/mobile-controls#mobile-controls");
+    expect(firstPath("Voice input")).toBe("/settings/general#voice-input");
     expect(firstPath("Polling window")).toBe("/settings/general#session-polling");
+    expect(firstPath("Deprioritize background and Goal sessions while polling")).toBe(
+      "/settings/general#session-polling:background",
+    );
     expect(firstPath("Open sub-agents in the Workspace panel")).toBe(
       "/settings/general#open-subagents-in-panel",
     );
