@@ -6032,3 +6032,776 @@ async def test_codex_helper_stop_ownership_and_finalization(tmp_path, monkeypatc
             if case in {"replacement-report", "spawn-during-report"}:
                 assert "new_thread" in bridge.read_active_child_turns(tmp_path)
         assert len(reports) == (0 if case == "total-deadline" else 1)
+
+
+@pytest.mark.asyncio
+async def test_acp_auto_compact_idle_once_per_crossing_queue_and_advertised() -> None:
+    """ACP auto-/compact fires bare /compact idle, once per crossing, after queued input."""
+
+    class _TurnScriptedHarnessClient(_ScriptedHarnessClient):
+        def __init__(
+            self,
+            turn_frames: list[list[str]],
+            *,
+            commands_payload: dict[str, Any],
+            gate_turn_index: int | None = None,
+            on_commands_get: Any = None,
+            gate_commands: bool = False,
+        ) -> None:
+            super().__init__([])
+            self._turn_frames = list(turn_frames)
+            self._commands_payload = commands_payload
+            self._gate_turn_index = gate_turn_index
+            self._on_commands_get = on_commands_get
+            self._gate_commands = gate_commands
+            self.turn_started = asyncio.Event()
+            self.release_gate = asyncio.Event()
+            self.commands_started = asyncio.Event()
+            self.release_commands = asyncio.Event()
+            self.turn_done_events: list[asyncio.Event] = [asyncio.Event() for _ in turn_frames]
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            del kwargs
+            if url == "/v1/available-commands":
+                if self._gate_commands:
+                    self.commands_started.set()
+                    await self.release_commands.wait()
+                if self._on_commands_get is not None:
+                    self._on_commands_get()
+                return httpx.Response(200, json=self._commands_payload)
+            return httpx.Response(404)
+
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            import copy
+
+            del method, url, timeout
+            idx = len(self.posted_bodies)
+            self.posted_bodies.append(copy.deepcopy(json))
+            frames = self._turn_frames[idx] if idx < len(self._turn_frames) else []
+            done_evt = self.turn_done_events[idx] if idx < len(self.turn_done_events) else None
+            gated = self._gate_turn_index == idx
+            client = self
+
+            class _Ctx:
+                status_code = 200
+
+                async def __aenter__(self) -> _Handle:
+                    return _Handle()
+
+                async def __aexit__(self, *_: Any) -> None:
+                    return None
+
+            class _Handle:
+                status_code = 200
+
+                async def aiter_text(self) -> Any:
+                    if gated:
+                        client.turn_started.set()
+                        await client.release_gate.wait()
+                    for frame in frames:
+                        yield frame
+                    if done_evt is not None:
+                        done_evt.set()
+
+            return _Ctx()
+
+    def _completed_frames(
+        resp_id: str,
+        *,
+        context_tokens: int,
+        limit: int | None,
+        compaction: bool = False,
+    ) -> list[str]:
+        usage: dict[str, Any] = {
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "total_tokens": 120,
+            "context_tokens": context_tokens,
+            "context_window": 1_048_576,
+        }
+        if limit is not None:
+            usage["auto_compact_token_limit"] = limit
+        out = [_sse({"type": "response.created", "response": {"id": resp_id}})]
+        if compaction:
+            out.append(_sse({"type": "response.compaction.completed", "summary": ""}))
+        out.append(
+            _sse(
+                {
+                    "type": "response.completed",
+                    "response": {"id": resp_id, "status": "completed", "usage": usage},
+                }
+            )
+        )
+        return out
+
+    def _last_user_text(body: dict[str, Any]) -> str:
+        items = body.get("content") or []
+        for item in reversed(items):
+            if isinstance(item, dict) and item.get("role") == "user":
+                content = item.get("content")
+                if isinstance(content, list) and content:
+                    text = content[-1].get("text")
+                    if isinstance(text, str):
+                        return text
+        return ""
+
+    async def _settle_auto_compact(runner_app: Any) -> None:
+        for _ in range(5):
+            tasks = list(runner_app.state.acp_auto_compact_tasks.values())
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.sleep(0)
+
+    async def _wait_for_turns(hc: _TurnScriptedHarnessClient, runner_app: Any, count: int) -> None:
+        from tests._helpers.polling import poll_until_async
+
+        await poll_until_async(
+            lambda: len(hc.posted_bodies) >= count and hc.turn_done_events[count - 1].is_set(),
+            timeout_s=5.0,
+        )
+        await _settle_auto_compact(runner_app)
+
+    # 1. Idle crossing fires bare /compact once; staying above threshold does not loop;
+    #    dropping below threshold re-arms for a second crossing.
+    hc1 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("r1", context_tokens=300_000, limit=400_000),
+            _completed_frames("r2", context_tokens=420_000, limit=400_000),
+            # Auto-compact stays >= limit (no drop): must NOT loop.
+            _completed_frames("r3", context_tokens=410_000, limit=400_000, compaction=True),
+            # Another user turn still >= limit: still same crossing, must NOT re-fire.
+            _completed_frames("r4", context_tokens=430_000, limit=400_000),
+            # Drops below threshold -> re-arms.
+            _completed_frames("r5", context_tokens=15_000, limit=400_000),
+            # Second crossing -> fires a second bare /compact.
+            _completed_frames("r6", context_tokens=405_000, limit=400_000),
+            _completed_frames("r7", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+    )
+    spec_ag = _harness_spec("ag-acp")
+
+    async def _resolve_ag(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec_ag
+
+    app1 = create_runner_app(
+        process_manager=_FakeProcessManager(hc1),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid1 = "a1b2c3d4e5f64789a0b1c2d3e4f50001"
+    async with _runner_client(app1) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid1, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 1"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 1)
+        assert len(hc1.posted_bodies) == 1
+
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 2"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 3)
+        assert len(hc1.posted_bodies) == 3
+        assert _last_user_text(hc1.posted_bodies[2]) == "/compact"
+
+        # Turn 4 still >= limit: must not re-fire auto-compact.
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 4"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 4)
+        assert len(hc1.posted_bodies) == 4
+        assert not _body_carries_text(hc1.posted_bodies[3], "/compact")
+
+        # Turn 5 drops below threshold, then Turn 6 crosses again -> fires second /compact.
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 5"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 5)
+        await client.post(
+            f"/v1/sessions/{sid1}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 6"}],
+            },
+        )
+        await _wait_for_turns(hc1, app1, 7)
+        assert _last_user_text(hc1.posted_bodies[6]) == "/compact"
+
+    # 2. Queued user input runs BEFORE auto-/compact; /compact fires only at the next idle point.
+    hc2 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("q1", context_tokens=450_000, limit=400_000),
+            _completed_frames("q2", context_tokens=460_000, limit=400_000),
+            _completed_frames("q3", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+        gate_turn_index=0,
+    )
+    app2 = create_runner_app(
+        process_manager=_FakeProcessManager(hc2),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid2 = "a1b2c3d4e5f64789a0b1c2d3e4f50002"
+    async with _runner_client(app2) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid2, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid2}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "first"}],
+            },
+        )
+        await asyncio.wait_for(hc2.turn_started.wait(), timeout=2.0)
+        # Queue user input while turn 1 is still active.
+        await client.post(
+            f"/v1/sessions/{sid2}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "delivery_mode": "queue",
+                "content": [{"type": "input_text", "text": "queued second"}],
+            },
+        )
+        hc2.release_gate.set()
+        await _wait_for_turns(hc2, app2, 3)
+        assert [_last_user_text(body) for body in hc2.posted_bodies] == [
+            "first",
+            "queued second",
+            "/compact",
+        ]
+
+    # 3. Unadvertised /compact never fires; non-agy ACP without threshold never fires.
+    hc3 = _TurnScriptedHarnessClient(
+        [_completed_frames("u1", context_tokens=450_000, limit=400_000)],
+        commands_payload={
+            "commands": [{"name": "plan", "description": "Plan"}],
+            "known": True,
+            "ready": True,
+        },
+    )
+    app3 = create_runner_app(
+        process_manager=_FakeProcessManager(hc3),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid3 = "a1b2c3d4e5f64789a0b1c2d3e4f50003"
+    async with _runner_client(app3) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid3, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid3}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "no compact cmd"}],
+            },
+        )
+        await _wait_for_turns(hc3, app3, 1)
+        assert len(hc3.posted_bodies) == 1
+
+    hc4 = _TurnScriptedHarnessClient(
+        [_completed_frames("g1", context_tokens=450_000, limit=None)],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+    )
+    spec_grok = _harness_spec("grok")
+
+    async def _resolve_grok(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec_grok
+
+    app4 = create_runner_app(
+        process_manager=_FakeProcessManager(hc4),  # type: ignore[arg-type]
+        spec_resolver=_resolve_grok,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid4 = "a1b2c3d4e5f64789a0b1c2d3e4f50004"
+    async with _runner_client(app4) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid4, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid4}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "non-agy turn"}],
+            },
+        )
+        await _wait_for_turns(hc4, app4, 1)
+        assert len(hc4.posted_bodies) == 1
+
+    # 4. Transient /v1/available-commands error preserves pending until commands are ready.
+    hc5 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("t1", context_tokens=450_000, limit=400_000),
+            _completed_frames("t2", context_tokens=460_000, limit=400_000),
+            _completed_frames("t3", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={"commands": [], "known": False, "ready": False},
+    )
+    app5 = create_runner_app(
+        process_manager=_FakeProcessManager(hc5),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid5 = "a1b2c3d4e5f64789a0b1c2d3e4f50005"
+    async with _runner_client(app5) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid5, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid5}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "transient cmd 1"}],
+            },
+        )
+        await _wait_for_turns(hc5, app5, 1)
+        assert len(hc5.posted_bodies) == 1
+
+        hc5._commands_payload = {
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        }
+        await client.post(
+            f"/v1/sessions/{sid5}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "transient cmd 2"}],
+            },
+        )
+        await _wait_for_turns(hc5, app5, 3)
+        assert _last_user_text(hc5.posted_bodies[2]) == "/compact"
+
+    # 5. Active permission switch defers auto-compact without dropping pending; fires when clear.
+    from types import SimpleNamespace
+
+    hc6 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("p1", context_tokens=450_000, limit=400_000),
+            _completed_frames("p2", context_tokens=460_000, limit=400_000),
+            _completed_frames("p3", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+    )
+    app6 = create_runner_app(
+        process_manager=_FakeProcessManager(hc6),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid6 = "a1b2c3d4e5f64789a0b1c2d3e4f50006"
+    switching_active = True
+    orig_perm_state = app6.state.permission_tiers.state
+
+    def _patched_perm_state(session_id: str) -> Any:
+        if session_id == sid6 and switching_active:
+            return SimpleNamespace(status="switching", transaction_id="live-perm-1")
+        return orig_perm_state(session_id)
+
+    app6.state.permission_tiers.state = _patched_perm_state  # type: ignore[method-assign]
+    async with _runner_client(app6) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid6, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        switching_active = False
+        # Start turn 1 while permission switch is inactive, then flip switching on during
+        # the available-commands check so auto-compact hits _permission_turn_refusal.
+        hc6._on_commands_get = lambda: None
+        first_cmd_check = True
+
+        def _flip_switching_once() -> None:
+            nonlocal switching_active, first_cmd_check
+            if first_cmd_check:
+                first_cmd_check = False
+                switching_active = True
+
+        hc6._on_commands_get = _flip_switching_once
+        await client.post(
+            f"/v1/sessions/{sid6}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "perm turn 1"}],
+            },
+        )
+        await _wait_for_turns(hc6, app6, 1)
+        assert len(hc6.posted_bodies) == 1
+
+        switching_active = False
+        await client.post(
+            f"/v1/sessions/{sid6}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "perm turn 2"}],
+            },
+        )
+        await _wait_for_turns(hc6, app6, 3)
+        assert _last_user_text(hc6.posted_bodies[2]) == "/compact"
+
+    # 6. Subtree cancel invalidates stale crossing; later crossing at nonzero generation fires.
+    sid7 = "a1b2c3d4e5f64789a0b1c2d3e4f50007"
+    bump_cancel_once = True
+    app7_ref: list[Any] = []
+
+    def _bump_cancel_gen() -> None:
+        nonlocal bump_cancel_once
+        if bump_cancel_once and app7_ref:
+            bump_cancel_once = False
+            app7_ref[0].state.known_cancel_generation[sid7] = 1
+
+    hc7 = _TurnScriptedHarnessClient(
+        [
+            _completed_frames("c1", context_tokens=450_000, limit=400_000),
+            _completed_frames("c2", context_tokens=15_000, limit=400_000),
+            _completed_frames("c3", context_tokens=450_000, limit=400_000),
+            _completed_frames("c4", context_tokens=0, limit=400_000, compaction=True),
+        ],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+        on_commands_get=_bump_cancel_gen,
+    )
+    app7 = create_runner_app(
+        process_manager=_FakeProcessManager(hc7),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    app7_ref.append(app7)
+    async with _runner_client(app7) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid7, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid7}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "gen0 turn"}],
+            },
+        )
+        await _wait_for_turns(hc7, app7, 1)
+        assert len(hc7.posted_bodies) == 1
+
+        # Re-arm below threshold at generation 1, then cross at generation 1 -> fires /compact.
+        await client.post(
+            f"/v1/sessions/{sid7}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "_cancel_generation": 1,
+                "content": [{"type": "input_text", "text": "gen1 rearm"}],
+            },
+        )
+        await _wait_for_turns(hc7, app7, 2)
+        await client.post(
+            f"/v1/sessions/{sid7}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "_cancel_generation": 1,
+                "content": [{"type": "input_text", "text": "gen1 cross"}],
+            },
+        )
+        await _wait_for_turns(hc7, app7, 4)
+        assert _last_user_text(hc7.posted_bodies[3]) == "/compact"
+
+    # 7. Stale turn completing after cancel generation advances binds crossing to the old turn's
+    #    generation rather than the newer session generation, so no /compact runs.
+    hc8 = _TurnScriptedHarnessClient(
+        [_completed_frames("s1", context_tokens=450_000, limit=400_000)],
+        commands_payload={
+            "commands": [{"name": "compact", "description": "Compact"}],
+            "known": True,
+            "ready": True,
+        },
+        gate_turn_index=0,
+    )
+    app8 = create_runner_app(
+        process_manager=_FakeProcessManager(hc8),  # type: ignore[arg-type]
+        spec_resolver=_resolve_ag,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    sid8 = "a1b2c3d4e5f64789a0b1c2d3e4f50008"
+    async with _runner_client(app8) as client:
+        assert (
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": sid8, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+        ).status_code == 201
+        await client.post(
+            f"/v1/sessions/{sid8}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "old gen turn"}],
+            },
+        )
+        await asyncio.wait_for(hc8.turn_started.wait(), timeout=2.0)
+        # Cancel generation advances while the generation-0 turn is still running.
+        app8.state.known_cancel_generation[sid8] = 1
+        hc8.release_gate.set()
+        await _wait_for_turns(hc8, app8, 1)
+        assert len(hc8.posted_bodies) == 1
+
+    # 8. Same-generation cancel hold or newer cancel generation arriving during the awaited
+    #    permission confirmation aborts auto-compact before reserving the slot or publishing
+    #    running/compaction events.
+    from omnigent.runner.app import _session_event_queues_ref
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+    from omnigent.server.permission_tiers import ConfirmedPermissionState
+
+    class _ConfirmingServerClient(NullServerClient):
+        def __init__(
+            self,
+            *,
+            target_sid: str,
+            cancel_mode: str,
+            phase: dict[str, Any],
+            app_holder: list[Any],
+            confirm_entered: asyncio.Event | None = None,
+            confirm_release: asyncio.Event | None = None,
+        ) -> None:
+            super().__init__()
+            self._target_sid = target_sid
+            self._cancel_mode = cancel_mode
+            self._phase = phase
+            self._app_holder = app_holder
+            self._confirm_entered = confirm_entered
+            self._confirm_release = confirm_release
+
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            del kwargs
+            if url == f"/v1/sessions/{self._target_sid}":
+                if self._phase["stage"] == "initial":
+                    labels = ConfirmedPermissionState(
+                        tier="auto",
+                        status="ready",
+                        revision=1,
+                    ).labels("ag-acp")
+                    return httpx.Response(200, json={"id": self._target_sid, "labels": labels})
+                if self._phase["stage"] == "switching":
+                    labels = ConfirmedPermissionState(
+                        tier="auto",
+                        status="switching",
+                        revision=1,
+                        transaction_id="live-acp-1",
+                    ).labels("ag-acp")
+                    return httpx.Response(200, json={"id": self._target_sid, "labels": labels})
+                self._phase["confirm_calls"] += 1
+                # Simulate cancel arriving during the awaited server confirmation.
+                if self._cancel_mode == "same_gen_hold":
+                    self._app_holder[0].state.cancel_hold[self._target_sid] = (0, [])
+                elif self._cancel_mode == "same_gen_settled":
+                    assert self._confirm_entered is not None
+                    assert self._confirm_release is not None
+                    self._confirm_entered.set()
+                    await self._confirm_release.wait()
+                else:
+                    self._app_holder[0].state.known_cancel_generation[self._target_sid] = 1
+                labels = ConfirmedPermissionState(
+                    tier="full",
+                    status="ready",
+                    revision=2,
+                    transaction_id="live-acp-1",
+                ).labels("ag-acp")
+                return httpx.Response(200, json={"id": self._target_sid, "labels": labels})
+            return await super().get(url)
+
+    for mode, sid_suffix in (
+        ("same_gen_hold", "0009"),
+        ("newer_gen", "000a"),
+        ("same_gen_settled", "000b"),
+    ):
+        sid_perm = f"a1b2c3d4e5f64789a0b1c2d3e4f5{sid_suffix}"
+        perm_phase: dict[str, Any] = {"stage": "initial", "confirm_calls": 0}
+        app_ref: list[Any] = []
+        confirm_entered = asyncio.Event()
+        confirm_release = asyncio.Event()
+
+        hc_perm = _TurnScriptedHarnessClient(
+            [_completed_frames("pm1", context_tokens=450_000, limit=400_000)],
+            commands_payload={
+                "commands": [{"name": "compact", "description": "Compact"}],
+                "known": True,
+                "ready": True,
+            },
+            gate_commands=True,
+        )
+        app_perm = create_runner_app(
+            process_manager=_FakeProcessManager(hc_perm),  # type: ignore[arg-type]
+            spec_resolver=_resolve_ag,
+            server_client=_ConfirmingServerClient(  # type: ignore[arg-type]
+                target_sid=sid_perm,
+                cancel_mode=mode,
+                phase=perm_phase,
+                app_holder=app_ref,
+                confirm_entered=confirm_entered,
+                confirm_release=confirm_release,
+            ),
+        )
+        app_ref.append(app_perm)
+        async with _runner_client(app_perm) as client:
+            init_envelope = RunnerSessionInitEnvelope(
+                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                server_version="0.0.0.dev0",
+                session_id=sid_perm,
+                agent_id="880b5afda28ad55ff74cbeb9b5fc67fb",
+                sub_agent_name=None,
+                snapshot=RunnerSessionInitSnapshot(
+                    created_at=0,
+                    updated_at=0,
+                    labels=ConfirmedPermissionState(
+                        tier="auto",
+                        status="ready",
+                        revision=1,
+                    ).labels("ag-acp"),
+                ),
+            )
+            assert (
+                await client.post(
+                    "/v1/sessions",
+                    json={
+                        "session_id": sid_perm,
+                        "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+                        "session_init": init_envelope.model_dump(mode="json"),
+                    },
+                )
+            ).status_code == 201
+            turn_body: dict[str, Any] = {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "cross before perm confirm"}],
+            }
+            if mode == "same_gen_settled":
+                app_perm.state.known_cancel_generation[sid_perm] = 1
+                turn_body["_cancel_generation"] = 1
+            await client.post(f"/v1/sessions/{sid_perm}/events", json=turn_body)
+            await asyncio.wait_for(hc_perm.commands_started.wait(), timeout=2.0)
+            # Install a committed live permission switch while auto-compact waits on commands.
+            perm_phase["stage"] = "switching"
+            prep = await client.post(
+                f"/v1/sessions/{sid_perm}/events",
+                json={
+                    "type": "permission_tier_prepare",
+                    "permission_tier": "full",
+                    "transaction_id": "live-acp-1",
+                    "expected_revision": 1,
+                },
+            )
+            assert prep.status_code == 200, prep.text
+            commit = await client.post(
+                f"/v1/sessions/{sid_perm}/events",
+                json={
+                    "type": "permission_tier_commit",
+                    "permission_tier": "full",
+                    "transaction_id": "live-acp-1",
+                    "expected_revision": 1,
+                    "revision": 2,
+                },
+            )
+            assert commit.status_code == 200, commit.text
+            perm_phase["stage"] = "ready"
+            _drain_session_event_queue(_session_event_queues_ref.get(sid_perm))
+            hc_perm.release_commands.set()
+            if mode == "same_gen_settled":
+                await asyncio.wait_for(confirm_entered.wait(), timeout=2.0)
+                cancel_resp = await client.post(
+                    f"/v1/sessions/{sid_perm}/events",
+                    json={"type": "subtree_cancel", "generation": 1},
+                )
+                assert cancel_resp.status_code == 200, cancel_resp.text
+                assert cancel_resp.json()["confirmed"] is True
+                assert sid_perm not in app_perm.state.cancel_hold
+                assert app_perm.state.known_cancel_generation[sid_perm] == 1
+                confirm_release.set()
+            await _settle_auto_compact(app_perm)
+            assert perm_phase["confirm_calls"] == 1
+            assert len(hc_perm.posted_bodies) == 1
+            q = _session_event_queues_ref.get(sid_perm)
+            post_events: list[dict[str, Any]] = []
+            if q is not None:
+                while not q.empty():
+                    ev = q.get_nowait()
+                    if isinstance(ev, dict):
+                        post_events.append(ev)
+            assert not any(
+                ev.get("type") == "response.compaction.in_progress" for ev in post_events
+            )

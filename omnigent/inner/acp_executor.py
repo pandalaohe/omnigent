@@ -66,6 +66,7 @@ from asyncio import Event as _AsyncioEvent
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 from urllib.parse import quote, unquote, urlparse
@@ -2289,6 +2290,51 @@ def _extract_leading_slash_command(text: str) -> str | None:
     return token or None
 
 
+AGY_AUTO_COMPACT_OVERRIDE_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+_AGY_COMPACT_MAX_LEN = 32
+_AGY_COMPACT_PLAIN_RE = re.compile(r"^\d+$")
+_AGY_COMPACT_SCALED_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmM])$")
+_AGY_COMPACT_PCT_RE = re.compile(r"^(\d+(?:\.\d+)?)%$")
+
+
+def parse_agy_auto_compact_override(
+    raw: object,
+    *,
+    context_window: int | None = None,
+) -> int | None:
+    """Parse ``AGY_CLI_AUTO_COMPACT_OVERRIDE`` fail-soft into a positive token threshold.
+
+    Accepts ``N``, ``NK``, ``NM`` (case-insensitive, decimal multipliers), or ``N%``
+    of a positive ``context_window``. Returns ``None`` when unset or malformed.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or len(text) > _AGY_COMPACT_MAX_LEN:
+        return None
+    window = context_window if type(context_window) is int and context_window > 0 else None
+    value: int | None = None
+    try:
+        if _AGY_COMPACT_PLAIN_RE.fullmatch(text):
+            value = int(text)
+        elif scaled := _AGY_COMPACT_SCALED_RE.fullmatch(text):
+            amount = Decimal(scaled.group(1))
+            multiplier = Decimal(1_000) if scaled.group(2).lower() == "k" else Decimal(1_000_000)
+            value = int(amount * multiplier)
+        elif pct_match := _AGY_COMPACT_PCT_RE.fullmatch(text):
+            if window is None:
+                return None
+            pct = Decimal(pct_match.group(1))
+            if pct <= 0 or pct > 100:
+                return None
+            value = int(Decimal(window) * pct / Decimal(100))
+    except (InvalidOperation, OverflowError, ValueError):
+        return None
+    if value is None or value <= 0:
+        return None
+    return min(value, window) if window is not None else value
+
+
 @dataclass
 class _CompactionTrack:
     """Per-``compactionId`` state accumulated during a turn."""
@@ -2603,6 +2649,7 @@ class AcpExecutor(Executor):
         self._context_window: int | None = None
         self._context_tokens: int | None = None
         self._turn_context_tokens: int | None = None
+        self._turn_compaction_post_tokens: int | None = None
         # Slash commands advertised via ``available_commands_update``; exposed
         # to the web ``/`` menu and used to gate ACP ``/compact`` routing.
         self._available_commands: list[dict[str, Any]] = []
@@ -3391,6 +3438,7 @@ class AcpExecutor(Executor):
         deny_exact = tuple(getattr(config, "env_unset", ()))
         env = clean_agent_env(
             allow_prefixes=(),
+            allow_exact=(AGY_AUTO_COMPACT_OVERRIDE_ENV,) if self._is_agy_command() else (),
             extra_allowed=(
                 *getattr(config, "env_passthrough", ()),
                 *declared_passthrough(self._os_env),
@@ -5606,6 +5654,8 @@ class AcpExecutor(Executor):
         """Resolve context-window fill from ``usage_update.used`` or ``result.usage``."""
         if self._turn_context_tokens is not None:
             return self._turn_context_tokens
+        if self._context_tokens is not None:
+            return self._context_tokens
         if usage:
             total = usage.get("total_tokens")
             if type(total) is int and total >= 0:
@@ -5619,17 +5669,34 @@ class AcpExecutor(Executor):
                     + (cache_read if type(cache_read) is int and cache_read >= 0 else 0)
                     + (cache_create if type(cache_create) is int and cache_create >= 0 else 0)
                 )
-        return self._context_tokens
+        return None
+
+    def _read_agy_auto_compact_override(self, context_window: int | None) -> int | None:
+        """Read the user's ``AGY_CLI_AUTO_COMPACT_OVERRIDE`` for agy ACP sessions."""
+        if not self._is_agy_command():
+            return None
+        config = getattr(self, "_config", None)
+        deny_exact = tuple(getattr(config, "env_unset", ()))
+        if IS_WINDOWS:
+            if AGY_AUTO_COMPACT_OVERRIDE_ENV.upper() in {name.upper() for name in deny_exact}:
+                return None
+        elif AGY_AUTO_COMPACT_OVERRIDE_ENV in deny_exact:
+            return None
+        return parse_agy_auto_compact_override(
+            os.environ.get(AGY_AUTO_COMPACT_OVERRIDE_ENV),
+            context_window=context_window,
+        )
 
     def _turn_usage(
         self,
         result: _AcpJsonObject,
         *,
         accumulated: dict[str, int] | None = None,
+        compact_reset: bool = False,
     ) -> dict[str, Any] | None:
         """Build final ``TurnComplete.usage`` with context fill and window readings."""
         base = self._usage_with_active_model(result, accumulated=accumulated)
-        context_tokens = self._resolve_context_tokens(base)
+        context_tokens = 0 if compact_reset else self._resolve_context_tokens(base)
         out: dict[str, Any] = dict(base) if base else {}
         if context_tokens is not None:
             out["context_tokens"] = context_tokens
@@ -5637,6 +5704,14 @@ class AcpExecutor(Executor):
             out["context_window"] = self._context_window
             if self._active_model:
                 out["context_model"] = self._active_model
+            if self._is_agy_command():
+                out["auto_compact_token_limit"] = self._read_agy_auto_compact_override(
+                    self._context_window
+                )
+        elif self._is_agy_command():
+            limit = self._read_agy_auto_compact_override(None)
+            if limit is not None:
+                out["auto_compact_token_limit"] = limit
         return out or None
 
     def _is_bridge_tool_call(self, name: str, update: _AcpJsonObject) -> bool:
@@ -5726,6 +5801,7 @@ class AcpExecutor(Executor):
         self._context_window = None
         self._context_tokens = None
         self._turn_context_tokens = None
+        self._turn_compaction_post_tokens = None
         self._available_commands = []
         self._available_commands_received = False
         self._available_commands_event = None
@@ -6009,6 +6085,7 @@ class AcpExecutor(Executor):
                         "succeeded",
                     ) or (not status_str and (summary_from_frame or track.summary_parts)):
                         track.completed = True
+                        self._turn_compaction_post_tokens = post_tokens
                         if post_tokens is not None:
                             self._context_tokens = post_tokens
                             self._turn_context_tokens = post_tokens
@@ -7417,6 +7494,7 @@ class AcpExecutor(Executor):
         # Drain stale items from a prior turn, plus anything the switch above queued.
         await self._drain_stale_queue()
         self._turn_context_tokens = None
+        self._turn_compaction_post_tokens = None
         self._turn_compactions.clear()
         self._tool_raw_meta.clear()
         self._permission_calls.clear()
@@ -7961,10 +8039,43 @@ class AcpExecutor(Executor):
                 # Inbound message = progress; reset the idle deadline.
                 deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
 
+            prompt_stop_reason = (
+                prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None
+            )
+            any_compaction_completed = any(t.completed for t in self._turn_compactions.values())
+            any_compaction_failed = any(t.failed for t in self._turn_compactions.values())
+            compact_completed = (
+                is_compact_turn
+                and agy_error_notice is None
+                and not cancel_event.is_set()
+                and (
+                    any_compaction_completed
+                    or (prompt_stop_reason == "end_turn" and not any_compaction_failed)
+                )
+            )
+            compact_reset = False
+            if compact_completed:
+                if self._turn_compaction_post_tokens is not None:
+                    # Keep the explicit post-compaction count even if a trailing usage_update
+                    # arrived later in the same /compact turn with pre-compaction totals.
+                    self._context_tokens = self._turn_compaction_post_tokens
+                    self._turn_context_tokens = self._turn_compaction_post_tokens
+                else:
+                    # Clear stale pre-compaction usage from the summarization call so the ring
+                    # drops immediately until the next turn reports fresh usage_update.used.
+                    compact_reset = True
+                    self._context_tokens = None
+                    self._turn_context_tokens = None
             usage = (
-                self._turn_usage(prompt_result, accumulated=handoff_usage)
+                self._turn_usage(
+                    prompt_result, accumulated=handoff_usage, compact_reset=compact_reset
+                )
                 if prompt_result is not None
-                else (self._turn_usage({}, accumulated=handoff_usage) if handoff_usage else None)
+                else (
+                    self._turn_usage({}, accumulated=handoff_usage, compact_reset=compact_reset)
+                    if (handoff_usage or compact_reset)
+                    else None
+                )
             )
             if self._active_mode and self._active_mode != reported_mode:
                 yield SessionModeChanged(
@@ -7978,9 +8089,6 @@ class AcpExecutor(Executor):
                 if agy_error_notice is not None:
                     accumulated_text.append(agy_error_notice.text)
                     yield agy_error_notice
-                prompt_stop_reason = (
-                    prompt_result.get("stopReason") if isinstance(prompt_result, dict) else None
-                )
                 if (
                     is_compact_turn
                     and self._is_agy_acp

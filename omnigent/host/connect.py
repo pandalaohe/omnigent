@@ -905,6 +905,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # CLOUDSDK_AUTH_REFRESH_TOKEN, which are live credentials and must not
         # ride an open-ended prefix into the runner/harness environment.
         "AGY_ADC_AUTH",
+        # User-set Antigravity CLI auto-compaction threshold (e.g. ``550K`` or ``80%``).
+        # Non-secret tuning knob read by agy and Omnigent's ACP context meter.
+        "AGY_CLI_AUTO_COMPACT_OVERRIDE",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_CLOUD_PROJECT",
         "GOOGLE_CLOUD_QUOTA_PROJECT",

@@ -875,6 +875,149 @@ async def test_relay_persists_context_window_labels_for_inprocess_turn(
         session_stream.close(session_id)
 
 
+@pytest.mark.asyncio
+async def test_acp_relay_persists_compact_limit_for_session_info_and_resets_after_compact(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ACP usage with AGY_CLI_AUTO_COMPACT_OVERRIDE surfaces compact_used_fraction and resets."""
+    import json as _json
+
+    import httpx
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.runtime.harnesses._scaffold import HarnessApp, TurnContext
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions.context_readings import context_reading_from_labels
+    from omnigent.server.routes.sessions import session_stream
+
+    monkeypatch.setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", "550K")
+    sessions_module._runner_relay_tasks.clear()
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(harness_override="ag-acp")
+    session_id = conv.id
+
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False))
+    ex._active_model = "gemini-4-neon"
+    ex._handle_session_update(
+        {"sessionUpdate": "usage_update", "used": 275_000, "size": 1_048_576}
+    )
+
+    ctx1 = TurnContext("resp_acp_1", asyncio.Queue(), asyncio.Event())
+    ctx1.provider_usage = ex._turn_usage({})
+    term1 = await HarnessApp()._build_terminal_event(
+        ctx1, model="ag-acp", run_task=asyncio.create_task(asyncio.sleep(0)), sequence=1
+    )
+
+    ex._context_tokens = None
+    ex._turn_context_tokens = None
+    ctx2 = TurnContext("resp_acp_2", asyncio.Queue(), asyncio.Event())
+    ctx2.provider_usage = ex._turn_usage({}, compact_reset=True)
+    term2 = await HarnessApp()._build_terminal_event(
+        ctx2, model="ag-acp", run_task=asyncio.create_task(asyncio.sleep(0)), sequence=2
+    )
+
+    async def _run_relay_turn(events: list[dict[str, Any]]) -> None:
+        release = asyncio.Event()
+        fake_runner = _ScriptedRunnerClient(release, events)
+        collector = None
+        try:
+            handle = await sessions_module._ensure_runner_relay_ready(
+                session_id,
+                "runner_acp_compact",
+                fake_runner,  # type: ignore[arg-type]
+                conversation_store=store,
+            )
+            assert handle is not None
+            collector = await start_session_stream_collector(session_id)
+            release.set()
+            for _ in range(50):
+                event = await collector.next_event()
+                if event["type"] == "session.usage" and "context_tokens" in event:
+                    break
+        finally:
+            release.set()
+            if collector is not None:
+                await collector.stop()
+            handle = sessions_module._runner_relay_tasks.get(session_id)
+            if handle is not None:
+                await asyncio.wait_for(handle.task, timeout=1.0)
+            sessions_module._runner_relay_tasks.clear()
+            session_stream.close(session_id)
+
+    await _run_relay_turn(
+        [
+            {"type": "response.in_progress", "response": {"id": "resp_acp_1", "model": "ag-acp"}},
+            term1.model_dump(exclude_none=True),
+        ]
+    )
+    refreshed = store.get_conversation(session_id)
+    assert refreshed is not None
+    reading = context_reading_from_labels(refreshed.labels)
+    assert reading == {
+        "context_model": "gemini-4-neon",
+        "context_window": 1_048_576,
+        "auto_compact_token_limit": 550_000,
+    }
+    assert refreshed.labels.get("omnigent.last_context_tokens") == "275000"
+
+    async def _snap_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        current = store.get_conversation(session_id)
+        assert current is not None
+        cur_reading = context_reading_from_labels(current.labels) or {}
+        last_tok = current.labels.get("omnigent.last_context_tokens")
+        return httpx.Response(
+            200,
+            json={
+                "id": session_id,
+                "status": "idle",
+                "harness": "ag-acp",
+                "last_total_tokens": int(last_tok) if last_tok is not None else None,
+                "context_window": cur_reading.get("context_window"),
+                "auto_compact_token_limit": cur_reading.get("auto_compact_token_limit"),
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_snap_handler),
+        base_url="http://server",
+    ) as server_client:
+        before = _json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=_json.dumps({"session_id": session_id}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+        )
+        assert before["context_tokens"] == 275_000
+        assert before["context_window"] == 1_048_576
+        assert before["auto_compact_token_limit"] == 550_000
+        assert before["compact_used_fraction"] == 0.5
+
+        await _run_relay_turn(
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": "resp_acp_2", "model": "ag-acp"},
+                },
+                term2.model_dump(exclude_none=True),
+            ]
+        )
+        after = _json.loads(
+            await execute_tool(
+                tool_name="sys_session_get_info",
+                arguments=_json.dumps({"session_id": session_id}),
+                server_client=server_client,
+                conversation_id="conv_caller",
+            )
+        )
+        assert after["context_tokens"] == 0
+        assert after["compact_used_fraction"] == 0.0
+
+
 class _TunnelCloseStreamResponse:
     """
     Async context manager that raises ``ConnectionError`` mid-stream.

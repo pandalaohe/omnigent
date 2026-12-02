@@ -436,6 +436,8 @@ def test_ag_acp_row_config_spawn_env_and_managed_command(
     row = ACP_CLI_HARNESSES["ag-acp"]
     assert row.binary == "agy"
     assert row.args == ("acp", "--stdio")
+    assert "--agent" not in row.args
+    assert row.env_passthrough == ("AGY_CLI_AUTO_COMPACT_OVERRIDE",)
     assert row.spawn is True
     assert row.init_timeout_s == 120.0
     assert dict(row.permission_concepts) == {
@@ -454,6 +456,7 @@ def test_ag_acp_row_config_spawn_env_and_managed_command(
 
     env = _build_acp_cli_spawn_env(_spec("ag-acp"), harness="ag-acp")
     assert is_antigravity_acp_command(env["HARNESS_ACP_COMMAND"])
+    assert env["HARNESS_ACP_ENV_PASSTHROUGH"] == "AGY_CLI_AUTO_COMPACT_OVERRIDE"
     assert env["HARNESS_ACP_INIT_TIMEOUT_S"] == "120.0"
     assert json.loads(env["HARNESS_ACP_PERMISSION_CONCEPTS"]) == {
         "default": "manual",
