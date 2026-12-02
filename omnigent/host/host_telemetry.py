@@ -15,10 +15,13 @@ import ctypes
 import json
 import logging
 import math
+import os
 import re
+import stat
 import struct
 import subprocess
 import sys
+import threading
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,6 +29,8 @@ from pathlib import Path
 from typing import Any
 
 import psutil
+
+from omnigent.host.load_level import MAX_READING_AGE_S
 
 _logger = logging.getLogger(__name__)
 
@@ -85,6 +90,7 @@ class TelemetrySnapshot:
     reading_at: float | None
     gpu: GpuSnapshot | None
     user_idle_s: float | None
+    mem_sampled: bool = False
 
 
 def cpu_busy_total(times: object) -> tuple[float, float]:
@@ -120,6 +126,8 @@ class HostTelemetrySampler:
         self._mem_used = 0
         self._mem_total = 0
         self._mem_pct: float | None = None
+        self._mem_sampled = False
+        self._gpu_lock = threading.Lock()
         self._gpu_samples: deque[tuple[float, GpuSnapshot]] = deque(maxlen=4)
         self._user_idle_s: float | None = None
 
@@ -127,8 +135,10 @@ class HostTelemetrySampler:
         """Record one whole-machine CPU delta and memory reading.
 
         Zero or negative monotonic intervals are skipped without disturbing the
-        previous baseline; delayed ticks (e.g. after a slow snapshot) record
-        their real elapsed interval ``dt`` so rolling means stay duration-accurate.
+        previous baseline; delayed ticks up to :data:`MAX_READING_AGE_S` record
+        their real elapsed interval ``dt`` so rolling means stay duration-accurate;
+        gaps longer than :data:`MAX_READING_AGE_S` or inconsistent counter
+        deltas rebaseline cleanly instead of fabricating clamped readings.
         """
         if self._last_cpu_mono is not None and now_mono - self._last_cpu_mono <= 0.0:
             return
@@ -143,30 +153,49 @@ class HostTelemetrySampler:
             self._last_cpu_mono = now_mono
             if prev_cpu is not None and prev_mono is not None:
                 dt = now_mono - prev_mono
-                busy_delta = busy - prev_cpu[0]
-                total_delta = total - prev_cpu[1]
-                if dt > 0.0 and total_delta > 0.0:
-                    pct = max(0.0, min(100.0, busy_delta / total_delta * 100.0))
-                    self._cpu_samples.append((now_mono, pct, dt))
-                    self._reading_at = now_wall
+                if dt > MAX_READING_AGE_S:
+                    # Suspend/resume or long stall past staleness: clear stale
+                    # history and rebaseline rather than filling 60 s from one delta.
+                    self._cpu_samples.clear()
+                else:
+                    busy_delta = busy - prev_cpu[0]
+                    total_delta = total - prev_cpu[1]
+                    if (
+                        dt > 0.0
+                        and total_delta > 0.0
+                        and -1e-6 <= busy_delta <= total_delta + 1e-6
+                    ):
+                        pct = max(0.0, min(100.0, busy_delta / total_delta * 100.0))
+                        self._cpu_samples.append((now_mono, pct, dt))
+                        self._reading_at = now_wall
         self._prune_cpu(now_mono)
+        self._mem_sampled = True
         try:
             memory = psutil.virtual_memory()
             mem_total = int(memory.total)
-            mem_used = max(0, mem_total - int(memory.available))
-            self._mem_used = mem_used
-            self._mem_total = mem_total
-            self._mem_pct = round(mem_used / mem_total * 100.0, 2) if mem_total > 0 else None
+            if mem_total <= 0:
+                self._mem_used = 0
+                self._mem_total = 0
+                self._mem_pct = None
+            else:
+                mem_used = max(0, mem_total - int(memory.available))
+                self._mem_used = mem_used
+                self._mem_total = mem_total
+                self._mem_pct = round(mem_used / mem_total * 100.0, 2)
         except Exception:
             _logger.debug("host telemetry could not read memory", exc_info=True)
+            self._mem_used = 0
+            self._mem_total = 0
+            self._mem_pct = None
 
     def record_gpu_sample(self, now_mono: float, sample: GpuSnapshot | None) -> None:
         """Append one GPU reading (or prune stale readings when *sample* is ``None``)."""
-        if sample is not None:
-            self._gpu_samples.append((now_mono, sample))
-        cutoff = now_mono - _GPU_WINDOW_S
-        while self._gpu_samples and self._gpu_samples[0][0] < cutoff:
-            self._gpu_samples.popleft()
+        with self._gpu_lock:
+            if sample is not None:
+                self._gpu_samples.append((now_mono, sample))
+            cutoff = now_mono - _GPU_WINDOW_S
+            while self._gpu_samples and self._gpu_samples[0][0] < cutoff:
+                self._gpu_samples.popleft()
 
     def refresh_user_idle(self) -> float | None:
         """Refresh and return seconds since last user keyboard/mouse input."""
@@ -190,6 +219,7 @@ class HostTelemetrySampler:
             reading_at=self._reading_at,
             gpu=gpu,
             user_idle_s=self._user_idle_s,
+            mem_sampled=self._mem_sampled,
         )
 
     def _prune_cpu(self, now_mono: float) -> None:
@@ -214,9 +244,12 @@ class HostTelemetrySampler:
         return round(weighted / covered, 2), covered
 
     def _gpu_summary(self, now_mono: float) -> GpuSnapshot | None:
-        fresh = [
-            sample for ts, sample in self._gpu_samples if 0.0 <= now_mono - ts <= _GPU_MAX_AGE_S
-        ]
+        with self._gpu_lock:
+            fresh = [
+                sample
+                for ts, sample in self._gpu_samples
+                if 0.0 <= now_mono - ts <= _GPU_MAX_AGE_S
+            ]
         if not fresh:
             return None
         count = len(fresh)
@@ -292,7 +325,7 @@ def probe_nvidia_smi_sync(
         result = subprocess.run([binary, *_GPU_QUERY_ARGS], **kwargs)
     except FileNotFoundError:
         return None, True
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, ValueError):
         _logger.debug("nvidia-smi probe failed", exc_info=True)
         return None, False
     if result.returncode != 0:
@@ -538,16 +571,67 @@ def validate_status_hook_dict(writer: str, raw: object, *, now: float) -> Status
     )
 
 
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def _is_symlink_or_reparse(st: object) -> bool:
+    mode = getattr(st, "st_mode", 0)
+    if stat.S_ISLNK(mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> bytes | None:
+    """Open *path* no-follow/non-blocking, fstat as regular file, read bounded bytes."""
+    lstat_res = os.lstat(path)
+    if _is_symlink_or_reparse(lstat_res) or not stat.S_ISREG(lstat_res.st_mode):
+        return None
+    if lstat_res.st_size > max_bytes:
+        _logger.debug(
+            "skipping oversized host-status hook %s (%d B)", path.name, lstat_res.st_size
+        )
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > max_bytes:
+            return None
+        return raw
+    finally:
+        os.close(fd)
+
+
 def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
     """Read validated, unexpired entries from ``<data dir>/run/host-status.d/``.
 
-    The host never creates or cleans ``host-status.d/``; missing or symlinked
-    directories yield ``[]``. At most :data:`STATUS_HOOK_MAX_FILES` regular
-    non-symlink files up to :data:`STATUS_HOOK_MAX_BYTES` bytes each are read.
+    The host never creates or cleans ``host-status.d/``; missing, symlinked, or
+    reparse-point directories yield ``[]``. At most :data:`STATUS_HOOK_MAX_FILES`
+    candidate ``.json`` files are examined (capped before parsing); each file is
+    verified via ``lstat`` and opened-handle ``fstat`` to be a regular file
+    within :data:`STATUS_HOOK_MAX_BYTES`.
     """
     hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
     try:
-        if hook_dir.is_symlink() or not hook_dir.is_dir():
+        dir_st = os.lstat(hook_dir)
+        if _is_symlink_or_reparse(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
             return []
         candidates = sorted(
             (
@@ -556,32 +640,21 @@ def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
                 if entry.name.endswith(".json") and _WRITER_RE.fullmatch(entry.stem) is not None
             ),
             key=lambda p: p.name,
-        )
+        )[:STATUS_HOOK_MAX_FILES]
     except OSError:
         return []
 
     entries: list[StatusHookEntry] = []
     for path in candidates:
-        if len(entries) >= STATUS_HOOK_MAX_FILES:
-            break
         try:
-            if path.is_symlink() or not path.is_file():
-                continue
-            stat = path.stat(follow_symlinks=False)
-            if stat.st_size > STATUS_HOOK_MAX_BYTES:
-                _logger.debug(
-                    "skipping oversized host-status hook %s (%d B)", path.name, stat.st_size
-                )
-                continue
-            with path.open("rb") as handle:
-                raw_bytes = handle.read(STATUS_HOOK_MAX_BYTES + 1)
-            if len(raw_bytes) > STATUS_HOOK_MAX_BYTES:
+            raw_bytes = _read_bounded_regular_file(path, max_bytes=STATUS_HOOK_MAX_BYTES)
+            if raw_bytes is None:
                 continue
             payload = json.loads(raw_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
+            validated = validate_status_hook_dict(path.stem, payload, now=now)
+        except Exception:
             _logger.debug("ignoring unreadable host-status hook %s", path.name, exc_info=True)
             continue
-        validated = validate_status_hook_dict(path.stem, payload, now=now)
         if validated is not None:
             entries.append(validated)
     return entries

@@ -15090,6 +15090,7 @@ async def test_load_publisher_stall_causes_no_catchup_burst_and_wakes_on_hold(
 
 async def test_load_lines_handler_updates_effective_lines() -> None:
     from omnigent.host.frames import HostLoadLinesFrame
+    from omnigent.host.load_level import FACTORY_CPU_LINES
 
     host = _make_host_process()
     try:
@@ -15104,6 +15105,223 @@ async def test_load_lines_handler_updates_effective_lines() -> None:
         assert host._cpu_load_lines.new_session == 92.0
         assert host._cpu_load_lines.mem_pct == 88
         assert host._load_lines_synced_at is not None
+
+        # Fix 7: newer frame from an older server omitting CPU lines resets to factory CPU lines.
+        await host._dispatch_host_frame(_RecordingWS(), HostLoadLinesFrame(3, 4, 86, 3))
+        assert host._cpu_load_lines.heavy == FACTORY_CPU_LINES.heavy
+        assert host._cpu_load_lines.new_session == FACTORY_CPU_LINES.new_session
+        assert host._cpu_load_lines.mem_pct == 86
+    finally:
+        _cleanup_host(host)
+
+
+async def test_gpu_poll_runs_independently_off_event_loop_with_exception_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 2: GPU discovery/polling runs off-loop in its own task with exception backoff."""
+    import threading
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    host = _make_host_process()
+    host._resource_sampler = _FakeResourceSampler()
+
+    loop_thread_id = threading.get_ident()
+    which_threads: list[int] = []
+    probe_started = threading.Event()
+    release_probe = threading.Event()
+    sleep_delays: list[float] = []
+    backoff_hit = asyncio.Event()
+    probe_calls = 0
+
+    def fake_which(_name: str) -> str:
+        which_threads.append(threading.get_ident())
+        return "/usr/bin/nvidia-smi"
+
+    def crashing_probe(_binary: str) -> tuple[Any, bool]:
+        nonlocal probe_calls
+        probe_calls += 1
+        probe_started.set()
+        if probe_calls == 1:
+            release_probe.wait(timeout=3.0)
+        raise RuntimeError("driver exploded")
+
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+        if delay >= 60.0:
+            backoff_hit.set()
+            await real_sleep(60.0)
+        await real_sleep(0)
+
+    monkeypatch.setattr(connect_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(connect_mod, "probe_nvidia_smi_sync", crashing_probe)
+    monkeypatch.setattr(connect_mod.asyncio, "sleep", fake_sleep)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    gpu_task = asyncio.create_task(host._gpu_poll_loop())
+    pub_task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        # Wait until GPU probe is blocked inside worker thread, then prove publisher still writes.
+        assert await asyncio.to_thread(probe_started.wait, 3.0)
+        deadline = time.monotonic() + 3.0
+        while not (tmp_path / "run" / "host-load.json").exists() and time.monotonic() < deadline:
+            await real_sleep(0.02)
+        assert (tmp_path / "run" / "host-load.json").exists()
+        assert which_threads and which_threads[0] != loop_thread_id
+
+        # Unblock probe and verify 3 escaped exceptions trigger 60 s backoff.
+        release_probe.set()
+        await asyncio.wait_for(backoff_hit.wait(), timeout=3.0)
+        assert host._gpu_consecutive_failures >= 3
+        assert any(d >= 60.0 for d in sleep_delays)
+    finally:
+        release_probe.set()
+        await _cancel(gpu_task)
+        await _cancel(pub_task)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
+        if host._gpu_executor is not None:
+            host._gpu_executor.shutdown(wait=True)
+        _cleanup_host(host)
+
+
+async def test_posix_publisher_feeds_level_state_only_from_5s_publish_not_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 5 & 9: _publish_local_load classifies once; WS snapshot adds no POSIX samples."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", True)
+    monkeypatch.setattr(connect_mod.os, "getloadavg", lambda: (12.0, 12.0, 12.0), raising=False)
+    host = _make_host_process()
+    sampler = _FakeResourceSampler()
+    sampler.sample_load_per_core = 1.0
+    host._resource_sampler = sampler
+
+    times_type = namedtuple("scputimes", "user nice system idle")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 0.0, 90.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    add_calls = 0
+    orig_add = host._load_state.add_sample
+
+    def spy_add(*args: Any, **kwargs: Any) -> None:
+        nonlocal add_calls
+        add_calls += 1
+        orig_add(*args, **kwargs)
+
+    monkeypatch.setattr(host._load_state, "add_sample", spy_add)
+
+    build_calls = 0
+    orig_build = host._build_load_report
+
+    def spy_build(*args: Any, **kwargs: Any) -> Any:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(host, "_build_load_report", spy_build)
+
+    snap_done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    orig_sample = sampler.sample
+
+    def on_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
+        loop.call_soon_threadsafe(snap_done.set)
+        return orig_sample(**kwargs)
+
+    monkeypatch.setattr(sampler, "sample", on_sample)
+    task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        await asyncio.wait_for(snap_done.wait(), timeout=3.0)
+        await asyncio.sleep(0.05)
+    finally:
+        await _cancel(task)
+        host._resource_executor_for().shutdown(wait=True)
+        _cleanup_host(host)
+
+    # 1 publish + 1 snapshot ran: add_sample and _build_load_report ran ONLY in publish.
+    assert add_calls == 1
+    assert build_calls == 1
+
+
+async def test_write_host_load_file_retries_windows_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 8: Windows PermissionError retry is scoped to host-load.json writes."""
+    from omnigent.host import connect as connect_mod
+    from omnigent.host.frames import LoadLevelReport
+    from omnigent.util.atomic_json import atomic_write_json
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod.sys, "platform", "win32")
+    monkeypatch.setattr(connect_mod.time, "sleep", lambda _s: None)
+    host = _make_host_process()
+    attempts = 0
+
+    def flaky_write(path: Path, payload: dict[str, Any]) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("reader holds file")
+        atomic_write_json(path, payload)
+
+    monkeypatch.setattr(connect_mod, "atomic_write_json", flaky_write)
+    try:
+        report = LoadLevelReport(
+            level="spare",
+            reason=None,
+            since="2026-12-02T14:00:00+00:00",
+            heavy=4.0,
+            new_session=5.0,
+            lines_synced_at=None,
+            basis="cpu",
+            cpu_heavy=85.0,
+            cpu_new_session=95.0,
+        )
+        host._write_host_load_file(
+            now_wall=1_796_210_000.0,
+            reading_at=1_796_210_000.0,
+            cpu_count=24,
+            cpu_pct_10s=10.0,
+            cpu_pct_60s=10.0,
+            mem_pct=50.0,
+            load1=None,
+            load_equiv_val=None,
+            load_per_core=None,
+            gpu=None,
+            user_idle_s=None,
+            report=report,
+        )
+        assert attempts == 3
+        assert (tmp_path / "run" / "host-load.json").exists()
     finally:
         _cleanup_host(host)
 

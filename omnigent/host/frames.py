@@ -3388,7 +3388,9 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "runner_count": frame.runner_count,
                 "sampler_cpu_ms": frame.sampler_cpu_ms,
                 "monitor_rss_delta": frame.monitor_rss_delta,
-                "load_level": asdict(frame.load_level) if frame.load_level is not None else None,
+                "load_level": (
+                    _encode_load_level(frame.load_level) if frame.load_level is not None else None
+                ),
                 "status_entries": [asdict(entry) for entry in frame.status_entries],
             }
         )
@@ -5558,6 +5560,16 @@ def _decode_resource_machine(msg: _JsonObject) -> ResourceMachine:
     )
 
 
+def _encode_load_level(report: LoadLevelReport) -> dict[str, Any]:
+    payload: dict[str, Any] = asdict(report)
+    if report.reason == "cpu":
+        # Rolled-back servers reject reason="cpu" and drop the whole snapshot;
+        # keep wire reason legacy-valid ("load") and carry "cpu" additively.
+        payload["reason"] = "load"
+        payload["reason_detail"] = "cpu"
+    return payload
+
+
 def _decode_load_level(msg: _JsonObject) -> LoadLevelReport | None:
     raw = msg.get("load_level")
     if raw is None:
@@ -5570,6 +5582,9 @@ def _decode_load_level(msg: _JsonObject) -> LoadLevelReport | None:
     reason = _optional_nullable_str(raw, "reason")
     if reason is not None and reason not in LOAD_REASONS:
         raise ValueError(f"Unsupported load reason: {reason}")
+    reason_detail = _optional_nullable_str(raw, "reason_detail")
+    if reason_detail is not None and reason_detail in LOAD_REASONS:
+        reason = reason_detail
     basis_raw = _optional_nullable_str(raw, "basis") or "load"
     if basis_raw not in LOAD_BASES:
         raise ValueError(f"Unsupported load basis: {basis_raw}")

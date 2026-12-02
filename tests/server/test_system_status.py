@@ -1612,3 +1612,52 @@ def test_cpu_load_lines_persist_rollback_safe_and_hooks_expire_on_read(tmp_path:
             )
     finally:
         hub.close()
+
+
+def test_view_omits_status_entries_from_nested_last_snapshot(tmp_path: Path) -> None:
+    """Fix 6: status view exposes filtered status_entries once, omitting raw last_snapshot copy."""
+    from omnigent.host.frames import HostStatusEntry
+
+    now = 1_796_210_000.0
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_win", now=now, workspace_id=1)
+        frame = replace(
+            _frame(),
+            sampled_at=datetime.fromtimestamp(now, UTC).isoformat(),
+            status_entries=[
+                HostStatusEntry(
+                    writer="live",
+                    label="Mode",
+                    value="active",
+                    reason=None,
+                    since=None,
+                    expires_at=datetime.fromtimestamp(now + 60, UTC).isoformat(),
+                ),
+                HostStatusEntry(
+                    writer="stale",
+                    label="Old",
+                    value="expired",
+                    reason=None,
+                    since=None,
+                    expires_at=datetime.fromtimestamp(now - 5, UTC).isoformat(),
+                ),
+            ],
+        )
+        hub.ingest(host_id="host_win", workspace_id=1, frame=frame, now=now)
+        view = hub.view(
+            user_id="alice",
+            is_admin=True,
+            own_host_ids=set(),
+            own_offline_hosts=[],
+            workspace_id=1,
+            summary=False,
+        )
+        host_row = next(row for row in view["hosts"] if row["host_id"] == "host_win")
+        assert host_row["last_snapshot"] is not None
+        assert "status_entries" not in host_row["last_snapshot"]
+        # Only live (unexpired) entry is exposed at top level; if now > expires_at it filters out.
+        live = hub.host_load(1, "host_win", now=now + 10)
+        assert [e["writer"] for e in live["status_entries"]] == ["live"]
+    finally:
+        hub.close()

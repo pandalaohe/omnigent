@@ -300,9 +300,12 @@ def test_read_status_hooks_validation_caps_expiry_and_no_dir_creation(tmp_path: 
         )
     ]
 
-    # Cap at 16 files.
+    # Cap at 16 candidate files in a fresh hook dir.
+    cap_root = tmp_path / "cap_case"
+    cap_dir = cap_root / "run" / "host-status.d"
+    cap_dir.mkdir(parents=True)
     for idx in range(20):
-        (hook_dir / f"w{idx:02d}.json").write_text(
+        (cap_dir / f"w{idx:02d}.json").write_text(
             json.dumps(
                 {
                     "label": f"L{idx}",
@@ -312,5 +315,154 @@ def test_read_status_hooks_validation_caps_expiry_and_no_dir_creation(tmp_path: 
             ),
             encoding="utf-8",
         )
-    capped = read_status_hooks(tmp_path, now=now)
+    capped = read_status_hooks(cap_root, now=now)
     assert len(capped) == 16
+
+
+def test_status_hooks_fstat_reparse_candidate_cap_and_recursion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 3: cap 16 candidates before parsing, catch RecursionError, skip non-regular/reparse."""
+    import os
+    import stat
+
+    now = 1_796_210_000.0
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+
+    # (a) 16 invalid JSON files sorted before valid 'zz_valid.json' -> cap 16 BEFORE parsing -> [].
+    for idx in range(16):
+        (hook_dir / f"{idx:02d}_bad.json").write_text("{not-json", encoding="utf-8")
+    (hook_dir / "zz_valid.json").write_text(
+        json.dumps({"label": "Late", "value": "ok", "expires_at": _utc_iso(now + 120)}),
+        encoding="utf-8",
+    )
+    assert read_status_hooks(tmp_path, now=now) == []
+
+    # Clean up and test (b) deeply nested JSON (RecursionError) isolated to that file.
+    for path in list(hook_dir.iterdir()):
+        path.unlink()
+    (hook_dir / "01_deep.json").write_text("[" * 1500 + "]" * 1500, encoding="utf-8")
+    (hook_dir / "02_good.json").write_text(
+        json.dumps({"label": "Good", "value": "alive", "expires_at": _utc_iso(now + 120)}),
+        encoding="utf-8",
+    )
+    entries = read_status_hooks(tmp_path, now=now)
+    assert [e.writer for e in entries] == ["02_good"]
+
+    # (c) FIFO / non-regular handle detected via os.fstat -> skipped without reading.
+    real_fstat = os.fstat
+
+    def fake_fstat(fd: int) -> Any:
+        st = real_fstat(fd)
+        return SimpleNamespace(
+            st_mode=(st.st_mode & ~0o170000) | stat.S_IFIFO,
+            st_size=st.st_size,
+        )
+
+    monkeypatch.setattr(telemetry_mod.os, "fstat", fake_fstat)
+    assert read_status_hooks(tmp_path, now=now) == []
+    monkeypatch.setattr(telemetry_mod.os, "fstat", real_fstat)
+
+    # (d) Reparse point (Windows FILE_ATTRIBUTE_REPARSE_POINT = 0x0400) via lstat -> skipped.
+    real_lstat = os.lstat
+
+    def fake_lstat(path: Any) -> Any:
+        st = real_lstat(path)
+        if Path(path).name == "02_good.json":
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=st.st_size,
+                st_file_attributes=0x0400,
+            )
+        return st
+
+    monkeypatch.setattr(telemetry_mod.os, "lstat", fake_lstat)
+    assert read_status_hooks(tmp_path, now=now) == []
+
+
+def test_cpu_ring_rejects_counter_discontinuity_and_rebaselines_after_stale_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 4: inconsistent CPU counter deltas are dropped; gaps > MAX_READING_AGE_S rebaseline."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "win32")
+    # Sequence: baseline -> 2 valid 50% ticks -> busy rollback -> idle rollback -> stale 240s gap.
+    readings = iter(
+        [
+            _WinCpuTimes(100.0, 0.0, 100.0, 0.0, 0.0),  # t=1000 baseline
+            _WinCpuTimes(105.0, 0.0, 105.0, 0.0, 0.0),  # t=1001 50%
+            _WinCpuTimes(110.0, 0.0, 110.0, 0.0, 0.0),  # t=1002 50%
+            _WinCpuTimes(108.0, 0.0, 120.0, 0.0, 0.0),  # t=1003 busy rollback (-2, total +8)
+            _WinCpuTimes(
+                120.0, 0.0, 115.0, 0.0, 0.0
+            ),  # t=1004 idle rollback (busy +12 > total +7)
+            _WinCpuTimes(200.0, 0.0, 200.0, 0.0, 0.0),  # t=1244 gap=240s > 180s -> rebaseline
+            _WinCpuTimes(209.0, 0.0, 201.0, 0.0, 0.0),  # t=1245 fresh 1s 90%
+        ]
+    )
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: next(readings))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(1000.0, 1_796_200_000.0)
+    sampler.tick_1hz(1001.0, 1_796_200_001.0)
+    sampler.tick_1hz(1002.0, 1_796_200_002.0)
+    snap_ok = sampler.snapshot(1002.0)
+    assert snap_ok.cpu_pct_10s == pytest.approx(50.0)
+    assert snap_ok.reading_at == pytest.approx(1_796_200_002.0)
+
+    # Partial rollbacks must NOT clamp to 0% or 100% or advance reading_at.
+    sampler.tick_1hz(1003.0, 1_796_200_003.0)
+    sampler.tick_1hz(1004.0, 1_796_200_004.0)
+    snap_after_disc = sampler.snapshot(1004.0)
+    assert snap_after_disc.cpu_pct_10s == pytest.approx(50.0)
+    assert snap_after_disc.cpu_sample_count == 2
+    assert snap_after_disc.reading_at == pytest.approx(1_796_200_002.0)
+
+    # Gap > MAX_READING_AGE_S (240 s) clears ring & rebaselines (never fills 60 s from 1 delta).
+    sampler.tick_1hz(1244.0, 1_796_200_244.0)
+    snap_rebased = sampler.snapshot(1244.0)
+    assert snap_rebased.cpu_pct_60s is None
+    assert snap_rebased.cpu_covered_s == 0.0
+
+    # Next 1 s tick starts fresh 1 s coverage at 90%.
+    sampler.tick_1hz(1245.0, 1_796_200_245.0)
+    snap_fresh = sampler.snapshot(1245.0)
+    assert snap_fresh.cpu_pct_60s == pytest.approx(90.0)
+    assert snap_fresh.cpu_covered_s == pytest.approx(1.0)
+
+
+def test_memory_probe_failure_invalidates_stale_percentage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 5: virtual_memory failure clears mem_pct instead of reusing an old percentage."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "win32")
+    state = {"busy": 0.0, "idle": 0.0, "fail_mem": False}
+
+    def fake_cpu() -> Any:
+        state["busy"] += 2.0
+        state["idle"] += 8.0
+        return _WinCpuTimes(state["busy"], 0.0, state["idle"], 0.0, 0.0)
+
+    def fake_mem() -> Any:
+        if state["fail_mem"]:
+            raise OSError("memory probe failed")
+        return SimpleNamespace(total=1000, available=500)
+
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", fake_cpu)
+    monkeypatch.setattr(telemetry_mod.psutil, "virtual_memory", fake_mem)
+
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(1000.0, 1_796_200_000.0)
+    sampler.tick_1hz(1001.0, 1_796_200_001.0)
+    assert sampler.snapshot(1001.0).mem_pct == pytest.approx(50.0)
+
+    state["fail_mem"] = True
+    sampler.tick_1hz(1002.0, 1_796_200_002.0)
+    snap = sampler.snapshot(1002.0)
+    assert snap.mem_pct is None
+    assert snap.mem_total == 0

@@ -195,6 +195,7 @@ class _HostEntry:
     last_received_at: float | None = None
     last_sampled_at: float | None = None
     last_snapshot: dict[str, Any] | None = None
+    status_entries: list[dict[str, Any]] = field(default_factory=list)
     last_runner_count: int = 0
     points: list[dict[str, Any]] = field(default_factory=list)
     minute_buffer: list[dict[str, Any]] = field(default_factory=list)
@@ -357,6 +358,8 @@ class SystemStatusHub:
                 entry, _STATE_ONLINE if entry.load_capable else _STATE_NEEDS_UPDATE, now
             )
             snapshot = asdict(frame)
+            raw_hooks = snapshot.pop("status_entries", None)
+            entry.status_entries = raw_hooks if isinstance(raw_hooks, list) else []
             entry.last_snapshot = snapshot
             entry.last_received_at = now
             try:
@@ -1206,18 +1209,16 @@ class SystemStatusHub:
             and 0 <= effective_now - entry.last_sampled_at <= MAX_READING_AGE_S
         )
         status_entries: list[dict[str, Any]] = []
-        if fresh_snapshot:
-            raw_entries = snapshot.get("status_entries")
-            if isinstance(raw_entries, list):
-                for item in raw_entries:
-                    if not isinstance(item, dict):
-                        continue
-                    writer = item.get("writer")
-                    if not isinstance(writer, str):
-                        continue
-                    validated = validate_status_hook_dict(writer, item, now=effective_now)
-                    if validated is not None:
-                        status_entries.append(asdict(validated))
+        if fresh_snapshot and entry is not None:
+            for item in entry.status_entries:
+                if not isinstance(item, dict):
+                    continue
+                writer = item.get("writer")
+                if not isinstance(writer, str):
+                    continue
+                validated = validate_status_hook_dict(writer, item, now=effective_now)
+                if validated is not None:
+                    status_entries.append(asdict(validated))
         load: dict[str, Any] = {
             "load_per_core": machine.get("load_per_core"),
             "load_equiv": machine.get("load_equiv"),
@@ -1451,6 +1452,7 @@ class SystemStatusHub:
 
     def _reset_telemetry(self, entry: _HostEntry) -> None:
         entry.last_snapshot = None
+        entry.status_entries = []
         entry.last_runner_count = 0
         entry.points = []
         entry.minute_buffer = []

@@ -6220,6 +6220,7 @@ class HostProcess:
         resource_publisher = asyncio.create_task(
             self._resource_publisher_loop(), name="host-load-publisher"
         )
+        gpu_poller = asyncio.create_task(self._gpu_poll_loop(), name="host-gpu-poller")
         try:
             # Warm the pre-launch model listings once for the host lifetime so a
             # first picker or launch can use the shared store instead of waiting
@@ -6391,7 +6392,10 @@ class HostProcess:
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
+            gpu_poller.cancel()
             resource_publisher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await gpu_poller
             with contextlib.suppress(asyncio.CancelledError):
                 await resource_publisher
             model_options_prewarm_task = self._model_options_prewarm_task
@@ -7287,12 +7291,12 @@ class HostProcess:
 
         Deadlines always reschedule from the post-work monotonic clock (never
         incremental ``+=``), so a slow process-tree walk cannot trigger a
-        catch-up burst of 1 Hz ticks or zero-interval CPU samples.
+        catch-up burst of 1 Hz ticks or zero-interval CPU samples. GPU polling
+        runs independently in :meth:`_gpu_poll_loop`.
         """
         loop = asyncio.get_running_loop()
         next_tick = 0.0
         next_publish = 0.0
-        next_gpu = 0.0
         next_snapshot = 0.0
         last_snapshot_at = float("-inf")
         while True:
@@ -7302,10 +7306,6 @@ class HostProcess:
                     await loop.run_in_executor(self._resource_executor_for(), self._tick_telemetry)
                     now_mono = time.monotonic()
                     next_tick = now_mono + _TELEMETRY_TICK_INTERVAL_S
-
-                if now_mono >= next_gpu:
-                    next_gpu = await self._maybe_poll_gpu(loop)
-                    now_mono = time.monotonic()
 
                 if now_mono >= next_publish:
                     level_changed = await loop.run_in_executor(
@@ -7332,6 +7332,7 @@ class HostProcess:
                         zygote_pid,
                         int(interval),
                         False,
+                        False,
                     )
                     self._resource_updated.set()
                     now_mono = time.monotonic()
@@ -7351,8 +7352,6 @@ class HostProcess:
 
             now_mono = time.monotonic()
             next_due = min(next_tick, next_publish, next_snapshot)
-            if not self._gpu_disabled:
-                next_due = min(next_due, next_gpu)
             wait_s = max(0.0, next_due - now_mono)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._resource_wake.wait(), timeout=wait_s)
@@ -7376,43 +7375,65 @@ class HostProcess:
             self._gpu_executor = executor
         return executor
 
-    async def _maybe_poll_gpu(self, loop: asyncio.AbstractEventLoop) -> float:
-        """Poll ``nvidia-smi`` on its own single-worker thread when installed."""
-        if self._gpu_disabled:
-            return float("inf")
-        if not self._gpu_binary_checked:
-            self._gpu_binary_checked = True
-            self._gpu_binary = shutil.which("nvidia-smi")
-            if self._gpu_binary is None:
+    async def _gpu_poll_loop(self) -> None:
+        """Discover and poll ``nvidia-smi`` independently of the 1 Hz CPU publisher.
+
+        Binary lookup and each subprocess run execute on the dedicated GPU
+        worker thread so neither the event loop nor the 1 Hz telemetry executor
+        can stall on slow drivers. Any failure (including unexpected exceptions)
+        applies the bounded backoff cadence.
+        """
+        loop = asyncio.get_running_loop()
+        while True:
+            if self._gpu_disabled:
+                return
+            if not self._gpu_binary_checked:
+                try:
+                    binary = await loop.run_in_executor(
+                        self._gpu_executor_for(), lambda: shutil.which("nvidia-smi")
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _logger.debug("nvidia-smi discovery failed", exc_info=True)
+                    binary = None
+                self._gpu_binary_checked = True
+                self._gpu_binary = binary
+                if binary is None:
+                    self._gpu_disabled = True
+                    return
+            binary = self._gpu_binary
+            if binary is None:
                 self._gpu_disabled = True
-                return float("inf")
-        binary = self._gpu_binary
-        if binary is None:
-            self._gpu_disabled = True
-            return float("inf")
-        sample, missing = await loop.run_in_executor(
-            self._gpu_executor_for(), probe_nvidia_smi_sync, binary
-        )
-        done_mono = time.monotonic()
-        if missing:
-            self._gpu_disabled = True
-            await loop.run_in_executor(
-                self._resource_executor_for(), self._telemetry.record_gpu_sample, done_mono, None
-            )
-            return float("inf")
-        await loop.run_in_executor(
-            self._resource_executor_for(), self._telemetry.record_gpu_sample, done_mono, sample
-        )
-        if sample is not None:
-            self._gpu_consecutive_failures = 0
-            return done_mono + _GPU_POLL_INTERVAL_S
-        self._gpu_consecutive_failures += 1
-        backoff = (
-            _GPU_BACKOFF_INTERVAL_S
-            if self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
-            else _GPU_POLL_INTERVAL_S
-        )
-        return done_mono + backoff
+                return
+            sample = None
+            missing = False
+            try:
+                sample, missing = await loop.run_in_executor(
+                    self._gpu_executor_for(), probe_nvidia_smi_sync, binary
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.debug("nvidia-smi worker probe raised", exc_info=True)
+                sample, missing = None, False
+            done_mono = time.monotonic()
+            if missing:
+                self._gpu_disabled = True
+                self._telemetry.record_gpu_sample(done_mono, None)
+                return
+            self._telemetry.record_gpu_sample(done_mono, sample)
+            if sample is not None:
+                self._gpu_consecutive_failures = 0
+                delay = _GPU_POLL_INTERVAL_S
+            else:
+                self._gpu_consecutive_failures += 1
+                delay = (
+                    _GPU_BACKOFF_INTERVAL_S
+                    if self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
+                    else _GPU_POLL_INTERVAL_S
+                )
+            await asyncio.sleep(delay)
 
     def _publish_local_load(self) -> bool:
         """Refresh idle, classify level, and write ``run/host-load.json`` (schema v2)."""
@@ -7555,37 +7576,44 @@ class HostProcess:
     ) -> None:
         path = data_dir() / "run" / "host-load.json"
         cpu_lines = getattr(self, "_cpu_load_lines", FACTORY_CPU_LINES)
+        payload: dict[str, object] = {
+            "schema_version": HOST_LOAD_SCHEMA_VERSION,
+            "schema": HOST_LOAD_SCHEMA_VERSION,
+            "host_id": self._identity.host_id,
+            "sampled_at": utc_iso(now_wall),
+            "reading_at": utc_iso(reading_at) if reading_at is not None else None,
+            "cpu_count": cpu_count,
+            "cpu_pct": {"10s": cpu_pct_10s, "60s": cpu_pct_60s},
+            "load1": load1,
+            "load_equiv": load_equiv_val,
+            "estimate": False,
+            "load_per_core": load_per_core,
+            "mem_pct": mem_pct,
+            "level_basis": report.basis,
+            "level": report.level,
+            "reason": report.reason,
+            "since": report.since if report.level != "unknown" else None,
+            "lines": {"heavy": report.heavy, "new_session": report.new_session},
+            "cpu_lines": {
+                "heavy": cpu_lines.heavy,
+                "new_session": cpu_lines.new_session,
+            },
+            "lines_synced_at": report.lines_synced_at,
+            "gpu": gpu,
+            "user_idle_s": user_idle_s,
+            "path": str(path),
+        }
         try:
-            atomic_write_json(
-                path,
-                {
-                    "schema_version": HOST_LOAD_SCHEMA_VERSION,
-                    "schema": HOST_LOAD_SCHEMA_VERSION,
-                    "host_id": self._identity.host_id,
-                    "sampled_at": utc_iso(now_wall),
-                    "reading_at": utc_iso(reading_at) if reading_at is not None else None,
-                    "cpu_count": cpu_count,
-                    "cpu_pct": {"10s": cpu_pct_10s, "60s": cpu_pct_60s},
-                    "load1": load1,
-                    "load_equiv": load_equiv_val,
-                    "estimate": False,
-                    "load_per_core": load_per_core,
-                    "mem_pct": mem_pct,
-                    "level_basis": report.basis,
-                    "level": report.level,
-                    "reason": report.reason,
-                    "since": report.since if report.level != "unknown" else None,
-                    "lines": {"heavy": report.heavy, "new_session": report.new_session},
-                    "cpu_lines": {
-                        "heavy": cpu_lines.heavy,
-                        "new_session": cpu_lines.new_session,
-                    },
-                    "lines_synced_at": report.lines_synced_at,
-                    "gpu": gpu,
-                    "user_idle_s": user_idle_s,
-                    "path": str(path),
-                },
-            )
+            for attempt in range(4):
+                try:
+                    atomic_write_json(path, payload)
+                    break
+                except PermissionError:
+                    # Windows readers without FILE_SHARE_DELETE can briefly block os.replace;
+                    # scope the retry to host-load.json so atomic_json stays untouched.
+                    if sys.platform != "win32" or attempt >= 3:
+                        raise
+                    time.sleep(0.015)
         except OSError:
             _logger.debug("Host load file publication failed", exc_info=True)
 
@@ -7595,6 +7623,7 @@ class HostProcess:
         zygote_pid: int | None,
         interval_s: int,
         publish: bool = False,
+        classify: bool = True,
     ) -> str:
         """Sample + encode on the sampler thread; returns the encoded frame."""
         telemetry = getattr(self, "_telemetry", None)
@@ -7610,54 +7639,59 @@ class HostProcess:
             zygote_pid=zygote_pid,
             interval_s=interval_s,
         )
-        now = time.time()
-        machine = frame.machine
-        mem_pct = machine.mem_used / machine.mem_total * 100 if machine.mem_total else None
-        snap = telemetry.snapshot(time.monotonic()) if telemetry is not None else None
-        # When a test (or POSIX host) supplies sample_load_per_core directly,
-        # classify via LevelState; on real Windows hosts with telemetry, classify
-        # from the 1 Hz CPU rolling mean.
-        use_cpu_basis = (
-            not IS_POSIX and sampler.sample_load_per_core is None and telemetry is not None
-        )
-        report = HostProcess._build_load_report(
-            self,
-            now_wall=now,
-            load_per_core=sampler.sample_load_per_core,
-            mem_pct=mem_pct,
-            cpu_pct_60s=snap.cpu_pct_60s if snap is not None else machine.cpu_pct_60s,
-            cpu_covered_s=snap.cpu_covered_s if snap is not None else 0.0,
-            telemetry_reading_at=snap.reading_at if snap is not None else None,
-            use_cpu_basis=use_cpu_basis,
-        )
-        self._load_report = report
-        frame.load_level = report
-        if publish:
-            cpu_state = getattr(self, "_cpu_load_state", None)
-            reading_at = (
-                snap.reading_at
-                if snap is not None and snap.reading_at is not None
-                else (
-                    cpu_state.reading_at
-                    if use_cpu_basis and cpu_state is not None
-                    else self._load_state.reading_at
-                )
+        if not classify and not publish:
+            # Publisher loop already classified from the shared telemetry reading
+            # and fed POSIX LevelState buckets; reuse that report verbatim.
+            frame.load_level = self._load_report
+        else:
+            now = time.time()
+            machine = frame.machine
+            mem_pct = machine.mem_used / machine.mem_total * 100 if machine.mem_total else None
+            snap = telemetry.snapshot(time.monotonic()) if telemetry is not None else None
+            # When a test (or POSIX host) supplies sample_load_per_core directly,
+            # classify via LevelState; on real Windows hosts with telemetry, classify
+            # from the 1 Hz CPU rolling mean.
+            use_cpu_basis = (
+                not IS_POSIX and sampler.sample_load_per_core is None and telemetry is not None
             )
-            HostProcess._write_host_load_file(
+            report = HostProcess._build_load_report(
                 self,
                 now_wall=now,
-                reading_at=reading_at,
-                cpu_count=machine.cpu_count,
-                cpu_pct_10s=machine.cpu_pct_10s,
-                cpu_pct_60s=machine.cpu_pct_60s,
+                load_per_core=sampler.sample_load_per_core,
                 mem_pct=mem_pct,
-                load1=machine.load1,
-                load_equiv_val=machine.load_equiv,
-                load_per_core=machine.load_per_core,
-                gpu=asdict(machine.gpu) if machine.gpu is not None else None,
-                user_idle_s=machine.user_idle_s,
-                report=report,
+                cpu_pct_60s=snap.cpu_pct_60s if snap is not None else machine.cpu_pct_60s,
+                cpu_covered_s=snap.cpu_covered_s if snap is not None else 0.0,
+                telemetry_reading_at=snap.reading_at if snap is not None else None,
+                use_cpu_basis=use_cpu_basis,
             )
+            self._load_report = report
+            frame.load_level = report
+            if publish:
+                cpu_state = getattr(self, "_cpu_load_state", None)
+                reading_at = (
+                    snap.reading_at
+                    if snap is not None and snap.reading_at is not None
+                    else (
+                        cpu_state.reading_at
+                        if use_cpu_basis and cpu_state is not None
+                        else self._load_state.reading_at
+                    )
+                )
+                HostProcess._write_host_load_file(
+                    self,
+                    now_wall=now,
+                    reading_at=reading_at,
+                    cpu_count=machine.cpu_count,
+                    cpu_pct_10s=machine.cpu_pct_10s,
+                    cpu_pct_60s=machine.cpu_pct_60s,
+                    mem_pct=mem_pct,
+                    load1=machine.load1,
+                    load_equiv_val=machine.load_equiv,
+                    load_per_core=machine.load_per_core,
+                    gpu=asdict(machine.gpu) if machine.gpu is not None else None,
+                    user_idle_s=machine.user_idle_s,
+                    report=report,
+                )
         text = encode_host_frame(frame)
         accumulated = getattr(self, "_tick_cpu_ms", 0.0)
         if hasattr(self, "_tick_cpu_ms"):
@@ -8198,9 +8232,10 @@ class HostProcess:
                         frame.cpu_heavy, frame.cpu_new_session, frame.mem_pct
                     )
                 else:
+                    # Older server omitting CPU lines: reset to factory CPU lines.
                     self._cpu_load_lines = CpuLoadLines(
-                        self._cpu_load_lines.heavy,
-                        self._cpu_load_lines.new_session,
+                        FACTORY_CPU_LINES.heavy,
+                        FACTORY_CPU_LINES.new_session,
                         frame.mem_pct,
                     )
                 self._load_lines_revision = frame.revision

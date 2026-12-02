@@ -217,17 +217,21 @@ class ResourceSampler:
                 # Drop vanished pids' baselines: the fresh cache holds only
                 # the pids that answered this sample.
                 self._proc_cache = self._fresh_proc_cache
-            hooks = [
-                HostStatusEntry(
-                    writer=entry.writer,
-                    label=entry.label,
-                    value=entry.value,
-                    reason=entry.reason,
-                    since=entry.since,
-                    expires_at=entry.expires_at,
-                )
-                for entry in read_status_hooks(self._data_dir, now=now_wall)
-            ]
+            try:
+                hooks = [
+                    HostStatusEntry(
+                        writer=entry.writer,
+                        label=entry.label,
+                        value=entry.value,
+                        reason=entry.reason,
+                        since=entry.since,
+                        expires_at=entry.expires_at,
+                    )
+                    for entry in read_status_hooks(self._data_dir, now=now_wall)
+                ]
+            except Exception:
+                _logger.debug("host status hook read failed", exc_info=True)
+                hooks = []
             return HostResourceSnapshotFrame(
                 sampled_at=sampled_at,
                 interval_s=interval_s,
@@ -395,14 +399,18 @@ class ResourceSampler:
             swap_used, swap_total = int(swap.used), int(swap.total)
         except Exception:  # noqa: BLE001
             swap_used = swap_total = None
-        try:
-            memory = psutil.virtual_memory()
-            mem_total = int(memory.total)
-            mem_used = mem_total - int(memory.available)
-        except Exception:
-            _logger.debug("resource sampler could not read memory", exc_info=True)
-            mem_used = 0
-            mem_total = 0
+        if telemetry_snap is not None and telemetry_snap.mem_sampled:
+            mem_used = telemetry_snap.mem_used
+            mem_total = telemetry_snap.mem_total
+        else:
+            try:
+                memory = psutil.virtual_memory()
+                mem_total = int(memory.total)
+                mem_used = mem_total - int(memory.available)
+            except Exception:
+                _logger.debug("resource sampler could not read memory", exc_info=True)
+                mem_used = 0
+                mem_total = 0
         try:
             usage = psutil.disk_usage(str(self._data_dir))
             disk_used = int(usage.used)

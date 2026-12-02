@@ -287,3 +287,22 @@ def test_read_local_load_schema_v2_and_v1_fallback(tmp_path: Path) -> None:
     assert decoded_v1["level_basis"] == "load"
     assert decoded_v1["gpu"] is None
     assert decoded_v1["user_idle_s"] is None
+
+
+def test_atomic_write_json_does_not_retry_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 8: shared atomic_write_json stays byte-identical (no PermissionError retry)."""
+    from omnigent.util import atomic_json
+
+    calls = 0
+
+    def deny_replace(_src: object, _dst: object) -> None:
+        nonlocal calls
+        calls += 1
+        raise PermissionError("locked by reader")
+
+    monkeypatch.setattr(atomic_json.os, "replace", deny_replace)
+    with pytest.raises(PermissionError):
+        atomic_write_json(tmp_path / "lock.json", {"pid": 1})
+    assert calls == 1

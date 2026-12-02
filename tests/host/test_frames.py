@@ -4032,3 +4032,55 @@ def test_recovery_request_round_trip_and_legacy_hello_default() -> None:
     assert hello.recover_interrupted_sessions is False
     hello.recover_interrupted_sessions = True
     assert decode_host_frame(encode_host_frame(hello)).recover_interrupted_sessions is True
+
+
+def test_cpu_reason_encodes_legacy_valid_wire_reason_with_additive_detail() -> None:
+    """Fix 1: reason='cpu' encodes wire reason='load' + additive reason_detail='cpu'."""
+    from omnigent.host.frames import (
+        HostResourceSnapshotFrame,
+        LoadLevelReport,
+        ResourceMachine,
+    )
+
+    frame = HostResourceSnapshotFrame(
+        sampled_at="2026-12-02T14:20:00+00:00",
+        interval_s=10,
+        machine=ResourceMachine(
+            cpu_pct=92.0,
+            mem_used=1024,
+            mem_total=2048,
+            disk_used=100,
+            disk_total=200,
+            load1=None,
+            cpu_count=24,
+            cpu_pct_10s=94.0,
+            cpu_pct_60s=91.0,
+        ),
+        processes=[],
+        runner_count=0,
+        sampler_cpu_ms=1.0,
+        monitor_rss_delta=0,
+        load_level=LoadLevelReport(
+            level="heavy_hold",
+            reason="cpu",
+            since="2026-12-02T14:18:00+00:00",
+            heavy=4.0,
+            new_session=5.0,
+            lines_synced_at=None,
+            basis="cpu",
+            cpu_heavy=85.0,
+            cpu_new_session=95.0,
+            decision_cpu_pct=91.0,
+            decision_mem_pct=50.0,
+        ),
+    )
+    encoded = encode_host_frame(frame)
+    wire = json.loads(encoded)
+    # Rolled-back old servers only allow reason in (None, "load", "memory").
+    assert wire["load_level"]["reason"] == "load"
+    assert wire["load_level"]["reason_detail"] == "cpu"
+    decoded = decode_host_frame(encoded)
+    assert isinstance(decoded, HostResourceSnapshotFrame)
+    assert decoded.load_level is not None
+    assert decoded.load_level.reason == "cpu"
+    assert decoded.load_level.basis == "cpu"

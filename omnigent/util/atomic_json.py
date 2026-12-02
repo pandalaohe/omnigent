@@ -5,13 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-import sys
 import tempfile
-import time
 from pathlib import Path
-
-_WIN_REPLACE_RETRIES = 3
-_WIN_REPLACE_RETRY_DELAY_S = 0.015
 
 
 def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
@@ -25,14 +20,7 @@ def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
             json.dump(payload, handle, allow_nan=False)
         if path.is_symlink():
             raise OSError(f"Refusing symlinked JSON destination: {path}")
-        for attempt in range(_WIN_REPLACE_RETRIES + 1):
-            try:
-                os.replace(tmp_name, path)
-                break
-            except PermissionError:
-                if sys.platform != "win32" or attempt >= _WIN_REPLACE_RETRIES:
-                    raise
-                time.sleep(_WIN_REPLACE_RETRY_DELAY_S)
+        os.replace(tmp_name, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
