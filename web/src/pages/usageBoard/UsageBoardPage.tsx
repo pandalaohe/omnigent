@@ -1,9 +1,16 @@
-import { Link, useSearchParams } from "@/lib/routing";
-import { usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
+import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
+import { SettingsIcon } from "lucide-react";
+import {
+  clearUsagePool,
+  usageAccountSubpagePath,
+  usageBoardTheme,
+  useBoardPath,
+} from "@/lib/boardFrame";
 
 import { Button } from "@/components/ui/button";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
-import { UsageAccountQuota } from "./UsageAccountPage";
+import { UsageAccountPage } from "./UsageAccountPage";
+import { UsageDrawer } from "./UsageDrawer";
 import {
   overviewRange,
   UsageAccountCost,
@@ -42,29 +49,45 @@ export function UsageBoardPage() {
   const [search, setSearch] = useSearchParams();
   const rawAccounts = overview.data?.accounts ?? [];
   const accounts = boardBands(board, rawAccounts).flatMap((band) => band.accounts);
-  const selected = search.get("account");
-  const account = accounts.find((item) => item.id === selected);
-  const reads = useOverviewCostReads(account?.id, accounts.length > 0);
-  const shown = account ? [account] : accounts;
+  const location = useLocation();
+  const navigate = useNavigate();
+  const pool = search.get("settings") === "1" ? null : search.get("pool");
+  const focus = search.get("focus");
+  const selectedAccount = rawAccounts.find((item) => item.id === pool);
+  const reads = useOverviewCostReads(undefined, accounts.length > 0);
   const selectedRange = overviewRange(search.get("range"));
 
-  function selectAccount(id?: string) {
-    const next = new URLSearchParams(search);
+  function poolSearch(accountId?: string) {
+    const next = clearUsagePool(search);
     next.delete("settings");
-    if (id) next.set("account", id);
-    else next.delete("account");
-    return { search: next.toString() };
+    if (accountId) next.set("pool", accountId);
+    return next;
+  }
+
+  function closePool() {
+    if (location.state?.fromPools) navigate(-1);
+    else navigate({ search: poolSearch().toString(), hash: location.hash }, { replace: true });
+  }
+
+  function poolLink(accountId: string) {
+    return {
+      to: { search: poolSearch(accountId).toString(), hash: location.hash },
+      state: { fromPools: pool ? location.state?.fromPools === true : true },
+      replace: !!pool,
+      onClick(event: React.MouseEvent) {
+        if (pool !== accountId || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+          return;
+        event.preventDefault();
+        closePool();
+      },
+    };
   }
 
   function openSettings() {
-    const next = new URLSearchParams(search);
+    const next = clearUsagePool(search);
     next.set("settings", "1");
     setSearch(next);
   }
-
-  const details = new URLSearchParams(search);
-  details.delete("settings");
-  details.set("view", "details");
 
   return (
     <UsageBoardFrame
@@ -74,109 +97,74 @@ export function UsageBoardPage() {
       error={overview.error}
     >
       <nav className="usage-overview-accounts" aria-label={t("overviewAccounts")}>
-        <Link to={selectAccount()} aria-current={!account ? "true" : undefined}>
+        <Link to={{ search: poolSearch().toString() }} aria-current={!pool ? "true" : undefined}>
           {t("overviewAll")}
         </Link>
         {accounts.map((item) => (
           <Link
             key={item.id}
-            to={selectAccount(item.id)}
-            aria-current={account === item ? "true" : undefined}
+            {...poolLink(item.id)}
+            aria-current={pool === item.id ? "true" : undefined}
           >
             <UsageRing window={tightest(item)} size={18} stale={isStale(item)} />
             <UsageName>{item.display_name}</UsageName>
           </Link>
         ))}
       </nav>
-      {selected && !account && !overview.error ? (
-        <p className="usage-card usage-caption">{t("accountGone")}</p>
-      ) : accounts.length ? (
+      {accounts.length ? (
         <div data-testid="usage-overview">
-          <div className="usage-account-heading">
-            <h2 className="usage-account-name">
-              {account?.display_name ?? t("overviewAllAccounts")}
-            </h2>
-            {account?.plan ? <p className="usage-caption usage-wrap">{account.plan}</p> : null}
-            {account ? (
-              <div className="flex flex-wrap items-center gap-3">
-                <Link
-                  className="inline-flex min-h-11 items-center text-sm underline"
-                  to={{ search: details.toString() }}
-                >
-                  {t("accountDetails")}
-                </Link>
-                <Link
-                  className="inline-flex min-h-11 items-center text-sm underline"
-                  to={boardPath(usageAccountSubpagePath(account.id, "settings"))}
-                >
-                  {t("accountSettings")}
-                </Link>
-              </div>
-            ) : null}
-          </div>
+          <h2 className="usage-account-name">{t("overviewAllAccounts")}</h2>
           <div className="usage-overview">
             <div className="usage-overview-column">
-              {account ? (
-                <UsageAccountQuota account={account} />
-              ) : (
-                <section className="usage-card">
-                  <h2 className="usage-card-title">{t("overviewQuota")}</h2>
-                  <ul className="usage-overview-quota">
-                    {accounts.map((item) => {
-                      const window = tightest(item);
-                      return (
-                        <li key={item.id}>
-                          <Link className="usage-row" to={selectAccount(item.id)}>
-                            <UsageRing
-                              window={window}
-                              size={54}
-                              showName={false}
-                              stale={isStale(item)}
-                            />
-                            <span className="min-w-0 flex-1">
-                              <UsageName className="font-semibold">{item.display_name}</UsageName>
-                              <span className="usage-caption block">
-                                {window ? windowName(window) : t("overviewNoQuota")}
-                              </span>
+              <section className="usage-card">
+                <h2 className="usage-card-title">{t("overviewQuota")}</h2>
+                <ul className="usage-overview-quota">
+                  {accounts.map((item) => {
+                    const window = tightest(item);
+                    return (
+                      <li key={item.id}>
+                        <Link className="usage-row" {...poolLink(item.id)}>
+                          <UsageRing
+                            window={window}
+                            size={54}
+                            showName={false}
+                            stale={isStale(item)}
+                          />
+                          <span className="min-w-0 flex-1">
+                            <UsageName className="font-semibold">{item.display_name}</UsageName>
+                            <span className="usage-caption block">
+                              {window ? windowName(window) : t("overviewNoQuota")}
                             </span>
-                            {window && !isStale(item) ? (
-                              <span className="usage-caption text-right">
-                                {window.remaining_pct === null
-                                  ? null
-                                  : t("overviewRemaining", {
-                                      percent: formatPercentReading(window.remaining_pct),
-                                    })}
-                                {window.time_left_s !== null ? (
-                                  <span className="block">
-                                    {formatTimeLeft(window.time_left_s)}
-                                  </span>
-                                ) : null}
-                              </span>
-                            ) : null}
-                          </Link>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </section>
-              )}
+                          </span>
+                          {window && !isStale(item) ? (
+                            <span className="usage-caption text-right">
+                              {window.remaining_pct === null
+                                ? null
+                                : t("overviewRemaining", {
+                                    percent: formatPercentReading(window.remaining_pct),
+                                  })}
+                              {window.time_left_s !== null ? (
+                                <span className="block">{formatTimeLeft(window.time_left_s)}</span>
+                              ) : null}
+                            </span>
+                          ) : null}
+                        </Link>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
               <UsageOverviewHosts
-                accounts={shown}
-                account={account?.id}
+                accounts={accounts}
                 range={selectedRange}
                 query={reads[selectedRange]}
               />
-              <UsageEvents
-                key={account?.id}
-                accounts={accounts}
-                account={account?.id}
-                activity={reads.period.data}
-              />
+              <UsageEvents accounts={accounts} activity={reads.period.data} />
             </div>
             <div className="usage-overview-column">
-              <UsageAccountCost account={account} accounts={shown} reads={reads} />
+              <UsageAccountCost account={undefined} accounts={accounts} reads={reads} />
               <div className="usage-overview-meta">
-                <UsagePricingSummary accounts={shown} amounts={reads.period.data?.accounts} />
+                <UsagePricingSummary accounts={accounts} amounts={reads.period.data?.accounts} />
               </div>
             </div>
           </div>
@@ -200,6 +188,29 @@ export function UsageBoardPage() {
           </Button>
         </section>
       )}
+      <UsageDrawer
+        open={pool !== null}
+        onOpenChange={(open) => {
+          if (!open) closePool();
+        }}
+        theme={usageBoardTheme(search)}
+        testId="usage-pool-drawer"
+        title={selectedAccount?.display_name ?? t("accountLabel")}
+        description={t("accountDetails")}
+        closeLabel={t("closePoolDrawer")}
+        fallbackFocus='[data-testid="usage-settings-trigger"]'
+        actions={
+          selectedAccount ? (
+            <Button variant="ghost" size="icon" asChild aria-label={t("accountSettings")}>
+              <Link to={boardPath(usageAccountSubpagePath(selectedAccount.id, "settings", focus))}>
+                <SettingsIcon className="size-4" aria-hidden="true" />
+              </Link>
+            </Button>
+          ) : null
+        }
+      >
+        {pool ? <UsageAccountPage key={pool} accountId={pool} /> : null}
+      </UsageDrawer>
     </UsageBoardFrame>
   );
 }

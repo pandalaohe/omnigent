@@ -33,9 +33,17 @@ export function useBoardPath() {
 }
 
 export function usageAccountDetailPath(accountId: string, focus?: string | null): string {
-  const search = new URLSearchParams({ account: accountId, view: "details" });
+  const search = new URLSearchParams({ pool: accountId });
   if (focus) search.set("focus", focus);
   return `/usage/board?${search}`;
+}
+
+export function clearUsagePool(search: URLSearchParams): URLSearchParams {
+  const next = new URLSearchParams(search);
+  next.delete("pool");
+  next.delete("focus");
+  next.delete("poolView");
+  return next;
 }
 
 export function usageAccountSubpagePath(

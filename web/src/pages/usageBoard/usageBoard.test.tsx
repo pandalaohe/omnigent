@@ -160,24 +160,33 @@ describe("board", () => {
     renderRoute();
     const accounts = screen.getByRole("navigation", { name: "Usage accounts" });
     const codex = within(accounts).getByRole("link", { name: "Codex" });
-    expect(codex).toHaveAttribute("href", "/usage/board?account=codex");
+    const claude = within(accounts).getByRole("link", { name: "Claude" });
+    expect(codex).toHaveAttribute("href", "/usage/board?pool=codex");
     codex.click();
     await waitFor(() => expect(codex).toHaveAttribute("aria-current", "true"));
-    expect(screen.getAllByText(/^Resets /)).toHaveLength(2);
+    const drawer = screen.getByRole("dialog", { name: "Codex" });
+    expect(within(drawer).getAllByText(/^Resets /)).toHaveLength(2);
+    expect(screen.getByTestId("usage-overview")).toBeVisible();
+    fireEvent.click(claude);
+    expect(screen.getByRole("dialog", { name: "Claude" })).toBeVisible();
+    expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board?pool=claude");
+    fireEvent.click(claude);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByTestId("board-location").textContent).toBe("/usage/board");
   });
 
   it("replaces an old account URL with a selected overview and retains its theme and fragment", () => {
     mocks.overview.current = { ...LOADED, data: usageBoardData() };
     renderRoute("/usage/board/codex?theme=dark#quota");
     expect(screen.getByTestId("board-location")).toHaveTextContent(
-      "/usage/board?theme=dark&account=codex#quota",
+      "/usage/board?theme=dark&pool=codex#quota",
     );
     expect(screen.getByTestId("usage-overview").closest(".usage-scroll")).toHaveClass("dark");
     expect(document.querySelector("[data-usage-theme]")).toBeNull();
-    expect(screen.getByRole("link", { name: "Account details" })).toHaveAttribute(
-      "href",
-      "/usage/board?theme=dark&account=codex&view=details",
-    );
+    const drawer = screen.getByRole("dialog", { name: "Codex" });
+    expect(drawer).toHaveClass("dark");
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close pool details" }));
+    expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board?theme=dark");
   });
 
   it("keeps default values and unknown parameters on a legacy analysis bookmark", () => {

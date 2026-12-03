@@ -1,4 +1,4 @@
-import { useBoardPath, usageBoardTheme } from "@/lib/boardFrame";
+import { clearUsagePool, useBoardPath, usageBoardTheme } from "@/lib/boardFrame";
 // Page chrome shared by every Usage route: the title row, the actions on
 // its right, the in-module Settings drawer (?settings=1), and the loading / failed / off states.
 
@@ -57,10 +57,10 @@ export function UsageBoardFrame({
   const tabSearch = stripSettingsParam(search);
 
   function setSettingsOpen(open: boolean) {
-    const next = new URLSearchParams(search);
+    const next = clearUsagePool(search);
     if (open) next.set("settings", "1");
     else next.delete("settings");
-    setSearch(next);
+    setSearch(next, { replace: search.has("pool") });
   }
 
   return (

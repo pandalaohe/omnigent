@@ -58,9 +58,6 @@ vi.mock("@/pages/UsagePage", () => ({ UsagePage: () => <div>usage page</div> }))
 vi.mock("@/pages/usageBoard/UsageBoardPage", () => ({
   UsageBoardPage: () => <h1>Usage</h1>,
 }));
-vi.mock("@/pages/usageBoard/UsageAccountPage", () => ({
-  UsageAccountPage: () => <h1>Account reading</h1>,
-}));
 
 const floatingPage = vi.hoisted(() => ({ suspend: false }));
 vi.mock("@/shell/floatingComposer/FloatingComposerPage", () => ({
@@ -660,11 +657,11 @@ describe("Usage frame capability transitions", () => {
 
   it.each([
     ["/frame/usage/board", "Usage", "/frame/usage/board"],
-    ["/frame/usage/board/account", "Usage", "/frame/usage/board?account=account"],
+    ["/frame/usage/board/account", "Usage", "/frame/usage/board?pool=account"],
     [
       "/frame/usage/board/account?focus=group",
-      "Account reading",
-      "/frame/usage/board?focus=group&account=account",
+      "Usage",
+      "/frame/usage/board?focus=group&pool=account",
     ],
   ])("keeps %s shell-free as capabilities resolve", async (path, heading, resolvedPath) => {
     function route(info: typeof FALLBACK_SERVER_INFO | "loading") {

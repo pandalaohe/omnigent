@@ -126,6 +126,7 @@
   "chartFee": "Monthly fee equivalent",
   "settingsDrawerTitle": "Usage settings",
   "settingsDrawerDescription": "Connect usage sources, pricing, displayed pools, and quota rules.",
+  "closePoolDrawer": "Close pool details",
   "settingsDrawerClose": "Close settings",
   "settingsConnectTitle": "Connect",
   "settingsPricingTitle": "Pricing",

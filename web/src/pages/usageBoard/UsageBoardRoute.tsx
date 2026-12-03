@@ -4,9 +4,6 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "@/lib/rout
 import { Spinner } from "@/components/ui/spinner";
 import { usageBoardAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
-
-import { UsageAccountPage } from "./UsageAccountPage";
 import { UsageAccountSettingsPage } from "./UsageAccountSettingsPage";
 import { UsageBoardPage } from "./UsageBoardPage";
 import { UsageModelsPage } from "./UsageModelsPage";
@@ -16,15 +13,27 @@ import { t } from "./usageText";
 
 export const USAGE_BOARD_SETTINGS_PATH = "/usage/board?settings=1";
 
-function UsageBoardLegacyRedirect({ accountId }: { accountId?: string }) {
+function UsageBoardLegacyRedirect({
+  accountId,
+  fromSubpage,
+}: {
+  accountId?: string;
+  fromSubpage?: boolean;
+}) {
   const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
   useEffect(() => {
     if (accountId !== undefined) {
       const query = new URLSearchParams(search);
-      query.set("account", accountId);
+      query.delete("account");
+      query.delete("view");
+      query.set("pool", accountId);
       navigate(
-        { pathname: pathname.replace(/\/[^/]+\/?$/, ""), search: query.toString(), hash },
+        {
+          pathname: fromSubpage ? pathname.replace(/\/[^/]+\/?$/, "") : pathname,
+          search: query.toString(),
+          hash,
+        },
         { replace: true },
       );
     } else {
@@ -36,7 +45,7 @@ function UsageBoardLegacyRedirect({ accountId }: { accountId?: string }) {
         },
       );
     }
-  }, [accountId, hash, navigate, pathname, search]);
+  }, [accountId, fromSubpage, hash, navigate, pathname, search]);
   return null;
 }
 
@@ -46,7 +55,6 @@ export function UsageBoardRoute({
   view?: "board" | "account" | "account_settings" | "models" | "cost" | "issues";
 }) {
   const info = useServerInfo();
-  const board = useUsageContextPreferences().board;
   const { pathname } = useLocation();
   const { accountId } = useParams();
   const [search] = useSearchParams();
@@ -68,16 +76,12 @@ export function UsageBoardRoute({
     );
   }
   if (view === "account" && accountId !== undefined) {
-    return <UsageBoardLegacyRedirect accountId={accountId} />;
+    return <UsageBoardLegacyRedirect accountId={accountId} fromSubpage />;
   }
   if (view === "cost" && /\/cost\/?$/.test(pathname)) return <UsageBoardLegacyRedirect />;
   const selected = search.get("account");
-  if (
-    view === "board" &&
-    selected &&
-    (search.has("focus") || search.get("view") === "details" || board.hidden.includes(selected))
-  ) {
-    return <UsageAccountPage accountId={selected} />;
+  if (view === "board" && selected && !search.has("pool")) {
+    return <UsageBoardLegacyRedirect accountId={selected} />;
   }
   if (view === "account_settings") return <UsageAccountSettingsPage />;
   if (view === "models") return <UsageModelsPage />;

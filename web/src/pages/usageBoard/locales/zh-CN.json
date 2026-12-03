@@ -126,6 +126,7 @@
   "chartFee": "月费等效",
   "settingsDrawerTitle": "模型用量设置",
   "settingsDrawerDescription": "管理用量接入、计价配置、池子显示及额度判定规则。",
+  "closePoolDrawer": "关闭池子详情",
   "settingsDrawerClose": "关闭设置",
   "settingsConnectTitle": "接入",
   "settingsPricingTitle": "计价",

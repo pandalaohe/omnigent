@@ -313,7 +313,7 @@ describe("arrangement", () => {
 describe("detail tips on a phone", () => {
   it("opens the window card by tapping its ring", async () => {
     renderBoard("/usage/board?account=codex&view=details");
-    const ring = (await screen.findAllByTestId("usage-ring"))[0];
+    const ring = within(await screen.findByRole("dialog")).getAllByTestId("usage-ring")[0];
     fireEvent.click(ring);
     expect(await screen.findByTestId("usage-tip-card")).toBeTruthy();
   });
@@ -556,15 +556,12 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
 
   it("resets the Pools tab link to /usage/board when leaving account details", () => {
     renderBoard("/usage/board?account=codex&view=details");
-    const tabs = screen.getByRole("navigation", { name: "Usage pages" });
-    expect(within(tabs).getByRole("link", { name: "Pools" })).toHaveAttribute(
-      "href",
-      "/usage/board",
-    );
+    const tabs = screen.getByRole("navigation", { name: "Usage pages", hidden: true });
+    expect(within(tabs).getByText("Pools")).toHaveAttribute("href", "/usage/board");
     cleanup();
     renderBoard("/frame/usage/board?theme=dark&account=codex&view=details");
-    const frameTabs = screen.getByRole("navigation", { name: "Usage pages" });
-    expect(within(frameTabs).getByRole("link", { name: "Pools" })).toHaveAttribute(
+    const frameTabs = screen.getByRole("navigation", { name: "Usage pages", hidden: true });
+    expect(within(frameTabs).getByText("Pools")).toHaveAttribute(
       "href",
       "/frame/usage/board?theme=dark",
     );
@@ -594,7 +591,7 @@ it.each([
     renderBoard(`${path}?theme=${theme}`);
     const accounts = screen.getByRole("navigation", { name: "Usage accounts" });
     const codex = within(accounts).getByRole("link", { name: "Codex" });
-    expect(codex).toHaveAttribute("href", `${path}?theme=${theme}&account=codex`);
+    expect(codex).toHaveAttribute("href", `${path}?theme=${theme}&pool=codex`);
     fireEvent.click(codex);
     fireEvent.click(screen.getByRole("link", { name: "Account settings" }));
     expect(screen.getByTestId("board-location")).toHaveTextContent(
@@ -610,7 +607,7 @@ it.each([
     expect(back).toBeDefined();
     fireEvent.click(back!);
     expect(screen.getByTestId("board-location")).toHaveTextContent(
-      `${path}?account=codex&view=details&theme=${theme}`,
+      `${path}?pool=codex&theme=${theme}`,
     );
     expect(screen.getByText("Usage tools")).toBeInTheDocument();
   },
@@ -621,7 +618,7 @@ it("returns from account issues to the original focused detail and keeps the fra
   renderBoard(`${path}/codex/issues?focus=Pool+B&theme=dark`);
   fireEvent.click(screen.getByRole("link", { name: "Codex" }));
   expect(screen.getByTestId("board-location")).toHaveTextContent(
-    `${path}?account=codex&view=details&focus=Pool+B&theme=dark`,
+    `${path}?pool=codex&focus=Pool+B&theme=dark`,
   );
   expect(screen.getByText("Usage tools")).toBeInTheDocument();
 });
@@ -667,7 +664,9 @@ describe("Account detail composition", () => {
     mocks.overview.current = { ...LOADED, data };
     renderBoard(`/usage/board?account=${encodeURIComponent(account.id)}&view=details`);
     const balance = screen.getByTitle("¥298.24");
-    const quota = screen.getByText("Quota", { exact: true }).closest("section")!;
+    const quota = within(screen.getByRole("dialog"))
+      .getByText("Quota", { exact: true })
+      .closest("section")!;
     expect(quota.contains(balance)).toBe(true);
     const rings = within(quota).getAllByTestId("usage-ring");
     expect(
@@ -686,7 +685,10 @@ describe("Account detail composition", () => {
     const view = renderBoard(`/usage/board/${encodeURIComponent(account.id)}?focus=Pool%20B`);
     expect(view.container.querySelector("[data-pool]")?.getAttribute("data-pool")).toBe("Pool B");
     expect(screen.getByRole("group", { name: "Cost time range" })).toBeTruthy();
-    expect(screen.getByText("Hosts", { exact: true }).closest("details")?.open).toBe(false);
+    expect(
+      within(screen.getByRole("dialog")).getByText("Hosts", { exact: true }).closest("details")
+        ?.open,
+    ).toBe(false);
     expect(screen.getByText("Records", { exact: true })).toBeTruthy();
     expect(screen.getByRole("link", { name: "Account settings" })).toHaveProperty(
       "href",
@@ -697,7 +699,7 @@ describe("Account detail composition", () => {
   it("keeps failed overview reads visible instead of claiming the account was removed", () => {
     mocks.overview.current = { ...LOADED, error: new Error("Source unavailable"), data: undefined };
     renderBoard("/usage/board?account=example&view=details");
-    expect(screen.getByText("Usage could not be read")).toBeTruthy();
+    expect(within(screen.getByRole("dialog")).getByText("Usage could not be read")).toBeTruthy();
     expect(screen.queryByText("This account is not on the board any more.")).toBeNull();
   });
 });
@@ -730,6 +732,8 @@ describe("Proven pool usage", () => {
       async () =>
         new Response(
           JSON.stringify({
+            events: [],
+            sources: [],
             generated_at: now,
             accounts: [
               {
@@ -876,6 +880,8 @@ describe("Proven pool usage", () => {
       async () =>
         new Response(
           JSON.stringify({
+            events: [],
+            sources: [],
             generated_at: Date.now() / 1000,
             accounts: [{ account, totals: sampleTotals(99, 99999), series: [], previous: null }],
             pool_catalog: [],
