@@ -10,7 +10,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageCostCard, UsageByModel } from "./UsageAmounts";
-import { LegacyUsageAccountCost } from "./UsageAccountCost";
+import { UsagePoolCost } from "./UsageAccountCost";
 import { UsagePricingSummary } from "./UsagePricingPanel";
 
 import { UsageRing } from "./UsageRing";
@@ -116,7 +116,7 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
           <UsageAccountQuota account={account} focus={focus} />
 
           <div className="grid grid-cols-1 gap-2">
-            <LegacyUsageAccountCost account={account} />
+            <UsagePoolCost account={account} />
             <UsagePricingSummary accountId={account.id} />
           </div>
         </div>

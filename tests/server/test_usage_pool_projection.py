@@ -367,3 +367,29 @@ async def test_analysis_route_range_validation_and_usage_scope(pools):
         assert no_previous.json()["previous"] is None
     assert scope_allows("usage", "GET", "/v1/me/usage/analysis")
     assert not scope_allows("usage:read", "GET", "/v1/me/usage/analysis")
+
+
+@pytest.mark.asyncio
+async def test_pool_chart_keeps_the_proven_cohort_and_unknown_money(pools, monkeypatch):
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW)
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.require_user", lambda *_: OWNER)
+    push(pools, "a", {}, [entry(35)], display_name="First")
+    push(pools, "b", {"pool_id": "source:pool-b"}, [entry(900, cost_usd=12)])
+    push(pools, "a", activity=[entry(25, hour=HOUR - 3600)], display_name="First")
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(pools, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://omni.example.test"
+    ) as client:
+        read = {"account": "parent", "range": "today", "include_previous": "true"}
+        projected = await client.get(
+            "/v1/me/usage/analysis", params={**read, "chart_pool": "First"}
+        )
+        missing = await client.get("/v1/me/usage/analysis", params={**read, "chart_pool": "Other"})
+    assert projected.status_code == missing.status_code == 200
+    chart = projected.json()["pool_chart"]
+    assert chart["money"][-1]["now"] is None
+    assert chart["tokens"][-1] == {"at": HOUR, "now": 35, "previous": None, "bucket": 35}
+    assert missing.json()["pool_chart"] is None

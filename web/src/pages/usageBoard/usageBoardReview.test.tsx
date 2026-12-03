@@ -747,6 +747,49 @@ describe("Action-row cleanup and Model pools removal", () => {
   });
 });
 
+it("uses the server's token series even when money is unpriced", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    Response.json({
+      accounts: [
+        {
+          account: "codex",
+          span: { requested_from: 3600, counted_from: 3600, until: 7200, approx: false },
+          totals: sampleTotals(null, 9),
+          series: [],
+          previous: null,
+          chart: {
+            bucket_unit: "day",
+            tz: "UTC",
+            mark: "≥",
+            previous_mark: null,
+            money: [{ at: 3600, now: null, previous: null, bucket: null }],
+            tokens: [{ at: 3600, now: 27, previous: null, bucket: 27 }],
+          },
+        },
+      ],
+    }),
+  );
+  try {
+    renderBoard("/usage/board?pool=codex");
+    expect(
+      await screen.findByText(
+        "Money is unavailable for this range. Token usage can still be shown.",
+      ),
+    ).toBeVisible();
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Chart unit" })).getByRole("button", {
+        name: "Token",
+      }),
+    );
+    expect(screen.getByTestId("usage-chart-now")).toHaveTextContent("27");
+    expect(fetch.mock.calls.map(([value]) => String(value))).toEqual(
+      expect.arrayContaining([expect.stringMatching(/range=period.*chart=true/)]),
+    );
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 describe("Proven pool usage", () => {
   it.each(["tokens", "money"])("scopes %s tools to the selected pool", async (unit) => {
     const account = usageBoardData().accounts[0].id;
@@ -759,6 +802,14 @@ describe("Proven pool usage", () => {
           JSON.stringify({
             events: [],
             sources: [],
+            pool_chart: {
+              bucket_unit: "day",
+              tz: "UTC",
+              mark: null,
+              previous_mark: null,
+              money: [{ at: now - 3600, now: 3.2, previous: 1.2, bucket: 3.2 }],
+              tokens: [{ at: now - 3600, now: 1000, previous: 400, bucket: 1000 }],
+            },
             generated_at: now,
             accounts: [
               {
@@ -867,7 +918,7 @@ describe("Proven pool usage", () => {
       await waitFor(() =>
         expect(
           [...cells.querySelectorAll("b")].filter((el) => el.textContent === "$3.20"),
-        ).toHaveLength(3),
+        ).toHaveLength(2),
       );
       await waitFor(() =>
         expect(cells.closest("section")!.textContent).toContain("Previous $1.20"),

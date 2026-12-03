@@ -1199,3 +1199,59 @@ def test_ten_reads_without_reports_keep_cost_receipt_time(service):
         for accounts in readings
     ]
     assert stamps == [int(NOW)] * 10
+
+
+@pytest.mark.asyncio
+async def test_activity_chart_is_optional_and_projects_both_units(service, monkeypatch):
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW)
+    service.report_account(
+        "local",
+        "gateway",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            windows=[
+                {
+                    "id": "week",
+                    "kind": "weekly",
+                    "window_minutes": 10080,
+                    "resets_at": HOUR + 6 * 86400,
+                    "percent_used": 10,
+                }
+            ],
+            activity=[
+                ActivityEntryV2(hour=HOUR - 3600, model="m", tokens=20, cost_usd=1.25),
+                ActivityEntryV2(hour=HOUR, model="m", tokens=30),
+                ActivityEntryV2(hour=HOUR - 86400, model="m", tokens=40, cost_usd=2),
+            ],
+        ),
+        now=NOW,
+    )
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        read = {"account": "gateway", "range": "today"}
+        plain = await client.get("/v1/me/usage/activity", params=read)
+        projected = await client.get("/v1/me/usage/activity", params={**read, "chart": "true"})
+        period = await client.get(
+            "/v1/me/usage/activity", params={**read, "range": "period", "chart": "true"}
+        )
+        unscoped = await client.get("/v1/me/usage/activity", params={"chart": "true"})
+    assert plain.status_code == projected.status_code == 200
+    item = projected.json()["accounts"][0]
+    chart = item.pop("chart")
+    assert item == plain.json()["accounts"][0]
+    assert chart["bucket_unit"] == "hour"
+    assert chart["mark"] == "≥"
+    assert chart["money"][-1] == {"at": HOUR, "now": 1.25, "previous": 2, "bucket": None}
+    assert chart["tokens"][-1] == {"at": HOUR, "now": 50, "previous": 40, "bucket": 30}
+    assert unscoped.status_code == 422
+    assert period.status_code == 200
+    own_period = period.json()["accounts"][0]
+    assert own_period["span"]["requested_from"] == HOUR - 86400
+    assert own_period["chart"]["bucket_unit"] == "day"
+    assert own_period["chart"]["tokens"][-1]["now"] == 90

@@ -138,6 +138,34 @@ def test_usage_overview_geometry_and_navigation(
                     },
                     "mark": "~",
                     "totals": totals,
+                    **(
+                        {
+                            "chart": {
+                                "bucket_unit": "hour" if params["range"][0] == "today" else "day",
+                                "tz": "UTC",
+                                "mark": "~",
+                                "previous_mark": None,
+                                "money": [
+                                    {
+                                        "at": now - 3600,
+                                        "now": 12.34,
+                                        "previous": None,
+                                        "bucket": 12.34,
+                                    }
+                                ],
+                                "tokens": [
+                                    {
+                                        "at": now - 3600,
+                                        "now": 1_000_000,
+                                        "previous": None,
+                                        "bucket": 1_000_000,
+                                    }
+                                ],
+                            }
+                        }
+                        if params.get("chart") == ["true"]
+                        else {}
+                    ),
                     "previous": None,
                     "series": [{"at": now - bucket, **totals}],
                     "models": [{"model": "Example model", **totals}],
@@ -246,7 +274,7 @@ def test_usage_overview_geometry_and_navigation(
     drawer = page.get_by_role("dialog", name="Example plan 0")
     expect(drawer).to_be_visible()
     expect(drawer.get_by_role("group", name="Cost time range")).to_be_visible()
-    expect(drawer.get_by_test_id("usage-chart-now").locator("b")).to_have_text("$12.34")
+    expect(drawer.get_by_test_id("usage-chart-now").locator("b")).to_have_text("~$12.34")
     drawer.get_by_role("button", name="Close pool details").click()
     expect(drawer).to_have_count(0)
     expect(page).to_have_url(overview_url)

@@ -36,9 +36,24 @@ export interface UsageAmount {
   totals: UsageTotals;
   series: ({ at: number } & UsageTotals)[];
 }
+export interface ProjectedUsageChart {
+  bucket_unit: "hour" | "day";
+  tz: string;
+  mark: UsageAmount["mark"];
+  previous_mark: UsageAmount["mark"];
+  money: ProjectedUsagePoint[];
+  tokens: ProjectedUsagePoint[];
+}
+export interface ProjectedUsagePoint {
+  at: number;
+  now: number | null;
+  previous: number | null;
+  bucket: number | null;
+}
 export interface UsageAccountActivity extends UsageAmount {
   account: string;
   previous: UsageAmount | null;
+  chart?: ProjectedUsageChart | null;
   models?: ({ model: string } & UsageTotals)[];
   hosts?: ({ host_id: string } & UsageTotals)[];
 }
@@ -59,8 +74,9 @@ export function useUsageActivity(
   account?: string,
   enabled = true,
   range?: Parameters<typeof usageRangeQuery>[0],
+  chart = false,
 ) {
-  return useUsageRead<UsageActivity>("activity", account, enabled, range);
+  return useUsageRead<UsageActivity>("activity", account, enabled, range, chart);
 }
 
 /** Every detail consumer uses the same proven pool cohort, including its prior. */
@@ -69,12 +85,14 @@ export function useUsageAccountActivity(
   focus: string | null,
   enabled = true,
   range?: Parameters<typeof usageRangeQuery>[0],
+  chart = false,
 ) {
   const board = useUsageContextPreferences().board;
-  const parent = useUsageActivity(account, enabled && !focus, range);
+  const parent = useUsageActivity(account, enabled && !focus, range, chart);
   const params = usageRangeQuery(range ?? board.range ?? { key: "d7" });
   params.set("account", account);
   params.set("include_previous", "true");
+  if (chart && focus) params.set("chart_pool", focus);
   const pool = useQuery({
     queryKey: ["usageBoard", "accountPoolActivity", params.toString(), focus],
     enabled: enabled && !!focus,
@@ -85,7 +103,7 @@ export function useUsageAccountActivity(
         generated_at: data.generated_at,
         range: params.get("range")!,
         tz: params.get("tz")!,
-        accounts: amount ? [amount] : [],
+        accounts: amount ? [{ ...amount, chart: data.pool_chart }] : [],
       };
     },
     retry: false,
@@ -102,11 +120,13 @@ function useUsageRead<T>(
   account: string | undefined,
   enabled: boolean,
   range?: Parameters<typeof usageRangeQuery>[0],
+  chart = false,
 ) {
   const board = useUsageContextPreferences().board;
   const params = usageRangeQuery(range ?? board.range ?? { key: "d7" });
   if (account) params.set("account", account);
   params.set("include", "models");
+  if (chart) params.set("chart", "true");
   return useQuery({
     queryKey: ["usageBoard", path, params.toString()],
     queryFn: () => usageJson<T>(`${path}?${params}`),
@@ -118,6 +138,7 @@ function useUsageRead<T>(
 }
 
 interface DetailAnalysis {
+  pool_chart?: ProjectedUsageChart | null;
   previous?: DetailAnalysis | null;
   partial?: boolean;
   truncated?: boolean;

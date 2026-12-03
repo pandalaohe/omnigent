@@ -6,6 +6,7 @@ from fractions import Fraction
 
 from omnigent.stores.usage_hours_store import COUNTED_BASES
 from omnigent.usage.ranges import bucket_start
+from omnigent.usage.usage_chart import ChartPeriod
 
 
 class TotalsFold:
@@ -79,12 +80,13 @@ class TotalsFold:
 
 
 class ActivityFold:
-    def __init__(self, span, zone):
+    def __init__(self, span, zone, chart_unit=None):
         self.span, self.zone = span, zone
         self.total = TotalsFold()
         self.series = {}
         self.non_counted = False
         self.unpriced = False
+        self.chart = ChartPeriod(span, zone, chart_unit) if chart_unit is not None else None
 
     def add(self, rows):
         selected = [
@@ -92,6 +94,10 @@ class ActivityFold:
         ]
         self.total.add(selected)
         for row in selected:
+            if self.chart is not None:
+                self.chart.add(
+                    row.hour_utc, row.cost_usd if row.priced else None, row.total_tokens
+                )
             self.non_counted = self.non_counted or row.basis not in COUNTED_BASES
             self.unpriced = self.unpriced or not row.priced
             key = bucket_start(row.hour_utc, self.span, self.zone)

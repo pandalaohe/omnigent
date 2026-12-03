@@ -20,7 +20,11 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { UsageAccountActivity } from "./usageActivityData";
+import type {
+  ProjectedUsageChart,
+  ProjectedUsagePoint,
+  UsageAccountActivity,
+} from "./usageActivityData";
 import {
   formatCount,
   formatMoney,
@@ -59,7 +63,7 @@ function AnalysisChartTooltip({
             ...(!tokensUnknown
               ? [{ label: t("overviewTokens"), value: String(point.tokens) }]
               : []),
-            ...(point.previous === undefined
+            ...(point.previous == null
               ? []
               : [{ label: t("chartPrevious"), value: String(point.previous) }]),
             ...(point.payment
@@ -341,16 +345,24 @@ function ChartTip({
   payload,
   tokens,
   bucketUnit,
+  timeZone,
 }: {
   active?: boolean;
-  payload?: readonly { payload?: UsageChartPoint }[];
+  payload?: readonly { payload?: UsageChartPoint | ProjectedUsagePoint }[];
   tokens: boolean;
   bucketUnit?: "hour" | "day";
+  timeZone?: string;
 }) {
   const point = payload?.[0]?.payload;
   if (!active || !point) return null;
-  const figure = (value: number) =>
-    tokens ? (bucketUnit ? formatOverviewTokens(value) : formatCount(value)) : formatMoney(value);
+  const figure = (value: number | null) => {
+    if (value == null) return "—";
+    return tokens
+      ? bucketUnit
+        ? formatOverviewTokens(value)
+        : formatCount(value)
+      : formatMoney(value);
+  };
   return (
     <div className="rounded-lg border border-border bg-popover p-2.5 shadow-md">
       <UsageTipCard
@@ -360,6 +372,7 @@ function ChartTip({
             day: "numeric",
             hour: "2-digit",
             minute: "2-digit",
+            timeZone,
           }),
           rows: [
             { label: t("nowLabel"), value: figure(point.now) },
@@ -398,8 +411,9 @@ export function UsageCostChart({
   period = false,
   now,
   fee,
-  bucketUnit,
+  bucketUnit: legacyBucketUnit,
   showCurrent = true,
+  projection,
 }: {
   accounts: UsageAccountActivity[];
   tokens: boolean;
@@ -409,8 +423,14 @@ export function UsageCostChart({
   fee?: number;
   bucketUnit?: "hour" | "day";
   showCurrent?: boolean;
+  projection?: ProjectedUsageChart;
 }) {
-  const points = usageChartPoints(accounts, tokens, total, period, now, bucketUnit);
+  const bucketUnit = projection?.bucket_unit ?? legacyBucketUnit;
+  const points = projection
+    ? tokens
+      ? projection.tokens
+      : projection.money
+    : usageChartPoints(accounts, tokens, total, period, now, bucketUnit);
   const last = points.at(-1);
   const formatter = (value: number) =>
     tokens ? (bucketUnit ? formatOverviewTokens(value) : formatCount(value)) : formatMoney(value);
@@ -423,29 +443,40 @@ export function UsageCostChart({
   const dateLabel = (at: number) =>
     new Date(at * 1000).toLocaleString(
       usageLocaleCode(),
-      hourly ? { hour: "numeric" } : { month: "short", day: "numeric" },
+      hourly
+        ? { hour: "numeric", timeZone: projection?.tz }
+        : { month: "short", day: "numeric", timeZone: projection?.tz },
     );
   if (!points.length) return <p className="usage-chart-empty">{t("noUsageRecordedInRange")}</p>;
+  if (projection && !tokens && !points.some((point) => point.now != null || point.previous != null))
+    return <p className="usage-chart-empty">{t("usageChartUnpriced")}</p>;
   const showFee =
     !tokens && fee !== undefined && (bucketUnit !== undefined || fee <= 4 * (last?.now ?? 0));
   const top = Math.max(
-    ...points.map((point) => Math.max(point.now, point.previous ?? 0)),
+    ...points.map((point) => Math.max(point.now ?? 0, point.previous ?? 0)),
     showFee ? (fee ?? 0) : 0,
   );
   // Bars and lines share this one axis, so a bar's height is its real amount.
   const ticks = niceTicks(top, 4, tokens ? 1 : 0.01);
   const axisWidth = Math.max(44, Math.max(...ticks.map((tick) => tickText(tick).length)) * 7 + 18);
+  const mark = !tokens ? projection?.mark : undefined;
+  const previousMark = !tokens ? projection?.previous_mark : undefined;
   return (
     <figure aria-label={t("cumUsagePerBucket")} className="usage-chart">
       <figcaption className="usage-legend">
         <span data-testid="usage-chart-now">
           <LegendSwatch kind="now" />
-          {t("chartNow")} <b>{showCurrent ? formatter(last?.now ?? 0) : "—"}</b>
+          {t("chartNow")}{" "}
+          <b>{showCurrent && last?.now != null ? `${mark ?? ""}${formatter(last.now)}` : "—"}</b>
         </span>
-        {last?.previous !== undefined ? (
+        {last?.previous != null ? (
           <span>
             <LegendSwatch kind="previous" />
-            {t("chartPrevious")} <b>{formatter(last.previous)}</b>
+            {t("chartPrevious")}{" "}
+            <b>
+              {previousMark ?? ""}
+              {formatter(last.previous)}
+            </b>
           </span>
         ) : null}
         <span>
@@ -461,7 +492,7 @@ export function UsageCostChart({
       </figcaption>
       <div className="usage-chart-plot">
         <ResponsiveContainer width="100%" height="100%">
-          <ComposedChart
+          <ComposedChart<UsageChartPoint | ProjectedUsagePoint>
             data={
               bucketUnit && showFee && fee !== undefined
                 ? points.map((point, index) => ({
@@ -480,6 +511,8 @@ export function UsageCostChart({
             />
             <XAxis
               dataKey="at"
+              type={projection ? "number" : "category"}
+              domain={projection ? ["dataMin", "dataMax"] : undefined}
               tickFormatter={dateLabel}
               tick={{ fontSize: 12, fill: "var(--usage-ink-3)" }}
               tickLine={false}
@@ -499,7 +532,9 @@ export function UsageCostChart({
               axisLine={false}
             />
             <Tooltip
-              content={<ChartTip tokens={tokens} bucketUnit={bucketUnit} />}
+              content={
+                <ChartTip tokens={tokens} bucketUnit={bucketUnit} timeZone={projection?.tz} />
+              }
               cursor={{ fill: "var(--accent)" }}
             />
             <Bar

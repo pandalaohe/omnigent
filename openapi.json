@@ -36444,6 +36444,16 @@
               ],
               "title": "Include"
             }
+          },
+          {
+            "in": "query",
+            "name": "chart",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Chart",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -36676,6 +36686,24 @@
               "default": false,
               "title": "Include Previous",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "chart_pool",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Chart Pool"
             }
           },
           {
@@ -37296,6 +37324,16 @@
                 }
               ],
               "title": "Include"
+            }
+          },
+          {
+            "in": "query",
+            "name": "chart",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Chart",
+              "type": "boolean"
             }
           }
         ],

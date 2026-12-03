@@ -164,6 +164,34 @@ def test_account_detail_keyboard_ranges_and_return(
                     },
                     "mark": None,
                     "totals": totals,
+                    **(
+                        {
+                            "chart": {
+                                "bucket_unit": "hour" if params["range"][0] == "today" else "day",
+                                "tz": "UTC",
+                                "mark": None,
+                                "previous_mark": None,
+                                "money": [
+                                    {
+                                        "at": now - 3600,
+                                        "now": 12.34,
+                                        "previous": None,
+                                        "bucket": 12.34,
+                                    }
+                                ],
+                                "tokens": [
+                                    {
+                                        "at": now - 3600,
+                                        "now": 1_000_000,
+                                        "previous": None,
+                                        "bucket": 1_000_000,
+                                    }
+                                ],
+                            }
+                        }
+                        if params.get("chart") == ["true"]
+                        else {}
+                    ),
                     "models": [{"model": LONG_NAMES["model"], **totals}],
                     "previous": None,
                     "series": [{"at": now - day * 86400, **totals} for day in range(365)],
@@ -374,8 +402,8 @@ def test_account_detail_keyboard_ranges_and_return(
         expect(page).to_have_url(appearance_url + f"/frame/usage/board?pool={item['id']}")
         expect(page.get_by_role("heading", name=item["display_name"], exact=True)).to_be_visible()
         cells = drawer.get_by_role("group", name="Cost time range")
-        expect(cells.get_by_text("$12.34", exact=True)).to_have_count(3)
-        for label in ["Today", "This period", "Last 7 days"]:
+        expect(cells.get_by_text("$12.34", exact=True)).to_have_count(2)
+        for label in ["Today", "This period"]:
             button = cells.get_by_role("button", name=label + " $12.34")
             button.focus()
             page.keyboard.press("Enter")

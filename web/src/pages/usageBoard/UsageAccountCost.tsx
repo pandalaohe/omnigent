@@ -30,14 +30,14 @@ import { usePricingBaseline, accountCostClass } from "./usagePricingData";
 import { analysisLink, filterFromQuery, type PageFilter } from "./usageAnalysisFilters";
 import { toDateInput } from "./usageBoardSelect";
 
-export function LegacyUsageAccountCost({ account }: { account: UsageAccountView }) {
+export function UsagePoolCost({ account }: { account: UsageAccountView }) {
   const [selected, setSelected] = useState(1);
+  const [tokens, setTokens] = useState(false);
   const [search] = useSearchParams();
   const focus = search.get("focus");
-  const today = useUsageAccountActivity(account.id, focus, true, { key: "today" });
-  const week = useUsageAccountActivity(account.id, focus, true, { key: "d7" });
-  const period = useUsageAccountActivity(account.id, focus, true, { key: "period" });
-  const reads = [today, week, period];
+  const today = useUsageAccountActivity(account.id, focus, true, { key: "today" }, true);
+  const period = useUsageAccountActivity(account.id, focus, true, { key: "period" }, true);
+  const reads = [today, period];
   const amounts = reads.map((read) =>
     read.data?.accounts.find((item) => item.account === account.id),
   );
@@ -51,7 +51,22 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
       <section aria-label={t("overviewCost")} className="usage-card usage-detail-cost">
         <div className="usage-card-head">
           <h2 className="usage-card-title">{t("overviewCost")}</h2>
-          <span className="usage-caption">{t("reportedCostLabel")}</span>
+          <div
+            className="usage-overview-units flex text-xs"
+            role="group"
+            aria-label={t("usageChartUnit")}
+          >
+            {[false, true].map((showTokens) => (
+              <button
+                key={String(showTokens)}
+                type="button"
+                aria-pressed={tokens === showTokens}
+                onClick={() => setTokens(showTokens)}
+              >
+                {t(showTokens ? "overviewTokens" : "overviewMoney")}
+              </button>
+            ))}
+          </div>
         </div>
         {focus ? (
           <UsageName className="usage-caption">{t("poolUsageOnly", { focus })}</UsageName>
@@ -59,7 +74,6 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
         <div className="usage-detail-cells" role="group" aria-label={t("overviewRange")}>
           {[
             { key: "today", label: t("overviewToday") },
-            { key: "d7", label: t("overviewWeek") },
             { key: "period", label: t("overviewPeriod") },
           ].map(({ key, label }, index) => {
             const read = reads[index];
@@ -70,7 +84,7 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
                 type="button"
                 aria-label={
                   amount && !read.error
-                    ? `${label} ${amount.mark ?? ""}${usageFigure(amount.totals, false)}`
+                    ? `${label} ${tokens ? "" : (amount.mark ?? "")}${usageFigure(amount.totals, tokens)}`
                     : undefined
                 }
                 aria-pressed={selected === index}
@@ -82,8 +96,10 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
                     t("unavailableLabel")
                   ) : amount ? (
                     <>
-                      {amount.mark ? <span className="usage-approx">{amount.mark}</span> : null}
-                      <FigureText text={usageFigure(amount.totals, false, true)} />
+                      {!tokens && amount.mark ? (
+                        <span className="usage-approx">{amount.mark}</span>
+                      ) : null}
+                      <FigureText text={usageFigure(amount.totals, tokens, true)} />
                     </>
                   ) : (
                     "—"
@@ -104,12 +120,16 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
             <p className="usage-caption">
               {formatFullDate(own.span.counted_from)} – {formatFullDate(own.span.until)}
             </p>
-            <UsageCostChart
-              accounts={[own]}
-              tokens={false}
-              now={queryState.data?.generated_at ?? Date.now() / 1000}
-              period={selected === 2}
-            />
+            {own.chart ? (
+              <UsageCostChart
+                accounts={[]}
+                tokens={tokens}
+                projection={own.chart}
+                now={queryState.data?.generated_at ?? Date.now() / 1000}
+              />
+            ) : (
+              <p className="usage-caption">{t("usageChartUnavailable")}</p>
+            )}
           </>
         ) : (
           <p className="usage-caption">{focus ? t("poolNoProvenUsage") : t("overviewNoUsage")}</p>
@@ -117,7 +137,7 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
         {!focus ? (
           <UsageAccountMoney
             accountId={account.id}
-            range={{ key: selected === 0 ? "today" : selected === 1 ? "d7" : "period" }}
+            range={{ key: selected === 0 ? "today" : "period" }}
             compact
           />
         ) : null}

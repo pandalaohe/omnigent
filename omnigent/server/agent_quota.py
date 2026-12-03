@@ -2667,6 +2667,7 @@ class AgentQuotaService:
         to_date: date | None = None,
         account: str | None = None,
         include_models: bool = False,
+        include_chart: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
@@ -2712,12 +2713,14 @@ class AgentQuotaService:
         }
         from omnigent.stores.usage_hours_store import UsageReadLimit
         from omnigent.usage.activity_fold import ActivityFold, TotalsFold
+        from omnigent.usage.usage_chart import usage_chart
 
         selected_views = {
             key: view for key, view in views.items() if account is None or key == account
         }
+        chart_unit = ("hour" if range_key == "today" else "day") if include_chart else None
         folds = {
-            key: (ActivityFold(spans[key][0], zone), ActivityFold(spans[key][1], zone))
+            key: tuple(ActivityFold(span, zone, chart_unit) for span in spans[key])
             for key in selected_views
         }
         model_folds = {key: {} for key in selected_views}
@@ -2818,12 +2821,19 @@ class AgentQuotaService:
                     "failed": counts["failed"],
                     "rate": rate,
                 }
-            item = {
+            item: dict[str, Any] = {
                 "account": key,
                 **current.result(),
                 "error_mark": mark,
                 "previous": before if before["series"] else None,
             }
+            if current.chart is not None:
+                item["chart"] = usage_chart(
+                    current.chart,
+                    previous.chart,
+                    mark=item["mark"],
+                    previous_mark=before["mark"],
+                )
             if account is not None or include_models:
                 item["models"] = [
                     {"model": value, **fold.result()}

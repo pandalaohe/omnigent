@@ -604,12 +604,15 @@ def create_agent_quota_router(
         tz: str = "UTC",
         account: str | None = None,
         include: Literal["models"] | None = None,
+        chart: bool = False,
     ) -> Response:
         require_usage()
         from fastapi.responses import JSONResponse
 
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         issues = request.url.path.endswith("/issues")
+        if chart and not issues and not account:
+            raise HTTPException(422, "Usage chart requires an account")
         options: dict[str, Any] = {
             "range_key": range_key,
             "from_date": from_date,
@@ -622,7 +625,9 @@ def create_agent_quota_router(
             if issues:
                 payload = await asyncio.to_thread(service.issues, owner, **options)
             else:
-                payload = await asyncio.to_thread(service.activity, owner, **options)
+                payload = await asyncio.to_thread(
+                    service.activity, owner, include_chart=chart, **options
+                )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range or timezone") from None
         if issues and price_source is not None and price_source.failures:
@@ -737,6 +742,7 @@ def create_agent_quota_router(
         selection: Annotated[str | None, Query(max_length=131072)] = None,
         exclude: Annotated[list[str] | None, Query(max_length=256)] = None,
         include_previous: bool = False,
+        chart_pool: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
         group: AnalysisGroup | None = None,
         _day: Annotated[str | None, Query(alias="day")] = None,
         _slot: Annotated[str | None, Query(alias="slot")] = None,
@@ -754,6 +760,8 @@ def create_agent_quota_router(
         account = _account[-1] if _account else None
         model = _model[-1] if _model else None
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        if chart_pool is not None and not account:
+            raise HTTPException(422, "Pool usage chart requires an account")
         try:
             keys = json.loads(selection) if selection is not None else []
             if dimension is not None and any(
@@ -804,7 +812,10 @@ def create_agent_quota_router(
             )
             prior = None
             if range_key != "d90" and (
-                include_previous or baseline is not None or dimension is not None
+                include_previous
+                or baseline is not None
+                or dimension is not None
+                or chart_pool is not None
             ):
                 prior = await asyncio.to_thread(
                     service.analysis,
@@ -883,9 +894,12 @@ def create_agent_quota_router(
                 )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range, timezone or selection") from None
-        return JSONResponse(
-            view.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"}
-        )
+        payload = view.model_dump(mode="json")
+        if chart_pool is not None and account is not None:
+            from omnigent.usage.usage_chart import pool_usage_chart
+
+            payload["pool_chart"] = pool_usage_chart(view, prior, account, chart_pool)
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/me/usage/price-source", response_model=PriceSourceStatus)
     async def read_price_source(request: Request) -> dict[str, Any]:
