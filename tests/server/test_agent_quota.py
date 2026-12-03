@@ -1711,44 +1711,64 @@ def test_native_codex_weekly_window_maps_to_board_reserve_window_id(
     assert line["read_at"] == NOW + 60
 
 
-def test_fresh_account_exhaustion_wins_over_newer_stale_native_window(service):
-    from omnigent.server.session_choice import TileLimits, tile_line
+@pytest.mark.parametrize("fresh_source", ["native", "account", "wallet"])
+def test_fresh_secondary_evidence_keeps_base_primary_and_release(service, fresh_source):
+    from omnigent.server.session_choice import FloorOff, TileLimits, tile_line
 
+    pool = "codex"
+    if fresh_source == "native":
+        service.note_reading(OWNER, HOST, "codex", snapshot(NOW, used=10), now=NOW)
+    elif fresh_source == "account":
+        pool = "codex-pro"
+        service.report_account(
+            OWNER,
+            pool,
+            usage_report(
+                account_product="codex",
+                windows=[{"id": "5h", "percent_used": 10, "resets_at": NOW + 10800}],
+            ),
+            now=NOW,
+        )
+    weekly_host = "b" * 32
+    reset_at = NOW + 86400
+    weekly = snapshot(NOW + 60, used=98, period="7d")
+    weekly["windows"][0].update(duration_mins=10080, resets_at=reset_at)
+    service.note_reading(OWNER, weekly_host, "codex", weekly, now=NOW + 60)
     context = QuotaContext(OWNER, HOST)
-    service.report_account(
-        OWNER,
-        "codex-pro",
-        usage_report(
-            account_product="codex",
-            fresh_until=NOW + 1800,
-            windows=[{"id": "5h", "percent_used": 100, "resets_at": NOW + 10800}],
-        ),
-        now=NOW,
-    )
-    service.note_reading(
-        OWNER,
-        HOST,
-        "codex",
-        {
-            "captured_at": NOW + 60,
-            "fresh_until": NOW + 120,
-            "windows": [
-                {
-                    "label": "7d",
-                    "used_percent": 98,
-                    "duration_mins": 10080,
-                    "resets_at": NOW + 86400,
-                }
-            ],
-        },
-        now=NOW + 60,
-    )
     limits = TileLimits.model_validate(
         {"reserve": {"mode": "total", "window": "7d", "stopPct": 4}}
     )
-    for now in (NOW + 121, NOW + 960):
-        reading = service.pool_readings(context, now=now)["codex-pro"]
-        assert tile_line(limits, reading, None, now).state == "exhausted"
+    floor = FloorOff(until="reset", windows={"7d": (reset_at, 98)})
+    initial = service.pool_readings(context, now=NOW + 60)[pool]
+    assert tile_line(limits, initial, floor, NOW + 60).released
+    service.note_reading(
+        OWNER, weekly_host, "codex", {"captured_at": NOW + 120, "windows": []}, now=NOW + 120
+    )
+    if fresh_source == "wallet":
+        service.report_account(
+            OWNER,
+            pool,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW + 120,
+                    "fresh_until": NOW + 1010,
+                    "balances": [{"id": "credits", "remaining": 0, "unit": "credits"}],
+                }
+            ),
+            now=NOW + 120,
+        )
+    for now in (NOW + 121, NOW + 1000):
+        reading = service.pool_readings(context, now=now)[pool]
+        if fresh_source == "account":
+            released = tile_line(limits, reading, floor, now)
+            assert (released.state, released.released) == ("unknown", True)
+        assert (reading.read_at, reading.freshness) == (NOW + 60, "old")
+        assert tile_line(limits, reading, None, now).state == "stop"
+    if fresh_source == "wallet":
+        for now, expected in ((NOW + 1019, "stop"), (NOW + 1020, "unknown")):
+            reading = service.pool_readings(context, now=now)[pool]
+            assert tile_line(limits, reading, None, now).state == expected
 
 
 @pytest.mark.parametrize("source", ["v1", "v2", "native"])
@@ -1787,27 +1807,10 @@ def test_reserve_grace_caps_future_observations_at_receipt(db_uri, source):
 
     context = QuotaContext(OWNER, HOST)
     limits = TileLimits.model_validate({"reserve": {"mode": "total", "window": "7d", "pct": 4}})
-    reading = service.pool_readings(context, now=NOW + 899)[pool]
-    before_cutoff = tile_line(limits, reading, None, NOW + 899)
-    assert (before_cutoff.state, before_cutoff.clears_at) == ("warn", NOW + 900)
-    assert tile_line(limits, reading, None, NOW + 900).state == "unknown"
-
-    refresh_at = NOW + 600
-    if source == "native":
-        service.note_reading(OWNER, HOST, "codex", snapshot(refresh_at, used=10), now=refresh_at)
-    else:
-        partial = usage_report(
-            account_product="codex",
-            observed_at=refresh_at,
-            windows=[{"id": "5h", "percent_used": 10, "resets_at": NOW + 10800}],
-        )
-        if source == "v2":
-            partial = UsageReportV2.model_validate({**partial.stored(), "schema_version": 2})
-        service.report_account(OWNER, pool, partial, now=refresh_at)
     service.flush(force=True)
     reading = service_with_store(db_uri).pool_readings(context, now=NOW + 899)[pool]
     before_cutoff = tile_line(limits, reading, None, NOW + 899)
-    assert (before_cutoff.state, before_cutoff.clears_at) == ("warn", NOW + 900)
+    assert (before_cutoff.state, before_cutoff.clears_at) == ("warn", NOW + 86400)
     assert tile_line(limits, reading, None, NOW + 900).state == "unknown"
 
 

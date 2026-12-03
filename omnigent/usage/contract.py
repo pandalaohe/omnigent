@@ -365,7 +365,6 @@ class UsageWindowView(BaseModel):
     unit: str | None = None
     note: str | None = None
     past_reset: bool = False
-    _reserve_read_at: float | None = PrivateAttr(default=None)
 
 
 class UsageHostView(BaseModel):
@@ -410,6 +409,7 @@ class UsageAccountView(BaseModel):
     source: str | None = None
     source_at: float | None = None
     _retained_windows: dict[str, tuple[UsageWindowView, float]] = PrivateAttr(default_factory=dict)
+    _pool_observations: tuple[bool, float | None] | None = PrivateAttr(default=None)
 
 
 class UsageOverview(BaseModel):

@@ -169,7 +169,6 @@ def _record_last_windows(
         if reset is not None and float(reset) <= now:
             continue
         retained[wid] = deepcopy(entry)
-    reserve_read_at = _reserve_read_at(record, observed, now)
     for window in windows:
         if window.percent_used is None and (
             window.used_value is None or window.limit_value is None or window.limit_value <= 0
@@ -182,7 +181,6 @@ def _record_last_windows(
             retained[window.id] = {
                 "window": window.model_dump(mode="json", exclude_none=True),
                 "read_at": observed,
-                "reserve_read_at": _reserve_read_at(previous or {}, observed, reserve_read_at),
             }
     if retained:
         record["last_windows"] = _bound_last_windows(retained)
@@ -261,7 +259,7 @@ def _translated_native_last_windows(
 ) -> dict[str, dict[str, Any]]:
     """Project a native record's retained (or pre-upgrade snapshot) windows into board IDs."""
     source_map = native_record.get("last_windows")
-    entries: list[tuple[UsageWindow, float, float | None]] = []
+    entries: list[tuple[UsageWindow, float]] = []
     if isinstance(source_map, dict) and source_map:
         for entry in source_map.values():
             if not isinstance(entry, dict):
@@ -274,7 +272,7 @@ def _translated_native_last_windows(
                 parsed = UsageWindow.model_validate(raw_window)
             except ValidationError:
                 continue
-            entries.append((parsed, float(entry_read_at), entry.get("reserve_read_at")))
+            entries.append((parsed, float(entry_read_at)))
     else:
         read_at = native_record.get("read_at")
         snapshot = native_record.get("snapshot")
@@ -283,21 +281,17 @@ def _translated_native_last_windows(
             and isinstance(read_at, (int, float))
             and not isinstance(read_at, bool)
         ):
-            entries = [
-                (window, float(read_at), native_record.get("reserve_read_at"))
-                for window in _native_windows(snapshot, product)
-            ]
+            entries = [(window, float(read_at)) for window in _native_windows(snapshot, product)]
     if not entries:
         return {}
-    mapped_windows = _map_native_weekly_window([w for w, _, _ in entries], product, target_id)
+    mapped_windows = _map_native_weekly_window([w for w, _ in entries], product, target_id)
     translated: dict[str, dict[str, Any]] = {}
-    for mapped, (_, entry_read_at, reserve_read_at) in zip(mapped_windows, entries, strict=True):
+    for mapped, (_, entry_read_at) in zip(mapped_windows, entries, strict=True):
         prev = translated.get(mapped.id)
         if prev is None or entry_read_at >= float(prev.get("read_at") or 0):
             translated[mapped.id] = {
                 "window": mapped.model_dump(mode="json", exclude_none=True),
                 "read_at": entry_read_at,
-                "reserve_read_at": reserve_read_at,
             }
     return translated
 
@@ -1089,7 +1083,8 @@ class AgentQuotaService:
                             section.get("read_at"),
                             now,
                         )
-                        section["reserve_read_at"] = _reserve_read_at(record, observed, now)
+                    previous_reading = record if name == "windows" else section
+                    section["reserve_read_at"] = _reserve_read_at(previous_reading, observed, now)
                     stored[name] = data[name]
                     section.update(read_at=observed, fresh_until=report.fresh_until)
             else:
@@ -3343,12 +3338,37 @@ class AgentQuotaService:
 
         now = time.time() if now is None else now
         groups = read_provider_groups(self.preferences, context.owner_id)
-        return {
-            canonical_pool(tile.id, groups): tile
-            for tile in self.overview(
-                context.owner_id, now=now, display_source_rejections=False
-            ).accounts
-        }
+        result: dict[str, UsageAccountView] = {}
+        for tile in self.overview(
+            context.owner_id, now=now, display_source_rejections=False
+        ).accounts:
+            pool = canonical_pool(tile.id, groups)
+            previous = result.get(pool)
+            if previous and previous._pool_observations and tile._pool_observations:
+                previous_fresh, previous_at = previous._pool_observations
+                fresh, observed_at = tile._pool_observations
+                tile._pool_observations = (
+                    previous_fresh or fresh,
+                    max(previous_at or 0, observed_at or 0) or None,
+                )
+            result[pool] = tile
+        return result
+
+    def _pool_observations(
+        self, records: list[dict[str, Any]], now: float
+    ) -> tuple[bool, float | None]:
+        """Describe pool freshness without changing its primary or retained windows."""
+        return (
+            any(self._freshness(item, now) == "fresh" for item in records),
+            max(
+                (
+                    float(item.get("reserve_read_at") or item["read_at"])
+                    for item in records
+                    if item.get("read_at") is not None
+                ),
+                default=None,
+            ),
+        )
 
     def _native_account(
         self,
@@ -3360,9 +3380,7 @@ class AgentQuotaService:
         *,
         account_id: str | None = None,
     ) -> UsageAccountView:
-        newest = max(
-            records, key=lambda item: self._window_source_priority(item[2], now), default=None
-        )
+        newest = max(records, key=lambda item: item[2].get("read_at") or 0, default=None)
         record = (
             newest[2]
             if newest is not None
@@ -3386,6 +3404,7 @@ class AgentQuotaService:
             product=product,
             display_name=snapshot.get("display_name") or product,
         )
+        view._pool_observations = self._pool_observations([item for _, _, item in records], now)
         view.hosts = [
             UsageHostView(
                 host_id=host_id or "",
@@ -3415,17 +3434,14 @@ class AgentQuotaService:
         raw = record.get("report")
         report = parse_usage_report(raw) if raw is not None else None
         latest_native = max(
-            native_records,
-            key=lambda item: self._window_source_priority(item[2], now),
-            default=None,
+            native_records, key=lambda item: item[2].get("read_at") or 0, default=None
         )
         base_record = record
         target_weekly = _board_weekly_id(report)
         product_name = str(record["product"]) if record.get("product") is not None else ""
         if report is not None and (
             latest_native is None
-            or self._window_source_priority(record, now)
-            >= self._window_source_priority(latest_native[2], now)
+            or (record.get("read_at") or 0) >= (latest_native[2].get("read_at") or 0)
         ):
             windows = report.windows
         elif latest_native is not None:
@@ -3448,7 +3464,6 @@ class AgentQuotaService:
                         w.id: {
                             "window": w.model_dump(mode="json", exclude_none=True),
                             "read_at": float(rec_read_at),
-                            "reserve_read_at": record.get("reserve_read_at"),
                         }
                         for w in report.windows
                     }
@@ -3472,17 +3487,23 @@ class AgentQuotaService:
             display_name=(report.display_name if report else None) or account_id,
             extra_last_windows=extra_retained or None,
         )
+        quota_records = [item for _, _, item in native_records]
         if report is not None:
             view.plan = report.plan
             view.band = report.band
             view.details_url = str(report.details_url) if report.details_url else None
             view.renews_at = report.renews_at
+            if report.windows:
+                quota_records.append(record)
         if isinstance(report, UsageReportV2):
             view.balances = report.balances
             section = (record.get("sections") or {}).get("balances") or {}
             view.balance_read_at = section.get("read_at")
             view.balance_freshness = self._freshness(section, now)
             view.source_type = report.source_type
+            if report.balances:
+                quota_records.append(section)
+        view._pool_observations = self._pool_observations(quota_records, now)
         view.source = record.get("source")
         view.source_at = record.get("source_at")
         host_id = record.get("host_id")
@@ -3540,8 +3561,6 @@ class AgentQuotaService:
             else record.get("pinned_window")
         )
         window_views, quota = self._window_views(windows, fresh, now, tiers, deciding)
-        for window in window_views:
-            window._reserve_read_at = record.get("reserve_read_at")
         status = record.get("last_attempt_status")
         reason = None
         state = quota.state if fresh else "unknown"
@@ -3620,14 +3639,10 @@ class AgentQuotaService:
                     continue
                 views, _ = self._window_views([parsed], False, now, tiers, None)
                 if views and not views[0].past_reset and views[0].remaining_pct is not None:
-                    views[0]._reserve_read_at = entry.get("reserve_read_at")
                     retained[wid] = (views[0], float(entry_read_at))
             if retained:
                 view._retained_windows = retained
         return view
-
-    def _window_source_priority(self, record: dict[str, Any], now: float) -> tuple[bool, float]:
-        return self._freshness(record, now) == "fresh", float(record.get("read_at") or 0)
 
     @staticmethod
     def _freshness(record: dict[str, Any], now: float) -> Literal["fresh", "old", "none"]:

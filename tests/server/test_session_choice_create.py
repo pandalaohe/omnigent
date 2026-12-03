@@ -2312,6 +2312,18 @@ async def test_named_pick_warns_about_the_final_pool(choice_env, unknown_pool):
         ),
         now=now,
     )
+    env.app.state.agent_quota_service.report_account(
+        RESERVED_USER_LOCAL,
+        unknown_pool,
+        UsageReport.model_validate(
+            {
+                "observed_at": now - 1000,
+                "fresh_until": now - 950,
+                "windows": [{"id": "7d", "percent_used": 96, "resets_at": now + 86400}],
+            }
+        ),
+        now=now - 1000,
+    )
     named = await create(env, agent_id=env.agents[1]["id"], choice_reason="specific need")
     assert named.status_code == 201, named.text
     choice = named.json()["session_choice"]
