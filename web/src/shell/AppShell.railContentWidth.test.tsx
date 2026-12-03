@@ -762,4 +762,88 @@ describe("Workspace rail content width", () => {
       w.omnigentDesktop = prevDesktop;
     }
   });
+
+  it("preserves confirmed legacy growth across same-origin reloads and clears it on release", async () => {
+    setInnerWidth(1400);
+    writePanelSizePreference("chatPreferredWidthPx", 1200);
+    resetWidthStoreForTesting();
+    const fit = vi.fn();
+    const release = vi.fn();
+    const w = window as unknown as { omnigentDesktop?: Record<string, unknown> };
+    const prevDesktop = w.omnigentDesktop;
+    w.omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow: {
+        getWidensWindow: async () => true,
+        setWidensWindow: async () => true,
+        opened: vi.fn(),
+        closed: vi.fn(),
+        fit,
+        release,
+      },
+    };
+    const flushFrame = () =>
+      act(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => resolve());
+          }),
+      );
+    try {
+      const firstMount = renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      // Grow 1400 -> 2624 on wide HTML.
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      await flushFrame();
+      act(() => {
+        setInnerWidth(2624);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("1096px");
+
+      // Simulate same-origin reload while grown (sessionStorage retained, component state reset).
+      firstMount.unmount();
+      resetWidthStoreForTesting();
+      renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Narrow HTML (need 2008 < 2624) triggers a shrinking legacy fit -> keeps 480px rail (not 240px).
+      fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
+      await flushFrame();
+      expect(fit).toHaveBeenLastCalledWith(2008);
+      act(() => {
+        setInnerWidth(2008);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("480px");
+
+      // Collapsing right panel sends release and clears persisted growth so an un-grown reload at 2824 does not arm shrink targets.
+      fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+      await flushFrame();
+      expect(release).toHaveBeenCalledTimes(1);
+      cleanup();
+      resetWidthStoreForTesting();
+      setInnerWidth(2824);
+      writeSessionWorkspaceState("conv_ws", { open: true });
+      renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
+      await flushFrame();
+      act(() => {
+        setInnerWidth(2724);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("380px");
+    } finally {
+      w.omnigentDesktop = prevDesktop;
+    }
+  });
 });
