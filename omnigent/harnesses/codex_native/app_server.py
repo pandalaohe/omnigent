@@ -209,7 +209,7 @@ _MODEL_CATALOG_PROBE_TIMEOUT_SECONDS = 30.0
 _PICKER_CATALOG_WAIT_SECONDS = 2.0
 # Attribution is optional; a stalled config read must not consume the discovery
 # readiness budget before model input. Routing and permission checks remain mandatory.
-_PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS = 1.0
+_PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS = 3.0
 _MODEL_DISCOVERY_CACHE_SECONDS = 300.0
 _CONTEXT_CATALOG_TIMEOUT_SECONDS = 2.0
 _MODEL_DISCOVERY_STDERR_TAIL_BYTES = 64 * 1024

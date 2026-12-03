@@ -1192,6 +1192,7 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     client = AsyncMock(spec=CodexAppServerClient)
     client.request.return_value = {"result": {"config": {"model_providers": inherited}}}
     if outcome == "timeout":
+        monkeypatch.setattr(app_server, "_PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS", 0.2)
 
         async def stalled_request(*args: object) -> None:
             await asyncio.Future()
@@ -1256,6 +1257,54 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     else:
         assert "Inherited.Provider" not in providers
     assert "inherited-secret" not in text
+
+
+async def test_provider_attribution_probe_allows_cold_start_past_one_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+
+    assert app_server._PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS == 3.0
+    assert app_server._PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS < app_server._CONNECT_TIMEOUT_SECONDS
+
+    home = tmp_path / "private-home"
+    home.mkdir()
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    inherited = {
+        "Inherited.Provider": {
+            "base_url": "https://gateway.example.test/ai-gateway/codex/v1",
+            "auth": {"command": "inherited-secret-helper"},
+            "http_headers": {"User-Agent": "agent/1 codex/1"},
+        }
+    }
+    client = AsyncMock(spec=CodexAppServerClient)
+
+    async def slow_read(*args: object) -> dict[str, object]:
+        await asyncio.sleep(1.1)
+        return {"result": {"config": {"model_providers": inherited}}}
+
+    client.request.side_effect = slow_read
+    monkeypatch.setattr(app_server, "_allocate_loopback_port", lambda: 12345)
+    monkeypatch.setattr(app_server, "_start_codex_model_discovery_process", AsyncMock())
+    monkeypatch.setattr(app_server, "_wait_for_discovery_listener", AsyncMock())
+    monkeypatch.setattr(app_server, "_stop_codex_model_discovery_process", AsyncMock())
+    monkeypatch.setattr(app_server, "CodexAppServerClient", lambda **kwargs: client)
+
+    await app_server.prepare_codex_provider_config(
+        home,
+        ['model="gpt-5.5"'],
+        codex_path="/codex",
+        cwd=tmp_path,
+        env={"PATH": "/test-bin"},
+        client_surface="desktop",
+    )
+    providers = tomllib.loads((home / "config.toml").read_text())["model_providers"]
+    assert providers["Inherited.Provider"]["http_headers"] == {
+        "Databricks-Custom-Coding-Agent": "codex",
+        "Databricks-Custom-Client-Surfaces": "omnigent-desktop",
+    }
 
 
 @pytest.mark.parametrize(
