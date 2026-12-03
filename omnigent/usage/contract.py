@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import (
     BaseModel,
@@ -468,6 +468,64 @@ class AnalysisTotals(BaseModel):
     metered: AnalysisTotals | None = None
 
 
+BucketUnit = Literal["hour", "day"]
+
+
+class ChartPoint(TypedDict):
+    at: int
+    now: int | float | None
+    previous: int | float | None
+    bucket: int | float | None
+    now_incomplete: NotRequired[bool]
+    previous_incomplete: NotRequired[bool]
+    bucket_incomplete: NotRequired[bool]
+
+
+class UsageChart(TypedDict):
+    bucket_unit: BucketUnit
+    tz: str
+    mark: str | None
+    previous_mark: str | None
+    money: list[ChartPoint]
+    tokens: list[ChartPoint]
+
+
+class UsageActivityBucket(AnalysisTotals):
+    at: int
+
+
+class UsageActivityModel(AnalysisTotals):
+    model: str
+
+
+class UsageActivityHost(AnalysisTotals):
+    host_id: str
+    share_pct: int | None = None
+
+
+class UsageActivityAmount(BaseModel):
+    span: AnalysisSpan
+    mark: str | None
+    totals: AnalysisTotals
+    series: list[UsageActivityBucket]
+
+
+class UsageActivityAccount(UsageActivityAmount):
+    account: str
+    previous: UsageActivityAmount | None = None
+    chart: UsageChart | None = None
+    models: list[UsageActivityModel] | None = None
+    hosts: list[UsageActivityHost] | None = None
+    error_mark: dict[str, Any] | None = None
+
+
+class UsageActivityView(BaseModel):
+    generated_at: float
+    range: str
+    tz: str
+    accounts: list[UsageActivityAccount]
+
+
 class PoolCatalogEntry(BaseModel):
     """One observed pool, listed even while its usage stays unavailable.
 
@@ -644,6 +702,8 @@ class UsageAnalysisView(BaseModel):
     presentation: dict[str, Any] | None = None
     quota_closings: list[dict[str, Any]] = Field(default_factory=list)
     previous: UsageAnalysisView | None = None
+    pool_chart: UsageChart | None = None
+    pool_activity: UsageActivityAccount | None = None
 
 
 AnalysisTotals.model_rebuild()

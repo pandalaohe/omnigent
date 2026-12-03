@@ -14,7 +14,7 @@ def usage_attention(accounts: Iterable[UsageAccountView]) -> list[UsageAttention
             or account.state == "stopped"
             or account.reason == "provider_quota_reached"
         )
-        stale = account.age_s is not None and account.age_s > 3600
+        stale = account.freshness == "old"
         windows = [
             window
             for window in account.windows

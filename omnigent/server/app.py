@@ -226,6 +226,7 @@ from omnigent.server.user_preferences_store import (
     KeepWarmIdentity,
     SqlAlchemyUserPreferencesStore,
     TerminalKeyboardConflictError,
+    UsageBoardBandsConflictError,
     UserPreferencesUserNotFoundError,
     UserPreferencesValidationError,
     read_keep_warm_settings,
@@ -5447,7 +5448,18 @@ def create_app(
         "type": "object",
         "additionalProperties": False,
         "required": ["value"],
-        "properties": {"value": {}, "terminal_keyboard": {"type": "object"}},
+        "properties": {
+            "value": {},
+            "terminal_keyboard": {"type": "object"},
+            "usage_board_bands": {
+                "type": "object",
+                "required": ["expected", "next"],
+                "properties": {
+                    key: {"type": "array", "items": {"type": "object"}}
+                    for key in ("expected", "next")
+                },
+            },
+        },
     }
     _preferences_error_responses: dict[int | str, dict[str, Any]] = {
         400: {"description": "Invalid Content-Length header"},
@@ -5533,7 +5545,10 @@ def create_app(
         "/v1/me/preferences/{namespace}",
         response_model=UserPreferencesEnvelope,
         dependencies=[Depends(require_json_content_type)],
-        responses=_preferences_error_responses,
+        responses={
+            **_preferences_error_responses,
+            409: {"description": "The usage pool groups changed before the edit was saved"},
+        },
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -5563,6 +5578,7 @@ def create_app(
                 namespace,
                 body.value,
                 terminal_keyboard=body.terminal_keyboard,
+                usage_board_bands=body.usage_board_bands,
                 create_if_missing=create_if_missing,
             )
         except UserPreferencesUserNotFoundError as exc:
@@ -5578,6 +5594,10 @@ def create_app(
                     "change_index": exc.change_index,
                     "message": str(exc),
                 },
+            ) from exc
+        except UsageBoardBandsConflictError as exc:
+            raise HTTPException(
+                status_code=409, detail={"code": "usage_board_bands_conflict", "bands": exc.bands}
             ) from exc
         except UserPreferencesValidationError as exc:
             raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc

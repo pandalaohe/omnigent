@@ -373,7 +373,7 @@ async def test_analysis_route_range_validation_and_usage_scope(pools):
 async def test_pool_chart_keeps_the_proven_cohort_and_unknown_money(pools, monkeypatch):
     monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW)
     monkeypatch.setattr("omnigent.server.routes.agent_quota.require_user", lambda *_: OWNER)
-    push(pools, "a", {}, [entry(35)], display_name="First")
+    push(pools, "a", {}, [entry(35), entry(5, host="other")], display_name="First")
     push(pools, "b", {"pool_id": "source:pool-b"}, [entry(900, cost_usd=12)])
     push(pools, "a", activity=[entry(25, hour=HOUR - 3600)], display_name="First")
     app = FastAPI()
@@ -388,8 +388,16 @@ async def test_pool_chart_keeps_the_proven_cohort_and_unknown_money(pools, monke
             "/v1/me/usage/analysis", params={**read, "chart_pool": "First"}
         )
         missing = await client.get("/v1/me/usage/analysis", params={**read, "chart_pool": "Other"})
+        detail = await client.get("/v1/me/usage/analysis", params={**read, "detail_pool": "First"})
     assert projected.status_code == missing.status_code == 200
+    assert "pool_activity" not in projected.json()
     chart = projected.json()["pool_chart"]
     assert chart["money"][-1]["now"] is None
-    assert chart["tokens"][-1] == {"at": HOUR, "now": 35, "previous": None, "bucket": 35}
+    assert chart["tokens"][-1] == {"at": HOUR, "now": 40, "previous": None, "bucket": 40}
     assert missing.json()["pool_chart"] is None
+    assert detail.json()["pool_activity"]["models"][0]["tokens"] == 40
+    assert detail.json()["pool_activity"]["hosts"][0]["share_pct"] == 88
+    assert "pool_chart" not in detail.json()
+    assert (
+        "pool_chart" in app.openapi()["components"]["schemas"]["UsageAnalysisView"]["properties"]
+    )

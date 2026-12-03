@@ -348,6 +348,7 @@ it("includes pools hidden from the grid in Analysis and applies only the Analysi
 });
 
 it("opens Analysis from Pools and reaches ranged Issues", async () => {
+  patchUsageBoardPreferences({ hidden: ["litellm"] });
   mount("/usage/board");
   fireEvent.click(
     within(screen.getByRole("navigation", { name: "Usage pages" })).getByRole("link", {

@@ -34,7 +34,10 @@ import {
 } from "./usageBoardFormat";
 import { UsageTipCard } from "./UsageTip";
 
-export interface UsageChartPoint {
+export interface UsageChartPoint extends Pick<
+  ProjectedUsagePoint,
+  "now_incomplete" | "previous_incomplete" | "bucket_incomplete"
+> {
   at: number;
   now: number;
   previous?: number;
@@ -355,12 +358,10 @@ function ChartTip({
 }) {
   const point = payload?.[0]?.payload;
   if (!active || !point) return null;
-  const figure = (value: number | null) => {
+  const figure = (value: number | null, incomplete?: boolean) => {
     if (value == null) return "—";
     return tokens
-      ? bucketUnit
-        ? formatOverviewTokens(value)
-        : formatCount(value)
+      ? `${incomplete ? "≥" : ""}${bucketUnit ? formatOverviewTokens(value) : formatCount(value)}`
       : formatMoney(value);
   };
   return (
@@ -375,11 +376,16 @@ function ChartTip({
             timeZone,
           }),
           rows: [
-            { label: t("nowLabel"), value: figure(point.now) },
+            { label: t("nowLabel"), value: figure(point.now, point.now_incomplete) },
             ...(point.previous === undefined
               ? []
-              : [{ label: t("chartPrevious"), value: figure(point.previous) }]),
-            { label: t("thisBucket"), value: figure(point.bucket) },
+              : [
+                  {
+                    label: t("chartPrevious"),
+                    value: figure(point.previous, point.previous_incomplete),
+                  },
+                ]),
+            { label: t("thisBucket"), value: figure(point.bucket, point.bucket_incomplete) },
           ],
           dividerBefore: 2,
         }}
@@ -450,6 +456,8 @@ export function UsageCostChart({
   if (!points.length) return <p className="usage-chart-empty">{t("noUsageRecordedInRange")}</p>;
   if (projection && !tokens && !points.some((point) => point.now != null || point.previous != null))
     return <p className="usage-chart-empty">{t("usageChartUnpriced")}</p>;
+  if (projection && tokens && !points.some((point) => point.now != null || point.previous != null))
+    return <p className="usage-chart-empty">{t("usageChartTokensUnavailable")}</p>;
   const showFee =
     !tokens && fee !== undefined && (bucketUnit !== undefined || fee <= 4 * (last?.now ?? 0));
   const top = Math.max(
@@ -459,8 +467,8 @@ export function UsageCostChart({
   // Bars and lines share this one axis, so a bar's height is its real amount.
   const ticks = niceTicks(top, 4, tokens ? 1 : 0.01);
   const axisWidth = Math.max(44, Math.max(...ticks.map((tick) => tickText(tick).length)) * 7 + 18);
-  const mark = !tokens ? projection?.mark : undefined;
-  const previousMark = !tokens ? projection?.previous_mark : undefined;
+  const mark = tokens ? (last?.now_incomplete ? "≥" : "") : projection?.mark;
+  const previousMark = tokens ? (last?.previous_incomplete ? "≥" : "") : projection?.previous_mark;
   return (
     <figure aria-label={t("cumUsagePerBucket")} className="usage-chart">
       <figcaption className="usage-legend">

@@ -44,6 +44,7 @@ from omnigent.server.usage_requests import (
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.host_store import HostStore
 from omnigent.usage.contract import (
+    UsageActivityView,
     UsageAnalysisHoursView,
     UsageAnalysisV2View,
     UsageAnalysisView,
@@ -600,8 +601,7 @@ def create_agent_quota_router(
             raise HTTPException(404, "Usage account not found")
         return Response(status_code=204)
 
-    @router.get("/me/usage/activity")
-    @router.get("/me/usage/issues")
+    @router.get("/me/usage/activity", response_model=UsageActivityView)
     async def read_activity(
         request: Request,
         range_key: Annotated[RangeKey, Query(alias="range")] = "d7",
@@ -612,12 +612,39 @@ def create_agent_quota_router(
         include: Literal["models"] | None = None,
         chart: bool = False,
     ) -> Response:
-        require_usage()
-        from fastapi.responses import JSONResponse
+        return await activity_or_issues(
+            request, range_key, from_date, to_date, tz, account, include == "models", chart=chart
+        )
 
+    @router.get("/me/usage/issues")
+    async def read_issues(
+        request: Request,
+        range_key: Annotated[RangeKey, Query(alias="range")] = "d7",
+        from_date: Annotated[date | None, Query(alias="from")] = None,
+        to_date: Annotated[date | None, Query(alias="to")] = None,
+        tz: str = "UTC",
+        account: str | None = None,
+        include: Literal["models"] | None = None,
+    ) -> Response:
+        return await activity_or_issues(
+            request, range_key, from_date, to_date, tz, account, include == "models", issues=True
+        )
+
+    async def activity_or_issues(
+        request: Request,
+        range_key: RangeKey,
+        from_date: date | None,
+        to_date: date | None,
+        tz: str,
+        account: str | None,
+        include_models: bool,
+        *,
+        chart: bool = False,
+        issues: bool = False,
+    ) -> Response:
+        require_usage()
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        issues = request.url.path.endswith("/issues")
-        if chart and not issues and not account:
+        if chart and not account:
             raise HTTPException(422, "Usage chart requires an account")
         options: dict[str, Any] = {
             "range_key": range_key,
@@ -625,7 +652,7 @@ def create_agent_quota_router(
             "to_date": to_date,
             "tz": tz,
             "account": account,
-            "include_models": issues or include == "models",
+            "include_models": issues or include_models,
         }
         try:
             if issues:
@@ -749,6 +776,7 @@ def create_agent_quota_router(
         exclude: Annotated[list[str] | None, Query(max_length=256)] = None,
         include_previous: bool = False,
         chart_pool: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+        detail_pool: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
         group: AnalysisGroup | None = None,
         _day: Annotated[str | None, Query(alias="day")] = None,
         _slot: Annotated[str | None, Query(alias="slot")] = None,
@@ -768,6 +796,8 @@ def create_agent_quota_router(
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         if chart_pool is not None and not account:
             raise HTTPException(422, "Pool usage chart requires an account")
+        if detail_pool is not None and not account:
+            raise HTTPException(422, "Pool usage details require an account")
         try:
             keys = json.loads(selection) if selection is not None else []
             if dimension is not None and any(
@@ -815,6 +845,7 @@ def create_agent_quota_router(
                 tz=tz,
                 account=account,
                 account_ids=cohort,
+                **({"detail_pool": detail_pool} if detail_pool is not None else {}),
             )
             prior = None
             if range_key != "d90" and (
@@ -834,6 +865,7 @@ def create_agent_quota_router(
                     account_ids=cohort,
                     now=view.generated_at,
                     previous=True,
+                    **({"detail_pool": detail_pool} if detail_pool is not None else {}),
                 )
             if include_previous:
                 view.previous = prior
@@ -900,7 +932,10 @@ def create_agent_quota_router(
                 )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range, timezone or selection") from None
-        payload = view.model_dump(mode="json")
+        omit = {"pool_chart", "pool_activity"} if detail_pool is None else {"pool_chart"}
+        payload = view.model_dump(
+            mode="json", exclude={**dict.fromkeys(omit, True), "previous": omit}
+        )
         if chart_pool is not None and account is not None:
             from omnigent.usage.usage_chart import pool_usage_chart
 

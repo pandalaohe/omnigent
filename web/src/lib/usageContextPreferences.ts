@@ -1,4 +1,5 @@
-import { queueUserPreferencePatch } from "./userPreferencesSync";
+import { queueUserPreferencePatch, saveUsageBoardBands } from "./userPreferencesSync";
+import { usagePreferenceDifference, usagePreferenceObject } from "./usagePreferencePatch";
 import {
   providerUsageLimitsFromStoredValue,
   type ProviderUsageLimitsSnapshot,
@@ -754,16 +755,35 @@ export function writeUsageContextPreferences(preferences: UsageContextPreference
   if (typeof window === "undefined") return;
   const normalized = normalizeUsageContextPreferences(preferences);
   try {
-    if (isDefault(normalized)) {
-      window.localStorage.removeItem(USAGE_CONTEXT_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(USAGE_CONTEXT_STORAGE_KEY, JSON.stringify(normalized));
-    }
-    window.dispatchEvent(new Event(USAGE_CONTEXT_CHANGED_EVENT));
-    queueUserPreferencePatch("usage_context", isDefault(normalized) ? null : normalized);
+    const patch = usagePreferenceDifference(readUsageContextPreferences(), normalized, true);
+    const board = usagePreferenceObject(patch.board);
+    Reflect.deleteProperty(board, "bands");
+    if (patch.board && Object.keys(board).length === 0) Reflect.deleteProperty(patch, "board");
+    writeUsageContextPreferencesLocally(normalized);
+    if (Object.keys(patch).length) queueUserPreferencePatch("usage_context", patch);
   } catch {
     // Display preferences must never break the composer.
   }
+}
+
+export async function editUsageBoardArrangement(
+  edit: (board: UsageBoardPreferences) => UsageBoardBand[],
+): Promise<UsageBoardBand[]> {
+  const persisted = saveUsageBoardBands((bands) => {
+    const { board } = readUsageContextPreferences();
+    return edit(normalizeUsageBoardPreferences({ ...board, bands }));
+  });
+  if (persisted) {
+    const bands = await persisted;
+    return normalizeUsageBoardPreferences({ bands }).bands;
+  }
+  const preferences = readUsageContextPreferences();
+  const board = normalizeUsageBoardPreferences({
+    ...preferences.board,
+    bands: edit(preferences.board),
+  });
+  writeUsageContextPreferencesLocally({ ...preferences, board });
+  return board.bands;
 }
 
 function writeUsageContextPreferencesLocally(preferences: UsageContextPreferences): void {

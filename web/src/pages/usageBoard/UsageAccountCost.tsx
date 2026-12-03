@@ -32,7 +32,7 @@ import { toDateInput } from "./usageBoardSelect";
 
 export function UsagePoolCost({ account }: { account: UsageAccountView }) {
   const [selected, setSelected] = useState(1);
-  const [tokens, setTokens] = useState(false);
+  const [selectedTokens, setTokens] = useState(false);
   const [search] = useSearchParams();
   const focus = search.get("focus");
   const today = useUsageAccountActivity(account.id, focus, true, { key: "today" }, true);
@@ -45,28 +45,38 @@ export function UsagePoolCost({ account }: { account: UsageAccountView }) {
   const own = amounts[selected];
   const error = queryState.error;
   const pricing = usePricingBaseline();
-  if (pricing.data && accountCostClass(pricing.data, account.id) === "free") return null;
+  const free = pricing.data && accountCostClass(pricing.data, account.id) === "free";
+  const tokens = !!free || selectedTokens;
+  if (
+    free &&
+    !amounts.some((amount) =>
+      amount?.chart?.tokens.some((point) => point.now != null || point.previous != null),
+    )
+  )
+    return null;
   return (
     <>
       <section aria-label={t("overviewCost")} className="usage-card usage-detail-cost">
         <div className="usage-card-head">
-          <h2 className="usage-card-title">{t("overviewCost")}</h2>
-          <div
-            className="usage-overview-units flex text-xs"
-            role="group"
-            aria-label={t("usageChartUnit")}
-          >
-            {[false, true].map((showTokens) => (
-              <button
-                key={String(showTokens)}
-                type="button"
-                aria-pressed={tokens === showTokens}
-                onClick={() => setTokens(showTokens)}
-              >
-                {t(showTokens ? "overviewTokens" : "overviewMoney")}
-              </button>
-            ))}
-          </div>
+          <h2 className="usage-card-title">{t(free ? "tokensLabel" : "overviewCost")}</h2>
+          {!free ? (
+            <div
+              className="usage-overview-units flex text-xs"
+              role="group"
+              aria-label={t("usageChartUnit")}
+            >
+              {[false, true].map((showTokens) => (
+                <button
+                  key={String(showTokens)}
+                  type="button"
+                  aria-pressed={tokens === showTokens}
+                  onClick={() => setTokens(showTokens)}
+                >
+                  {t(showTokens ? "overviewTokens" : "overviewMoney")}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
         {focus ? (
           <UsageName className="usage-caption">{t("poolUsageOnly", { focus })}</UsageName>
@@ -78,13 +88,23 @@ export function UsagePoolCost({ account }: { account: UsageAccountView }) {
           ].map(({ key, label }, index) => {
             const read = reads[index];
             const amount = amounts[index];
+            const point = tokens ? amount?.chart?.tokens.at(-1) : undefined;
+            const mark = tokens
+              ? point?.now_incomplete && point.now != null
+                ? "≥"
+                : ""
+              : (amount?.mark ?? "");
+            const figures =
+              amount && point?.now_incomplete
+                ? { ...amount.totals, tokens: point.now }
+                : amount?.totals;
             return (
               <button
                 key={key}
                 type="button"
                 aria-label={
-                  amount && !read.error
-                    ? `${label} ${tokens ? "" : (amount.mark ?? "")}${usageFigure(amount.totals, tokens)}`
+                  figures && !read.error
+                    ? `${label} ${mark}${usageFigure(figures, tokens)}`
                     : undefined
                 }
                 aria-pressed={selected === index}
@@ -94,12 +114,10 @@ export function UsagePoolCost({ account }: { account: UsageAccountView }) {
                 <b>
                   {read.error ? (
                     t("unavailableLabel")
-                  ) : amount ? (
+                  ) : figures ? (
                     <>
-                      {!tokens && amount.mark ? (
-                        <span className="usage-approx">{amount.mark}</span>
-                      ) : null}
-                      <FigureText text={usageFigure(amount.totals, tokens, true)} />
+                      {mark ? <span className="usage-approx">{mark}</span> : null}
+                      <FigureText text={usageFigure(figures, tokens, true)} />
                     </>
                   ) : (
                     "—"
@@ -134,7 +152,7 @@ export function UsagePoolCost({ account }: { account: UsageAccountView }) {
         ) : (
           <p className="usage-caption">{focus ? t("poolNoProvenUsage") : t("overviewNoUsage")}</p>
         )}
-        {!focus ? (
+        {!focus && !free ? (
           <UsageAccountMoney
             accountId={account.id}
             range={{ key: selected === 0 ? "today" : "period" }}
@@ -142,19 +160,21 @@ export function UsagePoolCost({ account }: { account: UsageAccountView }) {
           />
         ) : null}
       </section>
-      <details className="usage-card usage-fold">
-        <summary>{t("costBreakdownLabel")}</summary>
-        {own?.models?.length ? (
-          own.models.map((model) => (
-            <div key={model.model} className="usage-row">
-              <UsageName className="flex-1">{model.model}</UsageName>
-              <FigureText className="usage-row-figure" text={usageFigure(model, false)} />
-            </div>
-          ))
-        ) : (
-          <p className="usage-caption">{t("noModelUsageInRange")}</p>
-        )}
-      </details>
+      {!free ? (
+        <details className="usage-card usage-fold">
+          <summary>{t("costBreakdownLabel")}</summary>
+          {own?.models?.length ? (
+            own.models.map((model) => (
+              <div key={model.model} className="usage-row">
+                <UsageName className="flex-1">{model.model}</UsageName>
+                <FigureText className="usage-row-figure" text={usageFigure(model, false)} />
+              </div>
+            ))
+          ) : (
+            <p className="usage-caption">{t("noModelUsageInRange")}</p>
+          )}
+        </details>
+      ) : null}
     </>
   );
 }

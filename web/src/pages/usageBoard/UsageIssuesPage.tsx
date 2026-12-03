@@ -2,7 +2,6 @@ import { usageAccountDetailPath, useBoardPath } from "@/lib/boardFrame";
 import { useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Link, useLocation, useSearchParams } from "@/lib/routing";
-import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageBoardFrame } from "./UsageBoardFrame";
 import { UsageRangeControl } from "./UsageRangeControl";
 import { useUsageOverview } from "./usageBoardData";
@@ -30,14 +29,13 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
   const { state } = useLocation();
   const [params] = useSearchParams();
   const focus = params.get("focus");
-  const board = useUsageContextPreferences().board;
   const overview = useUsageOverview(true);
   const query = useUsageIssues(accountId);
   const [search, setSearch] = useState("");
   const names = new Map(
     overview.data?.accounts.map((account) => [account.id, account.display_name]),
   );
-  const visible = (id: string) => (accountId ? id === accountId : !board.hidden.includes(id));
+  const visible = (id: string) => !accountId || id === accountId;
   const failures = query.data?.failures.filter((item) => visible(item.account)) ?? [];
   const unpriced = query.data?.unpriced_models.filter((item) => visible(item.account)) ?? [];
   const reports = query.data?.source_reports.filter((item) => visible(item.account)) ?? [];

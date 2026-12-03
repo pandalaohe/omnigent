@@ -180,7 +180,9 @@ describe("usage/context preferences", () => {
     writeUsageContextPreferences(preferences);
     const saved = readUsageContextPreferences();
     expect(saved.overrides[source]).toEqual(preferences.overrides[source]);
-    expect(queueUserPreferencePatch).toHaveBeenCalledWith("usage_context", saved);
+    expect(queueUserPreferencePatch).toHaveBeenCalledWith("usage_context", {
+      overrides: saved.overrides,
+    });
     expect(resolveUsageContextLimits(saved, source, 90_000, 72_000)).toEqual({
       contextWindow: 100_000,
       autoCompactTokenLimit: 80_000,
@@ -623,8 +625,9 @@ describe("usage/context preferences", () => {
     const saved = readUsageContextPreferences();
     expect(saved.board.enabled).toBe(true);
     expect(saved.board.hidden).toEqual(["grok"]);
-    // The context override is untouched, and the write carries the whole
-    // envelope because the server stores this namespace as one value.
+    expect(queueUserPreferencePatch).toHaveBeenLastCalledWith("usage_context", {
+      board: { hidden: ["grok"] },
+    });
     expect(saved.overrides[source]).toEqual({
       contextWindowTokens: 100_000,
       autoCompactBufferTokens: null,
@@ -649,10 +652,7 @@ describe("usage/context preferences", () => {
     expect(readUsageContextPreferences().board.enabled).toBe(false);
     writeUsageContextPreferences(readUsageContextPreferences());
     expect(readUsageContextPreferences().board.enabled).toBe(false);
-    expect(queueUserPreferencePatch).toHaveBeenLastCalledWith(
-      "usage_context",
-      expect.objectContaining({ board: expect.objectContaining({ enabled: false }) }),
-    );
+    expect(queueUserPreferencePatch).not.toHaveBeenCalled();
   });
 });
 

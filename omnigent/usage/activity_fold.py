@@ -3,10 +3,20 @@
 from collections import defaultdict
 from dataclasses import asdict
 from fractions import Fraction
+from math import floor
 
 from omnigent.stores.usage_hours_store import COUNTED_BASES
 from omnigent.usage.ranges import bucket_start
 from omnigent.usage.usage_chart import ChartPeriod
+
+
+def host_usage_share(
+    total_tokens: int | None, total_cost: float | None, tokens: int | None, cost: float | None
+) -> int | None:
+    whole, part = (total_tokens, tokens) if total_tokens is not None else (total_cost, cost)
+    if not whole or part is None:
+        return None
+    return min(100, max(0, floor(part * 100 / whole + 0.5)))
 
 
 class TotalsFold:
@@ -96,7 +106,10 @@ class ActivityFold:
         for row in selected:
             if self.chart is not None:
                 self.chart.add(
-                    row.hour_utc, row.cost_usd if row.priced else None, row.total_tokens
+                    row.hour_utc,
+                    row.cost_usd if row.priced else None,
+                    row.total_tokens,
+                    token_incomplete=row.total_tokens is None or row.coverage == "partial",
                 )
             self.non_counted = self.non_counted or row.basis not in COUNTED_BASES
             self.unpriced = self.unpriced or not row.priced

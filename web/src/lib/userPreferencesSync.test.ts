@@ -52,6 +52,12 @@ import {
   readMobileMenuPinsPreferences,
   toggleMobileMenuPin,
 } from "./mobileMenuPinPreferences";
+import {
+  DEFAULT_USAGE_CONTEXT_PREFERENCES,
+  editUsageBoardArrangement,
+  readUsageContextPreferences,
+  writeUsageContextPreferences,
+} from "./usageContextPreferences";
 
 const LEGACY_PREFERENCE_SYNC_SHA = "ac87ae93a8fc96a1fde0f89d15ba74de982f3c5a";
 
@@ -59,6 +65,63 @@ beforeEach(() => {
   localStorage.clear();
   resetUserPreferencesSyncForTests();
   vi.useRealTimers();
+});
+
+it("rebases a pool edit onto the latest arrangement and writes only the changed window", async () => {
+  vi.useFakeTimers();
+  const group = { id: "first", name: "First", accounts: ["codex"], open: true };
+  const concurrentGroup = { id: "second", name: "Second", accounts: ["claude"], open: true };
+  const currentBands = [group, concurrentGroup];
+  const movedBands = [
+    { ...concurrentGroup, accounts: ["claude", "codex"] },
+    { ...group, accounts: [] },
+  ];
+  const envelope = (bands: typeof currentBands, windows: Record<string, string> = {}) => ({
+    version: 1 as const,
+    settings: {
+      usage_context: {
+        ...DEFAULT_USAGE_CONTEXT_PREFERENCES,
+        board: { ...DEFAULT_USAGE_CONTEXT_PREFERENCES.board, bands, windows },
+      },
+    },
+  });
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ detail: { bands: currentBands } }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json(envelope(movedBands, { claude: "remote-window" })))
+    .mockResolvedValueOnce(
+      Response.json(envelope(movedBands, { claude: "remote-window", codex: "local-window" })),
+    );
+  await initializeUserPreferencesSync(envelope([group]), fetcher, "alice");
+  await expect(
+    editUsageBoardArrangement(({ bands }) => {
+      const destination = bands[1];
+      return destination
+        ? [
+            { ...destination, accounts: [...destination.accounts, "codex"] },
+            { ...bands[0], accounts: [] },
+          ]
+        : bands;
+    }),
+  ).resolves.toEqual(movedBands);
+  const preferences = readUsageContextPreferences();
+  writeUsageContextPreferences({
+    ...preferences,
+    board: {
+      ...preferences.board,
+      windows: { ...preferences.board.windows, codex: "local-window" },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher.mock.calls.map(([, request]) => JSON.parse(request.body))).toEqual([
+    { value: {}, usage_board_bands: { expected: [group], next: [group] } },
+    { value: {}, usage_board_bands: { expected: currentBands, next: movedBands } },
+    { value: { board: { windows: { codex: "local-window" } } } },
+  ]);
+  expect(readUsageContextPreferences().board).toMatchObject({
+    bands: movedBands,
+    windows: { claude: "remote-window", codex: "local-window" },
+  });
 });
 
 describe("terminal bar preference synchronization", () => {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 from omnigent.stores.usage_hours_store import HourRow
 from omnigent.stores.usage_pool_store import UsageAccountRelation
 from omnigent.usage.activity import totals
+from omnigent.usage.activity_fold import host_usage_share
 from omnigent.usage.contract import (
     MONETARY_POOL_CHANNELS,
     QUOTA_POOL_CHANNEL,
@@ -17,6 +19,10 @@ from omnigent.usage.contract import (
     AnalysisTotals,
     AnalysisUnmapped,
     PoolCatalogEntry,
+    UsageActivityAccount,
+    UsageActivityBucket,
+    UsageActivityHost,
+    UsageActivityModel,
     UsageAnalysisView,
 )
 
@@ -477,6 +483,70 @@ def analysis_totals(all_rows: Sequence[HourRow], usage_rows: Sequence[HourRow]) 
             metered_rows, [row for row in usage_rows if _activity_key(row) in metered_keys]
         )
     return result
+
+
+def pool_activity(
+    projection: PoolProjection, view: UsageAnalysisView, parent: str, focus: str
+) -> UsageActivityAccount | None:
+    matches = [
+        pool
+        for pool in view.pool_catalog
+        if pool.parent_account_id == parent and focus in {pool.pool_id, pool.display_name}
+    ]
+    if len(matches) != 1 or not matches[0].usage_available:
+        return None
+    grouped_hour: dict[int, list[AnalysedRow]] = defaultdict(list)
+    grouped_model: dict[str, list[AnalysedRow]] = defaultdict(list)
+    grouped_host: dict[str, list[AnalysedRow]] = defaultdict(list)
+    selected = [
+        item
+        for item in projection.rows
+        if item.parent_account_id == parent
+        and item.pool_id == matches[0].pool_id
+        and item.channel in {"usage", "metered_cost"}
+        and (item.pool_money or item.pool_usage)
+    ]
+    if not selected:
+        return None
+    for item in selected:
+        grouped_hour[item.row.hour_utc].append(item)
+        grouped_model[item.row.model].append(item)
+        grouped_host[item.row.host_id].append(item)
+
+    def amounts(items: list[AnalysedRow]) -> AnalysisTotals:
+        return analysis_totals(
+            [item.row for item in items if item.pool_money],
+            [item.row for item in items if item.pool_usage],
+        )
+
+    total = amounts(selected)
+    hosts = []
+    for host, items in sorted(grouped_host.items()):
+        figures = amounts(items)
+        hosts.append(
+            UsageActivityHost(
+                **figures.model_dump(),
+                host_id=host,
+                share_pct=host_usage_share(
+                    total.tokens, total.cost_usd, figures.tokens, figures.cost_usd
+                ),
+            )
+        )
+    return UsageActivityAccount(
+        account=parent,
+        span=view.account_spans.get(parent, view.span),
+        totals=total,
+        mark="≥" if total.unpriced or view.partial else None,
+        series=[
+            UsageActivityBucket(**amounts(items).model_dump(), at=at)
+            for at, items in sorted(grouped_hour.items())
+        ],
+        models=[
+            UsageActivityModel(**amounts(items).model_dump(), model=model)
+            for model, items in sorted(grouped_model.items())
+        ],
+        hosts=hosts,
+    )
 
 
 def bounded_span(start: float, until: float) -> tuple[int, float, float, bool]:

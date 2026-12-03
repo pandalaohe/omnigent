@@ -3,7 +3,6 @@ import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { usageJson } from "./usagePriceSourceData";
 import { usageRangeQuery } from "./UsageRangeControl";
 import { USAGE_BOARD_POLL_MS } from "./usageBoardData";
-import { sumUsage } from "./usageAmountData";
 
 export interface UsageTotals {
   last_at?: number | null;
@@ -49,13 +48,16 @@ export interface ProjectedUsagePoint {
   now: number | null;
   previous: number | null;
   bucket: number | null;
+  now_incomplete?: boolean;
+  previous_incomplete?: boolean;
+  bucket_incomplete?: boolean;
 }
 export interface UsageAccountActivity extends UsageAmount {
   account: string;
   previous: UsageAmount | null;
   chart?: ProjectedUsageChart | null;
   models?: ({ model: string } & UsageTotals)[];
-  hosts?: ({ host_id: string } & UsageTotals)[];
+  hosts?: ({ host_id: string; share_pct?: number | null } & UsageTotals)[];
 }
 export interface UsageActivity {
   generated_at: number;
@@ -92,18 +94,21 @@ export function useUsageAccountActivity(
   const params = usageRangeQuery(range ?? board.range ?? { key: "d7" });
   params.set("account", account);
   params.set("include_previous", "true");
+  if (focus) params.set("detail_pool", focus);
   if (chart && focus) params.set("chart_pool", focus);
   const pool = useQuery({
     queryKey: ["usageBoard", "accountPoolActivity", params.toString(), focus],
     enabled: enabled && !!focus,
     queryFn: async (): Promise<UsageActivity> => {
       const data = await usageJson<DetailAnalysis>(`analysis?${params}`);
-      const amount = poolAmount(data, account, focus!);
+      const amount = data.pool_activity;
       return {
         generated_at: data.generated_at,
         range: params.get("range")!,
         tz: params.get("tz")!,
-        accounts: amount ? [{ ...amount, chart: data.pool_chart }] : [],
+        accounts: amount
+          ? [{ ...amount, previous: data.previous?.pool_activity ?? null, chart: data.pool_chart }]
+          : [],
       };
     },
     retry: false,
@@ -139,86 +144,7 @@ function useUsageRead<T>(
 
 interface DetailAnalysis {
   pool_chart?: ProjectedUsageChart | null;
-  previous?: DetailAnalysis | null;
-  partial?: boolean;
-  truncated?: boolean;
+  pool_activity?: UsageAccountActivity | null;
+  previous?: Pick<DetailAnalysis, "pool_activity"> | null;
   generated_at: number;
-  span: UsageSpan;
-  account_spans: Record<string, UsageSpan>;
-  pool_catalog: {
-    parent_account_id: string;
-    pool_id: string;
-    display_name: string;
-    usage_available: boolean;
-  }[];
-  pools: { parent_account_id: string; pool_id: string; channel: string; totals: UsageTotals }[];
-  rows: {
-    parent_account_id: string;
-    pool_id: string | null;
-    channel: string | null;
-    hour: number;
-    model: string;
-    tokens: number | null;
-    cost_usd: number | null;
-    contributes_money: boolean;
-    contributes_usage: boolean;
-  }[];
-}
-
-function poolAmount(
-  data: DetailAnalysis | undefined,
-  account: string,
-  focus: string,
-): UsageAccountActivity | undefined {
-  if (!data) return;
-  const matches = data.pool_catalog.filter(
-    (pool) =>
-      pool.parent_account_id === account && (pool.pool_id === focus || pool.display_name === focus),
-  );
-  if (matches.length !== 1 || !matches[0].usage_available) return;
-  const poolId = matches[0].pool_id;
-  const totals = data.pools
-    .filter(
-      (pool) =>
-        pool.parent_account_id === account &&
-        pool.pool_id === poolId &&
-        ["usage", "metered_cost"].includes(pool.channel),
-    )
-    .map((pool) => pool.totals);
-  if (!totals.length) return;
-  const rows = data.rows.filter(
-    (row) =>
-      row.parent_account_id === account &&
-      row.pool_id === poolId &&
-      (row.contributes_money || row.contributes_usage),
-  );
-  const base = sumUsage(totals);
-  const project = (items: DetailAnalysis["rows"]): UsageTotals => ({
-    ...base,
-    cost_usd: items.some((row) => row.contributes_money && row.cost_usd !== null)
-      ? items.reduce((sum, row) => sum + (row.contributes_money ? (row.cost_usd ?? 0) : 0), 0)
-      : null,
-    tokens: items.some((row) => row.contributes_usage && row.tokens !== null)
-      ? items.reduce((sum, row) => sum + (row.contributes_usage ? (row.tokens ?? 0) : 0), 0)
-      : null,
-  });
-  const byHour = new Map<number, DetailAnalysis["rows"]>();
-  const byModel = new Map<string, DetailAnalysis["rows"]>();
-  for (const row of rows) {
-    const hour = byHour.get(row.hour) ?? [];
-    hour.push(row);
-    byHour.set(row.hour, hour);
-    const model = byModel.get(row.model) ?? [];
-    model.push(row);
-    byModel.set(row.model, model);
-  }
-  return {
-    account,
-    span: data.account_spans[account] ?? data.span,
-    totals: base,
-    previous: data.previous ? (poolAmount(data.previous, account, focus) ?? null) : null,
-    mark: base.unpriced || data.partial || data.truncated ? "≥" : null,
-    series: [...byHour].sort(([a], [b]) => a - b).map(([at, items]) => ({ at, ...project(items) })),
-    models: [...byModel].map(([model, items]) => ({ model, ...project(items) })),
-  };
 }

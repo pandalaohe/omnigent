@@ -611,6 +611,33 @@ def account(overview, account_id):
     return next(item for item in overview.accounts if item.id == account_id)
 
 
+def test_older_report_keeps_accepted_host_and_freshness(service):
+    for stamp, host in ((NOW, HOST), (NOW - 600, "b" * 32)):
+        service.report_account(
+            OWNER,
+            "reported-pool",
+            UsageReportV2(
+                schema_version=2,
+                observed_at=stamp,
+                host_id=host,
+                fresh_until=stamp + 60,
+                windows=[{"id": "weekly", "percent_used": 5}],
+            ),
+            now=NOW,
+        )
+    host = account(service.overview(OWNER, now=NOW), "reported-pool").hosts[0]
+    assert (host.host_id, host.observed_at, host.freshness) == (HOST, NOW, "fresh")
+
+
+def test_attention_uses_short_freshness_window(service):
+    from omnigent.usage.attention import usage_attention
+
+    service.report_account(OWNER, "short-lived", usage_report(fresh_until=NOW + 60), now=NOW)
+    account_view = account(service.overview(OWNER, now=NOW + 120), "short-lived")
+    assert account_view.freshness == "old"
+    assert usage_attention([account_view])[0].reasons == ["stale_report"]
+
+
 def test_reported_models_are_account_display_suggestions(service):
     service.report_account(
         OWNER, "plan", usage_report(models=[{"id": "model-a"}, {"id": "model-b"}]), now=NOW

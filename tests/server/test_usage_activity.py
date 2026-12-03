@@ -1255,3 +1255,14 @@ async def test_activity_chart_is_optional_and_projects_both_units(service, monke
     assert own_period["span"]["requested_from"] == HOUR - 86400
     assert own_period["chart"]["bucket_unit"] == "day"
     assert own_period["chart"]["tokens"][-1]["now"] == 90
+    assert item["hosts"][0]["share_pct"] == 100
+    schema = app.openapi()
+    assert "chart" not in {
+        p["name"] for p in schema["paths"]["/v1/me/usage/issues"]["get"]["parameters"]
+    }
+    assert (
+        schema["paths"]["/v1/me/usage/activity"]["get"]["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]["$ref"]
+        == "#/components/schemas/UsageActivityView"
+    )

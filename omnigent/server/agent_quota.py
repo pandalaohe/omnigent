@@ -1034,7 +1034,8 @@ class AgentQuotaService:
 
             if account_id in {agent.key for agent in native_agents()}:
                 record["product"] = account_id
-        record["host_id"] = stored.get("host_id") or record.get("host_id")
+        previous_host = record.get("host_id")
+        record["host_id"] = stored.get("host_id") or previous_host
         source = report.source or (event or {}).get("source") or record.get("source") or source
         if source is not None and report.quota_source_rejection is None:
             record["source"] = str(source)[:64]
@@ -1052,6 +1053,9 @@ class AgentQuotaService:
                 for name in ("read_at", "fresh_until", "last_attempt_at", "last_attempt_status")
             },
         )
+        for section in sections.values():
+            if section.get("read_at") is not None:
+                section.setdefault("host_id", previous_host)
         windows_changed = False
         windows_retracted = False
         for name in ("windows", "balances"):
@@ -1076,7 +1080,11 @@ class AgentQuotaService:
                             now,
                         )
                     stored[name] = data[name]
-                    section.update(read_at=observed, fresh_until=report.fresh_until)
+                    section.update(
+                        read_at=observed,
+                        fresh_until=report.fresh_until,
+                        host_id=report.host_id or previous_host,
+                    )
             else:
                 self._append_log(
                     owner, record, "read_failed", observed, section=name, session=session
@@ -2712,7 +2720,7 @@ class AgentQuotaService:
             for key, view in views.items()
         }
         from omnigent.stores.usage_hours_store import UsageReadLimit
-        from omnigent.usage.activity_fold import ActivityFold, TotalsFold
+        from omnigent.usage.activity_fold import ActivityFold, TotalsFold, host_usage_share
         from omnigent.usage.usage_chart import usage_chart
 
         selected_views = {
@@ -2839,10 +2847,22 @@ class AgentQuotaService:
                     {"model": value, **fold.result()}
                     for value, fold in sorted(model_folds[key].items())
                 ]
-                item["hosts"] = [
-                    {"host_id": value, **fold.result()}
-                    for value, fold in sorted(host_folds[key].items())
-                ]
+                hosts = []
+                for value, fold in sorted(host_folds[key].items()):
+                    totals = fold.result()
+                    hosts.append(
+                        {
+                            "host_id": value,
+                            **totals,
+                            "share_pct": host_usage_share(
+                                item["totals"]["tokens"],
+                                item["totals"]["cost_usd"],
+                                totals["tokens"],
+                                totals["cost_usd"],
+                            ),
+                        }
+                    )
+                item["hosts"] = hosts
             result.append(item)
         return {"generated_at": now, "range": range_key, "tz": tz, "accounts": result}
 
@@ -2901,6 +2921,7 @@ class AgentQuotaService:
         to_date: date | None = None,
         account: str | None = None,
         account_ids: set[str] | None = None,
+        detail_pool: str | None = None,
         now: float | None = None,
         previous: bool = False,
         stream: bool = False,
@@ -3083,7 +3104,7 @@ class AgentQuotaService:
                     if item.pool_id is not None and (item.pool_money or item.pool_usage)
                 }
             )
-            return UsageAnalysisView(
+            result = UsageAnalysisView(
                 generated_at=now,
                 account_cost_classes=cost_classes,
                 range=range_key,
@@ -3154,6 +3175,11 @@ class AgentQuotaService:
                 partial=projection.partial or clamped or truncated,
                 row_limit=MAX_ANALYSIS_ROWS,
             )
+            if account is not None and detail_pool is not None:
+                from omnigent.usage.analysis import pool_activity
+
+                result.pool_activity = pool_activity(projection, result, account, detail_pool)
+            return result
 
         if stream:
             from omnigent.usage.analysis import AnalysisReader
@@ -3475,7 +3501,16 @@ class AgentQuotaService:
             view.source_type = report.source_type
         view.source = record.get("source")
         view.source_at = record.get("source_at")
-        host_id = record.get("host_id")
+        sections = record.get("sections") or {}
+        window_reading = sections.get("windows") or {}
+        host_id = (
+            window_reading.get("host_id")
+            if "host_id" in window_reading
+            and window_reading.get("read_at") == record.get("read_at")
+            else record.get("host_id")
+        )
+        balance_reading = sections.get("balances") or {}
+        balance_host = balance_reading.get("host_id", record.get("host_id"))
         host_readings = {
             native_host: (
                 native_record,
@@ -3487,6 +3522,8 @@ class AgentQuotaService:
             native_record = host_readings.get(host_id, ({}, []))[0]
             if (record.get("read_at") or 0) >= (native_record.get("read_at") or 0):
                 host_readings[host_id] = (record, report.windows)
+        if isinstance(balance_host, str) and balance_reading.get("read_at") is not None:
+            host_readings.setdefault(balance_host, ({}, []))
         view.hosts = []
         for reporting_host, (reading, windows) in sorted(
             host_readings.items(),
@@ -3496,15 +3533,11 @@ class AgentQuotaService:
             read_at = reading.get("read_at")
             observed_at = read_at
             observation_freshness = freshness
-            if reading is record and report is not None:
-                observed_at = float(report.observed_at)
-                if observed_at != read_at:
-                    balances = (record.get("sections") or {}).get("balances") or {}
-                    observation_freshness = (
-                        self._freshness(balances, now)
-                        if balances.get("read_at") == observed_at
-                        else "none"
-                    )
+            if reporting_host == balance_host and (balance_reading.get("read_at") or 0) > (
+                read_at or 0
+            ):
+                observed_at = balance_reading["read_at"]
+                observation_freshness = self._freshness(balance_reading, now)
             view.hosts.append(
                 UsageHostView(
                     host_id=reporting_host or "",

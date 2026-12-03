@@ -1,5 +1,5 @@
-import { Link } from "@/lib/routing";
-import { useBoardPath } from "@/lib/boardFrame";
+import { Link, useLocation } from "@/lib/routing";
+import { clearUsagePool, useBoardPath } from "@/lib/boardFrame";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { analysisValueText, useUsageAnalysis, type AnalysisValue } from "./usageAnalysisData";
 import { decimalDisplay } from "./usagePricingData";
@@ -27,18 +27,27 @@ export function UsageAccountMoney({
   compact?: boolean;
 }) {
   const boardPath = useBoardPath();
+  const location = useLocation();
   const board = useUsageContextPreferences().board;
   const query = useUsageAnalysis(range ?? board.range ?? { key: "d7" });
   const money = query.data?.pricing?.account_money?.[accountId];
   if (money?.show_money === false) return null;
   const title = compact ? "usage-caption px-2 pb-2" : "usage-card usage-detail-money";
+  const search = new URLSearchParams(location.search);
+  const currentPool = search.get("pool");
+  const pricingSearch = currentPool === accountId ? search : clearUsagePool(search);
+  pricingSearch.delete("settings");
+  pricingSearch.set("pool", accountId);
+  pricingSearch.set("poolView", "settings");
   if (!money?.cost_class)
     return (
       <div className={title}>
         {t("moneyLabel")} · {t("overviewUnknown")} ·{" "}
         <Link
           onClick={(event) => event.stopPropagation()}
-          to={boardPath(`/usage/board/${encodeURIComponent(accountId)}/settings#usage-pricing`)}
+          to={boardPath(`/usage/board?${pricingSearch}#usage-pricing`)}
+          replace={currentPool !== null}
+          state={currentPool ? location.state : { ...location.state, fromPools: true }}
         >
           {t("setPricing")}
         </Link>

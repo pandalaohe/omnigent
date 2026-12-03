@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
+  editUsageBoardArrangement,
   patchUsageBoardPreferences,
   readUsageContextPreferences,
   writeUsageContextPreferences,
@@ -46,6 +47,7 @@ export function UsageAccountSettingsPage({
   const info = useServerInfo();
   const preferences = useUsageContextPreferences();
   const board = preferences.board;
+  const [groupSaveError, setGroupSaveError] = useState(false);
   const overview = useUsageOverview(info !== "loading" && info.usage_board_enabled === true);
   const navigate = useNavigate();
   const account = overview.data?.accounts.find((item) => item.id === accountId);
@@ -140,10 +142,11 @@ export function UsageAccountSettingsPage({
                 className="min-h-9 min-w-0 max-w-full rounded-md border border-input bg-background px-2 focus-visible:outline-2 focus-visible:outline-ring"
                 value={membership.id}
                 onChange={(event) => {
-                  const current = readUsageContextPreferences().board;
-                  const before = seedBands(current, accounts);
-                  const after = placePool(before, account.id, event.target.value);
-                  if (after !== before) update({ bands: after });
+                  const group = event.target.value;
+                  setGroupSaveError(false);
+                  void editUsageBoardArrangement((current) =>
+                    placePool(seedBands(current, accounts), account.id, group),
+                  ).catch(() => setGroupSaveError(true));
                 }}
               >
                 {bands.map((band) => (
@@ -153,6 +156,11 @@ export function UsageAccountSettingsPage({
                 ))}
               </select>
             </label>
+          ) : null}
+          {groupSaveError ? (
+            <p role="alert" className="usage-caption">
+              {t("poolGroupSaveError")}
+            </p>
           ) : null}
           <label className="flex min-h-12 flex-wrap items-center gap-2 py-2 text-sm">
             {t("shownModelLabel")}

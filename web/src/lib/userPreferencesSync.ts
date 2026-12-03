@@ -1,6 +1,11 @@
 import { randomUUID } from "@/lib/randomUUID";
 import { canonicalTerminalFields } from "@/lib/terminalKeyBar";
 import {
+  mergeUsagePreferencePatch,
+  usagePreferenceDifference,
+  usagePreferenceObject,
+} from "@/lib/usagePreferencePatch";
+import {
   applyTerminalKeyboardChanges,
   type TerminalKeyboardChange,
 } from "@/lib/terminalKeyboardChanges";
@@ -153,6 +158,8 @@ let activeServerId = "__default__";
 let activeConnectionId = "__default__";
 let syncGeneration = 0;
 let terminalKeyboardSaveVersion = 0;
+let usageSaveVersion = 0;
+let usageBandWrites: Promise<unknown> = Promise.resolve();
 let preferenceConnectionIsCurrent = () => true;
 
 function isCurrentPreferenceGeneration(generation: number): boolean {
@@ -570,13 +577,18 @@ function latestNamespaceValue(namespace: UserPreferenceNamespace): unknown | nul
   return dirty.found ? dirty.value : localNamespaceValue(namespace);
 }
 
-function hydrateServerEnvelope(envelope: UserPreferencesEnvelope, skipMobile = false): void {
+function hydrateServerEnvelope(
+  envelope: UserPreferencesEnvelope,
+  skipMobile = false,
+  skipUsage = false,
+): void {
   const dirty = readDirtyNamespaces();
   const pendingDirty: UserPreferenceNamespace[] = [];
   applyingServerPreferences = true;
   try {
     for (const namespace of Object.keys(CATEGORY_CONFIG) as UserPreferenceNamespace[]) {
       if (skipMobile && namespace === "mobile_assistant") continue;
+      if (skipUsage && namespace === "usage_context") continue;
       const serverNamespace = normalizedSyncValue(namespace, envelope.settings[namespace] ?? null);
       lastServerValues.set(namespace, serverNamespace);
       if (dirty.has(namespace)) {
@@ -586,7 +598,9 @@ function hydrateServerEnvelope(envelope: UserPreferencesEnvelope, skipMobile = f
             namespace,
             namespace === "mobile_assistant"
               ? applyMobilePatch(serverNamespace, retained.value)
-              : retained.value,
+              : namespace === "usage_context"
+                ? mergeUsagePreferencePatch(serverNamespace, retained.value, true)
+                : retained.value,
           );
         }
         pendingDirty.push(namespace);
@@ -612,6 +626,7 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
   const generation = syncGeneration;
   if (!serverSupportsPreferences || fetcher === null || !preferenceConnectionIsCurrent()) return;
   const keyboardSaveVersion = terminalKeyboardSaveVersion;
+  const usageVersion = usageSaveVersion;
   try {
     const response = await fetcher("/v1/me", { cache: "no-store" });
     if (!isCurrentPreferenceGeneration(generation)) return;
@@ -626,8 +641,9 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
       return;
     // The GET may have taken its snapshot before a keyboard PATCH committed.
     const skipMobile = keyboardSaveVersion !== terminalKeyboardSaveVersion;
-    hydrateServerEnvelope(data.preferences, skipMobile);
-    if (skipMobile) void refreshUserPreferencesFromServer();
+    const skipUsage = usageVersion !== usageSaveVersion;
+    hydrateServerEnvelope(data.preferences, skipMobile, skipUsage);
+    if (skipMobile || skipUsage) void refreshUserPreferencesFromServer();
   } catch {
     // The durable dirty map retains offline edits for the next focus/reload.
   }
@@ -660,6 +676,7 @@ function cancelPreferenceActivity(): void {
   inFlightPatches.clear();
   lastAcknowledged.clear();
   lastServerValues.clear();
+  usageBandWrites = Promise.resolve();
   syncGeneration += 1;
 }
 
@@ -944,7 +961,9 @@ function schedulePatch(
             return;
           }
           if (!response?.ok) throw new Error("preference patch failed");
-          const body = mobile ? ((await response.json().catch(() => null)) as unknown) : null;
+          const usage = namespace === "usage_context" && syncValue !== null;
+          const body =
+            mobile || usage ? ((await response.json().catch(() => null)) as unknown) : null;
           if (!isCurrentPreferenceGeneration(generation)) return;
           const current = latestNamespaceValue(namespace);
           const currentSerialized = serializedNamespaceValue(namespace, current);
@@ -959,10 +978,50 @@ function schedulePatch(
             ? isEnvelope(body)
               ? (body.settings.mobile_assistant ?? null)
               : applyMobilePatch(lastServerValues.get(namespace), syncValue)
-            : syncValue;
+            : usage
+              ? isEnvelope(body)
+                ? (body.settings.usage_context ?? null)
+                : mergeUsagePreferencePatch(serverBeforePatch, syncValue, true)
+              : syncValue;
           lastAcknowledged.set(namespace, serialized);
-          if (!refreshOverlapped) lastServerValues.set(namespace, serverValue);
-          if (mergeKeyboard) {
+          const usageOverlapped = usage && serverBeforePatch !== lastServerValues.get(namespace);
+          if (!refreshOverlapped && !usageOverlapped) lastServerValues.set(namespace, serverValue);
+          if (usage) {
+            usageSaveVersion += 1;
+            const remaining = usagePreferenceDifference(syncValue, current, false);
+            const deletePending = current === null && currentSerialized !== serialized;
+            const pending = Object.keys(remaining).length > 0;
+            if (pending || deletePending) {
+              const next = deletePending ? null : remaining;
+              markDirty(namespace, next);
+              patchesAfterFlight.set(namespace, {
+                syncValue: next,
+                serialized: serializedNamespaceValue(namespace, next),
+                delayMs: 0,
+                attempt: 0,
+              });
+            } else {
+              clearDirty(namespace);
+              cancelQueuedPatch(namespace);
+            }
+            if (usageOverlapped) {
+              void refreshUserPreferencesFromServer();
+            } else {
+              applyingServerPreferences = true;
+              try {
+                applyNamespace(
+                  namespace,
+                  deletePending
+                    ? null
+                    : pending
+                      ? mergeUsagePreferencePatch(serverValue, remaining, true)
+                      : serverValue,
+                );
+              } finally {
+                applyingServerPreferences = false;
+              }
+            }
+          } else if (mergeKeyboard) {
             terminalKeyboardSaveVersion += 1;
             const remaining =
               currentSerialized === serialized ? null : pendingMobilePatch(current, syncValue);
@@ -1076,7 +1135,9 @@ export function queueUserPreferencePatch(
   const syncValue =
     namespace === "mobile_assistant"
       ? mergeMobilePatch(readDirtyValue(namespace).value, value)
-      : normalizedSyncValue(namespace, value);
+      : namespace === "usage_context"
+        ? mergeUsagePreferencePatch(readDirtyValue(namespace).value, value)
+        : normalizedSyncValue(namespace, value);
   const serialized = serializedNamespaceValue(namespace, syncValue);
   for (const waiter of patchWaiters) {
     if (waiter.namespace === namespace && waiter.serialized !== serialized) {
@@ -1087,6 +1148,63 @@ export function queueUserPreferencePatch(
     return;
   markDirty(namespace, syncValue);
   schedulePatch(namespace, syncValue, serialized, 250, 0);
+}
+
+/** Serialize card edits in this tab, then reapply each edit on conflicts from another device. */
+export function saveUsageBoardBands(
+  edit: (bands: unknown[]) => unknown[],
+): Promise<unknown[]> | undefined {
+  const fetcher = preferenceFetcher;
+  if (!serverSupportsPreferences || !fetcher || !preferenceConnectionIsCurrent()) return;
+  const generation = syncGeneration;
+  const save = usageBandWrites.then(async () => {
+    const current = usagePreferenceObject(
+      usagePreferenceObject(lastServerValues.get("usage_context")).board,
+    ).bands;
+    let expected: unknown[] = Array.isArray(current) ? current : [];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (!isCurrentPreferenceGeneration(generation))
+        throw new Error("The account or server changed.");
+      const next = edit(expected);
+      // oxlint-disable-next-line no-await-in-loop -- each retry needs the latest server bands.
+      const response = await fetcher("/v1/me/preferences/usage_context", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value: {}, usage_board_bands: { expected, next } }),
+      });
+      // oxlint-disable-next-line no-await-in-loop -- the response determines whether to retry.
+      const body = await response.json();
+      if (!isCurrentPreferenceGeneration(generation))
+        throw new Error("The account or server changed.");
+      if (response.status === 409 && Array.isArray(body.detail?.bands)) {
+        expected = body.detail.bands;
+        continue;
+      }
+      if (!response.ok || !isEnvelope(body)) throw new Error("Could not save usage pool groups.");
+      const bands = usagePreferenceObject(
+        usagePreferenceObject(body.settings.usage_context).board,
+      ).bands;
+      if (!Array.isArray(bands))
+        throw new Error("The server did not confirm the usage pool groups.");
+      const patch = { board: { bands } };
+      const server = mergeUsagePreferencePatch(lastServerValues.get("usage_context"), patch, true);
+      lastServerValues.set("usage_context", server);
+      usageSaveVersion += 1;
+      applyingServerPreferences = true;
+      try {
+        applyNamespace(
+          "usage_context",
+          mergeUsagePreferencePatch(localNamespaceValue("usage_context"), patch, true),
+        );
+      } finally {
+        applyingServerPreferences = false;
+      }
+      return bands;
+    }
+    throw new Error("Usage pool groups kept changing. Try again.");
+  });
+  usageBandWrites = save.catch(() => undefined);
+  return save;
 }
 
 /** Observe the exact queued value, rather than an older in-flight namespace acknowledgement. */
@@ -1139,7 +1257,20 @@ export function queueAcknowledgedUserPreferencePatch(
 export function syncAllUserPreferencesFromLocal(): void {
   const envelope = collectLocalUserPreferences();
   for (const namespace of Object.keys(CATEGORY_CONFIG) as UserPreferenceNamespace[]) {
-    queueUserPreferencePatch(namespace, envelope.settings[namespace] ?? null);
+    const value = envelope.settings[namespace] ?? null;
+    if (namespace === "usage_context" && value !== null) {
+      const patch = usagePreferenceDifference(lastServerValues.get(namespace), value, true);
+      const board = usagePreferenceObject(patch.board);
+      const bands = usagePreferenceObject(usagePreferenceObject(value).board).bands;
+      if (Array.isArray(bands) && "bands" in board) {
+        void saveUsageBoardBands(() => bands)?.catch(() => undefined);
+        Reflect.deleteProperty(board, "bands");
+        if (Object.keys(board).length === 0) Reflect.deleteProperty(patch, "board");
+      }
+      if (Object.keys(patch).length > 0) queueUserPreferencePatch(namespace, patch);
+    } else {
+      queueUserPreferencePatch(namespace, value);
+    }
     window.dispatchEvent(new Event(CATEGORY_CONFIG[namespace].eventName));
   }
 }
@@ -1153,6 +1284,9 @@ export function resetUserPreferencesSyncForTests(): void {
   patchesAfterFlight.clear();
   inFlightPatches.clear();
   lastAcknowledged.clear();
+  lastServerValues.clear();
+  usageBandWrites = Promise.resolve();
+  usageSaveVersion = 0;
   preferenceFetcher = null;
   serverSupportsPreferences = false;
   applyingServerPreferences = false;

@@ -41,6 +41,7 @@
   --usage-fs-m: calc(var(--text-ui) + 1px);
   --usage-fs-count: calc(var(--text-ui) + 3px);
   --usage-fs-l: calc(var(--text-ui) + 8px);
+  --usage-figure-cap: var(--usage-fs-l);
   --usage-fs-xl: calc(var(--text-ui) + 14px);
 }
 .usage-scroll {
@@ -58,7 +59,6 @@ main[data-shell-header="visible"] .usage-scroll {
   color-scheme: dark;
 }
 .usage-surface {
-  --usage-figure-cap: var(--usage-fs-l);
   width: 100%;
   flex-shrink: 0;
   max-width: 1440px;

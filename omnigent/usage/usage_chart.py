@@ -1,32 +1,20 @@
 """Money and token chart values from owner-scoped, already attributed activity."""
 
+from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 from fractions import Fraction
 from math import ceil
-from typing import Literal, TypedDict
 from zoneinfo import ZoneInfo
 
-from omnigent.usage.contract import AnalysisSpan, UsageAnalysisView
+from omnigent.usage.contract import (
+    AnalysisSpan,
+    BucketUnit,
+    ChartPoint,
+    UsageAnalysisView,
+    UsageChart,
+)
 from omnigent.usage.ranges import Span
-
-BucketUnit = Literal["hour", "day"]
-
-
-class ChartPoint(TypedDict):
-    at: int
-    now: int | float | None
-    previous: int | float | None
-    bucket: int | float | None
-
-
-class UsageChart(TypedDict):
-    bucket_unit: BucketUnit
-    tz: str
-    mark: str | None
-    previous_mark: str | None
-    money: list[ChartPoint]
-    tokens: list[ChartPoint]
 
 
 class ChartPeriod:
@@ -36,20 +24,33 @@ class ChartPeriod:
         self.unit = unit
         self.money: dict[int, Fraction] = defaultdict(Fraction)
         self.tokens: dict[int, int] = defaultdict(int)
-        self._first_day = datetime.fromtimestamp(span.counted_from, zone).date()
+        self.token_gaps: set[int] = set()
+        self._first_day = datetime.fromtimestamp(span.requested_from, zone).date()
+        self.hour_axis: dict[int, int] = {}
+        if unit == "hour":
+            for at in range(span.counted_from, ceil(span.until), 3600):
+                # Repeated fall-back hours share a bucket at their first occurrence.
+                self.hour_axis.setdefault(self.slot(at), at)
 
     def slot(self, hour: int) -> int:
-        if self.unit == "hour":
-            return (hour - self.span.counted_from) // 3600
-        return (datetime.fromtimestamp(hour, self.zone).date() - self._first_day).days
+        local = datetime.fromtimestamp(hour, self.zone)
+        day = (local.date() - self._first_day).days
+        return day * 24 + local.hour if self.unit == "hour" else day
 
     def time_at(self, slot: int) -> int:
         if self.unit == "hour":
-            return self.span.counted_from + slot * 3600
+            return self.hour_axis[slot]
         day = self._first_day + timedelta(days=slot)
         return int(datetime.combine(day, time(), self.zone).timestamp())
 
-    def add(self, hour: int, money: float | None, tokens: int | None) -> None:
+    def add(
+        self,
+        hour: int,
+        money: float | None,
+        tokens: int | None,
+        *,
+        token_incomplete: bool | None = None,
+    ) -> None:
         if not self.span.counted_from <= hour < self.span.until:
             return
         slot = self.slot(hour)
@@ -57,22 +58,23 @@ class ChartPeriod:
             self.money[slot] += Fraction(str(money))
         if tokens is not None:
             self.tokens[slot] += tokens
+        incomplete = tokens is None if token_incomplete is None else token_incomplete
+        if incomplete:
+            self.token_gaps.add(slot)
 
 
 def _points(
     current: ChartPeriod,
     values: dict[int, int | Fraction],
-    prior: dict[int, int | Fraction],
+    aligned: dict[int, int | Fraction],
     slots: list[int],
-    last: int,
+    current_gaps: set[int] | None = None,
+    prior_gaps: set[int] | None = None,
 ) -> list[ChartPoint]:
-    aligned: dict[int, int | Fraction] = defaultdict(int)
-    for slot, value in prior.items():
-        # The prior calendar day can contain one extra hour through DST.
-        aligned[min(slot, last)] += value
     running: int | Fraction = 0
     previous: int | Fraction = 0
     seen_current = seen_prior = False
+    now_incomplete = previous_incomplete = False
 
     def number(value: int | Fraction) -> int | float:
         return float(value) if isinstance(value, Fraction) else value
@@ -86,14 +88,21 @@ def _points(
         if slot in aligned:
             seen_prior = True
             previous += aligned[slot]
-        points.append(
-            {
-                "at": current.time_at(slot),
-                "now": number(running) if seen_current else None,
-                "previous": number(previous) if seen_prior else None,
-                "bucket": number(bucket) if bucket is not None else None,
-            }
-        )
+        point: ChartPoint = {
+            "at": current.time_at(slot),
+            "now": number(running) if seen_current else None,
+            "previous": number(previous) if seen_prior else None,
+            "bucket": number(bucket) if bucket is not None else None,
+        }
+        if current_gaps is not None and prior_gaps is not None:
+            if slot in current_gaps:
+                point["bucket_incomplete"] = now_incomplete = True
+            previous_incomplete |= slot in prior_gaps
+            if now_incomplete:
+                point["now_incomplete"] = True
+            if previous_incomplete:
+                point["previous_incomplete"] = True
+        points.append(point)
     return points
 
 
@@ -105,20 +114,38 @@ def usage_chart(
     previous_mark: str | None,
 ) -> UsageChart:
     last = current.slot(ceil(current.span.until) - 1)
-    slots = current.money.keys() | current.tokens.keys()
+    slots = current.money.keys() | current.tokens.keys() | current.token_gaps
+    prior_money: dict[int, int | Fraction] = defaultdict(int)
+    prior_tokens: dict[int, int | Fraction] = defaultdict(int)
+    prior_gaps: set[int] = set()
     if prior is not None and last >= 0:
-        slots.update(min(slot, last) for slot in prior.money.keys() | prior.tokens.keys())
+        clock_hours = sorted(current.hour_axis)
+        for slot in prior.money.keys() | prior.tokens.keys() | prior.token_gaps:
+            if current.unit == "hour":
+                # A spring-forward gap has no current bucket. Carry prior usage
+                # at that hour forward into the next real comparison point.
+                index = bisect_left(clock_hours, slot)
+                if index == len(clock_hours):
+                    continue
+                target = clock_hours[index]
+            else:
+                target = min(slot, last)
+            if slot in prior.money:
+                prior_money[target] += prior.money[slot]
+            if slot in prior.tokens:
+                prior_tokens[target] += prior.tokens[slot]
+            if slot in prior.token_gaps:
+                prior_gaps.add(target)
+            slots.add(target)
     axis = sorted(slots)
     return {
         "bucket_unit": current.unit,
         "tz": current.zone.key,
         "mark": mark,
         "previous_mark": previous_mark,
-        "money": _points(
-            current, dict(current.money), dict(prior.money) if prior else {}, axis, last
-        ),
+        "money": _points(current, dict(current.money), prior_money, axis),
         "tokens": _points(
-            current, dict(current.tokens), dict(prior.tokens) if prior else {}, axis, last
+            current, dict(current.tokens), prior_tokens, axis, current.token_gaps, prior_gaps
         ),
     }
 
@@ -152,7 +179,13 @@ def pool_usage_chart(
                 continue
             money = row.cost_usd if row.contributes_money else None
             tokens = row.tokens if row.contributes_usage else None
-            result.add(row.hour, money, tokens)
+            result.add(
+                row.hour,
+                money,
+                tokens,
+                token_incomplete=row.contributes_usage
+                and (tokens is None or row.coverage == "partial" or view.truncated),
+            )
             unpriced |= row.contributes_money and money is None
             estimated |= money is not None and row.basis in {"subscription", "list"}
         return result, "≥" if unpriced or view.partial else "~" if estimated else None

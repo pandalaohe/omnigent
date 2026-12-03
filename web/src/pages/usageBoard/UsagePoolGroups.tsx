@@ -7,13 +7,12 @@ import {
 } from "@dnd-kit/core";
 import { arrayMove } from "@dnd-kit/sortable";
 import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, GripVerticalIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { randomUUID } from "@/lib/randomUUID";
 import {
-  patchUsageBoardPreferences,
-  readUsageContextPreferences,
+  editUsageBoardArrangement,
   type UsageBoardBand,
   type UsageBoardPreferences,
 } from "@/lib/usageContextPreferences";
@@ -143,16 +142,44 @@ export function UsagePoolGroups({
   const [arranging, setArranging] = useState(false);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState(false);
+  const [movement, setMovement] = useState<{ id: string; direction: -1 | 1; message: string }>();
+  const boardContainer = useRef<HTMLDivElement>(null);
   const bands = boardBands(board, accounts);
   const sensor = useSensor(PointerSensor, { activationConstraint: { distance: 5 } });
 
+  useLayoutEffect(() => {
+    if (!movement) return;
+    const tile = [
+      ...(boardContainer.current?.querySelectorAll<HTMLElement>("[data-account]") ?? []),
+    ].find((item) => item.dataset.account === movement.id);
+    const preferred = movement.direction === 1 ? "forward" : "back";
+    (
+      tile?.querySelector<HTMLButtonElement>(`[data-pool-move="${preferred}"]:enabled`) ??
+      tile?.querySelector<HTMLButtonElement>("[data-pool-move]:enabled")
+    )?.focus();
+  }, [movement]);
+
   function update(
     change: (bands: UsageBoardBand[], current: UsageBoardPreferences) => UsageBoardBand[],
+    moved?: { account: UsageAccountView; direction: -1 | 1 },
   ) {
-    const current = readUsageContextPreferences().board;
-    const seeded = seedBands(current, accounts);
-    const next = change(seeded, current);
-    if (next !== seeded) patchUsageBoardPreferences({ bands: next });
+    setSaveError(false);
+    void editUsageBoardArrangement((current) => change(seedBands(current, accounts), current))
+      .then((saved) => {
+        if (!moved) return;
+        const destination = saved.find((band) => band.accounts.includes(moved.account.id));
+        if (destination)
+          setMovement({
+            id: moved.account.id,
+            direction: moved.direction,
+            message: t("poolGroupMoved", {
+              name: moved.account.display_name,
+              group: destination.name,
+            }),
+          });
+      })
+      .catch(() => setSaveError(true));
   }
 
   function moveGroup(id: string, target: string | number) {
@@ -195,7 +222,15 @@ export function UsagePoolGroups({
         })
       }
     >
-      <div className="usage-bands" data-testid="usage-overview">
+      <div ref={boardContainer} className="usage-bands" data-testid="usage-overview">
+        <p className="sr-only" role="status" data-testid="pool-arrangement-status">
+          {movement?.message}
+        </p>
+        {saveError ? (
+          <p role="alert" className="usage-caption">
+            {t("poolGroupSaveError")}
+          </p>
+        ) : null}
         <div className="flex flex-wrap items-center gap-2">
           <Button
             type="button"
@@ -326,8 +361,10 @@ export function UsagePoolGroups({
                         : undefined
                     }
                     onMove={(direction) =>
-                      update((stored, current) =>
-                        moveTile(stored, accounts, current, account.id, direction),
+                      update(
+                        (stored, current) =>
+                          moveTile(stored, accounts, current, account.id, direction),
+                        { account, direction },
                       )
                     }
                   />

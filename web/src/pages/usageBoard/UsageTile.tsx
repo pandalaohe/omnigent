@@ -378,6 +378,7 @@ export function UsageTile({
           <button
             type="button"
             aria-label={t("tileMoveBack", { name })}
+            data-pool-move="back"
             className="min-h-11 min-w-11 md:min-h-7"
             disabled={!arrangement.back}
             onClick={() => onMove?.(-1)}
@@ -387,6 +388,7 @@ export function UsageTile({
           <button
             type="button"
             aria-label={t("tileMoveForward", { name })}
+            data-pool-move="forward"
             className="min-h-11 min-w-11 md:min-h-7"
             disabled={!arrangement.forward}
             onClick={() => onMove?.(1)}

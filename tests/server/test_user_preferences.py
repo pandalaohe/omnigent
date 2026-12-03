@@ -314,6 +314,39 @@ def test_store_patch_namespace_round_trips_mobile_menu_pins(db_uri: str) -> None
     assert terminal["settings"]["mobile_menu_pins"] == value
 
 
+def test_usage_board_rebases_stale_arrangement_without_overwriting_other_edits(
+    db_uri: str,
+) -> None:
+    phone = SqlAlchemyUserPreferencesStore(db_uri)
+    desktop = SqlAlchemyUserPreferencesStore(db_uri)
+    owner = "local"
+    first = {"id": "one", "name": "One", "open": True, "accounts": ["a", "b"]}
+    second = {"id": "two", "name": "Two", "open": True, "accounts": []}
+    original = [first, second]
+    moved = [{**first, "accounts": ["b"]}, {**second, "accounts": ["a"]}]
+    phone.patch_namespace(owner, "usage_context", {"board": {"bands": original, "enabled": True}})
+    phone.patch_namespace(
+        owner, "usage_context", {}, usage_board_bands={"expected": original, "next": moved}
+    )
+    displayed = desktop.patch_namespace(
+        owner, "usage_context", {"board": {"windows": {"b": "weekly"}, "bands": original}}
+    )
+    assert displayed["settings"]["usage_context"]["board"] == {
+        "bands": moved,
+        "enabled": True,
+        "windows": {"b": "weekly"},
+    }
+    with pytest.raises(ValueError, match="changed"):
+        desktop.patch_namespace(
+            owner, "usage_context", {}, usage_board_bands={"expected": original, "next": []}
+        )
+    renamed = [moved[0], {**moved[1], "name": "Renamed"}]
+    saved = desktop.patch_namespace(
+        owner, "usage_context", {}, usage_board_bands={"expected": moved, "next": renamed}
+    )
+    assert saved["settings"]["usage_context"]["board"]["bands"] == renamed
+
+
 def test_store_patches_of_sibling_namespaces_merge_across_instances(db_uri: str) -> None:
     """Two stores patching different namespaces: the second envelope has both."""
     first = SqlAlchemyUserPreferencesStore(db_uri)

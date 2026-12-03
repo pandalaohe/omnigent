@@ -422,6 +422,16 @@ def test_account_detail_keyboard_ranges_and_return(
         if item["id"] == "plan-0":
             names_in_view("detail-card", [LONG_NAMES["card"]])
         if item["id"] == "plan-1":
+            if width == 390:
+                amounts = drawer.locator(".usage-figure-value[data-usage-amount]")
+                assert amounts.evaluate_all("""elements => elements.length > 0 && elements.every(
+                  amount => {
+                    const range = document.createRange();
+                    range.selectNodeContents(amount);
+                    const cap = getComputedStyle(amount).getPropertyValue('--usage-figure-cap');
+                    const available = amount.parentElement.clientWidth;
+                    return cap.trim() && range.getBoundingClientRect().width <= available + 1;
+                  })""")
             expect(
                 drawer.locator("[data-usage-percent]").filter(has_text="100.00%")
             ).to_be_visible()

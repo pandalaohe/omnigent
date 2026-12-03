@@ -5,7 +5,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ServerInfo } from "@/lib/capabilities";
@@ -61,19 +61,20 @@ vi.mock("@/pages/usageBoard/usageBoardData", async (importOriginal) => ({
   useUsageOverview: () => mocks.overview.current,
 }));
 
-vi.mock("@/hooks/useUsageContextPreferences", () => ({
-  useUsageContextPreferences: () => ({
-    ...DEFAULT_USAGE_CONTEXT_PREFERENCES,
-    board: mocks.board.current,
-  }),
-}));
-
-// The mocked preference hook cannot re-render, so the arrangement case reads
-// the write instead: the same call the real hook would fan out.
 vi.mock("@/lib/usageContextPreferences", async (importOriginal) => {
   const actual = await importOriginal<typeof PrefsModule>();
   return {
     ...actual,
+    editUsageBoardArrangement: async (
+      edit: (board: PrefsModule.UsageBoardPreferences) => PrefsModule.UsageBoardBand[],
+    ) => {
+      const board = mocks.board.current as PrefsModule.UsageBoardPreferences;
+      const bands = edit(board);
+      mocks.board.current = { ...board, bands };
+      mocks.patched.current.push({ bands });
+      window.dispatchEvent(new Event(actual.USAGE_CONTEXT_CHANGED_EVENT));
+      return bands;
+    },
     readUsageContextPreferences: () => ({
       ...actual.readUsageContextPreferences(),
       board: mocks.board.current,
@@ -94,15 +95,23 @@ const clipboardDescriptor = Object.getOwnPropertyDescriptor(Navigator.prototype,
 const execCommandDescriptor = Object.getOwnPropertyDescriptor(Document.prototype, "execCommand");
 
 function BoardLocation() {
-  const { pathname, search } = useLocation();
-  return <output data-testid="board-location">{pathname + search}</output>;
+  const { pathname, search, hash } = useLocation();
+  const navigate = useNavigate();
+  return (
+    <>
+      <output data-testid="board-location">{pathname + search + hash}</output>
+      <button type="button" onClick={() => navigate(-1)}>
+        Browser Back
+      </button>
+    </>
+  );
 }
 
-function renderBoard(path = "/usage/board") {
+function renderBoard(path = "/usage/board", prior?: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[path]}>
+      <MemoryRouter initialEntries={prior ? [prior, path] : [path]}>
         <BoardLocation />
         <Routes>
           {["", "/frame"].flatMap((prefix) =>
@@ -346,6 +355,26 @@ describe("arrangement", () => {
       { ...second, accounts: usageBoardData().accounts.map(({ id }) => id) },
     ]);
     expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board");
+  });
+
+  it("hands keyboard focus to the moved card and announces its destination", async () => {
+    const first = { id: "all", name: "Accounts", accounts: ["codex"], open: true };
+    const second = { id: "other", name: "Other", accounts: ["claude"], open: false };
+    mocks.board.current = { ...DEFAULT_USAGE_CONTEXT_PREFERENCES.board, bands: [first, second] };
+    renderBoard();
+    fireEvent.click(screen.getByRole("button", { name: "Arrange pools" }));
+    const move = screen.getByRole("button", { name: "Move Codex forward" });
+    move.focus();
+    fireEvent.click(move);
+    await waitFor(() =>
+      expect(screen.getByTestId("pool-arrangement-status")).toHaveTextContent(
+        "Codex moved to Other",
+      ),
+    );
+    const movedControl = screen.getByRole("button", { name: "Move Codex forward" });
+    expect(movedControl).not.toBe(move);
+    expect(movedControl).toBeEnabled();
+    expect(document.activeElement).toBe(movedControl);
   });
 
   it("drops pools on a card or a group and preserves members when a group is removed", () => {
@@ -874,43 +903,47 @@ describe("Action-row cleanup and Model pools removal", () => {
   });
 });
 
-it("uses the server's token series even when money is unpriced", async () => {
-  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-    Response.json({
-      accounts: [
-        {
-          account: "codex",
-          span: { requested_from: 3600, counted_from: 3600, until: 7200, approx: false },
-          totals: sampleTotals(null, 9),
-          series: [{ at: 3600, ...sampleTotals(null, 9) }],
-          previous: null,
-          chart: {
-            bucket_unit: "day",
-            tz: "UTC",
-            mark: "≥",
-            previous_mark: null,
-            money: [{ at: 3600, now: null, previous: null, bucket: null }],
-            tokens: [{ at: 3600, now: 27, previous: null, bucket: 27 }],
-          },
-        },
-      ],
-    }),
+it("uses server Token coverage for a measured free pool", async () => {
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (path) =>
+    String(path).includes("/pricing-baseline")
+      ? Response.json({ defaults: {}, cards: [], account_classes: { codex: "free" } })
+      : Response.json({
+          accounts: [
+            {
+              account: "codex",
+              span: { requested_from: 3600, counted_from: 3600, until: 7200, approx: false },
+              totals: sampleTotals(null, 9),
+              series: [{ at: 3600, ...sampleTotals(null, 9) }],
+              previous: null,
+              chart: {
+                bucket_unit: "day",
+                tz: "UTC",
+                mark: "≥",
+                previous_mark: null,
+                money: [{ at: 3600, now: null, previous: null, bucket: null }],
+                tokens: [
+                  {
+                    at: 3600,
+                    now: 27,
+                    previous: 10,
+                    bucket: 27,
+                    now_incomplete: true,
+                    previous_incomplete: true,
+                    bucket_incomplete: true,
+                  },
+                ],
+              },
+            },
+          ],
+        }),
   );
   try {
     renderBoard("/usage/board?pool=codex");
-    expect(
-      await screen.findByText(
-        "Money is unavailable for this range. Token usage can still be shown.",
-      ),
-    ).toBeVisible();
-    fireEvent.click(
-      within(screen.getByRole("group", { name: "Chart unit" })).getByRole("button", {
-        name: "Token",
-      }),
-    );
+    await screen.findByText("≥27", { selector: ".usage-legend b" });
     const chartTotals = screen.getAllByTestId("usage-chart-now");
     expect(chartTotals).toHaveLength(1);
-    expect(chartTotals[0]).toHaveTextContent("27");
+    expect(chartTotals[0]).toHaveTextContent("≥27");
+    expect(screen.getByText("≥10", { selector: ".usage-legend b" })).toBeVisible();
     expect(fetch.mock.calls.map(([value]) => String(value))).toEqual(
       expect.arrayContaining([expect.stringMatching(/range=period.*chart=true/)]),
     );
@@ -919,18 +952,46 @@ it("uses the server's token series even when money is unpriced", async () => {
   }
 });
 
+it("replaces the drawer entry for Set pricing and preserves Back", async () => {
+  renderBoard("/usage/board", "/usage/board/analysis");
+  fireEvent.click(screen.getByRole("button", { name: /^Codex$/ }));
+  const drawer = await screen.findByRole("dialog", { name: "Codex" });
+  fireEvent.click(within(drawer).getByRole("link", { name: "Set pricing" }));
+  expect(screen.getByTestId("board-location")).toHaveTextContent(
+    "/usage/board?pool=codex&poolView=settings#usage-pricing",
+  );
+  fireEvent.click(within(drawer).getByRole("button", { name: "Close pool details" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Codex" })).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Browser Back" }));
+  expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board/analysis");
+});
+
 describe("Proven pool usage", () => {
   it.each(["tokens", "money"])("scopes %s tools to the selected pool", async (unit) => {
     const account = usageBoardData().accounts[0].id;
     mocks.board.current = { ...(mocks.board.current as object), unit };
     const totals = sampleTotals(3.2, 1000);
     const now = Date.now() / 1000;
+    const span = {
+      requested_from: now - 86400,
+      counted_from: now - 86400,
+      until: now,
+      approx: false,
+    };
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(
       async () =>
         new Response(
           JSON.stringify({
             events: [],
             sources: [],
+            pool_activity: {
+              account,
+              span,
+              totals,
+              series: [{ at: now - 3600, ...totals }],
+              models: [{ model: "selected-model", ...totals }],
+              hosts: [],
+            },
             pool_chart: {
               bucket_unit: "day",
               tz: "UTC",
@@ -967,6 +1028,11 @@ describe("Proven pool usage", () => {
                   usage_available: true,
                 },
               ],
+              pool_activity: {
+                span: { ...span, counted_from: now - 172800, until: now - 86400 },
+                totals: sampleTotals(1.2, 400),
+                series: [],
+              },
               pools: [
                 {
                   parent_account_id: account,
@@ -981,9 +1047,9 @@ describe("Proven pool usage", () => {
                   pool_id: "pool-a",
                   channel: "usage",
                   hour: now - 90000,
-                  model: "selected-model",
-                  cost_usd: 1.2,
-                  tokens: 400,
+                  model: "raw-model",
+                  cost_usd: 98,
+                  tokens: 98989,
                   contributes_money: true,
                   contributes_usage: true,
                 },
@@ -1005,7 +1071,12 @@ describe("Proven pool usage", () => {
               },
             ],
             pools: [
-              { parent_account_id: account, pool_id: "pool-a", channel: "usage", totals },
+              {
+                parent_account_id: account,
+                pool_id: "pool-a",
+                channel: "usage",
+                totals: sampleTotals(98, 98989),
+              },
               {
                 parent_account_id: account,
                 pool_id: "pool-b",
@@ -1019,9 +1090,9 @@ describe("Proven pool usage", () => {
                 pool_id: "pool-a",
                 channel: "usage",
                 hour: now - 3600,
-                model: "selected-model",
-                cost_usd: 3.2,
-                tokens: 1000,
+                model: "raw-model",
+                cost_usd: 98,
+                tokens: 98989,
                 contributes_money: true,
                 contributes_usage: true,
               },
@@ -1073,6 +1144,7 @@ describe("Proven pool usage", () => {
       );
       expect(tools.textContent).not.toContain("99,999");
       expect(tools.textContent).not.toContain("parent-model");
+      expect(tools.textContent).not.toContain("raw-model");
       expect(tools.textContent).not.toContain("other-model");
     } finally {
       fetch.mockRestore();

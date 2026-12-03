@@ -207,20 +207,18 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
                       <UsageName className="font-medium">{host.name}</UsageName>
                     )}
                     {(() => {
-                      const own = activity.data?.accounts[0];
-                      const part = own?.hosts?.find((item) => item.host_id === host.host_id);
-                      const all = own?.totals.tokens ?? own?.totals.cost_usd;
-                      const value = own?.totals.tokens != null ? part?.tokens : part?.cost_usd;
-                      const percent = all && value != null ? (value / all) * 100 : null;
-                      return percent === null ? null : (
+                      const percent = activity.data?.accounts[0]?.hosts?.find(
+                        (item) => item.host_id === host.host_id,
+                      )?.share_pct;
+                      return percent == null ? null : (
                         <span className="ml-auto flex w-28 items-center gap-2 text-xs text-muted-foreground">
                           <span className="h-1 flex-1 overflow-hidden rounded bg-muted">
                             <span
                               className="block h-full bg-info/60"
-                              style={{ width: `${Math.min(100, percent)}%` }}
+                              style={{ width: `${percent}%` }}
                             />
                           </span>
-                          {Math.round(percent)}%
+                          {percent}%
                         </span>
                       );
                     })()}
