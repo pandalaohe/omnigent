@@ -1064,6 +1064,7 @@ def tile_line(
             read_at=health.get("observed_at"),
             clears_at=health.get("resets_at"),
         )
+    released = floor_off is not None and floor_off_active(floor_off, reading, now)
     result = TileLine(
         "unknown",
         mode=reserve.mode if reserve else None,
@@ -1073,6 +1074,7 @@ def tile_line(
         else reading.balance_read_at
         if reading
         else None,
+        released=released,
     )
     if reading is None:
         return result
@@ -1094,7 +1096,6 @@ def tile_line(
         candidate: UsageWindowView,
         base: TileLine,
         *,
-        released_flag: bool,
         stale_reason: str | None = None,
     ) -> TileLine:
         assert reserve is not None and candidate.remaining_pct is not None
@@ -1127,15 +1128,14 @@ def tile_line(
                 )
             return replace(enriched, state=state, clears_at=clears)
 
-        if not released_flag and stop_line is not None and candidate.remaining_pct <= stop_line:
+        if not released and stop_line is not None and candidate.remaining_pct <= stop_line:
             assert reserve.stop_pct is not None
             return reached("stop", reserve.stop_pct)
-        if not released_flag and warn_line is not None and candidate.remaining_pct <= warn_line:
+        if not released and warn_line is not None and candidate.remaining_pct <= warn_line:
             assert reserve.pct is not None
             return reached("warn", reserve.pct)
-        return replace(enriched, released=released_flag)
+        return enriched
 
-    released = floor_off is not None and floor_off_active(floor_off, reading, now)
     window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
     usable = usable_window(window)
     retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
@@ -1160,52 +1160,55 @@ def tile_line(
     def recent_reserve(candidate: UsageWindowView, read_at: float | None) -> TileLine | None:
         if read_at is None or reading.reason == "no_report":
             return None
-        expires = read_at + _RESERVE_GRACE_SECONDS
+        observed_at = candidate._reserve_read_at
+        expires = (read_at if observed_at is None else observed_at) + _RESERVE_GRACE_SECONDS
         if expires <= now:
             return None
         line = evaluate_reserve(
             candidate,
             replace(result, read_at=read_at),
-            released_flag=released,
             stale_reason=reading.reason or "stale_report",
         )
         if line.state in {"warn", "stop"}:
             return replace(line, clears_at=min(line.clears_at or expires, expires))
         return line
 
-    if usable and not is_stale:
+    fresh_reserve_window = usable and not is_stale
+    if fresh_reserve_window:
         assert window is not None
-        effective_line = evaluate_reserve(window, result, released_flag=released)
+        effective_line = evaluate_reserve(window, result)
     elif usable:
         assert window is not None
         effective_line = recent_reserve(window, reading.read_at)
     elif retained_usable is not None:
         effective_line = recent_reserve(*retained_usable)
 
-    if is_stale:
-        return effective_line if effective_line is not None else result
-
-    if effective_line is not None and effective_line.state == "stop":
+    if fresh_reserve_window and effective_line is not None and effective_line.state == "stop":
         return effective_line
 
-    live_balance = reading.balance_freshness == "fresh" and any(
+    fresh_balances = reading.balance_freshness == "fresh" and bool(reading.balances)
+    live_balance = fresh_balances and any(
         b.remaining > 0 and (b.expires_at is None or b.expires_at > now) for b in reading.balances
     )
+    balance_metered = reading.source_type == "metered" or not reading.windows
     full = [
         w
         for w in reading.windows
-        if not w.past_reset
+        if not is_stale
+        and not w.past_reset
         and (w.resets_at is None or w.resets_at > now)
         and w.remaining_pct is not None
         and w.remaining_pct <= 0
     ]
-    if not live_balance and (full or not reading.windows):
-        base = effective_line if usable and effective_line is not None else result
+    if not live_balance and (full or (fresh_balances and balance_metered)):
+        base = effective_line if fresh_reserve_window and effective_line is not None else result
         return replace(
             base,
             state="exhausted",
             clears_at=max((w.resets_at for w in full if w.resets_at is not None), default=None),
         )
+    if is_stale:
+        return effective_line if effective_line is not None else result
     if not usable:
         if effective_line is not None:
             return effective_line
@@ -1222,7 +1225,7 @@ def tile_line(
     assert effective_line is not None
     if effective_line.state == "warn":
         return effective_line
-    return replace(effective_line, state="ok", released=released)
+    return replace(effective_line, state="ok")
 
 
 @dataclass(frozen=True)
@@ -1378,6 +1381,17 @@ def candidate_lines(settings, link, request, readings, floor_off, now):
     return tuple(
         (cap, tile_line(cap, readings.get(pool), floor_off.get(pool), now)) for cap in limits
     )
+
+
+def unknown_quota_warning(
+    settings, link, request, readings, floor_off, now, pool
+) -> tuple[str, ...]:
+    if any(
+        cap.reserve is not None and line.state == "unknown"
+        for cap, line in candidate_lines(settings, link, request, readings, floor_off, now)
+    ):
+        return (f"{pool}: quota unknown",)
+    return ()
 
 
 def _legacy_max_running(
@@ -2240,11 +2254,7 @@ def plan_choice(
         else:
             state = reading.state if reading is not None else None
         warnings += (f"{pool} may not last until its reset",) if state == "low" else ()
-        if any(
-            cap.reserve is not None and line.state == "unknown"
-            for cap, line in candidate_lines(settings, link, request, readings, floor_off, now)
-        ):
-            warnings += (f"{pool}: quota unknown",)
+        warnings += unknown_quota_warning(settings, link, request, readings, floor_off, now, pool)
         key = picked[1][1:]
         slot = winner_slots[key]
         row = tiers[key[2]][key[3]]

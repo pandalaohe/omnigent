@@ -1711,6 +1711,106 @@ def test_native_codex_weekly_window_maps_to_board_reserve_window_id(
     assert line["read_at"] == NOW + 60
 
 
+def test_fresh_account_exhaustion_wins_over_newer_stale_native_window(service):
+    from omnigent.server.session_choice import TileLimits, tile_line
+
+    context = QuotaContext(OWNER, HOST)
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            fresh_until=NOW + 1800,
+            windows=[{"id": "5h", "percent_used": 100, "resets_at": NOW + 10800}],
+        ),
+        now=NOW,
+    )
+    service.note_reading(
+        OWNER,
+        HOST,
+        "codex",
+        {
+            "captured_at": NOW + 60,
+            "fresh_until": NOW + 120,
+            "windows": [
+                {
+                    "label": "7d",
+                    "used_percent": 98,
+                    "duration_mins": 10080,
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        },
+        now=NOW + 60,
+    )
+    limits = TileLimits.model_validate(
+        {"reserve": {"mode": "total", "window": "7d", "stopPct": 4}}
+    )
+    for now in (NOW + 121, NOW + 960):
+        reading = service.pool_readings(context, now=now)["codex-pro"]
+        assert tile_line(limits, reading, None, now).state == "exhausted"
+
+
+@pytest.mark.parametrize("source", ["v1", "v2", "native"])
+def test_reserve_grace_caps_future_observations_at_receipt(db_uri, source):
+    from omnigent.server.session_choice import TileLimits, tile_line
+
+    service = service_with_store(db_uri)
+    pool = "codex-pro"
+    report = usage_report(
+        account_product="codex",
+        observed_at=NOW + 300,
+        fresh_until=NOW + 360,
+        windows=[{"id": "7d", "percent_used": 98, "resets_at": NOW + 86400}],
+    )
+    if source == "native":
+        pool = "codex"
+        native = {
+            "captured_at": report.observed_at,
+            "fresh_until": report.fresh_until,
+            "windows": [
+                {
+                    "label": "7d",
+                    "used_percent": 98,
+                    "duration_mins": 10080,
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        }
+        service.note_reading(OWNER, HOST, "codex", native, now=NOW)
+        service.note_reading(OWNER, HOST, "codex", native, now=NOW + 100)
+    else:
+        if source == "v2":
+            report = UsageReportV2.model_validate({**report.stored(), "schema_version": 2})
+        service.report_account(OWNER, pool, report, now=NOW)
+        service.report_account(OWNER, pool, report, now=NOW + 100)
+
+    context = QuotaContext(OWNER, HOST)
+    limits = TileLimits.model_validate({"reserve": {"mode": "total", "window": "7d", "pct": 4}})
+    reading = service.pool_readings(context, now=NOW + 899)[pool]
+    before_cutoff = tile_line(limits, reading, None, NOW + 899)
+    assert (before_cutoff.state, before_cutoff.clears_at) == ("warn", NOW + 900)
+    assert tile_line(limits, reading, None, NOW + 900).state == "unknown"
+
+    refresh_at = NOW + 600
+    if source == "native":
+        service.note_reading(OWNER, HOST, "codex", snapshot(refresh_at, used=10), now=refresh_at)
+    else:
+        partial = usage_report(
+            account_product="codex",
+            observed_at=refresh_at,
+            windows=[{"id": "5h", "percent_used": 10, "resets_at": NOW + 10800}],
+        )
+        if source == "v2":
+            partial = UsageReportV2.model_validate({**partial.stored(), "schema_version": 2})
+        service.report_account(OWNER, pool, partial, now=refresh_at)
+    service.flush(force=True)
+    reading = service_with_store(db_uri).pool_readings(context, now=NOW + 899)[pool]
+    before_cutoff = tile_line(limits, reading, None, NOW + 899)
+    assert (before_cutoff.state, before_cutoff.clears_at) == ("warn", NOW + 900)
+    assert tile_line(limits, reading, None, NOW + 900).state == "unknown"
+
+
 def test_empty_and_null_reports_retain_last_known_windows_until_reset(db_uri):
     from omnigent.server.session_choice import parse_session_choice
 

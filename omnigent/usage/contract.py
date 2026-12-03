@@ -365,6 +365,7 @@ class UsageWindowView(BaseModel):
     unit: str | None = None
     note: str | None = None
     past_reset: bool = False
+    _reserve_read_at: float | None = PrivateAttr(default=None)
 
 
 class UsageHostView(BaseModel):

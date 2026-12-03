@@ -135,6 +135,13 @@ def _fresh(snapshot: dict[str, Any], now: float) -> bool:
 _MAX_RETAINED_WINDOWS = 16
 
 
+def _reserve_read_at(previous: dict[str, Any], observed: float, now: float) -> float:
+    # Replaying a capture must not move its original receipt time forward.
+    if previous.get("read_at") == observed:
+        now = min(now, previous.get("reserve_read_at") or observed)
+    return min(observed, now)
+
+
 def _bound_last_windows(retained: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Keep durable retained reserve history bounded well below the snapshot decode limit."""
     if len(retained) <= _MAX_RETAINED_WINDOWS:
@@ -162,6 +169,7 @@ def _record_last_windows(
         if reset is not None and float(reset) <= now:
             continue
         retained[wid] = deepcopy(entry)
+    reserve_read_at = _reserve_read_at(record, observed, now)
     for window in windows:
         if window.percent_used is None and (
             window.used_value is None or window.limit_value is None or window.limit_value <= 0
@@ -174,6 +182,7 @@ def _record_last_windows(
             retained[window.id] = {
                 "window": window.model_dump(mode="json", exclude_none=True),
                 "read_at": observed,
+                "reserve_read_at": _reserve_read_at(previous or {}, observed, reserve_read_at),
             }
     if retained:
         record["last_windows"] = _bound_last_windows(retained)
@@ -252,7 +261,7 @@ def _translated_native_last_windows(
 ) -> dict[str, dict[str, Any]]:
     """Project a native record's retained (or pre-upgrade snapshot) windows into board IDs."""
     source_map = native_record.get("last_windows")
-    entries: list[tuple[UsageWindow, float]] = []
+    entries: list[tuple[UsageWindow, float, float | None]] = []
     if isinstance(source_map, dict) and source_map:
         for entry in source_map.values():
             if not isinstance(entry, dict):
@@ -265,7 +274,7 @@ def _translated_native_last_windows(
                 parsed = UsageWindow.model_validate(raw_window)
             except ValidationError:
                 continue
-            entries.append((parsed, float(entry_read_at)))
+            entries.append((parsed, float(entry_read_at), entry.get("reserve_read_at")))
     else:
         read_at = native_record.get("read_at")
         snapshot = native_record.get("snapshot")
@@ -274,17 +283,21 @@ def _translated_native_last_windows(
             and isinstance(read_at, (int, float))
             and not isinstance(read_at, bool)
         ):
-            entries = [(window, float(read_at)) for window in _native_windows(snapshot, product)]
+            entries = [
+                (window, float(read_at), native_record.get("reserve_read_at"))
+                for window in _native_windows(snapshot, product)
+            ]
     if not entries:
         return {}
-    mapped_windows = _map_native_weekly_window([w for w, _ in entries], product, target_id)
+    mapped_windows = _map_native_weekly_window([w for w, _, _ in entries], product, target_id)
     translated: dict[str, dict[str, Any]] = {}
-    for mapped, (_, entry_read_at) in zip(mapped_windows, entries, strict=True):
+    for mapped, (_, entry_read_at, reserve_read_at) in zip(mapped_windows, entries, strict=True):
         prev = translated.get(mapped.id)
         if prev is None or entry_read_at >= float(prev.get("read_at") or 0):
             translated[mapped.id] = {
                 "window": mapped.model_dump(mode="json", exclude_none=True),
                 "read_at": entry_read_at,
+                "reserve_read_at": reserve_read_at,
             }
     return translated
 
@@ -675,6 +688,7 @@ class AgentQuotaService:
                     "host_id": host_id,
                     "project_snapshot": project,
                     "read_at": captured,
+                    "reserve_read_at": _reserve_read_at(previous or {}, captured, now),
                     "last_attempt_at": captured,
                     "last_attempt_status": "available",
                     "fresh_until": snapshot.get("fresh_until"),
@@ -1075,6 +1089,7 @@ class AgentQuotaService:
                             section.get("read_at"),
                             now,
                         )
+                        section["reserve_read_at"] = _reserve_read_at(record, observed, now)
                     stored[name] = data[name]
                     section.update(read_at=observed, fresh_until=report.fresh_until)
             else:
@@ -1282,6 +1297,7 @@ class AgentQuotaService:
                         now,
                     )
                     record["report"] = report.stored()
+                    record["reserve_read_at"] = _reserve_read_at(record, observed, now)
                     record["read_at"] = observed
                     record["fresh_until"] = report.fresh_until
                     _clear_source_rejection(record, report, now)
@@ -3344,7 +3360,9 @@ class AgentQuotaService:
         *,
         account_id: str | None = None,
     ) -> UsageAccountView:
-        newest = max(records, key=lambda item: item[2].get("read_at") or 0, default=None)
+        newest = max(
+            records, key=lambda item: self._window_source_priority(item[2], now), default=None
+        )
         record = (
             newest[2]
             if newest is not None
@@ -3397,14 +3415,17 @@ class AgentQuotaService:
         raw = record.get("report")
         report = parse_usage_report(raw) if raw is not None else None
         latest_native = max(
-            native_records, key=lambda item: item[2].get("read_at") or 0, default=None
+            native_records,
+            key=lambda item: self._window_source_priority(item[2], now),
+            default=None,
         )
         base_record = record
         target_weekly = _board_weekly_id(report)
         product_name = str(record["product"]) if record.get("product") is not None else ""
         if report is not None and (
             latest_native is None
-            or (record.get("read_at") or 0) >= (latest_native[2].get("read_at") or 0)
+            or self._window_source_priority(record, now)
+            >= self._window_source_priority(latest_native[2], now)
         ):
             windows = report.windows
         elif latest_native is not None:
@@ -3427,6 +3448,7 @@ class AgentQuotaService:
                         w.id: {
                             "window": w.model_dump(mode="json", exclude_none=True),
                             "read_at": float(rec_read_at),
+                            "reserve_read_at": record.get("reserve_read_at"),
                         }
                         for w in report.windows
                     }
@@ -3518,6 +3540,8 @@ class AgentQuotaService:
             else record.get("pinned_window")
         )
         window_views, quota = self._window_views(windows, fresh, now, tiers, deciding)
+        for window in window_views:
+            window._reserve_read_at = record.get("reserve_read_at")
         status = record.get("last_attempt_status")
         reason = None
         state = quota.state if fresh else "unknown"
@@ -3596,10 +3620,14 @@ class AgentQuotaService:
                     continue
                 views, _ = self._window_views([parsed], False, now, tiers, None)
                 if views and not views[0].past_reset and views[0].remaining_pct is not None:
+                    views[0]._reserve_read_at = entry.get("reserve_read_at")
                     retained[wid] = (views[0], float(entry_read_at))
             if retained:
                 view._retained_windows = retained
         return view
+
+    def _window_source_priority(self, record: dict[str, Any], now: float) -> tuple[bool, float]:
+        return self._freshness(record, now) == "fresh", float(record.get("read_at") or 0)
 
     @staticmethod
     def _freshness(record: dict[str, Any], now: float) -> Literal["fresh", "old", "none"]:
@@ -3776,7 +3804,14 @@ class AgentQuotaService:
                     self._accounts[key] = self._merge_hydrated_record(
                         self._accounts.get(key),
                         record,
-                        ("report", "read_at", "fresh_until", "pinned_window", "reset_marks"),
+                        (
+                            "report",
+                            "read_at",
+                            "reserve_read_at",
+                            "fresh_until",
+                            "pinned_window",
+                            "reset_marks",
+                        ),
                     )
                     continue
                 if not storage_key.startswith("usage.agent."):
@@ -3789,7 +3824,14 @@ class AgentQuotaService:
                 self._display[key] = self._merge_hydrated_record(
                     self._display.get(key),
                     record,
-                    ("snapshot", "read_at", "fresh_until", "pinned_window", "reset_marks"),
+                    (
+                        "snapshot",
+                        "read_at",
+                        "reserve_read_at",
+                        "fresh_until",
+                        "pinned_window",
+                        "reset_marks",
+                    ),
                 )
                 if dirty_key in self._dirty:
                     self._dirty[dirty_key] = self._display[key]

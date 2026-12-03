@@ -2375,6 +2375,44 @@ def test_exhaustion_counts_balance_sections(windows, freshness, amount, expires,
     assert tile_line(TileLimits(), quota, FloorOff(until="manual"), NOW).state == state
 
 
+@pytest.mark.parametrize(
+    ("source_type", "amount", "balance_freshness", "expected"),
+    [
+        ("metered", 0, "fresh", "exhausted"),
+        ("metered", 3, "fresh", "unknown"),
+        ("metered", 0, "old", "unknown"),
+        ("subscription", 0, "fresh", "unknown"),
+    ],
+)
+def test_balance_metered_quota_counts_fresh_credits_with_stale_windows(
+    source_type, amount, balance_freshness, expected
+):
+    from omnigent.server.session_choice import TileLimits, tile_line
+    from omnigent.usage.contract import UsageBalance
+
+    quota = reading(used=98, freshness="old").model_copy(
+        update={
+            "source_type": source_type,
+            "read_at": NOW - 900,
+            "balances": [UsageBalance(id="credit", remaining=amount, unit="USD")],
+            "balance_freshness": balance_freshness,
+        }
+    )
+    assert tile_line(TileLimits(), quota, None, NOW).state == expected
+
+
+@pytest.mark.parametrize("until", ["manual", "reset"])
+def test_unknown_reserve_keeps_active_floor_release(until):
+    from omnigent.server.session_choice import TileLimits, tile_line
+
+    limits = TileLimits.model_validate({"reserve": {"mode": "total", "window": "7d", "pct": 4}})
+    quota = reading(used=98, freshness="old").model_copy(update={"read_at": NOW - 900})
+    floor = FloorOff(until=until, windows={"7d": (NOW + 3600, 98)})
+    for evidence in (quota, None):
+        line = tile_line(limits, evidence, floor, NOW)
+        assert (line.state, line.released) == ("unknown", True)
+
+
 def test_stop_ignores_warning_exemption_and_is_holdable():
     settings = table(
         (1,),
