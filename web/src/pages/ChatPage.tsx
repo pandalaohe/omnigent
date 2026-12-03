@@ -5247,9 +5247,9 @@ function ComposerImpl(
           ? base.parts.some((part) => part.type === "attachment")
           : (base.sendFiles?.length ?? 0) > 0,
       );
-    const willQueue =
+    const deferViewingMarker =
       queue ||
-      (unreachable && sendReconnectsArca) ||
+      unreachable ||
       shouldQueueSend(
         chat.conversationId,
         chat.status,
@@ -5261,7 +5261,7 @@ function ComposerImpl(
       );
     const viewingDismissed = conversationId ? claimViewingDismissal(conversationId) : false;
     const immediate =
-      !willQueue && viewingEligible && !viewingDismissed && viewing.activeTarget
+      !deferViewingMarker && viewingEligible && !viewingDismissed && viewing.activeTarget
         ? applyViewingMarkerToOutgoing(base, viewing.activeTarget, { tagsSessions }).outgoing
         : base;
     beginPendingViewingSubmission({
