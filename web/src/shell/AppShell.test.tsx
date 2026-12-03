@@ -8446,40 +8446,51 @@ describe("Closing file tabs keeps the right panel open and restores the prior vi
     );
   });
 
-  it("falls back to the file tree when the last file tab was opened straight into a collapsed panel", () => {
-    writeSessionWorkspaceState("conv_close_collapsed", {
-      open: false,
-      rightRailTab: "subagents",
-    });
-    setupDesktopFilesSession("conv_close_collapsed");
-    renderShell("/c/conv_close_collapsed");
+  it.each([true, false])(
+    "falls back to the file tree when the last file tab was opened into a collapsed panel (pinned: %s)",
+    (pinned) => {
+      if (!pinned) writePinnedWorkspaceTabs([]);
+      writeSessionWorkspaceState("conv_close_collapsed", {
+        open: false,
+        rightRailTab: "subagents",
+      });
+      setupDesktopFilesSession("conv_close_collapsed");
+      renderShell("/c/conv_close_collapsed");
 
-    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
-    // Two opens in one React batch must keep the collapsed-panel fallback rather than
-    // capturing the stale hidden Agents tab on the second open.
-    act(() => {
-      emitArtifactOpenRequest(
-        { type: "artifact_open_request", path: "README.md", base: "workspace" },
-        "conv_close_collapsed",
-      );
-      emitArtifactOpenRequest(
-        { type: "artifact_open_request", path: "AGENTS.md", base: "workspace" },
-        "conv_close_collapsed",
-      );
-    });
-    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
-    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+      expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+      // Two opens in one React batch must keep the collapsed-panel fallback rather than
+      // capturing the stale hidden Agents tab on the second open.
+      act(() => {
+        emitArtifactOpenRequest(
+          { type: "artifact_open_request", path: "README.md", base: "workspace" },
+          "conv_close_collapsed",
+        );
+        emitArtifactOpenRequest(
+          { type: "artifact_open_request", path: "AGENTS.md", base: "workspace" },
+          "conv_close_collapsed",
+        );
+      });
+      expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
 
-    fireEvent.click(screen.getByRole("button", { name: "Close AGENTS.md" }));
-    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+      fireEvent.click(screen.getByRole("button", { name: "Close AGENTS.md" }));
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
 
-    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+      fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
 
-    expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
-    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
-    expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "false");
-    expect(screen.getByRole("tab", { name: /^Files$/i })).toHaveAttribute("aria-selected", "true");
-  });
+      expect(screen.getByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "false");
+      if (pinned) {
+        expect(screen.getByRole("tab", { name: /^Files$/i })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+      } else {
+        expect(screen.queryByRole("button", { name: "Close Files" })).toBeNull();
+      }
+    },
+  );
 
   it("restores a session's open prior view when closing a ?file= link opened on navigation", () => {
     writeSessionWorkspaceState("conv_link_prev", {

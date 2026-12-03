@@ -491,6 +491,14 @@ function AppShellImpl() {
     conversationId: string | undefined;
     tab: RightRailTab;
   } | null>(null);
+  const restoreFixedRailPage = useCallback(
+    (tab: RightRailTab) => {
+      // A restored page stays available without becoming a closable strip tab.
+      restoredFixedPageRef.current = { conversationId, tab };
+      setRightRailTab(tab);
+    },
+    [conversationId],
+  );
   const selectRightRailTab = useCallback((next: RightRailTab | null) => {
     restoredFixedPageRef.current = null;
     // The tabs sidebar shows a page in its tab; the classic selection stays as it was saved.
@@ -1293,8 +1301,9 @@ function AppShellImpl() {
       if (before.tab !== null) setRightRailTab(before.tab);
       return;
     }
-    setRightRailTab(before?.tab ?? "files");
-  }, [conversationId]);
+    if (before?.tab) setRightRailTab(before.tab);
+    else restoreFixedRailPage(showFilesPanel ? "files" : "subagents");
+  }, [conversationId, restoreFixedRailPage, showFilesPanel]);
   useEffect(() => {
     if (selectedFilePath === null) {
       viewBeforeFileRef.current = { conversationId, desktop: null, mobile: null };
@@ -2714,10 +2723,7 @@ function AppShellImpl() {
   const handleRightRailTabChange = useCallback(
     (next: RightRailTab | null, opts?: { explicit?: boolean; fixed?: boolean }) => {
       if (opts?.fixed && next !== null) {
-        // The fallback page belongs to the rail even when it isn't pinned.
-        // Don't turn it back into the closable tab the user just removed.
-        restoredFixedPageRef.current = { conversationId, tab: next };
-        setRightRailTab(next);
+        restoreFixedRailPage(next);
       } else {
         selectRightRailTab(next);
       }
@@ -2739,7 +2745,13 @@ function AppShellImpl() {
         setSelectedTerminalKey(null);
       }
     },
-    [conversationId, selectedFilePath, selectedTerminalKey, clearFileViewerUrl, selectRightRailTab],
+    [
+      restoreFixedRailPage,
+      selectedFilePath,
+      selectedTerminalKey,
+      clearFileViewerUrl,
+      selectRightRailTab,
+    ],
   );
   const closeWorkspacePanel = useCallback(
     (tab: DefaultWorkspaceTab) => {
