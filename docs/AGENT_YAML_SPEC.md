@@ -445,7 +445,7 @@ derived from the agent name.
 
 Set an entry's optional `init_timeout_s` to allow slow cold starts, for example
 `{name: Slow Agent, command: slow-agent acp, init_timeout_s: 120}`. It must be a
-positive finite number of seconds (default: `30`). The deadline applies separately
+positive finite number of seconds (default: `180`). The deadline applies separately
 to `initialize`, `authenticate`, and each `session/new` request, including an
 authentication retry. It does not change prompt-turn timeouts.
 

@@ -2151,6 +2151,7 @@ def _build_acp_spawn_env(
         validate_acp_model,
     )
     from omnigent.onboarding.acp_auth import (
+        DEFAULT_ACP_INIT_TIMEOUT_S,
         AcpAgentEntry,
         acp_agents,
         parse_env_passthrough,
@@ -2199,7 +2200,9 @@ def _build_acp_spawn_env(
             omnigent_mcp=omnigent_mcp,
             inject_system_prompt=inject_system_prompt,
             env_passthrough=parse_env_passthrough(embedded.get("env_passthrough")),
-            init_timeout_s=parse_init_timeout_s(embedded.get("init_timeout_s", 30.0)),
+            init_timeout_s=parse_init_timeout_s(
+                embedded.get("init_timeout_s", DEFAULT_ACP_INIT_TIMEOUT_S)
+            ),
             permission_concepts=parse_permission_concepts(embedded.get("permission_concepts")),
         )
     else:
