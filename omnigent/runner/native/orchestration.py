@@ -8897,6 +8897,13 @@ async def _auto_create_antigravity_terminal(
     )
     model_warning = await launch.check_subscription_model()
     env_overrides.update(launch.env)
+    # agy mints and rotates its own conversation id, so a shell that had to name
+    # itself from agy's id would lose the session at the first ``/clear``. The
+    # Omnigent conversation id is the stable name; agy's env reaches every shell
+    # it spawns. Stamped after the vendor env so nothing there can shadow it.
+    from omnigent.runner.identity import OMNIGENT_SESSION_ID_ENV_VAR
+
+    env_overrides[OMNIGENT_SESSION_ID_ENV_VAR] = session_id
     from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
 
     cmd_argv, shim_env = windows_launch_spec(launch.argv[0])

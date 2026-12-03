@@ -5608,6 +5608,117 @@ def register_core_routes(
             )
         return snapshot
 
+    # Imported here: ``routes_peer`` imports this module's router surface at call
+    # time, so a module-level import would close the cycle.
+    from omnigent.server.routes.sessions.routes_peer import resolve_succeeded_by
+
+    @router.get(
+        "/sessions/by-harness-session/{harness_session_id}",
+        response_model=None,
+    )
+    async def find_session_by_harness_session(
+        request: Request,
+        response: Response,
+        harness_session_id: str,
+        id: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        """
+        Resolve a harness's own conversation id to the Omnigent session.
+
+        An agent CLI records the id ITS vendor conversation carries (Claude's
+        session uuid, a codex thread, an ACP ``sessionId``, agy's cascade) so a
+        later resume can find it again. A caller holding only such an id — an
+        old one, recorded before a ``/clear`` — needs the Omnigent session it
+        belonged to; this is that read-only join. The caller's own access level
+        on the matched session decides whether it is named at all.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param response: The FastAPI response (for cache headers).
+        :param harness_session_id: A harness-native session/conversation id.
+        :returns: ``{"data": [...], "has_more": false}`` — the same envelope as
+            the list routes; empty when nothing records the id.
+        """
+        response.headers["Cache-Control"] = "no-store"
+        user_id = _get_user_id(request, auth_provider)
+        if user_id is None and permission_store is not None:
+            # Same demand the sibling session reads make: with auth configured
+            # there is no anonymous read, and an empty page would invite a
+            # caller to read a 200 as "no such session" for a real one.
+            raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
+        # A path segment cannot carry every harness id (one may contain "/"), so
+        # ``?id=`` takes the id verbatim and wins. The path form stays for the
+        # common case and for callers written before this parameter existed.
+        wanted = id if id is not None else harness_session_id
+        # Every row that carries the id, from both places it can live. The
+        # per-source helpers each collapse or drop a collision, which is right for
+        # their own callers and wrong here: a lookup must see the collision.
+        external_matches = await asyncio.to_thread(
+            conversation_store.find_conversations_by_external_session_ids,
+            {wanted},
+        )
+        acp_matches = await asyncio.to_thread(
+            conversation_store.find_acp_session_id_candidates,
+            wanted,
+        )
+        candidates = {conv.id for conv in external_matches} | acp_matches
+        if len(candidates) != 1:
+            # No row recorded it, or more than one did. Both answer empty: a
+            # guess here would name the wrong session with no way to notice.
+            return {"data": [], "has_more": False}
+        conv = await asyncio.to_thread(conversation_store.get_conversation, next(iter(candidates)))
+        if conv is None:
+            return {"data": [], "has_more": False}
+        if permission_store is not None:
+            allowed = await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                conv.id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+                conv,
+            )
+            if not allowed:
+                # Same answer as an id nobody recorded: the lookup never
+                # confirms that somebody else's session exists.
+                return {"data": [], "has_more": False}
+        successor = await asyncio.to_thread(resolve_succeeded_by, conversation_store, conv.id)
+        if successor != conv.id and permission_store is not None:
+            # The successor is a different session: naming it needs its own
+            # access answer, or the lookup becomes a way to discover sessions.
+            successor_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, successor
+            )
+            if successor_conv is None or not await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                successor,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+                successor_conv,
+            ):
+                successor = conv.id
+        return {
+            "data": [
+                {
+                    "id": conv.id,
+                    "parent_session_id": conv.parent_conversation_id,
+                    "root_session_id": conv.root_conversation_id,
+                    "title": conv.title,
+                    "harness": await asyncio.to_thread(
+                        _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                    ),
+                    # The FINAL successor, not one hop: an id can hand over more
+                    # than once (agy /clear, then again). ``resolve_succeeded_by``
+                    # is the store's own walk, cycle-safe, so the caller never has
+                    # to follow the chain. Absent when it is not the caller's to see.
+                    "succeeded_by": successor if successor != conv.id else None,
+                }
+            ],
+            "has_more": False,
+        }
+
     @router.get(
         "/sessions/{session_id}/labels",
         response_model=SessionLabelsResponse,

@@ -1198,6 +1198,12 @@ async def _launch_and_record(
     if model_warning is not None:
         click.echo(f"Warning: {model_warning}", err=True)
     env_overrides.update(launch.env)
+    # agy mints and rotates its own conversation id, so the stable name for one of
+    # its shells is the Omnigent conversation id. After the vendor env, so nothing
+    # in it can shadow the session name (the runner-owned launch does the same).
+    from omnigent.runner.identity import OMNIGENT_SESSION_ID_ENV_VAR
+
+    env_overrides[OMNIGENT_SESSION_ID_ENV_VAR] = session_id
     await asyncio.to_thread(
         ensure_agy_feedback_survey_disabled,
         agy_home_dir(bridge_dir),

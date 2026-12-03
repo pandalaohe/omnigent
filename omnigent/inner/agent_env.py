@@ -30,6 +30,7 @@ from omnigent._platform import CLI_FALLBACK_DIRS_ENV_VAR, WINDOWS_ENV_PASSTHROUG
 from omnigent.databricks_ai_gateway import CI_CONTEXT_ENV, ci_request_tags
 from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
+    OMNIGENT_SESSION_ID_ENV_VAR,
     RUNNER_AUTH_SECRET_ENV_VARS,
     RUNNER_SESSION_ENV_NAMES_ENV_VAR,
 )
@@ -90,6 +91,10 @@ BASE_ALLOW_EXACT: frozenset[str] = frozenset(
         "GITLAB_HOST",
         "GLAB_HOST",
         OMNIGENT_SESSION_ENV_VAR,
+        # The Omnigent conversation id. Not a credential: it names the session
+        # whose shells these are, which is what keeps an agent's own tooling
+        # keyed to the session rather than to a vendor id the harness rotates.
+        OMNIGENT_SESSION_ID_ENV_VAR,
         # Windows system / profile constants (SYSTEMROOT is mandatory for
         # Winsock init, USERPROFILE for Path.home(), etc.); no-ops on POSIX
         # because these names don't exist there. See omnigent._platform.

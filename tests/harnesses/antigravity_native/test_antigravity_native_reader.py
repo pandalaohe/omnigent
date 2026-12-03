@@ -5043,19 +5043,25 @@ async def test_rotate_session_for_cascade_mirrors_claude_sequence(
             f"/v1/sessions/{_SESSION_ID}/resources/terminals/terminal_antigravity_main/transfer",
         ),
         ("POST", f"/v1/sessions/{_SESSION_ID}/succession"),
+        # The cascade now running was never adopted, so it is recorded here or
+        # nowhere: the successor is a new session with no external_session_id.
+        ("PATCH", "/v1/sessions/conv_new"),
     ]
     assert not [p for _, p, _ in calls if p.endswith("/events")]
-    # No external_session_id PATCH is made anywhere (the loop-bug source): every
-    # PATCH body is a runner_id bind/release, never an external_session_id write.
-    assert all("external_session_id" not in body for (_m, _p, body) in calls), (
-        f"rotation must not PATCH external_session_id (claude parity); calls={calls!r}"
-    )
+    # The OLD session is never re-pointed: an external_session_id write on it is
+    # the loop bug this rotation avoided, and it is set-once besides. The only
+    # write is the successor's own first binding.
+    assert [(m, p) for (m, p, b) in calls if "external_session_id" in b] == [
+        ("PATCH", "/v1/sessions/conv_new")
+    ], f"rotation must not re-point the old session; calls={calls!r}"
     assert calls[1][2] == {}  # server owns configuration and permission carry
     # The runner_id bind carried the old runner; the new session is owned by it.
     assert calls[2][2] == {"runner_id": "runner_abc"}
     # The terminal transfer targeted the new session (the SAME agy moves over).
     assert calls[3][2] == {"target_session_id": "conv_new"}
     assert calls[4][2] == {"target_session_id": "conv_new", "allow_empty": True}
+    # The new session gets the moved-to cascade, on its first and only binding.
+    assert calls[5][2] == {"external_session_id": new_cascade}
     # Bridge state was rewritten to the new session + new cascade (the reader
     # rebinds to the new cascade on the SAME agy via this shared bridge_dir).
     state = read_bridge_state(bridge_dir)
@@ -5377,6 +5383,8 @@ async def test_reader_resumes_tui_succession_before_rebinding(
     bridge_dir = _bridge_dir(tmp_path)
     attempts: list[dict[str, object]] = []
 
+    recorded: list[dict[str, object]] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             return httpx.Response(200, json={"runner_id": "runner_abc"})
@@ -5387,6 +5395,9 @@ async def test_reader_resumes_tui_succession_before_rebinding(
             if len(attempts) == 1:
                 raise httpx.ConnectError("request never reached the server")
             return httpx.Response(200, json={"status": "done"})
+        if request.method == "PATCH" and request.url.path.endswith("/conv_new"):
+            recorded.append(json.loads(request.content))
+            return httpx.Response(200, json={})
         return httpx.Response(200, json={})
 
     transport = httpx.MockTransport(handler)
@@ -5416,6 +5427,9 @@ async def test_reader_resumes_tui_succession_before_rebinding(
     assert attempts == [{"target_session_id": "conv_new", "allow_empty": True}] * 2
     assert sessions == [_SESSION_ID, "conv_new"]
     assert json.loads((bridge_dir / "clear-request.json").read_text())["done"] is True
+    # The successor is a NEW session, so nothing else records the cascade it now
+    # runs: without this the moved-to conversation cannot be looked up at all.
+    assert {"external_session_id": "new-root"} in recorded
 
 
 @pytest.mark.asyncio

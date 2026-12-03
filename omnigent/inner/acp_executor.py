@@ -133,6 +133,7 @@ from omnigent.onboarding.acp_auth import (
     classify_permission_options,
 )
 from omnigent.process_logging import current_process_log_path, display_log_path
+from omnigent.runner.identity import OMNIGENT_SESSION_ID_ENV_VAR
 from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
 from omnigent.startup_evidence import claim_startup_boundary, opening_settled
@@ -2699,6 +2700,12 @@ class AcpExecutor(Executor):
 
         self._session_id: str | None = None
         self._last_session_id: str | None = None
+        # The Omnigent conversation this executor serves, captured from the
+        # turn's config. Unlike ``_session_id`` (the vendor CLI's own ACP
+        # thread, rotated by an in-place ``/clear``), this is minted by
+        # Omnigent and stamped into every spawn so the vendor CLI's shells can
+        # name their session (see runner.identity.OMNIGENT_SESSION_ID_ENV_VAR).
+        self._omnigent_session_id: str | None = None
         self._session_context_established: bool = False
         self._initialized: bool = False
         self._initialization_deadline: float | None = None
@@ -3529,6 +3536,21 @@ class AcpExecutor(Executor):
             with contextlib.suppress(OSError):
                 shutil.rmtree(agy_temp_dir, ignore_errors=True)
 
+    def _capture_omnigent_session_id(self, config: ExecutorConfig | None) -> None:
+        """Remember the Omnigent conversation this executor serves.
+
+        Read on every turn before the subprocess may be started, so a spawn
+        always stamps the current session even when the executor outlives a
+        successor handover. A turn carrying no usable id clears the value rather
+        than reusing the previous turn's: an unidentified turn must spawn with
+        no session name at all, never another session's.
+
+        :param config: This turn's executor config, or ``None``.
+        """
+        extra = getattr(config, "extra", None)
+        raw = extra.get("conversation_id") if isinstance(extra, dict) else None
+        self._omnigent_session_id = raw.strip() if isinstance(raw, str) and raw.strip() else None
+
     def _build_spawn_env(self) -> dict[str, str]:
         """The env handed to the generic ACP subprocess.
 
@@ -3543,6 +3565,10 @@ class AcpExecutor(Executor):
         rather than a hand-copied prefix list. The canary constructs a bare
         executor carrying only what the builder reads, so the agent config is
         read defensively rather than assumed present.
+
+        ``OMNIGENT_SESSION_ID`` is stamped here rather than forwarded: it names
+        THIS session, so it comes from what the executor was told, never from
+        whatever the runner's own environment happened to hold.
         """
         config = getattr(self, "_config", None)
         deny_exact = tuple(getattr(config, "env_unset", ()))
@@ -3555,6 +3581,16 @@ class AcpExecutor(Executor):
             ),
             deny_exact=deny_exact,
         )
+        # This session's id is stamped, never inherited: the variable is on the
+        # allowlist so the stamped value survives the scrub, which also means a
+        # value already in the runner's environment would survive it too. Drop
+        # that first, then stamp only what this turn was told.
+        env.pop(OMNIGENT_SESSION_ID_ENV_VAR, None)
+        session_id = getattr(self, "_omnigent_session_id", None)
+        # The operator's own deny wins, case-insensitively as on Windows.
+        denied_names = {name.upper() for name in deny_exact}
+        if session_id and OMNIGENT_SESSION_ID_ENV_VAR.upper() not in denied_names:
+            env[OMNIGENT_SESSION_ID_ENV_VAR] = session_id
         if IS_WINDOWS:
             denied_upper = {name.upper() for name in deny_exact}
             # Enforce case-insensitive Windows denies on inherited keys too.
@@ -7865,6 +7901,9 @@ class AcpExecutor(Executor):
         # to back the MCP relay. Storing them when the relay is disabled would
         # let stale data accidentally reach the session/prompt path (#4917).
         self._omnigent_tools = (tools or []) if self._config.omnigent_mcp else []
+        # Before any spawn this turn may cause: the vendor CLI's shells are
+        # told which Omnigent session they belong to.
+        self._capture_omnigent_session_id(config)
         try:
             if self._proc is None or self._proc.returncode is not None or self._session_id is None:
                 await claim_startup_boundary("executor_prepare")
