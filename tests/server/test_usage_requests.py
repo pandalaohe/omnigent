@@ -10,6 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -17,9 +18,10 @@ import pytest
 from fastapi import FastAPI
 from starlette.requests import HTTPConnection
 
-from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, UnifiedAuthProvider
 from omnigent.server.routes.agent_quota import create_agent_quota_router
 from omnigent.server.server_config import UsageRequestSource, usage_request_source
+from omnigent.server.usage_evidence import UsageEvidenceService
 from omnigent.server.usage_requests import UsageRequestsError
 from omnigent.stores.usage_hours_store import _ACTIVITY_MAX_AGE_S, hours_of
 from omnigent.usage.contract import UsageReportV2
@@ -1420,7 +1422,6 @@ async def test_requests_intake_full_app_auth_and_api_key_scopes(
 @pytest.mark.asyncio
 async def test_requests_local_pool_expansion_and_header_mode(db_uri, service, monkeypatch) -> None:
     """Pool parent expands to usage children locally; header mode allows local push."""
-    from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.stores.usage_pool_store import UsagePoolStore
 
     monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
@@ -1480,3 +1481,170 @@ async def test_requests_local_pool_expansion_and_header_mode(db_uri, service, mo
         res = await client.get(f"/v1/me/usage/requests?hour={HOUR}&account=pool-parent")
         assert res.status_code == 200
         assert [row["id"] for row in res.json()["rows"]] == ["u-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("peer", "code"), [("192.0.2.20", 401), ("::1", 200)])
+async def test_credentialless_usage_push_requires_local_peer(service, peer, code) -> None:
+    provider = UnifiedAuthProvider(source="header", local_single_user=True)
+    app = _make_intake_app(service, auth_provider=provider)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=(peer, 8000)),
+        base_url="http://usage.example.test",
+    ) as client:
+        response = await client.post("/v1/me/usage/requests", json={"rows": []})
+    assert response.status_code == code
+
+
+@pytest.mark.asyncio
+async def test_requests_maximum_key_cursor_round_trip(service, monkeypatch) -> None:
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    account = "a" * 32
+    request_id = "𐐀" * 128
+    source = "𐐀" * 64
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_make_intake_app(service)), base_url="http://test"
+    ) as client:
+        push = await client.post(
+            "/v1/me/usage/requests",
+            json={
+                "rows": [
+                    _local_row(request_id, account=account, source=source),
+                    _local_row(
+                        "before", account=account, source=source, at="2026-11-05T12:00:00Z"
+                    ),
+                ]
+            },
+        )
+        assert push.json()["accepted"] == 2
+        path = "/v1/me/usage/requests"
+        params = {"hour": HOUR, "account": account, "limit": 1}
+        first = await client.get(path, params=params)
+        assert [row["id"] for row in first.json()["rows"]] == [request_id]
+        second = await client.get(path, params={**params, "cursor": first.json()["next_cursor"]})
+        assert second.status_code == 200
+        assert [row["id"] for row in second.json()["rows"]] == ["before"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["only-hour", "unbound-owned", "expired-proxy-cursor"])
+async def test_requests_transition_without_local_rows(service, monkeypatch, scenario) -> None:
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    service.report_account(
+        OWNER, "acct-alpha", UsageReportV2(schema_version=2, observed_at=NOW), now=NOW
+    )
+    gateway = _FakeGateway(_sample_rows(2))
+    try:
+        app = _make_intake_app(service, request_source=_bound_source(gateway.base_url))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            endpoint = "/v1/me/usage/requests"
+            if scenario == "only-hour":
+                push = await client.post(
+                    endpoint,
+                    json={
+                        "rows": [],
+                        "hours": [
+                            {
+                                "account": "acct-alpha",
+                                "hour": HOUR,
+                                "sections": {"relay": {"state": "partial"}},
+                            }
+                        ],
+                    },
+                )
+                assert push.status_code == 200
+                response = await client.get(
+                    endpoint, params={"hour": HOUR, "account": "acct-alpha"}
+                )
+                assert response.status_code == 200
+                body = response.json()
+                assert [row["id"] for row in body["rows"]] == ["req-00", "req-01"]
+                assert body["state"] == "partial"
+                assert body["sections"]["relay"]["state"] == "partial"
+                assert gateway.requests[0][1]["account"] == ["acct-alpha"]
+            elif scenario == "unbound-owned":
+                push = await client.post(
+                    endpoint, json={"rows": [_local_row("local", account="acct-new")]}
+                )
+                assert push.status_code == 200
+                response = await client.get(
+                    endpoint, params={"hour": HOUR - 3600, "account": "acct-new"}
+                )
+                assert response.status_code == 200
+                assert response.json()["rows"] == []
+                assert gateway.requests == []
+            else:
+                response = await client.get(endpoint, params={"hour": HOUR, "limit": 1})
+                cursor = response.json()["next_cursor"]
+                assert cursor
+                expired = await client.get(
+                    endpoint, params={"hour": HOUR - 120 * 86400, "cursor": cursor, "limit": 1}
+                )
+                assert expired.status_code == 200
+                assert expired.json()["state"] == "expired"
+                assert expired.json()["retained_from"] == HOUR - 90 * 86400
+                assert len(gateway.requests) == 1
+    finally:
+        gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_usage_push_rejects_an_oversize_integer_per_row(service, monkeypatch) -> None:
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    rows = [_local_row("valid"), _local_row("invalid", tokens={"input": 123456})]
+    body = json.dumps({"rows": rows}).replace("123456", "9" * 5000)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_make_intake_app(service)), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/me/usage/requests", content=body, headers={"Content-Type": "application/json"}
+        )
+    assert response.status_code == 200
+    assert response.json()["accepted"] == 1
+    assert response.json()["rejected"] == [{"index": 1, "code": "invalid_field:tokens"}]
+
+
+@pytest.mark.parametrize("kind", ["retention", "account"])
+@pytest.mark.parametrize("permanent", [False, True])
+def test_usage_cleanup_retries_only_failed_stores(service, kind, permanent) -> None:
+    calls = []
+
+    def clean_hours(*args, **kwargs):
+        calls.append("hours")
+        if permanent or calls.count("hours") == 1:
+            raise RuntimeError("hours failure")
+        return 0
+
+    def clean_requests(*args, **kwargs):
+        calls.append("requests")
+        if permanent:
+            raise RuntimeError("requests failure")
+        return 0 if kind == "retention" else True
+
+    if kind == "retention":
+        cleanup = UsageEvidenceService(
+            Mock(),
+            hours_store=SimpleNamespace(prune_hours=clean_hours),
+            requests_store=SimpleNamespace(prune_requests=clean_requests),
+        ).prune
+    else:
+        service.hours_store = SimpleNamespace(delete_account=clean_hours)
+        service.requests_store = SimpleNamespace(delete_account=clean_requests)
+
+        def cleanup():
+            return service.delete_account(OWNER, "acct-alpha")
+
+    if permanent:
+        with pytest.raises(ExceptionGroup) as error:
+            cleanup()
+        assert [str(exc) for exc in error.value.exceptions] == [
+            "hours failure",
+            "requests failure",
+        ]
+        assert calls == ["hours", "requests", "hours", "requests"]
+    else:
+        result = cleanup()
+        assert result is (True if kind == "account" else None)
+        assert calls == ["hours", "requests", "hours"]

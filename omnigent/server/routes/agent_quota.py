@@ -31,7 +31,13 @@ from omnigent.server.agent_quota import (
     UsageStorageUnavailableError,
     UsageWriterConflictError,
 )
-from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider, effective_admin
+from omnigent.server.auth import (
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+    bind_host_is_loopback,
+    effective_admin,
+)
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.server_config import UsageRequestSource, load_server_config
 from omnigent.server.usage_evidence import UsageEvidenceService
@@ -42,11 +48,13 @@ from omnigent.server.usage_requests import (
     UsageRequestsView,
     fetch_usage_requests,
     ingest_usage_requests,
+    parse_usage_json_integer,
 )
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.usage.contract import (
+    MAX_USAGE_REQUEST_CURSOR_LENGTH,
     UsageAnalysisHoursView,
     UsageAnalysisV2View,
     UsageAnalysisView,
@@ -709,6 +717,14 @@ def create_agent_quota_router(
     )
     async def ingest_requests(request: Request) -> Response:
         owner = requests_owner(request)
+        if owner == RESERVED_USER_LOCAL and (
+            request.client is None
+            or not bind_host_is_loopback(request.client.host)
+            or any(
+                name in request.headers for name in ("forwarded", "x-forwarded-for", "x-real-ip")
+            )
+        ):
+            raise HTTPException(401, "Authentication required for usage push")
         if requests_store is None:
             raise HTTPException(503, "Usage storage unavailable; retry later")
         media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -741,7 +757,7 @@ def create_agent_quota_router(
                     raise HTTPException(413, "Request body exceeds size limit")
                 if not decoder.eof or decoder.unused_data:
                     raise ValueError("Invalid gzip stream")
-            payload = json.loads(bytes(body))
+            payload = json.loads(bytes(body), parse_int=parse_usage_json_integer)
         except ClientDisconnect:
             _logger.warning("Request usage push disconnected after %d bytes", wire_bytes)
             raise HTTPException(499, "Usage upload disconnected") from None
@@ -778,7 +794,9 @@ def create_agent_quota_router(
         _model: AnalysisModels = None,
         _host: AnalysisHosts = None,
         _agent: AnalysisAgents = None,
-        _cursor: Annotated[str | None, Query(alias="cursor", max_length=512)] = None,
+        _cursor: Annotated[
+            str | None, Query(alias="cursor", max_length=MAX_USAGE_REQUEST_CURSOR_LENGTH)
+        ] = None,
         _limit: Annotated[int, Query(alias="limit", ge=1, le=50)] = 8,
     ) -> Response:
         owner = requests_owner(request)

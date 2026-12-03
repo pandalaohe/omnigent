@@ -30,6 +30,7 @@ from omnigent.stores.usage_requests_store import (
     parse_at_us,
 )
 from omnigent.usage.contract import (
+    MAX_USAGE_REQUEST_CURSOR_LENGTH,
     UsageRequestIngestResult,
     UsageRequestRejectedItem,
     UsageRequestRow,
@@ -63,6 +64,20 @@ _OPTIONAL_STRING_FIELDS = (
 
 def _has_control(value: str) -> bool:
     return any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+
+
+def _valid_cursor(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= MAX_USAGE_REQUEST_CURSOR_LENGTH
+        and re.fullmatch(r"[\x21-\x7e]+", value) is not None
+    )
+
+
+def parse_usage_json_integer(value: str) -> int | object:
+    # Larger tokens cannot fit an accepted integer or a finite binary64 value.
+    # Leave a nonnumeric value for the normal per-field validator.
+    return int(value) if len(value) <= 310 else object()
 
 
 @dataclass(frozen=True)
@@ -108,11 +123,7 @@ class UsageRequestsFilter:
             raise ValueError("limit must be an integer from 1 to 50")
 
         cursor = one("cursor")
-        if cursor is not None and (
-            not cursor
-            or len(cursor.encode("utf-8")) > 512
-            or re.fullmatch(r"[\x21-\x7e]+", cursor) is None
-        ):
+        if cursor is not None and not _valid_cursor(cursor):
             raise ValueError("Invalid cursor")
 
         selected: dict[str, tuple[str, ...]] = {}
@@ -149,37 +160,38 @@ def resolve_owner_accounts(
     service: AgentQuotaService,
     owner: str,
     requested: tuple[str, ...],
-    bound_ids: frozenset[str],
     now: float,
+    pushed_accounts: set[str] | None = None,
 ) -> tuple[str, ...]:
-    """Resolve the caller's allowed upstream account scope from server state."""
+    """Resolve the caller's usage accounts and expand pools once per read."""
+    pushed = pushed_accounts or set()
     overview = service.overview(owner, now=now, include_marks=False)
     relations = service.pool_store.read_map(owner) if service.pool_store is not None else {}
     non_usage = {account_id for account_id, rel in relations.items() if rel.channel != "usage"}
     tile_ids = {account.id for account in overview.accounts}
-    gateway_ids = bound_ids.intersection(
+    usage_accounts = {
         account.id
         for account in overview.accounts
         if account.kind != "native" and account.id not in non_usage
-    )
-    owned_ids = tile_ids | set(relations)
+    } | (pushed - non_usage)
+    owned_ids = tile_ids | set(relations) | pushed
 
     if requested:
         if any(account_id not in owned_ids for account_id in requested):
             raise UsageRequestsError(403, "Usage account is outside your scope")
         resolved: set[str] = set()
         for account_id in requested:
-            if account_id in gateway_ids:
+            if account_id in usage_accounts:
                 resolved.add(account_id)
             for child_id, relation in relations.items():
                 if (
                     relation.channel == "usage"
                     and relation.parent_account_id == account_id
-                    and child_id in gateway_ids
+                    and child_id in usage_accounts
                 ):
                     resolved.add(child_id)
         return tuple(sorted(resolved))
-    return tuple(sorted(gateway_ids))
+    return tuple(sorted(usage_accounts))
 
 
 def _printable_str(value: Any, *, min_len: int, max_len: int) -> str | None:
@@ -447,43 +459,6 @@ def ingest_usage_requests(
     )
 
 
-def _resolve_local_accounts(
-    service: AgentQuotaService,
-    requests_store: UsageRequestsStore,
-    owner: str,
-    requested: tuple[str, ...],
-    now: float,
-) -> tuple[str, ...]:
-    overview = service.overview(owner, now=now, include_marks=False)
-    relations = service.pool_store.read_map(owner) if service.pool_store is not None else {}
-    pushed_accounts = requests_store.known_accounts(owner)
-    non_usage = {account_id for account_id, rel in relations.items() if rel.channel != "usage"}
-    usage_tile_ids = {
-        account.id
-        for account in overview.accounts
-        if account.kind != "native" and account.id not in non_usage
-    }
-    owned_ids = {account.id for account in overview.accounts} | set(relations) | pushed_accounts
-    local_candidates = usage_tile_ids | {acct for acct in pushed_accounts if acct not in non_usage}
-
-    if requested:
-        if any(account_id not in owned_ids for account_id in requested):
-            raise UsageRequestsError(403, "Usage account is outside your scope")
-        resolved: set[str] = set()
-        for account_id in requested:
-            if account_id in local_candidates:
-                resolved.add(account_id)
-            for child_id, relation in relations.items():
-                if (
-                    relation.channel == "usage"
-                    and relation.parent_account_id == account_id
-                    and child_id in local_candidates
-                ):
-                    resolved.add(child_id)
-        return tuple(sorted(resolved))
-    return tuple(sorted(local_candidates))
-
-
 def _is_local_cursor(cursor: str) -> bool:
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
@@ -616,12 +591,7 @@ def _project_page(payload: Any, filters: UsageRequestsFilter) -> UsageRequestsVi
     raw_cursor = payload.get("next_cursor")
     next_cursor: str | None = None
     if raw_cursor is not None:
-        if (
-            not isinstance(raw_cursor, str)
-            or not raw_cursor
-            or len(raw_cursor.encode("utf-8")) > 512
-            or re.fullmatch(r"[\x21-\x7e]+", raw_cursor) is None
-        ):
+        if not isinstance(raw_cursor, str) or not _valid_cursor(raw_cursor):
             raise UsageRequestsError(502, "Upstream request source returned an invalid cursor")
         next_cursor = raw_cursor
     raw_retained = payload.get("retained_from")
@@ -666,24 +636,31 @@ async def fetch_usage_requests(
     except (ValueError, ZoneInfoNotFoundError) as exc:
         raise UsageRequestsError(422, str(exc)) from None
 
-    proxy_configured = (
-        request_source is not None
-        and owner in request_source.owners
-        and bool(request_source.account_ids.get(owner))
+    if requests_store is None:
+        if request_source is None:
+            raise UsageRequestsError(404, "not_configured")
+        if owner not in request_source.owners:
+            raise UsageRequestsError(403, "Usage request records are unavailable for this owner")
+
+    bound = (
+        request_source.account_ids.get(owner, frozenset())
+        if request_source is not None and owner in request_source.owners
+        else frozenset()
     )
+    pushed = (
+        await asyncio.to_thread(requests_store.known_accounts, owner)
+        if requests_store is not None
+        else None
+    )
+    local_accounts = await asyncio.to_thread(
+        resolve_owner_accounts, service, owner, filters.account, now, pushed
+    )
+    upstream_accounts = tuple(account for account in local_accounts if account in bound)
 
     if requests_store is not None:
         retained_from = hours_of(int(now)) - requests_retention_days * 86400
-        local_accounts = await asyncio.to_thread(
-            _resolve_local_accounts,
-            service,
-            requests_store,
-            owner,
-            filters.account,
-            now,
-        )
 
-        async def _read_local() -> UsageRequestsView:
+        async def _read_local(cursor: str | None) -> UsageRequestsView:
             return await asyncio.to_thread(
                 requests_store.read_page,
                 owner,
@@ -693,13 +670,11 @@ async def fetch_usage_requests(
                 hosts=filters.host,
                 agents=filters.agent,
                 models=filters.model,
-                cursor=filters.cursor,
+                cursor=cursor,
                 limit=filters.limit,
             )
 
         if filters.hour < retained_from:
-            if filters.cursor is not None:
-                await _read_local()
             return UsageRequestsView(
                 hour=filters.hour,
                 tz=filters.tz,
@@ -708,46 +683,37 @@ async def fetch_usage_requests(
                 retained_from=retained_from,
             )
 
-        has_local = await asyncio.to_thread(
-            requests_store.has_scope_data,
-            owner,
-            hour=filters.hour,
-            accounts=local_accounts,
-        )
-        if not has_local and proxy_configured and request_source is not None:
-            upstream_accounts = await asyncio.to_thread(
-                resolve_owner_accounts,
-                service,
-                owner,
-                filters.account,
-                request_source.account_ids.get(owner, frozenset()),
-                now,
+        if upstream_accounts and request_source is not None:
+            has_local = await asyncio.to_thread(
+                requests_store.has_scope_rows, owner, hour=filters.hour, accounts=local_accounts
             )
-            if upstream_accounts:
+            if not has_local:
                 if filters.cursor is not None and _is_local_cursor(filters.cursor):
                     raise UsageRequestsError(422, "cursor-scope-mismatch")
-                return await _proxy_usage_requests(
+                local = await _read_local(None)
+                if local.rows:
+                    return (
+                        await _read_local(filters.cursor) if filters.cursor is not None else local
+                    )
+                page = await _proxy_usage_requests(
                     filters,
                     request_source=request_source,
                     upstream_accounts=upstream_accounts,
                     timeout_s=timeout_s,
                 )
+                if local.sections:
+                    sections = {**(page.sections or {}), **local.sections}
+                    state = (
+                        "partial"
+                        if page.state == "ok" and local.state == "partial"
+                        else page.state
+                    )
+                    page = page.model_copy(update={"sections": sections, "state": state})
+                return page
 
-        return await _read_local()
+        return await _read_local(filters.cursor)
 
-    if request_source is None:
-        raise UsageRequestsError(404, "not_configured")
-    if owner not in request_source.owners:
-        raise UsageRequestsError(403, "Usage request records are unavailable for this owner")
-
-    upstream_accounts = await asyncio.to_thread(
-        resolve_owner_accounts,
-        service,
-        owner,
-        filters.account,
-        request_source.account_ids.get(owner, frozenset()),
-        now,
-    )
+    assert request_source is not None
     if not upstream_accounts:
         raise UsageRequestsError(404, "no_gateway_binding")
     return await _proxy_usage_requests(

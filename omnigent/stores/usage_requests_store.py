@@ -11,12 +11,13 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import ColumnElement, delete, or_, select, tuple_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import lock_account, require_active_account
@@ -30,6 +31,7 @@ from omnigent.db.utils import run_write_transaction
 from omnigent.stores.usage_hours_store import hours_of
 from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
 from omnigent.usage.contract import (
+    MAX_USAGE_REQUEST_CURSOR_LENGTH,
     UsageRequestRow,
     UsageRequestSection,
     UsageRequestsError,
@@ -312,8 +314,11 @@ def _encode_cursor(scope: str, row: SqlUsageRequestRow) -> str:
         "scope": scope,
         "key": [int(row.at), row.request_id, row.source, row.account_id],
     }
-    raw = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    cursor = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    if len(cursor) > MAX_USAGE_REQUEST_CURSOR_LENGTH:
+        raise ValueError("Stored request key exceeds the cursor length limit")
+    return cursor
 
 
 class UsageRequestsStore:
@@ -442,14 +447,14 @@ class UsageRequestsStore:
             )
             return row_accounts | hour_accounts
 
-    def has_scope_data(
+    def has_scope_rows(
         self,
         owner: str,
         *,
         hour: int,
         accounts: Sequence[str],
     ) -> bool:
-        """Return whether the owner has any local rows or hour status in the queried scope."""
+        """Return whether the owner has local request rows in the queried scope."""
         if not accounts:
             return False
         workspace_id = current_workspace_id()
@@ -467,19 +472,7 @@ class UsageRequestsStore:
                 )
                 .limit(1)
             )
-            if has_row is not None:
-                return True
-            has_hour = session.scalar(
-                select(SqlUsageRequestHour.hour_utc)
-                .where(
-                    SqlUsageRequestHour.workspace_id == workspace_id,
-                    SqlUsageRequestHour.owner_id == owner,
-                    SqlUsageRequestHour.account_id.in_(accounts),
-                    SqlUsageRequestHour.hour_utc == hour,
-                )
-                .limit(1)
-            )
-            return has_hour is not None
+            return has_row is not None
 
     def read_page(
         self,
@@ -691,10 +684,14 @@ class UsageRequestsStore:
             )
             # 5 PK cols * 150 = 750 bind parameters (< 999 SQLite limit).
             for batch in batched(expired_rows, 150):
-                session.execute(delete(SqlUsageRequestRow).where(tuple_(*row_pk).in_(batch)))
-            removed += len(expired_rows)
+                result = session.execute(
+                    delete(SqlUsageRequestRow).where(
+                        tuple_(*row_pk).in_(batch), SqlUsageRequestRow.at < cutoff_us
+                    )
+                )
+                removed += cast(CursorResult[Any], result).rowcount
 
-            if removed < limit:
+            if len(expired_rows) < limit:
                 hour_pk = [
                     SqlUsageRequestHour.workspace_id,
                     SqlUsageRequestHour.owner_id,
@@ -706,7 +703,7 @@ class UsageRequestsStore:
                         select(*hour_pk)
                         .where(SqlUsageRequestHour.hour_utc < cutoff_hour)
                         .order_by(SqlUsageRequestHour.hour_utc, *hour_pk[:-1])
-                        .limit(limit - removed)
+                        .limit(limit - len(expired_rows))
                     )
                 )
                 # 4 PK cols * 200 = 800 bind parameters (< 999 SQLite limit).

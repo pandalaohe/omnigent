@@ -38173,7 +38173,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 512,
+                  "maxLength": 1280,
                   "type": "string"
                 },
                 {

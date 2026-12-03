@@ -7,9 +7,10 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import event as sql_event
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlUsageHour, workspace_scope
+from omnigent.db.db_models import SqlUsageHour, SqlUsageRequestRow, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.usage_evidence import UsageEvidenceService
@@ -273,7 +274,7 @@ def test_account_and_user_deletion_removes_rows_and_hours(
     store.ingest(OTHER, [_record("req-other", account="acct-a")], [], now=HOUR + 900)
 
     hours_store.delete_account(OWNER, "acct-a")
-    assert store.has_scope_data(OWNER, hour=HOUR, accounts=("acct-a",))
+    assert store.has_scope_rows(OWNER, hour=HOUR, accounts=("acct-a",))
     assert store.delete_account(OWNER, "acct-a")
     assert store.read_page(OWNER, hour=HOUR, accounts=("acct-a",), limit=10).rows == []
     assert store.read_page(OWNER, hour=HOUR, accounts=("acct-a",), limit=10).sections is None
@@ -307,7 +308,7 @@ def test_account_and_user_deletion_removes_rows_and_hours(
         patch.setattr(accounts, "_delete_deleted_usage_requests", interrupt)
         assert accounts.delete_user("bob") is True
     accounts.create_user_with_password("bob", "fixture-hash")
-    assert not store.has_scope_data("bob", hour=HOUR, accounts=("acct-alpha",))
+    assert not store.has_scope_rows("bob", hour=HOUR, accounts=("acct-alpha",))
 
 
 def test_prune_removes_expired_rows_and_hours_in_batches(
@@ -366,6 +367,39 @@ def test_prune_removes_expired_rows_and_hours_in_batches(
             fresh = store.read_page(OWNER, hour=HOUR, accounts=("acct-alpha",), limit=10)
             assert [r.id for r in fresh.rows] == ["fresh-1"]
             assert fresh.state == "partial"
+
+
+def test_prune_preserves_timestamp_refreshed_after_selection(db_uri: str) -> None:
+    store = UsageRequestsStore(db_uri)
+    old_at = "2026-10-01T10:00:00Z"
+    fresh_at = "2026-11-05T12:15:00Z"
+    store.ingest(
+        OWNER, [_record("refreshed", at=old_at), _record("expired", at=old_at)], [], now=HOUR
+    )
+
+    # After selection, make the refreshed value visible to DELETE in the same
+    # connection. This forces the interleaving even on SQLite's single writer.
+    refreshes = []
+
+    def refresh_before_delete(state) -> None:
+        if state.is_delete and state.statement.table.name == SqlUsageRequestRow.__tablename__:
+            state.session.connection().execute(
+                update(SqlUsageRequestRow)
+                .where(SqlUsageRequestRow.request_id == "refreshed")
+                .values(at=parse_at_us(fresh_at))
+            )
+            refreshes.append(True)
+
+    sql_event.listen(Session, "do_orm_execute", refresh_before_delete)
+    try:
+        removed = store.prune_requests(cutoff_epoch=HOUR)
+    finally:
+        sql_event.remove(Session, "do_orm_execute", refresh_before_delete)
+
+    assert refreshes == [True]
+    page = store.read_page(OWNER, hour=HOUR, accounts=("acct-alpha",))
+    assert [row.id for row in page.rows] == ["refreshed"]
+    assert removed == 1
 
 
 def test_concurrent_replay_has_one_acceptor(db_uri: str) -> None:

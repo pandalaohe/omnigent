@@ -685,6 +685,11 @@ def next_mark(previous: Mapping[str, Any] | None, start: float, length: float) -
     return {"start": start, "moved_from": old_start}
 
 
+# Base64 expansion of a JSON cursor with 192 four-byte key characters,
+# the 32-character ASCII account ID and room for the timestamp and scope.
+MAX_USAGE_REQUEST_CURSOR_LENGTH = 1280
+
+
 class UsageRequestsError(Exception):
     """Structured HTTP error returned by per-request usage intake or reads."""
 

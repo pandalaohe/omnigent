@@ -38,6 +38,7 @@ from omnigent.quota_pace import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.usage_evidence import run_usage_cleanup
 from omnigent.server.user_preferences_store import (
     SqlAlchemyUserPreferencesStore,
     read_collab_settings,
@@ -1424,17 +1425,17 @@ class AgentQuotaService:
     def _delete_account(self, owner: str, account_id: str) -> bool:
         self._hydrate(owner)
         key = (current_workspace_id(), owner, account_id)
-        if self.hours_store is not None:
-            self.hours_store.delete_account(owner, account_id)
-        deleted_requests = (
-            self.requests_store.delete_account(owner, account_id)
-            if self.requests_store is not None
-            else False
+        hours_store, requests_store = self.hours_store, self.requests_store
+        cleaned = run_usage_cleanup(
+            hours=lambda: hours_store.delete_account(owner, account_id) if hours_store else None,
+            requests=lambda: (
+                requests_store.delete_account(owner, account_id) if requests_store else False
+            ),
         )
         with self._lock:
             record = self._accounts.get(key)
             if record is None:
-                return bool(deleted_requests)
+                return bool(cleaned["requests"])
             self._accounts.pop(key)
             self._dirty[(key[0], owner, self._account_key(account_id))] = _DELETE
             product = record.get("product")
