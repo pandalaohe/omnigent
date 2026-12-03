@@ -13,6 +13,7 @@ import httpx
 from omnigent._wrapper_labels import is_parent_owned_subagent_labels
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
+from omnigent.errors import OmnigentError
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.server.runner_session_init import RunnerSessionInitializer, is_session_agent_removed
@@ -21,6 +22,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 _logger = logging.getLogger(__name__)
 RECOVERY_STORE_CONCURRENCY = 8
+_HOST_ADMISSION_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 2.0)
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 _child_recovery_locks: WorkspaceScopedCache[str, asyncio.Lock] = WorkspaceScopedCache(
@@ -110,6 +112,7 @@ async def restore_active_children(
     """Rebind and initialize interrupted descendants on their recovered parent's runner."""
     from omnigent.runtime import get_runner_router
     from omnigent.server.routes._sessions.helpers import effective_host_id
+    from omnigent.server.routes._sessions.orchestration import _is_host_admission_lease_busy
     from omnigent.server.routes.sessions import _ensure_runner_relay
 
     if parent.runner_id is None or not _restorable(parent):
@@ -305,8 +308,18 @@ async def restore_active_children(
                 return False
 
     async def restore_safely(snapshot: Conversation) -> bool:
+        retry_delays = iter(_HOST_ADMISSION_RETRY_DELAYS)
         try:
-            return await restore(snapshot)
+            while True:
+                try:
+                    return await restore(snapshot)
+                except OmnigentError as error:
+                    delay = next(retry_delays, None)
+                    if delay is None or not _is_host_admission_lease_busy(error):
+                        raise
+                    # The next attempt revalidates the tunnel and both sessions.
+                    # Back off outside the child lock and the store semaphore.
+                    await asyncio.sleep(delay)
         except ConnectionError:
             log_restore_failure(snapshot.id, logging.ERROR)
             return False

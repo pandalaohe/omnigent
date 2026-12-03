@@ -8,7 +8,7 @@ import logging
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import httpx
 import pytest
@@ -16,6 +16,7 @@ import pytest
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.child_session_recovery import (
     RECOVERY_STORE_CONCURRENCY,
     restore_active_children,
@@ -546,8 +547,49 @@ async def test_failed_child_init_does_not_recover_its_descendants_or_block_sibli
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["transient", "persistently_busy", "other_conflict"])
+async def test_child_restore_retries_busy_host_admission(
+    recovery_tree: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    scenario: str,
+) -> None:
+    store, parent, child, relay, _, initializer = recovery_tree
+    row = child()
+    replace = store.replace_runner_id
+    busy = "Host admission lease is busy; retry the session operation"
+    message = "Worktree removal is unresolved" if scenario == "other_conflict" else busy
+    failure = OmnigentError(message, code=ErrorCode.CONFLICT)
+    rebind = Mock(
+        side_effect=[failure, failure, DEFAULT] if scenario == "transient" else failure,
+        wraps=replace,
+    )
+    monkeypatch.setattr(store, "replace_runner_id", rebind)
+    initialize = Mock(return_value=httpx.Response(201))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(initialize), base_url="http://runner"
+    ) as client:
+        await restore_active_children(parent, client, store, initializer)
+
+    if scenario == "transient":
+        assert rebind.call_count == 3
+        assert store.get_conversation(row.id).runner_id == "new"
+        initialize.assert_called_once()
+        relay.assert_called_once()
+        assert f"Failed to restore child session {row.id}" not in caplog.text
+    else:
+        assert rebind.call_count == (8 if scenario == "persistently_busy" else 1)
+        assert store.get_conversation(row.id).runner_id == "old"
+        initialize.assert_not_called()
+        relay.assert_not_called()
+        assert f"Failed to restore child session {row.id}" in caplog.text
+        assert message in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_lease", [False, True])
 async def test_concurrent_rebind_is_preserved(
-    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch, busy_lease: bool
 ) -> None:
     store, parent, child, relay, _, initializer = recovery_tree
     row = child()
@@ -555,14 +597,21 @@ async def test_concurrent_rebind_is_preserved(
 
     def competing_rebind(session_id: str, runner_id: str, **kwargs: Any) -> Conversation:
         replace(session_id, "manual")
+        if busy_lease:
+            raise OmnigentError(
+                "Host admission lease is busy; retry the session operation",
+                code=ErrorCode.CONFLICT,
+            )
         return replace(session_id, runner_id, **kwargs)
 
-    monkeypatch.setattr(store, "replace_runner_id", competing_rebind)
+    rebind = Mock(wraps=competing_rebind)
+    monkeypatch.setattr(store, "replace_runner_id", rebind)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: pytest.fail("stale init"))
     ) as client:
         await restore_active_children(parent, client, store, initializer)
     assert store.get_conversation(row.id).runner_id == "manual"
+    rebind.assert_called_once()
     relay.assert_not_called()
 
 
