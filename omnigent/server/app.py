@@ -6948,7 +6948,7 @@ def create_app(
             _interrupted,
             _restorable,
             is_parent_owned_subagent,
-            schedule_child_restoration,
+            restore_active_children,
         )
         from omnigent.server.routes._sessions.common import (
             _session_sandbox_status_cache,
@@ -7200,6 +7200,19 @@ def create_app(
             _logger.exception("Failed to classify child recovery for runner %s", runner_id)
             eager_root_ids.update(idle_root_ids)
 
+        async def recover_children(conv: Conversation, client: httpx.AsyncClient) -> None:
+            try:
+                await restore_active_children(
+                    conv,
+                    client,
+                    conversation_store,
+                    runner_session_initializer,
+                    connection=connection,
+                    store_slots=store_slots,
+                )
+            except Exception:
+                _logger.exception("Failed to restore children of %s", conv.id)
+
         async def recover_root(conv: Conversation, client: httpx.AsyncClient) -> None:
             with runner_log_scope(conv.id, runner_id):
                 try:
@@ -7301,14 +7314,8 @@ def create_app(
                             conv.id, conversation_store, require_disconnect_code=True
                         )
                     if initialize_runtime:
-                        schedule_child_restoration(
-                            conv,
-                            client,
-                            conversation_store,
-                            runner_session_initializer,
-                            generation=connection.generation,
-                            store_slots=store_slots,
-                            task_group=recoveries,
+                        recoveries.create_task(
+                            recover_children(conv, client), name=f"restore-children-{conv.id}"
                         )
                 except Exception as exc:
                     if tunnel_registry.get(runner_id) is not connection:
@@ -7359,8 +7366,10 @@ def create_app(
             await asyncio.gather(*root_tasks)
             # A child can wait on a lease held by an operation that needs this
             # runner. Let pending work resume while child recovery waits.
-            archive_close_coordinator.trigger_pending(runner_id=runner_id)
-            subtree_cancel_coordinator.trigger_pending(runner_id=runner_id)
+            await asyncio.gather(
+                archive_close_coordinator.trigger_pending(runner_id=runner_id),
+                subtree_cancel_coordinator.trigger_pending(runner_id=runner_id),
+            )
             _schedule_succession_resume(runner_id)
 
         if cli_retention_coordinator is not None and host_store is not None:
@@ -7578,8 +7587,10 @@ def create_app(
                 system_status.push_load_lines(host_registry, conn.workspace_id, conn.host_id)
             if cli_retention_coordinator is not None:
                 cli_retention_coordinator.trigger(host_id)
-            archive_close_coordinator.trigger_pending(host_id=host_id)
-            subtree_cancel_coordinator.trigger_pending(host_id=host_id)
+            await asyncio.gather(
+                archive_close_coordinator.trigger_pending(host_id=host_id),
+                subtree_cancel_coordinator.trigger_pending(host_id=host_id),
+            )
             pending = getattr(app.state, "pending_session_opens", None)
             if pending is not None and host_registry.get(host_id) is not None:
                 pending.trigger(host_id)

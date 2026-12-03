@@ -256,6 +256,34 @@ async def test_reconnect_restores_children_after_host_admission_lease_clears(
     )
 
 
+async def test_reconnect_reads_pending_work_off_the_event_loop(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = app.state.runner_router._conversation_store
+    loop_thread = threading.get_ident()
+    scans: list[tuple[str, int]] = []
+
+    def archive_roots(**_: Any) -> list:
+        scans.append(("archive", threading.get_ident()))
+        return []
+
+    def cancellations(**_: Any) -> list:
+        scans.append(("cancel", threading.get_ident()))
+        return []
+
+    monkeypatch.setattr(store, "list_pending_archive_closes", archive_roots)
+    monkeypatch.setattr(store, "list_active_subtree_cancel_ops", cancellations)
+
+    async def respond(_: httpx.Request) -> httpx.Response:
+        pytest.fail("No sessions should be restored")
+
+    async with _recover(app, monkeypatch, respond) as (_, finished):
+        await asyncio.wait_for(finished.wait(), budget(5))
+
+    assert {name for name, _ in scans} == {"archive", "cancel"}
+    assert all(thread != loop_thread for _, thread in scans)
+
+
 @pytest.mark.parametrize("cleanup_stage", ["route", "initializer"])
 async def test_replaced_tunnel_cleanup_cannot_settle_a_newer_outage_as_idle(
     app: FastAPI,

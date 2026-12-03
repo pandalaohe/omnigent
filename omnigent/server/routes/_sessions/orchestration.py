@@ -10278,6 +10278,11 @@ async def _ensure_runner_session_initialized(
         conv,
         conversation_store,
     )
+    generation = (
+        initializer.generation_for(conv.runner_id, runner_client)
+        if initializer is not None and conv.runner_id is not None
+        else None
+    )
     try:
         if initializer is not None:
             resp = await initializer.initialize(
@@ -10287,6 +10292,7 @@ async def _ensure_runner_session_initialized(
                 suppress_recovery_turn=suppress_recovery_turn,
                 archive_states=archive_states,
                 trigger=trigger,
+                generation=generation,
             )
         else:
             from omnigent.server.feature_flags import Feature, resolve_feature_flags
@@ -10358,12 +10364,16 @@ async def _ensure_runner_session_initialized(
     # Legacy callers leave descendant restoration to the runner-connect hook.
     if initializer is not None:
         if suppress_recovery_turn and not require_success:
-            schedule_child_restoration(conv, runner_client, conversation_store, initializer)
+            schedule_child_restoration(
+                conv, runner_client, conversation_store, initializer, generation=generation
+            )
         else:
             await _ensure_runner_relay_ready(
                 session_id, conv.runner_id, runner_client, conversation_store, conversation=conv
             )
-            await restore_active_children(conv, runner_client, conversation_store, initializer)
+            await restore_active_children(
+                conv, runner_client, conversation_store, initializer, generation=generation
+            )
     try:
         payload = resp.json()
     except ValueError:

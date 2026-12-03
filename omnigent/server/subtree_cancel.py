@@ -243,7 +243,7 @@ class SubtreeCancelCoordinator:
                 self._scan_loop(), name="subtree-cancel-reconcile"
             )
         try:
-            self._trigger_all_workspaces()
+            await self._trigger_all_workspaces()
         except Exception:
             _logger.warning("Could not start subtree cancel recovery scan", exc_info=True)
 
@@ -261,15 +261,17 @@ class SubtreeCancelCoordinator:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._op_tasks.clear()
 
-    def _trigger_all_workspaces(self) -> None:
-        workspaces = self._conversation_store.active_subtree_cancel_workspaces()
+    async def _trigger_all_workspaces(self) -> None:
+        workspaces = await asyncio.to_thread(
+            self._conversation_store.active_subtree_cancel_workspaces
+        )
         if not workspaces:
             workspaces.add(current_workspace_id())
         for ws_id in workspaces:
             with workspace_scope(ws_id):
-                self.trigger_pending()
+                await self.trigger_pending()
 
-    def trigger_pending(
+    async def trigger_pending(
         self,
         *,
         host_id: str | None = None,
@@ -278,7 +280,9 @@ class SubtreeCancelCoordinator:
         """Schedule execution for active operations in the current workspace."""
         del host_id, runner_id
         try:
-            ops = self._conversation_store.list_active_subtree_cancel_ops(limit=200)
+            ops = await asyncio.to_thread(
+                self._conversation_store.list_active_subtree_cancel_ops, limit=200
+            )
         except Exception:
             _logger.warning("Could not list active subtree cancel operations", exc_info=True)
             return
@@ -290,7 +294,7 @@ class SubtreeCancelCoordinator:
         while True:
             await asyncio.sleep(self._scan_interval_seconds)
             try:
-                self._trigger_all_workspaces()
+                await self._trigger_all_workspaces()
             except asyncio.CancelledError:
                 raise
             except Exception:

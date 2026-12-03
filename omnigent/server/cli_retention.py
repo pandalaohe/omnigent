@@ -963,7 +963,7 @@ class CliRetentionCoordinator:
                     )
                     scheduled.append(snapshot.session_id)
             if self._release_coordinator is not None and scheduled:
-                self._release_coordinator.trigger_pending(host_id=host_id)
+                await self._release_coordinator.trigger_pending(host_id=host_id)
             result = {
                 "configured": True,
                 "owner": True,
