@@ -50,6 +50,7 @@ import base64
 import contextlib
 import copy
 import ctypes
+import functools
 import hashlib
 import json
 import logging
@@ -223,6 +224,97 @@ _ACP_OMNIGENT_OS_KINDS = {
     "sys_os_edit": "edit",
 }
 _ACP_OMNIGENT_PREFIXES = ("mcp__omnigent__", "mcp_omnigent_", "omnigent__")
+_ACP_TITLE_TOOL_RE = re.compile(r"^(?:Running|Run)\s+([A-Za-z0-9_.:-]+)\??$")
+_ACP_TOOL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_ACP_GENERIC_TOOL_TITLES = frozenset({"tool", "other", "execute"})
+_ACP_LOCAL_EXEC_TOOLS = frozenset(
+    {"run_command", "bash", "powershell", "pwsh", "shell", "execute_command", "exec"}
+)
+_ACP_LOCAL_EDIT_TOOLS = frozenset(
+    {
+        "write",
+        "write_file",
+        "write_to_file",
+        "edit",
+        "edit_file",
+        "replace",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "delete_file",
+    }
+)
+_ACP_LOCAL_FILE_READ_TOOLS = frozenset({"read", "read_file", "view_file", "client_view_file"})
+_ACP_LOCAL_GREP_TOOLS = frozenset({"grep_search", "code_search", "grep"})
+_ACP_LOCAL_LIST_TOOLS = frozenset({"list_dir", "list_directory", "ls", "list_files"})
+_ACP_LOCAL_FIND_TOOLS = frozenset({"find_by_name", "find", "glob"})
+_ACP_LOCAL_READ_TOOLS = (
+    _ACP_LOCAL_FILE_READ_TOOLS
+    | _ACP_LOCAL_GREP_TOOLS
+    | _ACP_LOCAL_LIST_TOOLS
+    | _ACP_LOCAL_FIND_TOOLS
+)
+_ACP_OMNIGENT_BRIDGE_ONLY_TOOLS = frozenset(
+    {
+        "ask_user_async",
+        "list_comments",
+        "load_skill",
+        "open_in_panel",
+        "read_skill_file",
+        "report_browser_outcome",
+        "update_comment",
+    }
+)
+_ACP_EDIT_ARG_KEYS = frozenset(
+    {
+        "CodeContent",
+        "Content",
+        "Edits",
+        "NewText",
+        "OldText",
+        "Replacement",
+        "ReplacementContent",
+        "Target",
+        "TargetContent",
+        "content",
+        "edits",
+        "newText",
+        "new_string",
+        "oldText",
+        "old_string",
+    }
+)
+_ACP_MUTATING_KINDS = frozenset({"edit", "write", "delete", "move"})
+
+
+@functools.lru_cache(maxsize=1)
+def _shared_classifier_native_tools() -> frozenset[str]:
+    """Return non-bridge tool names supported by ACP local adapters or permission_tiers."""
+    from omnigent import permission_tiers as _pt
+
+    shared = (
+        set(_ACP_LOCAL_EXEC_TOOLS)
+        | set(_ACP_LOCAL_EDIT_TOOLS)
+        | set(_ACP_LOCAL_READ_TOOLS)
+        | set(_pt._READ_PATH)
+        | set(_pt._PI_OPTIONAL_READ_PATH)
+        | set(_pt._EDIT_PATH)
+        | set(_pt._EXEC_COMMAND)
+        | set(_pt._READ_NO_PATH)
+        | set(_pt._OPERATIONAL_TOOLS)
+        | set(_pt._QUESTION_TOOLS)
+        | set(_pt._CONTROL_TOOLS)
+        | set(_pt._AGY_ACTIONS)
+        | set(_pt._AGY_UNCHECKABLE)
+        | {"update_steps", "call_mcp_tool", "tool_search", "read_url_content"}
+    )
+    return frozenset(
+        name.lower()
+        for name in shared
+        if not name.startswith(("sys_", "browser_"))
+        and name not in _ACP_OMNIGENT_BRIDGE_ONLY_TOOLS
+    )
+
+
 # toolSummary is display metadata shared by agy tools.
 _AGY_ACP_SHELL_FIELDS = (_AGY_ACP_COMMAND_FIELDS.keys() - {"toolSummary"}) | {"Cwd"}
 _AGY_ACP_READ_CONFLICT_FIELDS = (
@@ -2690,6 +2782,7 @@ class AcpExecutor(Executor):
         # from what session/new and per-turn relay sync advertise. Empty means
         # nothing is a bridge call.
         self._bridge_tool_aliases: frozenset[str] = frozenset()
+        self._bridge_tool_alias_map: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Low-level ACP transport
@@ -4006,6 +4099,7 @@ class AcpExecutor(Executor):
     def _refresh_bridge_tool_aliases(self) -> None:
         if not self._mcp_server_names:
             self._bridge_tool_aliases = frozenset()
+            self._bridge_tool_alias_map = {}
             return
         advertised = self._mcp.advertised_tool_names
         tools = (
@@ -4019,13 +4113,17 @@ class AcpExecutor(Executor):
         )
         # Agents name a bridged tool one of several ways; accept every shape we have
         # seen, plus the bare name for agents that report it unprefixed.
-        aliases = set(tools)
+        alias_map: dict[str, str] = {tool: tool for tool in tools}
         for server in self._mcp_server_names:
             for tool in tools:
-                aliases.update(
-                    (f"mcp_{server}_{tool}", f"mcp__{server}__{tool}", f"{server}__{tool}")
-                )
-        self._bridge_tool_aliases = frozenset(aliases)
+                for alias in (
+                    f"mcp_{server}_{tool}",
+                    f"mcp__{server}__{tool}",
+                    f"{server}__{tool}",
+                ):
+                    alias_map[alias] = tool
+        self._bridge_tool_alias_map = alias_map
+        self._bridge_tool_aliases = frozenset(alias_map)
 
     def _session_mcp_servers(self) -> list[_AcpJsonObject]:
         """Build ``session/new.mcpServers`` and snapshot the bridge aliases.
@@ -4936,10 +5034,208 @@ class AcpExecutor(Executor):
                 self._denied_permission_calls.add(req_call_id)
         return unmanaged_result
 
+    @staticmethod
+    def _extract_mcp_server_name(
+        tool_call: _AcpJsonObject, observed: _AcpJsonObject | None
+    ) -> str | None:
+        """Return explicit MCP server metadata on the call when present."""
+        for entry in (tool_call, observed):
+            if not isinstance(entry, dict):
+                continue
+            for key in ("serverName", "server", "mcpServer"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            meta = entry.get("_meta")
+            if isinstance(meta, dict):
+                mcp_meta = meta.get("mcp")
+                if isinstance(mcp_meta, dict):
+                    for key in ("server", "serverName"):
+                        value = mcp_meta.get(key)
+                        if isinstance(value, str) and value.strip():
+                            return value.strip()
+                for key in ("server", "serverName", "mcpServer"):
+                    value = meta.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+        return None
+
+    def _resolve_omnigent_mcp_alias(
+        self, name: str | None, *, server_name: str | None = None
+    ) -> str | None:
+        """Map an advertised Omnigent MCP tool alias to its canonical tool name, or ``None``."""
+        if not name or not self._config.omnigent_mcp:
+            return None
+        if server_name is not None and server_name not in self._mcp_server_names:
+            return None
+        canonical = self._bridge_tool_alias_map.get(name)
+        if canonical is not None:
+            return canonical
+        if name in self._bridge_tool_aliases:
+            servers = self._mcp_server_names or frozenset({"omnigent"})
+            for server in servers:
+                for prefix in (f"mcp__{server}__", f"mcp_{server}_", f"{server}__"):
+                    if name.startswith(prefix):
+                        candidate = name.removeprefix(prefix)
+                        if candidate and candidate in self._bridge_tool_aliases:
+                            return candidate
+            return name
+        return None
+
+    @staticmethod
+    def _is_external_mcp_tool_name(name: str) -> bool:
+        return name.startswith(("mcp_", "mcp__")) or "__" in name
+
+    @staticmethod
+    def _first_nonempty_str(raw_args: _AcpJsonObject, keys: tuple[str, ...]) -> str | None:
+        for key in keys:
+            value = raw_args.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    @staticmethod
+    def _extract_exec_call(
+        raw_args: _AcpJsonObject, *, lower_name: str = ""
+    ) -> tuple[str, _AcpJsonObject] | None:
+        command_line = raw_args.get("CommandLine")
+        if isinstance(command_line, str) and command_line.strip():
+            cmd_args: _AcpJsonObject = {"CommandLine": command_line}
+            cwd = AcpExecutor._first_nonempty_str(raw_args, ("Cwd", "cwd", "WorkingDirectory"))
+            if cwd is not None:
+                cmd_args["Cwd"] = cwd
+            run_persistent = raw_args.get("RunPersistent")
+            if isinstance(run_persistent, bool):
+                cmd_args["RunPersistent"] = run_persistent
+            terminal_id = raw_args.get("RequestedTerminalID")
+            if isinstance(terminal_id, str) and terminal_id:
+                cmd_args["RequestedTerminalID"] = terminal_id
+            return "run_command", cmd_args
+        command = AcpExecutor._first_nonempty_str(
+            raw_args, ("command", "command_line", "commandLine")
+        )
+        if command is not None and command.strip():
+            exec_name = "powershell" if lower_name in ("powershell", "pwsh") else "bash"
+            return exec_name, {"command": command}
+        return None
+
+    @staticmethod
+    def _meta_tool_name(entry: _AcpJsonObject | None) -> str | None:
+        if not isinstance(entry, dict):
+            return None
+        meta = entry.get("_meta")
+        goose = meta.get("goose") if isinstance(meta, dict) else None
+        if not isinstance(goose, dict):
+            return None
+        inner = goose.get("toolCall")
+        raw = (
+            inner.get("toolName")
+            if isinstance(inner, dict) and isinstance(inner.get("toolName"), str)
+            else goose.get("toolName")
+        )
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
+
+    def _is_recognised_title_tool(
+        self,
+        token: str,
+        raw_args: _AcpJsonObject,
+        *,
+        kinds: frozenset[str],
+        server_name: str | None = None,
+    ) -> bool:
+        """True when a display title token names a recognised tool or alias, not a command."""
+        has_shell_payload = self._extract_exec_call(raw_args) is not None
+        require_mcp_evidence = ("execute" in kinds or not kinds) and has_shell_payload
+        if self._resolve_omnigent_mcp_alias(token, server_name=server_name) is not None:
+            return True
+        if self._is_external_mcp_tool_name(token):
+            return not (require_mcp_evidence and server_name is None)
+        lower = token.lower()
+        if lower not in _shared_classifier_native_tools():
+            return False
+        return lower in _ACP_LOCAL_EXEC_TOOLS or not has_shell_payload
+
+    def _is_opaque_bare_title(
+        self,
+        token: str,
+        raw_args: _AcpJsonObject,
+        *,
+        kinds: frozenset[str],
+    ) -> bool:
+        """True when an unrecognised bare title keeps opaque identity (no local exec evidence)."""
+        lower = token.lower()
+        if (
+            lower in _ACP_GENERIC_TOOL_TITLES
+            or lower in _shared_classifier_native_tools()
+            or self._is_external_mcp_tool_name(token)
+        ):
+            return False
+        if "execute" in kinds or bool(kinds & _ACP_MUTATING_KINDS):
+            return False
+        return bool(kinds) or self._extract_exec_call(raw_args) is None
+
+    def _extract_acp_tool_identity(
+        self,
+        tool_call: _AcpJsonObject,
+        observed: _AcpJsonObject | None,
+        call_id: str | None,
+        raw_args: _AcpJsonObject,
+        *,
+        kinds: frozenset[str],
+        server_name: str | None = None,
+    ) -> str | None:
+        """Extract a concrete tool identifier when present, leaving display phrases anonymous."""
+        # 1. Explicit machine names.
+        for explicit in (
+            tool_call.get("name"),
+            observed.get("name") if isinstance(observed, dict) else None,
+            self._meta_tool_name(tool_call),
+            self._meta_tool_name(observed),
+        ):
+            if isinstance(explicit, str) and explicit.strip():
+                return explicit.strip()
+
+        # 2. Qualified MCP names in rawInput.tool take precedence over display titles.
+        raw_tool = raw_args.get("tool")
+        if isinstance(raw_tool, str) and raw_tool.strip():
+            stripped_tool = raw_tool.strip()
+            if self._resolve_omnigent_mcp_alias(
+                stripped_tool, server_name=server_name
+            ) is not None or self._is_external_mcp_tool_name(stripped_tool):
+                return stripped_tool
+
+        # 3. Display titles (structured "Run <tool>" or bare single-token identifiers).
+        for raw_title in (
+            tool_call.get("title"),
+            observed.get("title") if isinstance(observed, dict) else None,
+            self._tool_names.get(call_id) if call_id else None,
+        ):
+            if not isinstance(raw_title, str) or not raw_title.strip():
+                continue
+            stripped = raw_title.strip()
+            title_match = _ACP_TITLE_TOOL_RE.match(stripped)
+            if title_match is not None:
+                token = title_match.group(1)
+                if self._is_recognised_title_tool(
+                    token, raw_args, kinds=kinds, server_name=server_name
+                ):
+                    return token
+            elif _ACP_TOOL_TOKEN_RE.fullmatch(stripped) and (
+                self._is_recognised_title_tool(
+                    stripped, raw_args, kinds=kinds, server_name=server_name
+                )
+                or self._is_opaque_bare_title(stripped, raw_args, kinds=kinds)
+            ):
+                return stripped
+
+        return None
+
     def _classify_acp_permission_call(
         self, params: _AcpJsonObject
     ) -> tuple[str | None, _AcpJsonObject | None, str | None]:
-        """Map an ACP permission request to a tier-classifier tool call when recognizable."""
+        """Map an ACP permission request to a tier-classifier tool call, keeping tool identity."""
         tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         call_id = (
             tool_call.get("toolCallId") if isinstance(tool_call.get("toolCallId"), str) else None
@@ -4957,78 +5253,174 @@ class AcpExecutor(Executor):
                 raw_args = cached_args
             else:
                 raw_args = {}
-        raw_kind = tool_call.get("kind") or (
-            observed.get("kind") if isinstance(observed, dict) else None
-        )
-        kind = raw_kind if isinstance(raw_kind, str) and raw_kind else None
-        raw_name = (
-            tool_call.get("name")
-            or (observed.get("name") if isinstance(observed, dict) else None)
-            or tool_call.get("title")
-            or (self._tool_names.get(call_id) if call_id else None)
-        )
-        lower_name = raw_name.lower() if isinstance(raw_name, str) else ""
+        req_kind_raw = tool_call.get("kind")
+        req_kind = req_kind_raw if isinstance(req_kind_raw, str) and req_kind_raw else None
+        obs_kind_raw = observed.get("kind") if isinstance(observed, dict) else None
+        obs_kind = obs_kind_raw if isinstance(obs_kind_raw, str) and obs_kind_raw else None
+        kinds = frozenset(k for k in (req_kind, obs_kind) if k is not None)
+        if req_kind in _ACP_MUTATING_KINDS or req_kind == "execute":
+            kind: str | None = req_kind
+        elif obs_kind in _ACP_MUTATING_KINDS or obs_kind == "execute":
+            kind = obs_kind
+        else:
+            kind = req_kind or obs_kind
 
-        command_line = raw_args.get("CommandLine")
-        if isinstance(command_line, str) and command_line.strip():
-            cmd_args: _AcpJsonObject = {"CommandLine": command_line}
-            cwd = raw_args.get("Cwd")
-            if isinstance(cwd, str) and cwd:
-                cmd_args["Cwd"] = cwd
-            return "run_command", cmd_args, kind
-        command = raw_args.get("command")
-        if isinstance(command, str) and command.strip():
-            exec_name = "powershell" if (IS_WINDOWS and lower_name == "powershell") else "bash"
-            return exec_name, {"command": command}, kind
+        server_name = self._extract_mcp_server_name(tool_call, observed)
+        candidate_name = self._extract_acp_tool_identity(
+            tool_call, observed, call_id, raw_args, kinds=kinds, server_name=server_name
+        )
+
+        # 1. Omnigent MCP aliases evaluate under their canonical tool name with original args.
+        canonical_omnigent = self._resolve_omnigent_mcp_alias(
+            candidate_name, server_name=server_name
+        )
+        if canonical_omnigent is not None:
+            return canonical_omnigent, raw_args, kind
+
+        # 2. External MCP tools keep their identity before any local shell/file interpretation.
+        if server_name is not None and server_name not in self._mcp_server_names:
+            if candidate_name is None:
+                return f"mcp__{server_name}__unknown", raw_args, kind
+            if self._is_external_mcp_tool_name(candidate_name):
+                return candidate_name, raw_args, kind
+            return f"mcp__{server_name}__{candidate_name}", raw_args, kind
+        if candidate_name is not None and self._is_external_mcp_tool_name(candidate_name):
+            return candidate_name, raw_args, kind
+
+        # 3. Named tools: adapt known local schemas, keep every other tool's own identity.
+        if candidate_name is not None:
+            lower_name = candidate_name.lower()
+            if lower_name in _ACP_LOCAL_EXEC_TOOLS:
+                exec_call = self._extract_exec_call(raw_args, lower_name=lower_name)
+                if exec_call is not None:
+                    return exec_call[0], exec_call[1], kind
+                return "unknown", raw_args, kind
+
+            if lower_name in _ACP_LOCAL_EDIT_TOOLS:
+                target = self._first_nonempty_str(
+                    raw_args,
+                    ("TargetFile", "Path", "AbsolutePath", "path", "file_path", "absolute_path"),
+                )
+                if target is not None:
+                    return "write_to_file", {"TargetFile": target}, kind
+                return "unknown", raw_args, kind
+
+            if lower_name in _ACP_LOCAL_READ_TOOLS:
+                exec_call = self._extract_exec_call(raw_args)
+                if exec_call is not None:
+                    return exec_call[0], exec_call[1], kind
+                if (
+                    bool(kinds & _ACP_MUTATING_KINDS)
+                    or bool(raw_args.keys() & _ACP_EDIT_ARG_KEYS)
+                    or isinstance(raw_args.get("TargetFile"), str)
+                ):
+                    target = self._first_nonempty_str(
+                        raw_args,
+                        (
+                            "TargetFile",
+                            "Path",
+                            "AbsolutePath",
+                            "path",
+                            "file_path",
+                            "absolute_path",
+                        ),
+                    )
+                    if target is not None:
+                        return "write_to_file", {"TargetFile": target}, kind
+                    return "unknown", raw_args, kind
+                if "execute" in kinds:
+                    return "unknown", raw_args, kind
+
+                if lower_name in _ACP_LOCAL_FILE_READ_TOOLS:
+                    read_path = self._first_nonempty_str(
+                        raw_args, ("AbsolutePath", "Path", "path", "file_path", "absolute_path")
+                    )
+                    if read_path is not None:
+                        return "view_file", {"AbsolutePath": read_path}, kind
+                    return "unknown", raw_args, kind
+                if lower_name in _ACP_LOCAL_GREP_TOOLS:
+                    search_path = (
+                        self._first_nonempty_str(
+                            raw_args,
+                            (
+                                "SearchPath",
+                                "DirectoryPath",
+                                "Path",
+                                "AbsolutePath",
+                                "path",
+                                "directory",
+                                "dir",
+                                "SearchDirectory",
+                            ),
+                        )
+                        or "."
+                    )
+                    return "grep_search", {"SearchPath": search_path}, kind
+                if lower_name in _ACP_LOCAL_LIST_TOOLS:
+                    dir_path = (
+                        self._first_nonempty_str(
+                            raw_args,
+                            (
+                                "DirectoryPath",
+                                "Path",
+                                "AbsolutePath",
+                                "path",
+                                "directory",
+                                "dir",
+                                "SearchDirectory",
+                            ),
+                        )
+                        or "."
+                    )
+                    return "list_dir", {"DirectoryPath": dir_path}, kind
+                find_dir = (
+                    self._first_nonempty_str(
+                        raw_args,
+                        (
+                            "SearchDirectory",
+                            "DirectoryPath",
+                            "SearchPath",
+                            "Path",
+                            "AbsolutePath",
+                            "path",
+                            "directory",
+                            "dir",
+                        ),
+                    )
+                    or "."
+                )
+                return "find_by_name", {"SearchDirectory": find_dir}, kind
+
+            return candidate_name, raw_args, kind
+
+        # 4. Anonymous ACP requests (no tool identifier, e.g. display phrase "Run a command").
+        exec_call = self._extract_exec_call(raw_args)
+        if exec_call is not None:
+            return exec_call[0], exec_call[1], kind
 
         target_file = raw_args.get("TargetFile")
         if isinstance(target_file, str) and target_file:
             return "write_to_file", {"TargetFile": target_file}, kind
 
-        edit_names = {
-            "write",
-            "write_file",
-            "edit",
-            "edit_file",
-            "write_to_file",
-            "replace",
-            "replace_file_content",
-            "multi_replace_file_content",
-            "sys_os_write",
-            "sys_os_edit",
-        }
-        edit_arg_keys = {
-            "Content",
-            "NewText",
-            "OldText",
-            "ReplacementContent",
-            "TargetContent",
-            "content",
-            "new_string",
-            "old_string",
-        }
-        if (
-            kind in ("edit", "write", "delete", "move")
-            or lower_name in edit_names
-            or bool(raw_args.keys() & edit_arg_keys)
-        ):
-            for key in (
-                "TargetFile",
-                "Path",
-                "AbsolutePath",
-                "path",
-                "file_path",
-                "absolute_path",
-            ):
-                value = raw_args.get(key)
-                if isinstance(value, str) and value:
-                    return "write_to_file", {"TargetFile": value}, kind
+        if bool(kinds & _ACP_MUTATING_KINDS) or bool(raw_args.keys() & _ACP_EDIT_ARG_KEYS):
+            target = self._first_nonempty_str(
+                raw_args,
+                ("TargetFile", "Path", "AbsolutePath", "path", "file_path", "absolute_path"),
+            )
+            if target is not None:
+                return "write_to_file", {"TargetFile": target}, kind
 
-        if kind == "read" or lower_name in {"read", "read_file", "view_file", "sys_os_read"}:
-            for key in ("AbsolutePath", "Path", "path", "file_path", "absolute_path"):
-                value = raw_args.get(key)
-                if isinstance(value, str) and value:
-                    return "view_file", {"AbsolutePath": value}, kind
+        if kind == "read" and "execute" not in kinds:
+            if search_path := self._first_nonempty_str(raw_args, ("SearchPath",)):
+                return "grep_search", {"SearchPath": search_path}, kind
+            if dir_path := self._first_nonempty_str(raw_args, ("DirectoryPath",)):
+                return "list_dir", {"DirectoryPath": dir_path}, kind
+            if find_dir := self._first_nonempty_str(raw_args, ("SearchDirectory",)):
+                return "find_by_name", {"SearchDirectory": find_dir}, kind
+            if read_path := self._first_nonempty_str(
+                raw_args, ("AbsolutePath", "Path", "path", "file_path", "absolute_path")
+            ):
+                return "view_file", {"AbsolutePath": read_path}, kind
 
         return None, None, kind
 
@@ -5085,64 +5477,10 @@ class AcpExecutor(Executor):
             logger.info("acp permission allowed (tier=full): tool=%s", tool_name)
             return True, allow_once, None
 
-        if tier == "ask":
-            if not can_ask:
-                logger.warning(
-                    "acp permission tier=ask with no elicitation handler; allowing tool=%s",
-                    tool_name,
-                )
-                return True, allow_once, None
-            allow, option_id = await self._ask_user(tool_name, tool_input, params)
-            return allow, option_id, None
-
-        cls_name, cls_args, kind = self._classify_acp_permission_call(params)
-
-        if tier == "plan":
-            if cls_name in ("view_file", "read_file", "read") or kind == "read":
-                logger.info("acp permission allowed (tier=plan read): tool=%s", tool_name)
-                return True, allow_once, None
-            if cls_name in (
-                "write_to_file",
-                "write_file",
-                "write",
-                "run_command",
-                "bash",
-                "powershell",
-            ) or kind in ("edit", "write", "execute", "delete", "move"):
-                logger.info("acp permission denied (tier=plan): tool=%s kind=%s", tool_name, kind)
-                return (
-                    False,
-                    None,
-                    format_denial_reason(
-                        "permission mode",
-                        "Plan tier permits only reads",
-                        detail="plan",
-                    ),
-                )
-            logger.warning(
-                "acp permission unclassified request under tier=plan (tool=%s kind=%s); allowing",
-                tool_name,
-                kind,
-            )
-            return True, allow_once, None
-
-        if tier in ("auto", "accept-edits"):
-            if cls_name is None or cls_args is None:
-                if self._is_confirmed_bridge_permission_tool(params):
-                    logger.debug(
-                        "acp permission allowed for bridged tool (tier=%s): tool=%s kind=%s",
-                        tier,
-                        tool_name,
-                        kind,
-                    )
-                else:
-                    logger.warning(
-                        "acp permission unclassified under tier=%s (tool=%s kind=%s); allowing",
-                        tier,
-                        tool_name,
-                        kind,
-                    )
-                return True, allow_once, None
+        if tier in ("ask", "plan", "accept-edits", "auto"):
+            cls_name, cls_args, kind = self._classify_acp_permission_call(params)
+            eval_name = cls_name if cls_name is not None else "unknown"
+            eval_args = cls_args if cls_args is not None else tool_input
             state = HostPermissionState(
                 session_id=self._session_id or "acp",
                 host_id="local",
@@ -5153,8 +5491,8 @@ class AcpExecutor(Executor):
             )
             decision = evaluate_host_tool(
                 state,
-                cls_name,
-                cls_args,
+                eval_name,
+                eval_args,
                 control_paths=(),
                 auto_approval_floor="narrow",
             )
@@ -5169,6 +5507,13 @@ class AcpExecutor(Executor):
                 allow, option_id = await self._ask_user(tool_name, tool_input, params)
                 return allow, option_id, None
             if decision.action == Verdict.DENY:
+                logger.info(
+                    "acp permission denied (tier=%s): tool=%s canonical=%s kind=%s",
+                    tier,
+                    tool_name,
+                    eval_name,
+                    kind,
+                )
                 return (
                     False,
                     None,
@@ -5178,7 +5523,28 @@ class AcpExecutor(Executor):
                         detail=tier,
                     ),
                 )
-            logger.info("acp permission allowed (tier=%s): tool=%s", tier, tool_name)
+            if decision.reason == "relaxed-auto:unknown-tool" or decision.reason.startswith(
+                "unclassified:"
+            ):
+                if self._is_confirmed_bridge_permission_tool(params):
+                    logger.debug(
+                        "acp permission allowed for bridged tool (tier=%s): tool=%s kind=%s",
+                        tier,
+                        tool_name,
+                        kind,
+                    )
+                else:
+                    logger.warning(
+                        "acp permission unclassified under tier=%s "
+                        "(tool=%s canonical=%s kind=%s reason=%s); allowing",
+                        tier,
+                        tool_name,
+                        eval_name,
+                        kind,
+                        decision.reason,
+                    )
+            else:
+                logger.info("acp permission allowed (tier=%s): tool=%s", tier, tool_name)
             return True, allow_once, None
 
         logger.warning("acp permission unrecognized tier=%r (tool=%s); allowing", tier, tool_name)
@@ -5950,6 +6316,7 @@ class AcpExecutor(Executor):
         self._denied_turn_tools.clear()
         self._mcp_server_names = frozenset()
         self._bridge_tool_aliases = frozenset()
+        self._bridge_tool_alias_map = {}
         self._context_window = None
         self._context_tokens = None
         self._turn_context_tokens = None
