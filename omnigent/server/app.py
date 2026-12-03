@@ -11,7 +11,7 @@ import tarfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
@@ -226,6 +226,7 @@ from omnigent.server.user_preferences_store import (
     KeepWarmIdentity,
     SqlAlchemyUserPreferencesStore,
     TerminalKeyboardConflictError,
+    UsageBoardBandsConflictError,
     UserPreferencesUserNotFoundError,
     UserPreferencesValidationError,
     read_keep_warm_settings,
@@ -2629,7 +2630,7 @@ def create_app(
         tunnel_registry=tunnel_registry,
     )
     from omnigent.server.admin_list import resolve_data_dir
-    from omnigent.server.agent_quota import AgentQuotaService
+    from omnigent.server.agent_quota import AgentQuotaService, UsageStorageUnavailableError
     from omnigent.server.routes.agent_quota import create_agent_quota_router
     from omnigent.server.server_config import (
         task_board_enabled,
@@ -5471,7 +5472,18 @@ def create_app(
         "type": "object",
         "additionalProperties": False,
         "required": ["value"],
-        "properties": {"value": {}, "terminal_keyboard": {"type": "object"}},
+        "properties": {
+            "value": {},
+            "terminal_keyboard": {"type": "object"},
+            "usage_board_bands": {
+                "type": "object",
+                "required": ["expected", "next"],
+                "properties": {
+                    key: {"type": "array", "items": {"type": "object"}}
+                    for key in ("expected", "next")
+                },
+            },
+        },
     }
     _preferences_error_responses: dict[int | str, dict[str, Any]] = {
         400: {"description": "Invalid Content-Length header"},
@@ -5557,7 +5569,10 @@ def create_app(
         "/v1/me/preferences/{namespace}",
         response_model=UserPreferencesEnvelope,
         dependencies=[Depends(require_json_content_type)],
-        responses=_preferences_error_responses,
+        responses={
+            **_preferences_error_responses,
+            409: {"description": "The usage pool groups changed before the edit was saved"},
+        },
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -5580,15 +5595,28 @@ def create_app(
             invalid_detail="Invalid preference update",
         )
         assert isinstance(body, UserPreferenceNamespacePatchRequest)
-        try:
-            persisted = await asyncio.to_thread(
-                store.patch_namespace,
-                owner,
-                namespace,
-                body.value,
-                terminal_keyboard=body.terminal_keyboard,
-                create_if_missing=create_if_missing,
+
+        def write() -> dict[str, Any]:
+            pools = (
+                agent_quota_service.usage_board_pool_ids(owner)
+                if namespace == "usage_context" and body.usage_board_bands is not None
+                else nullcontext(None)
             )
+            with pools as live_pools:
+                return store.patch_namespace(
+                    owner,
+                    namespace,
+                    body.value,
+                    terminal_keyboard=body.terminal_keyboard,
+                    usage_board_bands=body.usage_board_bands,
+                    live_usage_pools=live_pools,
+                    create_if_missing=create_if_missing,
+                )
+
+        try:
+            persisted = await asyncio.to_thread(write)
+        except UsageStorageUnavailableError as exc:
+            raise StarletteHTTPException(status_code=503, detail=str(exc)) from exc
         except UserPreferencesUserNotFoundError as exc:
             raise StarletteHTTPException(
                 status_code=401,
@@ -5602,6 +5630,10 @@ def create_app(
                     "change_index": exc.change_index,
                     "message": str(exc),
                 },
+            ) from exc
+        except UsageBoardBandsConflictError as exc:
+            raise HTTPException(
+                status_code=409, detail={"code": "usage_board_bands_conflict", "bands": exc.bands}
             ) from exc
         except UserPreferencesValidationError as exc:
             raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc

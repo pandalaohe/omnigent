@@ -10,12 +10,23 @@ import {
   readSessionCollabPreferences,
 } from "@/lib/sessionCollabPreferences";
 
+const locale = vi.hoisted(() => ({ value: "en" }));
+const sessionCollabState = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
+
+vi.mock("@/lib/uiLanguage", () => ({
+  get uiLanguage() {
+    return locale.value;
+  },
+}));
 vi.mock("@/hooks/useAgentRegistry", async (original) => ({
   ...(await original<typeof AgentRegistry>()),
   useAgentRegistry: () => ({ items: [], isLoading: false, isError: false }),
 }));
 vi.mock("@/hooks/useSessionCollabPreferences", () => ({
-  useSessionCollabPreferences: () => SESSION_COLLAB_DEFAULTS,
+  useSessionCollabPreferences: () => ({
+    ...SESSION_COLLAB_DEFAULTS,
+    ...sessionCollabState.current,
+  }),
 }));
 vi.mock("@/lib/agentLabels", async (original) => ({
   ...(await original<typeof AgentLabels>()),
@@ -39,6 +50,8 @@ vi.mock("@/lib/userPreferencesSync", async (original) => ({
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  locale.value = "en";
+  sessionCollabState.current = {};
 });
 
 it("edits an agent/model exception in place and persists exact model identity", async () => {
@@ -64,4 +77,16 @@ it("edits an agent/model exception in place and persists exact model identity", 
   fireEvent.click(screen.getByRole("button", { name: "Remove exception 1" }));
   fireEvent.click(screen.getByRole("button", { name: "Save quota display" }));
   expect(readSessionCollabPreferences().quotaPeriodRules).toEqual([]);
+});
+
+it("localizes deciding-period exception count in zh-CN", () => {
+  locale.value = "zh-CN";
+  sessionCollabState.current = { quotaPeriods: { codex: "5h", claude: "7d" } };
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <QuotaPreferencesSettings />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText(/2 项例外/)).toBeTruthy();
+  expect(screen.queryByText(/exceptions/)).toBeNull();
 });

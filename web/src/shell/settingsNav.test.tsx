@@ -632,6 +632,13 @@ describe("useSettingsRoute", () => {
     );
     // Idle CLI lives on each Host's card on /system now.
     expect(settingsLegacyDestination("/settings/runtime-resources", false)).toBe("/system");
+    expect(settingsLegacyDestination("/settings/quota", false, true)).toBe(
+      "/usage/board?settings=1",
+    );
+    expect(settingsLegacyDestination("/ml/omnigent-embed/settings/quota", false, true)).toBe(
+      "/ml/omnigent-embed/usage/board?settings=1",
+    );
+    expect(settingsLegacyDestination("/settings/quota", false, false)).toBeNull();
     expect(settingsLegacyDestination("/settings/system-status", false)).toBe("/system?monitor=1");
     expect(settingsLegacyDestination("/settings/context-usage", false)).toBe(
       "/settings/general#context-usage",

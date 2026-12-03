@@ -7,7 +7,21 @@ import {
 } from "@/lib/usageContextPreferences";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+
 import { toDateInput } from "./usageBoardSelect";
+import { t, usageLocaleCode } from "./usageText";
+
+export function usageRanges(): Record<UsageRange["key"], string> {
+  return {
+    today: t("today"),
+    h24: t("hours24"),
+    d7: t("days7"),
+    period: t("thisResetPeriod"),
+    d30: t("days30"),
+    d90: t("days90"),
+    custom: t("customRange"),
+  };
+}
 
 export const USAGE_RANGES = {
   today: "Today",
@@ -21,14 +35,14 @@ export const USAGE_RANGES = {
 export type UsageRange = NonNullable<UsageBoardPreferences["range"]>;
 
 function rangeDates(key: UsageRange["key"], from: string, to: string): string {
-  if (key === "period") return "Each account's own";
+  if (key === "period") return t("eachAccountsOwn");
   if (key === "custom") return `${from} – ${to}`;
   const end = new Date();
   const start = new Date(end);
   if (key === "h24") start.setHours(start.getHours() - 24);
   else start.setDate(start.getDate() - { today: 0, d7: 6, d30: 29, d90: 89 }[key]);
   const format = (date: Date) =>
-    date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    date.toLocaleDateString(usageLocaleCode(), { month: "short", day: "numeric" });
   return `${format(start)} – ${format(end)}`;
 }
 
@@ -52,21 +66,22 @@ export function UsageRangeControl() {
   const from = range.from ?? today;
   const to = range.to ?? today;
   const valid = (date: string) => /^\d{4}-\d{2}-\d{2}$/.test(date) && date <= today;
+  const ranges = usageRanges();
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
           type="button"
-          aria-label="Usage range"
+          aria-label={t("usageRange")}
           className="inline-flex min-h-11 items-center gap-1.5 rounded-md px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring md:min-h-[30px]"
         >
           <CalendarIcon className="size-3.5" aria-hidden="true" />
-          {USAGE_RANGES[range.key]}
+          {ranges[range.key]}
           <ChevronDownIcon className="size-3" aria-hidden="true" />
         </button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-[min(340px,calc(100vw-32px))] gap-1 p-1.5">
-        {Object.entries(USAGE_RANGES).map(([id, name]) => {
+        {Object.entries(ranges).map(([id, name]) => {
           const key = id as UsageRange["key"];
           return (
             <button
@@ -94,10 +109,10 @@ export function UsageRangeControl() {
         {range.key === "custom" ? (
           <div className="flex flex-wrap items-center gap-2 border-t border-border p-2">
             <label className="flex flex-col gap-1 text-xs">
-              From
+              {t("from")}
               <Input
                 type="date"
-                aria-label="Usage from date"
+                aria-label={t("usageFromDate")}
                 className="h-9 w-36"
                 required
                 value={from}
@@ -112,10 +127,10 @@ export function UsageRangeControl() {
               />
             </label>
             <label className="flex flex-col gap-1 text-xs">
-              To
+              {t("to")}
               <Input
                 type="date"
-                aria-label="Usage to date"
+                aria-label={t("usageToDate")}
                 className="h-9 w-36"
                 required
                 value={to}

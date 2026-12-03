@@ -337,6 +337,7 @@ class UsageEvidenceService:
                     row["episode"] = {
                         "recovered_at": neighbor["time"],
                         "recover_event_id": neighbor["id"],
+                        "duration_s": max(0, neighbor["time"] - row["time"]),
                     }
             events.append(row)
         return {

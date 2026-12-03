@@ -20,7 +20,7 @@ import {
   type ChoiceLimit,
   type SessionChoiceDocument,
 } from "./sessionChoiceData";
-import { QuotaPreferencesSettings } from "./QuotaPreferencesSettings";
+import { t as usageText } from "@/pages/usageBoard/usageText";
 import { ChoicePolicySettings } from "./ChoicePolicySettings";
 import { ChoiceLimitRules } from "./ChoiceLimitRules";
 import { ChoiceConversion } from "./ChoiceConversion";
@@ -823,12 +823,6 @@ export function SessionChoiceSettings() {
             )}
           </div>
         </details>
-        <details className="border-t border-border pt-3">
-          <summary className="cursor-pointer text-sm font-medium">Quota display</summary>
-          <div className="mt-3">
-            <QuotaPreferencesSettings />
-          </div>
-        </details>
         <div className="flex flex-wrap items-center gap-3">
           <Button onClick={() => void save()} disabled={saving}>
             {saving ? "Saving…" : "Save session choice"}
@@ -855,9 +849,17 @@ export function SessionChoiceSettings() {
             </span>
           )}
           {usageBoardAvailable(info) && (
-            <Link to="/usage/board" className="text-sm text-primary underline underline-offset-2">
-              Usage board
-            </Link>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+              <Link
+                to="/usage/board?settings=1"
+                className="text-primary underline underline-offset-2"
+              >
+                {usageText("settingsOpenModule")}
+              </Link>
+              <span className="text-xs text-muted-foreground">
+                {usageText("sessionChoiceQuotaLinkHint")}
+              </span>
+            </div>
           )}
         </div>
         {error && (

@@ -56,10 +56,7 @@ vi.mock("@/pages/InboxPage", () => ({
 vi.mock("@/pages/NotFoundPage", () => ({ NotFoundPage: () => <div>not found</div> }));
 vi.mock("@/pages/UsagePage", () => ({ UsagePage: () => <div>usage page</div> }));
 vi.mock("@/pages/usageBoard/UsageBoardPage", () => ({
-  UsageBoardPage: () => <h1>Usage board</h1>,
-}));
-vi.mock("@/pages/usageBoard/UsageAccountPage", () => ({
-  UsageAccountPage: () => <h1>Account reading</h1>,
+  UsageBoardPage: () => <h1>Usage</h1>,
 }));
 
 const floatingPage = vi.hoisted(() => ({ suspend: false }));
@@ -304,6 +301,11 @@ function renderRoute(
 }
 
 describe("Usage board routes", () => {
+  beforeAll(async () => {
+    await import("@/pages/usageBoard");
+  });
+  afterEach(() => cleanup());
+
   it("stays unregistered when the deployment turns the module off", () => {
     renderRoute("/usage/board", {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: false });
     expect(screen.getByText("not found")).toBeInTheDocument();
@@ -316,6 +318,12 @@ describe("Usage board routes", () => {
       expect(screen.queryByText("not found")).toBeNull();
     },
   );
+
+  it("routes /settings/quota to Settings when the deployment turns the module off", async () => {
+    renderRoute("/settings/quota", {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: false });
+    expect(await screen.findByTestId("settings-location")).toHaveTextContent("/settings/quota");
+    expect(screen.queryByText("not found")).toBeNull();
+  });
 });
 
 describe("Task board route", () => {
@@ -610,17 +618,18 @@ describe("board frame routes", () => {
     cleanup();
     patchUsageBoardPreferences({ enabled: true });
   });
-  it.each(["/frame/task-board", "/frame/usage/board"])(
-    "mounts %s without app chrome",
-    async (path) => {
-      renderRoute(path, {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: true });
-      await screen.findByRole("heading", {
-        name: path.includes("usage") ? "Usage board is off" : "Task board is off on this server",
-      });
-      expect(screen.queryByText("app shell")).toBeNull();
-      expect(screen.queryByText("not found")).toBeNull();
-    },
-  );
+  it("keeps /frame/usage/board mounted without app chrome even when sidebar switch is off", async () => {
+    renderRoute("/frame/usage/board", {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: true });
+    await screen.findByRole("heading", { name: "Usage" });
+    expect(screen.queryByText("app shell")).toBeNull();
+    expect(screen.queryByText("not found")).toBeNull();
+  });
+  it("mounts /frame/task-board without app chrome", async () => {
+    renderRoute("/frame/task-board", {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: true });
+    await screen.findByRole("heading", { name: "Task board is off on this server" });
+    expect(screen.queryByText("app shell")).toBeNull();
+    expect(screen.queryByText("not found")).toBeNull();
+  });
   it("keeps first-run setup outside the frame", () => {
     renderRoute(
       "/frame/task-board",
@@ -647,12 +656,12 @@ describe("Usage frame capability transitions", () => {
   }
 
   it.each([
-    ["/frame/usage/board", "Usage board", "/frame/usage/board"],
-    ["/frame/usage/board/account", "Usage board", "/frame/usage/board?account=account"],
+    ["/frame/usage/board", "Usage", "/frame/usage/board"],
+    ["/frame/usage/board/account", "Usage", "/frame/usage/board?pool=account"],
     [
       "/frame/usage/board/account?focus=group",
-      "Account reading",
-      "/frame/usage/board?focus=group&account=account",
+      "Usage",
+      "/frame/usage/board?focus=group&pool=account",
     ],
   ])("keeps %s shell-free as capabilities resolve", async (path, heading, resolvedPath) => {
     function route(info: typeof FALLBACK_SERVER_INFO | "loading") {
@@ -678,7 +687,7 @@ describe("Usage frame capability transitions", () => {
     expect(await screen.findByRole("status", { name: "Loading" })).toBeInTheDocument();
     view.rerender(route({ ...FALLBACK_SERVER_INFO, usage_board_enabled: false }));
     expect(
-      await screen.findByRole("heading", { name: "Usage board is off on this server" }),
+      await screen.findByRole("heading", { name: "Usage is off on this server" }),
     ).toBeInTheDocument();
     expect(screen.queryByText("app shell")).toBeNull();
     expect(screen.queryByText("not found")).toBeNull();

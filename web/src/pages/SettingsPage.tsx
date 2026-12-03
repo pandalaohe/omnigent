@@ -294,6 +294,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { usageBoardAvailable, taskBoardAvailable, isFeatureEnabled } from "@/lib/capabilities";
 import { TaskBoardSettings, TaskBoardSourceSettings } from "@/pages/taskBoard/TaskBoardSettings";
 import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
+import { t as usageText } from "@/pages/usageBoard/usageText";
 import { ParentSessionsSettings } from "@/components/ParentSessionsSettings";
 import { t as autoRotationText } from "@/lib/autoRotationText";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
@@ -572,6 +573,7 @@ export function SettingsPage() {
     const destination = settingsLegacyDestination(
       location.pathname,
       isFeatureEnabled(info, "session_peer_messaging"),
+      usageBoardAvailable(info),
     );
     if (destination) {
       const [path, anchor] = destination.split("#");
@@ -1657,7 +1659,7 @@ function AppearanceSection() {
     setImportError(null);
     try {
       const imported = await readSettingsFile(file);
-      applyImportedSettings(imported);
+      await applyImportedSettings(imported);
 
       // Apply DOM side-effects so imported settings take effect immediately.
       // Note: web-theme is stored as plain string by next-themes, not JSON.
@@ -2863,12 +2865,12 @@ function GeneralSection() {
           </SettingsGroup>
         )}
         {usageBoardAvailable(info) && (
-          <SettingsGroup title="Usage board" testId="settings-group-usage-settings">
-            <ExpandableSettings id="usage-settings" title="Usage board">
+          <SettingsGroup title={usageText("boardTitle")} testId="settings-group-usage-settings">
+            <div id="usage-settings">
               <Suspense fallback={<div className="h-10" />}>
                 <UsageBoardSettingsLazy />
               </Suspense>
-            </ExpandableSettings>
+            </div>
           </SettingsGroup>
         )}
         <ProactiveAgentGroup />

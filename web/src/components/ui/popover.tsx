@@ -5,6 +5,7 @@ import * as PopoverPrimitive from "radix-ui/popover";
 
 import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
+import { usePortalContainer } from "./portalContainer";
 import { keepWheelInsidePortal } from "./portalWheel";
 import { MobileMenuGlassSurface } from "@/components/MobileMenuGlassSurface";
 
@@ -28,11 +29,14 @@ function PopoverContent({
   onWheel,
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Content> & {
-  /** Where it opens; default the app's portal root. */
+  /** Where it opens; default the scoped or app portal root. */
   container?: HTMLElement | null;
 }) {
+  const scopedContainer = usePortalContainer();
   return (
-    <PopoverPrimitive.Portal container={container ?? getEmbedRoot() ?? undefined}>
+    <PopoverPrimitive.Portal
+      container={container ?? scopedContainer ?? getEmbedRoot() ?? undefined}
+    >
       <PopoverPrimitive.Content
         data-slot="popover-content"
         align={align}

@@ -3,8 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { UsageCostPage } from "./UsageCostPage";
-import { UsageAnalysisShares } from "./UsageAnalysisAmounts";
-import { analysisTotals, analysisKey, poolKey, type AnalysisRow } from "./usageAnalysisData";
+import { analysisKey, poolKey, type AnalysisRow } from "./usageAnalysisData";
 import { usageAnalysisV2Fixture } from "./usageActivityFixtures";
 import { filterFromQuery, toQuery } from "./usageAnalysisFilters";
 import { toDateInput } from "./usageBoardSelect";
@@ -60,6 +59,49 @@ function mount(query = "", prefix = "") {
     </QueryClientProvider>,
   );
 }
+
+it("sends the selected model set and renders the returned model share", async () => {
+  const respond = fetchMock.getMockImplementation()!;
+  const models = ["claude-sonnet", "gpt-selected"];
+  fetchMock.mockImplementation((path: string, init?: RequestInit) => {
+    const url = new URL(path, "https://app.example.test");
+    if (!url.pathname.endsWith("/analysis")) return respond(path, init);
+    const data = usageAnalysisV2Fixture(url.searchParams);
+    data.model_shares = [
+      {
+        name: "Claude",
+        tokens: 75,
+        cost: null,
+        metrics: {
+          tokens: 105,
+          requests: 20,
+          failed: 3,
+          complete: true,
+          tokens_complete: true,
+          failure_pct: 15,
+          token_share_pct: 62.5,
+        },
+      },
+    ];
+    return Response.json(data);
+  });
+  mount("?group=model&model=gpt-selected&model=claude-sonnet");
+  const fold = (await screen.findByText(/Token.*cost share/i, { selector: "summary" })).closest(
+    "details",
+  )!;
+  fold.open = true;
+  fireEvent(fold, new Event("toggle"));
+  expect(await within(fold).findByText("62.50% / Unknown")).toBeVisible();
+  expect(
+    fetchMock.mock.calls.some(([path]) => {
+      const url = new URL(String(path), "https://app.example.test");
+      return (
+        url.pathname.endsWith("/analysis") &&
+        JSON.stringify(url.searchParams.getAll("model")) === JSON.stringify(models)
+      );
+    }),
+  ).toBe(true);
+});
 
 it.each(["", "/frame"])(
   "shows evidence bounds and the split share in the %s shell",
@@ -135,36 +177,9 @@ function row(overrides: Partial<AnalysisRow> = {}): AnalysisRow {
     ...overrides,
   };
 }
-it("uses request-weighted failures and preserves valid zero tokens", () => {
-  expect(analysisTotals([row({ tokens: 0 })]).tokens).toBe(0);
-  expect(analysisTotals([row(), row({ requests: 30, failed: 3 })]).failure).toBe(7.5);
-});
-it("does not turn partial or absent counters into known zero", () => {
-  expect(analysisTotals([row({ failed: null })]).failure).toBeNull();
-  expect(analysisTotals([row({ tokens: null })]).tokens).toBeNull();
-  expect(analysisTotals([row()], true).tokens).toBeNull();
-  expect(analysisTotals([]).tokens).toBeNull();
-});
-it("ignores money-channel tokens and never assigns historical parent rows to a pool", () => {
-  expect(analysisTotals([row(), row({ contributes_usage: false, tokens: 99999 })]).tokens).toBe(
-    100,
-  );
+it("never assigns historical parent rows to a pool", () => {
   expect(analysisKey(row({ pool_id: "p", attributed: false }), "pool")).toBeNull();
   expect(analysisKey(row({ pool_id: "p", attributed: true }), "pool")).toBe(poolKey("a", "p"));
-});
-it("combines versioned model identities into the target families and keeps other models together", () => {
-  render(
-    <UsageAnalysisShares
-      incomplete={false}
-      rows={[
-        row({ model: "anthropic/claude-sonnet", tokens: 100 }),
-        row({ model: "claude-opus", tokens: 200 }),
-        row({ model: "unclassified", tokens: 100 }),
-      ]}
-    />,
-  );
-  expect(screen.getByRole("button", { name: "Claude token share 75.00%" })).toBeVisible();
-  expect(screen.getByRole("button", { name: "Other token share 25.00%" })).toBeVisible();
 });
 
 it("round-trips repeated values and defaults over ranges, groupings, Unicode and blank tags", () => {
@@ -193,9 +208,10 @@ it("round-trips repeated values and defaults over ranges, groupings, Unicode and
     }
   }
   const raw = new URLSearchParams(
-    "host=z&host=a&host=z&range=d30&theme=dark&group=account&agent=&agent=BAD&slot=2-24&day=2026-02-30&tz=UTC&from=2026-01-01",
+    "host=z&host=a&host=z&range=d30&theme=dark&settings=1&group=account&agent=&agent=BAD&slot=2-24&day=2026-02-30&tz=UTC&from=2026-01-01",
   );
-  expect(toQuery(read(raw), raw).toString()).toBe("host=a&host=z&agent=&theme=dark");
+  expect(toQuery(read(raw), raw).toString()).toBe("host=a&host=z&agent=&theme=dark&settings=1");
+  expect(toQuery(read(raw), raw, true).has("settings")).toBe(false);
   expect(
     toQuery(read(new URLSearchParams("model=%EE%80%80&model=%F0%9F%A6%8A"))).getAll("model"),
   ).toEqual(["\uE000", "🦊"]);

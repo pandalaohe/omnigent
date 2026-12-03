@@ -314,6 +314,108 @@ def test_store_patch_namespace_round_trips_mobile_menu_pins(db_uri: str) -> None
     assert terminal["settings"]["mobile_menu_pins"] == value
 
 
+def test_usage_board_rebases_stale_arrangement_without_overwriting_other_edits(
+    db_uri: str,
+) -> None:
+    phone = SqlAlchemyUserPreferencesStore(db_uri)
+    desktop = SqlAlchemyUserPreferencesStore(db_uri)
+    owner = "local"
+    first = {"id": "one", "name": "One", "open": True, "accounts": ["a", "b"]}
+    second = {"id": "two", "name": "Two", "open": True, "accounts": []}
+    original = [first, second]
+    moved = [{**first, "accounts": ["b"]}, {**second, "accounts": ["a"]}]
+    phone.patch_namespace(
+        owner,
+        "usage_context",
+        {"board": {"enabled": True}},
+        usage_board_bands={"expected": [], "next": original},
+    )
+    phone.patch_namespace(
+        owner, "usage_context", {}, usage_board_bands={"expected": original, "next": moved}
+    )
+    displayed = desktop.patch_namespace(
+        owner, "usage_context", {"board": {"windows": {"b": "weekly"}, "bands": original}}
+    )
+    assert displayed["settings"]["usage_context"]["board"] == {
+        "bands": moved,
+        "enabled": True,
+        "windows": {"b": "weekly"},
+    }
+    with pytest.raises(ValueError, match="changed"):
+        desktop.patch_namespace(
+            owner, "usage_context", {}, usage_board_bands={"expected": original, "next": []}
+        )
+    renamed = [moved[0], {**moved[1], "name": "Renamed"}]
+    saved = desktop.patch_namespace(
+        owner, "usage_context", {}, usage_board_bands={"expected": moved, "next": renamed}
+    )
+    assert saved["settings"]["usage_context"]["board"]["bands"] == renamed
+
+
+def test_usage_board_visibility_merges_independent_pool_edits(db_uri: str) -> None:
+    phone = SqlAlchemyUserPreferencesStore(db_uri)
+    desktop = SqlAlchemyUserPreferencesStore(db_uri)
+    owner = "local"
+    phone.patch_namespace(owner, "usage_context", {"board": {"hidden": {"a": False}}})
+    saved = desktop.patch_namespace(owner, "usage_context", {"board": {"hidden": {"b": False}}})
+    assert saved["settings"]["usage_context"]["board"]["hidden"] == ["a", "b"]
+    phone.patch_namespace(owner, "usage_context", {"board": {"hidden": {"a": True}}})
+    saved = desktop.patch_namespace(owner, "usage_context", {"board": {"hidden": ["a"]}})
+    assert saved["settings"]["usage_context"]["board"]["hidden"] == ["b"]
+
+
+def test_usage_board_drops_obsolete_pool_members_under_the_arrangement_lock(db_uri: str) -> None:
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    band = {"id": "all", "name": "All", "open": True, "accounts": ["deleted", "live"]}
+    saved = store.patch_namespace(
+        "local",
+        "usage_context",
+        {},
+        usage_board_bands={"expected": [], "next": [band]},
+        live_usage_pools={"live"},
+    )
+    assert saved["settings"]["usage_context"]["board"]["bands"] == [{**band, "accounts": ["live"]}]
+
+
+@pytest.mark.asyncio
+async def test_usage_board_api_rejects_stale_pool_membership(
+    db_uri: str, runtime_init: None, tmp_path: Path
+) -> None:
+    from omnigent.usage.contract import UsageReportV2
+
+    app = _preferences_app(db_uri, tmp_path)
+    service = app.state.agent_quota_service
+    owner = "alice@example.test"
+    for subject, account in (
+        (owner, "live"),
+        (owner, "deleted"),
+        ("other@example.test", "foreign"),
+    ):
+        service.report_account(
+            subject, account, UsageReportV2(schema_version=2, observed_at=time.time())
+        )
+    assert service.delete_account(owner, "deleted")
+    band = {
+        "id": "all",
+        "name": "All",
+        "open": True,
+        "accounts": ["deleted", "live", "foreign", "codex"],
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"x-test-user": owner},
+    ) as client:
+        saved = await client.patch(
+            "/v1/me/preferences/usage_context",
+            json={"value": {}, "usage_board_bands": {"expected": [], "next": [band]}},
+        )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["settings"]["usage_context"]["board"]["bands"] == [
+        {**band, "accounts": ["live", "codex"]}
+    ]
+
+
 def test_store_patches_of_sibling_namespaces_merge_across_instances(db_uri: str) -> None:
     """Two stores patching different namespaces: the second envelope has both."""
     first = SqlAlchemyUserPreferencesStore(db_uri)

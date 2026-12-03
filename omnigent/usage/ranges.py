@@ -2,15 +2,37 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from math import ceil
+from math import ceil, floor
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 from omnigent.usage.contract import UsagePeriodView
 
 RangeKey = Literal["today", "h24", "d7", "period", "d30", "d90", "custom"]
+
+
+def wall_hour_slot(at: int, first_day: date, zone: ZoneInfo) -> int:
+    local = datetime.fromtimestamp(at, zone)
+    return (local.date() - first_day).days * 24 + local.hour
+
+
+def _prior_wall_cutoff(local_now: datetime, zone: ZoneInfo) -> float:
+    wall = local_now.replace(tzinfo=None) - timedelta(days=1)
+    stamps = sorted(wall.replace(tzinfo=zone, fold=fold).timestamp() for fold in (0, 1))
+
+    def local_clock(stamp: float) -> datetime:
+        return datetime.fromtimestamp(stamp, zone).replace(tzinfo=None)
+
+    if local_clock(stamps[-1]) == wall:
+        # The comparison includes both occurrences of a repeated hour.
+        return stamps[-1]
+    # A missing hour contributes no bucket. End precisely at the transition,
+    # before any readings from the next real hour enter the prior span.
+    interval = range(int(stamps[0]), ceil(stamps[-1]) + 1)
+    return interval[bisect_left(interval, wall, key=local_clock)]
 
 
 @dataclass(frozen=True)
@@ -64,9 +86,18 @@ def range_spans(
         raise ValueError("Unknown usage range")
     current = Span.starting(start, end)
     if key == "today":
-        previous_start = midnight(local_now.date() - timedelta(days=1))
-        # Calendar arithmetic keeps the same local clock through a DST change.
-        previous_end = (local_now - timedelta(days=1)).timestamp()
+        previous_day = local_now.date() - timedelta(days=1)
+        previous_start = midnight(previous_day)
+        previous_end = _prior_wall_cutoff(local_now, zone)
+        last_hour = (ceil(now) - 1) // 3600 * 3600
+        last_slot = wall_hour_slot(last_hour, local_now.date(), zone)
+        prior_hours = range(floor(previous_start / 3600) * 3600, ceil(previous_end), 3600)
+        # At the start of a repeated hour, neither prior copy belongs to the
+        # comparison until the current chart actually has that wall-hour slot.
+        previous_end = next(
+            (hour for hour in prior_hours if wall_hour_slot(hour, previous_day, zone) > last_slot),
+            previous_end,
+        )
         previous = Span.starting(previous_start, previous_end)
     else:
         # The previous span ends at the accounting boundary, with the same

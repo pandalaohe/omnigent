@@ -2,21 +2,17 @@ import { nanoid } from "nanoid";
 import { cloneElement, useId, useState, type ReactElement } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "@/lib/routing";
-import { boardExitProps, useBoardPath } from "@/lib/boardFrame";
+import { useBoardPath } from "@/lib/boardFrame";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import type { UsageAccountView } from "./usageBoardData";
 import { usageJson } from "./usagePriceSourceData";
 import { UsageName } from "./UsageName";
-import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
-import { formatMoney } from "./usageBoardFormat";
-import { interfaceText } from "@/lib/interfaceText";
-import type { UsageAccountActivity } from "./usageActivityData";
 import { t } from "./usageText";
 import {
   CURRENCIES,
-  COST_CLASSES,
+  costClasses,
   accountCostClass,
   RATE_KEYS,
   PRICING_QUERY_KEY,
@@ -61,7 +57,9 @@ export function UsagePricingPanel({
       className="usage-pricing border-t border-border py-3"
       open={["#usage-pricing", "#usage-settings"].includes(location.hash) ? true : undefined}
     >
-      <summary className="min-h-8 cursor-pointer text-sm font-semibold">Pricing</summary>
+      <summary className="min-h-8 cursor-pointer text-sm font-semibold">
+        {t("settingsPricingTitle")}
+      </summary>
       <PricingEditor
         accounts={accounts}
         accountId={accountId}
@@ -105,13 +103,13 @@ function PricingEditor({
       <div className="py-2 text-xs text-muted-foreground">
         {query.error ? (
           <>
-            <p role="alert">Pricing could not be read. Your saved cards have not changed.</p>
+            <p role="alert">{t("pricingReadError")}</p>
             <Button size="sm" variant="ghost" onClick={() => void query.refetch()}>
-              Retry pricing
+              {t("pricingRetry")}
             </Button>
           </>
         ) : (
-          "Reading pricing…"
+          t("pricingReading")
         )}
       </div>
     );
@@ -164,10 +162,10 @@ function PricingEditor({
     const id = `card-${nanoid()}`;
     const next: PricingCard =
       copy && card
-        ? { ...structuredClone(card), id, name: `${card.name} copy` }
+        ? { ...structuredClone(card), id, name: t("pricingCardCopyName", { name: card.name }) }
         : {
             id,
-            name: "New card",
+            name: t("pricingNewCard"),
             retail_amount: monthlyFee != null ? String(monthlyFee) : "",
             purchase_currency: monthlyFee != null ? "USD" : "CNY",
             allowance_usd: accountCostClass(baseline, parent) === "subscription" ? null : "",
@@ -198,7 +196,7 @@ function PricingEditor({
     ? JSON.stringify([card.target_kind, card.target_id, card.parent_account_id])
     : "";
   if (card && !targets.some((item) => item.key === target))
-    targets.push({ key: target, label: `${card.target_id} (retained)` });
+    targets.push({ key: target, label: t("pricingTargetRetained", { id: card.target_id }) });
   const paid = card
     ? multiplyDecimal(
         card.retail_amount,
@@ -212,7 +210,7 @@ function PricingEditor({
     const invalid = validatePricing(baseline);
     setFields(invalid);
     if (Object.keys(invalid).length) {
-      setError(new PricingSaveError("Check the highlighted fields before saving.", 422));
+      setError(new PricingSaveError(t("pricingCheckFields"), 422));
       return;
     }
     setSaving(true);
@@ -253,6 +251,7 @@ function PricingEditor({
       setSaving(false);
     }
   }
+  const classNames = costClasses();
   return (
     <fieldset disabled={saving} className="min-w-0 border-0 p-0">
       {(accountId ? accounts.filter((item) => item.id === accountId) : accounts).map((account) => (
@@ -270,10 +269,13 @@ function PricingEditor({
             }
           >
             <option value="">
-              Automatic ·{" "}
-              {COST_CLASSES[baseline.account_class_defaults?.[account.id] as CostClass] ?? "Unset"}
+              {t("automaticPrefix", {
+                class:
+                  classNames[baseline.account_class_defaults?.[account.id] as CostClass] ??
+                  t("unsetLabel"),
+              })}
             </option>
-            {Object.entries(COST_CLASSES).map(([key, label]) => (
+            {Object.entries(classNames).map(([key, label]) => (
               <option key={key} value={key}>
                 {label}
               </option>
@@ -282,11 +284,11 @@ function PricingEditor({
         </Field>
       ))}
       {accountId && accountCostClass(baseline, accountId) === null ? (
-        <p className="usage-caption">Set a cost class to show money.</p>
+        <p className="usage-caption">{t("setCostClassPrompt")}</p>
       ) : null}
       <div className="usage-pricing-defaults">
         <DecimalField
-          label="Default discount"
+          label={t("defaultDiscountLabel")}
           value={baseline.defaults.default_discount}
           money={false}
           error={errors["defaults.default_discount"]}
@@ -294,7 +296,7 @@ function PricingEditor({
             edit({ ...baseline, defaults: { ...baseline.defaults, default_discount: value } })
           }
         />
-        <Field label="Display currency">
+        <Field label={t("displayCurrencyLabel")}>
           <select
             value={baseline.defaults.display_currency}
             onChange={(event) => {
@@ -317,12 +319,10 @@ function PricingEditor({
       </div>
       <details className="text-xs">
         <summary className="min-h-8 cursor-pointer text-muted-foreground">
-          Currency conversions
+          {t("pricingCurrencyConversions")}
         </summary>
         {currencyChanged ? (
-          <p className="py-1 text-muted-foreground">
-            Save the display currency first; conversion rates are cleared when it changes.
-          </p>
+          <p className="py-1 text-muted-foreground">{t("pricingSaveCurrencyFirst")}</p>
         ) : null}
         <div className="grid gap-2 sm:grid-cols-3">
           {CURRENCIES.map((currency) =>
@@ -361,7 +361,7 @@ function PricingEditor({
       ["subscription", "prepaid"].includes(accountCostClass(baseline, accountId) ?? "") ||
       cards.length > 0 ? (
         <div className="usage-pricing-card-list">
-          <Field label="Purchased card">
+          <Field label={t("pricingPurchasedCard")}>
             {cards.length > COMBOBOX_OPTION_THRESHOLD ? (
               <Combobox
                 mode="select"
@@ -371,17 +371,17 @@ function PricingEditor({
                 }))}
                 value={card?.id ?? ""}
                 onValueChange={setSelected}
-                aria-label="Purchased card"
+                aria-label={t("pricingPurchasedCard")}
                 className="h-auto w-full rounded-none! bg-transparent p-0"
               />
             ) : (
               <select
                 value={card?.id ?? ""}
-                title={card ? `${card.name} · ${card.starts_on}` : "No saved cards"}
+                title={card ? `${card.name} · ${card.starts_on}` : t("pricingNoSavedCards")}
                 onChange={(event) => setSelected(event.target.value)}
               >
                 {!cards.length ? (
-                  <option value="">No saved cards</option>
+                  <option value="">{t("pricingNoSavedCards")}</option>
                 ) : (
                   cards.map((item) => (
                     <option
@@ -397,25 +397,25 @@ function PricingEditor({
             )}
           </Field>
           <Button variant="outline" size="sm" onClick={() => newCard()}>
-            Add card
+            {t("pricingAddCard")}
           </Button>
           {card ? (
             <Button variant="ghost" size="sm" onClick={() => newCard(true)}>
-              Copy card
+              {t("pricingCopyCard")}
             </Button>
           ) : null}
         </div>
       ) : (
         <p className="usage-caption">
           {accountId && accountCostClass(baseline, accountId) === "free"
-            ? "Free accounts show usage and quota only."
-            : "No purchase card required."}
+            ? t("pricingFreeOnlyNote")
+            : t("pricingNoCardRequired")}
         </p>
       )}
       {card ? (
         <div className="usage-pricing-editor" key={card.id}>
           <div className="usage-pricing-two">
-            <Field label="Card name" error={errors[prefix + "name"]}>
+            <Field label={t("pricingCardName")} error={errors[prefix + "name"]}>
               <Input
                 value={card.name}
                 title={card.name}
@@ -423,7 +423,7 @@ function PricingEditor({
                 onChange={(event) => editCard({ name: event.target.value })}
               />
             </Field>
-            <Field label="Account or pool" error={errors[prefix + "target_id"]}>
+            <Field label={t("pricingAccountOrPool")} error={errors[prefix + "target_id"]}>
               {targets.length > COMBOBOX_OPTION_THRESHOLD ? (
                 <Combobox
                   mode="select"
@@ -437,7 +437,7 @@ function PricingEditor({
                     ];
                     editCard({ target_kind: kind, target_id: id, parent_account_id: parent });
                   }}
-                  aria-label="Account or pool"
+                  aria-label={t("pricingAccountOrPool")}
                   className="h-auto w-full rounded-none! bg-transparent p-0"
                 />
               ) : (
@@ -464,12 +464,12 @@ function PricingEditor({
           </div>
           <div className="usage-pricing-two">
             <DecimalField
-              label="Retail price"
+              label={t("pricingRetailPrice")}
               value={card.retail_amount}
               error={errors[prefix + "retail_amount"]}
               onChange={(value) => editCard({ retail_amount: value })}
             />
-            <Field label="Purchase currency">
+            <Field label={t("pricingPurchaseCurrency")}>
               <select
                 value={card.purchase_currency}
                 onChange={(event) =>
@@ -482,32 +482,32 @@ function PricingEditor({
               </select>
             </Field>
             <DecimalField
-              label="USD allowance per reset"
+              label={t("pricingAllowanceUsd")}
               value={card.allowance_usd ?? ""}
               optional={card.repeats}
               error={errors[prefix + "allowance_usd"]}
               onChange={(value) => editCard({ allowance_usd: value || null })}
             />
-            <Field label="Billing period">
+            <Field label={t("pricingBillingPeriod")}>
               <select
                 value={card.period_kind}
                 onChange={(event) =>
                   editCard({ period_kind: event.target.value as PricingCard["period_kind"] })
                 }
               >
-                <option value="week">Week</option>
-                <option value="month">Month</option>
-                <option value="month_weekly_reset">Month · weekly reset</option>
+                <option value="week">{t("pricingPeriodWeek")}</option>
+                <option value="month">{t("pricingPeriodMonth")}</option>
+                <option value="month_weekly_reset">{t("pricingPeriodMonthWeekly")}</option>
               </select>
             </Field>
-            <Field label="Starts on" error={errors[prefix + "starts_on"]}>
+            <Field label={t("pricingStartsOn")} error={errors[prefix + "starts_on"]}>
               <Input
                 type="date"
                 value={card.starts_on}
                 onChange={(event) => editCard({ starts_on: event.target.value })}
               />
             </Field>
-            <Field label="Timezone" error={errors[prefix + "timezone"]}>
+            <Field label={t("pricingTimezone")} error={errors[prefix + "timezone"]}>
               <Input
                 value={card.timezone}
                 onChange={(event) => editCard({ timezone: event.target.value })}
@@ -523,10 +523,10 @@ function PricingEditor({
                   checked={card.repeats ?? false}
                   onChange={(event) => editCard({ repeats: event.target.checked, ends_on: null })}
                 />
-                Automatic renewal
+                {t("pricingAutoRenewal")}
               </label>
               {card.repeats ? (
-                <Field label="Ends on (exclusive)" error={errors[prefix + "ends_on"]}>
+                <Field label={t("pricingEndsOn")} error={errors[prefix + "ends_on"]}>
                   <Input
                     type="date"
                     value={card.ends_on ?? ""}
@@ -543,7 +543,7 @@ function PricingEditor({
                   const next = {
                     ...structuredClone(card),
                     id,
-                    name: `${card.name} replacement`,
+                    name: t("pricingCardReplacementName", { name: card.name }),
                     starts_on: card.ends_on!,
                     ends_on: null,
                   };
@@ -551,12 +551,12 @@ function PricingEditor({
                   setSelected(id);
                 }}
               >
-                End here and start a new card
+                {t("pricingEndAndStartNew")}
               </Button>
             </>
           ) : null}
           <DecimalField
-            label="Card discount"
+            label={t("pricingCardDiscount")}
             money={false}
             optional
             value={card.discount_override ?? ""}
@@ -564,12 +564,9 @@ function PricingEditor({
             error={errors[prefix + "discount_override"]}
             onChange={(value) => editCard({ discount_override: value || null })}
           />
-          <p className="text-xs text-muted-foreground">
-            Blank uses the default. A card discount replaces the default; saving recalculates
-            history. Used cards remain editable.
-          </p>
+          <p className="text-xs text-muted-foreground">{t("pricingCardDiscountHint")}</p>
           <details className="text-xs" open={!!card.rates_usd_per_million}>
-            <summary className="min-h-8 cursor-pointer">Token rates · USD / 1M</summary>
+            <summary className="min-h-8 cursor-pointer">{t("pricingTokenRatesTitle")}</summary>
             <label className="flex min-h-9 items-center gap-2">
               <input
                 type="checkbox"
@@ -582,11 +579,11 @@ function PricingEditor({
                   })
                 }
               />
-              Use card token rates
+              {t("pricingUseCardRates")}
             </label>
             {card.rates_usd_per_million ? (
               <>
-                <Field label="Rate model (optional)">
+                <Field label={t("pricingRateModel")}>
                   <Input
                     maxLength={128}
                     value={card.rates_usd_per_million.model ?? ""}
@@ -615,42 +612,39 @@ function PricingEditor({
                     })
                   }
                 />
-                <p className="text-muted-foreground">
-                  Blank card fields inherit the account price, then the current imported or built-in
-                  price. With no model named, set fields apply only when the covered usage has one
-                  model.
-                </p>
+                <p className="text-muted-foreground">{t("pricingCardRateInheritNote")}</p>
               </>
             ) : null}
           </details>
           <output
             className="block rounded-lg bg-muted/40 px-3 py-2 text-sm"
-            aria-label="Card payment preview"
+            aria-label={t("pricingCardPaymentAria")}
           >
-            Full period paid · {card.purchase_currency} {decimalDisplay(paid)}
+            {t("pricingFullPeriodPaid")} · {card.purchase_currency} {decimalDisplay(paid)}
             {card.purchase_currency !== baseline.defaults.display_currency
               ? ` · ${baseline.defaults.display_currency} ${decimalDisplay(converted)}`
               : ""}
           </output>
           <p className="text-xs text-muted-foreground">
-            {card.repeats
-              ? "Renewals create payments only when their period starts. Editing this card recalculates past periods."
-              : "One purchase only. Weekly resets do not add another payment."}{" "}
-            Quota remaining comes from provider readings.
+            {card.repeats ? t("pricingRenewalsNote") : t("pricingOnePurchaseNote")}{" "}
+            {t("pricingQuotaRemainingFromProvider")}
           </p>
         </div>
       ) : (
-        <p className="py-2 text-xs text-muted-foreground">
-          Add an actual purchase to set its pricing baseline.
-        </p>
+        <p className="py-2 text-xs text-muted-foreground">{t("pricingAddPurchaseHint")}</p>
       )}
       {preview ? (
-        <output aria-label="Recomputed past periods" className="block usage-card-note">
+        <output aria-label={t("pricingRecomputedAria")} className="block usage-card-note">
           {preview.history?.map((item) => (
             <p key={item.card_id}>
-              {baseline.cards.find((purchase) => purchase.id === item.card_id)?.name} ·{" "}
-              {item.starts_on} · {item.periods} periods · {item.payment.currency}{" "}
-              {decimalDisplay(item.payment.low)} each · {decimalDisplay(item.total.low)} total
+              {t("pricingPreviewRow", {
+                name: baseline.cards.find((purchase) => purchase.id === item.card_id)?.name ?? "",
+                startsOn: item.starts_on,
+                periods: item.periods,
+                currency: item.payment.currency ?? "",
+                each: decimalDisplay(item.payment.low),
+                total: decimalDisplay(item.total.low),
+              })}
             </p>
           ))}
         </output>
@@ -672,14 +666,14 @@ function PricingEditor({
                     setPreviewFor(null);
                     setOriginal(latest.data);
                     setError(null);
-                    setMessage("Draft reapplied to the latest revision. Review and save.");
+                    setMessage(t("pricingReappliedMsg"));
                   }
                 } catch {
-                  setError(new PricingSaveError("Could not refresh pricing. Draft retained.", 0));
+                  setError(new PricingSaveError(t("pricingRefreshError"), 0));
                 }
               }}
             >
-              Refresh and reapply draft
+              {t("pricingRefreshButton")}
             </Button>
           ) : null}
         </div>
@@ -694,7 +688,7 @@ function PricingEditor({
       </p>
       <div className="flex gap-2">
         <Button size="sm" disabled={!draft} onClick={() => void save()}>
-          {saving ? "Saving…" : "Save pricing"}
+          {saving ? t("savingEllipsis") : t("savePricingButton")}
         </Button>
         <Button
           variant="ghost"
@@ -705,11 +699,11 @@ function PricingEditor({
             setOriginal(null);
             setFields({});
             setError(null);
-            setMessage("Draft cancelled.");
+            setMessage(t("draftCancelledMessage"));
             setPreview(null);
           }}
         >
-          Cancel pricing
+          {t("cancelPricingButton")}
         </Button>
       </div>
     </fieldset>
@@ -763,11 +757,11 @@ function AccountPriceTable({
   return (
     <section
       className="usage-pricing-editor border-t border-border pt-3"
-      aria-label="Account model prices"
+      aria-label={t("accountModelPricesLabel")}
     >
-      <h3 className="usage-card-title">Account model prices · USD / 1M</h3>
+      <h3 className="usage-card-title">{t("accountModelPricesHeading")}</h3>
       {!accountId ? (
-        <Field label="Price account">
+        <Field label={t("priceAccountLabel")}>
           {accounts.length > COMBOBOX_OPTION_THRESHOLD ? (
             <Combobox
               mode="select"
@@ -777,7 +771,7 @@ function AccountPriceTable({
               }))}
               value={parent}
               onValueChange={setSelectedAccount}
-              aria-label="Price account"
+              aria-label={t("priceAccountLabel")}
               className="h-auto w-full rounded-none! bg-transparent p-0"
             />
           ) : (
@@ -792,7 +786,7 @@ function AccountPriceTable({
         </Field>
       ) : null}
       <div className="usage-pricing-card-list">
-        <Field label="Model id">
+        <Field label={t("pricingModelIdLabel")}>
           <Input
             value={newModel}
             maxLength={128}
@@ -815,7 +809,7 @@ function AccountPriceTable({
             setNewModel("");
           }}
         >
-          Add model price
+          {t("pricingAddModelPrice")}
         </Button>
       </div>
       {models.map((model) => (
@@ -846,14 +840,9 @@ function AccountPriceTable({
         </fieldset>
       ))}
       {!models.length ? (
-        <p className="text-xs text-muted-foreground">Add a model id to override its prices.</p>
+        <p className="text-xs text-muted-foreground">{t("pricingAddModelOverrideHint")}</p>
       ) : null}
-      <p className="text-xs text-muted-foreground">
-        Grey values show current inherited prices. Changing any field recalculates this model's
-        history using your overrides plus current prices. Clear every override to restore recorded
-        valuations; these can differ from today's grey values. Missing imported models keep their
-        overrides.
-      </p>
+      <p className="text-xs text-muted-foreground">{t("pricingOverridesHelp")}</p>
     </section>
   );
 }
@@ -919,22 +908,28 @@ function RateInputs({
             (card ? account?.[key] : null) ?? prices?.imported?.[key] ?? prices?.builtin?.[key];
           const layer =
             card && account?.[key] != null
-              ? "Account price"
+              ? t("accountPriceLayer")
               : prices?.imported?.[key] != null
-                ? "Current imported price"
-                : "Built-in price";
+                ? t("currentImportedPriceLayer")
+                : t("builtInPriceLayer");
+          const rateNames = [
+            t("rateRead"),
+            t("rateWrite"),
+            t("rateCacheRead"),
+            t("rateCacheWrite"),
+          ];
           return (
             <DecimalField
               key={key}
-              label={labelPrefix + ["Read", "Write", "Cache read", "Cache write"][index]}
+              label={labelPrefix + rateNames[index]}
               value={rates[key] ?? ""}
               optional
               error={errors[prefix + key]}
-              placeholder={inherited != null ? decimalDisplay(inherited) : "Unknown"}
+              placeholder={inherited != null ? decimalDisplay(inherited) : t("overviewUnknown")}
               hint={
                 inherited != null
-                  ? `${layer}: USD ${decimalDisplay(inherited)} / 1M`
-                  : "No inherited price available"
+                  ? t("inheritedPriceHint", { layer, price: decimalDisplay(inherited) })
+                  : t("noInheritedPriceHint")
               }
               onChange={(value) => onChange({ ...rates, [key]: value || null })}
             />
@@ -942,14 +937,11 @@ function RateInputs({
         })}
       </div>
       {model && prices && !prices.imported ? (
-        <p className="text-xs text-muted-foreground">
-          This model is missing from the imported list. Overrides are retained; blank fields use
-          built-in prices when available.
-        </p>
+        <p className="text-xs text-muted-foreground">{t("modelMissingFromImportedNote")}</p>
       ) : null}
       {model && query.error ? (
         <p role="alert" className="text-xs text-destructive">
-          Inherited prices could not be read. Your draft is retained.
+          {t("pricingInheritedReadError")}
         </p>
       ) : null}
     </>
@@ -1018,7 +1010,7 @@ function DecimalField({
         }
         aria-invalid={!!error}
         aria-describedby={error ? id : undefined}
-        placeholder={placeholder ?? (optional ? "Not set" : "")}
+        placeholder={placeholder ?? (optional ? t("pricingNotSet") : "")}
         title={hint}
         onFocus={() => setEditing(true)}
         onBlur={() => setEditing(false)}
@@ -1033,67 +1025,28 @@ function DecimalField({
   );
 }
 
-export function UsagePricingSummary({
-  accountId,
-  accounts,
-  amounts,
-}: {
-  accountId?: string;
-  accounts?: UsageAccountView[];
-  amounts?: UsageAccountActivity[];
-}) {
-  const board = useUsageContextPreferences().board;
-  const ids = new Set(accountId ? [accountId] : accounts?.map(({ id }) => id));
-  const single = accountId ?? (accounts?.length === 1 ? accounts[0].id : undefined);
-  const amountsById = new Map(amounts?.map((amount) => [amount.account, amount]));
+export function UsagePricingSummary({ accountId }: { accountId: string }) {
   const boardPath = useBoardPath();
   const query = usePricingBaseline();
   const cards =
-    query.data?.cards.filter((card) => ids.has(card.parent_account_id ?? card.target_id)) ?? [];
-  const kind = query.data && single ? accountCostClass(query.data, single) : null;
-  if (accountId && (kind === "free" || kind === "metered")) return null;
+    query.data?.cards.filter((card) => accountId === (card.parent_account_id ?? card.target_id)) ??
+    [];
+  const kind = query.data ? accountCostClass(query.data, accountId) : null;
+  if (kind === "free" || kind === "metered") return null;
+  const paidByCard = new Map(
+    query.data?.history?.map(({ card_id, payment }) => [card_id, payment.low]),
+  );
   return (
     <section className="usage-card">
       <div className="flex items-center justify-between">
         <h2 className="usage-card-title">{t("overviewPricing")}</h2>
         <Link
           className="inline-flex min-h-11 items-center text-xs underline"
-          to={
-            single
-              ? boardPath(`/usage/board/${encodeURIComponent(single)}/settings#usage-pricing`)
-              : "/settings/general#usage-settings"
-          }
-          {...(!single ? boardExitProps() : {})}
+          to={boardPath(`/usage/board/${encodeURIComponent(accountId)}/settings#usage-pricing`)}
         >
           {t("overviewEditPricing")}
         </Link>
       </div>
-      {accounts?.map((account) => {
-        const fee = board.fees?.[account.id];
-        if (fee === undefined) return null;
-        const activity = amountsById.get(account.id);
-        const spanDays = activity
-          ? (activity.span.until - activity.span.requested_from) / 86400
-          : null;
-        const equivalent = spanDays === null ? null : (fee * spanDays) / 30;
-        const cost = activity?.totals.cost_usd;
-        return (
-          <div key={account.id} className="usage-row flex-wrap">
-            <UsageName className="flex-1">{account.display_name}</UsageName>
-            <span>
-              {t("overviewMonthlyFee")} {formatMoney(fee)}
-            </span>
-            {equivalent !== null ? (
-              <span>
-                {t("overviewPeriodFee")} {formatMoney(equivalent)}
-              </span>
-            ) : null}
-            {equivalent && cost != null ? (
-              <span>{t("overviewDollarBuys", { amount: formatMoney(cost / equivalent) })}</span>
-            ) : null}
-          </div>
-        );
-      })}
       {cards.length ? (
         cards.map((card) => (
           <div
@@ -1104,26 +1057,22 @@ export function UsagePricingSummary({
             {card.repeats ? (
               <span className="usage-caption">
                 {query.data?.renewals?.[card.id]
-                  ? interfaceText("automaticRenewalNext", {
+                  ? t("automaticRenewalNext", {
                       date: new Date(query.data.renewals[card.id]! * 1000).toLocaleDateString(
                         undefined,
                         { timeZone: card.timezone },
                       ),
                     })
-                  : interfaceText("automaticRenewalEnded")}
+                  : t("automaticRenewalEnded")}
               </span>
             ) : null}
             <span>
-              {card.purchase_currency}{" "}
-              {decimalDisplay(
-                multiplyDecimal(
-                  card.retail_amount,
-                  card.discount_override ?? query.data!.defaults.default_discount,
-                ),
-              )}
+              {card.purchase_currency} {decimalDisplay(paidByCard.get(card.id) ?? null)}
               {kind === "prepaid" && card.allowance_usd ? (
                 <small className="block usage-caption">
-                  USD {decimalDisplay(card.allowance_usd)} allowance · paid per USD 1.00 in Analysis
+                  {t("priceCardMissingAllowanceNote", {
+                    amount: decimalDisplay(card.allowance_usd),
+                  })}
                 </small>
               ) : null}
             </span>
@@ -1132,10 +1081,10 @@ export function UsagePricingSummary({
       ) : (
         <p className="text-xs text-muted-foreground">
           {query.isPending
-            ? "Reading card pricing…"
+            ? t("pricingCardSummaryReading")
             : query.error
-              ? "Card pricing unavailable"
-              : "No pricing baseline"}
+              ? t("pricingCardSummaryUnavailable")
+              : t("pricingCardSummaryNone")}
         </p>
       )}
     </section>

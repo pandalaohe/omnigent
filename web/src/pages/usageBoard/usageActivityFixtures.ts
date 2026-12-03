@@ -1,11 +1,11 @@
 import type {
+  ProjectedUsageChart,
   UsageAccountActivity,
   UsageActivity,
   UsageIssues,
   UsageSpan,
   UsageTotals,
 } from "./usageActivityData";
-import { sumUsage } from "./usageAmountData";
 import type { AnalysisFilter, AnalysisValue, UsageAnalysisV2 } from "./usageAnalysisData";
 
 export function usageAnalysisV2Fixture(
@@ -69,10 +69,13 @@ export function usageAnalysisV2Fixture(
   };
   const aggregate = (rows: typeof current, paid = !restricted) => {
     const tokens = rows.reduce((sum, row) => sum + row.tokens, 0);
+    const requests = rows.reduce((sum, row) => sum + row.requests, 0);
+    const failed = rows.reduce((sum, row) => sum + row.failed, 0);
     return {
       tokens,
-      requests: rows.reduce((sum, row) => sum + row.requests, 0),
-      failed: rows.reduce((sum, row) => sum + row.failed, 0),
+      requests,
+      failed,
+      failure_pct: requests ? (failed / requests) * 100 : null,
       last_at: rows.length ? now : null,
       coverage: "complete" as const,
       api_value: cost(tokens / 50),
@@ -100,6 +103,24 @@ export function usageAnalysisV2Fixture(
     span,
     totals,
     series,
+    cumulative: [
+      {
+        index: 0,
+        at: series[0].at,
+        current: totals.tokens / 50,
+        previous: totals.tokens / 50,
+        bucket: totals.tokens / 50,
+      },
+    ],
+    comparison: {
+      same_usage: 0,
+      same_usage_amount: 0,
+      same_spend_pct: restricted ? null : 0,
+      api_change_pct: 0,
+      paid_change_pct: restricted ? null : 0,
+      tokens_change_pct: 0,
+      payback_change_pct: restricted ? null : 0,
+    },
     complete: true,
     incomplete_reason: null,
     approx: false,
@@ -192,11 +213,50 @@ function hourlyRows(account: string, index: number, from: number, until: number)
   });
 }
 
+export function sumFixtureUsage(values: UsageTotals[]): UsageTotals {
+  const sum = (
+    key:
+      | "cost_usd"
+      | "counted_cost_usd"
+      | "tokens"
+      | "unpriced"
+      | "covered_cost_usd"
+      | "covered_tokens"
+      | "requests"
+      | "failed",
+  ) => values.reduce((total, value) => total + (value[key] ?? 0), 0);
+  const cost = values.some((value) => value.cost_usd !== null) ? sum("cost_usd") : null;
+  const requests = values.some((value) => value.requests !== null) ? sum("requests") : null;
+  const coveredTokens = sum("covered_tokens");
+  const coveredCost = sum("covered_cost_usd");
+  return {
+    partial_rows: values.reduce((total, value) => total + (value.partial_rows ?? 0), 0),
+    cost_usd: cost,
+    counted_cost_usd: sum("counted_cost_usd"),
+    tokens: values.some((value) => value.tokens !== null) ? sum("tokens") : null,
+    unpriced: sum("unpriced"),
+    covered_cost_usd: coveredCost,
+    covered_tokens: coveredTokens,
+    per_million: coveredTokens > 0 ? (coveredCost / coveredTokens) * 1e6 : null,
+    cost_coverage_pct: cost && cost > 0 ? (coveredCost / cost) * 100 : null,
+    tokens_complete: values.length > 0 && values.every((value) => value.tokens_complete),
+    requests,
+    failed: requests === null ? null : sum("failed"),
+    failure_pct: requests ? (sum("failed") / requests) * 100 : null,
+    reasons: Object.fromEntries(
+      [...new Set(values.flatMap((value) => Object.keys(value.reasons)))].map((reason) => [
+        reason,
+        values.reduce((total, value) => total + (value.reasons[reason] ?? 0), 0),
+      ]),
+    ),
+  };
+}
+
 function fixtureTotals(rows: ReturnType<typeof hourlyRows>): UsageTotals {
   return {
-    ...sumUsage(rows),
+    ...sumFixtureUsage(rows),
     last_at: rows.at(-1)?.at ?? null,
-    metered: sumUsage(rows.map((row) => row.metered)),
+    metered: sumFixtureUsage(rows.map((row) => row.metered)),
   };
 }
 
@@ -229,12 +289,45 @@ function fixtureSpan(requested_from: number, until: number): UsageSpan {
   return { requested_from, counted_from, until, approx: counted_from !== requested_from };
 }
 
+function fixtureChart(
+  accounts: UsageAccountActivity[],
+  range: string,
+  tz: string,
+  board: boolean,
+): ProjectedUsageChart {
+  const at = Math.max(...accounts.map((account) => account.span.counted_from));
+  const amounts = (prior: boolean) =>
+    accounts.flatMap((account) => {
+      const amount = prior ? account.previous : account;
+      return amount ? [amount.totals] : [];
+    });
+  const current = amounts(false);
+  const previous = amounts(true);
+  const money = (totals: UsageTotals[]) =>
+    sumFixtureUsage(board ? totals.map((total) => total.metered ?? total) : totals).cost_usd;
+  const tokens = (totals: UsageTotals[]) => sumFixtureUsage(totals).tokens;
+  return {
+    bucket_unit: range === "today" ? "hour" : "day",
+    tz,
+    mark: null,
+    previous_mark: null,
+    money: accounts.length
+      ? [{ at, now: money(current), previous: money(previous), bucket: money(current) }]
+      : [],
+    tokens: accounts.length
+      ? [{ at, now: tokens(current), previous: tokens(previous), bucket: tokens(current) }]
+      : [],
+  };
+}
+
 export function usageActivityFixture(
   params = new URLSearchParams(),
   now = Date.now() / 1000,
   { bucketUnit }: { bucketUnit?: "hour" | "day" } = {},
 ): UsageActivity {
   const range = params.get("range") ?? "d7";
+  const boardKeys = params.getAll("board_account");
+  const tz = params.get("tz") ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const midnight = (days: number) => {
     const date = new Date(now * 1000);
     date.setHours(0, 0, 0, 0);
@@ -259,6 +352,7 @@ export function usageActivityFixture(
   const until = range === "custom" ? Math.min(now, localDate(params.get("to"), true)) : now;
   const accounts: UsageAccountActivity[] = fixtureAccounts.flatMap((account, index) => {
     if (params.get("account") && params.get("account") !== account) return [];
+    if (boardKeys.length && !boardKeys.includes(account)) return [];
     const current = fixtureSpan(
       range === "period" && account === "codex" ? now - 3 * DAY : start,
       until,
@@ -290,15 +384,35 @@ export function usageActivityFixture(
             }
           : null,
         models: rows.length ? [{ model: index < 2 ? "model-a" : "model-b", ...totals }] : [],
-        hosts: rows.length ? [{ host_id: "h1", ...totals }] : [],
+        hosts: rows.length ? [{ host_id: "h1", ...totals, share_pct: 100 }] : [],
       },
     ];
   });
+  const chart = params.get("chart") === "true";
+  if (chart && !boardKeys.length) {
+    for (const account of accounts) account.chart = fixtureChart([account], range, tz, false);
+  }
+  const boardTotals = sumFixtureUsage(accounts.map((account) => account.totals));
+  const metered = sumFixtureUsage(
+    accounts.map((account) => account.totals.metered ?? account.totals),
+  );
   return {
     generated_at: now,
     range,
-    tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    tz,
     accounts,
+    board:
+      boardKeys.length && accounts.length
+        ? {
+            span: accounts[0].span,
+            mark: accounts[0].mark,
+            totals: { ...boardTotals, metered },
+            models: [],
+            hosts:
+              boardTotals.tokens == null ? [] : [{ host_id: "h1", ...boardTotals, share_pct: 100 }],
+            chart: chart ? fixtureChart(accounts, range, tz, true) : undefined,
+          }
+        : undefined,
   };
 }
 

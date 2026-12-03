@@ -2,32 +2,24 @@ import { usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
 // One account in detail: every window the last read returned, in its group,
 // with the countdown and the reset written out, and the hosts that reported.
 
-import { Link, useSearchParams } from "@/lib/routing";
-import {
-  LaptopIcon,
-  PinIcon,
-  PlugIcon,
-  SettingsIcon,
-  TriangleAlertIcon,
-  ZapIcon,
-} from "lucide-react";
+import { Link, useLocation, useSearchParams } from "@/lib/routing";
+import { useEffect, useRef, useState } from "react";
+import { LaptopIcon, PinIcon, PlugIcon, TriangleAlertIcon, ZapIcon } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageCostCard, UsageByModel } from "./UsageAmounts";
-import { LegacyUsageAccountCost } from "./UsageAccountCost";
+import { UsagePoolCost } from "./UsageAccountCost";
 import { UsagePricingSummary } from "./UsagePricingPanel";
-import { UsageModelPoolsLink } from "./UsageModelPoolsLink";
 
-import { UsageBoardFrame } from "./UsageBoardFrame";
 import { UsageRing } from "./UsageRing";
 import { UsageTip } from "./UsageTip";
 import { useUsageOverview, type UsageAccountView } from "./usageBoardData";
 import { t } from "./usageText";
 import {
   formatAge,
+  formatCount,
   formatFullDate,
   formatPercentReading,
   formatTimeLeft,
@@ -42,42 +34,40 @@ import { groupWindows, isStale, neverRead, pickWindow, renewalOf } from "./usage
 import { readingTip, windowTip } from "./usageBoardTips";
 import { useUsageAccountActivity } from "./usageActivityData";
 
+import { UsageEvents } from "./UsageEvents";
 import { UsageBalances } from "./UsageBalances";
 import { UsageName } from "./UsageName";
 import { analysisLink, filterFromQuery } from "./usageAnalysisFilters";
+import { hostReportFreshness } from "./UsagePoolSignals";
 
 export function UsageAccountPage({ accountId }: { accountId: string }) {
   const boardPath = useBoardPath();
-
   const info = useServerInfo();
   const board = useUsageContextPreferences().board;
-  const overview = useUsageOverview(info !== "loading" && info.usage_board_enabled === true);
+  const enabled = info !== "loading" && info.usage_board_enabled === true;
+  const overview = useUsageOverview(enabled);
   const [search] = useSearchParams();
   const focus = search.get("focus");
-  const activity = useUsageAccountActivity(
-    accountId,
-    focus,
-    info !== "loading" && info.usage_board_enabled === true,
-  );
+  const quotaFocus = search.get("quotaFocus") ?? focus;
+  const reportHost = search.get("reportHost");
+  const reportingHost = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (reportHost) reportingHost.current?.scrollIntoView?.({ block: "nearest" });
+  }, [accountId, reportHost]);
+  const { state } = useLocation();
+  const [eventsOpen, setEventsOpen] = useState(false);
+  const activity = useUsageAccountActivity(accountId, focus, enabled);
   const account = overview.data?.accounts.find((item) => item.id === accountId);
-
-  if (!overview.isPending && !overview.error && !account) {
+  const error = overview.error ?? activity.error;
+  if (!account) {
     return (
-      <UsageBoardFrame title="Account" back={{ to: "/usage/board", label: "Usage board" }}>
-        <div className="rounded-[11px] border border-border px-4 py-8 text-center text-sm text-muted-foreground">
-          This account is not on the board any more.
-          <div className="mt-3">
-            <Button variant="outline" size="sm" asChild>
-              <Link to={boardPath("/usage/board")}>Back to the board</Link>
-            </Button>
-          </div>
-        </div>
-      </UsageBoardFrame>
+      <p className="usage-caption" role={error ? "alert" : "status"}>
+        {error ? t("readErrorTitle") : overview.isPending ? t("readingUsage") : t("accountGone")}
+      </p>
     );
   }
-
-  const stale = account ? isStale(account) : false;
-  const renewal = account ? renewalOf(account, board.renewals[account.id]) : null;
+  const stale = isStale(account);
+  const renewal = renewalOf(account, board.renewals[account.id]);
   const drill = filterFromQuery(
     new URLSearchParams({
       range: board.range?.key ?? "d7",
@@ -85,166 +75,184 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
       ...(board.range?.to ? { to: board.range.to } : {}),
     }),
   );
-
   return (
-    <UsageBoardFrame
-      title="Usage board"
-      back={{ to: "/usage/board", label: "Usage board" }}
-      loading={overview.isPending}
-      error={overview.error ?? activity.error}
-      actions={
-        <Button variant="ghost" size="icon" asChild aria-label="Account settings">
-          <Link to={boardPath(usageAccountSubpagePath(accountId, "settings", focus))}>
-            <SettingsIcon className="size-4" aria-hidden="true" />
-          </Link>
-        </Button>
-      }
-    >
-      {account ? (
-        <>
-          <div className="usage-account-heading">
-            <h2 className="usage-account-name">{account.display_name}</h2>
-            <p className="usage-caption usage-wrap">
-              {`${account.plan ?? ""}${renewal != null ? ` · Renews ${formatFullDate(renewal.at / 1000)}` : ""}`}
-            </p>
-          </div>
-          <div className="usage-account-meta">
-            <UsageTip model={readingTip(account)} tapOpens>
-              <span className="inline-flex items-center gap-1">
-                {account.kind === "native" ? (
-                  <LaptopIcon className="size-3.5" aria-hidden="true" />
-                ) : (
-                  <PlugIcon className="size-3.5" aria-hidden="true" />
-                )}
-                {account.kind === "native" ? "Built in, read on your hosts" : "Reported"}
-              </span>
-            </UsageTip>
-            {account.band ? <UsageName>{account.band}</UsageName> : null}
-            {stale && account.age_s !== null ? (
-              <span className="inline-flex items-center gap-1">
-                <TriangleAlertIcon className="size-3.5" aria-hidden="true" />
-                Read {formatAge(account.age_s)} ago
-              </span>
-            ) : null}
-            {account.details_url ? (
-              <a
-                className="underline underline-offset-2"
-                href={account.details_url}
-                target="_blank"
-                rel="noreferrer noopener"
-              >
-                Open the provider
-              </a>
-            ) : null}
-          </div>
-
-          <div className="usage-account-detail min-w-0">
-            <div className="usage-detail-grid">
-              <UsageAccountQuota account={account} focus={focus} />
-
-              <div className="grid grid-cols-1 gap-2">
-                <LegacyUsageAccountCost account={account} />
-                <UsagePricingSummary accountId={account.id} />
-                <section className="usage-card">
-                  <h2 className="usage-card-title">Used in</h2>
-                  <UsageModelPoolsLink />
-                </section>
-              </div>
-            </div>
-            <details className="usage-card usage-fold mt-2">
-              <summary>Usage tools</summary>
-              {focus && !activity.data?.accounts.length ? (
-                <p className="usage-caption">
-                  {activity.error
-                    ? "Cost could not be read"
-                    : activity.isPending
-                      ? "Reading cost…"
-                      : "Not reported · No proven usage for this pool."}
-                </p>
-              ) : (
-                <>
-                  <UsageCostCard
-                    accounts={activity.data?.accounts ?? []}
-                    account={account}
-                    focus={focus}
-                    now={activity.data?.generated_at ?? Date.now() / 1000}
-                    fee={focus ? undefined : board.fees?.[account.id]}
-                  />
-                  <UsageByModel accounts={activity.data?.accounts ?? []} />
-                </>
-              )}
-            </details>
-            <details className="usage-card usage-fold mt-2">
-              <summary>Records</summary>
-              <p className="usage-caption">Not available yet</p>
-            </details>
-            <div className="mt-2 min-w-0">
-              <details className="usage-card usage-fold min-w-0">
-                <summary>Hosts</summary>
-                {account.hosts.length === 0 ? (
-                  <p className="usage-caption">
-                    This source reports no hosts. A host's own reading appears here once one sends
-                    it.
-                  </p>
-                ) : (
-                  <ul className="flex min-w-0 flex-col">
-                    {account.hosts.map((host) => (
-                      <li
-                        key={host.host_id || host.name}
-                        className="flex min-h-9 min-w-0 items-center justify-between gap-2 border-t border-border/60 py-1.5 first:border-t-0 text-xs"
-                      >
-                        {!focus && drill.range === (board.range?.key ?? "d7") ? (
-                          <Link
-                            className="min-w-0 underline underline-offset-2"
-                            title={host.name}
-                            to={boardPath(
-                              analysisLink(search, {
-                                ...drill,
-                                account: [account.id],
-                                host: [host.host_id],
-                              }),
-                            )}
-                          >
-                            <UsageName className="font-medium">{host.name}</UsageName>
-                          </Link>
-                        ) : (
-                          <UsageName className="font-medium">{host.name}</UsageName>
-                        )}
-                        {(() => {
-                          const own = activity.data?.accounts[0];
-                          const part = own?.hosts?.find((item) => item.host_id === host.host_id);
-                          const all = own?.totals.tokens ?? own?.totals.cost_usd;
-                          const value = own?.totals.tokens != null ? part?.tokens : part?.cost_usd;
-                          const percent = all && value != null ? (value / all) * 100 : null;
-                          return percent === null ? null : (
-                            <span className="ml-auto flex w-28 items-center gap-2 text-xs text-muted-foreground">
-                              <span className="h-1 flex-1 overflow-hidden rounded bg-muted">
-                                <span
-                                  className="block h-full bg-info/60"
-                                  style={{ width: `${Math.min(100, percent)}%` }}
-                                />
-                              </span>
-                              {Math.round(percent)}%
-                            </span>
-                          );
-                        })()}
-                        <span className="shrink-0 text-muted-foreground">
-                          {host.read_at === null
-                            ? "No reading"
-                            : host.windows.length === 0
-                              ? "No window"
-                              : `${host.windows.length} window${host.windows.length === 1 ? "" : "s"}`}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </details>
-            </div>
-          </div>
-        </>
+    <div className="usage-pool-detail">
+      {error ? (
+        <p className="usage-caption" role="alert">
+          {t("readErrorTitle")}
+        </p>
       ) : null}
-    </UsageBoardFrame>
+      {account.plan || renewal ? (
+        <p className="usage-caption usage-wrap">
+          {[account.plan, renewal && `${t("renewsLabel")} ${formatFullDate(renewal.at / 1000)}`]
+            .filter(Boolean)
+            .join(" · ")}
+        </p>
+      ) : null}
+      <div className="usage-account-meta">
+        <UsageTip model={readingTip(account)} tapOpens>
+          <span className="inline-flex items-center gap-1">
+            {account.kind === "native" ? (
+              <LaptopIcon className="size-3.5" aria-hidden="true" />
+            ) : (
+              <PlugIcon className="size-3.5" aria-hidden="true" />
+            )}
+            {account.kind === "native" ? t("builtInHosts") : t("reportedLabel")}
+          </span>
+        </UsageTip>
+        {account.band ? <UsageName>{account.band}</UsageName> : null}
+        {stale && account.age_s !== null ? (
+          <span className="inline-flex items-center gap-1">
+            <TriangleAlertIcon className="size-3.5" aria-hidden="true" />
+            {t("readAgo", { age: formatAge(account.age_s) })}
+          </span>
+        ) : null}
+        {account.details_url ? (
+          <a
+            className="underline underline-offset-2"
+            href={account.details_url}
+            target="_blank"
+            rel="noreferrer noopener"
+          >
+            {t("openTheProvider")}
+          </a>
+        ) : null}
+      </div>
+
+      <div className="usage-account-detail min-w-0">
+        <div className="usage-detail-grid">
+          <UsageAccountQuota account={account} focus={quotaFocus} />
+
+          <div className="grid grid-cols-1 gap-2">
+            <UsagePoolCost account={account} />
+            <UsagePricingSummary accountId={account.id} />
+          </div>
+        </div>
+        <details className="usage-card usage-fold mt-2">
+          <summary>{t("usageTools")}</summary>
+          {focus && !activity.data?.accounts.length ? (
+            <p className="usage-caption">
+              {activity.error
+                ? t("overviewReadError")
+                : activity.isPending
+                  ? t("overviewReading")
+                  : t("poolNoProvenUsage")}
+            </p>
+          ) : (
+            <>
+              <UsageCostCard
+                accounts={activity.data?.accounts ?? []}
+                account={account}
+                focus={focus}
+              />
+              <UsageByModel accounts={activity.data?.accounts ?? []} />
+            </>
+          )}
+        </details>
+        <div className="my-2 flex gap-4 text-sm">
+          {(["models", "issues"] as const).map((page) => (
+            <Link
+              key={page}
+              className="underline underline-offset-2"
+              to={boardPath(usageAccountSubpagePath(accountId, page, focus))}
+              state={state}
+              replace
+            >
+              {t(page === "models" ? "modelsLink" : "issuesLink")}
+            </Link>
+          ))}
+        </div>
+        <details
+          className="usage-card usage-fold mt-2"
+          onToggle={(event) => setEventsOpen(event.currentTarget.open)}
+        >
+          <summary>{t("recordsLabel")}</summary>
+          <UsageEvents
+            accounts={[account]}
+            account={accountId}
+            activity={activity.data}
+            enabled={eventsOpen}
+          />
+        </details>
+        <div className="mt-2 min-w-0">
+          <details className="usage-card usage-fold min-w-0" open={reportHost ? true : undefined}>
+            <summary>{t("overviewHosts")}</summary>
+            {account.hosts.length === 0 ? (
+              <p className="usage-caption">
+                This source reports no hosts. A host's own reading appears here once one sends it.
+              </p>
+            ) : (
+              <ul className="flex min-w-0 flex-col">
+                {account.hosts.map((host) => {
+                  const usage = activity.data?.accounts[0]?.hosts?.find(
+                    (item) => item.host_id === host.host_id,
+                  );
+                  return (
+                    <li
+                      key={host.host_id || host.name}
+                      ref={host.host_id === reportHost ? reportingHost : undefined}
+                      className="flex min-h-9 min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 py-1.5 first:border-t-0 text-xs"
+                    >
+                      {!focus && drill.range === (board.range?.key ?? "d7") ? (
+                        <Link
+                          className="min-w-0 underline underline-offset-2"
+                          title={host.name}
+                          to={boardPath(
+                            analysisLink(search, {
+                              ...drill,
+                              account: [account.id],
+                              host: [host.host_id],
+                            }),
+                          )}
+                        >
+                          <UsageName className="font-medium">{host.name}</UsageName>
+                        </Link>
+                      ) : (
+                        <UsageName className="font-medium">{host.name}</UsageName>
+                      )}
+                      {usage?.tokens != null ? (
+                        <span className="shrink-0 tabular-nums text-muted-foreground">
+                          {formatCount(usage.tokens)} {t("overviewTokens")}
+                        </span>
+                      ) : null}
+                      {usage?.share_pct != null ? (
+                        <span className="ml-auto flex w-28 items-center gap-2 text-xs text-muted-foreground">
+                          <span className="h-1 flex-1 overflow-hidden rounded bg-muted">
+                            <span
+                              className="block h-full bg-info/60"
+                              style={{ width: `${usage.share_pct}%` }}
+                            />
+                          </span>
+                          {usage.share_pct}%
+                        </span>
+                      ) : null}
+                      {host.observed_at != null ? (
+                        <span className="text-muted-foreground">
+                          <time dateTime={new Date(host.observed_at * 1000).toISOString()}>
+                            {formatFullDate(host.observed_at)}
+                          </time>
+                          {" · "}
+                          {hostReportFreshness(host)}
+                        </span>
+                      ) : null}
+                      <span className="shrink-0 text-muted-foreground">
+                        {host.read_at === null
+                          ? t("noReading")
+                          : host.windows.length === 0
+                            ? t("noWindow")
+                            : host.windows.length === 1
+                              ? t("windowCountOne")
+                              : t("windowCountMany", { count: host.windows.length })}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </details>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -259,21 +267,26 @@ export function UsageAccountQuota({
   const stale = isStale(account);
   const empty = neverRead(account);
   const groups = groupWindows(account.windows);
-  groups.sort((a, b) => Number(b.key === focus) - Number(a.key === focus));
+  const focusKey = groups.find(
+    (group) => group.key === focus || group.windows.some((window) => window.id === focus),
+  )?.key;
+  groups.sort((a, b) => Number(b.key === focusKey) - Number(a.key === focusKey));
+  const focusedGroup = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (focus) focusedGroup.current?.scrollIntoView?.({ block: "nearest" });
+  }, [account.id, focus, focusKey]);
   return (
     <section className="usage-card">
       <div className="usage-card-head">
         <h2 className="usage-card-title">{t("overviewQuota")}</h2>
         {stale && account.age_s !== null ? (
-          <span className="usage-caption">Read {formatAge(account.age_s)} ago</span>
+          <span className="usage-caption">{t("readAgo", { age: formatAge(account.age_s) })}</span>
         ) : null}
       </div>
       {groups.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-6">
           <UsageRing window={null} stale size={100} />
-          <p className="usage-caption">
-            {empty ? "No reading yet." : "The last read returned no window."}
-          </p>
+          <p className="usage-caption">{empty ? t("noReadingYet") : t("lastReadNoWindow")}</p>
         </div>
       ) : (
         groups.map((group) => {
@@ -281,8 +294,9 @@ export function UsageAccountQuota({
           return (
             <div
               key={group.key || "main"}
+              ref={group.key === focusKey ? focusedGroup : undefined}
               data-pool={group.key}
-              data-focused={group.key === focus || undefined}
+              data-focused={group.key === focusKey || undefined}
             >
               {group.tag ? <p className="usage-group-tag">{group.tag}</p> : null}
               <div className="usage-window-grid">
@@ -293,7 +307,7 @@ export function UsageAccountQuota({
                     <div key={window.id} data-usage-window className="usage-window">
                       <UsageTip
                         className="usage-ring-trigger"
-                        triggerLabel={`${windowName(window)} details`}
+                        triggerLabel={t("windowDetails", { name: windowName(window) })}
                         model={windowTip(account, window, group.tag, {
                           pinned: picked.pinned,
                           stale: stale || empty,
@@ -310,14 +324,16 @@ export function UsageAccountQuota({
                       ) : null}
                       <span className="usage-caption max-w-full">
                         {window.resets_at !== null ? (
-                          `Resets ${formatFullDate(window.resets_at)}`
+                          t("resetsAt", { date: formatFullDate(window.resets_at) })
                         ) : (
                           <UsageName>{windowName(window)}</UsageName>
                         )}
                       </span>
                       {window.used_value !== null ? (
                         <span className="usage-caption">
-                          Used {formatUsageValue(window.used_value, window.unit)}
+                          {t("usedValueReading", {
+                            amount: formatUsageValue(window.used_value, window.unit),
+                          })}
                           {window.limit_value !== null
                             ? ` / ${formatUsageValue(window.limit_value, window.unit)}`
                             : ""}
@@ -325,12 +341,16 @@ export function UsageAccountQuota({
                       ) : null}
                       {window.remaining_pct !== null ? (
                         <span className="usage-caption">
-                          Remaining {formatPercentReading(window.remaining_pct)}%
+                          {t("remainingPctReading", {
+                            pct: formatPercentReading(window.remaining_pct),
+                          })}
                         </span>
                       ) : null}
                       {window.ahead_pts !== null && window.ahead_pts > 0 && !stale ? (
                         <span className="usage-caption text-warning">
-                          Ahead of time by {formatPercentReading(window.ahead_pts)} points
+                          {t("aheadOfTimeByPoints", {
+                            points: formatPercentReading(window.ahead_pts),
+                          })}
                         </span>
                       ) : null}
                       {isOn ? (
@@ -339,11 +359,7 @@ export function UsageAccountQuota({
                             "usage-caption inline-flex items-center gap-1",
                             TONE_TEXT[tone],
                           )}
-                          title={
-                            picked.pinned
-                              ? "You pinned this window for the board."
-                              : "Auto picked the most urgent window."
-                          }
+                          title={picked.pinned ? t("pinnedWindowNote") : t("autoWindowNote")}
                         >
                           {picked.pinned ? (
                             <PinIcon className="size-3" aria-hidden="true" />

@@ -8,7 +8,8 @@ import re
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
@@ -1260,7 +1261,8 @@ class AgentQuotaService:
 
             if account_id in {agent.key for agent in native_agents()}:
                 record["product"] = account_id
-        record["host_id"] = stored.get("host_id") or record.get("host_id")
+        previous_host = record.get("host_id")
+        record["host_id"] = stored.get("host_id") or previous_host
         source = report.source or (event or {}).get("source") or record.get("source") or source
         if source is not None and report.quota_source_rejection is None:
             record["source"] = str(source)[:64]
@@ -1278,6 +1280,9 @@ class AgentQuotaService:
                 for name in ("read_at", "fresh_until", "last_attempt_at", "last_attempt_status")
             },
         )
+        for section in sections.values():
+            if section.get("read_at") is not None:
+                section.setdefault("host_id", previous_host)
         windows_changed = False
         windows_retracted = False
         windows_written: list[UsageWindow] = []
@@ -1358,7 +1363,11 @@ class AgentQuotaService:
                     # The stored report obeys the wire limit. Mixed projections can also
                     # contain independently accepted windows from a previous report.
                     stored[name] = section_data[:16] if name == "windows" else section_data
-                    section.update(read_at=observed, fresh_until=report.fresh_until)
+                    section.update(
+                        read_at=observed,
+                        fresh_until=report.fresh_until,
+                        host_id=report.host_id or previous_host,
+                    )
             else:
                 self._append_log(
                     owner, record, "read_failed", observed, section=name, session=session
@@ -2842,6 +2851,14 @@ class AgentQuotaService:
                 _logger.warning("Could not read usage issues", exc_info=True)
         return payload
 
+    @contextmanager
+    def usage_board_pool_ids(self, owner: str) -> Iterator[set[str]]:
+        """Keep account changes ordered with an arrangement using these pools."""
+        with self._account_write_lock:
+            self._hydrate(owner, required=True)
+            view = self.overview(owner, include_marks=False, record_evidence=False)
+            yield {account.id for account in view.accounts}
+
     def overview(
         self,
         owner: str,
@@ -3016,6 +3033,8 @@ class AgentQuotaService:
         to_date: date | None = None,
         account: str | None = None,
         include_models: bool = False,
+        include_chart: bool = False,
+        board_accounts: set[str] | None = None,
         now: float | None = None,
         record_evidence: bool = True,
     ) -> dict[str, Any]:
@@ -3024,6 +3043,16 @@ class AgentQuotaService:
         overview = self.overview(
             owner, now=now, include_marks=False, record_evidence=record_evidence
         )
+        fees = None
+        if (
+            account is not None
+            and (range_key == "d30" or include_chart)
+            and self.preferences is not None
+        ):
+            preferences = self.preferences.get(owner) or {}
+            context = preferences.get("settings", {}).get("usage_context")
+            board = context.get("board") if isinstance(context, dict) else None
+            fees = board.get("fees") if isinstance(board, dict) else None
         views = {item.id: item for item in overview.accounts}
         workspace = current_workspace_id()
         with self._lock:
@@ -3063,13 +3092,28 @@ class AgentQuotaService:
             for key, view in views.items()
         }
         from omnigent.stores.usage_hours_store import UsageReadLimit
-        from omnigent.usage.activity_fold import ActivityFold, TotalsFold
+        from omnigent.usage.activity_fold import (
+            ActivityFold,
+            TotalsFold,
+            activity_hosts,
+            activity_models,
+            board_activity,
+        )
+        from omnigent.usage.usage_chart import usage_chart
 
         selected_views = {
-            key: view for key, view in views.items() if account is None or key == account
+            key: view
+            for key, view in views.items()
+            if (account is None or key == account)
+            and (board_accounts is None or key in board_accounts)
         }
+        details = account is not None or include_models or board_accounts is not None
+        chart_unit = ("hour" if range_key == "today" else "day") if include_chart else None
         folds = {
-            key: (ActivityFold(spans[key][0], zone), ActivityFold(spans[key][1], zone))
+            key: tuple(
+                ActivityFold(span, zone, chart_unit, metered_chart=board_accounts is not None)
+                for span in spans[key]
+            )
             for key in selected_views
         }
         model_folds = {key: {} for key in selected_views}
@@ -3090,7 +3134,14 @@ class AgentQuotaService:
             else:
                 merged.append((start, until))
         cohort, native_models = self._usage_cohort(
-            {account} if account is not None else None, records, meters, views
+            board_accounts
+            if board_accounts is not None
+            else {account}
+            if account is not None
+            else None,
+            records,
+            meters,
+            views,
         )
         scanned = 0
         for start, until in merged:
@@ -3131,7 +3182,7 @@ class AgentQuotaService:
                         for row in own
                     ):
                         recent_failed.add(key)
-                    if account is not None or include_models:
+                    if details:
                         for row in own:
                             if current.span.counted_from <= row.hour_utc < current.span.until:
                                 for values, value in (
@@ -3142,8 +3193,9 @@ class AgentQuotaService:
                                         values[value] = TotalsFold()
                                     values[value].add([row])
         result = []
+        overview_ids = {item.id for item in overview.accounts}
         for key, view in selected_views.items():
-            if key not in {item.id for item in overview.accounts} and key not in seen:
+            if key not in overview_ids and key not in seen:
                 continue
             current, previous = folds[key]
             before = previous.result()
@@ -3170,23 +3222,49 @@ class AgentQuotaService:
                     "failed": counts["failed"],
                     "rate": rate,
                 }
-            item = {
+            item: dict[str, Any] = {
                 "account": key,
                 **current.result(),
                 "error_mark": mark,
                 "previous": before if before["series"] else None,
             }
-            if account is not None or include_models:
-                item["models"] = [
-                    {"model": value, **fold.result()}
-                    for value, fold in sorted(model_folds[key].items())
-                ]
-                item["hosts"] = [
-                    {"host_id": value, **fold.result()}
-                    for value, fold in sorted(host_folds[key].items())
-                ]
+            monthly_fee = fees.get(key) if isinstance(fees, dict) else None
+            tokens = item["totals"]["tokens"]
+            if (
+                isinstance(monthly_fee, (int, float))
+                and not isinstance(monthly_fee, bool)
+                and 0 <= monthly_fee <= 1e9
+            ):
+                if range_key == "d30" and item["totals"]["tokens_complete"] and tokens:
+                    item["fee_per_million"] = monthly_fee * 1_000_000 / tokens
+                if include_chart:
+                    elapsed = current.span.until - current.span.requested_from
+                    item["chart_fee"] = monthly_fee * elapsed / (30 * 86400)
+            if current.chart is not None and board_accounts is None:
+                item["chart"] = usage_chart(
+                    current.chart,
+                    previous.chart,
+                    mark=item["mark"],
+                    previous_mark=before["mark"],
+                )
+            if details:
+                item["models"] = activity_models(model_folds[key], item["totals"])
+                item["hosts"] = activity_hosts(host_folds[key], item["totals"])
             result.append(item)
-        return {"generated_at": now, "range": range_key, "tz": tz, "accounts": result}
+        payload: dict[str, Any] = {
+            "generated_at": now,
+            "range": range_key,
+            "tz": tz,
+            "accounts": result,
+        }
+        if board_accounts is not None:
+            keys = [item["account"] for item in result]
+            payload["board"] = board_activity(
+                [folds[key] for key in keys],
+                [model_folds[key] for key in keys],
+                [host_folds[key] for key in keys],
+            )
+        return payload
 
     @staticmethod
     def _usage_cohort(requested, records, meters, views, relations=None):
@@ -3243,6 +3321,7 @@ class AgentQuotaService:
         to_date: date | None = None,
         account: str | None = None,
         account_ids: set[str] | None = None,
+        detail_pool: str | None = None,
         now: float | None = None,
         previous: bool = False,
         stream: bool = False,
@@ -3425,7 +3504,7 @@ class AgentQuotaService:
                     if item.pool_id is not None and (item.pool_money or item.pool_usage)
                 }
             )
-            return UsageAnalysisView(
+            result = UsageAnalysisView(
                 generated_at=now,
                 account_cost_classes=cost_classes,
                 range=range_key,
@@ -3496,6 +3575,11 @@ class AgentQuotaService:
                 partial=projection.partial or clamped or truncated,
                 row_limit=MAX_ANALYSIS_ROWS,
             )
+            if account is not None and detail_pool is not None:
+                from omnigent.usage.analysis import pool_activity
+
+                result.pool_activity = pool_activity(projection, result, account, detail_pool)
+            return result
 
         if stream:
             from omnigent.usage.analysis import AnalysisReader
@@ -3758,6 +3842,8 @@ class AgentQuotaService:
                 host_id=host_id or "",
                 name=self._host_name(host_id),
                 read_at=item.get("read_at"),
+                observed_at=item.get("read_at"),
+                freshness=self._freshness(item, now),
                 windows=self._window_views(
                     _native_windows(item.get("snapshot") or {}, product),
                     self._freshness(item, now) == "fresh",
@@ -3854,7 +3940,11 @@ class AgentQuotaService:
         view._pool_observations = self._pool_observations(quota_records, now)
         view.source = record.get("source")
         view.source_at = record.get("source_at")
-        host_id = record.get("host_id")
+        sections = record.get("sections") or {}
+        window_reading = sections.get("windows", record)
+        host_id = window_reading.get("host_id", record.get("host_id"))
+        balance_reading = sections.get("balances") or {}
+        balance_host = balance_reading.get("host_id", record.get("host_id"))
         host_readings = {
             native_host: (
                 native_record,
@@ -3862,29 +3952,47 @@ class AgentQuotaService:
             )
             for native_host, _, native_record in native_records
         }
-        if report is not None and isinstance(host_id, str):
+        window_at = window_reading.get("read_at")
+        if report is not None and isinstance(host_id, str) and window_at is not None:
             native_record = host_readings.get(host_id, ({}, []))[0]
-            if (record.get("read_at") or 0) >= (native_record.get("read_at") or 0):
-                host_readings[host_id] = (record, _account_windows(record, report))
-        view.hosts = [
-            UsageHostView(
-                host_id=native_host or "",
-                name=self._host_name(native_host),
-                read_at=native_record.get("read_at"),
-                windows=self._window_views(
-                    windows,
-                    self._freshness(native_record, now) == "fresh",
-                    now,
-                    tiers,
-                    None,
-                    readings=native_record.get("window_readings"),
-                )[0],
+            if window_at >= (native_record.get("read_at") or 0):
+                host_readings[host_id] = (
+                    window_reading | {"window_readings": record.get("window_readings")},
+                    _account_windows(record, report),
+                )
+        if isinstance(balance_host, str) and balance_reading.get("read_at") is not None:
+            host_readings.setdefault(balance_host, ({}, []))
+        view.hosts = []
+        for reporting_host, (reading, windows) in sorted(
+            host_readings.items(),
+            key=lambda entry: entry[0] or "",
+        ):
+            freshness = self._freshness(reading, now)
+            read_at = reading.get("read_at")
+            observed_at = read_at
+            observation_freshness = freshness
+            if reporting_host == balance_host and (balance_reading.get("read_at") or 0) > (
+                read_at or 0
+            ):
+                observed_at = balance_reading["read_at"]
+                observation_freshness = self._freshness(balance_reading, now)
+            view.hosts.append(
+                UsageHostView(
+                    host_id=reporting_host or "",
+                    name=self._host_name(reporting_host),
+                    read_at=read_at,
+                    observed_at=observed_at,
+                    freshness=observation_freshness,
+                    windows=self._window_views(
+                        windows,
+                        freshness == "fresh",
+                        now,
+                        tiers,
+                        None,
+                        readings=reading.get("window_readings"),
+                    )[0],
+                )
             )
-            for native_host, (native_record, windows) in sorted(
-                host_readings.items(),
-                key=lambda entry: entry[0] or "",
-            )
-        ]
         return view
 
     def _account_view(
@@ -4068,6 +4176,11 @@ class AgentQuotaService:
             ):
                 remaining = 100 * (window.limit_value - window.used_value) / window.limit_value
             time_left = max(0.0, reset - now) if reset is not None and not past_reset else None
+            elapsed = (
+                max(0.0, min(100.0, 100 - 100 * time_left / (window.window_minutes * 60)))
+                if window.window_minutes and time_left is not None
+                else None
+            )
             ahead = None
             if pace is not None and remaining is not None and window.window_minutes and time_left:
                 ahead = remaining - 100 * time_left / (window.window_minutes * 60)
@@ -4091,6 +4204,7 @@ class AgentQuotaService:
                     window_minutes=window.window_minutes,
                     resets_at=reset,
                     time_left_s=time_left,
+                    elapsed_pct=elapsed,
                     pace_pct=pace.pace_pct if pace else None,
                     state=state,
                     ahead_pts=ahead,

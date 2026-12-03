@@ -295,6 +295,7 @@ const LEGACY_SETTINGS_SECTIONS: Record<string, { section: SettingsSectionId; anc
 export function settingsLegacyDestination(
   pathname: string,
   sessionCollabEnabled: boolean,
+  usageBoardEnabled = false,
 ): string | null {
   const segments = pathname.split("/");
   const index = segments.lastIndexOf("settings");
@@ -313,6 +314,12 @@ export function settingsLegacyDestination(
   // Idle CLI moved to each Host's card on the same page.
   if (index >= 0 && segments[index + 1] === "runtime-resources") {
     return `${segments.slice(0, index).join("/")}/system`;
+  }
+  // Usage settings live in the module's in-page Settings drawer when enabled.
+  if (index >= 0 && segments[index + 1] === "quota") {
+    return usageBoardEnabled
+      ? `${segments.slice(0, index).join("/")}/usage/board?settings=1`
+      : null;
   }
   const legacy = LEGACY_SETTINGS_SECTIONS[segments[index + 1]];
   if (index < 0 || !legacy || (segments[index + 1] === "session-collab" && !sessionCollabEnabled))

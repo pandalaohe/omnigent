@@ -1,20 +1,17 @@
 import { useEffect } from "react";
 import { Link, useLocation, useSearchParams } from "@/lib/routing";
 import { boardExitProps, useBoardPath } from "@/lib/boardFrame";
-import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageBoardFrame } from "./UsageBoardFrame";
 import { useUsageOverview } from "./usageBoardData";
 import {
   AnalysisFilterMismatch,
   analysisValueText,
   useUsageAnalysisV2,
-  type AnalysisValue,
   type UsageAnalysisV2,
 } from "./usageAnalysisData";
 import {
   AnalysisV2Items,
   AnalysisV2Shares,
-  exactCost,
   paymentRestricted,
   v2Failure,
   v2Requests,
@@ -31,7 +28,8 @@ import {
 } from "./UsageAnalysisDetails";
 import { AnalysisSection, AnalysisSectionState, AnalysisUnknown } from "./UsageAnalysisPanel";
 import { V2Records } from "./UsageAnalysisRecords";
-import { analysisSections, UsageAnalysisRail } from "./UsageAnalysisRail";
+import { getAnalysisSections, UsageAnalysisRail } from "./UsageAnalysisRail";
+import { t } from "./usageText";
 import {
   analysisDimensions,
   filterFromQuery,
@@ -41,7 +39,6 @@ import {
   type PageFilter,
 } from "./usageAnalysisFilters";
 import { formatRingPercent, formatUsageValue } from "./usageBoardFormat";
-import { interfaceText } from "@/lib/interfaceText";
 import "./usageAnalysis.css";
 
 export function UsageCostPage() {
@@ -60,54 +57,25 @@ export function UsageCostPage() {
     }
   }, [canonical, keepLegacyQuery, raw, setSearch]);
   const overview = useUsageOverview(true, false);
-  const hidden = useUsageContextPreferences().board.hidden;
-  const visibleAccounts = overview.data?.accounts.filter(({ id }) => !hidden.includes(id)) ?? [];
-  const accountKeys = visibleAccounts.map(({ id }) => id);
-  const accounts = new Map(visibleAccounts.map(({ id, display_name }) => [id, display_name]));
-  const scopedAccounts = filter.account.length
-    ? filter.account.filter((id) => !hidden.includes(id))
-    : accountKeys;
-  const awaitScope = !!hidden.length && !filter.account.length && !overview.data;
-  const invalidScope =
-    !!hidden.length && !awaitScope && (scopedAccounts.length === 0 || scopedAccounts.length > 64);
-  const effectiveFilter = hidden.length ? { ...filter, account: scopedAccounts } : filter;
-  const reading = useUsageAnalysisV2(effectiveFilter, {
-    enabled: !awaitScope && !invalidScope,
-    keepResults: true,
-  });
+  const overviewAccounts = overview.data?.accounts ?? [];
+  const accountKeys = overviewAccounts.map(({ id }) => id);
+  const accounts = new Map(overviewAccounts.map(({ id, display_name }) => [id, display_name]));
+  const reading = useUsageAnalysisV2(filter, { keepResults: true });
   const outdated = reading.error instanceof AnalysisFilterMismatch;
-  const previousAccounts = reading.data?.filter.account;
-  const placeholderMayIncludeHidden =
-    reading.isPlaceholderData &&
-    hidden.length > 0 &&
-    (!previousAccounts?.length || previousAccounts.some((key) => hidden.includes(key)));
-  const result =
-    outdated || awaitScope || invalidScope || placeholderMayIncludeHidden
-      ? undefined
-      : reading.data;
-  const updating = !!result && reading.isPlaceholderData;
+  const data = outdated ? undefined : reading.data;
+  const updating = !!data && reading.isPlaceholderData;
   const resultGroup =
-    analysisDimensions.find((group) => group === result?.filter.group) ?? filter.group;
+    analysisDimensions.find((group) => group === data?.filter.group) ?? filter.group;
   const groupFilter = { ...filter, group: resultGroup };
-  const showAccount = (item: UsageAnalysisV2["groups"][number]) =>
-    typeof item.key === "string" && !hidden.includes(item.key);
-  const data =
-    result && hidden.length
-      ? {
-          ...result,
-          facets: { ...result.facets, account: result.facets.account.filter(showAccount) },
-          groups: resultGroup === "account" ? result.groups.filter(showAccount) : result.groups,
-        }
-      : result;
   const hosts = new Map(
-    visibleAccounts.flatMap((account) =>
+    overviewAccounts.flatMap((account) =>
       (account.hosts ?? []).map((host) => [host.host_id, host] as const),
     ),
   );
   function name(dimension: FilterDimension, key: string) {
-    if (dimension === "account") return accounts.get(key) ?? (key || "No account");
-    if (dimension === "host") return hosts.get(key)?.name ?? (key || "No host");
-    return key || (dimension === "agent" ? "Untagged" : "No model");
+    if (dimension === "account") return accounts.get(key) ?? (key || t("noAccountLabel"));
+    if (dimension === "host") return hosts.get(key)?.name ?? (key || t("noHostLabel"));
+    return key || (dimension === "agent" ? t("untaggedAgent") : t("noModelLabel"));
   }
   function change(next: PageFilter) {
     const query = toQuery(next, search).toString();
@@ -117,17 +85,18 @@ export function UsageCostPage() {
     change(toggleAnalysisValue(filter, dimension, value));
   }
 
+  const sections = getAnalysisSections();
   return (
     <UsageBoardFrame
-      title="Cost"
+      title={t("boardTitle")}
       generatedAt={data?.generated_at}
       actions={
         <details>
-          <summary>Analysis tools</summary>
+          <summary>{t("analysisTools")}</summary>
           <div className="flex flex-wrap gap-3">
-            <Link to={boardPath("/usage/board/issues")}>Issues</Link>
+            <Link to={boardPath("/usage/board/issues")}>{t("issuesTitle")}</Link>
             <Link to="/usage" {...boardExitProps()}>
-              Sessions
+              {t("sessionsLabel")}
             </Link>
           </div>
         </details>
@@ -143,36 +112,22 @@ export function UsageCostPage() {
       />
       {outdated ? (
         <p className="ua-v2-status" role="alert">
-          {interfaceText("analysisFilterUnsupported")}
+          {t("analysisFilterUnsupported")}
         </p>
       ) : null}
       {reading.error && !outdated ? (
         <p className="ua-v2-status" role="alert">
-          Usage could not be read. {reading.error.message}
+          {t("readErrorTitle")}. {reading.error.message}
         </p>
       ) : null}
-      {awaitScope && overview.error ? (
-        <p className="ua-v2-status" role="alert">
-          The accounts on your board could not be read.
-        </p>
-      ) : null}
-      {invalidScope ? (
+      {reading.isPending ? (
         <p className="ua-v2-status" role="status">
-          {scopedAccounts.length
-            ? "Choose up to 64 accounts to analyse."
-            : "No selected accounts are on your board."}
-        </p>
-      ) : null}
-      {(reading.isPending || placeholderMayIncludeHidden) &&
-      !invalidScope &&
-      !(awaitScope && overview.error) ? (
-        <p className="ua-v2-status" role="status">
-          Reading your usage…
+          {t("readingUsage")}
         </p>
       ) : null}
       {updating ? (
         <p className="sr-only" role="status">
-          Updating usage. Showing previous results.
+          {t("updatingUsage")}
         </p>
       ) : null}
       <AnalysisSectionState>
@@ -180,12 +135,12 @@ export function UsageCostPage() {
           <div className="ua-v2-results" data-testid="analysis-results" aria-busy={updating}>
             {!data.complete ? (
               <p className="ua-v2-status" role="status">
-                Only part of this range was returned.
+                {t("overviewIncomplete")}
               </p>
             ) : null}
             {!updating && data.complete && filter.day && filter.slot && !data.totals.last_at ? (
               <p className="ua-v2-status" role="status">
-                {interfaceText("noUsageForTimeSlot")}
+                {t("noUsageForTimeSlot")}
               </p>
             ) : null}
             <AnalysisTotals data={data} filter={filter} />
@@ -194,24 +149,26 @@ export function UsageCostPage() {
             <AnalysisV2Items data={data} filter={groupFilter} label={name} toggle={toggle} />
             <V2Records
               data={data}
-              filter={effectiveFilter}
+              filter={filter}
               label={name}
               onSelectDay={(day) => change({ ...filter, day })}
             />
             <V2Hosts
               data={data}
-              filter={effectiveFilter}
+              filter={filter}
               hosts={hosts}
               onHost={(key) => toggle("host", key)}
             />
-            <AnalysisV2Shares data={data} filter={filter} />
+            <AnalysisV2Shares data={data} />
             <V2Composition data={data} />
-            <AnalysisSection id="failures" title={analysisSections.failures} folded>
+            <AnalysisSection id="failures" title={sections.failures} folded>
               <p>
                 {percent(v2Failure(data.totals))}{" "}
                 <span className="usage-caption">
-                  {v2Requests(data.totals.failed)} failed / {v2Requests(data.totals.requests)}{" "}
-                  requests
+                  {t("failedRequestsRatio", {
+                    failed: v2Requests(data.totals.failed),
+                    requests: v2Requests(data.totals.requests),
+                  })}
                 </span>
               </p>
               <FailureBreakdown data={data} filter={groupFilter} label={name} />
@@ -221,22 +178,18 @@ export function UsageCostPage() {
               selected={filter.slot}
               onSlot={(slot) => change({ ...filter, slot: filter.slot === slot ? null : slot })}
             />
-            <AnalysisSection id="payback" title={analysisSections.payback} folded>
+            <AnalysisSection id="payback" title={sections.payback} folded>
               {paymentRestricted(filter) ? (
                 <PaymentUnknown />
               ) : (
-                <V2Payback
-                  data={data}
-                  filter={{ ...effectiveFilter, group: resultGroup }}
-                  names={accounts}
-                />
+                <V2Payback data={data} filter={groupFilter} names={accounts} />
               )}
             </AnalysisSection>
-            <AnalysisSection id="remaining" title={analysisSections.remaining} folded>
+            <AnalysisSection id="remaining" title={sections.remaining} folded>
               {paymentRestricted(filter) ? (
-                <AnalysisUnknown reason="Closing observations are only available by account and date." />
+                <AnalysisUnknown reason={t("closingByAccountDateOnly")} />
               ) : (
-                <V2QuotaClosings filter={effectiveFilter} names={accounts} />
+                <V2QuotaClosings filter={filter} names={accounts} />
               )}
             </AnalysisSection>
             <V2CacheSavings data={data} />
@@ -250,14 +203,14 @@ export function UsageCostPage() {
 function PaymentUnknown() {
   return (
     <div className="ua-unknown">
-      <strong>{interfaceText("paymentUnknown")}</strong>
-      <small>{interfaceText("paymentRestriction")}</small>
+      <strong>{t("paymentUnknown")}</strong>
+      <small>{t("paymentRestriction")}</small>
     </div>
   );
 }
 
 function percent(value: number | null) {
-  return value === null ? "Unknown" : `${formatRingPercent(value)}%`;
+  return value === null ? t("overviewUnknown") : `${formatRingPercent(value)}%`;
 }
 
 function FailureBreakdown({
@@ -295,49 +248,36 @@ function FailureBreakdown({
   ) : null;
 }
 
-function delta(current: number | null, previous: number | null | undefined) {
-  if (current === null || previous == null || previous <= 0) return "Previous period · —";
-  const change = (current / previous - 1) * 100;
-  return `Previous period · ${change > 0 ? "+" : ""}${percent(change)}`;
-}
-
-function comparable(value: AnalysisValue, previous: AnalysisValue | undefined) {
-  return previous?.currency === value.currency ? exactCost(previous) : null;
+function delta(change: number | null | undefined) {
+  if (change == null) return t("previousPeriodDash");
+  return t("previousPeriodChange", { change: `${change > 0 ? "+" : ""}${percent(change)}` });
 }
 
 function AnalysisComparison({ data, restricted }: { data: UsageAnalysisV2; restricted: boolean }) {
-  const now = data.totals;
-  const previous = data.complete ? data.previous?.totals : undefined;
-  const oldApi = comparable(now.api_value, previous?.api_value);
-  const newApi = exactCost(now.api_value);
-  const oldPaid = comparable(now.paid, previous?.paid);
-  const newPaid = exactCost(now.paid);
-  const sameUsage =
-    oldApi !== null && newApi !== null && previous?.tokens && now.tokens !== null
-      ? newApi - now.tokens * (oldApi / previous.tokens)
-      : null;
-  const sameSpend =
-    !restricted && oldPaid && newPaid && previous?.tokens && now.tokens !== null
-      ? (now.tokens / newPaid / (previous.tokens / oldPaid) - 1) * 100
-      : null;
+  const {
+    same_usage: sameUsage,
+    same_usage_amount: amount,
+    same_spend_pct: sameSpend,
+  } = data.comparison ?? {};
+  const sections = getAnalysisSections();
   return (
-    <AnalysisSection id="compare" title={analysisSections.compare} folded>
+    <AnalysisSection id="compare" title={sections.compare} folded>
       <dl className="ua-v2-metrics">
         <div>
-          <dt>Same usage · at API price</dt>
+          <dt>{t("sameUsageAtApiPrice")}</dt>
           <dd>
-            {sameUsage === null
-              ? "Unknown"
-              : `${sameUsage < 0 ? "Less" : sameUsage > 0 ? "More" : "Same"} · ${formatUsageValue(Math.abs(sameUsage), now.api_value.currency)}`}
+            {sameUsage == null || amount == null
+              ? t("overviewUnknown")
+              : `${sameUsage < 0 ? t("lessLabel") : sameUsage > 0 ? t("moreLabel") : t("sameLabel")} · ${formatUsageValue(amount, data.totals.api_value.currency)}`}
           </dd>
         </div>
         <div>
-          <dt>Same spend · tokens per amount paid</dt>
+          <dt>{t("sameSpendTokensPerPaid")}</dt>
           <dd>
             {restricted ? (
               <PaymentUnknown />
-            ) : sameSpend === null ? (
-              "Unknown"
+            ) : sameSpend == null ? (
+              t("overviewUnknown")
             ) : (
               `${sameSpend > 0 ? "+" : ""}${percent(sameSpend)}`
             )}
@@ -349,45 +289,42 @@ function AnalysisComparison({ data, restricted }: { data: UsageAnalysisV2; restr
 }
 
 function AnalysisTotals({ data, filter }: { data: UsageAnalysisV2; filter: PageFilter }) {
+  const sections = getAnalysisSections();
   const totals = data.totals;
-  const previous = data.complete ? data.previous?.totals : undefined;
+  const comparison = data.comparison;
   const restricted = paymentRestricted(filter);
   return (
-    <AnalysisSection id="totals" title={analysisSections.totals}>
+    <AnalysisSection id="totals" title={sections.totals}>
       <div className="ua-kpis">
         <div className="ua-kpi">
-          <span>At API price</span>
+          <span>{t("atApiPrice")}</span>
           <strong>{analysisValueText(totals.api_value)}</strong>
-          <small>
-            {delta(exactCost(totals.api_value), comparable(totals.api_value, previous?.api_value))}
-          </small>
+          <small>{delta(comparison?.api_change_pct)}</small>
         </div>
         <div className="ua-kpi">
-          <span>Paid</span>
+          <span>{t("paidLabel")}</span>
           {restricted ? (
             <PaymentUnknown />
           ) : (
             <>
               <strong>{analysisValueText(totals.paid)}</strong>
-              <small>
-                {delta(exactCost(totals.paid), comparable(totals.paid, previous?.paid))}
-              </small>
+              <small>{delta(comparison?.paid_change_pct)}</small>
             </>
           )}
         </div>
         <div className="ua-kpi">
-          <span>Token · {v2Requests(totals.requests)} requests</span>
+          <span>{t("tokenRequests", { requests: v2Requests(totals.requests) })}</span>
           <strong>{v2Tokens(totals.tokens)}</strong>
-          <small>{delta(totals.tokens, previous?.tokens)}</small>
+          <small>{delta(comparison?.tokens_change_pct)}</small>
         </div>
         <div className="ua-kpi">
-          <span>Payback</span>
+          <span>{t("paybackLabel")}</span>
           {restricted ? (
             <PaymentUnknown />
           ) : (
             <>
               <strong>{analysisValueText(totals.payback, "ratio")}</strong>
-              <small>{delta(exactCost(totals.payback), exactCost(previous?.payback))}</small>
+              <small>{delta(comparison?.payback_change_pct)}</small>
             </>
           )}
         </div>

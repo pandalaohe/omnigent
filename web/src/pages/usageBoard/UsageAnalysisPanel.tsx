@@ -1,4 +1,5 @@
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
+import { t } from "./usageText";
 
 export function AnalysisPanel({
   title,
@@ -19,10 +20,10 @@ export function AnalysisPanel({
     </section>
   );
 }
-export function AnalysisUnknown({ reason = "Not available yet" }: { reason?: string }) {
+export function AnalysisUnknown({ reason = t("notAvailableYet") }: { reason?: string }) {
   return (
     <div className="ua-unknown">
-      <strong data-unknown="">Unknown</strong>
+      <strong data-unknown="">{t("overviewUnknown")}</strong>
       <small>{reason}</small>
     </div>
   );

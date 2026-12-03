@@ -741,9 +741,21 @@ describe("SettingsPage", () => {
       "/settings/agents/custom/agent%2Fone?host=server",
     ],
     ["/settings/system-status?host=server", "/system?host=server&monitor=1"],
+    ["/settings/quota?host=server", "/usage/board?host=server&settings=1"],
   ])("redirects %s while preserving its selected context", async (path, destination) => {
     renderPage(path, <FullLocationProbe />);
     await waitFor(() => expect(screen.getByTestId("full-location").textContent).toBe(destination));
+  });
+
+  it("keeps /settings/quota in General without redirecting when the Usage module is off", async () => {
+    mocks.usageBoardEnabled = false;
+    try {
+      renderPage("/settings/quota?host=server", <FullLocationProbe />);
+      expect(await screen.findByRole("heading", { name: "General" })).toBeInTheDocument();
+      expect(screen.getByTestId("full-location").textContent).toBe("/settings/quota?host=server");
+    } finally {
+      mocks.usageBoardEnabled = true;
+    }
   });
 
   it.each([
@@ -3673,18 +3685,25 @@ describe("SettingsPage", () => {
   });
 });
 
-describe("Usage board group", () => {
+describe("Usage module group", () => {
   it("is absent when the deployment turns the module off", () => {
     mocks.usageBoardEnabled = false;
     renderPage("/settings/general");
     expect(screen.queryByTestId("settings-group-usage-settings")).toBeNull();
   });
 
-  it("is present, with its switch, when the deployment allows it", () => {
+  it("is present with only the sidebar switch and settings link when the deployment allows it", async () => {
     mocks.usageBoardEnabled = true;
     renderPage("/settings/general");
     const group = screen.getByTestId("settings-group-usage-settings");
-    expect(within(group).getByRole("heading", { name: "Usage board" })).toBeTruthy();
+    expect(within(group).getByRole("heading", { name: "Usage" })).toBeTruthy();
+    expect(
+      await within(group).findByRole("switch", { name: "Show Usage in the sidebar" }),
+    ).toBeTruthy();
+    expect(within(group).getByRole("link", { name: "Open Usage settings" })).toHaveAttribute(
+      "href",
+      "/usage/board?settings=1",
+    );
   });
 });
 

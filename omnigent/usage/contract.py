@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import (
     BaseModel,
@@ -14,6 +14,7 @@ from pydantic import (
     PrivateAttr,
     StrictFloat,
     StrictInt,
+    computed_field,
     model_serializer,
     model_validator,
 )
@@ -378,6 +379,7 @@ class UsageWindowView(BaseModel):
     window_minutes: int | None = None
     resets_at: float | None = None
     time_left_s: float | None = None
+    elapsed_pct: float | None = None
     pace_pct: float | None = None
     state: str
     ahead_pts: float | None = None
@@ -394,6 +396,8 @@ class UsageHostView(BaseModel):
     host_id: str
     name: str
     read_at: float | None = None
+    observed_at: float | None = None
+    freshness: Literal["fresh", "old", "none"] | None = None
     windows: list[UsageWindowView] = Field(default_factory=list)
 
 
@@ -435,12 +439,25 @@ class UsageAccountView(BaseModel):
     _pool_observations: tuple[bool, float | None] | None = PrivateAttr(default=None)
 
 
+UsageAttentionReason = Literal["over_90", "over_70", "fast_pace", "stale_report", "rejected"]
+
+
+class UsageAttention(BaseModel):
+    account_id: str
+    severity: Literal["critical", "warning"]
+    reasons: list[UsageAttentionReason]
+    window_id: str | None = None
+    used_pct: float | None = None
+    reset_at: float | None = None
+
+
 class UsageOverview(BaseModel):
     schema_version: Literal[1] = 1
     generated_at: float
     tiers: dict[str, float | None]
     accounts: list[UsageAccountView]
     agents: dict[str, dict[str, Any]]
+    attention: list[UsageAttention] | None = None
 
 
 class AnalysisSpan(BaseModel):
@@ -475,6 +492,77 @@ class AnalysisTotals(BaseModel):
     reasons: dict[str, int] = Field(default_factory=dict)
     last_at: int | None = None
     metered: AnalysisTotals | None = None
+
+
+BucketUnit = Literal["hour", "day"]
+
+
+class ChartPoint(TypedDict):
+    at: int
+    now: int | float | None
+    previous: int | float | None
+    bucket: int | float | None
+    now_incomplete: NotRequired[bool]
+    previous_incomplete: NotRequired[bool]
+    bucket_incomplete: NotRequired[bool]
+
+
+class UsageChart(TypedDict):
+    bucket_unit: BucketUnit
+    tz: str
+    mark: str | None
+    previous_mark: str | None
+    money: list[ChartPoint]
+    tokens: list[ChartPoint]
+
+
+class UsageActivityBucket(AnalysisTotals):
+    at: int
+
+
+class UsageActivityModel(AnalysisTotals):
+    model: str
+    cost_share_pct: float | None = None
+
+
+class UsageActivityHost(AnalysisTotals):
+    host_id: str
+    share_pct: int | None = None
+
+
+class UsageActivityAmount(BaseModel):
+    span: AnalysisSpan
+    mark: str | None
+    totals: AnalysisTotals
+    series: list[UsageActivityBucket]
+    fee_per_million: float | None = None
+
+
+class UsageActivityAccount(UsageActivityAmount):
+    account: str
+    previous: UsageActivityAmount | None = None
+    chart: UsageChart | None = None
+    models: list[UsageActivityModel] | None = None
+    hosts: list[UsageActivityHost] | None = None
+    error_mark: dict[str, Any] | None = None
+    chart_fee: float | None = None
+
+
+class UsageActivityBoard(BaseModel):
+    span: AnalysisSpan
+    mark: str | None
+    totals: AnalysisTotals
+    models: list[UsageActivityModel]
+    hosts: list[UsageActivityHost]
+    chart: UsageChart | None = None
+
+
+class UsageActivityView(BaseModel):
+    generated_at: float
+    range: str
+    tz: str
+    accounts: list[UsageActivityAccount]
+    board: UsageActivityBoard | None = None
 
 
 class PoolCatalogEntry(BaseModel):
@@ -535,6 +623,7 @@ class AnalysisCountsV2(BaseModel):
     failed: int | None
     last_at: int | None
     coverage: Literal["complete", "partial"]
+    failure_pct: float | None = None
 
 
 class AnalysisAmountsV2(AnalysisCountsV2):
@@ -570,6 +659,23 @@ class UsageAnalysisHoursView(BaseModel):
     hours: list[AnalysisHourV2]
 
 
+class AnalysisDisplayMetrics(TypedDict):
+    tokens: int | None
+    requests: int | None
+    failed: int | None
+    complete: bool
+    tokens_complete: bool
+    failure_pct: float | None
+    token_share_pct: float | None
+
+
+class AnalysisModelShare(TypedDict):
+    name: str | None
+    tokens: float | None
+    cost: float | None
+    metrics: AnalysisDisplayMetrics
+
+
 class UsageAnalysisV2View(BaseModel):
     """Complete-window contract selected by the group query parameter."""
 
@@ -597,6 +703,10 @@ class UsageAnalysisV2View(BaseModel):
     days: list[dict[str, Any]]
     classes: dict[str, Any]
     cache_savings: dict[str, Any]
+    comparison: dict[str, float | None] = Field(default_factory=dict)
+    cumulative: list[dict[str, Any]] = Field(default_factory=list)
+    model_shares: list[AnalysisModelShare] = Field(default_factory=list)
+    cache_read_pct: float | None = None
     previous: dict[str, Any] | None = None
     rows: list[AnalysisRowView] = Field(default_factory=list)
     rows_truncated: bool = False
@@ -653,6 +763,8 @@ class UsageAnalysisView(BaseModel):
     presentation: dict[str, Any] | None = None
     quota_closings: list[dict[str, Any]] = Field(default_factory=list)
     previous: UsageAnalysisView | None = None
+    pool_chart: UsageChart | None = None
+    pool_activity: UsageActivityAccount | None = None
 
 
 AnalysisTotals.model_rebuild()
@@ -753,6 +865,19 @@ class UsageRequestRow(BaseModel):
     http_status: int | None = None
     error_class: str | None = None
     fallback: bool | None = None
+
+    @computed_field
+    @property
+    def total_tokens(self) -> int | None:
+        """Total across separately attributed input, cache and output tokens."""
+        parts = (
+            self.tokens.input,
+            self.tokens.cache_read,
+            self.tokens.cache_write,
+            self.tokens.output,
+        )
+        known = [part for part in parts if part is not None]
+        return sum(known) if known else None
 
 
 class UsageRequestSection(BaseModel):

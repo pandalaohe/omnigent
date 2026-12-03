@@ -94,7 +94,7 @@ vi.mock("@/lib/callingDefaultsApi", () => ({
 }));
 
 import { ChildSessionsPanel } from "./ChildSessionsPanel";
-import { QuotaPreferencesSettings } from "@/pages/settings/sessionChoice/QuotaPreferencesSettings";
+import { QuotaPreferencesSettings } from "@/pages/usageBoard/QuotaPreferencesSettings";
 import { readChildIdlePreferences, writeChildIdlePreferences } from "@/lib/childIdlePreferences";
 import {
   readSessionCollabPreferences,

@@ -55,6 +55,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.usage.contract import (
     MAX_USAGE_REQUEST_CURSOR_LENGTH,
+    UsageActivityView,
     UsageAnalysisHoursView,
     UsageAnalysisV2View,
     UsageAnalysisView,
@@ -73,6 +74,7 @@ _Period = Annotated[
     str, Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 ]
 _ACCOUNT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_AccountKey = Annotated[str, Field(pattern=_ACCOUNT_ID.pattern)]
 _logger = logging.getLogger(__name__)
 _OTLP_CONTENT = {
     "application/x-protobuf": {"schema": {"type": "string", "format": "binary"}},
@@ -599,8 +601,14 @@ def create_agent_quota_router(
             owner, {account.id: account for account in overview.accounts}, overview.generated_at
         )
         overview.accounts = list(effective.values())
+        from omnigent.usage.attention import usage_attention
+
+        overview.attention = usage_attention(overview.accounts) or None
         return JSONResponse(
-            overview.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"}
+            overview.model_dump(
+                mode="json", exclude={"attention"} if overview.attention is None else None
+            ),
+            headers={"Cache-Control": "private, no-store"},
         )
 
     @router.delete("/me/usage/accounts/{account_id}", status_code=204)
@@ -613,8 +621,7 @@ def create_agent_quota_router(
             raise HTTPException(404, "Usage account not found")
         return Response(status_code=204)
 
-    @router.get("/me/usage/activity")
-    @router.get("/me/usage/issues")
+    @router.get("/me/usage/activity", response_model=UsageActivityView)
     async def read_activity(
         request: Request,
         range_key: Annotated[RangeKey, Query(alias="range")] = "d7",
@@ -623,25 +630,73 @@ def create_agent_quota_router(
         tz: str = "UTC",
         account: str | None = None,
         include: Literal["models"] | None = None,
+        chart: bool = False,
+        board_account: Annotated[list[_AccountKey] | None, Query(max_length=256)] = None,
+    ) -> Response:
+        return await activity_or_issues(
+            request,
+            range_key,
+            from_date,
+            to_date,
+            tz,
+            account,
+            include == "models",
+            chart=chart,
+            board_accounts=set(board_account) if board_account else None,
+        )
+
+    @router.get("/me/usage/issues", operation_id="read_activity_v1_me_usage_issues_get")
+    async def read_issues(
+        request: Request,
+        range_key: Annotated[RangeKey, Query(alias="range")] = "d7",
+        from_date: Annotated[date | None, Query(alias="from")] = None,
+        to_date: Annotated[date | None, Query(alias="to")] = None,
+        tz: str = "UTC",
+        account: str | None = None,
+        include: Literal["models"] | None = None,
+    ) -> Response:
+        return await activity_or_issues(
+            request, range_key, from_date, to_date, tz, account, include == "models", issues=True
+        )
+
+    async def activity_or_issues(
+        request: Request,
+        range_key: RangeKey,
+        from_date: date | None,
+        to_date: date | None,
+        tz: str,
+        account: str | None,
+        include_models: bool,
+        *,
+        chart: bool = False,
+        issues: bool = False,
+        board_accounts: set[str] | None = None,
     ) -> Response:
         require_usage()
-        from fastapi.responses import JSONResponse
-
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        issues = request.url.path.endswith("/issues")
+        if account and board_accounts is not None:
+            raise HTTPException(422, "Use account or board_account")
+        if chart and not account and not board_accounts:
+            raise HTTPException(422, "Usage chart requires selected accounts")
         options: dict[str, Any] = {
             "range_key": range_key,
             "from_date": from_date,
             "to_date": to_date,
             "tz": tz,
             "account": account,
-            "include_models": issues or include == "models",
+            "include_models": issues or include_models,
         }
         try:
             if issues:
                 payload = await asyncio.to_thread(service.issues, owner, **options)
             else:
-                payload = await asyncio.to_thread(service.activity, owner, **options)
+                payload = await asyncio.to_thread(
+                    service.activity,
+                    owner,
+                    include_chart=chart,
+                    board_accounts=board_accounts,
+                    **options,
+                )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range or timezone") from None
         if issues and price_source is not None and price_source.failures:
@@ -852,8 +907,13 @@ def create_agent_quota_router(
         card: str | None = None,
         dimension: Literal["account", "pool", "model", "card"] | None = None,
         selection: Annotated[str | None, Query(max_length=131072)] = None,
+        share_model: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=512)]] | None, Query(max_length=64)
+        ] = None,
         exclude: Annotated[list[str] | None, Query(max_length=256)] = None,
         include_previous: bool = False,
+        chart_pool: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+        detail_pool: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
         group: AnalysisGroup | None = None,
         _day: Annotated[str | None, Query(alias="day")] = None,
         _slot: Annotated[str | None, Query(alias="slot")] = None,
@@ -871,6 +931,10 @@ def create_agent_quota_router(
         account = _account[-1] if _account else None
         model = _model[-1] if _model else None
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        if chart_pool is not None and not account:
+            raise HTTPException(422, "Pool usage chart requires an account")
+        if detail_pool is not None and not account:
+            raise HTTPException(422, "Pool usage details require an account")
         try:
             keys = json.loads(selection) if selection is not None else []
             if dimension is not None and any(
@@ -918,10 +982,14 @@ def create_agent_quota_router(
                 tz=tz,
                 account=account,
                 account_ids=cohort,
+                **({"detail_pool": detail_pool} if detail_pool is not None else {}),
             )
             prior = None
             if range_key != "d90" and (
-                include_previous or baseline is not None or dimension is not None
+                include_previous
+                or baseline is not None
+                or dimension is not None
+                or chart_pool is not None
             ):
                 prior = await asyncio.to_thread(
                     service.analysis,
@@ -934,6 +1002,7 @@ def create_agent_quota_router(
                     account_ids=cohort,
                     now=view.generated_at,
                     previous=True,
+                    **({"detail_pool": detail_pool} if detail_pool is not None else {}),
                 )
             if include_previous:
                 view.previous = prior
@@ -996,13 +1065,20 @@ def create_agent_quota_router(
                         dimension=dimension,
                         keys=keys,
                         excluded=set(exclude or []),
+                        share_models=set(share_model) if share_model is not None else None,
                     )
                 )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range, timezone or selection") from None
-        return JSONResponse(
-            view.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"}
+        omit = {"pool_chart", "pool_activity"} if detail_pool is None else {"pool_chart"}
+        payload = view.model_dump(
+            mode="json", exclude={**dict.fromkeys(omit, True), "previous": omit}
         )
+        if chart_pool is not None and account is not None:
+            from omnigent.usage.usage_chart import pool_usage_chart
+
+            payload["pool_chart"] = pool_usage_chart(view, prior, account, chart_pool)
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/me/usage/price-source", response_model=PriceSourceStatus)
     async def read_price_source(request: Request) -> dict[str, Any]:

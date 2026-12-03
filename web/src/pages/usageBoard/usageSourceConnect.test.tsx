@@ -9,8 +9,7 @@ import { UsageSourceConnect } from "./UsageSourceConnect";
 import { UsageTile } from "./UsageTile";
 import { usageBoardData } from "./usageBoardFixtures";
 import { CONNECT_SOURCES, buildConnectCommand, connectCommandPayload } from "./usageBoardConnect";
-import { sumUsage } from "./usageAmountData";
-import { sampleTotals, usageActivityFixture } from "./usageActivityFixtures";
+import { usageActivityFixture } from "./usageActivityFixtures";
 import { t } from "./usageText";
 
 afterEach(cleanup);
@@ -51,8 +50,8 @@ describe("source connection", () => {
     expect(screen.queryByText(/Authorization: Bearer \$USAGE_KEY/)).toBeNull();
 
     for (const auth of [
-      { accounts_enabled: true, login_url: "/login" },
-      { accounts_enabled: false, login_url: "/auth/login" },
+      { accounts_enabled: true, api_keys_available: true, login_url: "/login" },
+      { accounts_enabled: false, api_keys_available: false, login_url: "/auth/login" },
     ]) {
       const info = { ...local, ...auth, push_credentials_required: true };
       view.rerender(
@@ -65,7 +64,7 @@ describe("source connection", () => {
       );
       expect(
         screen.getByText(
-          auth.accounts_enabled ? /Settings → API keys/ : /a bearer token this server accepts/i,
+          auth.api_keys_available ? /Settings → API keys/ : /a bearer token this server accepts/i,
         ),
       ).toBeVisible();
     }
@@ -114,11 +113,4 @@ describe("source connection", () => {
     }
     expect(open).toHaveBeenCalledTimes(2);
   });
-});
-
-it("preserves incomplete coverage when totals are combined", () => {
-  expect(
-    sumUsage([sampleTotals(2, 20, { partial_rows: 2 }), sampleTotals(4, 40, { partial_rows: 1 })])
-      .partial_rows,
-  ).toBe(3);
 });

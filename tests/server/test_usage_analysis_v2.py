@@ -23,6 +23,118 @@ from tests.server.test_usage_activity import HOUR, NOW, OWNER
 service = test_usage_activity.service
 
 
+def test_analysis_read_projects_comparison_metrics(monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.usage.value import Value
+
+    def money(amount):
+        return Value(
+            state="exact",
+            unit="money",
+            currency="USD",
+            low=amount,
+            high=amount,
+            cohort_id="test",
+            as_of=int(NOW),
+        )
+
+    old = {"tokens": 100, "api_value": money("2"), "paid": money("5"), "payback": money("3")}
+    now = {
+        "tokens": 200,
+        "requests": 8,
+        "failed": 1,
+        "coverage": "complete",
+        "api_value": money("6"),
+        "paid": money("8"),
+        "payback": money("4"),
+    }
+    windows = iter([now, old])
+    from omnigent.usage.contract import AnalysisSpan
+
+    def collect(*args, **kwargs):
+        totals = next(windows)
+        return {
+            "totals": totals,
+            "series": [{"at": HOUR, "api_value": totals["api_value"]}],
+            "span": AnalysisSpan(requested_from=HOUR, counted_from=HOUR, until=NOW, approx=False),
+            "facets": {
+                "host": [{"key": "one", **totals}],
+            },
+            "model_share_rows": [{"key": "claude-sonnet", **totals}],
+            "classes": {"items": [{"kind": "cache_read", "tokens": 50}], "unsplit_tokens": 0},
+        }, None
+
+    monkeypatch.setattr(
+        "omnigent.usage.analysis_v2.collect_window",
+        collect,
+    )
+    reader = SimpleNamespace(for_span=lambda _: None)
+    service = SimpleNamespace(pricing_store=None, analysis_reader=lambda *args, **kwargs: reader)
+    filters = AnalysisFilter.parse(QueryParams("group=account&range=d7&include=previous"), NOW)
+    result = read_analysis_v2(service, OWNER, filters, now=NOW)
+    projection = result["comparison"]
+    assert projection["same_usage"] == 2
+    assert projection["same_spend_pct"] == 25
+    assert projection["tokens_change_pct"] == 100
+    assert result["cumulative"] == [
+        {"index": 0, "at": HOUR, "current": 6, "bucket": 6, "previous": 2}
+    ]
+    assert result["model_shares"] == [
+        {
+            "name": "Claude",
+            "tokens": 100,
+            "cost": 100,
+            "metrics": {
+                "tokens": 200,
+                "requests": 8,
+                "failed": 1,
+                "complete": True,
+                "tokens_complete": True,
+                "failure_pct": 12.5,
+                "token_share_pct": 100,
+            },
+        }
+    ]
+    assert result["facets"]["host"][0]["token_share_pct"] == 100
+    assert result["cache_read_pct"] == 25
+
+
+def test_selected_model_shares_include_models_outside_the_facet_limit(service):
+    names = ["claude-sonnet", "gpt-selected", *(f"alternative-{i:03}" for i in range(200))]
+    entries = [
+        ActivityEntryV2(hour=HOUR, model=name, tokens=tokens, requests=requests, failed=failed)
+        for name, (tokens, requests, failed) in zip(
+            names, [(75, 10, 1), (25, 5, 2), *([(100, 10, 0)] * 200)], strict=True
+        )
+    ]
+    service.report_account(
+        OWNER, "plan", UsageReportV2(schema_version=2, observed_at=NOW, activity=entries), now=NOW
+    )
+    filters = AnalysisFilter.parse(
+        QueryParams("group=account&range=d7&model=claude-sonnet&model=gpt-selected"), NOW
+    )
+    result = read_analysis_v2(service, OWNER, filters, now=NOW)
+    assert not any(row["key"] == "gpt-selected" for row in result["facets"]["model"])
+    assert result["totals"]["tokens"] == 100
+    assert result["groups"][0]["token_share_pct"] == 100
+    assert result["groups"][0]["complete"] is True
+    shares = {row["name"]: row["metrics"] for row in result["model_shares"]}
+    assert {name: row["token_share_pct"] for name, row in shares.items()} == {
+        "Claude": 75,
+        "GPT": 25,
+    }
+    assert shares["GPT"] == {
+        "tokens": 25,
+        "requests": 5,
+        "failed": 2,
+        "complete": True,
+        "tokens_complete": True,
+        "failure_pct": 40,
+        "token_share_pct": 25,
+    }
+
+
 def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db_uri, monkeypatch):
     filters = AnalysisFilter.parse(
         QueryParams("group=account&range=d90&include=previous&include=rows"), NOW
@@ -581,9 +693,13 @@ def test_facet_remainder_preserves_known_and_unknown_amounts():
     result = bounded_items(values)
     assert len(result) == 201 and result[-1]["remainder"]
     assert result[-1]["tokens"] == 20
+    assert result[-1]["coverage"] == "partial"
     assert result[-1]["api_value"].state == "exact" and result[-1]["api_value"].low == "2"
+    for item in values:
+        item["coverage"] = "complete"
     values[-1]["api_value"] = Value(unit="money", cohort_id="test", as_of=1)
     result = bounded_items(values)
+    assert result[-1]["coverage"] == "complete"
     assert result[-1]["api_value"].state == "unknown" and result[-1]["api_value"].low is None
 
 

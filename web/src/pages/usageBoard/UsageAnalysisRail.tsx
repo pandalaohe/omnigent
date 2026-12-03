@@ -5,35 +5,50 @@ import {
   analysisDimensions,
   analysisRanges,
   toggleAnalysisValue,
+  type AnalysisRange,
   type FilterDimension,
   type PageFilter,
 } from "./usageAnalysisFilters";
 import { toDateInput } from "./usageBoardSelect";
 import { formatOverviewTokens } from "./usageBoardFormat";
 import { UsageName } from "./UsageName";
+import { t } from "./usageText";
 
-export const analysisDimensionLabels = {
-  account: "Account",
-  model: "Model",
-  host: "Host",
-  agent: "Agent",
-};
-const rangeLabels = { today: "Today", d7: "Last 7 days", d30: "Last 30 days", d90: "Last 90 days" };
-export const analysisSections = {
-  totals: "Totals",
-  cumulative: "Cumulative",
-  compare: "Compare with last period",
-  items: "Each item",
-  records: "Usage records",
-  hosts: "Hosts",
-  shares: "Token and cost share",
-  composition: "Composition",
-  failures: "Failure rate",
-  heat: "When usage is highest",
-  payback: "Subscription payback",
-  remaining: "Unused last period",
-  savings: "Cache savings",
-};
+export function getAnalysisDimensionLabels(): Record<FilterDimension, string> {
+  return {
+    account: t("dimensionAccount"),
+    model: t("dimensionModel"),
+    host: t("dimensionHost"),
+    agent: t("dimensionAgent"),
+  };
+}
+
+export function getAnalysisSections() {
+  return {
+    totals: t("totalsSection"),
+    cumulative: t("cumulativeSection"),
+    compare: t("compareWithLastPeriod"),
+    items: t("eachItem"),
+    records: t("usageRecords"),
+    hosts: t("overviewHosts"),
+    shares: t("tokenAndCostShare"),
+    composition: t("compositionLabel"),
+    failures: t("failureRate"),
+    heat: t("whenUsageIsHighest"),
+    payback: t("subscriptionPayback"),
+    remaining: t("unusedLastPeriod"),
+    savings: t("cacheSavings"),
+  };
+}
+
+function getRangeLabels(): Record<AnalysisRange, string> {
+  return {
+    today: t("today"),
+    d7: t("overviewWeek"),
+    d30: t("overviewMonth"),
+    d90: t("days90"),
+  };
+}
 
 export function UsageAnalysisRail({
   filter,
@@ -69,10 +84,13 @@ export function UsageAnalysisRail({
   const now = new Date();
   const earliest = new Date(now);
   earliest.setDate(earliest.getDate() - 399);
+  const dimensionLabels = getAnalysisDimensionLabels();
+  const sectionLabels = getAnalysisSections();
+  const rangeLabels = getRangeLabels();
   return (
-    <div className="ua-rail" aria-label="Analysis filters" role="region">
+    <div className="ua-rail" aria-label={t("analysisFilters")} role="region">
       <div className="ua-controls">
-        <div className="ua-segment" role="group" aria-label="Time range">
+        <div className="ua-segment" role="group" aria-label={t("timeRange")}>
           {analysisRanges.map((range) => (
             <button
               key={range}
@@ -89,7 +107,7 @@ export function UsageAnalysisRail({
             </span>
           ) : null}
         </div>
-        <div className="ua-segment" role="group" aria-label="Group by">
+        <div className="ua-segment" role="group" aria-label={t("groupBy")}>
           {analysisDimensions.map((group) => (
             <button
               key={group}
@@ -97,7 +115,7 @@ export function UsageAnalysisRail({
               aria-pressed={filter.group === group}
               onClick={() => onChange({ ...filter, group })}
             >
-              {analysisDimensionLabels[group]}
+              {dimensionLabels[group]}
             </button>
           ))}
         </div>
@@ -119,16 +137,15 @@ export function UsageAnalysisRail({
                 <button
                   type="button"
                   className="ua-filter-control"
-                  aria-label={`Filter by ${analysisDimensionLabels[dimension]}`}
+                  aria-label={t("filterByDimension", { dimension: dimensionLabels[dimension] })}
                 >
-                  {analysisDimensionLabels[dimension]}{" "}
-                  <ChevronDownIcon size={14} aria-hidden="true" />
+                  {dimensionLabels[dimension]} <ChevronDownIcon size={14} aria-hidden="true" />
                 </button>
               </PopoverTrigger>
               <PopoverContent
                 align="start"
                 className="ua-filter-options"
-                aria-label={`Filter by ${analysisDimensionLabels[dimension]}`}
+                aria-label={t("filterByDimension", { dimension: dimensionLabels[dimension] })}
               >
                 {options.size ? (
                   Array.from(options, ([key, tokens]) => (
@@ -146,16 +163,16 @@ export function UsageAnalysisRail({
                     </label>
                   ))
                 ) : (
-                  <p role="status">{facets ? "No values in this range" : "Reading filters…"}</p>
+                  <p role="status">{facets ? t("noValuesInRange") : t("readingFilters")}</p>
                 )}
               </PopoverContent>
             </Popover>
           );
         })}
         <label className="ua-filter-control">
-          <CalendarIcon size={14} aria-hidden="true" /> Date
+          <CalendarIcon size={14} aria-hidden="true" /> {t("dateLabel")}
           <input
-            aria-label="Date"
+            aria-label={t("dateLabel")}
             type="date"
             min={toDateInput(earliest.getTime())}
             max={toDateInput(now.getTime())}
@@ -169,12 +186,12 @@ export function UsageAnalysisRail({
         </label>
       </div>
       {hasFilters ? (
-        <div className="ua-picks" aria-label="Active filters">
+        <div className="ua-picks" aria-label={t("activeFilters")}>
           {analysisDimensions.flatMap((dimension) =>
             filter[dimension].map((key) => (
               <FilterChip
                 key={JSON.stringify([dimension, key])}
-                text={`${analysisDimensionLabels[dimension]}: ${label(dimension, key)}`}
+                text={`${dimensionLabels[dimension]}: ${label(dimension, key)}`}
                 absent={
                   !!facets && !facets[dimension].some((item) => item.key === key || item.remainder)
                 }
@@ -183,22 +200,25 @@ export function UsageAnalysisRail({
             )),
           )}
           {filter.day ? (
-            <FilterChip text={`Date: ${filter.day}`} onClick={() => onChange(withDay(null))} />
+            <FilterChip
+              text={t("dateFilter", { date: filter.day })}
+              onClick={() => onChange(withDay(null))}
+            />
           ) : null}
           {filter.slot ? (
             <FilterChip
-              text={`Time slot: ${filter.slot}`}
+              text={t("timeSlotFilter", { slot: filter.slot })}
               onClick={() => onChange({ ...filter, slot: null })}
             />
           ) : null}
           <button type="button" onClick={clear}>
-            Clear filters
+            {t("clearFilters")}
           </button>
         </div>
       ) : null}
       {showSections ? (
-        <nav className="ua-section-nav" aria-label="Analysis sections">
-          {Object.entries(analysisSections).map(([key, name]) => (
+        <nav className="ua-section-nav" aria-label={t("analysisSections")}>
+          {Object.entries(sectionLabels).map(([key, name]) => (
             <button
               key={key}
               type="button"
@@ -231,7 +251,12 @@ function FilterChip({
   onClick: () => void;
 }) {
   return (
-    <button type="button" className="ua-chip" aria-label={`Remove ${text}`} onClick={onClick}>
+    <button
+      type="button"
+      className="ua-chip"
+      aria-label={t("removeFilter", { label: text })}
+      onClick={onClick}
+    >
       <UsageName>{`${text}${absent ? " · 0" : ""}`}</UsageName>
       <XIcon size={13} aria-hidden="true" />
     </button>
