@@ -218,13 +218,36 @@ interface ManualItemState {
 interface DragTarget {
   kind: PanelKind | null;
   itemId: string | null;
+  contentKey: string;
   ownerId: string | null;
   hasFit: boolean;
   startClientX: number;
+  startWindowWidth: number;
   startPx: number;
   moved: boolean;
   lastPx: number;
   previousItemState: ManualItemState | undefined;
+}
+
+interface WideAnchorState {
+  anchorKey: string;
+  chatWidth: number;
+  unrememberedWideDefault: number | null;
+  lastWindowWidth: number;
+  lastReservedPx: number;
+}
+
+interface FitTargetState {
+  startWidth: number;
+  targetWidth: number;
+  alreadyAtTarget: boolean;
+}
+
+export interface UseResizableInlinePanelOptions {
+  /** Subscribe to inner CSS width targets emitted before programmatic desktop fit resizes (`null` expires a pending synthetic target). */
+  subscribeFitTarget?: (callback: (targetInnerWidthPx: number | null) => void) => () => void;
+  /** Disable wide-content middle locking (e.g. collapsed rail). */
+  wideResizeLockEnabled?: boolean;
 }
 
 /**
@@ -241,6 +264,7 @@ export function useResizableInlinePanel(
   chatMinWidthPx = CHAT_MIN_WIDTH_PX,
   canvasMode = false,
   dragScopeKey: string | null = sessionId,
+  options?: UseResizableInlinePanelOptions,
 ) {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const prefs = useSyncExternalStore(
@@ -262,10 +286,14 @@ export function useResizableInlinePanel(
   // Per-open-item manual overrides kept in memory while each item stays open.
   const itemStates = useRef(new Map<string, ManualItemState>());
   const lastResetVersionRef = useRef(resetVersion);
+  const wideAnchorRef = useRef<WideAnchorState | null>(null);
+  const fitTargetRef = useRef<FitTargetState | null>(null);
+  const actionVersionRef = useRef(0);
   let effectiveRaw = raw;
   if (lastResetVersionRef.current !== resetVersion) {
     lastResetVersionRef.current = resetVersion;
     itemStates.current.clear();
+    wideAnchorRef.current = null;
     preferredWidth = prefs.inlinePanelWidthPx ?? null;
     storedWidth = preferredWidth;
     effectiveRaw = storedWidth;
@@ -289,37 +317,151 @@ export function useResizableInlinePanel(
   const chatPreferred = effectiveChatPreferredWidth(prefs);
   const chatAutoMin = canvasMode ? chatMinWidthPx : Math.max(chatMinWidthPx, chatMinSetting);
 
+  const subscribeFitTarget = options?.subscribeFitTarget;
+  const wideResizeLockEnabled = options?.wideResizeLockEnabled ?? true;
+
+  const manualEntry =
+    effectiveItemId !== null ? itemStates.current.get(effectiveItemId) : undefined;
+  const rememberedKind =
+    effectiveKind !== null ? prefs.inlinePanelKindWidthsPx?.[effectiveKind] : undefined;
+  const family = effectiveKind !== null ? panelKindFamily(effectiveKind) : "normal";
+  const familyWidthPref =
+    family === "browser"
+      ? prefs.inlinePanelBrowserWidthPx
+      : family === "wide"
+        ? prefs.inlinePanelWideWidthPx
+        : undefined;
+  const isWideLockActive =
+    wideResizeLockEnabled && !canvasMode && effectiveKind !== null && family !== "normal";
+  const viewportWidth = typeof window === "undefined" ? null : window.innerWidth;
+
+  const prevWideAnchor = wideAnchorRef.current;
+  // Omit `reservedPx` from `wideAnchorKey` so viewport-driven sidebar clamps preserve the lock
+  // while stationary sidebar toggles/drags re-anchor below.
+  const wideAnchorKey = isWideLockActive
+    ? [
+        sessionId ?? "",
+        effectiveKind,
+        effectiveItemId ?? "",
+        fitPx ?? "",
+        rememberedKind ?? "",
+        familyWidthPref ?? "",
+        chatAutoMin,
+        chatMinWidthPx,
+        resetVersion,
+        manualEntry?.px ?? "auto",
+        actionVersionRef.current,
+      ].join("|")
+    : null;
+
+  const reusedWideAnchor =
+    isWideLockActive && prevWideAnchor !== null && prevWideAnchor.anchorKey === wideAnchorKey;
+  const viewportChanged =
+    reusedWideAnchor && viewportWidth !== null && viewportWidth !== prevWideAnchor.lastWindowWidth;
+  const stationarySidebarChange =
+    reusedWideAnchor && !viewportChanged && reservedPx !== prevWideAnchor.lastReservedPx;
+
+  let isProgrammaticFit = false;
+  let clearFitTargetAfterCommit = false;
+  if (reusedWideAnchor) {
+    const activeFit = fitTargetRef.current;
+    if (activeFit !== null) {
+      const targetReached =
+        viewportWidth !== null && Math.abs(viewportWidth - activeFit.targetWidth) <= 2;
+      if (targetReached && (activeFit.alreadyAtTarget || viewportChanged)) {
+        isProgrammaticFit = true;
+        clearFitTargetAfterCommit = true;
+      } else if (viewportChanged && viewportWidth !== null) {
+        const deltaFromStart = viewportWidth - activeFit.startWidth;
+        const targetDelta = activeFit.targetWidth - activeFit.startWidth;
+        const stepDelta = viewportWidth - prevWideAnchor.lastWindowWidth;
+        const monotonicStep = targetDelta === 0 ? targetReached : stepDelta * targetDelta > 0;
+        const sameDirection =
+          targetDelta === 0
+            ? targetReached
+            : monotonicStep &&
+              deltaFromStart * targetDelta >= 0 &&
+              Math.abs(deltaFromStart) <= Math.abs(targetDelta) + 4;
+        if (sameDirection) {
+          isProgrammaticFit = true;
+        } else {
+          clearFitTargetAfterCommit = true;
+        }
+      }
+    }
+  }
+
+  const needsUnrememberedWideDefault =
+    effectiveKind !== null &&
+    !hasFit &&
+    rememberedKind === undefined &&
+    family === "wide" &&
+    familyWidthPref === undefined;
+  const unrememberedWideDefault =
+    isWideLockActive && needsUnrememberedWideDefault && reusedWideAnchor && !stationarySidebarChange
+      ? prevWideAnchor.unrememberedWideDefault
+      : needsUnrememberedWideDefault
+        ? wideDefaultWidthPx(normalWidth, reservedPx)
+        : null;
+
   let desired: number;
   if (effectiveKind === null) {
     desired = normalWidth;
   } else if (hasFit) {
     desired = fitPx;
+  } else if (rememberedKind !== undefined) {
+    desired = rememberedKind;
+  } else if (family === "browser") {
+    desired = familyWidthPref ?? BROWSER_TARGET_WIDTH_PX;
+  } else if (family === "wide") {
+    desired =
+      unrememberedWideDefault ?? familyWidthPref ?? wideDefaultWidthPx(normalWidth, reservedPx);
   } else {
-    const rememberedKind = prefs.inlinePanelKindWidthsPx?.[effectiveKind];
-    if (rememberedKind !== undefined) {
-      desired = rememberedKind;
-    } else {
-      const family = panelKindFamily(effectiveKind);
-      if (family === "browser") {
-        desired = prefs.inlinePanelBrowserWidthPx ?? BROWSER_TARGET_WIDTH_PX;
-      } else if (family === "wide") {
-        desired = prefs.inlinePanelWideWidthPx ?? wideDefaultWidthPx(normalWidth, reservedPx);
-      } else {
-        desired = normalWidth;
-      }
-    }
+    desired = normalWidth;
   }
 
-  const manualEntry =
-    effectiveItemId !== null ? itemStates.current.get(effectiveItemId) : undefined;
+  const baselineWidth =
+    effectiveKind === null
+      ? clamp(normalWidth, minWidthPx, reservedPx, chatMinWidthPx)
+      : manualEntry !== undefined
+        ? clamp(manualEntry.px, minWidthPx, reservedPx, chatMinWidthPx)
+        : computeAutoWidth(desired, minWidthPx, reservedPx, chatMinWidthPx, chatAutoMin);
 
-  let resolvedWidth: number;
-  if (effectiveKind === null) {
-    resolvedWidth = clamp(normalWidth, minWidthPx, reservedPx, chatMinWidthPx);
-  } else if (manualEntry !== undefined) {
-    resolvedWidth = clamp(manualEntry.px, minWidthPx, reservedPx, chatMinWidthPx);
-  } else {
-    resolvedWidth = computeAutoWidth(desired, minWidthPx, reservedPx, chatMinWidthPx, chatAutoMin);
+  const keepAnchoredChatWidth =
+    reusedWideAnchor &&
+    !stationarySidebarChange &&
+    (!isProgrammaticFit || manualEntry !== undefined);
+
+  let resolvedWidth = baselineWidth;
+  let nextWideAnchor: WideAnchorState | null = null;
+  if (isWideLockActive) {
+    if (keepAnchoredChatWidth) {
+      // Keep the middle column locked on window resize until the right panel hits PminEff.
+      if (viewportWidth !== null) {
+        resolvedWidth = clamp(
+          viewportWidth - reservedPx - GAP_PX - prevWideAnchor.chatWidth,
+          minWidthPx,
+          reservedPx,
+          chatMinWidthPx,
+        );
+      }
+      nextWideAnchor = {
+        anchorKey: wideAnchorKey!,
+        chatWidth: prevWideAnchor.chatWidth,
+        unrememberedWideDefault,
+        lastWindowWidth: viewportWidth ?? prevWideAnchor.lastWindowWidth,
+        lastReservedPx: reservedPx,
+      };
+    } else {
+      const available = viewportWidth === null ? null : viewportWidth - reservedPx - GAP_PX;
+      nextWideAnchor = {
+        anchorKey: wideAnchorKey!,
+        chatWidth: available === null ? chatAutoMin : available - resolvedWidth,
+        unrememberedWideDefault,
+        lastWindowWidth: viewportWidth ?? 0,
+        lastReservedPx: reservedPx,
+      };
+    }
   }
 
   const effectiveDesired =
@@ -333,6 +475,15 @@ export function useResizableInlinePanel(
   // Prune closed items for this owner synchronously so a reopened item starts auto again,
   // while items belonging to other sessions remain intact across session switches.
   useLayoutEffect(() => {
+    if (!isWideLockActive) {
+      wideAnchorRef.current = null;
+      fitTargetRef.current = null;
+    } else {
+      wideAnchorRef.current = nextWideAnchor;
+      if (clearFitTargetAfterCommit) {
+        fitTargetRef.current = null;
+      }
+    }
     const ownerId = content?.ownerId;
     if (!ownerId) return;
     const openSet = new Set(content.openItemIds);
@@ -343,7 +494,33 @@ export function useResizableInlinePanel(
     }
   });
 
+  useEffect(() => {
+    if (!subscribeFitTarget) return;
+    return subscribeFitTarget((targetInnerWidthPx) => {
+      if (targetInnerWidthPx === null) {
+        fitTargetRef.current = null;
+        return;
+      }
+      const currentWidth = typeof window === "undefined" ? targetInnerWidthPx : window.innerWidth;
+      const targetWidth = Math.round(targetInnerWidthPx);
+      const alreadyAtTarget = Math.abs(currentWidth - targetWidth) <= 2;
+      fitTargetRef.current = {
+        startWidth: currentWidth,
+        targetWidth,
+        alreadyAtTarget,
+      };
+      if (alreadyAtTarget) {
+        bumpViewport();
+      }
+    });
+  }, [subscribeFitTarget]);
+
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const activeContentKey = `${effectiveKind ?? ""}|${effectiveItemId ?? ""}`;
+  const activeContentKeyRef = useRef(activeContentKey);
+  activeContentKeyRef.current = activeContentKey;
+  const resolvedWidthRef = useRef(resolvedWidth);
+  resolvedWidthRef.current = resolvedWidth;
   const minWidthRef = useRef(minWidthPx);
   minWidthRef.current = minWidthPx;
   const reservedRef = useRef(reservedPx);
@@ -421,9 +598,11 @@ export function useResizableInlinePanel(
       dragTargetRef.current = {
         kind: effectiveKind,
         itemId: effectiveItemId,
+        contentKey: activeContentKey,
         ownerId: content?.ownerId ?? null,
         hasFit,
         startClientX: e.clientX,
+        startWindowWidth: typeof window === "undefined" ? 0 : window.innerWidth,
         startPx: resolvedWidth,
         moved: false,
         lastPx: resolvedWidth,
@@ -441,6 +620,7 @@ export function useResizableInlinePanel(
       sessionId,
       effectiveKind,
       effectiveItemId,
+      activeContentKey,
       content?.ownerId,
       hasFit,
       resolvedWidth,
@@ -449,9 +629,11 @@ export function useResizableInlinePanel(
 
   const onDoubleClick = useCallback(() => {
     if (!persistEnabled) return;
+    fitTargetRef.current = null;
     if (effectiveItemId !== null) {
       itemStates.current.delete(effectiveItemId);
     }
+    actionVersionRef.current += 1;
     onRefitRef.current?.();
     bumpViewport();
   }, [persistEnabled, effectiveItemId]);
@@ -482,12 +664,15 @@ export function useResizableInlinePanel(
         reservedRef.current,
         chatMinRef.current,
       );
+      if (next === resolvedWidth) return;
+      fitTargetRef.current = null;
       if (effectiveItemId !== null) {
         itemStates.current.set(effectiveItemId, { ownerId: content?.ownerId ?? null, px: next });
       }
       if (!hasFit) {
         writePanelKindWidth(effectiveKind, next);
       }
+      actionVersionRef.current += 1;
       bumpViewport();
     },
     [
@@ -512,13 +697,24 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (pending === null || !persistEnabledRef.current || !target) return;
       const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
-      target.moved = true;
-      target.lastPx = next;
-      if (target.kind === null) {
-        setStoredWidth(next);
-      } else if (target.itemId !== null) {
-        itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
-        bumpViewport();
+      const sameTarget = activeContentKeyRef.current === target.contentKey;
+      const activeWidth = sameTarget ? resolvedWidthRef.current : target.lastPx;
+      const movedFromActive = next !== activeWidth;
+      if (movedFromActive) {
+        target.moved = true;
+        target.lastPx = next;
+        if (sameTarget) {
+          fitTargetRef.current = null;
+        }
+        if (target.kind === null) {
+          setStoredWidth(next);
+        } else if (target.itemId !== null) {
+          itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
+          if (sameTarget) {
+            actionVersionRef.current += 1;
+            bumpViewport();
+          }
+        }
       }
       pending = null;
     }
@@ -527,7 +723,12 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (!target) return;
       if (!target.moved && pending === null && e.clientX === target.startClientX) return;
-      pending = e.clientX === target.startClientX ? target.startPx : window.innerWidth - e.clientX;
+      const currentWindowWidth =
+        typeof window === "undefined" ? target.startWindowWidth : window.innerWidth;
+      pending =
+        e.clientX === target.startClientX && currentWindowWidth === target.startWindowWidth
+          ? target.startPx
+          : currentWindowWidth - e.clientX;
       if (frame === 0) frame = requestAnimationFrame(flush);
     }
 

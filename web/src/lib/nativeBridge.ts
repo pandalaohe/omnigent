@@ -502,6 +502,8 @@ export interface RightSidebarWindowBridge {
   release?: () => void;
   /** Subscribe to changes of the window-fitting setting broadcast across windows. */
   onWidensWindowChanged?: (callback: (enabled: boolean) => void) => () => void;
+  /** Subscribe to inner CSS width targets emitted before `fit` resizes the window. */
+  onFitTarget?: (callback: (targetInnerCssPx: number) => void) => () => void;
 }
 
 /** Why the shell didn't open a path from the floating panel in a main window. */
@@ -1455,6 +1457,14 @@ export function supportsFitWindowToRightSidebar(): boolean {
   );
 }
 
+/** Whether the desktop shell emits `onFitTarget` alongside `fit` / `release`. */
+export function supportsRightSidebarFitTarget(): boolean {
+  return (
+    supportsFitWindowToRightSidebar() &&
+    typeof electronApi()?.rightSidebarWindow?.onFitTarget === "function"
+  );
+}
+
 /** Ask a supporting shell to fit the window to `need` CSS px of content width. */
 export function fitWindowToRightSidebar(need: number): void {
   if (!supportsFitWindowToRightSidebar()) return;
@@ -1472,6 +1482,19 @@ export function releaseWindowFromRightSidebar(): void {
     electronApi()?.rightSidebarWindow?.release?.();
   } catch (err) {
     console.warn("[nativeBridge] electron right sidebar release failed:", err);
+  }
+}
+
+/** Subscribe to inner CSS width targets emitted before Electron `fit` resizes the window. */
+export function subscribeRightSidebarFitTarget(
+  callback: (targetInnerCssPx: number) => void,
+): () => void {
+  const onFitTarget = electronApi()?.rightSidebarWindow?.onFitTarget;
+  if (typeof onFitTarget !== "function") return () => {};
+  try {
+    return onFitTarget(callback);
+  } catch {
+    return () => {};
   }
 }
 

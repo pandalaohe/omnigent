@@ -22,7 +22,7 @@ afterEach(() => {
 
 describe("panelSizePreferences", () => {
   it("validates chat minimum (480–1600) without changing remembered widths", () => {
-    expect(readInlinePanelChatReserveWidth()).toBe(600);
+    expect(readInlinePanelChatReserveWidth()).toBe(875);
     writePanelSizePreference("inlinePanelWideWidthPx", 840);
     writePanelSizePreference("inlinePanelChatReserveWidthPx", 1400);
     expect(readInlinePanelChatReserveWidth()).toBe(1400);
@@ -32,9 +32,9 @@ describe("panelSizePreferences", () => {
     }
     expect(readPanelSizePreference("inlinePanelWideWidthPx")).toBe(840);
     writePanelSizePreference("inlinePanelChatReserveWidthPx", null);
-    expect(readInlinePanelChatReserveWidth()).toBe(600);
+    expect(readInlinePanelChatReserveWidth()).toBe(875);
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ inlinePanelChatReserveWidthPx: 2000 }));
-    expect(readInlinePanelChatReserveWidth()).toBe(600);
+    expect(readInlinePanelChatReserveWidth()).toBe(875);
   });
 
   it("validates chat preferred (480–2400) and reads it as max(preferred, minimum)", () => {

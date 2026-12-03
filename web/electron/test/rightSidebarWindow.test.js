@@ -429,4 +429,32 @@ describe("createRightSidebarWindow fit/release protocol", () => {
     assert.equal(win.getBounds().width, 1200);
     assert.equal(controller.closed(win), false);
   });
+
+  it("reports expected inner CSS target width before calling setBounds on fit", () => {
+    const targets = [];
+    let stored = { [WIDEN_WINDOW_FOR_RIGHT_SIDEBAR_SETTING]: true };
+    const controller = createRightSidebarWindow({
+      loadSettings: () => ({ ...stored }),
+      saveSettings: (next) => {
+        stored = { ...next };
+      },
+      workAreaFor: () => WORK_AREA,
+      onFitTarget: (win, innerCssPx) =>
+        targets.push({ win, innerCssPx, boundsBefore: win.getBounds() }),
+    });
+    const win = fakeWindow({
+      bounds: { x: 100, y: 50, width: 920, height: 700 },
+      chromeWidth: 20,
+      zoom: 1.25,
+      minWidth: 480,
+    });
+    // needCssPx = 1200, zoom = 1.25, chrome = 20 -> outer = 1520, inner CSS = (1520 - 20) / 1.25 = 1200.
+    assert.equal(controller.fit(win, 1200), true);
+    assert.equal(targets.length, 1);
+    assert.equal(targets[0].innerCssPx, 1200);
+    assert.equal(targets[0].boundsBefore.width, 920);
+    // Re-sending the same need returns false and emits no duplicate fit target.
+    assert.equal(controller.fit(win, 1200), false);
+    assert.equal(targets.length, 1);
+  });
 });

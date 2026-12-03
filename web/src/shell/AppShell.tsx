@@ -94,6 +94,7 @@ import {
   closeDesktopWindow,
   confirmDesktopQuit,
   fitWindowToRightSidebar,
+  getWidenWindowForRightSidebar,
   isAndroidShell,
   isIOSShell,
   isMacElectronShell,
@@ -101,9 +102,11 @@ import {
   releaseWindowFromRightSidebar,
   reportRightSidebarVisibility,
   resetRightSidebarWindowTracking,
+  subscribeRightSidebarFitTarget,
   subscribeWidenWindowForRightSidebarChange,
   supportsBrowser,
   supportsFitWindowToRightSidebar,
+  supportsRightSidebarFitTarget,
   updateBridge,
 } from "@/lib/nativeBridge";
 import { onBrowserActionClaimed } from "@/lib/browserActionBus";
@@ -363,6 +366,33 @@ function offWindowArchiveState(
       boundStatus === "waiting" ||
       boundBackgroundTaskCount > 0,
   };
+}
+
+const LEGACY_FIT_BASE_WIDTH_KEY = "omnigent.legacyRightSidebarFitBaseWidthPx";
+
+function readLegacyFitBaseWidth(): number | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(LEGACY_FIT_BASE_WIDTH_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLegacyFitBaseWidth(baseWidth: number | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (baseWidth === null) {
+      window.sessionStorage.removeItem(LEGACY_FIT_BASE_WIDTH_KEY);
+    } else {
+      window.sessionStorage.setItem(LEGACY_FIT_BASE_WIDTH_KEY, String(Math.round(baseWidth)));
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
 }
 
 export function AppShell() {
@@ -1443,6 +1473,145 @@ function AppShellImpl() {
     if (mobileViewport || tabsSidebar || !railContent) return null;
     return railContent;
   }, [mobileViewport, tabsSidebar, railContent]);
+  const inlinePanelVisible = Boolean(
+    !mobileViewport &&
+    !tabsSidebar &&
+    !inSettings &&
+    !rightPanelMaximized &&
+    conversationId &&
+    rightPanelOpen &&
+    (terminalFirst || !panelOpen) &&
+    !executionLogsOpen &&
+    !filesPanelOpen &&
+    !archivePanelOpen &&
+    railContent?.kind != null,
+  );
+  // Legacy fit-capable desktop shells without onFitTarget synthesize fit targets from windowNeed
+  // during the deduplicated fit dispatch and expire once the resize settles.
+  const [legacyFitWidensWindow, setLegacyFitWidensWindow] = useState(false);
+  const legacyFitWidensWindowRef = useRef(legacyFitWidensWindow);
+  legacyFitWidensWindowRef.current = legacyFitWidensWindow;
+  const legacyFitListenersRef = useRef(new Set<(targetInnerWidthPx: number | null) => void>());
+  const legacyFitBaseWidthRef = useRef<number | null>(readLegacyFitBaseWidth());
+  const setLegacyFitBaseWidth = useCallback((baseWidth: number | null) => {
+    legacyFitBaseWidthRef.current = baseWidth;
+    writeLegacyFitBaseWidth(baseWidth);
+  }, []);
+  const legacyFitSettleRef = useRef<{
+    timer: number | null;
+    onResize: (() => void) | null;
+  }>({ timer: null, onResize: null });
+  const clearLegacyFitSettle = useCallback(() => {
+    const state = legacyFitSettleRef.current;
+    if (state.timer !== null) {
+      window.clearTimeout(state.timer);
+      state.timer = null;
+    }
+    if (state.onResize !== null) {
+      window.removeEventListener("resize", state.onResize);
+      state.onResize = null;
+    }
+  }, []);
+  const emitLegacyFitTarget = useCallback(
+    (targetWidth: number | null, growthStartWidth: number | null = null) => {
+      clearLegacyFitSettle();
+      for (const listener of legacyFitListenersRef.current) {
+        listener(targetWidth);
+      }
+      if (targetWidth === null || typeof window === "undefined") {
+        setLegacyFitBaseWidth(null);
+        return;
+      }
+      if (
+        growthStartWidth === null &&
+        legacyFitBaseWidthRef.current !== null &&
+        targetWidth <= legacyFitBaseWidthRef.current
+      ) {
+        // Electron clears fitStates synchronously when shrinking back to/below baseWidth;
+        // mirror that clear immediately so a reload mid-resize cannot restore stale growth.
+        setLegacyFitBaseWidth(null);
+      }
+      const expire = () => {
+        clearLegacyFitSettle();
+        if (
+          legacyFitBaseWidthRef.current !== null &&
+          (targetWidth <= legacyFitBaseWidthRef.current ||
+            window.innerWidth <= legacyFitBaseWidthRef.current)
+        ) {
+          setLegacyFitBaseWidth(null);
+        }
+        for (const listener of legacyFitListenersRef.current) {
+          listener(null);
+        }
+      };
+      const armTimer = () => {
+        if (growthStartWidth !== null && window.innerWidth > growthStartWidth) {
+          if (legacyFitBaseWidthRef.current === null) {
+            setLegacyFitBaseWidth(growthStartWidth);
+          }
+        } else if (
+          growthStartWidth === null &&
+          legacyFitBaseWidthRef.current !== null &&
+          window.innerWidth <= legacyFitBaseWidthRef.current
+        ) {
+          setLegacyFitBaseWidth(null);
+        }
+        if (legacyFitSettleRef.current.timer !== null) {
+          window.clearTimeout(legacyFitSettleRef.current.timer);
+        }
+        legacyFitSettleRef.current.timer = window.setTimeout(expire, 300);
+      };
+      legacyFitSettleRef.current.onResize = armTimer;
+      window.addEventListener("resize", armTimer);
+      armTimer();
+    },
+    [clearLegacyFitSettle, setLegacyFitBaseWidth],
+  );
+  const subscribeFitTarget = useCallback(
+    (callback: (targetInnerWidthPx: number | null) => void) => {
+      if (supportsRightSidebarFitTarget()) {
+        return subscribeRightSidebarFitTarget(callback);
+      }
+      legacyFitListenersRef.current.add(callback);
+      return () => {
+        legacyFitListenersRef.current.delete(callback);
+      };
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!supportsFitWindowToRightSidebar() || supportsRightSidebarFitTarget()) {
+      setLegacyFitWidensWindow(false);
+      setLegacyFitBaseWidth(null);
+      clearLegacyFitSettle();
+      return;
+    }
+    if (
+      legacyFitBaseWidthRef.current !== null &&
+      typeof window !== "undefined" &&
+      window.innerWidth <= legacyFitBaseWidthRef.current
+    ) {
+      setLegacyFitBaseWidth(null);
+    }
+    let cancelled = false;
+    void getWidenWindowForRightSidebar().then((enabled) => {
+      if (!cancelled) {
+        setLegacyFitWidensWindow(enabled === true);
+        if (enabled === false) setLegacyFitBaseWidth(null);
+      }
+    });
+    const unsubscribe = subscribeWidenWindowForRightSidebarChange((enabled) => {
+      if (!cancelled) {
+        setLegacyFitWidensWindow(enabled);
+        if (!enabled) emitLegacyFitTarget(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+      clearLegacyFitSettle();
+    };
+  }, [clearLegacyFitSettle, emitLegacyFitTarget, setLegacyFitBaseWidth]);
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
@@ -1459,6 +1628,10 @@ function AppShellImpl() {
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
     canvasMode,
     conversationId ?? null,
+    {
+      subscribeFitTarget,
+      wideResizeLockEnabled: inlinePanelVisible,
+    },
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.
@@ -3848,17 +4021,27 @@ function AppShellImpl() {
       if (isRelease) {
         if (lastWindowFitSentRef.current?.kind === "release") return;
         lastWindowFitSentRef.current = { kind: "release" };
+        emitLegacyFitTarget(null);
         releaseWindowFromRightSidebar();
         return;
       }
       const need = inlinePanelWindowNeedRef.current;
-      if (
-        lastWindowFitSentRef.current?.kind === "fit" &&
-        lastWindowFitSentRef.current.need === need
-      ) {
+      const prevSent = lastWindowFitSentRef.current;
+      if (prevSent?.kind === "fit" && prevSent.need === need) {
         return;
       }
       lastWindowFitSentRef.current = { kind: "fit", need };
+      if (legacyFitWidensWindowRef.current) {
+        const currentInnerWidth = typeof window === "undefined" ? need : window.innerWidth;
+        if (need > currentInnerWidth) {
+          emitLegacyFitTarget(need, currentInnerWidth);
+        } else if (
+          legacyFitBaseWidthRef.current !== null &&
+          currentInnerWidth > legacyFitBaseWidthRef.current
+        ) {
+          emitLegacyFitTarget(need);
+        }
+      }
       fitWindowToRightSidebar(need);
     });
     return () => {
@@ -3867,7 +4050,7 @@ function AppShellImpl() {
         windowFitFrameRef.current = null;
       }
     };
-  }, [windowFitTransitionKey]);
+  }, [emitLegacyFitTarget, windowFitTransitionKey]);
   // WIP(session_overview): docks beside chat when a wide window leaves the right side
   // free; otherwise it opens as a popover from the header cost.
   const sessionOverviewEnabled =

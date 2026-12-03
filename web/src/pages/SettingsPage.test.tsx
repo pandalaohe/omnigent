@@ -1992,7 +1992,7 @@ describe("SettingsPage", () => {
     expect(JSON.parse(localStorage.getItem("omnigent:panel-size-preferences") ?? "{}")).toEqual({
       sidebarWidthPx: 300,
     });
-    expect(screen.getByRole("spinbutton", { name: "Chat minimum width" })).toHaveValue(600);
+    expect(screen.getByRole("spinbutton", { name: "Chat minimum width" })).toHaveValue(875);
     expect(screen.getByRole("spinbutton", { name: "Chat preferred width" })).toHaveValue(900);
     expect(screen.getByTestId("remembered-panel-widths-trigger")).toHaveTextContent("0 kinds");
     expect(
