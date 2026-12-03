@@ -310,6 +310,14 @@ class QuotaSourceRejection(BaseModel):
     )
 
 
+class QuotaLockoutRetirement(BaseModel):
+    """The publication order of an explicit recovery for one account window."""
+
+    account_id: _Id
+    window_id: _Id
+    published_at: Annotated[StrictFloat, Field(gt=0, allow_inf_nan=False)]
+
+
 class UsageReportV2(_ReportFields):
     schema_version: Literal[2]
     windows: Annotated[list[UsageWindow], Field(max_length=16)] = Field(default_factory=list)
@@ -320,6 +328,7 @@ class UsageReportV2(_ReportFields):
     # Optional: an older reporter omits it, which never erases a stored relation.
     pool_relation: PoolRelationClaim | None = None
     quota_source_rejection: QuotaSourceRejection | None = None
+    quota_lockout_retirement: QuotaLockoutRetirement | None = None
 
     @model_validator(mode="after")
     def validate_sections(self) -> UsageReportV2:
@@ -338,6 +347,18 @@ class UsageReportV2(_ReportFields):
         if "windows" in self.model_fields_set and self.pinned_window is not None:
             if self.pinned_window not in {item.id for item in self.windows}:
                 raise ValueError("pinned_window must name a reported window")
+        retirement = self.quota_lockout_retirement
+        if retirement is not None and (
+            self.status != "available"
+            or retirement.published_at < self.observed_at
+            or not any(
+                window.id == retirement.window_id
+                and window.percent_used is not None
+                and window.percent_used < 100
+                for window in self.windows
+            )
+        ):
+            raise ValueError("a quota lockout retirement requires an available measured recovery")
         return self
 
 
@@ -365,6 +386,8 @@ class UsageWindowView(BaseModel):
     unit: str | None = None
     note: str | None = None
     past_reset: bool = False
+    _read_at: float | None = PrivateAttr(default=None)
+    _is_fresh: bool | None = PrivateAttr(default=None)
 
 
 class UsageHostView(BaseModel):

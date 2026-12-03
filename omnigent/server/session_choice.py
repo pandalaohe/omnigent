@@ -1015,6 +1015,8 @@ def floor_off_active(entry: FloorOff, reading: UsageAccountView | None, now: flo
     windows = {window.id: window for window in reading.windows}
     for name, (reset, used) in entry.windows.items():
         current = windows.get(name)
+        if current is not None and current._is_fresh is False:
+            continue
         if (
             current is None
             or current.past_reset
@@ -1161,6 +1163,9 @@ def tile_line(
 
     released = floor_off is not None and floor_off_active(floor_off, reading, now)
     window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
+    if window is not None and window._read_at is not None:
+        result = replace(result, read_at=window._read_at)
+    window_is_stale = window is not None and window._is_fresh is False
     usable = usable_window(window)
     retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
     window_reset = window is not None and (
@@ -1180,14 +1185,14 @@ def tile_line(
     )
 
     effective_line: TileLine | None = None
-    if usable and not is_stale:
+    if usable and not is_stale and not window_is_stale:
         assert window is not None
         effective_line = evaluate_reserve(window, result, released_flag=released)
     elif usable:
         assert window is not None
         effective_line = evaluate_reserve(
             window,
-            replace(result, read_at=reading.read_at),
+            result,
             released_flag=released,
             stale_reason=reading.reason or "stale_report",
         )
@@ -1212,6 +1217,7 @@ def tile_line(
         w
         for w in reading.windows
         if not w.past_reset
+        and w._is_fresh is not False
         and (w.resets_at is None or w.resets_at > now)
         and w.remaining_pct is not None
         and w.remaining_pct <= 0
@@ -1222,7 +1228,12 @@ def tile_line(
             base,
             state="exhausted",
             clears_at=max((w.resets_at for w in full if w.resets_at is not None), default=None),
+            read_at=max(
+                (w._read_at for w in full if w._read_at is not None), default=base.read_at
+            ),
         )
+    if window_is_stale:
+        return effective_line if effective_line is not None else result
     if not usable:
         if effective_line is not None:
             return effective_line
@@ -1815,7 +1826,12 @@ def candidate_quota(
         ]
     windows = []
     for window in selected:
-        if window.percent_used is None or window.window_minutes is None or window.past_reset:
+        if (
+            window.percent_used is None
+            or window.window_minutes is None
+            or window.past_reset
+            or window._is_fresh is False
+        ):
             continue
         windows.append(
             Window(
@@ -1823,7 +1839,7 @@ def candidate_quota(
                 window.percent_used,
                 window.window_minutes * 60.0,
                 window.resets_at,
-                now,
+                window._read_at or now,
             )
         )
     return agent_quota(windows, request.quota_tiers, now)
