@@ -755,15 +755,38 @@ export function writeUsageContextPreferences(preferences: UsageContextPreference
   if (typeof window === "undefined") return;
   const normalized = normalizeUsageContextPreferences(preferences);
   try {
-    const patch = usagePreferenceDifference(readUsageContextPreferences(), normalized, true);
+    const previous = readUsageContextPreferences();
+    const patch = usagePreferenceDifference(previous, normalized, true);
     const board = usagePreferenceObject(patch.board);
     Reflect.deleteProperty(board, "bands");
+    if ("hidden" in board) {
+      const before = new Set(previous.board.hidden);
+      const after = new Set(normalized.board.hidden);
+      const changes = Object.fromEntries(
+        [...new Set([...before, ...after])]
+          .filter((id) => before.has(id) !== after.has(id))
+          .map((id) => [id, !after.has(id)]),
+      );
+      if (Object.keys(changes).length) board.hidden = changes;
+      else Reflect.deleteProperty(board, "hidden");
+    }
     if (patch.board && Object.keys(board).length === 0) Reflect.deleteProperty(patch, "board");
     writeUsageContextPreferencesLocally(normalized);
     if (Object.keys(patch).length) queueUserPreferencePatch("usage_context", patch);
   } catch {
     // Display preferences must never break the composer.
   }
+}
+
+export function setUsagePoolShown(accountId: string, shown: boolean): void {
+  const preferences = readUsageContextPreferences();
+  const hidden = new Set(preferences.board.hidden);
+  if (shown) hidden.delete(accountId);
+  else hidden.add(accountId);
+  writeUsageContextPreferences({
+    ...preferences,
+    board: { ...preferences.board, hidden: [...hidden] },
+  });
 }
 
 export async function editUsageBoardArrangement(

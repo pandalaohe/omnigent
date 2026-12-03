@@ -24,7 +24,7 @@ export interface UsageModelsResponse {
   models: {
     id: string;
     sources: ModelSource[];
-    pricing: { input_per_token: number; output_per_token: number } | null;
+    pricing: { input_per_million: number; output_per_million: number } | null;
     usage: { cost_usd: number | null; tokens: number | null; unpriced: number } | null;
   }[];
 }
@@ -100,7 +100,7 @@ export function UsageModelsPage({ accountId: selected }: { accountId?: string } 
                   </th>
                   <td className="whitespace-nowrap p-3 text-right tabular-nums">
                     {model.pricing ? (
-                      `${formatMoney(model.pricing.input_per_token * 1e6)} · ${formatMoney(model.pricing.output_per_token * 1e6)}`
+                      `${formatMoney(model.pricing.input_per_million)} · ${formatMoney(model.pricing.output_per_million)}`
                     ) : (
                       <span className="text-muted-foreground">{t("unpricedHeader")}</span>
                     )}

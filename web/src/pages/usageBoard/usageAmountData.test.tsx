@@ -123,6 +123,28 @@ function mount(path = "/usage/board/analysis") {
 }
 
 describe("money projections", () => {
+  it("renders server fee, metered efficiency, and failure percentages", () => {
+    patchUsageBoardPreferences({ range: { key: "d30" } });
+    const item = usageActivityFixture().accounts[2];
+    const measured = {
+      ...item,
+      fee_per_million: 17,
+      totals: {
+        ...sampleTotals(20, 2_000_000, { requests: 10, failed: 2 }),
+        failure_pct: 24.2,
+        metered: { ...sampleTotals(10, 2_000_000), per_million: 8 },
+      },
+    };
+    render(
+      <MemoryRouter>
+        <UsageCostCard accounts={[measured]} account={usageBoardData().accounts[2]} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("button", { name: /Per 1M tokens/ })).toHaveTextContent("$8.00");
+    expect(screen.getByText(/24\.2%/)).toBeVisible();
+    expect(screen.getByText(/\$17\.00/)).toBeVisible();
+  });
+
   it.each([
     ["account", "money"],
     ["account", "tokens"],

@@ -570,54 +570,17 @@ export function AnalysisHeatmap({
 export function V2Cumulative({ data }: { data: UsageAnalysisV2 }) {
   const currency = data.totals.api_value.currency;
   const money = (value: number) => formatUsageValue(value, currency);
-  const points = useMemo(() => {
-    const dayLabel = new Intl.DateTimeFormat("sv-SE", {
-      timeZone: data.tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    });
-    const ordinal = (at: string | number, span: UsageAnalysisV2["span"]) => {
-      if (typeof at === "number") return Math.round((at - span.counted_from) / 3600);
-      const start = dayLabel.format(new Date(span.requested_from * 1000));
-      return Math.round((Date.parse(at) - Date.parse(start)) / 86_400_000);
-    };
-    const rows = new Map<
-      number,
-      { index: number; current?: number; previous?: number; bucket?: number; label?: string }
-    >();
-    for (const [series, span, key] of [
-      [data.series, data.span, "current"],
-      [data.previous?.series ?? [], data.previous?.span ?? data.span, "previous"],
-    ] as const) {
-      if (
-        !series.every(
-          (point) => point.api_value.currency === currency && exactAmount(point.api_value) !== null,
-        )
-      )
-        continue;
-      let total = 0;
-      for (const point of series) {
-        const index = ordinal(point.at, span);
-        const row = rows.get(index) ?? { index };
-        const amount = exactAmount(point.api_value) ?? 0;
-        total += amount;
-        row[key] = total;
-        if (key === "current") row.bucket = amount;
-        if (key === "current" || row.label === undefined)
-          row.label =
-            typeof point.at === "string"
-              ? point.at
-              : new Date(point.at * 1000).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  timeZone: data.tz,
-                });
-        rows.set(index, row);
-      }
-    }
-    return [...rows.values()].sort((left, right) => left.index - right.index);
-  }, [currency, data]);
+  const points = (data.cumulative ?? []).map((point) => ({
+    ...point,
+    label:
+      typeof point.at === "string"
+        ? point.at
+        : new Date(point.at * 1000).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            timeZone: data.tz,
+          }),
+  }));
   const sections = getAnalysisSections();
   return (
     <AnalysisSection id="cumulative" title={sections.cumulative}>
@@ -741,13 +704,8 @@ export function V2Heatmap({
   );
 }
 
-function exactAmount(value: AnalysisValue | undefined) {
-  return value?.state === "exact" && value.low !== null ? Number(value.low) : null;
-}
-function share(value: number | null | undefined, all: (number | null | undefined)[]) {
-  if (value == null || all.some((item) => item == null)) return t("overviewUnknown");
-  const total = all.reduce<number>((sum, item) => sum + (item ?? 0), 0);
-  return total > 0 ? `${formatRingPercent((value / total) * 100)}%` : "—";
+function share(value: number | null | undefined) {
+  return value == null ? t("overviewUnknown") : `${formatRingPercent(value)}%`;
 }
 
 export function V2Hosts({
@@ -764,15 +722,11 @@ export function V2Hosts({
   const sections = getAnalysisSections();
   const [expanded, setExpanded] = useState<string | null>(null);
   const rows = data.facets.host;
-  const tokens = rows.map((row) => row.tokens);
-  const costs = rows.map((row) =>
-    row.api_value?.currency === data.totals.api_value.currency ? exactAmount(row.api_value) : null,
-  );
   return (
     <AnalysisSection id="hosts" title={sections.hosts}>
       {rows.length ? (
         <div className="ua-v2-hosts">
-          {rows.map((row, index) => {
+          {rows.map((row) => {
             const key = typeof row.key === "string" ? row.key : null;
             const host = key === null ? undefined : hosts.get(key);
             const title =
@@ -815,10 +769,8 @@ export function V2Hosts({
                   })}
                 </div>
                 <div className="usage-caption">
-                  {t("tokenShareLabel")}{" "}
-                  {data.complete ? share(row.tokens, tokens) : t("overviewUnknown")} ·{" "}
-                  {t("costShareLabel")}{" "}
-                  {data.complete ? share(costs[index], costs) : t("overviewUnknown")}
+                  {t("tokenShareLabel")} {share(row.token_share_pct)} · {t("costShareLabel")}{" "}
+                  {share(row.cost_share_pct)}
                 </div>
                 {key !== null ? (
                   <>
@@ -894,7 +846,7 @@ export function V2CacheSavings({ data }: { data: UsageAnalysisV2 }) {
   const amount = data.complete ? savings?.amount : null;
   const unknown = !amount || amount.state === "unknown";
   const cacheReads = data.classes.items.find((item) => item.kind === "cache_read")?.tokens;
-  const total = data.totals.tokens;
+  const cacheReadPct = data.cache_read_pct;
   const caption = !data.complete
     ? t("analysisIncomplete")
     : unknown
@@ -908,18 +860,14 @@ export function V2CacheSavings({ data }: { data: UsageAnalysisV2 }) {
       <div className="ua-unknown">
         <strong data-unknown={unknown ? "" : undefined}>{analysisValueText(amount)}</strong>
         <small>{caption}</small>
-        {data.complete &&
-          cacheReads !== undefined &&
-          total !== null &&
-          total > 0 &&
-          data.classes.unsplit_tokens === 0 && (
-            <small>
-              {t("cacheReadTokensPct", {
-                tokens: formatOverviewTokens(cacheReads),
-                pct: formatRingPercent((cacheReads / total) * 100),
-              })}
-            </small>
-          )}
+        {cacheReads !== undefined && cacheReadPct != null && (
+          <small>
+            {t("cacheReadTokensPct", {
+              tokens: formatOverviewTokens(cacheReads),
+              pct: formatRingPercent(cacheReadPct),
+            })}
+          </small>
+        )}
         {data.complete && !!savings?.split_keys && (
           <small>
             {t("cannotSplitHostAgent", {

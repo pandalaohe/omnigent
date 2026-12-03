@@ -1266,3 +1266,25 @@ async def test_activity_chart_is_optional_and_projects_both_units(service, monke
         ]["schema"]["$ref"]
         == "#/components/schemas/UsageActivityView"
     )
+
+
+def test_activity_returns_fee_and_metered_efficiency_for_the_owner(service):
+    service.preferences.patch_namespace(OWNER, "usage_context", {"board": {"fees": {"fee": 20}}})
+    service.report_account(
+        OWNER,
+        "fee",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            activity=[
+                ActivityEntryV2(
+                    hour=HOUR, model="m", tokens=2_000_000, cost_usd=8, requests=10, failed=3
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    (amount,) = service.activity(OWNER, range_key="d30", account="fee", now=NOW)["accounts"]
+    assert amount["fee_per_million"] == 10
+    assert amount["totals"]["failure_pct"] == 30
+    assert amount["totals"]["metered"]["per_million"] == 4

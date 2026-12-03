@@ -25,10 +25,7 @@ export function windowTip(
   options: { pinned: boolean; stale: boolean; auto: boolean },
 ): UsageTipModel {
   const rows: UsageTipModel["rows"] = [];
-  const elapsed =
-    window.window_minutes && window.time_left_s !== null
-      ? Math.max(0, Math.min(100, 100 - (100 * window.time_left_s) / (window.window_minutes * 60)))
-      : null;
+  const elapsed = window.elapsed_pct ?? null;
 
   if (window.percent_used !== null) {
     rows.push({

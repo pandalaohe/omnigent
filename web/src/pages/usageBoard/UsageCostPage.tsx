@@ -7,13 +7,11 @@ import {
   AnalysisFilterMismatch,
   analysisValueText,
   useUsageAnalysisV2,
-  type AnalysisValue,
   type UsageAnalysisV2,
 } from "./usageAnalysisData";
 import {
   AnalysisV2Items,
   AnalysisV2Shares,
-  exactCost,
   paymentRestricted,
   v2Failure,
   v2Requests,
@@ -161,7 +159,7 @@ export function UsageCostPage() {
               hosts={hosts}
               onHost={(key) => toggle("host", key)}
             />
-            <AnalysisV2Shares data={data} filter={filter} />
+            <AnalysisV2Shares data={data} />
             <V2Composition data={data} />
             <AnalysisSection id="failures" title={sections.failures} folded>
               <p>
@@ -250,31 +248,17 @@ function FailureBreakdown({
   ) : null;
 }
 
-function delta(current: number | null, previous: number | null | undefined) {
-  if (current === null || previous == null || previous <= 0) return t("previousPeriodDash");
-  const change = (current / previous - 1) * 100;
+function delta(change: number | null | undefined) {
+  if (change == null) return t("previousPeriodDash");
   return t("previousPeriodChange", { change: `${change > 0 ? "+" : ""}${percent(change)}` });
 }
 
-function comparable(value: AnalysisValue, previous: AnalysisValue | undefined) {
-  return previous?.currency === value.currency ? exactCost(previous) : null;
-}
-
 function AnalysisComparison({ data, restricted }: { data: UsageAnalysisV2; restricted: boolean }) {
-  const now = data.totals;
-  const previous = data.complete ? data.previous?.totals : undefined;
-  const oldApi = comparable(now.api_value, previous?.api_value);
-  const newApi = exactCost(now.api_value);
-  const oldPaid = comparable(now.paid, previous?.paid);
-  const newPaid = exactCost(now.paid);
-  const sameUsage =
-    oldApi !== null && newApi !== null && previous?.tokens && now.tokens !== null
-      ? newApi - now.tokens * (oldApi / previous.tokens)
-      : null;
-  const sameSpend =
-    !restricted && oldPaid && newPaid && previous?.tokens && now.tokens !== null
-      ? (now.tokens / newPaid / (previous.tokens / oldPaid) - 1) * 100
-      : null;
+  const {
+    same_usage: sameUsage,
+    same_usage_amount: amount,
+    same_spend_pct: sameSpend,
+  } = data.comparison ?? {};
   const sections = getAnalysisSections();
   return (
     <AnalysisSection id="compare" title={sections.compare} folded>
@@ -282,9 +266,9 @@ function AnalysisComparison({ data, restricted }: { data: UsageAnalysisV2; restr
         <div>
           <dt>{t("sameUsageAtApiPrice")}</dt>
           <dd>
-            {sameUsage === null
+            {sameUsage == null || amount == null
               ? t("overviewUnknown")
-              : `${sameUsage < 0 ? t("lessLabel") : sameUsage > 0 ? t("moreLabel") : t("sameLabel")} · ${formatUsageValue(Math.abs(sameUsage), now.api_value.currency)}`}
+              : `${sameUsage < 0 ? t("lessLabel") : sameUsage > 0 ? t("moreLabel") : t("sameLabel")} · ${formatUsageValue(amount, data.totals.api_value.currency)}`}
           </dd>
         </div>
         <div>
@@ -292,7 +276,7 @@ function AnalysisComparison({ data, restricted }: { data: UsageAnalysisV2; restr
           <dd>
             {restricted ? (
               <PaymentUnknown />
-            ) : sameSpend === null ? (
+            ) : sameSpend == null ? (
               t("overviewUnknown")
             ) : (
               `${sameSpend > 0 ? "+" : ""}${percent(sameSpend)}`
@@ -307,7 +291,7 @@ function AnalysisComparison({ data, restricted }: { data: UsageAnalysisV2; restr
 function AnalysisTotals({ data, filter }: { data: UsageAnalysisV2; filter: PageFilter }) {
   const sections = getAnalysisSections();
   const totals = data.totals;
-  const previous = data.complete ? data.previous?.totals : undefined;
+  const comparison = data.comparison;
   const restricted = paymentRestricted(filter);
   return (
     <AnalysisSection id="totals" title={sections.totals}>
@@ -315,9 +299,7 @@ function AnalysisTotals({ data, filter }: { data: UsageAnalysisV2; filter: PageF
         <div className="ua-kpi">
           <span>{t("atApiPrice")}</span>
           <strong>{analysisValueText(totals.api_value)}</strong>
-          <small>
-            {delta(exactCost(totals.api_value), comparable(totals.api_value, previous?.api_value))}
-          </small>
+          <small>{delta(comparison?.api_change_pct)}</small>
         </div>
         <div className="ua-kpi">
           <span>{t("paidLabel")}</span>
@@ -326,16 +308,14 @@ function AnalysisTotals({ data, filter }: { data: UsageAnalysisV2; filter: PageF
           ) : (
             <>
               <strong>{analysisValueText(totals.paid)}</strong>
-              <small>
-                {delta(exactCost(totals.paid), comparable(totals.paid, previous?.paid))}
-              </small>
+              <small>{delta(comparison?.paid_change_pct)}</small>
             </>
           )}
         </div>
         <div className="ua-kpi">
           <span>{t("tokenRequests", { requests: v2Requests(totals.requests) })}</span>
           <strong>{v2Tokens(totals.tokens)}</strong>
-          <small>{delta(totals.tokens, previous?.tokens)}</small>
+          <small>{delta(comparison?.tokens_change_pct)}</small>
         </div>
         <div className="ua-kpi">
           <span>{t("paybackLabel")}</span>
@@ -344,7 +324,7 @@ function AnalysisTotals({ data, filter }: { data: UsageAnalysisV2; filter: PageF
           ) : (
             <>
               <strong>{analysisValueText(totals.payback, "ratio")}</strong>
-              <small>{delta(exactCost(totals.payback), exactCost(previous?.payback))}</small>
+              <small>{delta(comparison?.payback_change_pct)}</small>
             </>
           )}
         </div>

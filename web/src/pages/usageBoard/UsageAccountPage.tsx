@@ -143,7 +143,6 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
                 accounts={activity.data?.accounts ?? []}
                 account={account}
                 focus={focus}
-                fee={focus ? undefined : board.fees?.[account.id]}
               />
               <UsageByModel accounts={activity.data?.accounts ?? []} />
             </>

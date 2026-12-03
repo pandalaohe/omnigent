@@ -611,7 +611,15 @@ def account(overview, account_id):
     return next(item for item in overview.accounts if item.id == account_id)
 
 
-def test_older_report_keeps_accepted_host_and_freshness(service):
+@pytest.mark.parametrize(
+    "reading",
+    [
+        {"windows": [{"id": "weekly", "percent_used": 5}]},
+        {"balances": [{"id": "credits", "remaining": 5, "unit": "USD"}]},
+    ],
+    ids=["windows", "balances"],
+)
+def test_older_report_keeps_accepted_host_and_freshness(service, reading):
     for stamp, host in ((NOW, HOST), (NOW - 600, "b" * 32)):
         service.report_account(
             OWNER,
@@ -621,12 +629,14 @@ def test_older_report_keeps_accepted_host_and_freshness(service):
                 observed_at=stamp,
                 host_id=host,
                 fresh_until=stamp + 60,
-                windows=[{"id": "weekly", "percent_used": 5}],
+                **reading,
             ),
             now=NOW,
         )
-    host = account(service.overview(OWNER, now=NOW), "reported-pool").hosts[0]
-    assert (host.host_id, host.observed_at, host.freshness) == (HOST, NOW, "fresh")
+    hosts = account(service.overview(OWNER, now=NOW), "reported-pool").hosts
+    assert [(host.host_id, host.observed_at, host.freshness) for host in hosts] == [
+        (HOST, NOW, "fresh")
+    ]
 
 
 def test_attention_uses_short_freshness_window(service):

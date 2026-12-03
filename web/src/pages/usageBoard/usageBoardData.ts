@@ -17,6 +17,7 @@ export interface UsageWindowView {
   window_minutes: number | null;
   resets_at: number | null;
   time_left_s: number | null;
+  elapsed_pct?: number | null;
   pace_pct: number | null;
   state: string;
   ahead_pts: number | null;

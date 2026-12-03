@@ -69,10 +69,13 @@ export function usageAnalysisV2Fixture(
   };
   const aggregate = (rows: typeof current, paid = !restricted) => {
     const tokens = rows.reduce((sum, row) => sum + row.tokens, 0);
+    const requests = rows.reduce((sum, row) => sum + row.requests, 0);
+    const failed = rows.reduce((sum, row) => sum + row.failed, 0);
     return {
       tokens,
-      requests: rows.reduce((sum, row) => sum + row.requests, 0),
-      failed: rows.reduce((sum, row) => sum + row.failed, 0),
+      requests,
+      failed,
+      failure_pct: requests ? (failed / requests) * 100 : null,
       last_at: rows.length ? now : null,
       coverage: "complete" as const,
       api_value: cost(tokens / 50),
@@ -100,6 +103,24 @@ export function usageAnalysisV2Fixture(
     span,
     totals,
     series,
+    cumulative: [
+      {
+        index: 0,
+        at: series[0].at,
+        current: totals.tokens / 50,
+        previous: totals.tokens / 50,
+        bucket: totals.tokens / 50,
+      },
+    ],
+    comparison: {
+      same_usage: 0,
+      same_usage_amount: 0,
+      same_spend_pct: restricted ? null : 0,
+      api_change_pct: 0,
+      paid_change_pct: restricted ? null : 0,
+      tokens_change_pct: 0,
+      payback_change_pct: restricted ? null : 0,
+    },
     complete: true,
     incomplete_reason: null,
     approx: false,

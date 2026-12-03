@@ -8,7 +8,8 @@ import re
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
@@ -2504,6 +2505,14 @@ class AgentQuotaService:
                 _logger.warning("Could not read usage issues", exc_info=True)
         return payload
 
+    @contextmanager
+    def usage_board_pool_ids(self, owner: str) -> Iterator[set[str]]:
+        """Keep account changes ordered with an arrangement using these pools."""
+        with self._account_write_lock:
+            self._hydrate(owner, required=True)
+            view = self.overview(owner, include_marks=False, record_events=False)
+            yield {account.id for account in view.accounts}
+
     def overview(
         self,
         owner: str,
@@ -2511,6 +2520,7 @@ class AgentQuotaService:
         now: float | None = None,
         include_marks: bool = True,
         display_source_rejections: bool = True,
+        record_events: bool = True,
     ) -> UsageOverview:
         now = time.time() if now is None else now
         tiers, quotas = self._quotas(QuotaContext(owner, None), now=now, all_hosts=True)
@@ -2595,7 +2605,7 @@ class AgentQuotaService:
                     account.mark = marks.get(account.id)
             except Exception:
                 _logger.warning("Could not read usage error marks", exc_info=True)
-        if self.event_store is not None:
+        if record_events and self.event_store is not None:
             self.event_store.record_quota_tiers(owner, accounts, tiers, now)
         if display_source_rejections:
             records = dict(account_records)
@@ -2681,6 +2691,12 @@ class AgentQuotaService:
         now = time.time() if now is None else now
         zone = ZoneInfo(tz)
         overview = self.overview(owner, now=now, include_marks=False)
+        fees = None
+        if account is not None and range_key == "d30" and self.preferences is not None:
+            preferences = self.preferences.get(owner) or {}
+            context = preferences.get("settings", {}).get("usage_context")
+            board = context.get("board") if isinstance(context, dict) else None
+            fees = board.get("fees") if isinstance(board, dict) else None
         views = {item.id: item for item in overview.accounts}
         workspace = current_workspace_id()
         with self._lock:
@@ -2835,6 +2851,16 @@ class AgentQuotaService:
                 "error_mark": mark,
                 "previous": before if before["series"] else None,
             }
+            monthly_fee = fees.get(key) if isinstance(fees, dict) else None
+            tokens = item["totals"]["tokens"]
+            if (
+                isinstance(monthly_fee, (int, float))
+                and not isinstance(monthly_fee, bool)
+                and 0 <= monthly_fee <= 1e9
+                and item["totals"]["tokens_complete"]
+                and tokens
+            ):
+                item["fee_per_million"] = monthly_fee * 1_000_000 / tokens
             if current.chart is not None:
                 item["chart"] = usage_chart(
                     current.chart,
@@ -3502,13 +3528,8 @@ class AgentQuotaService:
         view.source = record.get("source")
         view.source_at = record.get("source_at")
         sections = record.get("sections") or {}
-        window_reading = sections.get("windows") or {}
-        host_id = (
-            window_reading.get("host_id")
-            if "host_id" in window_reading
-            and window_reading.get("read_at") == record.get("read_at")
-            else record.get("host_id")
-        )
+        window_reading = sections.get("windows", record)
+        host_id = window_reading.get("host_id", record.get("host_id"))
         balance_reading = sections.get("balances") or {}
         balance_host = balance_reading.get("host_id", record.get("host_id"))
         host_readings = {
@@ -3518,10 +3539,11 @@ class AgentQuotaService:
             )
             for native_host, _, native_record in native_records
         }
-        if report is not None and isinstance(host_id, str):
+        window_at = window_reading.get("read_at")
+        if report is not None and isinstance(host_id, str) and window_at is not None:
             native_record = host_readings.get(host_id, ({}, []))[0]
-            if (record.get("read_at") or 0) >= (native_record.get("read_at") or 0):
-                host_readings[host_id] = (record, report.windows)
+            if window_at >= (native_record.get("read_at") or 0):
+                host_readings[host_id] = (window_reading, report.windows)
         if isinstance(balance_host, str) and balance_reading.get("read_at") is not None:
             host_readings.setdefault(balance_host, ({}, []))
         view.hosts = []
@@ -3706,6 +3728,11 @@ class AgentQuotaService:
             ):
                 remaining = 100 * (window.limit_value - window.used_value) / window.limit_value
             time_left = max(0.0, reset - now) if reset is not None and not past_reset else None
+            elapsed = (
+                max(0.0, min(100.0, 100 - 100 * time_left / (window.window_minutes * 60)))
+                if window.window_minutes and time_left is not None
+                else None
+            )
             ahead = None
             if pace is not None and remaining is not None and window.window_minutes and time_left:
                 ahead = remaining - 100 * time_left / (window.window_minutes * 60)
@@ -3729,6 +3756,7 @@ class AgentQuotaService:
                     window_minutes=window.window_minutes,
                     resets_at=reset,
                     time_left_s=time_left,
+                    elapsed_pct=elapsed,
                     pace_pct=pace.pace_pct if pace else None,
                     state=state,
                     ahead_pts=ahead,

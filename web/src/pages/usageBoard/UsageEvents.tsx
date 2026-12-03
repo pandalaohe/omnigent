@@ -15,7 +15,7 @@ interface UsageEvent {
   time: number;
   severity: "error" | "warn" | "info" | "recover";
   data: Record<string, unknown> | null;
-  episode: { recovered_at: number; recover_event_id: string } | null;
+  episode: { recovered_at: number; recover_event_id: string; duration_s?: number } | null;
 }
 interface EventPage {
   events: UsageEvent[];
@@ -172,7 +172,7 @@ function EventRow({ event }: { event: UsageEvent }) {
           ? "eventWarning"
           : "eventUpdate",
   );
-  const duration = event.episode ? Math.max(0, event.episode.recovered_at - event.time) : null;
+  const duration = event.episode?.duration_s ?? null;
   return (
     <li className="grid grid-cols-[auto_auto_1fr] items-start gap-3 py-3 text-xs">
       <time

@@ -115,6 +115,7 @@ function makeRequestRows(count: number, offset = 0): UsageRequestRow[] {
       model: "Sonnet",
       model_requested: "Sonnet",
       tokens: { input: 100 + num, cache_read: 20, cache_write: 5, output: 40, reasoning: 0 },
+      total_tokens: 165 + num,
       cost_usd: "0.02",
       cost_basis: "litellm",
       ttft_ms: 150,

@@ -1,6 +1,8 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from omnigent.usage.ranges import range_spans
 from omnigent.usage.usage_chart import ChartPeriod, usage_chart
 
@@ -49,3 +51,31 @@ def test_today_combines_repeated_wall_hours_once():
         now.add(int(datetime(2026, 11, 1, 1, tzinfo=zone, fold=fold).timestamp()), None, 7)
     points = usage_chart(now, None, mark=None, previous_mark=None)["tokens"]
     assert [(datetime.fromtimestamp(p["at"], zone).hour, p["bucket"]) for p in points] == [(1, 14)]
+
+
+@pytest.mark.parametrize(
+    ("day", "hour", "minute", "prior_hours", "expected"),
+    [
+        ((2026, 3, 9), 2, 30, [(1, 0, 30), (3, 0, 40)], 30),
+        ((2026, 11, 2), 1, 30, [(1, 0, 30), (1, 1, 40)], 70),
+        ((2026, 11, 2), 1, 0, [(0, 0, 10), (1, 0, 30), (1, 1, 40)], 10),
+    ],
+    ids=["after-spring-gap", "after-fall-repeat", "at-start-of-fall-repeat"],
+)
+def test_today_prior_total_agrees_with_chart_on_the_day_after_dst(
+    day, hour, minute, prior_hours, expected
+):
+    zone = ZoneInfo("America/New_York")
+    current, previous = range_spans(
+        "today", datetime(*day, hour, minute, tzinfo=zone).timestamp(), zone
+    )
+    now, prior = ChartPeriod(current, zone, "hour"), ChartPeriod(previous, zone, "hour")
+    prior_day = datetime.fromtimestamp(previous.requested_from, zone)
+    accepted = 0
+    for local_hour, fold, tokens in prior_hours:
+        at = int(prior_day.replace(hour=local_hour, fold=fold).timestamp())
+        if previous.counted_from <= at < previous.until:
+            accepted += tokens
+        prior.add(at, None, tokens)
+    points = usage_chart(now, prior, mark=None, previous_mark=None)["tokens"]
+    assert accepted == points[-1]["previous"] == expected

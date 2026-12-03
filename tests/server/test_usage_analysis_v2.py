@@ -23,6 +23,60 @@ from tests.server.test_usage_activity import HOUR, NOW, OWNER
 service = test_usage_activity.service
 
 
+def test_analysis_read_projects_comparison_metrics(monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.usage.value import Value
+
+    def money(amount):
+        return Value(
+            state="exact",
+            unit="money",
+            currency="USD",
+            low=amount,
+            high=amount,
+            cohort_id="test",
+            as_of=int(NOW),
+        )
+
+    old = {"tokens": 100, "api_value": money("2"), "paid": money("5"), "payback": money("3")}
+    now = {"tokens": 200, "api_value": money("6"), "paid": money("8"), "payback": money("4")}
+    windows = iter([now, old])
+    from omnigent.usage.contract import AnalysisSpan
+
+    def collect(*args, **kwargs):
+        totals = next(windows)
+        return {
+            "totals": totals,
+            "series": [{"at": HOUR, "api_value": totals["api_value"]}],
+            "span": AnalysisSpan(requested_from=HOUR, counted_from=HOUR, until=NOW, approx=False),
+            "facets": {
+                "host": [{"key": "one", **totals}],
+                "model": [{"key": "claude-sonnet", **totals}],
+            },
+            "classes": {"items": [{"kind": "cache_read", "tokens": 50}], "unsplit_tokens": 0},
+        }, None
+
+    monkeypatch.setattr(
+        "omnigent.usage.analysis_v2.collect_window",
+        collect,
+    )
+    reader = SimpleNamespace(for_span=lambda _: None)
+    service = SimpleNamespace(pricing_store=None, analysis_reader=lambda *args, **kwargs: reader)
+    filters = AnalysisFilter.parse(QueryParams("group=account&range=d7&include=previous"), NOW)
+    result = read_analysis_v2(service, OWNER, filters, now=NOW)
+    projection = result["comparison"]
+    assert projection["same_usage"] == 2
+    assert projection["same_spend_pct"] == 25
+    assert projection["tokens_change_pct"] == 100
+    assert result["cumulative"] == [
+        {"index": 0, "at": HOUR, "current": 6, "bucket": 6, "previous": 2}
+    ]
+    assert result["model_shares"] == [{"name": "Claude", "tokens": 100, "cost": 100}]
+    assert result["facets"]["host"][0]["token_share_pct"] == 100
+    assert result["cache_read_pct"] == 25
+
+
 def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db_uri, monkeypatch):
     filters = AnalysisFilter.parse(
         QueryParams("group=account&range=d90&include=previous&include=rows"), NOW

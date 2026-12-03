@@ -81,7 +81,7 @@ it("renders a paired fault with raw details and filters before paging", async ()
               time: 100,
               severity: "error",
               data: { host: "Workstation" },
-              episode: { recovered_at: 220, recover_event_id: "end" },
+              episode: { recovered_at: 260, recover_event_id: "end", duration_s: 120 },
             },
           ],
           next_before: "cursor",

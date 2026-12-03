@@ -16,7 +16,7 @@ import { t } from "./usageText";
 import type { UsageAccountActivity, UsageAmount } from "./usageActivityData";
 import type { UsageAccountView } from "./usageBoardData";
 import { formatCount, formatFullDate, formatMoney } from "./usageBoardFormat";
-import { amountTip, boardAmount, sumUsage, usageFigure } from "./usageAmountData";
+import { amountTip, boardAmount, usageFigure } from "./usageAmountData";
 import { UsageTip, UsageTipButton } from "./UsageTip";
 import { UsageRangeControl } from "./UsageRangeControl";
 import { UsageName } from "./UsageName";
@@ -178,31 +178,25 @@ export function UsageSummary({ accountIds }: { accountIds: string[] }) {
 export function UsageCostCard({
   accounts,
   account,
-  fee,
   focus,
 }: {
   accounts: UsageAccountActivity[];
   account?: UsageAccountView;
-  fee?: number;
   focus?: string | null;
 }) {
   const boardPath = useBoardPath();
   const board = useUsageContextPreferences().board;
   const tokens = board.unit === "tokens";
-  const amount = account ? (accounts[0] ?? null) : boardAmount(accounts, false, tokens);
-  const previous = account ? accounts[0]?.previous : boardAmount(accounts, true, tokens);
-  const failures = sumUsage(accounts.map((item) => item.totals));
+  const amount = accounts[0];
+  const previous = amount?.previous;
+  const failures = amount?.totals;
   const issuesPath = account
     ? usageAccountSubpagePath(account.id, "issues", focus)
     : "/usage/board/issues";
-  const efficiency = sumUsage(accounts.map((item) => item.totals.metered ?? item.totals));
-  const previousEfficiency = sumUsage(
-    accounts.flatMap((item) =>
-      item.previous ? [item.previous.totals.metered ?? item.previous.totals] : [],
-    ),
-  );
-  const perMillion = efficiency.per_million;
-  const oldPerMillion = previousEfficiency.per_million;
+  const efficiency = amount?.totals.metered ?? amount?.totals;
+  const previousEfficiency = previous?.totals.metered ?? previous?.totals;
+  const perMillion = efficiency?.per_million;
+  const oldPerMillion = previousEfficiency?.per_million;
   return (
     <section
       aria-label={t("overviewCost")}
@@ -238,7 +232,7 @@ export function UsageCostCard({
               ...(oldPerMillion == null
                 ? []
                 : [{ label: t("chartPrevious"), value: formatMoney(oldPerMillion) }]),
-              ...(efficiency.cost_coverage_pct !== null && efficiency.cost_coverage_pct < 100
+              ...(efficiency?.cost_coverage_pct != null && efficiency.cost_coverage_pct < 100
                 ? [
                     {
                       label: t("coversLabel"),
@@ -272,16 +266,12 @@ export function UsageCostCard({
           </button>
         </UsageTip>
       ) : null}
-      {!tokens &&
-      fee !== undefined &&
-      amount?.totals.tokens_complete &&
-      amount.totals.tokens &&
-      board.range?.key === "d30" ? (
+      {!tokens && amount?.fee_per_million != null ? (
         <p className="mb-2 text-xs text-muted-foreground">
-          {t("feePerMillionNote", { amount: formatMoney((fee / amount.totals.tokens) * 1e6) })}
+          {t("feePerMillionNote", { amount: formatMoney(amount.fee_per_million) })}
         </p>
       ) : null}
-      {failures.requests !== null || failures.unpriced > 0 ? (
+      {failures && (failures.requests !== null || failures.unpriced > 0) ? (
         <Link
           to={boardPath(issuesPath)}
           className="mt-2 flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 border-t border-border pt-2 text-xs text-muted-foreground"
@@ -290,12 +280,14 @@ export function UsageCostCard({
           {failures.requests !== null ? (
             <>
               <span>{t("requestsCountLabel", { count: formatCount(failures.requests) })}</span>
-              <span>
-                {t("failedPctLabel", {
-                  failed: failures.failed ?? 0,
-                  pct: (failures.failure_pct ?? 0).toFixed(1),
-                })}
-              </span>
+              {failures.failure_pct != null ? (
+                <span>
+                  {t("failedPctLabel", {
+                    failed: failures.failed ?? 0,
+                    pct: failures.failure_pct.toFixed(1),
+                  })}
+                </span>
+              ) : null}
             </>
           ) : null}
           {failures.unpriced > 0 ? (
@@ -308,31 +300,17 @@ export function UsageCostCard({
   );
 }
 
-export function UsageByModel({
-  accounts,
-  total = false,
-}: {
-  accounts: UsageAccountActivity[];
-  total?: boolean;
-}) {
+export function UsageByModel({ accounts }: { accounts: UsageAccountActivity[] }) {
   const tokens = useUsageContextPreferences().board.unit === "tokens";
-  const models = new Map<string, NonNullable<UsageAccountActivity["models"]>>();
-  for (const account of accounts)
-    for (const model of account.models ?? []) {
-      const group = models.get(model.model) ?? [];
-      group.push(model);
-      models.set(model.model, group);
-    }
+  const models = accounts[0]?.models ?? [];
   return (
     <details className="mt-3 rounded-[11px] border border-border bg-card px-3.5 text-sm">
       <summary className="cursor-pointer py-3 font-semibold">{t("byModelLabel")}</summary>
-      {!models.size ? (
+      {!models.length ? (
         <p className="pb-3 text-xs text-muted-foreground">{t("noModelUsageInRange")}</p>
       ) : (
-        [...models].map(([model, values]) => {
-          const totals = sumUsage(
-            values.map((value) => (total && !tokens ? (value.metered ?? value) : value)),
-          );
+        models.map((totals) => {
+          const { model } = totals;
           return (
             <div
               key={model}

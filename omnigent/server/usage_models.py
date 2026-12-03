@@ -87,7 +87,15 @@ def usage_models(
             for harness in harnesses or {product_harness}
         }
         price = next(iter(price_candidates)) if len(price_candidates) == 1 else None
-        value["pricing"] = asdict(price) if price is not None else None
+        value["pricing"] = (
+            {
+                **asdict(price),
+                "input_per_million": price.input_per_token * 1_000_000,
+                "output_per_million": price.output_per_token * 1_000_000,
+            }
+            if price is not None
+            else None
+        )
     return {
         "account": account_id,
         "display_name": account.display_name,

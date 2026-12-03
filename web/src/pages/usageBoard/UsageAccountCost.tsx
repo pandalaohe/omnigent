@@ -537,17 +537,16 @@ export function UsageClassComposition({
   const rows = classes.items.map((item) => ({
     label: t(classLabels[item.kind]),
     color: classColors[item.kind],
-    tokens: Math.max(0, item.tokens - item.unpriced_tokens),
+    tokens: item.priced_tokens ?? 0,
     low: Number(item.cost_low_usd),
     high: Number(item.cost_high_usd) as number | null,
   }));
-  const unpriced = Object.values(classes.unpriced_tokens).reduce((sum, value) => sum + value, 0);
   const unknown = {
     label: t("overviewClassUnknown"),
     color: "var(--usage-ink-3)",
-    tokens: unpriced + classes.unsplit_tokens,
+    tokens: classes.unknown_tokens ?? 0,
     low: Number(classes.unsplit_cost.low),
-    high: unpriced || classes.unsplit_cost.high === null ? null : Number(classes.unsplit_cost.high),
+    high: classes.unknown_cost_high_usd == null ? null : Number(classes.unknown_cost_high_usd),
   };
   if (unknown.tokens || unknown.low || unknown.high) rows.push(unknown);
   const weights = rows.map((row) => row.high ?? row.low);

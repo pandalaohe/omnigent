@@ -14,6 +14,18 @@ function mergeUsageBoard(previous: unknown, patch: unknown, apply: boolean) {
       board[key] = apply
         ? Object.fromEntries(Object.entries(fields).filter(([, row]) => row !== null))
         : fields;
+    } else if (key === "hidden" && value && typeof value === "object" && !Array.isArray(value)) {
+      const changes = usagePreferenceObject(value);
+      if (apply) {
+        const hidden = new Set(Array.isArray(board.hidden) ? board.hidden : []);
+        for (const [pool, shown] of Object.entries(changes)) {
+          if (shown === true) hidden.delete(pool);
+          if (shown === false) hidden.add(pool);
+        }
+        board.hidden = [...hidden];
+      } else {
+        board.hidden = { ...usagePreferenceObject(board.hidden), ...changes };
+      }
     } else if (apply && value === null) {
       Reflect.deleteProperty(board, key);
     } else {
@@ -59,7 +71,12 @@ export function usagePreferenceDifference(
     const newBoard = usagePreferenceObject(after.board);
     const board = difference(oldBoard, newBoard, includeRemoved);
     for (const key of Object.keys(board)) {
-      if (keyedBoardFields.has(key) && newBoard[key] !== null && newBoard[key] !== undefined) {
+      const value = newBoard[key];
+      if (
+        (keyedBoardFields.has(key) || (key === "hidden" && !Array.isArray(value))) &&
+        value !== null &&
+        value !== undefined
+      ) {
         const fields = difference(oldBoard[key], newBoard[key], includeRemoved);
         if (Object.keys(fields).length) board[key] = fields;
         else Reflect.deleteProperty(board, key);

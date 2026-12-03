@@ -1088,6 +1088,18 @@
             ],
             "title": "Failed"
           },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
+          },
           "last_at": {
             "anyOf": [
               {
@@ -1165,6 +1177,18 @@
               }
             ],
             "title": "Failed"
+          },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
           },
           "label": {
             "title": "Label",
@@ -23882,6 +23906,18 @@
             ],
             "title": "Error Mark"
           },
+          "fee_per_million": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee Per Million"
+          },
           "hosts": {
             "anyOf": [
               {
@@ -23957,6 +23993,18 @@
       },
       "UsageActivityAmount": {
         "properties": {
+          "fee_per_million": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee Per Million"
+          },
           "mark": {
             "anyOf": [
               {
@@ -24588,6 +24636,18 @@
             "title": "Approx",
             "type": "boolean"
           },
+          "cache_read_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Read Pct"
+          },
           "cache_savings": {
             "additionalProperties": true,
             "title": "Cache Savings",
@@ -24598,9 +24658,32 @@
             "title": "Classes",
             "type": "object"
           },
+          "comparison": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Comparison",
+            "type": "object"
+          },
           "complete": {
             "title": "Complete",
             "type": "boolean"
+          },
+          "cumulative": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Cumulative",
+            "type": "array"
           },
           "days": {
             "items": {
@@ -24663,6 +24746,14 @@
               }
             ],
             "title": "Incomplete Reason"
+          },
+          "model_shares": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Model Shares",
+            "type": "array"
           },
           "previous": {
             "anyOf": [
@@ -25558,6 +25649,20 @@
           "tokens": {
             "$ref": "#/components/schemas/UsageRequestTokens"
           },
+          "total_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Total across separately attributed input, cache and output tokens.",
+            "readOnly": true,
+            "title": "Total Tokens"
+          },
           "tps": {
             "anyOf": [
               {
@@ -25585,7 +25690,8 @@
         },
         "required": [
           "id",
-          "at"
+          "at",
+          "total_tokens"
         ],
         "title": "UsageRequestRow",
         "type": "object"
@@ -25766,6 +25872,18 @@
               }
             ],
             "title": "Ahead Pts"
+          },
+          "elapsed_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Elapsed Pct"
           },
           "group": {
             "anyOf": [

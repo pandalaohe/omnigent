@@ -34,6 +34,7 @@ export interface UsageAmount {
   mark: "~" | "≥" | "≈" | null;
   totals: UsageTotals;
   series: ({ at: number } & UsageTotals)[];
+  fee_per_million?: number | null;
 }
 export interface ProjectedUsageChart {
   bucket_unit: "hour" | "day";

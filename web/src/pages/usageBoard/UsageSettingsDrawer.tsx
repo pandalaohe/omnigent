@@ -3,7 +3,7 @@ import { Link } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { pushCredentialsRequired } from "@/lib/capabilities";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
-import { patchUsageBoardPreferences } from "@/lib/usageContextPreferences";
+import { setUsagePoolShown } from "@/lib/usageContextPreferences";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
@@ -30,12 +30,6 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
   const hidden = new Set(board.hidden);
   const needsCredentials = pushCredentialsRequired(info);
   const apiKeysAvailable = info !== "loading" && info.api_keys_available === true;
-  function setShown(accountId: string, shown: boolean) {
-    const next = new Set(board.hidden);
-    if (shown) next.delete(accountId);
-    else next.add(accountId);
-    patchUsageBoardPreferences({ hidden: [...next] });
-  }
 
   return (
     <UsageDrawer
@@ -156,7 +150,7 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
                   <Switch
                     aria-label={t("settingsDisplayShow", { name: account.display_name })}
                     checked={shown}
-                    onCheckedChange={(checked) => setShown(account.id, checked)}
+                    onCheckedChange={(checked) => setUsagePoolShown(account.id, checked)}
                   />
                 </li>
               );

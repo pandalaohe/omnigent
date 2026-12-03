@@ -346,20 +346,54 @@ class UsageBoardBandsConflictError(UserPreferencesValidationError):
         self.bands = bands
 
 
+def _usage_board_state(value: object) -> dict[str, Any]:
+    board = value.get("board") if isinstance(value, dict) else None
+    return board if isinstance(board, dict) else {}
+
+
 def _merge_usage_context(
-    existing: object, value: dict[str, Any], arrangement: dict[str, Any] | None
+    existing: object,
+    value: dict[str, Any],
+    arrangement: dict[str, Any] | None,
+    live_usage_pools: set[str] | None,
 ) -> dict[str, Any]:
     current = existing if isinstance(existing, dict) else {}
     merged = {**current, **value}
-    previous_board = current.get("board")
+    previous_board = _usage_board_state(existing)
     board_patch = value.get("board")
     if not isinstance(board_patch, dict) and arrangement is None:
+        if "board" in value:
+            protected = {
+                key: previous_board[key] for key in ("bands", "hidden") if key in previous_board
+            }
+            if protected:
+                merged["board"] = protected
         return merged
-    board: dict[str, Any] = dict(previous_board) if isinstance(previous_board, dict) else {}
+    board = dict(previous_board)
     for key, patch in (board_patch if isinstance(board_patch, dict) else {}).items():
-        if key == "bands" and "bands" in board:
-            continue  # A full legacy board payload must not overwrite stored groups.
-        if isinstance(patch, dict) and key in {"windows", "renewals", "fees"}:
+        if key == "bands":
+            continue  # Groups are replaced only by a checked arrangement write.
+        if key == "hidden":
+            if not isinstance(patch, dict):
+                continue  # Older tabs send a stale replacement array.
+            if len(patch) > 64 or any(
+                not pool or len(pool) > 128 or not isinstance(shown, bool)
+                for pool, shown in patch.items()
+            ):
+                raise UserPreferencesValidationError("Invalid usage pool visibility edit")
+            stored = board.get("hidden")
+            hidden = (
+                dict.fromkeys(pool for pool in stored if isinstance(pool, str))
+                if isinstance(stored, list)
+                else {}
+            )
+            for pool, shown in patch.items():
+                if shown:
+                    hidden.pop(pool, None)
+                else:
+                    hidden[pool] = None
+            board["hidden"] = list(hidden)
+        elif isinstance(patch, dict) and key in {"windows", "renewals", "fees"}:
             current_fields = board.get(key)
             fields = {**(current_fields if isinstance(current_fields, dict) else {}), **patch}
             board[key] = {name: item for name, item in fields.items() if item is not None}
@@ -373,7 +407,16 @@ def _merge_usage_context(
             stored = []
         if stored != arrangement["expected"]:
             raise UsageBoardBandsConflictError(stored)
-        board["bands"] = arrangement["next"]
+        bands = arrangement["next"]
+        if live_usage_pools is not None:
+            bands = [
+                {
+                    **band,
+                    "accounts": [pool for pool in band["accounts"] if pool in live_usage_pools],
+                }
+                for band in bands
+            ]
+        board["bands"] = bands
     merged["board"] = board
     return merged
 
@@ -2714,6 +2757,7 @@ class SqlAlchemyUserPreferencesStore:
         *,
         terminal_keyboard: dict[str, Any] | None = None,
         usage_board_bands: dict[str, Any] | None = None,
+        live_usage_pools: set[str] | None = None,
         create_if_missing: bool = True,
     ) -> PreferencesEnvelope:
         """Atomically update one namespace, or delete it with NULL."""
@@ -2803,7 +2847,14 @@ class SqlAlchemyUserPreferencesStore:
                     "This page is out of date. Reload it to change keep-warm settings."
                 )
             if value is None:
-                if (
+                if namespace == "usage_context":
+                    board = _usage_board_state(existing)
+                    protected = {key: board[key] for key in ("bands", "hidden") if key in board}
+                    if protected:
+                        settings[namespace] = {"board": protected}
+                    else:
+                        settings.pop(namespace, None)
+                elif (
                     namespace == SESSION_COLLAB_NAMESPACE
                     and isinstance(existing, dict)
                     and "sessionChoice" in existing
@@ -2822,7 +2873,9 @@ class SqlAlchemyUserPreferencesStore:
                 else:
                     settings.pop(namespace, None)
             elif namespace == "usage_context" and isinstance(value, dict):
-                settings[namespace] = _merge_usage_context(existing, value, usage_board_bands)
+                settings[namespace] = _merge_usage_context(
+                    existing, value, usage_board_bands, live_usage_pools
+                )
             else:
                 if (
                     namespace not in {WORKTREE_ARCHIVE_NAMESPACE, "agent_controls"}

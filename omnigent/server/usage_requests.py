@@ -15,7 +15,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from omnigent.server.agent_quota import AgentQuotaService
 from omnigent.server.server_config import UsageRequestSource
@@ -71,6 +71,19 @@ class UsageRequestRow(BaseModel):
     http_status: int | None = None
     error_class: str | None = None
     fallback: bool | None = None
+
+    @computed_field
+    @property
+    def total_tokens(self) -> int | None:
+        """Total across separately attributed input, cache and output tokens."""
+        parts = (
+            self.tokens.input,
+            self.tokens.cache_read,
+            self.tokens.cache_write,
+            self.tokens.output,
+        )
+        known = [part for part in parts if part is not None]
+        return sum(known) if known else None
 
 
 class UsageRequestSection(BaseModel):

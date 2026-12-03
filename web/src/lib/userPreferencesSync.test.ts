@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { applyImportedSettings } from "./settingsPortability";
 
 import {
   collectLocalUserPreferences,
@@ -122,6 +123,56 @@ it("rebases a pool edit onto the latest arrangement and writes only the changed 
     bands: movedBands,
     windows: { claude: "remote-window", codex: "local-window" },
   });
+});
+
+it("sends visibility intent for the edited pools only", async () => {
+  vi.useFakeTimers();
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ version: 1, settings: {} }));
+  const preferences = DEFAULT_USAGE_CONTEXT_PREFERENCES;
+  await initializeUserPreferencesSync(
+    { version: 1, settings: { usage_context: preferences } },
+    fetcher,
+    "alice",
+  );
+  const change = (hidden: string[]) =>
+    writeUsageContextPreferences({ ...preferences, board: { ...preferences.board, hidden } });
+  change(["codex"]);
+  change(["codex", "claude"]);
+  change(["claude"]);
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({
+    value: { board: { hidden: { codex: true, claude: false } } },
+  });
+});
+
+it("surfaces a conflicting settings snapshot before replacing local settings", async () => {
+  const first = { id: "first", name: "First", accounts: ["codex"], open: true };
+  const deleted = { id: "deleted", name: "Deleted", accounts: [], open: true };
+  const preferences = DEFAULT_USAGE_CONTEXT_PREFERENCES;
+  const usage = { ...preferences, board: { ...preferences.board, bands: [first] } };
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ detail: { bands: [] } }, { status: 409 }));
+  await initializeUserPreferencesSync(
+    { version: 1, settings: { usage_context: usage } },
+    fetcher,
+    "alice",
+  );
+  localStorage.setItem("omnigent:ui-font-size", "16");
+  const imported = applyImportedSettings({
+    version: 1,
+    settings: {
+      "omnigent:ui-font-size": "18",
+      "omnigent:usage-context-preferences": JSON.stringify({
+        ...usage,
+        board: { ...usage.board, bands: [first, deleted] },
+      }),
+    },
+  });
+  await expect(Promise.resolve(imported)).rejects.toThrow(/groups changed/i);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(localStorage.getItem("omnigent:ui-font-size")).toBe("16");
 });
 
 describe("terminal bar preference synchronization", () => {

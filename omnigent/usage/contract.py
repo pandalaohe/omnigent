@@ -357,6 +357,7 @@ class UsageWindowView(BaseModel):
     window_minutes: int | None = None
     resets_at: float | None = None
     time_left_s: float | None = None
+    elapsed_pct: float | None = None
     pace_pct: float | None = None
     state: str
     ahead_pts: float | None = None
@@ -508,6 +509,7 @@ class UsageActivityAmount(BaseModel):
     mark: str | None
     totals: AnalysisTotals
     series: list[UsageActivityBucket]
+    fee_per_million: float | None = None
 
 
 class UsageActivityAccount(UsageActivityAmount):
@@ -584,6 +586,7 @@ class AnalysisCountsV2(BaseModel):
     failed: int | None
     last_at: int | None
     coverage: Literal["complete", "partial"]
+    failure_pct: float | None = None
 
 
 class AnalysisAmountsV2(AnalysisCountsV2):
@@ -646,6 +649,10 @@ class UsageAnalysisV2View(BaseModel):
     days: list[dict[str, Any]]
     classes: dict[str, Any]
     cache_savings: dict[str, Any]
+    comparison: dict[str, float | None] = Field(default_factory=dict)
+    cumulative: list[dict[str, Any]] = Field(default_factory=list)
+    model_shares: list[dict[str, Any]] = Field(default_factory=list)
+    cache_read_pct: float | None = None
     previous: dict[str, Any] | None = None
     rows: list[AnalysisRowView] = Field(default_factory=list)
     rows_truncated: bool = False

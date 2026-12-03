@@ -1152,20 +1152,24 @@ export function queueUserPreferencePatch(
 
 /** Serialize card edits in this tab, then reapply each edit on conflicts from another device. */
 export function saveUsageBoardBands(
-  edit: (bands: unknown[]) => unknown[],
+  update: ((bands: unknown[]) => unknown[]) | unknown[],
 ): Promise<unknown[]> | undefined {
   const fetcher = preferenceFetcher;
   if (!serverSupportsPreferences || !fetcher || !preferenceConnectionIsCurrent()) return;
   const generation = syncGeneration;
-  const save = usageBandWrites.then(async () => {
+  const latestBands = () => {
     const current = usagePreferenceObject(
       usagePreferenceObject(lastServerValues.get("usage_context")).board,
     ).bands;
-    let expected: unknown[] = Array.isArray(current) ? current : [];
+    return Array.isArray(current) ? current : [];
+  };
+  const snapshot = Array.isArray(update) ? latestBands() : null;
+  const save = usageBandWrites.then(async () => {
+    let expected = snapshot ?? latestBands();
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (!isCurrentPreferenceGeneration(generation))
         throw new Error("The account or server changed.");
-      const next = edit(expected);
+      const next = typeof update === "function" ? update(expected) : update;
       // oxlint-disable-next-line no-await-in-loop -- each retry needs the latest server bands.
       const response = await fetcher("/v1/me/preferences/usage_context", {
         method: "PATCH",
@@ -1177,6 +1181,8 @@ export function saveUsageBoardBands(
       if (!isCurrentPreferenceGeneration(generation))
         throw new Error("The account or server changed.");
       if (response.status === 409 && Array.isArray(body.detail?.bands)) {
+        if (snapshot)
+          throw new Error("Usage pool groups changed. Reload settings before importing again.");
         expected = body.detail.bands;
         continue;
       }
@@ -1261,12 +1267,9 @@ export function syncAllUserPreferencesFromLocal(): void {
     if (namespace === "usage_context" && value !== null) {
       const patch = usagePreferenceDifference(lastServerValues.get(namespace), value, true);
       const board = usagePreferenceObject(patch.board);
-      const bands = usagePreferenceObject(usagePreferenceObject(value).board).bands;
-      if (Array.isArray(bands) && "bands" in board) {
-        void saveUsageBoardBands(() => bands)?.catch(() => undefined);
-        Reflect.deleteProperty(board, "bands");
-        if (Object.keys(board).length === 0) Reflect.deleteProperty(patch, "board");
-      }
+      Reflect.deleteProperty(board, "bands");
+      Reflect.deleteProperty(board, "hidden");
+      if (patch.board && Object.keys(board).length === 0) Reflect.deleteProperty(patch, "board");
       if (Object.keys(patch).length > 0) queueUserPreferencePatch(namespace, patch);
     } else {
       queueUserPreferencePatch(namespace, value);

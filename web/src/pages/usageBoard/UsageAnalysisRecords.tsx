@@ -72,17 +72,6 @@ function formatRequestCost(costUsd: string | null): string {
   return Number.isFinite(numeric) ? formatMoney(numeric) : "—";
 }
 
-function totalRequestTokens(row: UsageRequestRow): number | null {
-  const parts = [
-    row.tokens.input,
-    row.tokens.cache_read,
-    row.tokens.cache_write,
-    row.tokens.output,
-  ];
-  if (parts.every((value) => value === null)) return null;
-  return parts.reduce<number>((sum, value) => sum + (value ?? 0), 0);
-}
-
 function tokenClassSummary(row: UsageRequestRow): string {
   const items: string[] = [];
   if (row.tokens.input != null) items.push(`In ${formatOverviewTokens(row.tokens.input)}`);
@@ -257,11 +246,7 @@ export function V2Records({
                         >
                           {chronologicalHours.map((hour) => {
                             const tokens = hour.tokens ?? 0;
-                            const hasFailure =
-                              hour.requests != null &&
-                              hour.requests > 0 &&
-                              hour.failed != null &&
-                              hour.failed / hour.requests > 0.08;
+                            const hasFailure = (hour.failure_pct ?? 0) > 8;
                             const isSelected = open && effective.selectedHour === hour.start;
                             const heightPx = tokens
                               ? Math.max(3, Math.round((tokens / maxHourTokens) * 22))
@@ -658,7 +643,7 @@ function HourRequestsPanel({
               const hostName = row.host ? label("host", row.host) : "—";
               const agentName = label("agent", row.agent ?? "");
               const modelName = row.model ? label("model", row.model) : "—";
-              const total = totalRequestTokens(row);
+              const total = row.total_tokens ?? null;
               const split = tokenClassSummary(row);
               const statusText =
                 row.status === "ok"

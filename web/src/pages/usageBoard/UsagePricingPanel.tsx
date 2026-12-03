@@ -9,9 +9,6 @@ import { Input } from "@/components/ui/input";
 import type { UsageAccountView } from "./usageBoardData";
 import { usageJson } from "./usagePriceSourceData";
 import { UsageName } from "./UsageName";
-import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
-import { formatMoney } from "./usageBoardFormat";
-import type { UsageAccountActivity } from "./usageActivityData";
 import { t } from "./usageText";
 import {
   CURRENCIES,
@@ -1028,66 +1025,28 @@ function DecimalField({
   );
 }
 
-export function UsagePricingSummary({
-  accountId,
-  accounts,
-  amounts,
-}: {
-  accountId?: string;
-  accounts?: UsageAccountView[];
-  amounts?: UsageAccountActivity[];
-}) {
-  const board = useUsageContextPreferences().board;
-  const ids = new Set(accountId ? [accountId] : accounts?.map(({ id }) => id));
-  const single = accountId ?? (accounts?.length === 1 ? accounts[0].id : undefined);
-  const amountsById = new Map(amounts?.map((amount) => [amount.account, amount]));
+export function UsagePricingSummary({ accountId }: { accountId: string }) {
   const boardPath = useBoardPath();
   const query = usePricingBaseline();
   const cards =
-    query.data?.cards.filter((card) => ids.has(card.parent_account_id ?? card.target_id)) ?? [];
-  const kind = query.data && single ? accountCostClass(query.data, single) : null;
-  if (accountId && (kind === "free" || kind === "metered")) return null;
+    query.data?.cards.filter((card) => accountId === (card.parent_account_id ?? card.target_id)) ??
+    [];
+  const kind = query.data ? accountCostClass(query.data, accountId) : null;
+  if (kind === "free" || kind === "metered") return null;
+  const paidByCard = new Map(
+    query.data?.history?.map(({ card_id, payment }) => [card_id, payment.low]),
+  );
   return (
     <section className="usage-card">
       <div className="flex items-center justify-between">
         <h2 className="usage-card-title">{t("overviewPricing")}</h2>
         <Link
           className="inline-flex min-h-11 items-center text-xs underline"
-          to={boardPath(
-            single
-              ? `/usage/board/${encodeURIComponent(single)}/settings#usage-pricing`
-              : "/usage/board?settings=1#usage-settings-pricing",
-          )}
+          to={boardPath(`/usage/board/${encodeURIComponent(accountId)}/settings#usage-pricing`)}
         >
           {t("overviewEditPricing")}
         </Link>
       </div>
-      {accounts?.map((account) => {
-        const fee = board.fees?.[account.id];
-        if (fee === undefined) return null;
-        const activity = amountsById.get(account.id);
-        const spanDays = activity
-          ? (activity.span.until - activity.span.requested_from) / 86400
-          : null;
-        const equivalent = spanDays === null ? null : (fee * spanDays) / 30;
-        const cost = activity?.totals.cost_usd;
-        return (
-          <div key={account.id} className="usage-row flex-wrap">
-            <UsageName className="flex-1">{account.display_name}</UsageName>
-            <span>
-              {t("overviewMonthlyFee")} {formatMoney(fee)}
-            </span>
-            {equivalent !== null ? (
-              <span>
-                {t("overviewPeriodFee")} {formatMoney(equivalent)}
-              </span>
-            ) : null}
-            {equivalent && cost != null ? (
-              <span>{t("overviewDollarBuys", { amount: formatMoney(cost / equivalent) })}</span>
-            ) : null}
-          </div>
-        );
-      })}
       {cards.length ? (
         cards.map((card) => (
           <div
@@ -1108,13 +1067,7 @@ export function UsagePricingSummary({
               </span>
             ) : null}
             <span>
-              {card.purchase_currency}{" "}
-              {decimalDisplay(
-                multiplyDecimal(
-                  card.retail_amount,
-                  card.discount_override ?? query.data!.defaults.default_discount,
-                ),
-              )}
+              {card.purchase_currency} {decimalDisplay(paidByCard.get(card.id) ?? null)}
               {kind === "prepaid" && card.allowance_usd ? (
                 <small className="block usage-caption">
                   {t("priceCardMissingAllowanceNote", {

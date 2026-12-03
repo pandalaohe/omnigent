@@ -626,7 +626,7 @@ describe("usage/context preferences", () => {
     expect(saved.board.enabled).toBe(true);
     expect(saved.board.hidden).toEqual(["grok"]);
     expect(queueUserPreferencePatch).toHaveBeenLastCalledWith("usage_context", {
-      board: { hidden: ["grok"] },
+      board: { hidden: { grok: false } },
     });
     expect(saved.overrides[source]).toEqual({
       contextWindowTokens: 100_000,

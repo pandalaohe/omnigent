@@ -14,7 +14,7 @@ from omnigent.usage.contract import (
     UsageAnalysisView,
     UsageChart,
 )
-from omnigent.usage.ranges import Span
+from omnigent.usage.ranges import Span, wall_hour_slot
 
 
 class ChartPeriod:
@@ -33,9 +33,10 @@ class ChartPeriod:
                 self.hour_axis.setdefault(self.slot(at), at)
 
     def slot(self, hour: int) -> int:
+        if self.unit == "hour":
+            return wall_hour_slot(hour, self._first_day, self.zone)
         local = datetime.fromtimestamp(hour, self.zone)
-        day = (local.date() - self._first_day).days
-        return day * 24 + local.hour if self.unit == "hour" else day
+        return (local.date() - self._first_day).days
 
     def time_at(self, slot: int) -> int:
         if self.unit == "hour":

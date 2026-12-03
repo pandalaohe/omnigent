@@ -311,8 +311,7 @@ export const v2Tokens = (tokens: number | null | undefined) =>
   tokens == null ? t("overviewUnknown") : formatOverviewTokens(tokens);
 export const v2Requests = (requests: number | null | undefined) =>
   requests == null ? t("overviewUnknown") : requests.toLocaleString();
-export const v2Failure = (counts: Partial<AnalysisCounts>) =>
-  counts.requests && counts.failed != null ? (100 * counts.failed) / counts.requests : null;
+export const v2Failure = (counts: Partial<AnalysisCounts>) => counts.failure_pct ?? null;
 type V2Row = UsageAnalysisV2["groups"][number];
 
 function amountSort(value: AnalysisAmounts["paid"] | undefined) {
@@ -477,30 +476,11 @@ function V2Trend({ trend }: { trend: V2Row["trend"] }) {
   );
 }
 
-export const exactCost = (value: AnalysisAmounts["api_value"] | undefined) =>
-  value?.state === "exact" && value.low !== null ? Number(value.low) : null;
-export const v2Share = (value: number | null, total: number | null) =>
-  value !== null && total !== null && total > 0 ? (value / total) * 100 : null;
-
-export function AnalysisV2Shares({ data, filter }: { data: UsageAnalysisV2; filter: PageFilter }) {
-  const families = new Map<string, { tokens: number | null; cost: number | null }>();
-  for (const row of data.facets.model) {
-    if (filter.model.length && (typeof row.key !== "string" || !filter.model.includes(row.key)))
-      continue;
-    const name = typeof row.key === "string" ? shareFamily(row.key) : t("unlistedModels");
-    const previous = families.get(name) ?? { tokens: 0, cost: 0 };
-    const cost =
-      row.api_value?.currency === data.totals.api_value.currency ? exactCost(row.api_value) : null;
-    families.set(name, {
-      tokens: previous.tokens === null || row.tokens == null ? null : previous.tokens + row.tokens,
-      cost: previous.cost === null || cost === null ? null : previous.cost + cost,
-    });
-  }
-  const shares = [...families].map(([name, amounts], index) => ({
-    name,
+export function AnalysisV2Shares({ data }: { data: UsageAnalysisV2 }) {
+  const shares = (data.model_shares ?? []).map((amounts, index) => ({
+    ...amounts,
+    name: amounts.name ?? t("unlistedModels"),
     color: colors[index % colors.length],
-    tokens: data.complete ? v2Share(amounts.tokens, data.totals.tokens) : null,
-    cost: data.complete ? v2Share(amounts.cost, exactCost(data.totals.api_value)) : null,
   }));
   const sections = getAnalysisSections();
   return (
