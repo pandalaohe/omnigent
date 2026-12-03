@@ -279,4 +279,55 @@ describe("saved browser pages", () => {
     Object.assign(window, { omnigentDesktop: {} });
     expect(() => startSavingBrowserPages()()).not.toThrow();
   });
+
+  it("persists only <=16KiB-byte data:image favicons, drops remote/oversized ones, and clears on explicit null", () => {
+    writeSessionWorkspaceState("conv_a", { openBrowsers: ["tab-1"] });
+    const smallDataIcon = "data:image/png;base64,AAAA";
+    const oversizedAscii = `data:image/png;base64,${"A".repeat(16 * 1024 + 1)}`;
+    const oversizedUnicodeSvg = `data:image/svg+xml;charset=utf-8,<svg>${"中".repeat(6000)}</svg>`;
+    expect(oversizedUnicodeSvg.length).toBeLessThan(16 * 1024);
+
+    // Remote http(s) favicon URLs are never persisted or returned in the renderer.
+    saveBrowserPage(userTab, "https://docs.example/a", "Docs", "https://docs.example/favicon.ico");
+    expect(readSavedBrowserPage(userTab)).toEqual({
+      url: "https://docs.example/a",
+      title: "Docs",
+    });
+
+    // Small data:image icon persists, and omitted favicon (undefined) on the same URL keeps it.
+    saveBrowserPage(userTab, "https://docs.example/a", "Docs", smallDataIcon);
+    expect(readSavedBrowserPage(userTab)).toEqual({
+      url: "https://docs.example/a",
+      title: "Docs",
+      faviconUrl: smallDataIcon,
+    });
+    saveBrowserPage(userTab, "https://docs.example/a", "Docs Updated");
+    expect(readSavedBrowserPage(userTab)).toEqual({
+      url: "https://docs.example/a",
+      title: "Docs Updated",
+      faviconUrl: smallDataIcon,
+    });
+
+    // Explicit null clears the stored favicon even when reloading the same URL.
+    saveBrowserPage(userTab, "https://docs.example/a", "Docs Reloaded", null);
+    expect(readSavedBrowserPage(userTab)).toEqual({
+      url: "https://docs.example/a",
+      title: "Docs Reloaded",
+    });
+
+    for (const bad of [
+      oversizedAscii,
+      oversizedUnicodeSvg,
+      "https://docs.example/favicon.ico",
+      "http://docs.example/favicon.ico",
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+    ]) {
+      saveBrowserPage(userTab, "https://docs.example/c", "C", bad);
+      expect(readSavedBrowserPage(userTab)).toEqual({
+        url: "https://docs.example/c",
+        title: "C",
+      });
+    }
+  });
 });
