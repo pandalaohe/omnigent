@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects.mysql import VARCHAR
+from sqlalchemy.dialects.mysql import VARBINARY, VARCHAR
 
 revision = "a80c20261203"
 down_revision = "a79c20261130"
@@ -25,11 +25,11 @@ def _evidence_key(length: int) -> sa.String:
 def upgrade() -> None:
     op.create_table(
         "usage_request_rows",
-        sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
-        sa.Column("owner_id", _evidence_key(128), nullable=False, server_default=""),
-        sa.Column("account_id", _evidence_key(32), nullable=False, server_default=""),
-        sa.Column("source", _evidence_key(64), nullable=False, server_default=""),
-        sa.Column("request_id", _evidence_key(128), nullable=False, server_default=""),
+        sa.Column("workspace_id", sa.BigInteger(), nullable=False),
+        sa.Column("owner_id", _evidence_key(128), nullable=False),
+        sa.Column("account_id", _evidence_key(32), nullable=False),
+        sa.Column("source", _evidence_key(64), nullable=False),
+        sa.Column("request_id", _evidence_key(128), nullable=False),
         sa.Column("at", sa.BigInteger(), nullable=False),
         sa.Column("host", sa.String(256), nullable=True),
         sa.Column("agent", sa.String(256), nullable=True),
@@ -55,21 +55,33 @@ def upgrade() -> None:
     op.create_index(
         "ix_usage_request_rows_owner_account_at",
         "usage_request_rows",
-        ["workspace_id", "owner_id", "account_id", "at"],
+        ["workspace_id", "owner_id", "account_id", "at", "source", "request_id"],
     )
-    op.create_index("ix_usage_request_rows_at", "usage_request_rows", ["at"])
+    op.create_index(
+        "ix_usage_request_rows_at",
+        "usage_request_rows",
+        ["at", "workspace_id", "owner_id", "account_id", "source", "request_id"],
+    )
 
     op.create_table(
         "usage_request_hours",
-        sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
-        sa.Column("owner_id", _evidence_key(128), nullable=False, server_default=""),
-        sa.Column("account_id", _evidence_key(32), nullable=False, server_default=""),
+        sa.Column("workspace_id", sa.BigInteger(), nullable=False),
+        sa.Column("owner_id", _evidence_key(128), nullable=False),
+        sa.Column("account_id", _evidence_key(32), nullable=False),
         sa.Column("hour_utc", sa.BigInteger(), nullable=False),
-        sa.Column("sections_json", sa.Text(), nullable=False),
+        sa.Column(
+            "sections_json",
+            sa.LargeBinary().with_variant(VARBINARY(16_383), "mysql"),
+            nullable=False,
+        ),
         sa.Column("updated_at", sa.BigInteger(), nullable=False),
         sa.PrimaryKeyConstraint("workspace_id", "owner_id", "account_id", "hour_utc"),
     )
-    op.create_index("ix_usage_request_hours_hour", "usage_request_hours", ["hour_utc"])
+    op.create_index(
+        "ix_usage_request_hours_hour",
+        "usage_request_hours",
+        ["hour_utc", "workspace_id", "owner_id", "account_id"],
+    )
 
 
 def downgrade() -> None:

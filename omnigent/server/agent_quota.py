@@ -55,6 +55,7 @@ from omnigent.stores.usage_pool_store import (
 )
 from omnigent.stores.usage_pricing_store import UsagePricingStore
 from omnigent.stores.usage_quota_closings import UsageQuotaClosingStore
+from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
 from omnigent.usage.activity import MarkSettings, attributed_rows
 from omnigent.usage.analysis import (
@@ -406,6 +407,7 @@ class AgentQuotaService:
         *,
         usage_enabled: bool = True,
         hours_store: UsageHoursStore | None = None,
+        requests_store: UsageRequestsStore | None = None,
         mark_settings: MarkSettings | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
@@ -422,6 +424,7 @@ class AgentQuotaService:
         self.snapshot_store = snapshot_store
         self.usage_enabled = usage_enabled
         self.hours_store = hours_store
+        self.requests_store = requests_store
         self.pool_store = pool_store
         self.pricing_store = pricing_store
         self.quota_closing_store = quota_closing_store
@@ -1421,9 +1424,11 @@ class AgentQuotaService:
     def _delete_account(self, owner: str, account_id: str) -> bool:
         self._hydrate(owner)
         key = (current_workspace_id(), owner, account_id)
-        deleted_requests = (
+        if self.hours_store is not None:
             self.hours_store.delete_account(owner, account_id)
-            if self.hours_store is not None
+        deleted_requests = (
+            self.requests_store.delete_account(owner, account_id)
+            if self.requests_store is not None
             else False
         )
         with self._lock:

@@ -2689,6 +2689,7 @@ def create_app(
         UsageSnapshotStore(conversation_store.storage_location),
         usage_enabled=usage_module_enabled(resolved_server_config),
         hours_store=usage_hours_store,
+        requests_store=usage_requests_store,
         pool_store=UsagePoolStore(conversation_store.storage_location),
         pricing_store=UsagePricingStore(conversation_store.storage_location),
         quota_closing_store=UsageQuotaClosingStore(conversation_store.storage_location),

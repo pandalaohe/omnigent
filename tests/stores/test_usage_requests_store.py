@@ -254,11 +254,15 @@ def test_preread_batches_below_sqlite_bind_limit(db_uri: str) -> None:
         sql_event.remove(engine, "before_cursor_execute", record)
 
 
-def test_account_and_user_deletion_removes_rows_and_hours(db_uri: str) -> None:
+def test_account_and_user_deletion_removes_rows_and_hours(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("omnigent.stores.usage_requests_store._DELETE_BATCH_SIZE", 1)
     store = UsageRequestsStore(db_uri)
     hours_store = UsageHoursStore(db_uri)
     rows = [
         _record("req-a", account="acct-a"),
+        _record("req-a2", account="acct-a"),
         _record("req-b", account="acct-b"),
     ]
     hours = [
@@ -269,6 +273,8 @@ def test_account_and_user_deletion_removes_rows_and_hours(db_uri: str) -> None:
     store.ingest(OTHER, [_record("req-other", account="acct-a")], [], now=HOUR + 900)
 
     hours_store.delete_account(OWNER, "acct-a")
+    assert store.has_scope_data(OWNER, hour=HOUR, accounts=("acct-a",))
+    assert store.delete_account(OWNER, "acct-a")
     assert store.read_page(OWNER, hour=HOUR, accounts=("acct-a",), limit=10).rows == []
     assert store.read_page(OWNER, hour=HOUR, accounts=("acct-a",), limit=10).sections is None
     assert [
@@ -282,13 +288,26 @@ def test_account_and_user_deletion_removes_rows_and_hours(db_uri: str) -> None:
     accounts.create_user_with_password("alice", "fixture-hash")
     store.ingest(
         "alice",
-        [_record("req-alice", account="acct-alice")],
+        [_record("req-alice", account="acct-alice"), _record("req-2", account="acct-alice")],
         [("acct-alice", HOUR, {"relay": UsageRequestSection(state="ok")})],
         now=HOUR + 900,
     )
     assert accounts.delete_user("alice") is True
     assert store.read_page("alice", hour=HOUR, accounts=("acct-alice",), limit=10).rows == []
     assert store.read_page("alice", hour=HOUR, accounts=("acct-alice",), limit=10).sections is None
+
+    # Re-registration resumes interrupted cleanup before activating the username.
+    accounts.create_user_with_password("bob", "fixture-hash")
+    store.ingest("bob", [_record("old")], [], now=HOUR + 900)
+    with monkeypatch.context() as patch:
+
+        def interrupt(_user_id: str) -> None:
+            raise RuntimeError("interrupted")
+
+        patch.setattr(accounts, "_delete_deleted_usage_requests", interrupt)
+        assert accounts.delete_user("bob") is True
+    accounts.create_user_with_password("bob", "fixture-hash")
+    assert not store.has_scope_data("bob", hour=HOUR, accounts=("acct-alpha",))
 
 
 def test_prune_removes_expired_rows_and_hours_in_batches(

@@ -465,15 +465,13 @@ class UsageHoursStore:
                         )
         return outcome
 
-    def delete_account(self, owner: str, account_id: str) -> bool:
-        """Remove one account's hours, evidence, and pushed requests."""
+    def delete_account(self, owner: str, account_id: str) -> None:
+        """Remove one account's hours and evidence."""
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> None:
             from omnigent.stores.usage_evidence_store import UsageEvidenceStore
-            from omnigent.stores.usage_requests_store import UsageRequestsStore
 
             UsageEvidenceStore.delete_in_session(session, owner, account_id)
-            deleted_requests = UsageRequestsStore.delete_in_session(session, owner, account_id)
             session.execute(
                 delete(SqlUsageHourAgent).where(
                     SqlUsageHourAgent.workspace_id == current_workspace_id(),
@@ -488,9 +486,8 @@ class UsageHoursStore:
                     SqlUsageHour.account_id == account_id,
                 )
             )
-            return deleted_requests
 
-        return run_write_transaction(self._write_session(), "delete_usage_account_hours", write)
+        run_write_transaction(self._write_session(), "delete_usage_account_hours", write)
 
     def prune_hours(self, now: int, *, limit: int = 5000) -> int:
         """Remove one batch of expired child/main rows across all workspaces, child first."""

@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -850,6 +851,7 @@ def _make_intake_app(
 
     assert service.hours_store is not None
     store = UsageRequestsStore(service.hours_store._storage_location)
+    service.requests_store = store
     app = FastAPI()
     app.include_router(
         create_agent_quota_router(
@@ -905,7 +907,7 @@ async def test_requests_intake_happy_path_multi_source_and_hours(service, monkey
                 "hour": HOUR,
                 "sections": {
                     "relay": {"state": "ok", "reason": None},
-                    "litellm": {"state": "partial", "reason": "upstream-timeout"},
+                    "litellm": {"state": "partial", "reason": "over-cap"},
                 },
             },
             {
@@ -935,7 +937,7 @@ async def test_requests_intake_happy_path_multi_source_and_hours(service, monkey
             ("acct-alpha", "relay", "req-1"),
         ]
         assert body["sections"] == {
-            "acct-alpha:litellm": {"state": "partial", "reason": "upstream-timeout"},
+            "acct-alpha:litellm": {"state": "partial", "reason": "over-cap"},
             "acct-alpha:relay": {"state": "ok", "reason": None},
             "acct-beta:relay": {"state": "ok", "reason": None},
         }
@@ -946,6 +948,16 @@ async def test_requests_intake_happy_path_multi_source_and_hours(service, monkey
         assert read_beta.status_code == 200
         assert read_beta.json()["state"] == "ok"
         assert read_beta.json()["sections"] == {"relay": {"state": "ok", "reason": None}}
+
+        rows[0]["cost_usd"] = "0.0300"
+        replay = await client.post("/v1/me/usage/requests", json={"rows": rows})
+        assert replay.json() == {
+            "accepted": 0,
+            "updated": 1,
+            "unchanged": 2,
+            "hours": 0,
+            "rejected": [],
+        }
 
         # Scenario 14: request intake never double-counts into usage_hours / analysis.
         assert service.hours_store.read(OWNER, HOUR, HOUR + 3600) == []
@@ -1007,12 +1019,14 @@ async def test_requests_intake_idempotency_batch_dedupe_and_partial_rejections(
         # Scenario 11: mixed valid + invalid rows; valid rows succeed, bad rows get stable codes.
         mixed = {
             "rows": [
-                _local_row("good-1"),
+                _local_row(
+                    "good-1", tokens={"input": 2**63 - 1}, http_status=2**31 - 1, cost_usd="-0"
+                ),
                 _local_row(""),  # invalid_id
                 _local_row("bad-acct", account="-bad"),  # invalid_account
                 _local_row("naive-at", at="2026-11-05T12:15:00"),  # invalid_at (missing tz)
                 _local_row("future-at", at="2026-11-05T12:46:00Z"),  # future_at (> NOW + 300)
-                _local_row("old-at", at="2026-01-01T00:00:00Z"),  # expired_at (> 90d old)
+                _local_row("old-at", at="2026-01-01T00:00:00Z"),  # skipped (> 90d old)
                 _local_row("bad-source", source="x" * 65),  # invalid_field:source
                 _local_row("bad-status", status="timeout"),  # invalid_field:status
                 _local_row("bad-tokens", tokens={"input": -1}),  # invalid_field:tokens
@@ -1023,21 +1037,26 @@ async def test_requests_intake_idempotency_batch_dedupe_and_partial_rejections(
                 _local_row("bad-http", http_status=-1),  # invalid_field:http_status
                 _local_row("bad-fallback", fallback="yes"),  # invalid_field:fallback
                 _local_row("bad-model", model="m" * 257),  # invalid_field:model
-            ]
+                _local_row("overflow-tokens", tokens={"output": 2**63}),
+                _local_row("overflow-http", http_status=2**31),
+                _local_row("overflow-tps", tps=10**400),
+            ],
+            "hours": [
+                {"account": "acct-alpha", "hour": HOUR - 120 * 86400, "sections": {}},
+            ],
         }
         partial = await client.post("/v1/me/usage/requests", json=mixed)
         assert partial.status_code == 200, partial.text
         assert partial.json() == {
             "accepted": 1,
             "updated": 0,
-            "unchanged": 0,
+            "unchanged": 1,
             "hours": 0,
             "rejected": [
                 {"index": 1, "code": "invalid_id"},
                 {"index": 2, "code": "invalid_account"},
                 {"index": 3, "code": "invalid_at"},
                 {"index": 4, "code": "future_at"},
-                {"index": 5, "code": "expired_at"},
                 {"index": 6, "code": "invalid_field:source"},
                 {"index": 7, "code": "invalid_field:status"},
                 {"index": 8, "code": "invalid_field:tokens"},
@@ -1048,13 +1067,48 @@ async def test_requests_intake_idempotency_batch_dedupe_and_partial_rejections(
                 {"index": 13, "code": "invalid_field:http_status"},
                 {"index": 14, "code": "invalid_field:fallback"},
                 {"index": 15, "code": "invalid_field:model"},
+                {"index": 16, "code": "invalid_field:tokens"},
+                {"index": 17, "code": "invalid_field:http_status"},
+                {"index": 18, "code": "invalid_field:tps"},
             ],
         }
-        ids = {
-            row["id"]
-            for row in (await client.get(f"/v1/me/usage/requests?hour={HOUR}")).json()["rows"]
-        }
-        assert ids == {"dup-1", "good-1"}
+        page = await client.get(f"/v1/me/usage/requests?hour={HOUR}")
+        rows = {row["id"]: row for row in page.json()["rows"]}
+        assert set(rows) == {"dup-1", "good-1"}
+        assert rows["good-1"]["cost_usd"] == "0"
+        assert rows["good-1"]["tokens"]["input"] == 2**63 - 1
+        assert rows["good-1"]["http_status"] == 2**31 - 1
+        zero_replay = await client.post(
+            "/v1/me/usage/requests",
+            json={
+                "rows": [
+                    _local_row(
+                        "good-1", tokens={"input": 2**63 - 1}, http_status=2**31 - 1, cost_usd="0"
+                    )
+                ]
+            },
+        )
+        assert zero_replay.json()["unchanged"] == 1
+
+
+@pytest.mark.asyncio
+async def test_requests_intake_default_row_and_section_bytes_limits(service, monkeypatch) -> None:
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    app = _make_intake_app(service)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        endpoint = "/v1/me/usage/requests"
+        assert (await client.post(endpoint, json={"rows": [{}] * 5001})).status_code == 413
+        sections = {str(i): {"state": "partial", "reason": "界" * 256} for i in range(32)}
+        response = await client.post(
+            endpoint,
+            json={
+                "rows": [],
+                "hours": [{"account": "acct-alpha", "hour": HOUR, "sections": sections}],
+            },
+        )
+        assert response.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -1182,8 +1236,8 @@ async def test_requests_transition_fallback_expired_hour_and_account_delete(
             assert analysis.status_code == 200
             assert analysis.json()["requests_configured"] is True
 
-            # Scenario 13b: hour older than retention_days (95 days ago < 400d) -> state="expired".
-            old_hour = HOUR - 95 * 86400
+            # Scenario 13b: an hour 120 days ago has expired.
+            old_hour = HOUR - 120 * 86400
             expected_retained_from = HOUR - 90 * 86400
             expired = await client.get(f"/v1/me/usage/requests?hour={old_hour}")
             assert expired.status_code == 200
@@ -1196,6 +1250,10 @@ async def test_requests_transition_fallback_expired_hour_and_account_delete(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
+            expired = await client.get(f"/v1/me/usage/requests?hour={old_hour}")
+            assert expired.json()["state"] == "expired"
+            assert gateway.requests == []
+
             # Empty local store -> falls back to gateway proxy.
             proxied = await client.get(f"/v1/me/usage/requests?hour={HOUR}")
             assert proxied.status_code == 200
@@ -1233,13 +1291,14 @@ async def test_requests_transition_fallback_expired_hour_and_account_delete(
             # Scenario 13d: deleting reported/request-only account clears its rows and hours.
             from omnigent.stores.usage_requests_store import UsageRequestsStore
 
+            store = UsageRequestsStore(service.hours_store._storage_location)
+            monkeypatch.setattr(service, "hours_store", None)
             assert (await client.delete("/v1/me/usage/accounts/acct-new")).status_code == 204
             assert (await client.delete("/v1/me/usage/accounts/acct-alpha")).status_code == 204
             assert (await client.delete("/v1/me/usage/accounts/never-seen")).status_code == 404
             assert (
                 await client.get(f"/v1/me/usage/requests?hour={HOUR}&account=acct-new")
             ).status_code == 403
-            store = UsageRequestsStore(service.hours_store._storage_location)
             remaining = store.read_page(OWNER, hour=HOUR, accounts=("acct-alpha", "acct-new"))
             assert remaining.rows == []
             assert remaining.sections is None
@@ -1261,7 +1320,10 @@ async def test_requests_intake_full_app_auth_and_api_key_scopes(
         _login,
     )
 
-    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    # Freeze usage time without expiring the real JWTs issued by the auth routes.
+    monkeypatch.setattr(
+        "omnigent.server.routes.agent_quota.time", SimpleNamespace(time=lambda: NOW)
+    )
     app = _build_app(tmp_path, monkeypatch, init_admin_password=_ADMIN_PASSWORD)
     try:
         async with httpx.AsyncClient(

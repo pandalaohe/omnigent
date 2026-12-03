@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 from alembic.script import ScriptDirectory
+from sqlalchemy.dialects.mysql import VARBINARY
 
 from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 from tests.db.test_migration_usage_hours import _alembic_command
@@ -54,13 +55,38 @@ def test_usage_requests_migration_roundtrip(db_uri: str) -> None:
             "owner_id",
             "account_id",
             "at",
+            "source",
+            "request_id",
         ]
-        assert row_indexes["ix_usage_request_rows_at"] == ["at"]
+        assert row_indexes["ix_usage_request_rows_at"] == [
+            "at",
+            "workspace_id",
+            "owner_id",
+            "account_id",
+            "source",
+            "request_id",
+        ]
 
         hour_indexes = {
             row["name"]: row["column_names"]
             for row in inspector.get_indexes("usage_request_hours")
         }
-        assert hour_indexes["ix_usage_request_hours_hour"] == ["hour_utc"]
+        assert hour_indexes["ix_usage_request_hours_hour"] == [
+            "hour_utc",
+            "workspace_id",
+            "owner_id",
+            "account_id",
+        ]
+        for table_name in ("usage_request_rows", "usage_request_hours"):
+            keys = inspector.get_pk_constraint(table_name)["constrained_columns"]
+            for column in inspector.get_columns(table_name):
+                if column["name"] in keys:
+                    assert column["default"] is None
+                if column["name"] == "sections_json":
+                    if engine.dialect.name == "mysql":
+                        assert isinstance(column["type"], VARBINARY)
+                        assert column["type"].length == 16_383
+                    else:
+                        assert isinstance(column["type"], sa.LargeBinary)
     finally:
         _alembic_command(db_uri, migration_engine, "upgrade", "head")

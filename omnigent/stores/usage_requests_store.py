@@ -19,7 +19,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from omnigent.db.account_authority import require_active_account
+from omnigent.db.account_authority import lock_account, require_active_account
 from omnigent.db.db_models import (
     SqlUsageRequestHour,
     SqlUsageRequestRow,
@@ -43,6 +43,21 @@ _RFC3339_RE = re.compile(
 )
 _ROW_KEY_COLS = ("workspace_id", "owner_id", "account_id", "source", "request_id")
 _HOUR_KEY_COLS = ("workspace_id", "owner_id", "account_id", "hour_utc")
+_DELETE_BATCH_SIZE = 100
+# Reserve space in the 16,383-byte column for the storage envelope.
+MAX_HOUR_SECTIONS_JSON_BYTES = 16_000
+
+
+def encode_hour_sections(sections: Mapping[str, UsageRequestSection]) -> str:
+    return json.dumps(
+        {
+            name: {"state": section.state, "reason": section.reason}
+            for name, section in sections.items()
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
 
 
 def parse_at_us(value: str) -> int:
@@ -382,14 +397,7 @@ class UsageRequestsStore:
                     "owner_id": owner,
                     "account_id": account_id,
                     "hour_utc": hour_utc,
-                    "sections_json": json.dumps(
-                        {
-                            name: {"state": sec.state, "reason": sec.reason}
-                            for name, sec in sections.items()
-                        },
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
+                    "sections_json": encode_hour_sections(sections),
                     "updated_at": updated_at,
                 }
                 for (account_id, hour_utc), sections in deduped_hours_map.items()
@@ -597,35 +605,65 @@ class UsageRequestsStore:
         )
 
     @staticmethod
-    def delete_in_session(session: Session, owner: str, account: str | None = None) -> bool:
-        """Delete request rows and hour statuses for one owner (or account); return if deleted."""
-        workspace_id = current_workspace_id()
-        removed = False
-        for table in (SqlUsageRequestHour, SqlUsageRequestRow):
-            query = delete(table).where(
-                table.workspace_id == workspace_id,
-                table.owner_id == owner,
-            )
-            if account is not None:
-                query = query.where(table.account_id == account)
-            result: Any = session.execute(query)
-            if int(result.rowcount or 0) > 0:
-                removed = True
-        return removed
+    def _owner_rows(
+        table: type[SqlUsageRequestRow] | type[SqlUsageRequestHour],
+        key_columns: tuple[str, ...],
+        owner: str,
+        account: str | None,
+    ):
+        columns = tuple(getattr(table, name) for name in key_columns)
+        query = select(*columns).where(
+            table.workspace_id == current_workspace_id(), table.owner_id == owner
+        )
+        if account is not None:
+            query = query.where(table.account_id == account)
+        return columns, query
+
+    @staticmethod
+    def has_owner_data(session: Session, owner: str) -> bool:
+        for table, key_columns in (
+            (SqlUsageRequestRow, _ROW_KEY_COLS),
+            (SqlUsageRequestHour, _HOUR_KEY_COLS),
+        ):
+            _, query = UsageRequestsStore._owner_rows(table, key_columns, owner, None)
+            if session.execute(query.limit(1)).first() is not None:
+                return True
+        return False
+
+    @staticmethod
+    def _delete_batch(session: Session, owner: str, account: str | None) -> int:
+        for table, key_columns in (
+            (SqlUsageRequestRow, _ROW_KEY_COLS),
+            (SqlUsageRequestHour, _HOUR_KEY_COLS),
+        ):
+            columns, query = UsageRequestsStore._owner_rows(table, key_columns, owner, account)
+            keys = list(session.execute(query.order_by(*columns).limit(_DELETE_BATCH_SIZE)))
+            if keys:
+                session.execute(delete(table).where(tuple_(*columns).in_(keys)))
+                return len(keys)
+        return 0
 
     def delete_account(self, owner: str, account: str) -> bool:
-        return run_write_transaction(
-            self.sessions._write_session(),
-            "delete_usage_request_account",
-            lambda session: self.delete_in_session(session, owner, account),
-        )
+        """Remove one usage account's request data in bounded transactions."""
 
-    def delete_owner(self, owner: str) -> bool:
-        return run_write_transaction(
-            self.sessions._write_session(),
-            "delete_usage_request_owner",
-            lambda session: self.delete_in_session(session, owner),
-        )
+        def write(session: Session) -> int:
+            self._lock(session, owner)
+            return self._delete_batch(session, owner, account)
+
+        deleted = False
+        while run_write_transaction(
+            self.sessions._write_session(), "delete_usage_request_account", write
+        ):
+            deleted = True
+        return deleted
+
+    @staticmethod
+    def delete_tombstoned_owner(session: Session, owner: str) -> int:
+        """Delete one batch while the current owner generation is still tombstoned."""
+        account = lock_account(session, owner)
+        if account is None or account.deleted_at is None:
+            return 0
+        return UsageRequestsStore._delete_batch(session, owner, None)
 
     def prune_requests(self, *, cutoff_epoch: int, limit: int = 5000) -> int:
         """Delete one bounded batch of expired request rows and hours across all workspaces."""
@@ -647,7 +685,7 @@ class UsageRequestsStore:
                 session.execute(
                     select(*row_pk)
                     .where(SqlUsageRequestRow.at < cutoff_us)
-                    .order_by(SqlUsageRequestRow.at)
+                    .order_by(SqlUsageRequestRow.at, *row_pk)
                     .limit(limit)
                 )
             )
@@ -667,7 +705,7 @@ class UsageRequestsStore:
                     session.execute(
                         select(*hour_pk)
                         .where(SqlUsageRequestHour.hour_utc < cutoff_hour)
-                        .order_by(SqlUsageRequestHour.hour_utc)
+                        .order_by(SqlUsageRequestHour.hour_utc, *hour_pk[:-1])
                         .limit(limit - removed)
                     )
                 )

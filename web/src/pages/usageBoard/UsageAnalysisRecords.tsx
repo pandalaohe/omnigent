@@ -653,7 +653,14 @@ function HourRequestsPanel({
                   ? "OK"
                   : [row.status, row.http_status, row.error_class].filter(Boolean).join(" · ");
               return (
-                <div key={row.id} className="ua-rec-req-row" role="row" data-request-id={row.id}>
+                <div
+                  key={[row.account ?? "", row.source ?? "", row.id]
+                    .map(encodeURIComponent)
+                    .join(":")}
+                  className="ua-rec-req-row"
+                  role="row"
+                  data-request-id={row.id}
+                >
                   <span role="cell">{formatRequestTime(row.at, tz)}</span>
                   <span role="cell" className="ua-rec-req-target">
                     <UsageName>{`${hostName} · ${agentName} · ${modelName}`}</UsageName>

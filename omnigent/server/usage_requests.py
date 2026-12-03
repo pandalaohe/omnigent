@@ -23,8 +23,10 @@ from omnigent.server.agent_quota import AgentQuotaService
 from omnigent.server.server_config import UsageRequestSource
 from omnigent.stores.usage_hours_store import _activity_cutoff_hour, hours_of
 from omnigent.stores.usage_requests_store import (
+    MAX_HOUR_SECTIONS_JSON_BYTES,
     RequestRowRecord,
     UsageRequestsStore,
+    encode_hour_sections,
     parse_at_us,
 )
 from omnigent.usage.contract import (
@@ -205,7 +207,10 @@ def _validate_nonneg_number(value: Any) -> tuple[bool, float | None]:
         return True, None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False, None
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        return False, None
     if not math.isfinite(out) or out < 0:
         return False, None
     return True, out
@@ -229,7 +234,7 @@ def _validate_cost_usd(value: Any) -> tuple[bool, str | None]:
         return False, None
     if not amount.is_finite() or amount < 0:
         return False, None
-    return True, value
+    return True, "0" if amount.is_zero() else value
 
 
 def _validate_tokens(value: Any) -> tuple[bool, dict[str, int | None]]:
@@ -243,7 +248,7 @@ def _validate_tokens(value: Any) -> tuple[bool, dict[str, int | None]]:
         raw_item = value.get(name)
         if raw_item is None:
             parsed[name] = None
-        elif type(raw_item) is int and raw_item >= 0:
+        elif type(raw_item) is int and 0 <= raw_item <= 2**63 - 1:
             parsed[name] = raw_item
         else:
             return False, empty
@@ -266,7 +271,7 @@ def _validate_row(
         return None, "invalid_at"
     try:
         at_us = parse_at_us(raw_at)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None, "invalid_at"
 
     max_future_us = int((now + 300.0) * 1_000_000)
@@ -312,7 +317,7 @@ def _validate_row(
         return None, "invalid_field:tps"
 
     raw_http = raw.get("http_status")
-    if raw_http is not None and not (type(raw_http) is int and raw_http >= 0):
+    if raw_http is not None and not (type(raw_http) is int and 0 <= raw_http <= 2**31 - 1):
         return None, "invalid_field:http_status"
 
     raw_fallback = raw.get("fallback")
@@ -350,7 +355,7 @@ def _validate_row(
 
 
 def _parse_hour_statuses(
-    raw_hours: Any, *, now: float, max_rows: int
+    raw_hours: Any, *, now: float, min_hour: int, max_rows: int
 ) -> list[tuple[str, int, dict[str, UsageRequestSection]]]:
     if raw_hours is None:
         return []
@@ -377,6 +382,8 @@ def _parse_hour_statuses(
             or len(raw_sections) > 32
         ):
             raise UsageRequestsError(422, "Invalid hour status entry")
+        if hour < min_hour:
+            continue
         sections: dict[str, UsageRequestSection] = {}
         for name, item in raw_sections.items():
             clean_name = _printable_str(name, min_len=1, max_len=64)
@@ -387,6 +394,8 @@ def _parse_hour_statuses(
             if state is None or not reason_ok:
                 raise UsageRequestsError(422, "Invalid hour status section")
             sections[clean_name] = UsageRequestSection(state=state, reason=reason)
+        if len(encode_hour_sections(sections).encode("utf-8")) > MAX_HOUR_SECTIONS_JSON_BYTES:
+            raise UsageRequestsError(422, "Hour status sections exceed size limit")
         parsed.append((account, hour, sections))
     return parsed
 
@@ -412,12 +421,18 @@ def ingest_usage_requests(
         if not isinstance(item, Mapping):
             raise UsageRequestsError(422, "Each row entry must be a JSON object")
 
-    hours = _parse_hour_statuses(payload.get("hours"), now=now, max_rows=max_rows)
+    min_hour = hours_of(int(now)) - retention_days * 86400
+    hours = _parse_hour_statuses(
+        payload.get("hours"), now=now, min_hour=min_hour, max_rows=max_rows
+    )
     valid_rows: list[RequestRowRecord] = []
     rejected: list[UsageRequestRejectedItem] = []
+    expired_rows = 0
     for index, raw_row in enumerate(raw_rows):
         record, err_code = _validate_row(raw_row, now=now, retention_days=retention_days)
-        if err_code is not None or record is None:
+        if err_code == "expired_at":
+            expired_rows += 1
+        elif err_code is not None or record is None:
             rejected.append(UsageRequestRejectedItem(index=index, code=err_code or "invalid"))
         else:
             valid_rows.append(record)
@@ -426,7 +441,7 @@ def ingest_usage_requests(
     return UsageRequestIngestResult(
         accepted=counts["accepted"],
         updated=counts["updated"],
-        unchanged=counts["unchanged"],
+        unchanged=counts["unchanged"] + expired_rows,
         hours=counts["hours"],
         rejected=rejected,
     )
@@ -669,27 +684,6 @@ async def fetch_usage_requests(
         )
 
         async def _read_local() -> UsageRequestsView:
-            if filters.hour < retained_from:
-                if filters.cursor is not None:
-                    await asyncio.to_thread(
-                        requests_store.read_page,
-                        owner,
-                        hour=filters.hour,
-                        accounts=local_accounts,
-                        tz=filters.tz,
-                        hosts=filters.host,
-                        agents=filters.agent,
-                        models=filters.model,
-                        cursor=filters.cursor,
-                        limit=filters.limit,
-                    )
-                return UsageRequestsView(
-                    hour=filters.hour,
-                    tz=filters.tz,
-                    state="expired",
-                    rows=[],
-                    retained_from=retained_from,
-                )
             return await asyncio.to_thread(
                 requests_store.read_page,
                 owner,
@@ -701,6 +695,17 @@ async def fetch_usage_requests(
                 models=filters.model,
                 cursor=filters.cursor,
                 limit=filters.limit,
+            )
+
+        if filters.hour < retained_from:
+            if filters.cursor is not None:
+                await _read_local()
+            return UsageRequestsView(
+                hour=filters.hour,
+                tz=filters.tz,
+                state="expired",
+                rows=[],
+                retained_from=retained_from,
             )
 
         has_local = await asyncio.to_thread(

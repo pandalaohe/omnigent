@@ -3760,15 +3760,25 @@ class SqlUsageRequestRow(OmnigentBase):
             "owner_id",
             "account_id",
             "at",
+            "source",
+            "request_id",
         ),
-        Index("ix_usage_request_rows_at", "at"),
+        Index(
+            "ix_usage_request_rows_at",
+            "at",
+            "workspace_id",
+            "owner_id",
+            "account_id",
+            "source",
+            "request_id",
+        ),
     )
 
-    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, default=0)
-    owner_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
-    account_id: Mapped[str] = mapped_column(_usage_evidence_key(32), primary_key=True, default="")
-    source: Mapped[str] = mapped_column(_usage_evidence_key(64), primary_key=True, default="")
-    request_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    owner_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True)
+    account_id: Mapped[str] = mapped_column(_usage_evidence_key(32), primary_key=True)
+    source: Mapped[str] = mapped_column(_usage_evidence_key(64), primary_key=True)
+    request_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True)
     at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     host: Mapped[str | None] = mapped_column(String(256), nullable=True)
     agent: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -3795,13 +3805,15 @@ class SqlUsageRequestHour(OmnigentBase):
     """Per-account per-hour section status pushed alongside request rows."""
 
     __tablename__ = "usage_request_hours"
-    __table_args__ = (Index("ix_usage_request_hours_hour", "hour_utc"),)
+    __table_args__ = (
+        Index("ix_usage_request_hours_hour", "hour_utc", "workspace_id", "owner_id", "account_id"),
+    )
 
-    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, default=0)
-    owner_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
-    account_id: Mapped[str] = mapped_column(_usage_evidence_key(32), primary_key=True, default="")
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    owner_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True)
+    account_id: Mapped[str] = mapped_column(_usage_evidence_key(32), primary_key=True)
     hour_utc: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    sections_json: Mapped[str] = mapped_column(Text, nullable=False)
+    sections_json: Mapped[str] = mapped_column(EnvelopedText(16_383), nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
