@@ -1359,7 +1359,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
     runtime_init: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Scenario #10: create, live PATCH, raw `--model`, AG slug, and failure marking."""
+    """Create and live PATCH share model maps and keep raw launch flags intact."""
     import uuid
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -1390,10 +1390,11 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
     hosts = HostStore(db_uri)
     hosts.upsert_on_connect(host_id, "example-host", RESERVED_USER_LOCAL)
     catalogs = HostModelCatalogCacheStore(db_uri)
+    target_model = "gpt-6.2-sol"
     catalogs.upsert(
         host_id,
         "codex-native",
-        [{"id": "gpt-6.2-sol"}, {"id": "gpt-5.4-mini"}],
+        [{"id": target_model}, {"id": "gpt-5.4-mini"}],
         1,
     )
     local_app = create_app(
@@ -1435,7 +1436,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
                 "codex-native": {
                     "model": {
                         "map": {
-                            "claude-opus": "gpt-6.2-sol",
+                            "claude-opus": target_model,
                             "claude-haiku": "gpt-5.4-mini",
                             "broken-alias": "nonexistent-model",
                         }
@@ -1494,7 +1495,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         assert create_resp.status_code == 201, create_resp.text
         created = create_resp.json()
         sid = created["id"]
-        assert created["model_override"] == "gpt-6.2-sol"
+        assert created["model_override"] == target_model
         assert created["requested"] == "claude-opus"
 
         store = get_conversation_store()
@@ -1504,7 +1505,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         notes = notes_from_labels(conv.labels)
         assert any(
             n.get("saved") == "claude-opus"
-            and n.get("model") == "gpt-6.2-sol"
+            and n.get("model") == target_model
             and n.get("outcome") == "mapped"
             for n in notes
         )
@@ -1513,8 +1514,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         assert ag_create.json()["requested"] == "claude-opus-4-6-thinking"
         assert notes_from_labels(ag_create.json()["labels"]) == []
 
-        # Bind fake runner so we verify live PATCH keeps base behavior (does not remap
-        # or record model:* failures in agent_controls).
+        # Bind a fake runner to observe the effective model used by live PATCH.
         forwarded: list[dict[str, Any]] = []
 
         async def capture_forward(
@@ -1525,11 +1525,6 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         ) -> _RunnerForwardResult:
             del session_id, runner_router, kwargs
             forwarded.append(payload)
-            if payload.get("model") == "broken-alias":
-                return _RunnerForwardResult(
-                    status_code=400,
-                    body=json.dumps({"detail": "unsupported model", "error": "unsupported_model"}),
-                )
             applied = bool(payload.get("model"))
             return _RunnerForwardResult(
                 status_code=200,
@@ -1555,31 +1550,37 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         assert reset_patch.status_code == 200
         forwarded.clear()
 
-        unmapped_patch = await local_client.patch(
+        mapped_patch = await local_client.patch(
             f"/v1/sessions/{sid}", json={"model_override": "claude-opus"}
         )
-        assert unmapped_patch.status_code == 200, unmapped_patch.text
-        patch_body = unmapped_patch.json()
-        assert patch_body["model_override"] == "claude-opus"
+        assert mapped_patch.status_code == 200, mapped_patch.text
+        patch_body = mapped_patch.json()
+        assert patch_body["model_override"] == target_model
         assert patch_body["requested"] == "claude-opus"
         assert any(
-            item.get("type") == "model_change" and item.get("model") == "claude-opus"
+            item.get("type") == "model_change" and item.get("model") == target_model
             for item in forwarded
         )
 
         after_patch = store.get_conversation(sid)
         assert after_patch is not None
-        assert after_patch.model_override == "claude-opus"
-        assert not any(
-            note.get("setting") == "patch" for note in notes_from_labels(after_patch.labels)
+        assert after_patch.model_override == target_model
+        assert any(
+            note["setting"] == "patch"
+            and note["saved"] == "claude-opus"
+            and note["model"] == target_model
+            for note in notes_from_labels(after_patch.labels)
         )
 
-        # Failed runner PATCH does NOT map or write model:* failure entries into agent_controls.
-        await local_client.patch(f"/v1/sessions/{sid}", json={"model_override": "broken-alias"})
-        assert any(
-            item.get("type") == "model_change" and item.get("model") == "broken-alias"
-            for item in forwarded
+        # A missing target is refused before the runner can attempt the switch.
+        forwarded.clear()
+        refused = await local_client.patch(
+            f"/v1/sessions/{sid}", json={"model_override": "broken-alias"}
         )
+        assert refused.status_code == 400, refused.text
+        assert "broken-alias → nonexistent-model" in refused.text
+        assert forwarded == []
+        assert store.get_conversation(sid).model_override == target_model
         controls_after_fail, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
         assert controls_after_fail is not None
         assert (
@@ -1590,7 +1591,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
             "codex-native", {}
         )
 
-        # ACP live PATCH forwards raw selection and never writes model:* failures.
+        # Hostless ACP also needs a catalog before a mapped target can be used.
         acp_aid = uuid.uuid4().hex
         acp_bundle = build_agent_bundle(
             name="acp-map-test",
@@ -1615,26 +1616,14 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         acp_sid = acp_create.json()["id"]
         store.set_runner_id(acp_sid, "runner_acp_map_test")
 
-        async def _acp_reject_forward(
-            session_id: str,
-            runner_router: Any,
-            payload: dict[str, Any],
-            **kwargs: Any,
-        ) -> _RunnerForwardResult:
-            del session_id, runner_router, kwargs
-            assert payload.get("model") == "broken-acp"
-            return _RunnerForwardResult(
-                status_code=400,
-                body=json.dumps({"detail": "ACP rejected model"}),
-            )
-
-        monkeypatch.setattr(
-            sessions_facade, "_forward_session_change_to_runner", _acp_reject_forward
-        )
+        acp_forward = AsyncMock()
+        monkeypatch.setattr(sessions_facade, "_forward_session_change_to_runner", acp_forward)
         acp_refused = await local_client.patch(
             f"/v1/sessions/{acp_sid}", json={"model_override": "broken-acp"}
         )
         assert acp_refused.status_code == 400, acp_refused.text
+        assert "broken-acp → bad-acp-target" in acp_refused.text
+        acp_forward.assert_not_awaited()
         acp_controls_after_fail, _ = prefs.read_agent_controls(RESERVED_USER_LOCAL)
         assert acp_controls_after_fail is not None
         assert "model:broken-acp" not in acp_controls_after_fail.get("failures", {}).get(
