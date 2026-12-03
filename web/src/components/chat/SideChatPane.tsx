@@ -143,11 +143,6 @@ import {
   type MentionState,
   type TaggedMentions,
 } from "@/lib/composerMentions";
-import {
-  claimViewingDismissal,
-  clearViewingTargetDismissal,
-  dismissViewingTargetForMessage,
-} from "@/lib/activeViewingTarget";
 import { restoreRecordDraft } from "@/lib/composerTokens";
 import { clearLocalReviewContexts } from "@/lib/localReviewContext";
 import { useSessionViewingTarget } from "@/hooks/useSessionViewingTarget";
@@ -920,9 +915,6 @@ function SideChatComposer({
       !!(current.text.trim() || current.files.length || current.quotes?.length),
     );
     if (!failed) return;
-    if (failed.viewingDismissed) {
-      dismissViewingTargetForMessage(childId);
-    }
     if (failed.replaceComposer) {
       const recalled = gridCell ? recallDraftRecord(failed, { recallFileMentions: true }) : null;
       const restored = recalled
@@ -1007,7 +999,6 @@ function SideChatComposer({
         )
       ) {
         clearComposer(composerKey);
-        if (restored.viewingDismissed) clearViewingTargetDismissal(childId);
       }
       return;
     }
@@ -1031,7 +1022,6 @@ function SideChatComposer({
       )
     ) {
       clearComposer(composerKey);
-      if (restored.viewingDismissed) clearViewingTargetDismissal(childId);
     }
   }, [fullSession, childId, composerKey, restoredSendDraft, clearComposer, gridCell]);
   const setText = useCallback(
@@ -1490,7 +1480,7 @@ function SideChatComposer({
     ) {
       return;
     }
-    const viewingDismissed = gridCell ? claimViewingDismissal(childId) : false;
+    const viewingDismissed = viewingEligible ? !viewing.included : undefined;
     if (willQueue) {
       clearComposer(composerKey);
       if (gridCell) {
@@ -1498,11 +1488,11 @@ function SideChatComposer({
       }
       onSend();
       const queueMeta =
-        gridCell || tagsSessions || viewingDismissed
+        gridCell || tagsSessions
           ? {
               ...(gridCell ? { viewingEligible } : {}),
               ...(tagsSessions ? { viewingTagsSessions: true } : {}),
-              ...(viewingDismissed ? { viewingDismissed: true } : {}),
+              ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
             }
           : undefined;
       enqueueMessage(base.text, base.sendFiles, base.parts, base.replyDraft, childId, queueMeta);
@@ -1510,7 +1500,7 @@ function SideChatComposer({
     }
     const { outgoing: immediate, viewingBaseDraft } =
       viewingEligible && !viewingDismissed
-        ? applyViewingMarkerToOutgoing(base, viewing.activeTarget, { tagsSessions })
+        ? applyViewingMarkerToOutgoing(base, viewing.target, { tagsSessions })
         : { outgoing: base, viewingBaseDraft: undefined };
     clearComposer(composerKey);
     if (gridCell) {
@@ -1528,7 +1518,7 @@ function SideChatComposer({
       ...(viewingBaseDraft ? { viewingBaseDraft } : {}),
       ...(includeViewingMeta ? { viewingEligible } : {}),
       ...(includeViewingMeta && tagsSessions ? { viewingTagsSessions: true } : {}),
-      ...(viewingDismissed ? { viewingDismissed: true } : {}),
+      ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
     }).finally(refreshLabels);
   };
 
@@ -1604,11 +1594,12 @@ function SideChatComposer({
           {commandNotice}
         </ComposerFeedbackRow>
       )}
-      {/* Active Files place chip for grid sessions — dismissed for one message via ✕. */}
+      {/* Active Files place chip for grid sessions. */}
       {gridCell && !pending && (
         <ComposerViewingChip
-          target={viewing.activeTarget}
-          onDismiss={viewing.dismissForNextMessage}
+          target={viewing.target}
+          included={viewing.included}
+          onToggle={viewing.toggleIncluded}
         />
       )}
       {/* Its design tool requests still on their way (none yet for a chat not started). */}
@@ -1629,9 +1620,6 @@ function SideChatComposer({
                   files: target.files ?? [],
                 }));
                 setSessionMentions(childId, recalledMentionsOrUndefined(recalled.mentions));
-                if (target.viewingDismissed) {
-                  dismissViewingTargetForMessage(childId);
-                }
               } else {
                 const restored = restoreRecordDraft(target);
                 updateComposer(composerKey, () => ({ ...restored, files: target.files ?? [] }));

@@ -10,7 +10,7 @@ export interface UnsentSend {
   /** Wire-sent payload when a `[Viewing: ...]` suffix was appended at send time. */
   sentText?: string;
   sentReplyDraft?: StoredReplyDraft;
-  /** True when the draft's one-shot composer `✕` dismissal was active at send time. */
+  /** Whether the submitted draft excludes its viewing marker. */
   viewingDismissed?: boolean;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
@@ -59,7 +59,7 @@ function parseViewingFields(
   return {
     ...(parsedSent ? { sentText: parsedSent.text } : {}),
     ...(parsedSent?.replyDraft ? { sentReplyDraft: parsedSent.replyDraft } : {}),
-    ...(viewingDismissed === true ? { viewingDismissed: true } : {}),
+    ...(typeof viewingDismissed === "boolean" ? { viewingDismissed } : {}),
   };
 }
 

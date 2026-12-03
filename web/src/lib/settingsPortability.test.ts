@@ -55,8 +55,8 @@ import {
 } from "./workspaceTabPreferences";
 import {
   FILE_BROWSER_STORAGE_KEY,
-  useSendViewingMarker,
-  writeSendViewingMarker,
+  useViewingMarkerMode,
+  writeViewingMarkerMode,
 } from "./fileBrowserPreferences";
 
 beforeEach(() => {
@@ -339,20 +339,20 @@ it("carries hidden session-row quick actions through export and import to a moun
 });
 
 it("carries file_browser viewing marker preference through export and import", () => {
-  writeSendViewingMarker(false);
+  writeViewingMarkerMode("hidden");
   const exported = collectSettings()!;
   expect(exported.settings[FILE_BROWSER_STORAGE_KEY]).toBe(
-    JSON.stringify({ sendViewingMarker: false }),
+    JSON.stringify({ sendViewingMarker: "hidden" }),
   );
-  const { result } = renderHook(() => useSendViewingMarker());
-  expect(result.current).toBe(false);
+  const { result } = renderHook(() => useViewingMarkerMode());
+  expect(result.current).toBe("hidden");
 
   act(() => {
     applyImportedSettings({ version: 1, settings: {} });
   });
-  expect(result.current).toBe(true);
+  expect(result.current).toBe("unchecked");
   act(() => {
     applyImportedSettings(exported);
   });
-  expect(result.current).toBe(false);
+  expect(result.current).toBe("hidden");
 });

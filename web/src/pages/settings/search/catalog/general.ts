@@ -23,9 +23,9 @@ export const ALWAYS_STEER_ENTRY = settingsEntry({
 export const SEND_VIEWING_MARKER_ENTRY = settingsEntry({
   id: "send-viewing-marker",
   section: "general",
-  label: "Send active file with messages",
+  label: "Viewing chip",
   description:
-    "Include [Viewing: <path>] for the file open in the Files tab when sending a message. Click ✕ on the composer chip to skip it for one message.",
+    "Choose how the Viewing chip starts in each session. When checked, it includes the open file’s path with messages.",
   keywords: ["composer", "file", "files", "viewing", "marker", "path", "context"],
 });
 

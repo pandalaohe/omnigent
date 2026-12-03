@@ -79,9 +79,8 @@ import type { Session } from "@/lib/types";
 import { reconcileEffortOnModelChange } from "@/lib/modelEffortOptions";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import {
-  claimViewingDismissal,
   clearClassicViewingTarget,
-  dismissViewingTargetForMessage,
+  setViewingIncluded,
   publishActiveViewingTarget,
   publishClassicViewingTarget,
   readEffectiveViewingTarget,
@@ -95,7 +94,7 @@ import {
   isViewingMarkerEligiblePayload,
   prepareViewingDelivery,
 } from "@/lib/outgoingComposerMessage";
-import { writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
+import { writeViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { continuePlanMessage, stopPlanMessage } from "@/lib/workflow";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import {
@@ -31677,13 +31676,14 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
   });
 });
 
-describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
+describe("chatStore — viewing marker queuing and inclusion", () => {
   afterEach(() => {
     resetActiveViewingTargetsForTests();
     localStorage.clear();
   });
 
   it("defers viewing markers for queued messages until delivery from live foreground or background state", async () => {
+    writeViewingMarkerMode("checked");
     const convId = "conv_view_queue";
     const bgId = "conv_view_bg";
     const posted: { id: string; text: string }[] = [];
@@ -31739,13 +31739,13 @@ describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
 
     // 2. Setting turns off before delivery -> no marker.
     publishActiveViewingTarget(convId, { kind: "workspace", path: "src/open.ts" });
-    writeSendViewingMarker(false);
+    writeViewingMarkerMode("hidden");
     useChatStore.setState({ status: "idle", sessionStatus: "idle" });
     useChatStore.getState().maybeFlushQueuedHead();
     await vi.waitFor(() => expect(posted).toHaveLength(2));
 
     // 3. Setting on + file switches before delivery -> new file path.
-    writeSendViewingMarker(true);
+    writeViewingMarkerMode("checked");
     publishActiveViewingTarget(convId, { kind: "workspace", path: "src/switched.ts" });
     useChatStore.setState({ status: "idle", sessionStatus: "idle" });
     useChatStore.getState().maybeFlushQueuedHead();
@@ -31785,7 +31785,7 @@ describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
     });
   });
 
-  it("reserves ✕ dismissal per draft/retry even across file switches and restores dismissal on failed sends", async () => {
+  it("keeps the unchecked session state on failed, denied, and successful sends", async () => {
     const convId = "conv_dismiss_lifecycle";
     bindConversationForTest(convId, {
       status: "idle",
@@ -31795,16 +31795,12 @@ describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
     const fileA = { kind: "workspace", path: "src/a.ts" } as const;
     const fileB = { kind: "workspace", path: "src/b.ts" } as const;
     publishActiveViewingTarget(convId, fileA);
-    dismissViewingTargetForMessage(convId);
+    setViewingIncluded(convId, false);
     expect(readEffectiveViewingTarget(convId)).toBeNull();
 
-    // Switching files while composing keeps ✕ suppressed.
+    // Switching files keeps the session unchecked.
     publishActiveViewingTarget(convId, fileB);
     expect(readEffectiveViewingTarget(convId)).toBeNull();
-    const firstDismissed = claimViewingDismissal(convId);
-    expect(firstDismissed).toBe(true);
-    // Next draft immediately re-arms while first attempt retains `viewingDismissed: true`.
-    expect(readEffectiveViewingTarget(convId)).toEqual(fileB);
 
     // POST error attaches `viewingDismissed: true` to failedSendDraft.
     let mode: "fail" | "deny" | "ok" = "fail";
@@ -31827,42 +31823,36 @@ describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
     });
     const failedOk = await useChatStore.getState().send("first attempt", "agent_xyz", undefined, {
       viewingEligible: true,
-      viewingDismissed: firstDismissed,
+      viewingDismissed: true,
     });
     expect(failedOk).toBe(false);
     expect(useChatStore.getState().failedSendDraft?.viewingDismissed).toBe(true);
 
-    // Restoring failedSendDraft re-arms ✕ in composer; switching file again still suppresses.
-    const restored = takeFailedSendDraft(convId, false);
-    if (restored?.viewingDismissed) dismissViewingTargetForMessage(convId);
+    expect(takeFailedSendDraft(convId, false)?.viewingDismissed).toBe(true);
     expect(readEffectiveViewingTarget(convId)).toBeNull();
 
     // Policy denial returns false without marking delivered or losing composer dismissal.
     mode = "deny";
-    const secondDismissed = claimViewingDismissal(convId);
-    expect(secondDismissed).toBe(true);
     const deniedOk = await useChatStore.getState().send("denied attempt", "agent_xyz", undefined, {
       viewingEligible: true,
-      viewingDismissed: secondDismissed,
+      viewingDismissed: true,
     });
     expect(deniedOk).toBe(false);
-    dismissViewingTargetForMessage(convId);
     expect(readEffectiveViewingTarget(convId)).toBeNull();
 
     // Accepted retry succeeds without marker while the chip stays available for the next message.
     mode = "ok";
-    const thirdDismissed = claimViewingDismissal(convId);
-    expect(thirdDismissed).toBe(true);
     const retryOk = await useChatStore.getState().send("retry attempt", "agent_xyz", undefined, {
       viewingEligible: true,
-      viewingDismissed: thirdDismissed,
+      viewingDismissed: true,
     });
     expect(retryOk).toBe(true);
-    expect(readEffectiveViewingTarget(convId)).toEqual(fileB);
+    expect(readEffectiveViewingTarget(convId)).toBeNull();
     expect(postedTexts).toEqual(["first attempt", "denied attempt", "retry attempt"]);
   });
 
-  it("verifies POST bodies across bare !, /side @file, ✕ switch/concurrency, attachment retry, mixed inline+tray, offline host reconnect, and navigation drain", async () => {
+  it("verifies POST bodies across bare !, /side @file, toggle and concurrent submissions, attachment retry, mixed inline+tray, offline host reconnect, and navigation drain", async () => {
+    writeViewingMarkerMode("checked");
     const convId = "conv_viewing_post_matrix";
     const posted: { id: string; content: Record<string, unknown>[] }[] = [];
     let failUploadOnce = false;
@@ -31948,54 +31938,50 @@ describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
       viewingEligible: false,
     });
 
-    // 3. ✕ dismissed on file A -> switch to file B + two submits before first POST settles.
-    dismissViewingTargetForMessage(convId);
+    // 3. Uncheck on file A, switch to file B, and submit twice before the first POST settles.
+    setViewingIncluded(convId, false);
     publishActiveViewingTarget(convId, { kind: "workspace", path: "src/b.ts" });
 
     let releaseFirstPost!: () => void;
     holdNextPostResolvers.push((release) => {
       releaseFirstPost = release;
     });
-    const dismissed1 = claimViewingDismissal(convId);
     const d1 = prepareViewingDelivery({ text: "first while dismissed" }, convId, {
       viewingEligible: true,
-      suppressed: dismissed1,
-      ignoreComposerDismissal: true,
+      suppressed: true,
     });
     const firstSend = useChatStore.getState().send(d1.text, "agent_xyz", undefined, {
       viewingEligible: true,
-      viewingDismissed: dismissed1,
+      viewingDismissed: true,
     });
 
-    // Second submit before first POST settles sees chip restored and gets file B.
-    const dismissed2 = claimViewingDismissal(convId);
-    expect(dismissed2).toBe(false);
+    // Check for the second submit while the first POST is pending.
+    setViewingIncluded(convId, true);
     const d2 = prepareViewingDelivery({ text: "second before settle" }, convId, {
       viewingEligible: true,
-      suppressed: dismissed2,
-      ignoreComposerDismissal: true,
+      suppressed: false,
     });
     const secondSend = useChatStore.getState().send(d2.text, "agent_xyz", undefined, {
       viewingEligible: true,
-      viewingDismissed: dismissed2,
+      viewingDismissed: false,
     });
 
     await vi.waitFor(() => expect(releaseFirstPost).toBeDefined());
     releaseFirstPost();
     await Promise.all([firstSend, secondSend]);
 
-    // Queued row with ✕ suppresses switched file B when draining, while following row gets file B.
-    dismissViewingTargetForMessage(convId);
+    // Queued rows retain their submitted choices and use the live path at delivery.
     publishActiveViewingTarget(convId, { kind: "workspace", path: "src/c.ts" });
-    const qDismissed = claimViewingDismissal(convId);
     useChatStore.setState({ status: "streaming", sessionStatus: "running" });
     useChatStore.getState().enqueueMessage("queued suppressed", undefined, undefined, undefined, {
       viewingEligible: true,
-      viewingDismissed: qDismissed,
+      viewingDismissed: true,
     });
     useChatStore.getState().enqueueMessage("queued marked", undefined, undefined, undefined, {
       viewingEligible: true,
+      viewingDismissed: false,
     });
+    setViewingIncluded(convId, false);
     useChatStore.setState({ status: "idle", sessionStatus: "idle" });
     useChatStore.getState().maybeFlushQueuedHead();
     await vi.waitFor(() => expect(posted).toHaveLength(5));
@@ -32028,11 +32014,11 @@ describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
     expect(failedCard).toMatchObject({
       failedAttachmentSend: { text: "describe shot", viewingEligible: true },
     });
-    writeSendViewingMarker(false);
+    writeViewingMarkerMode("hidden");
     await retryFailedAttachmentSend(convId, failedCard!.ctx.itemId);
 
     // 6. Mixed inline + tray attachment + `@session` hint places `[Viewing: ...]` once before hint and keeps tray file last.
-    writeSendViewingMarker(true);
+    writeViewingMarkerMode("checked");
     const inlineImg = new File(["inline"], "inline.png", { type: "image/png" });
     const trayImg = new File(["tray"], "tray.png", { type: "image/png" });
     assignLabels([inlineImg, trayImg], []);
@@ -32061,7 +32047,7 @@ describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
       });
 
     // 7. Offline host base 5-arg queue shape (no composerParts, switch OFF) keeps legacy [file, text] order.
-    writeSendViewingMarker(false);
+    writeViewingMarkerMode("hidden");
     useChatStore.setState({ status: "idle", sessionStatus: "idle" });
     const reconnectQuote = {
       version: 1 as const,
@@ -32080,7 +32066,7 @@ describe("chatStore — viewing marker queuing and one-shot dismissal", () => {
     await vi.waitFor(() => expect(posted).toHaveLength(9));
 
     // 4. Background drain after classic navigation never falls back to cached stale tabs target.
-    writeSendViewingMarker(true);
+    writeViewingMarkerMode("checked");
     const bgId = "conv_bg_nav";
     seedConversationsCache([conv(convId, "running"), conv(bgId, "idle")]);
     publishActiveViewingTarget(bgId, { kind: "workspace", path: "src/stale-tabs.ts" });

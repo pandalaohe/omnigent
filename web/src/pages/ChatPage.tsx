@@ -2,12 +2,7 @@ import {
   listCallingDefaultCatalogs,
   type CallingDefaultsCatalogRow,
 } from "@/lib/callingDefaultsApi";
-import {
-  claimViewingDismissal,
-  clearViewingTargetDismissal,
-  dismissViewingTargetForMessage,
-  readEffectiveViewingTarget,
-} from "@/lib/activeViewingTarget";
+import { readEffectiveViewingTarget } from "@/lib/activeViewingTarget";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import {
   applyViewingMarkerToOutgoing,
@@ -749,7 +744,6 @@ export function ChatPage() {
       viewingEligible,
       viewingTagsSessions,
       suppressed: viewingDismissed,
-      ignoreComposerDismissal: true,
     });
     void useChatStore.getState().send(delivery.text, agentId, files, {
       ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
@@ -757,7 +751,7 @@ export function ChatPage() {
       ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
       ...(viewingEligible !== undefined ? { viewingEligible } : {}),
       ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-      ...(viewingDismissed ? { viewingDismissed: true } : {}),
+      ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
     });
   }, [pendingResumePrompt, runnerOnline, agentId, urlConvId]);
 
@@ -1111,7 +1105,9 @@ export function ChatPage() {
         ? {
             viewingEligible: submission.viewingEligible,
             ...(submission.tagsSessions ? { viewingTagsSessions: true } : {}),
-            ...(submission.viewingDismissed ? { viewingDismissed: true } : {}),
+            ...(submission.viewingDismissed !== undefined
+              ? { viewingDismissed: submission.viewingDismissed }
+              : {}),
           }
         : undefined;
       // An unbound coding clone (fork-source label) needs a directory before
@@ -1184,7 +1180,6 @@ export function ChatPage() {
         if (submission.viewingEligible) {
           const liveTarget = readEffectiveViewingTarget(chat.conversationId, {
             suppressed: submission.viewingDismissed,
-            ignoreComposerDismissal: true,
           });
           const applied = applyViewingMarkerToOutgoing(submission.base, liveTarget, {
             tagsSessions: submission.tagsSessions,
@@ -4299,9 +4294,6 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
     restoreTaggedMentionsRef.current({ files: [], sessions: recalled.sessions });
     dirtyRef.current = true;
-    if (failed.viewingDismissed) {
-      dismissViewingTargetForMessage(failed.conversationId);
-    }
     if (failed.replaceComposer) {
       attachmentsRef.current.restoreFiles(failed.files);
       clearError();
@@ -4353,9 +4345,6 @@ function ComposerImpl(
     restoreTaggedMentionsRef.current(undefined);
     attachmentsRef.current.replaceFiles([]);
     dirtyRef.current = false;
-    if (restoredSendDraft.viewingDismissed) {
-      clearViewingTargetDismissal(restoredSendDraft.conversationId);
-    }
     if (conversationId) setSessionDraft(conversationId, { text: "", files: [] });
   }, [restoredSendDraft, conversationId, settledConversationId, replaceText, draft]);
 
@@ -5259,10 +5248,10 @@ function ComposerImpl(
         opensSideChat,
         holdsInitialDraft(chat),
       );
-    const viewingDismissed = conversationId ? claimViewingDismissal(conversationId) : false;
+    const viewingDismissed = viewingEligible ? !viewing.included : undefined;
     const immediate =
-      !deferViewingMarker && viewingEligible && !viewingDismissed && viewing.activeTarget
-        ? applyViewingMarkerToOutgoing(base, viewing.activeTarget, { tagsSessions }).outgoing
+      !deferViewingMarker && viewingEligible && !viewingDismissed && viewing.target
+        ? applyViewingMarkerToOutgoing(base, viewing.target, { tagsSessions }).outgoing
         : base;
     beginPendingViewingSubmission({
       base,
@@ -5539,9 +5528,6 @@ function ComposerImpl(
             restoreFiles(target.files ?? []);
             dequeueMessage(target.queueId);
             applyRecall(ta, target, target.composerParts ?? [], target.files ?? []);
-            if (conversationId && target.viewingDismissed) {
-              dismissViewingTargetForMessage(conversationId);
-            }
             return;
           }
         }
@@ -5631,11 +5617,12 @@ function ComposerImpl(
             the header clearance down into a blank band, and here the overlays
             anchored to this form (background-task pill) float above it. */}
         <RunnerLogRunawayBanner labels={runnerLogLabels} fallbackLabels={runnerLogFallbackLabels} />
-        {/* Active Files place chip — dismissed for one message via ✕. */}
+        {/* Active Files place chip. */}
         {!isReadOnly && (
           <ComposerViewingChip
-            target={viewing.activeTarget}
-            onDismiss={viewing.dismissForNextMessage}
+            target={viewing.target}
+            included={viewing.included}
+            onToggle={viewing.toggleIncluded}
           />
         )}
         {/* Design tool requests still on their way to this session. */}
@@ -5657,9 +5644,6 @@ function ComposerImpl(
             if (!target) return;
             dequeueMessage(queueId);
             loadIntoComposer(target.files ?? [], { source: target });
-            if (conversationId && target.viewingDismissed) {
-              dismissViewingTargetForMessage(conversationId);
-            }
           }}
           onSteer={(queueId) => steerMessage(queueId)}
           onReorder={reorderQueuedMessage}

@@ -3,7 +3,7 @@ import { type ReactNode, useMemo } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { resetActiveViewingTargetsForTests } from "@/lib/activeViewingTarget";
-import { writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
+import { writeViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FileViewerContext } from "@/shell/FileViewerContext";
@@ -48,7 +48,7 @@ describe("useSessionViewingTarget", () => {
     resetActiveViewingTargetsForTests();
   });
 
-  it("tracks active Files place switches, closing, one-message dismiss, and setting off", async () => {
+  it("tracks active Files place switches, closing, session inclusion, and the hidden setting", async () => {
     const info = {
       ...FALLBACK_SERVER_INFO,
       features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
@@ -58,61 +58,59 @@ describe("useSessionViewingTarget", () => {
     const { result } = renderHook(() => useSessionViewingTarget("conv_1"), {
       wrapper: wrapWithTabs(info),
     });
-    expect(result.current.activeTarget).toBeNull();
+    expect(result.current.target).toBeNull();
 
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/first.ts" } }, { opener: "user" });
     });
-    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/first.ts" });
+    expect(result.current.target).toEqual({ kind: "workspace", path: "src/first.ts" });
 
-    act(() => {
-      result.current.dismissForNextMessage();
-    });
-    expect(result.current.activeTarget).toBeNull();
-    act(() => {
-      result.current.consumeAfterSend();
-    });
-    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/first.ts" });
-
-    // Dismissing ✕ keeps the marker hidden even when switching to another file,
-    // until consumeAfterSend/claim clears it for the next message.
-    act(() => {
-      result.current.dismissForNextMessage();
-    });
-    expect(result.current.activeTarget).toBeNull();
+    expect(result.current.included).toBe(false);
+    act(() => result.current.toggleIncluded());
+    expect(result.current.included).toBe(true);
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/second.ts" } }, { opener: "user" });
     });
-    expect(result.current.activeTarget).toBeNull();
-    act(() => {
-      result.current.consumeAfterSend();
-    });
-    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/second.ts" });
+    expect(result.current.target).toEqual({ kind: "workspace", path: "src/second.ts" });
+    expect(result.current.included).toBe(true);
 
     await act(async () => {
       await store.open({ place: { kind: "changes" } }, { opener: "user" });
     });
-    expect(result.current.activeTarget).toBeNull();
+    expect(result.current.target).toBeNull();
 
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/second.ts" } }, { opener: "user" });
     });
-    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/second.ts" });
+    expect(result.current.target).toEqual({ kind: "workspace", path: "src/second.ts" });
 
     const selectedId = store.selectedTabId()!;
     await act(async () => {
       await store.navigate(selectedId, { kind: "files" }, { replace: true });
     });
-    expect(result.current.activeTarget).toBeNull();
+    expect(result.current.target).toBeNull();
 
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/third.ts" } }, { opener: "user" });
     });
-    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/third.ts" });
+    expect(result.current.target).toEqual({ kind: "workspace", path: "src/third.ts" });
     act(() => {
-      writeSendViewingMarker(false);
+      writeViewingMarkerMode("hidden");
     });
-    expect(result.current.activeTarget).toBeNull();
+    expect(result.current.target).toBeNull();
+    act(() => {
+      writeViewingMarkerMode("unchecked");
+    });
+    expect(result.current.included).toBe(true);
+
+    const { result: another } = renderHook(() => useSessionViewingTarget("conv_2"), {
+      wrapper: wrapWithTabs(info),
+    });
+    expect(another.current.included).toBe(false);
+    act(() => {
+      writeViewingMarkerMode("checked");
+    });
+    expect(another.current.included).toBe(true);
   });
 
   it("supports classic file viewer path when tabs sidebar is disabled", () => {
@@ -123,13 +121,12 @@ describe("useSessionViewingTarget", () => {
     const { result, rerender } = renderHook(() => useSessionViewingTarget("conv_1"), {
       wrapper: wrapWithTabs(info, "README.md"),
     });
-    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "README.md" });
+    expect(result.current.target).toEqual({ kind: "workspace", path: "README.md" });
 
     rerender();
-    act(() => {
-      result.current.dismissForNextMessage();
-    });
-    expect(result.current.activeTarget).toBeNull();
+    act(() => result.current.toggleIncluded());
+    expect(result.current.target).toEqual({ kind: "workspace", path: "README.md" });
+    expect(result.current.included).toBe(true);
   });
 
   it("does not resurrect a stale tabs target when switching to the classic viewer with null path", async () => {
@@ -183,25 +180,25 @@ describe("useSessionViewingTarget", () => {
         </DynamicWrapper>
       ),
     });
-    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "src/stale.ts" });
+    expect(result.current.target).toEqual({ kind: "workspace", path: "src/stale.ts" });
 
     currentInfo = classicInfo;
     currentViewingPath = null;
     act(() => rerender());
-    expect(result.current.activeTarget).toBeNull();
+    expect(result.current.target).toBeNull();
 
     currentViewingPath = "docs/guide.md";
     act(() => rerender());
-    expect(result.current.activeTarget).toEqual({ kind: "workspace", path: "docs/guide.md" });
+    expect(result.current.target).toEqual({ kind: "workspace", path: "docs/guide.md" });
 
     currentViewingPath = null;
     act(() => rerender());
-    expect(result.current.activeTarget).toBeNull();
+    expect(result.current.target).toBeNull();
 
     // Also when FileViewerContext moves to another session / classic viewing path
     // becomes undefined, classic mode still never falls back to stale tabs state.
     currentViewingPath = undefined;
     act(() => rerender());
-    expect(result.current.activeTarget).toBeNull();
+    expect(result.current.target).toBeNull();
   });
 });
