@@ -707,3 +707,77 @@ def next_mark(previous: Mapping[str, Any] | None, start: float, length: float) -
     if start >= old_start + length - 3600:
         return {"start": start, "moved_from": None}
     return {"start": start, "moved_from": old_start}
+
+
+# Base64 expansion of a JSON cursor with 192 four-byte key characters,
+# the 32-character ASCII account ID and room for the timestamp and scope.
+MAX_USAGE_REQUEST_CURSOR_LENGTH = 1280
+
+
+class UsageRequestsError(Exception):
+    """Structured HTTP error returned by per-request usage intake or reads."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class UsageRequestTokens(BaseModel):
+    input: int | None = None
+    cache_read: int | None = None
+    cache_write: int | None = None
+    output: int | None = None
+    reasoning: int | None = None
+
+
+class UsageRequestRow(BaseModel):
+    """Allowlisted per-request row fields; prompt text is never carried."""
+
+    id: str
+    source: str | None = None
+    at: str
+    host: str | None = None
+    agent: str | None = None
+    account: str | None = None
+    group: str | None = None
+    model: str | None = None
+    model_requested: str | None = None
+    tokens: UsageRequestTokens = Field(default_factory=UsageRequestTokens)
+    cost_usd: str | None = None
+    cost_basis: str | None = None
+    ttft_ms: int | float | None = None
+    duration_ms: int | float | None = None
+    tps: float | None = None
+    status: str = "ok"
+    http_status: int | None = None
+    error_class: str | None = None
+    fallback: bool | None = None
+
+
+class UsageRequestSection(BaseModel):
+    state: str
+    reason: str | None = None
+
+
+class UsageRequestsView(BaseModel):
+    hour: int
+    tz: str = "UTC"
+    state: Literal["ok", "expired", "partial"]
+    rows: list[UsageRequestRow] = Field(default_factory=list)
+    next_cursor: str | None = None
+    retained_from: int | None = None
+    sections: dict[str, UsageRequestSection] | None = None
+
+
+class UsageRequestRejectedItem(BaseModel):
+    index: int
+    code: str
+
+
+class UsageRequestIngestResult(BaseModel):
+    accepted: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    hours: int = 0
+    rejected: list[UsageRequestRejectedItem] = Field(default_factory=list)

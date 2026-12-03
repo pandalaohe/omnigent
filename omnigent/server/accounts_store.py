@@ -321,8 +321,11 @@ class SqlAlchemyAccountStore:
         )
         self._delete_deleted_workflows(user_id)
         self._delete_deleted_inbox_items(user_id)
+        self._delete_deleted_usage_requests(user_id)
 
         def write(session: Session) -> Account:
+            from omnigent.stores.usage_requests_store import UsageRequestsStore
+
             existing = lock_account(session, user_id)
             if existing is not None and existing.deleted_at is None:
                 raise ValueError(f"user {user_id!r} already exists")
@@ -344,6 +347,11 @@ class SqlAlchemyAccountStore:
             if existing is not None and self._owned_inbox_item_ids(session, user_id, limit=1):
                 raise OmnigentError(
                     "A deleted account's Inbox items are still being removed. Try again.",
+                    code=ErrorCode.CONFLICT,
+                )
+            if existing is not None and UsageRequestsStore.has_owner_data(session, user_id):
+                raise OmnigentError(
+                    "A deleted account's usage requests are still being removed. Try again.",
                     code=ErrorCode.CONFLICT,
                 )
             row = existing or SqlUser(id=user_id)
@@ -628,7 +636,21 @@ class SqlAlchemyAccountStore:
                 self._delete_deleted_inbox_items(user_id)
             except Exception:
                 _logger.exception("Inbox cleanup deferred for a deleted account")
+            try:
+                self._delete_deleted_usage_requests(user_id)
+            except Exception:
+                _logger.exception("Usage request cleanup deferred for a deleted account")
         return deleted
+
+    def _delete_deleted_usage_requests(self, user_id: str) -> None:
+        from omnigent.stores.usage_requests_store import UsageRequestsStore
+
+        while run_write_transaction(
+            self._session_immediate,
+            "delete_deleted_account_usage_request_batch",
+            lambda session: UsageRequestsStore.delete_tombstoned_owner(session, user_id),
+        ):
+            pass
 
     def _owned_workflow_ids(
         self, session: Session, user_id: str, *, limit: int, lock: bool = False

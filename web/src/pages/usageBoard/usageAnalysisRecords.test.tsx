@@ -226,6 +226,8 @@ it("drills hours newest-first, preserves 23h/25h DST days and current-hour today
   const days = [todayDay, fallDay, springDay];
 
   const page1Rows = makeRequestRows(8, 0);
+  page1Rows[1] = { ...page1Rows[1], id: page1Rows[0].id, source: "relay:east" };
+  page1Rows[2] = { ...page1Rows[2], id: page1Rows[0].id, account: "codex" };
   const page2Rows = makeRequestRows(3, 8);
   fetchMock.mockImplementation(async (path: string) => {
     const url = new URL(path, "https://app.example.test");
@@ -289,15 +291,23 @@ it("drills hours newest-first, preserves 23h/25h DST days and current-hour today
 
   // Click 逐条 on the newest hour -> 8 rows on page 1, Next replaces list with page 2 (3 rows).
   const reqButtons = within(hoursPanel).getAllByRole("button", { name: "逐条" });
-  fireEvent.click(reqButtons[0]);
-  const reqPanel = await within(hoursPanel).findByTestId(`hour-requests-${1793505600 + 2 * 3600}`);
-  await waitFor(() => expect(within(reqPanel).getAllByText(/^OK$/)).toHaveLength(8));
-  expect(within(reqPanel).getByText("Page 1 · 8 per page")).toBeVisible();
+  const consoleError = vi.spyOn(console, "error");
+  try {
+    fireEvent.click(reqButtons[0]);
+    const reqPanel = await within(hoursPanel).findByTestId(
+      `hour-requests-${1793505600 + 2 * 3600}`,
+    );
+    await waitFor(() => expect(within(reqPanel).getAllByText(/^OK$/)).toHaveLength(8));
+    expect(consoleError.mock.calls.flat().join(" ")).not.toContain("same key");
+    expect(within(reqPanel).getByText("Page 1 · 8 per page")).toBeVisible();
 
-  fireEvent.click(within(reqPanel).getByRole("button", { name: "Next" }));
-  await waitFor(() => expect(within(reqPanel).getAllByText(/^OK$/)).toHaveLength(3));
-  expect(within(reqPanel).getByText("Page 2 · 8 per page")).toBeVisible();
-  expect(within(reqPanel).getByRole("button", { name: "Next" })).toBeDisabled();
+    fireEvent.click(within(reqPanel).getByRole("button", { name: "Next" }));
+    await waitFor(() => expect(within(reqPanel).getAllByText(/^OK$/)).toHaveLength(3));
+    expect(within(reqPanel).getByText("Page 2 · 8 per page")).toBeVisible();
+    expect(within(reqPanel).getByRole("button", { name: "Next" })).toBeDisabled();
+  } finally {
+    consoleError.mockRestore();
+  }
 
   // Filter above to this day updates the URL day parameter.
   fireEvent.click(within(hoursPanel).getByRole("button", { name: "Filter above to 2026-11-01" }));

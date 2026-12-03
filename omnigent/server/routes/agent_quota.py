@@ -31,19 +31,30 @@ from omnigent.server.agent_quota import (
     UsageStorageUnavailableError,
     UsageWriterConflictError,
 )
-from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider, effective_admin
+from omnigent.server.auth import (
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+    bind_host_is_loopback,
+    effective_admin,
+)
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.server_config import UsageRequestSource, load_server_config
 from omnigent.server.usage_evidence import UsageEvidenceService
 from omnigent.server.usage_price_source import PriceSourceSelection, UsagePriceSource
 from omnigent.server.usage_requests import (
+    UsageRequestIngestResult,
     UsageRequestsError,
     UsageRequestsView,
     fetch_usage_requests,
+    ingest_usage_requests,
+    parse_usage_json_integer,
 )
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.usage.contract import (
+    MAX_USAGE_REQUEST_CURSOR_LENGTH,
     UsageAnalysisHoursView,
     UsageAnalysisV2View,
     UsageAnalysisView,
@@ -227,6 +238,10 @@ def create_agent_quota_router(
     evidence_service: UsageEvidenceService | None = None,
     evidence_max_body_bytes: int = 1024 * 1024,
     request_source: UsageRequestSource | None = None,
+    requests_store: UsageRequestsStore | None = None,
+    requests_retention_days: int = 90,
+    requests_max_rows: int = 5000,
+    requests_body_limit: int = 4 * 1024 * 1024,
 ) -> APIRouter:
     router = APIRouter()
     from omnigent.server.routes.usage_pricing import create_usage_pricing_router
@@ -669,17 +684,110 @@ def create_agent_quota_router(
                     name: payload[name]
                     for name in ("filter", "span", "complete", "incomplete_reason", "approx")
                 } | {"hours": payload["hours"]}
-            payload["requests_configured"] = (
+            proxy_configured = (
                 request_source is not None
                 and owner in request_source.owners
                 and bool(request_source.account_ids.get(owner))
             )
+            payload["requests_configured"] = (
+                requests_store is not None and service.usage_enabled
+            ) or proxy_configured
             return JSONResponse(
                 jsonable_encoder(display_values(payload)),
                 headers={"Cache-Control": "private, no-store"},
             )
         except (ValueError, ZoneInfoNotFoundError) as exc:
             raise HTTPException(422, str(exc)) from None
+
+    def requests_owner(request: Request) -> str:
+        require_usage()
+        if auth_provider is not None:
+            user = auth_provider.get_user_id(request)
+            if user is None and getattr(request.state, "api_key_scope_denied", False):
+                raise HTTPException(403, "Usage scope required")
+            if user is not None:
+                return user
+        return require_user(request, auth_provider) or RESERVED_USER_LOCAL
+
+    @router.post(
+        "/me/usage/requests",
+        response_model=UsageRequestIngestResult,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": {"type": "object"}}},
+            }
+        },
+    )
+    async def ingest_requests(request: Request) -> Response:
+        owner = requests_owner(request)
+        if owner == RESERVED_USER_LOCAL and (
+            request.client is None
+            or not bind_host_is_loopback(request.client.host)
+            or any(
+                name in request.headers for name in ("forwarded", "x-forwarded-for", "x-real-ip")
+            )
+        ):
+            raise HTTPException(401, "Authentication required for usage push")
+        if requests_store is None:
+            raise HTTPException(503, "Usage storage unavailable; retry later")
+        media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media != "application/json":
+            raise HTTPException(415, "Expected application/json")
+        encoding = request.headers.get("content-encoding", "").strip().lower()
+        if encoding not in {"", "identity", "gzip"}:
+            raise HTTPException(415, "Expected identity or gzip encoding")
+        wire_bytes = 0
+        body = bytearray()
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+        try:
+            async for chunk in request.stream():
+                wire_bytes += len(chunk)
+                if wire_bytes > requests_body_limit:
+                    raise HTTPException(413, "Request body exceeds size limit")
+                decoded = (
+                    decoder.decompress(chunk, max(1, requests_body_limit + 1 - len(body)))
+                    if decoder is not None
+                    else chunk
+                )
+                body.extend(decoded)
+                if len(body) > requests_body_limit or (
+                    decoder is not None and decoder.unconsumed_tail
+                ):
+                    raise HTTPException(413, "Request body exceeds size limit")
+            if decoder is not None:
+                body.extend(decoder.flush(max(1, requests_body_limit + 1 - len(body))))
+                if len(body) > requests_body_limit or decoder.unconsumed_tail:
+                    raise HTTPException(413, "Request body exceeds size limit")
+                if not decoder.eof or decoder.unused_data:
+                    raise ValueError("Invalid gzip stream")
+            payload = json.loads(bytes(body), parse_int=parse_usage_json_integer)
+        except ClientDisconnect:
+            _logger.warning("Request usage push disconnected after %d bytes", wire_bytes)
+            raise HTTPException(499, "Usage upload disconnected") from None
+        except HTTPException:
+            raise
+        except (ValueError, UnicodeDecodeError, RecursionError, zlib.error):
+            raise HTTPException(422, "Malformed JSON or gzip payload") from None
+
+        try:
+            result = await asyncio.to_thread(
+                ingest_usage_requests,
+                requests_store,
+                owner,
+                payload,
+                now=time.time(),
+                retention_days=requests_retention_days,
+                max_rows=requests_max_rows,
+            )
+        except UsageRequestsError as exc:
+            raise HTTPException(exc.status_code, exc.detail) from None
+        except (SQLAlchemyError, RuntimeError):
+            raise HTTPException(503, "Usage storage unavailable; retry later") from None
+        return JSONResponse(
+            result.model_dump(mode="json"),
+            headers={"Cache-Control": "private, no-store"},
+        )
 
     @router.get("/me/usage/requests", response_model=UsageRequestsView)
     async def read_usage_requests(
@@ -690,11 +798,12 @@ def create_agent_quota_router(
         _model: AnalysisModels = None,
         _host: AnalysisHosts = None,
         _agent: AnalysisAgents = None,
-        _cursor: Annotated[str | None, Query(alias="cursor", max_length=512)] = None,
+        _cursor: Annotated[
+            str | None, Query(alias="cursor", max_length=MAX_USAGE_REQUEST_CURSOR_LENGTH)
+        ] = None,
         _limit: Annotated[int, Query(alias="limit", ge=1, le=50)] = 8,
     ) -> Response:
-        require_usage()
-        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        owner = requests_owner(request)
         try:
             view = await fetch_usage_requests(
                 service,
@@ -702,9 +811,13 @@ def create_agent_quota_router(
                 request.query_params,
                 request_source=request_source,
                 now=time.time(),
+                requests_store=requests_store,
+                requests_retention_days=requests_retention_days,
             )
         except UsageRequestsError as exc:
             raise HTTPException(exc.status_code, exc.detail) from None
+        except (SQLAlchemyError, RuntimeError):
+            raise HTTPException(503, "Usage storage unavailable; retry later") from None
         return JSONResponse(
             view.model_dump(mode="json"),
             headers={"Cache-Control": "private, no-store"},

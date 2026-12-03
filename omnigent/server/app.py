@@ -2637,6 +2637,9 @@ def create_app(
         usage_evidence_retention_days,
         usage_import_body_limit,
         usage_request_source,
+        usage_requests_body_limit,
+        usage_requests_max_rows,
+        usage_requests_retention_days,
     )
     from omnigent.server.server_config import usage_enabled as usage_module_enabled
     from omnigent.server.usage_evidence import UsageEvidenceService
@@ -2650,6 +2653,7 @@ def create_app(
     from omnigent.stores.usage_pool_store import UsagePoolStore
     from omnigent.stores.usage_pricing_store import UsagePricingStore
     from omnigent.stores.usage_quota_closings import UsageQuotaClosingStore
+    from omnigent.stores.usage_requests_store import UsageRequestsStore
     from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
     from omnigent.usage.activity import MarkSettings
 
@@ -2660,11 +2664,17 @@ def create_app(
     except ValidationError:
         _logger.warning("Invalid usage.mark configuration; using defaults")
         usage_mark = MarkSettings()
+    usage_requests_retention = usage_requests_retention_days(resolved_server_config)
+    usage_requests_limit = usage_requests_max_rows(resolved_server_config)
+    usage_requests_bytes = usage_requests_body_limit(resolved_server_config)
     usage_hours_store = UsageHoursStore(conversation_store.storage_location)
+    usage_requests_store = UsageRequestsStore(conversation_store.storage_location)
     usage_evidence_service = UsageEvidenceService(
         UsageEvidenceStore(conversation_store.storage_location),
         usage_evidence_retention_days(resolved_server_config),
         hours_store=usage_hours_store,
+        requests_store=usage_requests_store,
+        requests_retention_days=usage_requests_retention,
     )
     host_registry.connection_observer = usage_evidence_service.host_connection
     usage_price_source = UsagePriceSource(
@@ -2681,6 +2691,7 @@ def create_app(
         UsageSnapshotStore(conversation_store.storage_location),
         usage_enabled=usage_module_enabled(resolved_server_config),
         hours_store=usage_hours_store,
+        requests_store=usage_requests_store,
         pool_store=UsagePoolStore(conversation_store.storage_location),
         pricing_store=UsagePricingStore(conversation_store.storage_location),
         quota_closing_store=UsageQuotaClosingStore(conversation_store.storage_location),
@@ -3564,6 +3575,10 @@ def create_app(
             evidence_service=usage_evidence_service,
             evidence_max_body_bytes=usage_evidence_body_limit(resolved_server_config),
             request_source=usage_request_source(resolved_server_config),
+            requests_store=usage_requests_store,
+            requests_retention_days=usage_requests_retention,
+            requests_max_rows=usage_requests_limit,
+            requests_body_limit=usage_requests_bytes,
         ),
         prefix="/v1",
     )

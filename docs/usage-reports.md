@@ -10,6 +10,10 @@ On a default single-machine install in header mode, the local server accepts
 usage pushes over loopback without credentials. Use `http://127.0.0.1:6767`
 and omit the `Authorization` header from the examples below.
 
+For `POST /v1/me/usage/requests`, a reverse proxy on the server's machine must
+send `X-Forwarded-For`. Without a client-source header, Omnigent treats a
+loopback connection from the proxy as local.
+
 In accounts mode, create a key in **Settings → API keys**, keeping Usage enabled.
 Copy the value when it is shown, then store it in the integration as `USAGE_KEY`.
 The value is shown only once; regenerating a key invalidates its old value immediately.
