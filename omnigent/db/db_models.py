@@ -3749,6 +3749,62 @@ class SqlUsageSourceEvent(OmnigentBase):
     received_at: Mapped[int] = mapped_column(BigInteger)
 
 
+class SqlUsageRequestRow(OmnigentBase):
+    """Pushed per-request telemetry detail; never contributes to hourly rollups."""
+
+    __tablename__ = "usage_request_rows"
+    __table_args__ = (
+        Index(
+            "ix_usage_request_rows_owner_account_at",
+            "workspace_id",
+            "owner_id",
+            "account_id",
+            "at",
+        ),
+        Index("ix_usage_request_rows_at", "at"),
+    )
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, default=0)
+    owner_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
+    account_id: Mapped[str] = mapped_column(_usage_evidence_key(32), primary_key=True, default="")
+    source: Mapped[str] = mapped_column(_usage_evidence_key(64), primary_key=True, default="")
+    request_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
+    at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    host: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    agent: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    request_group: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    model_requested: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    tokens_input: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    tokens_cache_read: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    tokens_cache_write: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    tokens_output: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    tokens_reasoning: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cost_usd: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cost_basis: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    ttft_ms: Mapped[float | None] = mapped_column(Double, nullable=True)
+    duration_ms: Mapped[float | None] = mapped_column(Double, nullable=True)
+    tps: Mapped[float | None] = mapped_column(Double, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_class: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    fallback: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
+
+class SqlUsageRequestHour(OmnigentBase):
+    """Per-account per-hour section status pushed alongside request rows."""
+
+    __tablename__ = "usage_request_hours"
+    __table_args__ = (Index("ix_usage_request_hours_hour", "hour_utc"),)
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, default=0)
+    owner_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
+    account_id: Mapped[str] = mapped_column(_usage_evidence_key(32), primary_key=True, default="")
+    hour_utc: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    sections_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 class SqlUsagePriceOverride(OmnigentBase):
     __tablename__ = "usage_price_overrides"
     workspace_id: Mapped[int] = mapped_column(

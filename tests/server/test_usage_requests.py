@@ -779,3 +779,642 @@ async def test_requests_refuses_malformed_credential(
         assert env_name not in caplog.text
     finally:
         gateway.close()
+
+
+def test_requests_config_helpers_validate_bounds() -> None:
+    from omnigent.server.server_config import (
+        usage_requests_body_limit,
+        usage_requests_max_rows,
+        usage_requests_retention_days,
+    )
+
+    assert usage_requests_retention_days({}) == 90
+    assert usage_requests_retention_days({"usage": {"requests": {"retention_days": 1}}}) == 1
+    assert usage_requests_retention_days({"usage": {"requests": {"retention_days": 400}}}) == 400
+    for bad_days in (0, -1, 401, True, "90", 90.0):
+        with pytest.raises(ValueError, match="retention_days"):
+            usage_requests_retention_days({"usage": {"requests": {"retention_days": bad_days}}})
+
+    assert usage_requests_max_rows({}) == 5000
+    assert usage_requests_max_rows({"usage": {"requests": {"max_rows": 25}}}) == 25
+    for bad_rows in (0, -5, True, "5000", 1.5):
+        with pytest.raises(ValueError, match="max_rows"):
+            usage_requests_max_rows({"usage": {"requests": {"max_rows": bad_rows}}})
+
+    assert usage_requests_body_limit({}) == 4 * 1024 * 1024
+    assert (
+        usage_requests_body_limit({"usage": {"ingest": {"max_body_bytes": {"requests": 512}}}})
+        == 512
+    )
+    for bad_bytes in (0, -1, True, "1024"):
+        with pytest.raises(ValueError, match="requests"):
+            usage_requests_body_limit(
+                {"usage": {"ingest": {"max_body_bytes": {"requests": bad_bytes}}}}
+            )
+
+
+def _local_row(
+    request_id: str = "req-00",
+    *,
+    source: str = "relay",
+    account: str = "acct-alpha",
+    at: str = "2026-11-05T12:15:00Z",
+    **extra: Any,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": request_id,
+        "source": source,
+        "account": account,
+        "at": at,
+        "status": "ok",
+        "model": "model-alpha",
+        "host": "host-a",
+        "agent": "codex",
+        "tokens": {"input": 100, "cache_read": 20, "cache_write": 5, "output": 40, "reasoning": 0},
+        "cost_usd": "0.0125",
+    }
+    row.update(extra)
+    return row
+
+
+def _make_intake_app(
+    service,
+    *,
+    request_source: UsageRequestSource | None = None,
+    auth_provider: AuthProvider | None = None,
+    retention_days: int = 90,
+    max_rows: int = 5000,
+    body_limit: int = 4 * 1024 * 1024,
+) -> FastAPI:
+    from omnigent.stores.usage_requests_store import UsageRequestsStore
+
+    assert service.hours_store is not None
+    store = UsageRequestsStore(service.hours_store._storage_location)
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(
+            service,
+            auth_provider=auth_provider,
+            host_store=None,
+            request_source=request_source,
+            requests_store=store,
+            requests_retention_days=retention_days,
+            requests_max_rows=max_rows,
+            requests_body_limit=body_limit,
+        ),
+        prefix="/v1",
+    )
+    return app
+
+
+@pytest.mark.asyncio
+async def test_requests_intake_happy_path_multi_source_and_hours(service, monkeypatch) -> None:
+    """Scenarios 9, 9a, 9b, 9c, and 14: push intake, read, hours, readiness, and no usage_hours."""
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    app = _make_intake_app(service)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Scenario 9c: readiness probe accepts empty batch, returns 200.
+        probe = await client.post("/v1/me/usage/requests", json={"rows": []})
+        assert probe.status_code == 200
+        assert probe.json() == {
+            "accepted": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "hours": 0,
+            "rejected": [],
+        }
+
+        # Scenario 9 + 9a + 9b: accept accounts with no report yet, same id across two sources,
+        # unknown extra fields ignored, and HourStatus sections stored per account/hour.
+        rows = [
+            _local_row(
+                "req-1",
+                source="relay",
+                account="acct-alpha",
+                at="2026-11-05T12:10:00Z",
+                prompt="ignored",
+            ),
+            _local_row("req-2", source="relay", account="acct-beta", at="2026-11-05T12:20:00Z"),
+            _local_row("req-1", source="litellm", account="acct-alpha", at="2026-11-05T12:30:00Z"),
+        ]
+        hours = [
+            {
+                "account": "acct-alpha",
+                "hour": HOUR,
+                "sections": {
+                    "relay": {"state": "ok", "reason": None},
+                    "litellm": {"state": "partial", "reason": "upstream-timeout"},
+                },
+            },
+            {
+                "account": "acct-beta",
+                "hour": HOUR,
+                "sections": {"relay": {"state": "ok", "reason": None}},
+            },
+        ]
+        push = await client.post("/v1/me/usage/requests", json={"rows": rows, "hours": hours})
+        assert push.status_code == 200, push.text
+        assert push.json() == {
+            "accepted": 3,
+            "updated": 0,
+            "unchanged": 0,
+            "hours": 2,
+            "rejected": [],
+        }
+
+        # Read across both accounts -> ordered (at DESC, id DESC), sections <account>:<name>.
+        read_all = await client.get(f"/v1/me/usage/requests?hour={HOUR}&tz=UTC&limit=10")
+        assert read_all.status_code == 200, read_all.text
+        body = read_all.json()
+        assert body["state"] == "partial"
+        assert [(r["account"], r["source"], r["id"]) for r in body["rows"]] == [
+            ("acct-alpha", "litellm", "req-1"),
+            ("acct-beta", "relay", "req-2"),
+            ("acct-alpha", "relay", "req-1"),
+        ]
+        assert body["sections"] == {
+            "acct-alpha:litellm": {"state": "partial", "reason": "upstream-timeout"},
+            "acct-alpha:relay": {"state": "ok", "reason": None},
+            "acct-beta:relay": {"state": "ok", "reason": None},
+        }
+        assert "ignored" not in read_all.text
+
+        # Single-account scope uses unprefixed section names.
+        read_beta = await client.get(f"/v1/me/usage/requests?hour={HOUR}&account=acct-beta")
+        assert read_beta.status_code == 200
+        assert read_beta.json()["state"] == "ok"
+        assert read_beta.json()["sections"] == {"relay": {"state": "ok", "reason": None}}
+
+        # Scenario 14: request intake never double-counts into usage_hours / analysis.
+        assert service.hours_store.read(OWNER, HOUR, HOUR + 3600) == []
+
+
+@pytest.mark.asyncio
+async def test_requests_intake_idempotency_batch_dedupe_and_partial_rejections(
+    service, monkeypatch
+) -> None:
+    """Scenarios 10, 11, and 13a: idempotency, batch last-wins, and per-row rejection codes."""
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    app = _make_intake_app(service, retention_days=90)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Scenario 13a: duplicate key within same batch -> last valid row wins, counted once.
+        dup_batch = {
+            "rows": [
+                _local_row("dup-1", cost_usd="0.0100"),
+                _local_row("dup-1", cost_usd="0.0200"),
+            ]
+        }
+        res = await client.post("/v1/me/usage/requests", json=dup_batch)
+        assert res.status_code == 200
+        assert res.json() == {
+            "accepted": 1,
+            "updated": 0,
+            "unchanged": 0,
+            "hours": 0,
+            "rejected": [],
+        }
+
+        # Scenario 10: re-push normalized offset for same UTC instant -> unchanged.
+        replay = await client.post(
+            "/v1/me/usage/requests",
+            json={
+                "rows": [
+                    _local_row("dup-1", at="2026-11-05T20:15:00+08:00", cost_usd="0.0200"),
+                    _local_row("dup-1", at="2026-11-05T20:15:00+08:00", cost_usd="0.0300"),
+                ]
+            },
+        )
+        # Same batch with unchanged + updated: last wins -> updated: 1.
+        assert replay.json()["updated"] == 1
+        replay_exact = await client.post(
+            "/v1/me/usage/requests",
+            json={
+                "rows": [_local_row("dup-1", at="2026-11-05T20:15:00+08:00", cost_usd="0.0300")]
+            },
+        )
+        assert replay_exact.json() == {
+            "accepted": 0,
+            "updated": 0,
+            "unchanged": 1,
+            "hours": 0,
+            "rejected": [],
+        }
+
+        # Scenario 11: mixed valid + invalid rows; valid rows succeed, bad rows get stable codes.
+        mixed = {
+            "rows": [
+                _local_row("good-1"),
+                _local_row(""),  # invalid_id
+                _local_row("bad-acct", account="-bad"),  # invalid_account
+                _local_row("naive-at", at="2026-11-05T12:15:00"),  # invalid_at (missing tz)
+                _local_row("future-at", at="2026-11-05T12:46:00Z"),  # future_at (> NOW + 300)
+                _local_row("old-at", at="2026-01-01T00:00:00Z"),  # expired_at (> 90d old)
+                _local_row("bad-source", source="x" * 65),  # invalid_field:source
+                _local_row("bad-status", status="timeout"),  # invalid_field:status
+                _local_row("bad-tokens", tokens={"input": -1}),  # invalid_field:tokens
+                _local_row("bad-cost", cost_usd="-0.5"),  # invalid_field:cost_usd
+                _local_row("bad-ttft", ttft_ms=-1),  # invalid_field:ttft_ms
+                _local_row("bad-duration", duration_ms=True),  # invalid_field:duration_ms
+                _local_row("bad-tps", tps="fast"),  # invalid_field:tps
+                _local_row("bad-http", http_status=-1),  # invalid_field:http_status
+                _local_row("bad-fallback", fallback="yes"),  # invalid_field:fallback
+                _local_row("bad-model", model="m" * 257),  # invalid_field:model
+            ]
+        }
+        partial = await client.post("/v1/me/usage/requests", json=mixed)
+        assert partial.status_code == 200, partial.text
+        assert partial.json() == {
+            "accepted": 1,
+            "updated": 0,
+            "unchanged": 0,
+            "hours": 0,
+            "rejected": [
+                {"index": 1, "code": "invalid_id"},
+                {"index": 2, "code": "invalid_account"},
+                {"index": 3, "code": "invalid_at"},
+                {"index": 4, "code": "future_at"},
+                {"index": 5, "code": "expired_at"},
+                {"index": 6, "code": "invalid_field:source"},
+                {"index": 7, "code": "invalid_field:status"},
+                {"index": 8, "code": "invalid_field:tokens"},
+                {"index": 9, "code": "invalid_field:cost_usd"},
+                {"index": 10, "code": "invalid_field:ttft_ms"},
+                {"index": 11, "code": "invalid_field:duration_ms"},
+                {"index": 12, "code": "invalid_field:tps"},
+                {"index": 13, "code": "invalid_field:http_status"},
+                {"index": 14, "code": "invalid_field:fallback"},
+                {"index": 15, "code": "invalid_field:model"},
+            ],
+        }
+        ids = {
+            row["id"]
+            for row in (await client.get(f"/v1/me/usage/requests?hour={HOUR}")).json()["rows"]
+        }
+        assert ids == {"dup-1", "good-1"}
+
+
+@pytest.mark.asyncio
+async def test_requests_intake_limits_compression_and_error_statuses(service, monkeypatch) -> None:
+    """Scenario 12: 404 disabled, 413 body/row limits, 415 media/encoding, 422 envelope, gzip."""
+    import gzip
+
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    app = _make_intake_app(service, max_rows=2, body_limit=2048)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Gzip compressed valid request succeeds.
+        compressed = gzip.compress(json.dumps({"rows": [_local_row("gz-1")]}).encode())
+        ok_gz = await client.post(
+            "/v1/me/usage/requests",
+            content=compressed,
+            headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+        )
+        assert ok_gz.status_code == 200
+        assert ok_gz.json()["accepted"] == 1
+
+        # 415 for non-JSON content type or unsupported encoding.
+        assert (
+            await client.post(
+                "/v1/me/usage/requests",
+                content=b"{}",
+                headers={"Content-Type": "text/plain"},
+            )
+        ).status_code == 415
+        assert (
+            await client.post(
+                "/v1/me/usage/requests",
+                content=b"{}",
+                headers={"Content-Type": "application/json", "Content-Encoding": "br"},
+            )
+        ).status_code == 415
+
+        # 422 for malformed JSON, missing/non-list rows, malformed hours, >32 sections.
+        too_many_sections = {f"s{i}": {"state": "ok"} for i in range(33)}
+        for bad in (
+            b"not-json",
+            b"{}",
+            b'{"rows": "bad"}',
+            b'{"rows": ["bad"]}',
+            b'{"rows": [], "hours": [{"account": "a", "hour": 1, "sections": {}}]}',
+            json.dumps(
+                {
+                    "rows": [],
+                    "hours": [
+                        {"account": "a", "hour": HOUR + 7200, "sections": {"r": {"state": "ok"}}}
+                    ],
+                }
+            ).encode(),
+            json.dumps(
+                {
+                    "rows": [],
+                    "hours": [{"account": "a", "hour": HOUR, "sections": too_many_sections}],
+                }
+            ).encode(),
+        ):
+            assert (
+                await client.post(
+                    "/v1/me/usage/requests",
+                    content=bad,
+                    headers={"Content-Type": "application/json"},
+                )
+            ).status_code == 422
+
+        # 413 when row count > max_rows (before inserting anything).
+        assert (
+            await client.post(
+                "/v1/me/usage/requests",
+                json={"rows": [_local_row("r1"), _local_row("r2"), {"id": "3"}]},
+            )
+        ).status_code == 413
+        assert (
+            await client.post(
+                "/v1/me/usage/requests",
+                json={"rows": [{"id": "1"}, {"id": "2"}, {"id": "3"}]},
+            )
+        ).status_code == 413
+        stored = (await client.get(f"/v1/me/usage/requests?hour={HOUR}")).json()["rows"]
+        assert [row["id"] for row in stored] == ["gz-1"]
+
+        # 413 when raw body or decompressed gzip exceeds body_limit.
+        oversized = b'{"rows": [], "pad": "' + b"a" * 2100 + b'"}'
+        assert (
+            await client.post(
+                "/v1/me/usage/requests",
+                content=oversized,
+                headers={"Content-Type": "application/json"},
+            )
+        ).status_code == 413
+        assert (
+            await client.post(
+                "/v1/me/usage/requests",
+                content=gzip.compress(oversized),
+                headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+            )
+        ).status_code == 413
+
+        # 404 when usage.enabled is false.
+        service.usage_enabled = False
+        assert (await client.post("/v1/me/usage/requests", json={"rows": []})).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_requests_transition_fallback_expired_hour_and_account_delete(
+    service, monkeypatch
+) -> None:
+    """Scenarios 13b, 13c, 13d: expired hour, transition fallback, requests_configured, delete."""
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    service.report_account(
+        OWNER, "acct-alpha", UsageReportV2(schema_version=2, observed_at=NOW), now=NOW
+    )
+    gateway = _FakeGateway(_sample_rows(2))
+    try:
+        # Step 1: intake enabled with request_source=None -> requests_configured is True.
+        app_local_only = _make_intake_app(service, request_source=None, retention_days=90)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_local_only), base_url="http://test"
+        ) as client:
+            analysis = await client.get("/v1/me/usage/analysis?group=account&range=d7")
+            assert analysis.status_code == 200
+            assert analysis.json()["requests_configured"] is True
+
+            # Scenario 13b: hour older than retention_days (95 days ago < 400d) -> state="expired".
+            old_hour = HOUR - 95 * 86400
+            expected_retained_from = HOUR - 90 * 86400
+            expired = await client.get(f"/v1/me/usage/requests?hour={old_hour}")
+            assert expired.status_code == 200
+            assert expired.json()["state"] == "expired"
+            assert expired.json()["retained_from"] == expected_retained_from
+            assert expired.json()["rows"] == []
+
+        # Step 2 (Scenario 13c): transition when request_source IS configured alongside intake.
+        app = _make_intake_app(service, request_source=_bound_source(gateway.base_url))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            # Empty local store -> falls back to gateway proxy.
+            proxied = await client.get(f"/v1/me/usage/requests?hour={HOUR}")
+            assert proxied.status_code == 200
+            assert [r["id"] for r in proxied.json()["rows"]] == ["req-00", "req-01"]
+            assert len(gateway.requests) == 1
+
+            # Push local rows -> local rows take over, gateway is no longer hit for that scope.
+            push = await client.post(
+                "/v1/me/usage/requests",
+                json={
+                    "rows": [
+                        _local_row("local-1"),
+                        _local_row("unreported-1", account="acct-new"),
+                    ],
+                    "hours": [
+                        {
+                            "account": "acct-new",
+                            "hour": HOUR,
+                            "sections": {"relay": {"state": "ok"}},
+                        }
+                    ],
+                },
+            )
+            assert push.status_code == 200 and push.json()["accepted"] == 2
+            local_read = await client.get(f"/v1/me/usage/requests?hour={HOUR}&account=acct-alpha")
+            assert local_read.status_code == 200
+            assert [r["id"] for r in local_read.json()["rows"]] == ["local-1"]
+            assert len(gateway.requests) == 1
+
+            # Foreign/unknown account -> 403.
+            assert (
+                await client.get(f"/v1/me/usage/requests?hour={HOUR}&account=foreign-acct")
+            ).status_code == 403
+
+            # Scenario 13d: deleting reported/request-only account clears its rows and hours.
+            from omnigent.stores.usage_requests_store import UsageRequestsStore
+
+            assert (await client.delete("/v1/me/usage/accounts/acct-new")).status_code == 204
+            assert (await client.delete("/v1/me/usage/accounts/acct-alpha")).status_code == 204
+            assert (await client.delete("/v1/me/usage/accounts/never-seen")).status_code == 404
+            assert (
+                await client.get(f"/v1/me/usage/requests?hour={HOUR}&account=acct-new")
+            ).status_code == 403
+            store = UsageRequestsStore(service.hours_store._storage_location)
+            remaining = store.read_page(OWNER, hour=HOUR, accounts=("acct-alpha", "acct-new"))
+            assert remaining.rows == []
+            assert remaining.sections is None
+    finally:
+        gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_requests_intake_full_app_auth_and_api_key_scopes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify full create_app wiring: 401 unauth, 403 scope, 200 session and API key."""
+    from omnigent.db.utils import clear_engine_cache
+    from tests.server.integration.test_accounts_auth_e2e import (
+        _ADMIN_PASSWORD,
+        _ADMIN_USERNAME,
+        _build_app,
+        _cookie_header,
+        _login,
+    )
+
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    app = _build_app(tmp_path, monkeypatch, init_admin_password=_ADMIN_PASSWORD)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000"
+        ) as client:
+            # Unauthenticated -> 401.
+            assert (
+                await client.post("/v1/me/usage/requests", json={"rows": [_local_row()]})
+            ).status_code == 401
+
+            cookies = await _login(client, _ADMIN_USERNAME, _ADMIN_PASSWORD)
+            session_headers = _cookie_header(cookies)
+            csrf = {**session_headers, "Origin": "http://localhost:8000"}
+
+            # API keys: tasks scope -> 403 "Usage scope required"; usage scope -> 200.
+            denied_key = await client.post(
+                "/v1/me/api-keys",
+                headers=csrf,
+                json={"name": "tasks-only", "scopes": ["tasks"]},
+            )
+            assert denied_key.status_code == 201, denied_key.text
+            client.cookies.clear()
+            bad_key_headers = {"Authorization": f"Bearer {denied_key.json()['value']}"}
+            denied_post = await client.post(
+                "/v1/me/usage/requests",
+                headers=bad_key_headers,
+                json={"rows": []},
+            )
+            assert denied_post.status_code == 403
+            assert denied_post.json()["detail"] == "Usage scope required"
+            denied_get = await client.get(
+                f"/v1/me/usage/requests?hour={HOUR}", headers=bad_key_headers
+            )
+            assert denied_get.status_code == 403
+            assert denied_get.json()["detail"] == "Usage scope required"
+
+            usage_key = await client.post(
+                "/v1/me/api-keys",
+                headers=csrf,
+                json={"name": "usage-feeder", "scopes": ["usage"]},
+            )
+            assert usage_key.status_code == 201, usage_key.text
+            client.cookies.clear()
+            key_headers = {"Authorization": f"Bearer {usage_key.json()['value']}"}
+
+            push = await client.post(
+                "/v1/me/usage/requests",
+                headers=key_headers,
+                json={"rows": [_local_row("key-1")]},
+            )
+            assert push.status_code == 200, push.text
+            assert push.json()["accepted"] == 1
+
+            read = await client.get(f"/v1/me/usage/requests?hour={HOUR}", headers=key_headers)
+            assert read.status_code == 200
+            assert [row["id"] for row in read.json()["rows"]] == ["key-1"]
+
+            # Browser session cookie also gets 200 on POST/GET and sees requests_configured=True.
+            session_push = await client.post(
+                "/v1/me/usage/requests",
+                headers=session_headers,
+                json={"rows": [_local_row("sess-1")]},
+            )
+            assert session_push.status_code == 200
+            assert session_push.json()["accepted"] == 1
+            analysis = await client.get(
+                "/v1/me/usage/analysis?group=account&range=d7", headers=session_headers
+            )
+            assert analysis.status_code == 200
+            assert analysis.json()["requests_configured"] is True
+
+            # CLI/OAuth login JWT bearer grant also gets 200 on POST/GET.
+            cli_login = await client.post(
+                "/auth/login",
+                json={
+                    "username": _ADMIN_USERNAME,
+                    "password": _ADMIN_PASSWORD,
+                    "issue_refresh": True,
+                },
+            )
+            assert cli_login.status_code == 200
+            cli_headers = {"Authorization": f"Bearer {cli_login.json()['token']}"}
+            cli_push = await client.post(
+                "/v1/me/usage/requests",
+                headers=cli_headers,
+                json={"rows": [_local_row("cli-1")]},
+            )
+            assert cli_push.status_code == 200
+            assert cli_push.json()["accepted"] == 1
+    finally:
+        clear_engine_cache()
+
+
+@pytest.mark.asyncio
+async def test_requests_local_pool_expansion_and_header_mode(db_uri, service, monkeypatch) -> None:
+    """Pool parent expands to usage children locally; header mode allows local push."""
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.stores.usage_pool_store import UsagePoolStore
+
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    service.pool_store = UsagePoolStore(db_uri)
+    service.report_account(
+        OWNER, "pool-parent", UsageReportV2(schema_version=2, observed_at=NOW), now=NOW
+    )
+    service.report_account(
+        OWNER,
+        "child-usage",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "pool_relation": {
+                    "parent_account_id": "pool-parent",
+                    "pool_id": "ns:pool-1",
+                    "channel": "usage",
+                    "effective_from_hour": HOUR - 3600,
+                },
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "child-quota",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "pool_relation": {
+                    "parent_account_id": "pool-parent",
+                    "pool_id": "ns:pool-1",
+                    "channel": "quota",
+                    "effective_from_hour": HOUR - 3600,
+                },
+            }
+        ),
+        now=NOW,
+    )
+    provider = UnifiedAuthProvider(source="header", local_single_user=True)
+    app = _make_intake_app(service, auth_provider=provider)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        push = await client.post(
+            "/v1/me/usage/requests",
+            json={
+                "rows": [
+                    _local_row("u-1", account="child-usage"),
+                    _local_row("q-1", account="child-quota"),
+                ]
+            },
+        )
+        assert push.status_code == 200 and push.json()["accepted"] == 2
+        res = await client.get(f"/v1/me/usage/requests?hour={HOUR}&account=pool-parent")
+        assert res.status_code == 200
+        assert [row["id"] for row in res.json()["rows"]] == ["u-1"]

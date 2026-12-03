@@ -20,6 +20,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
 from omnigent.stores.usage_evidence_store import EVIDENCE_TABLES, UsageEvidenceStore
 from omnigent.stores.usage_hours_store import UsageHoursStore
+from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.usage.contract import UsageAnalysisView
 from omnigent.usage.evidence import EvidenceBody, Rejected, SourceEvent, SourceStatus
 from omnigent.usage.prices import PriceAliases, PriceEstimate, PriceEvidence, aggregate_prices
@@ -37,10 +38,14 @@ class UsageEvidenceService:
         retention_days: int = 400,
         *,
         hours_store: UsageHoursStore | None = None,
+        requests_store: UsageRequestsStore | None = None,
+        requests_retention_days: int = 90,
     ) -> None:
         self.store = store
         self.retention_days = retention_days
         self.hours_store = hours_store
+        self.requests_store = requests_store
+        self.requests_retention_days = requests_retention_days
 
     def host_connection(self, conn: HostConnection, connected: bool) -> None:
         with workspace_scope(conn.workspace_id):
@@ -323,6 +328,10 @@ class UsageEvidenceService:
         self.store.prune({table.__tablename__: cutoff for table in EVIDENCE_TABLES})
         if self.hours_store is not None:
             while self.hours_store.prune_hours(now):
+                pass
+        if self.requests_store is not None:
+            requests_cutoff = now - self.requests_retention_days * 86400
+            while self.requests_store.prune_requests(cutoff_epoch=requests_cutoff):
                 pass
 
     async def run_retention(self) -> None:

@@ -108,6 +108,7 @@ def scope_allows(scope: str, method: str, path: str) -> bool:
     return (
         (method == "PUT" and re.fullmatch(account, path) is not None)
         or (method == "PUT" and path == "/v1/me/usage/evidence")
+        or (method == "POST" and path == "/v1/me/usage/requests")
         or (method == "POST" and path == "/v1/me/usage/events")
         or (method == "POST" and re.fullmatch(account + "/import", path) is not None)
         or (

@@ -1421,12 +1421,15 @@ class AgentQuotaService:
     def _delete_account(self, owner: str, account_id: str) -> bool:
         self._hydrate(owner)
         key = (current_workspace_id(), owner, account_id)
-        if self.hours_store is not None:
+        deleted_requests = (
             self.hours_store.delete_account(owner, account_id)
+            if self.hours_store is not None
+            else False
+        )
         with self._lock:
             record = self._accounts.get(key)
             if record is None:
-                return False
+                return bool(deleted_requests)
             self._accounts.pop(key)
             self._dirty[(key[0], owner, self._account_key(account_id))] = _DELETE
             product = record.get("product")

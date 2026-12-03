@@ -24453,6 +24453,62 @@
         "title": "UsageReport",
         "type": "object"
       },
+      "UsageRequestIngestResult": {
+        "properties": {
+          "accepted": {
+            "default": 0,
+            "format": "int64",
+            "title": "Accepted",
+            "type": "integer"
+          },
+          "hours": {
+            "default": 0,
+            "format": "int64",
+            "title": "Hours",
+            "type": "integer"
+          },
+          "rejected": {
+            "items": {
+              "$ref": "#/components/schemas/UsageRequestRejectedItem"
+            },
+            "title": "Rejected",
+            "type": "array"
+          },
+          "unchanged": {
+            "default": 0,
+            "format": "int64",
+            "title": "Unchanged",
+            "type": "integer"
+          },
+          "updated": {
+            "default": 0,
+            "format": "int64",
+            "title": "Updated",
+            "type": "integer"
+          }
+        },
+        "title": "UsageRequestIngestResult",
+        "type": "object"
+      },
+      "UsageRequestRejectedItem": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "index": {
+            "format": "int64",
+            "title": "Index",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "index",
+          "code"
+        ],
+        "title": "UsageRequestRejectedItem",
+        "type": "object"
+      },
       "UsageRequestRow": {
         "description": "Allowlisted per-request row fields; prompt text is never carried.",
         "properties": {
@@ -24509,6 +24565,10 @@
               {
                 "format": "int64",
                 "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
               },
               {
                 "type": "null"
@@ -24634,6 +24694,10 @@
               {
                 "format": "int64",
                 "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
               },
               {
                 "type": "null"
@@ -38155,6 +38219,32 @@
           }
         },
         "summary": "Read Usage Requests"
+      },
+      "post": {
+        "operationId": "ingest_requests_v1_me_usage_requests_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageRequestIngestResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Ingest Requests"
       }
     },
     "/v1/me/usage/sources": {

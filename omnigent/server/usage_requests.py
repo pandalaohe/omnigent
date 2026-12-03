@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -15,11 +18,24 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from pydantic import BaseModel, Field
 
 from omnigent.server.agent_quota import AgentQuotaService
 from omnigent.server.server_config import UsageRequestSource
 from omnigent.stores.usage_hours_store import _activity_cutoff_hour, hours_of
+from omnigent.stores.usage_requests_store import (
+    RequestRowRecord,
+    UsageRequestsStore,
+    parse_at_us,
+)
+from omnigent.usage.contract import (
+    UsageRequestIngestResult,
+    UsageRequestRejectedItem,
+    UsageRequestRow,
+    UsageRequestSection,
+    UsageRequestsError,
+    UsageRequestsView,
+    UsageRequestTokens,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -30,62 +46,17 @@ _ALLOWED_QUERY_KEYS = frozenset(
 )
 _UPSTREAM_422_ERRORS = frozenset({"invalid-cursor", "cursor-scope-mismatch", "invalid-query"})
 _STATUS_VALUES = frozenset({"ok", "error", "cancelled"})
-
-
-class UsageRequestsError(Exception):
-    """Structured HTTP error returned by the per-request proxy."""
-
-    def __init__(self, status_code: int, detail: str) -> None:
-        super().__init__(detail)
-        self.status_code = status_code
-        self.detail = detail
-
-
-class UsageRequestTokens(BaseModel):
-    input: int | None = None
-    cache_read: int | None = None
-    cache_write: int | None = None
-    output: int | None = None
-    reasoning: int | None = None
-
-
-class UsageRequestRow(BaseModel):
-    """Allowlisted per-request row fields; prompt text is never carried."""
-
-    id: str
-    source: str | None = None
-    at: str
-    host: str | None = None
-    agent: str | None = None
-    account: str | None = None
-    group: str | None = None
-    model: str | None = None
-    model_requested: str | None = None
-    tokens: UsageRequestTokens = Field(default_factory=UsageRequestTokens)
-    cost_usd: str | None = None
-    cost_basis: str | None = None
-    ttft_ms: int | None = None
-    duration_ms: int | None = None
-    tps: float | None = None
-    status: str = "ok"
-    http_status: int | None = None
-    error_class: str | None = None
-    fallback: bool | None = None
-
-
-class UsageRequestSection(BaseModel):
-    state: str
-    reason: str | None = None
-
-
-class UsageRequestsView(BaseModel):
-    hour: int
-    tz: str = "UTC"
-    state: Literal["ok", "expired", "partial"]
-    rows: list[UsageRequestRow] = Field(default_factory=list)
-    next_cursor: str | None = None
-    retained_from: int | None = None
-    sections: dict[str, UsageRequestSection] | None = None
+_ACCOUNT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output", "reasoning")
+_OPTIONAL_STRING_FIELDS = (
+    "host",
+    "agent",
+    "group",
+    "model",
+    "model_requested",
+    "cost_basis",
+    "error_class",
+)
 
 
 def _has_control(value: str) -> bool:
@@ -207,6 +178,304 @@ def resolve_owner_accounts(
                     resolved.add(child_id)
         return tuple(sorted(resolved))
     return tuple(sorted(gateway_ids))
+
+
+def _printable_str(value: Any, *, min_len: int, max_len: int) -> str | None:
+    if (
+        not isinstance(value, str)
+        or not (min_len <= len(value) <= max_len)
+        or not value.isprintable()
+        or _has_control(value)
+    ):
+        return None
+    return value
+
+
+def _validate_optional_str(value: Any, *, max_len: int = 256) -> tuple[bool, str | None]:
+    if value is None:
+        return True, None
+    checked = _printable_str(value, min_len=0, max_len=max_len)
+    if checked is None:
+        return False, None
+    return True, checked or None
+
+
+def _validate_nonneg_number(value: Any) -> tuple[bool, float | None]:
+    if value is None:
+        return True, None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False, None
+    out = float(value)
+    if not math.isfinite(out) or out < 0:
+        return False, None
+    return True, out
+
+
+def _validate_cost_usd(value: Any) -> tuple[bool, str | None]:
+    if value is None:
+        return True, None
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 64
+        or value != value.strip()
+        or value.startswith("+")
+        or _has_control(value)
+    ):
+        return False, None
+    try:
+        amount = Decimal(value)
+    except InvalidOperation:
+        return False, None
+    if not amount.is_finite() or amount < 0:
+        return False, None
+    return True, value
+
+
+def _validate_tokens(value: Any) -> tuple[bool, dict[str, int | None]]:
+    empty: dict[str, int | None] = dict.fromkeys(_TOKEN_FIELDS)
+    if value is None:
+        return True, empty
+    if not isinstance(value, Mapping):
+        return False, empty
+    parsed: dict[str, int | None] = {}
+    for name in _TOKEN_FIELDS:
+        raw_item = value.get(name)
+        if raw_item is None:
+            parsed[name] = None
+        elif type(raw_item) is int and raw_item >= 0:
+            parsed[name] = raw_item
+        else:
+            return False, empty
+    return True, parsed
+
+
+def _validate_row(
+    raw: Mapping[str, Any], *, now: float, retention_days: int
+) -> tuple[RequestRowRecord | None, str | None]:
+    row_id = _printable_str(raw.get("id"), min_len=1, max_len=128)
+    if row_id is None:
+        return None, "invalid_id"
+
+    account = raw.get("account")
+    if not isinstance(account, str) or _ACCOUNT_PATTERN.fullmatch(account) is None:
+        return None, "invalid_account"
+
+    raw_at = raw.get("at")
+    if not isinstance(raw_at, str) or _has_control(raw_at):
+        return None, "invalid_at"
+    try:
+        at_us = parse_at_us(raw_at)
+    except ValueError:
+        return None, "invalid_at"
+
+    max_future_us = int((now + 300.0) * 1_000_000)
+    min_retained_us = int((now - retention_days * 86400) * 1_000_000)
+    if at_us > max_future_us:
+        return None, "future_at"
+    if at_us < min_retained_us:
+        return None, "expired_at"
+
+    source = _printable_str(raw.get("source"), min_len=1, max_len=64)
+    if source is None:
+        return None, "invalid_field:source"
+
+    status = raw.get("status")
+    if not isinstance(status, str) or status not in _STATUS_VALUES:
+        return None, "invalid_field:status"
+
+    opt_strings: dict[str, str | None] = {}
+    for field_name in _OPTIONAL_STRING_FIELDS:
+        ok, checked = _validate_optional_str(raw.get(field_name))
+        if not ok:
+            return None, f"invalid_field:{field_name}"
+        opt_strings[field_name] = checked
+
+    tok_ok, tokens = _validate_tokens(raw.get("tokens"))
+    if not tok_ok:
+        return None, "invalid_field:tokens"
+
+    cost_ok, cost_usd = _validate_cost_usd(raw.get("cost_usd"))
+    if not cost_ok:
+        return None, "invalid_field:cost_usd"
+
+    ttft_ok, ttft_ms = _validate_nonneg_number(raw.get("ttft_ms"))
+    if not ttft_ok:
+        return None, "invalid_field:ttft_ms"
+
+    dur_ok, duration_ms = _validate_nonneg_number(raw.get("duration_ms"))
+    if not dur_ok:
+        return None, "invalid_field:duration_ms"
+
+    tps_ok, tps = _validate_nonneg_number(raw.get("tps"))
+    if not tps_ok:
+        return None, "invalid_field:tps"
+
+    raw_http = raw.get("http_status")
+    if raw_http is not None and not (type(raw_http) is int and raw_http >= 0):
+        return None, "invalid_field:http_status"
+
+    raw_fallback = raw.get("fallback")
+    if raw_fallback is not None and type(raw_fallback) is not bool:
+        return None, "invalid_field:fallback"
+
+    return (
+        RequestRowRecord(
+            id=row_id,
+            source=source,
+            account=account,
+            at_us=at_us,
+            host=opt_strings["host"],
+            agent=opt_strings["agent"],
+            group=opt_strings["group"],
+            model=opt_strings["model"],
+            model_requested=opt_strings["model_requested"],
+            tokens_input=tokens["input"],
+            tokens_cache_read=tokens["cache_read"],
+            tokens_cache_write=tokens["cache_write"],
+            tokens_output=tokens["output"],
+            tokens_reasoning=tokens["reasoning"],
+            cost_usd=cost_usd,
+            cost_basis=opt_strings["cost_basis"],
+            ttft_ms=ttft_ms,
+            duration_ms=duration_ms,
+            tps=tps,
+            status=status,
+            http_status=raw_http,
+            error_class=opt_strings["error_class"],
+            fallback=raw_fallback,
+        ),
+        None,
+    )
+
+
+def _parse_hour_statuses(
+    raw_hours: Any, *, now: float, max_rows: int
+) -> list[tuple[str, int, dict[str, UsageRequestSection]]]:
+    if raw_hours is None:
+        return []
+    if not isinstance(raw_hours, list):
+        raise UsageRequestsError(422, "hours must be a list")
+    if len(raw_hours) > max_rows:
+        raise UsageRequestsError(413, f"At most {max_rows} hour entries allowed per batch")
+    max_hour = hours_of(int(now + 300.0))
+    parsed: list[tuple[str, int, dict[str, UsageRequestSection]]] = []
+    for entry in raw_hours:
+        if not isinstance(entry, Mapping):
+            raise UsageRequestsError(422, "Invalid hour status entry")
+        account = entry.get("account")
+        hour = entry.get("hour")
+        raw_sections = entry.get("sections")
+        if (
+            not isinstance(account, str)
+            or _ACCOUNT_PATTERN.fullmatch(account) is None
+            or type(hour) is not int
+            or hour < 0
+            or hour % 3600 != 0
+            or hour > max_hour
+            or not isinstance(raw_sections, Mapping)
+            or len(raw_sections) > 32
+        ):
+            raise UsageRequestsError(422, "Invalid hour status entry")
+        sections: dict[str, UsageRequestSection] = {}
+        for name, item in raw_sections.items():
+            clean_name = _printable_str(name, min_len=1, max_len=64)
+            if clean_name is None or not isinstance(item, Mapping):
+                raise UsageRequestsError(422, "Invalid hour status section")
+            state = _printable_str(item.get("state"), min_len=1, max_len=32)
+            reason_ok, reason = _validate_optional_str(item.get("reason"), max_len=256)
+            if state is None or not reason_ok:
+                raise UsageRequestsError(422, "Invalid hour status section")
+            sections[clean_name] = UsageRequestSection(state=state, reason=reason)
+        parsed.append((account, hour, sections))
+    return parsed
+
+
+def ingest_usage_requests(
+    store: UsageRequestsStore,
+    owner: str,
+    payload: Any,
+    *,
+    now: float,
+    retention_days: int,
+    max_rows: int,
+) -> UsageRequestIngestResult:
+    """Validate and persist one push batch of per-request usage rows and hour status."""
+    if not isinstance(payload, Mapping) or "rows" not in payload:
+        raise UsageRequestsError(422, "Envelope must be a JSON object with a rows list")
+    raw_rows = payload.get("rows")
+    if not isinstance(raw_rows, list):
+        raise UsageRequestsError(422, "Envelope requires a rows list")
+    if len(raw_rows) > max_rows:
+        raise UsageRequestsError(413, f"At most {max_rows} rows allowed per batch")
+    for item in raw_rows:
+        if not isinstance(item, Mapping):
+            raise UsageRequestsError(422, "Each row entry must be a JSON object")
+
+    hours = _parse_hour_statuses(payload.get("hours"), now=now, max_rows=max_rows)
+    valid_rows: list[RequestRowRecord] = []
+    rejected: list[UsageRequestRejectedItem] = []
+    for index, raw_row in enumerate(raw_rows):
+        record, err_code = _validate_row(raw_row, now=now, retention_days=retention_days)
+        if err_code is not None or record is None:
+            rejected.append(UsageRequestRejectedItem(index=index, code=err_code or "invalid"))
+        else:
+            valid_rows.append(record)
+
+    counts = store.ingest(owner, valid_rows, hours, now=now)
+    return UsageRequestIngestResult(
+        accepted=counts["accepted"],
+        updated=counts["updated"],
+        unchanged=counts["unchanged"],
+        hours=counts["hours"],
+        rejected=rejected,
+    )
+
+
+def _resolve_local_accounts(
+    service: AgentQuotaService,
+    requests_store: UsageRequestsStore,
+    owner: str,
+    requested: tuple[str, ...],
+    now: float,
+) -> tuple[str, ...]:
+    overview = service.overview(owner, now=now, include_marks=False)
+    relations = service.pool_store.read_map(owner) if service.pool_store is not None else {}
+    pushed_accounts = requests_store.known_accounts(owner)
+    non_usage = {account_id for account_id, rel in relations.items() if rel.channel != "usage"}
+    usage_tile_ids = {
+        account.id
+        for account in overview.accounts
+        if account.kind != "native" and account.id not in non_usage
+    }
+    owned_ids = {account.id for account in overview.accounts} | set(relations) | pushed_accounts
+    local_candidates = usage_tile_ids | {acct for acct in pushed_accounts if acct not in non_usage}
+
+    if requested:
+        if any(account_id not in owned_ids for account_id in requested):
+            raise UsageRequestsError(403, "Usage account is outside your scope")
+        resolved: set[str] = set()
+        for account_id in requested:
+            if account_id in local_candidates:
+                resolved.add(account_id)
+            for child_id, relation in relations.items():
+                if (
+                    relation.channel == "usage"
+                    and relation.parent_account_id == account_id
+                    and child_id in local_candidates
+                ):
+                    resolved.add(child_id)
+        return tuple(sorted(resolved))
+    return tuple(sorted(local_candidates))
+
+
+def _is_local_cursor(cursor: str) -> bool:
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(payload, Mapping) and payload.get("v") == 2
 
 
 def _resolve_auth_header(source: UsageRequestSource) -> dict[str, str]:
@@ -373,18 +642,98 @@ async def fetch_usage_requests(
     request_source: UsageRequestSource | None,
     now: float,
     timeout_s: float | None = None,
+    requests_store: UsageRequestsStore | None = None,
+    requests_retention_days: int = 90,
 ) -> UsageRequestsView:
-    """Validate, scope, proxy and project one page of per-request usage rows."""
-    if request_source is None:
-        raise UsageRequestsError(404, "not_configured")
-    if owner not in request_source.owners:
-        raise UsageRequestsError(403, "Usage request records are unavailable for this owner")
-
-    effective_timeout = REQUEST_SOURCE_TIMEOUT_S if timeout_s is None else timeout_s
+    """Validate, scope, read locally or proxy and project one page of per-request usage rows."""
     try:
         filters = UsageRequestsFilter.parse(query, now)
     except (ValueError, ZoneInfoNotFoundError) as exc:
         raise UsageRequestsError(422, str(exc)) from None
+
+    proxy_configured = (
+        request_source is not None
+        and owner in request_source.owners
+        and bool(request_source.account_ids.get(owner))
+    )
+
+    if requests_store is not None:
+        retained_from = hours_of(int(now)) - requests_retention_days * 86400
+        local_accounts = await asyncio.to_thread(
+            _resolve_local_accounts,
+            service,
+            requests_store,
+            owner,
+            filters.account,
+            now,
+        )
+
+        async def _read_local() -> UsageRequestsView:
+            if filters.hour < retained_from:
+                if filters.cursor is not None:
+                    await asyncio.to_thread(
+                        requests_store.read_page,
+                        owner,
+                        hour=filters.hour,
+                        accounts=local_accounts,
+                        tz=filters.tz,
+                        hosts=filters.host,
+                        agents=filters.agent,
+                        models=filters.model,
+                        cursor=filters.cursor,
+                        limit=filters.limit,
+                    )
+                return UsageRequestsView(
+                    hour=filters.hour,
+                    tz=filters.tz,
+                    state="expired",
+                    rows=[],
+                    retained_from=retained_from,
+                )
+            return await asyncio.to_thread(
+                requests_store.read_page,
+                owner,
+                hour=filters.hour,
+                accounts=local_accounts,
+                tz=filters.tz,
+                hosts=filters.host,
+                agents=filters.agent,
+                models=filters.model,
+                cursor=filters.cursor,
+                limit=filters.limit,
+            )
+
+        has_local = await asyncio.to_thread(
+            requests_store.has_scope_data,
+            owner,
+            hour=filters.hour,
+            accounts=local_accounts,
+        )
+        if not has_local and proxy_configured and request_source is not None:
+            upstream_accounts = await asyncio.to_thread(
+                resolve_owner_accounts,
+                service,
+                owner,
+                filters.account,
+                request_source.account_ids.get(owner, frozenset()),
+                now,
+            )
+            if upstream_accounts:
+                if filters.cursor is not None and _is_local_cursor(filters.cursor):
+                    raise UsageRequestsError(422, "cursor-scope-mismatch")
+                return await _proxy_usage_requests(
+                    filters,
+                    request_source=request_source,
+                    upstream_accounts=upstream_accounts,
+                    timeout_s=timeout_s,
+                )
+
+        return await _read_local()
+
+    if request_source is None:
+        raise UsageRequestsError(404, "not_configured")
+    if owner not in request_source.owners:
+        raise UsageRequestsError(403, "Usage request records are unavailable for this owner")
 
     upstream_accounts = await asyncio.to_thread(
         resolve_owner_accounts,
@@ -396,6 +745,22 @@ async def fetch_usage_requests(
     )
     if not upstream_accounts:
         raise UsageRequestsError(404, "no_gateway_binding")
+    return await _proxy_usage_requests(
+        filters,
+        request_source=request_source,
+        upstream_accounts=upstream_accounts,
+        timeout_s=timeout_s,
+    )
+
+
+async def _proxy_usage_requests(
+    filters: UsageRequestsFilter,
+    *,
+    request_source: UsageRequestSource,
+    upstream_accounts: tuple[str, ...],
+    timeout_s: float | None = None,
+) -> UsageRequestsView:
+    effective_timeout = REQUEST_SOURCE_TIMEOUT_S if timeout_s is None else timeout_s
 
     headers = {"Accept": "application/json", **_resolve_auth_header(request_source)}
     params: list[tuple[str, str | int | float | bool | None]] = [

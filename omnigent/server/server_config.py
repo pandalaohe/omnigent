@@ -243,6 +243,51 @@ def usage_import_body_limit(config: Mapping[str, Any]) -> int:
     return limit
 
 
+def usage_requests_retention_days(config: Mapping[str, Any]) -> int:
+    """Keep per-request intake and retention pruning on the same horizon."""
+    raw: Any = config
+    for name in ("usage", "requests"):
+        raw = raw.get(name, {})
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, Mapping):
+            raise ValueError("usage.requests.retention_days requires an integer from 1 to 400")
+    days = raw.get("retention_days", 90)
+    if type(days) is not int or not 1 <= days <= 400:
+        raise ValueError("usage.requests.retention_days requires an integer from 1 to 400")
+    return days
+
+
+def usage_requests_max_rows(config: Mapping[str, Any]) -> int:
+    """Validate the per-push row cap for per-request intake at startup."""
+    raw: Any = config
+    for name in ("usage", "requests"):
+        raw = raw.get(name, {})
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, Mapping):
+            raise ValueError("usage.requests.max_rows requires a positive integer")
+    limit = raw.get("max_rows", 5000)
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("usage.requests.max_rows requires a positive integer")
+    return limit
+
+
+def usage_requests_body_limit(config: Mapping[str, Any]) -> int:
+    """Validate the per-request intake body size cap at startup."""
+    raw: Any = config
+    for name in ("usage", "ingest", "max_body_bytes"):
+        raw = raw.get(name, {})
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, Mapping):
+            raise ValueError("usage.ingest.max_body_bytes.requests requires a positive integer")
+    limit = raw.get("requests", 4 * 1024 * 1024)
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("usage.ingest.max_body_bytes.requests requires a positive integer")
+    return limit
+
+
 @dataclass(frozen=True)
 class UsageRequestSource:
     """Server-configured upstream for per-request usage reads."""
