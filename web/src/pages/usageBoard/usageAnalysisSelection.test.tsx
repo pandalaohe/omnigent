@@ -193,9 +193,10 @@ it("round-trips repeated values and defaults over ranges, groupings, Unicode and
     }
   }
   const raw = new URLSearchParams(
-    "host=z&host=a&host=z&range=d30&theme=dark&group=account&agent=&agent=BAD&slot=2-24&day=2026-02-30&tz=UTC&from=2026-01-01",
+    "host=z&host=a&host=z&range=d30&theme=dark&settings=1&group=account&agent=&agent=BAD&slot=2-24&day=2026-02-30&tz=UTC&from=2026-01-01",
   );
-  expect(toQuery(read(raw), raw).toString()).toBe("host=a&host=z&agent=&theme=dark");
+  expect(toQuery(read(raw), raw).toString()).toBe("host=a&host=z&agent=&theme=dark&settings=1");
+  expect(toQuery(read(raw), raw, true).has("settings")).toBe(false);
   expect(
     toQuery(read(new URLSearchParams("model=%EE%80%80&model=%F0%9F%A6%8A"))).getAll("model"),
   ).toEqual(["\uE000", "🦊"]);

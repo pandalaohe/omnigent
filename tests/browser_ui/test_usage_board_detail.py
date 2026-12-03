@@ -302,6 +302,7 @@ def test_account_detail_keyboard_ranges_and_return(
                     "pages": [
                         {"id": "example.pools.main", "title": LONG_NAMES["pool"], "route": "main"}
                     ],
+                    "primary_navigation": [],
                 }
             ],
         },

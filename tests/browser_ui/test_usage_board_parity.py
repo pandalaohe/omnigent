@@ -327,7 +327,8 @@ def test_usage_overview_geometry_and_navigation(
     page.get_by_text("Analysis tools", exact=True).click()
     page.get_by_role("link", name="Issues", exact=True).click()
     expect(page).to_have_url(overview_url + "/issues?theme=dark")
-    assert surface.evaluate("el => getComputedStyle(el).color") == rendered_themes["dark"][1]
+    expect(page.get_by_role("heading", name="Issues", exact=True)).to_be_visible()
+    expect(surface).to_have_css("color", rendered_themes["dark"][1])
     page.get_by_role("link", name="Back to Analysis", exact=True).click()
     expect(page).to_have_url(overview_url + "/analysis?theme=dark")
 

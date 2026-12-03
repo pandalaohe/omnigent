@@ -99,6 +99,7 @@ export function toQuery(filter: PageFilter, shell?: URLSearchParams, api = false
   for (const key of dateKeys) if (filter[key] !== null) query.set(key, filter[key]);
   const theme = shell && usageBoardTheme(shell);
   if (theme) query.set("theme", theme);
+  if (!api && shell?.get("settings") === "1") query.set("settings", "1");
   return query;
 }
 
