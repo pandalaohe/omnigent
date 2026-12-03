@@ -62,11 +62,13 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
   const isOpenRef = useRef(open);
   isOpenRef.current = open;
   const wasOpenRef = useRef(false);
+  const shouldRestoreFocusRef = useRef(false);
   const openerRef = useRef<HTMLElement | null>(null);
 
   // Capture whichever element triggered the URL-driven drawer on open so close
-  // restores focus to it without losing the reference if `modal` swaps mid-open.
+  // restores focus once without losing the reference if `modal` swaps mid-open.
   if (open && !wasOpenRef.current && typeof document !== "undefined") {
+    shouldRestoreFocusRef.current = true;
     const active = document.activeElement;
     openerRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
   }
@@ -93,9 +95,10 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
           }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            // Crossing the desktop breakpoint swaps Radix `modal` and unmounts
-            // the previous Content while the drawer stays open — keep the opener.
-            if (isOpenRef.current) return;
+            // Restore focus at most once per actual close even if an unmount/remount
+            // cleanup fires alongside closing across the 1024px breakpoint.
+            if (isOpenRef.current || !shouldRestoreFocusRef.current) return;
+            shouldRestoreFocusRef.current = false;
             const target =
               openerRef.current && openerRef.current.isConnected
                 ? openerRef.current

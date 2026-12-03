@@ -1793,9 +1793,21 @@ aside[aria-label="Workspace"][data-maximized] {
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-:root:not(.dark) .menu-surface {
+.dark .light [data-slot="popover-content"],
+.dark .light [data-slot="select-content"]:not(.menu-surface),
+.dark .light [role="menu"]:not(.menu-surface),
+.dark .light [data-radix-popper-content-wrapper] > :not(.menu-surface) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  border-color: var(--border);
+}
+
+.menu-surface,
+.dark .light .menu-surface {
   background-color: #fff;
   border: 1px solid rgb(0 0 0 / 8%);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .dark .menu-surface {

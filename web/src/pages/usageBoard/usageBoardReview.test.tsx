@@ -398,15 +398,31 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
       fireEvent.click(cta);
       expect(screen.getByRole("dialog", { name: "Usage settings" })).toBeInTheDocument();
 
-      // Flip width across 1024px so Radix switches `modal` and remounts Content.
+      // Flip across 1024px, then close right away inside the same batch so any
+      // deferred cleanup from the previous Content does not steal focus to the gear.
+      act(() => {
+        desktop = false;
+        for (const cb of listeners) cb();
+        fireEvent.click(
+          within(screen.getByRole("dialog", { name: "Usage settings" })).getByRole("button", {
+            name: "Close settings",
+          }),
+        );
+      });
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "Usage settings" })).toBeNull();
+        expect(cta).toHaveFocus();
+      });
+
+      // Reopen, cross 1024px cleanly, settle, and confirm Escape also restores CTA focus.
+      cta.focus();
+      fireEvent.click(cta);
       act(() => {
         desktop = false;
         for (const cb of listeners) cb();
       });
       await waitFor(() => expect(document.body).toHaveAttribute("data-scroll-locked"));
-
-      const remounted = screen.getByRole("dialog", { name: "Usage settings" });
-      fireEvent.keyDown(remounted, { key: "Escape" });
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "Usage settings" }), { key: "Escape" });
       await waitFor(() => {
         expect(screen.queryByRole("dialog", { name: "Usage settings" })).toBeNull();
         expect(cta).toHaveFocus();
@@ -452,60 +468,76 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
     expect(within(emptyDrawer).getByText("No accounts reported yet.")).toBeTruthy();
   });
 
-  it("scopes ?theme=, palette, drawer and nested dialogs inside the board without writing preview store", async () => {
-    const github = PALETTES.find((palette) => palette.id === "github")!;
-    const hadDark = document.documentElement.classList.contains("dark");
-    document.documentElement.classList.add("dark");
-    useThemePaletteStore.setState({ selection: "github" });
-    useThemeModePreviewStore.setState({ mode: null });
-    mocks.info.current = { ...SERVER_INFO, is_admin: true };
-    mocks.overview.current = LOADED;
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input instanceof Request ? input.url : input);
-      const payload = url.includes("/events")
-        ? { events: [], next_before: null }
-        : url.includes("/sources")
-          ? { sources: [] }
-          : url.includes("/activity")
-            ? { accounts: [] }
-            : {
-                source: "builtin",
-                format: null,
-                url: null,
-                can_edit: true,
-                model_count: 1,
-                fetched_at: 1,
-                version: "1",
-                state: "fresh",
-                error: null,
-              };
-      return new Response(JSON.stringify(payload), {
-        headers: { "Content-Type": "application/json" },
+  it.each([
+    ["dark", "light"],
+    ["light", "dark"],
+  ] as const)(
+    "isolates %s shell from ?theme=%s across board, drawer, switch, select, and Add price source dialog",
+    async (shellMode, boardMode) => {
+      const github = PALETTES.find((palette) => palette.id === "github")!;
+      const hadDark = document.documentElement.classList.contains("dark");
+      const hadLight = document.documentElement.classList.contains("light");
+      document.documentElement.classList.toggle("dark", shellMode === "dark");
+      document.documentElement.classList.toggle("light", shellMode === "light");
+      useThemePaletteStore.setState({ selection: "github" });
+      useThemeModePreviewStore.setState({ mode: null });
+      mocks.info.current = { ...SERVER_INFO, is_admin: true };
+      mocks.overview.current = LOADED;
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const payload = url.includes("/events")
+          ? { events: [], next_before: null }
+          : url.includes("/sources")
+            ? { sources: [] }
+            : url.includes("/activity")
+              ? { accounts: [] }
+              : {
+                  source: "builtin",
+                  format: null,
+                  url: null,
+                  can_edit: true,
+                  model_count: 1,
+                  fetched_at: 1,
+                  version: "1",
+                  state: "fresh",
+                  error: null,
+                };
+        return new Response(JSON.stringify(payload), {
+          headers: { "Content-Type": "application/json" },
+        });
       });
-    });
-    try {
-      const { container } = renderBoard("/usage/board?theme=light&settings=1");
-      expect(useThemeModePreviewStore.getState().mode).toBeNull();
-      const scroll = container.querySelector(".usage-scroll") as HTMLElement;
-      expect(scroll).toHaveClass("light");
-      expect(scroll).toHaveAttribute("data-theme", "github");
-      expect(scroll.style.getPropertyValue("--background")).toBe(github.tokens.light.background);
-      const drawer = screen.getByTestId("usage-settings-drawer");
-      expect(scroll.contains(drawer)).toBe(true);
-      expect(drawer).toHaveClass("light");
-      expect(drawer).toHaveAttribute("data-theme", "github");
-      expect(drawer.style.getPropertyValue("--background")).toBe(github.tokens.light.background);
+      try {
+        const { container } = renderBoard(`/usage/board?theme=${boardMode}&settings=1`);
+        expect(useThemeModePreviewStore.getState().mode).toBeNull();
+        const scroll = container.querySelector(".usage-scroll") as HTMLElement;
+        expect(scroll).toHaveClass(boardMode);
+        expect(scroll).toHaveAttribute("data-theme", "github");
+        expect(scroll.style.getPropertyValue("--background")).toBe(
+          github.tokens[boardMode].background,
+        );
+        const drawer = screen.getByTestId("usage-settings-drawer");
+        expect(scroll.contains(drawer)).toBe(true);
+        expect(drawer).toHaveClass(boardMode);
+        expect(drawer).toHaveAttribute("data-theme", "github");
+        expect(drawer.style.getPropertyValue("--background")).toBe(
+          github.tokens[boardMode].background,
+        );
 
-      const addPrice = await within(drawer).findByRole("button", { name: "Add price source URL" });
-      fireEvent.click(addPrice);
-      const priceDialog = await screen.findByRole("dialog", { name: "Add price source" });
-      expect(scroll.contains(priceDialog)).toBe(true);
-    } finally {
-      fetchSpy.mockRestore();
-      if (!hadDark) document.documentElement.classList.remove("dark");
-      useThemePaletteStore.setState({ selection: "omni" });
-    }
-  });
+        const priceSelect = await within(drawer).findByLabelText("Price source");
+        expect(scroll.contains(priceSelect)).toBe(true);
+        const addPrice = within(drawer).getByRole("button", { name: "Add price source URL" });
+        fireEvent.click(addPrice);
+        const priceDialog = await screen.findByRole("dialog", { name: "Add price source" });
+        expect(scroll.contains(priceDialog)).toBe(true);
+        expect(priceDialog).toHaveClass("menu-surface");
+      } finally {
+        fetchSpy.mockRestore();
+        document.documentElement.classList.toggle("dark", hadDark);
+        document.documentElement.classList.toggle("light", hadLight);
+        useThemePaletteStore.setState({ selection: "omni" });
+      }
+    },
+  );
 
   it("resets the Pools tab link to /usage/board when leaving account details", () => {
     renderBoard("/usage/board?account=codex&view=details");
