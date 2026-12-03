@@ -310,6 +310,7 @@ def test_quota_default_and_registry_product_exception_persist(
         "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
     )
     browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
+    browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": False})
     browser_contract.json("/v1/me/preferences/session_collab", save, method="PATCH")
     page.add_init_script(
         "if (!localStorage.getItem('omnigent:session-collab')) "
@@ -330,6 +331,7 @@ def test_quota_default_and_registry_product_exception_persist(
     expect(drawer).to_be_visible()
     section = drawer.locator("#usage-settings-quota")
     section.locator("summary", has_text="Deciding period").click()
+    section.locator("summary", has_text="Legacy product exceptions").click()
     expect(section.get_by_role("textbox", name="All products")).to_have_value("")
     expect(section.get_by_role("button", name="Edit Codex")).to_be_visible()
     section.get_by_role("textbox", name="All products").fill("5h")
@@ -355,6 +357,7 @@ def test_quota_default_and_registry_product_exception_persist(
     expect(drawer).to_be_visible()
     section = drawer.locator("#usage-settings-quota")
     section.locator("summary", has_text="Deciding period").click()
+    section.locator("summary", has_text="Legacy product exceptions").click()
     expect(section.get_by_role("textbox", name="All products")).to_have_value("5h")
     expect(section.get_by_role("button", name="Edit Kite")).to_be_visible()
     expect(section.get_by_role("button", name="Edit Codex")).to_be_visible()
