@@ -414,15 +414,23 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
         expect(cta).toHaveFocus();
       });
 
-      // Reopen, cross 1024px cleanly, settle, and confirm Escape also restores CTA focus.
+      // Reset back to desktop, reopen, cross 1024px so Radix actually remounts, and verify Escape restores CTA focus.
+      act(() => {
+        desktop = true;
+        for (const cb of listeners) cb();
+      });
       cta.focus();
       fireEvent.click(cta);
+      await waitFor(() => expect(document.body).not.toHaveAttribute("data-scroll-locked"));
+      const beforeResize = screen.getByRole("dialog", { name: "Usage settings" });
       act(() => {
         desktop = false;
         for (const cb of listeners) cb();
       });
       await waitFor(() => expect(document.body).toHaveAttribute("data-scroll-locked"));
-      fireEvent.keyDown(screen.getByRole("dialog", { name: "Usage settings" }), { key: "Escape" });
+      const afterResize = screen.getByRole("dialog", { name: "Usage settings" });
+      expect(afterResize).not.toBe(beforeResize);
+      fireEvent.keyDown(afterResize, { key: "Escape" });
       await waitFor(() => {
         expect(screen.queryByRole("dialog", { name: "Usage settings" })).toBeNull();
         expect(cta).toHaveFocus();
@@ -481,8 +489,9 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
       document.documentElement.classList.toggle("light", shellMode === "light");
       useThemePaletteStore.setState({ selection: "github" });
       useThemeModePreviewStore.setState({ mode: null });
+      const fixture = usageBoardData();
       mocks.info.current = { ...SERVER_INFO, is_admin: true };
-      mocks.overview.current = LOADED;
+      mocks.overview.current = { ...LOADED, data: fixture };
       const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
         const url = String(input instanceof Request ? input.url : input);
         const payload = url.includes("/events")
@@ -491,17 +500,19 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
             ? { sources: [] }
             : url.includes("/activity")
               ? { accounts: [] }
-              : {
-                  source: "builtin",
-                  format: null,
-                  url: null,
-                  can_edit: true,
-                  model_count: 1,
-                  fetched_at: 1,
-                  version: "1",
-                  state: "fresh",
-                  error: null,
-                };
+              : url.includes("/models")
+                ? { models: [] }
+                : {
+                    source: "builtin",
+                    format: null,
+                    url: null,
+                    can_edit: true,
+                    model_count: 1,
+                    fetched_at: 1,
+                    version: "1",
+                    state: "fresh",
+                    error: null,
+                  };
         return new Response(JSON.stringify(payload), {
           headers: { "Content-Type": "application/json" },
         });
@@ -523,6 +534,10 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
           github.tokens[boardMode].background,
         );
 
+        const displaySwitch = within(drawer).getByRole("switch", {
+          name: `Show ${fixture.accounts[0].display_name} on the board`,
+        });
+        expect(scroll.contains(displaySwitch)).toBe(true);
         const priceSelect = await within(drawer).findByLabelText("Price source");
         expect(scroll.contains(priceSelect)).toBe(true);
         const addPrice = within(drawer).getByRole("button", { name: "Add price source URL" });
