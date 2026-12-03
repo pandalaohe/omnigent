@@ -435,6 +435,7 @@ import {
   workflowMessage,
 } from "@/lib/workflow";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useViewportKeyboardOpen } from "@/hooks/useIOSNativeKeyboardInset";
 import { useCodexPermissionReadback } from "@/hooks/useCodexPermissionReadback";
 import {
   ConnectionIndicator,
@@ -2668,8 +2669,10 @@ export {
  */
 function ComposerStatusLine({
   codexRateLimits,
+  keyboardOpen = false,
 }: {
   codexRateLimits?: CodexRateLimitsSnapshot | null;
+  keyboardOpen?: boolean;
 }) {
   const conversationId = useChatStore((s) => s.conversationId);
   // A client-only temp id has no server session — gate the server-scoped hooks
@@ -2720,7 +2723,8 @@ function ComposerStatusLine({
       data-testid="composer-status-line"
       className={cn(
         // -mt-4 tucks under the card; pt-5.5 keeps content below the overlap.
-        "mx-auto -mt-4 flex w-full items-center justify-end gap-3 rounded-b-2xl px-4 pb-1.5 pt-5.5",
+        "mx-auto -mt-4 flex w-full items-center justify-end gap-3 rounded-b-2xl px-4 pt-5.5",
+        keyboardOpen ? "pb-0" : "pb-1.5",
         CHAT_COLUMN_WIDTH,
       )}
     >
@@ -3710,6 +3714,7 @@ function ComposerImpl(
   // Keep desktop's fast-type affordance, but let mobile users explicitly tap
   // the composer when switching back from Terminal or changing sessions.
   const isMobile = useIsMobileViewport();
+  const keyboardOpen = useViewportKeyboardOpen(isMobile);
   const preventsKeyboardSubmit = isMobile;
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
@@ -5597,9 +5602,13 @@ function ComposerImpl(
     <form
       ref={composerFormRef}
       onSubmit={handleSubmit}
+      data-keyboard-open={keyboardOpen ? "true" : undefined}
       className={cn(
         "chat-composer-form relative px-6 pb-[max(20px,env(safe-area-inset-bottom))]",
-        isMobile && "z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))]",
+        isMobile &&
+          (keyboardOpen
+            ? "z-20 px-4 pb-1"
+            : "z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))]"),
       )}
     >
       {replaceDraftDialog}
@@ -6306,7 +6315,7 @@ function ComposerImpl(
           onClose={() => setMemberEditorOpen(false)}
         />
       )}
-      <ComposerStatusLine codexRateLimits={codexRateLimits} />
+      <ComposerStatusLine codexRateLimits={codexRateLimits} keyboardOpen={keyboardOpen} />
     </form>
   );
 }

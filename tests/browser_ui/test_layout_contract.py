@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -943,3 +944,150 @@ def test_right_panel_width_journey_desktop_and_phone(
     expect(rail).not_to_be_visible()
     assert_layout(page.locator("body"), "right-panel-phone-390", shot_dir)
     page.screenshot(path=str(shot_dir / "right-panel-phone-390.png"))
+
+
+def test_phone_composer_keyboard_open_gap_contract(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Phone shrinks only the keyboard-open composer band; closed/desktop stay unchanged."""
+    chat = chat_session_contract
+    chat.seed_transcript(4)
+    chat.update_session(
+        provider_usage_limits={
+            "provider": "Codex",
+            "scope": "Weekly",
+            "captured_at": int(time.time()),
+            "windows": [{"label": "w", "aria_label": "weekly", "used_percent": 69}],
+        }
+    )
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    form = page.locator("form.chat-composer-form")
+    card = page.locator("[data-composer-card]")
+    status_line = page.get_by_test_id("composer-status-line")
+    quota = page.get_by_test_id("composer-provider-usage-limits")
+
+    # 1. Desktop (1280x800) stays unchanged.
+    open_live(page, chat, {"width": 1280, "height": 800})
+    expect(quota).to_have_text("w:69%")
+    expect(form).not_to_have_attribute("data-keyboard-open", "true")
+    expect(form).to_have_css("padding-bottom", "20px")
+    expect(status_line).to_have_css("padding-bottom", "6px")
+    assert_layout(form, "composer-desktop-1280", shot_dir)
+    page.screenshot(path=str(shot_dir / "composer-desktop-1280.png"))
+
+    # 2. Mobile browser (390x844): web visualViewport shrink tightens only while keyboard is open.
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(form).not_to_have_attribute("data-keyboard-open", "true")
+    expect(form).to_have_css("padding-bottom", "16px")
+    expect(status_line).to_have_css("padding-bottom", "6px")
+    page.evaluate(
+        """() => {
+            Object.defineProperty(
+                window.visualViewport, 'height', { configurable: true, value: 542 }
+            );
+            window.visualViewport.dispatchEvent(new Event('resize'));
+        }"""
+    )
+    expect(form).to_have_attribute("data-keyboard-open", "true")
+    expect(form).to_have_css("padding-bottom", "4px")
+    expect(status_line).to_have_css("padding-bottom", "0px")
+    expect(quota).to_have_text("w:69%")
+    # Widening to desktop while visualViewport stays shrunk clears mobile keyboard-open state.
+    page.set_viewport_size({"width": 1280, "height": 800})
+    expect(form).not_to_have_attribute("data-keyboard-open", "true")
+    expect(form).to_have_css("padding-bottom", "20px")
+    expect(status_line).to_have_css("padding-bottom", "6px")
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(form).to_have_attribute("data-keyboard-open", "true")
+    page.evaluate(
+        """() => {
+            delete window.visualViewport.height;
+            window.visualViewport.dispatchEvent(new Event('resize'));
+        }"""
+    )
+    expect(form).not_to_have_attribute("data-keyboard-open", "true")
+    expect(form).to_have_css("padding-bottom", "16px")
+    expect(status_line).to_have_css("padding-bottom", "6px")
+
+    # 3. iOS native phone (390x844, 34px bottom safe area): closes the 34px band on open.
+    page.add_init_script(
+        """(() => {
+            let kbHeight = 844;
+            const listeners = new Set();
+            window.omnigentNative = {
+                kind: "ios",
+                setDocumentScrollEnabled: () => {},
+                getKeyboardViewport: () => ({ width: window.innerWidth, height: kbHeight }),
+                onKeyboardViewportChanged: (cb) => {
+                    listeners.add(cb);
+                    return () => listeners.delete(cb);
+                },
+            };
+            window.__setSimKbHeight = (nextHeight) => {
+                kbHeight = nextHeight;
+                if (window.visualViewport) {
+                    if (nextHeight >= 844) {
+                        delete window.visualViewport.height;
+                    } else {
+                        Object.defineProperty(
+                            window.visualViewport,
+                            'height',
+                            { configurable: true, value: nextHeight }
+                        );
+                    }
+                    window.visualViewport.dispatchEvent(new Event('resize'));
+                }
+                for (const cb of listeners) cb();
+            };
+        })();"""
+    )
+    open_live(page, chat, {"width": 390, "height": 844})
+    page.evaluate(
+        "() => document.documentElement.style.setProperty("
+        "'--omnigent-android-safe-area-bottom', '34px')"
+    )
+    shell = page.locator(".app-shell")
+    if shell.get_attribute("data-sidebar-open") == "true":
+        page.get_by_test_id("sidebar-scrim").click(position={"x": 378, "y": 422}, timeout=5_000)
+        expect(shell).not_to_have_attribute("data-sidebar-open", "true")
+
+    expect(quota).to_have_text("w:69%")
+    expect(form).not_to_have_attribute("data-keyboard-open", "true")
+    expect(form).to_have_css("padding-bottom", "34px")
+    expect(status_line).to_have_css("padding-bottom", "6px")
+    closed_below = (
+        form.bounding_box()["y"]
+        + form.bounding_box()["height"]
+        - (  # type: ignore[index]
+            card.bounding_box()["y"] + card.bounding_box()["height"]  # type: ignore[index]
+        )
+    )
+    assert_layout(form, "composer-phone-keyboard-closed-390", shot_dir)
+    page.screenshot(path=str(shot_dir / "composer-phone-keyboard-closed-390.png"))
+
+    page.evaluate("() => window.__setSimKbHeight(542)")
+    expect(shell).to_have_css("height", "542px")
+    expect(form).to_have_attribute("data-keyboard-open", "true")
+    expect(form).to_have_css("padding-bottom", "4px")
+    expect(status_line).to_have_css("padding-bottom", "0px")
+    expect(quota).to_be_visible()
+    expect(quota).to_have_text("w:69%")
+    form_box = form.bounding_box()
+    card_box = card.bounding_box()
+    quota_box = quota.bounding_box()
+    assert form_box is not None and card_box is not None and quota_box is not None
+    open_below = (form_box["y"] + form_box["height"]) - (card_box["y"] + card_box["height"])
+    assert closed_below - open_below >= 35, (closed_below, open_below)
+    gap_to_keyboard = 542 - (quota_box["y"] + quota_box["height"])
+    assert 2 <= gap_to_keyboard <= 6, gap_to_keyboard
+    assert_layout(form, "composer-phone-keyboard-open-390", shot_dir)
+    page.screenshot(path=str(shot_dir / "composer-phone-keyboard-open-390.png"))
+
+    page.evaluate("() => window.__setSimKbHeight(844)")
+    expect(form).not_to_have_attribute("data-keyboard-open", "true")
+    expect(form).to_have_css("padding-bottom", "34px")
+    expect(status_line).to_have_css("padding-bottom", "6px")
