@@ -7005,8 +7005,8 @@ async def test_agy_post_prompt_background_work_reports_before_turn_settles() -> 
 
 
 @pytest.mark.asyncio
-async def test_agy_post_prompt_background_work_settles_labelled_at_30_min_bound() -> None:
-    """An agy turn whose background work never finishes settles labelled at 30 minutes."""
+async def test_agy_post_prompt_background_work_settles_labelled_at_60_min_bound() -> None:
+    """An agy turn whose background work never finishes settles labelled at 60 minutes."""
     clock = _FakeAcpClock()
     ex = AcpExecutor(AcpAgentConfig(command="agy acp", omnigent_mcp=False), clock=clock)
     clock.bind(ex)
@@ -7054,16 +7054,16 @@ async def test_agy_post_prompt_background_work_settles_labelled_at_30_min_bound(
     )
     ex._pending[prompt_id[0]].set_result({"result": {"stopReason": "end_turn"}})
 
-    await clock.advance(1799.0)
+    await clock.advance(3599.0)
     assert not task.done()
     await clock.advance(1.0)
     await asyncio.wait_for(task, timeout=2.0)
 
     assert not any(isinstance(ev, ExecutorError) for ev in events)
     assert isinstance(events[-1], TurnComplete)
-    assert "30 minutes" in (events[-1].response or "")
+    assert "60 minutes" in (events[-1].response or "")
     assert "still running" in (events[-1].response or "")
-    assert any(isinstance(ev, TextChunk) and "30 minutes" in ev.text for ev in events)
+    assert any(isinstance(ev, TextChunk) and "60 minutes" in ev.text for ev in events)
 
 
 @pytest.mark.asyncio
@@ -7729,10 +7729,10 @@ async def test_agy_post_prompt_bounded_request_aborts_on_deadline_and_interrupt(
     await asyncio.wait_for(elicit_started.wait(), timeout=2.0)
 
     if abort_mode == "deadline":
-        await clock.advance(1740.0)  # Reaches exact 1800s post-prompt bound.
+        await clock.advance(3540.0)  # Reaches exact 3600s post-prompt bound.
         await asyncio.wait_for(task, timeout=2.0)
         assert isinstance(events[-1], TurnComplete)
-        assert "30 minutes" in (events[-1].response or "")
+        assert "60 minutes" in (events[-1].response or "")
         assert "still running" in (events[-1].response or "")
     else:
         if abort_mode == "approval_future_cancelled":
@@ -7967,7 +7967,7 @@ async def test_agy_foreground_request_and_blocked_abort_send_respect_30m_bound(
 
         # Prompt ends while the Phase 1 permission request is still awaiting.
         feed({"jsonrpc": "2.0", "id": prompt_id[0], "result": {"stopReason": "end_turn"}})
-        await clock.advance(1800.0)
+        await clock.advance(3600.0)
         await asyncio.wait_for(abort_attempted.wait(), timeout=2.0)
         await asyncio.wait_for(task, timeout=2.0)
     finally:
@@ -7977,7 +7977,7 @@ async def test_agy_foreground_request_and_blocked_abort_send_respect_30m_bound(
             await ex._reader_task
 
     assert isinstance(events[-1], TurnComplete)
-    assert "30 minutes" in (events[-1].response or "")
+    assert "60 minutes" in (events[-1].response or "")
     assert "still running" in (events[-1].response or "")
 
 
@@ -8653,7 +8653,7 @@ async def test_acp_phase2_read_backfill_policy_aborts_at_deadline_without_readin
             ),
         )
         await asyncio.wait_for(policy_entered.wait(), timeout=2.0)
-        await clock.advance(1745.0)
+        await clock.advance(3545.0)
         await asyncio.wait_for(task, timeout=2.0)
     finally:
         never_returns.set()
@@ -8671,7 +8671,7 @@ async def test_acp_phase2_read_backfill_policy_aborts_at_deadline_without_readin
     assert completions[0].status == ToolCallStatus.ERROR
     assert completions[0].result == _AGY_MISSING_READ_BODY
     assert isinstance(events[-1], TurnComplete)
-    assert "30 minutes" in (events[-1].response or "")
+    assert "60 minutes" in (events[-1].response or "")
 
 
 @pytest.mark.asyncio

@@ -378,8 +378,9 @@ _RUNNING_TOOL_TIMEOUT_SECONDS = 3600.0
 _ACP_IDLE_TRACE_LIMIT = 20
 _ACP_TRACE_LABEL = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 
-# Upper bound for Antigravity background notification and post-prompt waits.
-_AGY_BACKGROUND_WAIT_SECONDS = 30.0 * 60.0
+# Upper bound for Antigravity background notification and post-prompt waits,
+# matching the harness's one-hour idle window for running tools.
+_AGY_BACKGROUND_WAIT_SECONDS = _RUNNING_TOOL_TIMEOUT_SECONDS
 # agy needs time to resume after its notification timer expires.
 _AGY_NOTIFICATION_RESUME_GRACE_SECONDS = 10.0
 # Quiet settle window after Antigravity background work clears, so a follow-up
