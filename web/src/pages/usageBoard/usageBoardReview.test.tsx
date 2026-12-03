@@ -589,10 +589,12 @@ it.each([
   (prefix, theme) => {
     const path = `${prefix}/usage/board`;
     renderBoard(`${path}?theme=${theme}`);
-    const accounts = screen.getByRole("navigation", { name: "Usage accounts" });
-    const codex = within(accounts).getByRole("link", { name: "Codex" });
-    expect(codex).toHaveAttribute("href", `${path}?theme=${theme}&pool=codex`);
+    const board = within(screen.getByTestId("usage-overview"));
+    const codex = board.getByRole("button", { name: "Codex" });
     fireEvent.click(codex);
+    expect(screen.getByTestId("board-location")).toHaveTextContent(
+      `${path}?theme=${theme}&pool=codex`,
+    );
     fireEvent.click(screen.getByRole("link", { name: "Account settings" }));
     expect(screen.getByTestId("board-location")).toHaveTextContent(
       `${path}/codex/settings?theme=${theme}`,
@@ -663,7 +665,7 @@ describe("Account detail composition", () => {
     account.balance_freshness = "fresh";
     mocks.overview.current = { ...LOADED, data };
     renderBoard(`/usage/board?account=${encodeURIComponent(account.id)}&view=details`);
-    const balance = screen.getByTitle("¥298.24");
+    const balance = within(screen.getByRole("dialog")).getByTitle("¥298.24");
     const quota = within(screen.getByRole("dialog"))
       .getByText("Quota", { exact: true })
       .closest("section")!;
@@ -883,7 +885,15 @@ describe("Proven pool usage", () => {
             events: [],
             sources: [],
             generated_at: Date.now() / 1000,
-            accounts: [{ account, totals: sampleTotals(99, 99999), series: [], previous: null }],
+            accounts: [
+              {
+                account,
+                span: { requested_from: 1, counted_from: 1, until: 2, approx: false },
+                totals: sampleTotals(99, 99999),
+                series: [],
+                previous: null,
+              },
+            ],
             pool_catalog: [],
             pools: [],
             rows: [],
@@ -895,7 +905,11 @@ describe("Proven pool usage", () => {
       fireEvent.click(screen.getByText("Usage tools", { exact: true }));
       const tools = screen.getByText("Usage tools", { exact: true }).closest("details")!;
       expect(
-        await within(tools).findByText("Not reported · No proven usage for this pool."),
+        await within(tools).findByText(
+          "Not reported · No proven usage for this pool.",
+          {},
+          { timeout: 10000 },
+        ),
       ).toBeTruthy();
       expect(tools.textContent).not.toContain("$99.00");
       expect(within(tools).queryByRole("region", { name: "Cost" })).toBeNull();

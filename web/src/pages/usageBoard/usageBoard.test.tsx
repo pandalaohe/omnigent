@@ -139,31 +139,30 @@ describe("formatting", () => {
 });
 
 describe("board", () => {
-  it("opens on All with one quota row and switch per visible account", () => {
+  it("shows one card per visible pool and gives quota plus Credits two columns", () => {
     const data = usageBoardData();
+    data.accounts[0].balances = [{ id: "credits", remaining: 49_651, unit: "credits" }];
     mocks.overview.current = { ...LOADED, data };
     renderRoute();
-    const accounts = screen.getByRole("navigation", { name: "Usage accounts" });
-    expect(within(accounts).getAllByRole("link")).toHaveLength(data.accounts.length + 1);
-    expect(within(accounts).getByRole("link", { name: "All" })).toHaveAttribute(
-      "aria-current",
-      "true",
-    );
-    const quota = screen.getByRole("heading", { name: "Quota" }).closest("section")!;
-    expect(within(quota).getAllByRole("listitem")).toHaveLength(data.accounts.length);
-    const grok = within(quota).getByRole("link", { name: /Grok/ });
-    expect(within(grok).getByTestId("usage-ring")).toHaveAttribute("data-state", "none");
+    const board = within(screen.getByTestId("usage-overview"));
+    expect(board.getAllByTestId("usage-tile")).toHaveLength(data.accounts.length);
+    const codex = board.getByRole("button", { name: "Codex" }).closest("article");
+    expect(codex).toHaveAttribute("data-span", "2");
+    expect(within(codex!).getByTestId("usage-balances")).toBeVisible();
+    const grok = board.getByRole("button", { name: "Grok" }).closest("article");
+    expect(grok).toHaveAttribute("data-span", "1");
+    expect(within(grok!).getByTestId("usage-ring")).toHaveAttribute("data-state", "none");
   });
 
   it("selects an account in the URL and displays every quota window", async () => {
     mocks.overview.current = { ...LOADED, data: usageBoardData() };
     renderRoute();
-    const accounts = screen.getByRole("navigation", { name: "Usage accounts" });
-    const codex = within(accounts).getByRole("link", { name: "Codex" });
-    const claude = within(accounts).getByRole("link", { name: "Claude" });
-    expect(codex).toHaveAttribute("href", "/usage/board?pool=codex");
-    codex.click();
-    await waitFor(() => expect(codex).toHaveAttribute("aria-current", "true"));
+    const board = within(screen.getByTestId("usage-overview"));
+    const codex = board.getByRole("button", { name: "Codex" });
+    const claude = board.getByRole("button", { name: "Claude" });
+    fireEvent.click(codex);
+    await waitFor(() => expect(codex).toHaveAttribute("aria-expanded", "true"));
+    expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board?pool=codex");
     const drawer = screen.getByRole("dialog", { name: "Codex" });
     expect(within(drawer).getAllByText(/^Resets /)).toHaveLength(2);
     expect(screen.getByTestId("usage-overview")).toBeVisible();
@@ -209,7 +208,9 @@ describe("board", () => {
     expect(within(quota).getByTestId("usage-ring")).toHaveAttribute("data-tone", "mute");
     cleanup();
     renderRoute("/usage/board?account=litellm");
-    expect(screen.getByTestId("usage-figure").textContent).toContain("$41.00");
+    expect(within(screen.getByRole("dialog")).getByTestId("usage-figure")).toHaveTextContent(
+      "$41.00",
+    );
   });
 
   it("keeps settings controls off the board and the detail page", async () => {

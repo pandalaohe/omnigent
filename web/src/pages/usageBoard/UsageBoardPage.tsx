@@ -11,35 +11,13 @@ import { Button } from "@/components/ui/button";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageAccountPage } from "./UsageAccountPage";
 import { UsageDrawer } from "./UsageDrawer";
-import {
-  overviewRange,
-  UsageAccountCost,
-  UsageOverviewHosts,
-  useOverviewCostReads,
-} from "./UsageAccountCost";
 import { UsageBoardFrame } from "./UsageBoardFrame";
-import { UsageEvents } from "./UsageEvents";
-import { UsageName } from "./UsageName";
-import { UsagePricingSummary } from "./UsagePricingPanel";
-import { UsageRing } from "./UsageRing";
-import { useUsageOverview, type UsageAccountView } from "./usageBoardData";
-import { formatPercentReading, formatTimeLeft, windowName } from "./usageBoardFormat";
+import { useUsageOverview } from "./usageBoardData";
+import { useUsageActivity } from "./usageActivityData";
+import { UsageTile } from "./UsageTile";
 import { boardBands } from "./usageBoardLayout";
-import { isStale } from "./usageBoardSelect";
+import { renewalOf } from "./usageBoardSelect";
 import { t } from "./usageText";
-
-function tightest(account: UsageAccountView) {
-  const windows = account.windows.filter((window) => !window.past_reset);
-  return (
-    windows.reduce<(typeof windows)[number] | null>((best, window) => {
-      if (window.remaining_pct === null) return best;
-      return window.remaining_pct < (best?.remaining_pct ?? Infinity) ? window : best;
-    }, null) ??
-    windows.find((window) => window.id === account.deciding_window) ??
-    windows[0] ??
-    null
-  );
-}
 
 export function UsageBoardPage() {
   const boardPath = useBoardPath();
@@ -48,19 +26,21 @@ export function UsageBoardPage() {
   const overview = useUsageOverview(true);
   const [search, setSearch] = useSearchParams();
   const rawAccounts = overview.data?.accounts ?? [];
-  const accounts = boardBands(board, rawAccounts).flatMap((band) => band.accounts);
+  const bands = boardBands(board, rawAccounts);
+  const hasPools = bands.some((band) => band.accounts.length > 0);
   const location = useLocation();
   const navigate = useNavigate();
   const pool = search.get("settings") === "1" ? null : search.get("pool");
   const focus = search.get("focus");
   const selectedAccount = rawAccounts.find((item) => item.id === pool);
-  const reads = useOverviewCostReads(undefined, accounts.length > 0);
-  const selectedRange = overviewRange(search.get("range"));
+  const period = useUsageActivity(undefined, hasPools, { key: "period" });
+  const amounts = new Map(period.data?.accounts.map((amount) => [amount.account, amount]));
 
-  function poolSearch(accountId?: string) {
+  function poolSearch(accountId?: string, group?: string) {
     const next = clearUsagePool(search);
     next.delete("settings");
     if (accountId) next.set("pool", accountId);
+    if (group) next.set("focus", group);
     return next;
   }
 
@@ -69,18 +49,15 @@ export function UsageBoardPage() {
     else navigate({ search: poolSearch().toString(), hash: location.hash }, { replace: true });
   }
 
-  function poolLink(accountId: string) {
-    return {
-      to: { search: poolSearch(accountId).toString(), hash: location.hash },
-      state: { fromPools: pool ? location.state?.fromPools === true : true },
-      replace: !!pool,
-      onClick(event: React.MouseEvent) {
-        if (pool !== accountId || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
-          return;
-        event.preventDefault();
-        closePool();
-      },
-    };
+  function openPool(accountId: string, group?: string) {
+    if (pool === accountId && (group === undefined || group === focus)) {
+      closePool();
+      return;
+    }
+    navigate(
+      { search: poolSearch(accountId, group).toString(), hash: location.hash },
+      { replace: !!pool, state: { fromPools: pool ? location.state?.fromPools === true : true } },
+    );
   }
 
   function openSettings() {
@@ -96,78 +73,40 @@ export function UsageBoardPage() {
       loading={overview.isPending}
       error={overview.error}
     >
-      <nav className="usage-overview-accounts" aria-label={t("overviewAccounts")}>
-        <Link to={{ search: poolSearch().toString() }} aria-current={!pool ? "true" : undefined}>
-          {t("overviewAll")}
-        </Link>
-        {accounts.map((item) => (
-          <Link
-            key={item.id}
-            {...poolLink(item.id)}
-            aria-current={pool === item.id ? "true" : undefined}
-          >
-            <UsageRing window={tightest(item)} size={18} stale={isStale(item)} />
-            <UsageName>{item.display_name}</UsageName>
-          </Link>
-        ))}
-      </nav>
-      {accounts.length ? (
-        <div data-testid="usage-overview">
-          <h2 className="usage-account-name">{t("overviewAllAccounts")}</h2>
-          <div className="usage-overview">
-            <div className="usage-overview-column">
-              <section className="usage-card">
-                <h2 className="usage-card-title">{t("overviewQuota")}</h2>
-                <ul className="usage-overview-quota">
-                  {accounts.map((item) => {
-                    const window = tightest(item);
-                    return (
-                      <li key={item.id}>
-                        <Link className="usage-row" {...poolLink(item.id)}>
-                          <UsageRing
-                            window={window}
-                            size={54}
-                            showName={false}
-                            stale={isStale(item)}
-                          />
-                          <span className="min-w-0 flex-1">
-                            <UsageName className="font-semibold">{item.display_name}</UsageName>
-                            <span className="usage-caption block">
-                              {window ? windowName(window) : t("overviewNoQuota")}
-                            </span>
-                          </span>
-                          {window && !isStale(item) ? (
-                            <span className="usage-caption text-right">
-                              {window.remaining_pct === null
-                                ? null
-                                : t("overviewRemaining", {
-                                    percent: formatPercentReading(window.remaining_pct),
-                                  })}
-                              {window.time_left_s !== null ? (
-                                <span className="block">{formatTimeLeft(window.time_left_s)}</span>
-                              ) : null}
-                            </span>
-                          ) : null}
-                        </Link>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
-              <UsageOverviewHosts
-                accounts={accounts}
-                range={selectedRange}
-                query={reads[selectedRange]}
-              />
-              <UsageEvents accounts={accounts} activity={reads.period.data} />
-            </div>
-            <div className="usage-overview-column">
-              <UsageAccountCost account={undefined} accounts={accounts} reads={reads} />
-              <div className="usage-overview-meta">
-                <UsagePricingSummary accounts={accounts} amounts={reads.period.data?.accounts} />
+      {hasPools ? (
+        <div className="usage-bands" data-testid="usage-overview">
+          {bands.map((band) => {
+            const tiles = (
+              <div className="usage-tiles">
+                {band.accounts.map((account) => (
+                  <UsageTile
+                    key={account.id}
+                    account={account}
+                    density="std"
+                    pinnedWindowId={board.windows[account.id]}
+                    renewal={renewalOf(account, board.renewals[account.id])}
+                    amount={amounts.get(account.id)}
+                    selected={pool === account.id}
+                    onOpen={() => openPool(account.id)}
+                    onOpenGroup={(group) => openPool(account.id, group)}
+                  />
+                ))}
               </div>
-            </div>
-          </div>
+            );
+            return board.bands.length ? (
+              <details key={band.id} className="usage-band" open={band.open}>
+                <summary className="usage-band-head">
+                  <span className="usage-band-title">
+                    {band.name}
+                    <span className="usage-band-count">{band.accounts.length}</span>
+                  </span>
+                </summary>
+                {tiles}
+              </details>
+            ) : (
+              <div key={band.id}>{tiles}</div>
+            );
+          })}
         </div>
       ) : rawAccounts.length === 0 && !overview.error ? (
         <section

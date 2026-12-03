@@ -61,6 +61,7 @@ interface UsageTileProps {
   density: "std" | "mini";
   /** Arrange mode: the tile shows move handles instead of the footer. */
   arrange?: boolean;
+  selected?: boolean;
   onOpen: () => void;
   onOpenGroup?: (group: string) => void;
   onMove?: (direction: -1 | 1) => void;
@@ -76,6 +77,7 @@ export function UsageTile({
   renewal,
   density,
   arrange = false,
+  selected,
   onOpen,
   onOpenGroup,
   onMove,
@@ -191,17 +193,21 @@ export function UsageTile({
   return (
     <article
       className={cn("usage-tile", wideBoxes && "usage-tile-wide")}
-      data-span={Math.min(units, 3)}
+      data-span={Math.min(units, 2)}
       data-tone={stopped ? "crit" : !wideBoxes ? displayTone(firstMain) : undefined}
       data-testid="usage-tile"
       data-account={account.id}
       onClick={(event) => {
-        if (!wideBoxes && !arrange && !(event.target as HTMLElement).closest("a, button"))
-          activate();
+        if (!arrange && !(event.target as HTMLElement).closest("a, button")) activate();
       }}
     >
       <div className="usage-tile-head">
-        <button type="button" className="usage-tile-title" onClick={activate}>
+        <button
+          type="button"
+          className="usage-tile-title"
+          aria-expanded={selected}
+          onClick={activate}
+        >
           <UsageName>{name}</UsageName>
         </button>
         <span className="usage-tile-marks">

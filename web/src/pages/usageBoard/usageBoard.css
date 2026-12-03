@@ -320,14 +320,6 @@ main[data-shell-header="visible"] .usage-scroll {
 .usage-tile[data-span="2"] {
   grid-column: span 2;
 }
-.usage-tile[data-span="3"] {
-  grid-column: span 3;
-}
-@container usage-tiles (width < 508px) {
-  .usage-tile[data-span="3"] {
-    grid-column: span 2;
-  }
-}
 @container usage-tiles (width < 336px) {
   .usage-tile[data-span] {
     grid-column: auto;
