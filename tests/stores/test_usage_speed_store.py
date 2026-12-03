@@ -98,6 +98,121 @@ def test_speed_aggregate_bounds_requests_and_account_filter(db_uri):
     assert len(service.read_speed(OWNER, by="account")["rows"]) == 2
 
 
+def test_speed_producers_store_separately_and_merge(db_uri):
+    store = UsageEvidenceStore(db_uri)
+    p = point()
+    host_a = replace(p, producer="host-a")
+    host_b = replace(p, producer="host-b", count=5, bucket_counts=[2, 3, 0])
+
+    def requests(producer, count):
+        return replace(
+            p,
+            producer=producer,
+            metric="requests",
+            unit="{request}",
+            bounds=None,
+            bucket_counts=None,
+            count=count,
+        )
+
+    store.upsert_speed(OWNER, [host_a, host_b, requests("host-a", 4), requests("host-b", 6)])
+    stored = store.read_speed(OWNER, p.start_utc, p.end_utc)
+    assert len(stored) == 4
+    assert {row["producer"] for row in stored} == {"host-a", "host-b"}
+
+    # A lower replay is held for its own producer only.
+    assert store.upsert_speed(OWNER, [replace(host_a, count=1, bucket_counts=[0, 1, 0])]) == 1
+    [row] = UsageEvidenceService(store).read_speed(OWNER)["rows"]
+    assert row["hours"] == 1
+    assert row["ttft"]["count"] == 8
+    assert row["ttft"]["bucket_counts"] == [3, 5, 0]
+    assert row["requests"] == 10
+
+    store.upsert_speed(
+        OWNER,
+        [
+            replace(host_a, account_id="incomplete"),
+            replace(host_b, account_id="incomplete"),
+            replace(requests("host-a", 4), account_id="incomplete"),
+        ],
+    )
+    [incomplete] = UsageEvidenceService(store).read_speed(OWNER, account="incomplete")["rows"]
+    assert incomplete["requests"] is None
+
+
+def test_speed_named_replay_adopts_legacy_row(db_uri):
+    store = UsageEvidenceStore(db_uri)
+    p = point()
+    store.upsert_speed(OWNER, [p])
+    host_a = replace(p, producer="host-a")
+    lower = replace(host_a, count=2, bucket_counts=[1, 1, 0])
+    assert store.upsert_speed(OWNER, [lower]) == 1
+    stored = store.read_speed(OWNER, p.start_utc, p.end_utc)
+    assert len(stored) == 1 and stored[0]["producer"] == ""
+    assert stored[0]["count"] == 3
+
+    assert store.upsert_speed(OWNER, [host_a]) == 0
+    stored = store.read_speed(OWNER, p.start_utc, p.end_utc)
+    assert len(stored) == 1 and stored[0]["producer"] == "host-a"
+
+    corrected = replace(host_a, count=2, bucket_counts=[1, 1, 0], correction=True)
+    assert store.upsert_speed(OWNER, [corrected]) == 0
+    store.upsert_speed(OWNER, [replace(p, producer="host-b", count=5, bucket_counts=[2, 3, 0])])
+    stored = store.read_speed(OWNER, p.start_utc, p.end_utc)
+    assert len(stored) == 2
+    [row] = UsageEvidenceService(store).read_speed(OWNER)["rows"]
+    assert row["ttft"]["count"] == 7
+    assert row["ttft"]["bucket_counts"] == [3, 4, 0]
+
+    direct = replace(p, account_id="direct")
+    store.upsert_speed(OWNER, [direct])
+    assert (
+        store.upsert_speed(
+            OWNER,
+            [
+                replace(
+                    direct,
+                    producer="host-a",
+                    count=2,
+                    bucket_counts=[1, 1, 0],
+                    correction=True,
+                )
+            ],
+        )
+        == 0
+    )
+    adopted = store.read_speed(OWNER, p.start_utc, p.end_utc, account="direct")
+    assert len(adopted) == 1
+    assert (adopted[0]["producer"], adopted[0]["count"]) == ("host-a", 2)
+
+
+def test_speed_producer_bounds_conflict_excludes_whole_interval(db_uri):
+    store = UsageEvidenceStore(db_uri)
+    p = point()
+    for account, bounds, counts in (
+        ("equal-length", [0.2, 1.0], [2, 3, 0]),
+        ("different-length", [0.1, 0.5, 1.0], [2, 2, 1, 0]),
+    ):
+        store.upsert_speed(
+            OWNER,
+            [
+                replace(p, account_id=account, producer="host-a"),
+                replace(
+                    p,
+                    account_id=account,
+                    producer="host-b",
+                    bounds=bounds,
+                    bucket_counts=counts,
+                    count=5,
+                ),
+            ],
+        )
+        [row] = UsageEvidenceService(store).read_speed(OWNER, account=account)["rows"]
+        assert row["hours"] == 0
+        assert row["ttft"] is None
+        assert row["excluded_hours"][0]["reason"] == "bounds-changed"
+
+
 def test_speed_removal_and_retention(db_uri):
     store = UsageEvidenceStore(db_uri)
     p = point()

@@ -3698,6 +3698,7 @@ class SqlUsageSpeedPoint(OmnigentBase):
     owner_id: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
     account_id: Mapped[str] = mapped_column(_usage_evidence_key(64), primary_key=True, default="")
     model: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
+    producer: Mapped[str] = mapped_column(_usage_evidence_key(128), primary_key=True, default="")
     metric: Mapped[str] = mapped_column(String(16), primary_key=True)
     start_utc: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     end_utc: Mapped[int] = mapped_column(BigInteger, primary_key=True)
