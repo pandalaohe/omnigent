@@ -1,10 +1,10 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useIOSNativeKeyboardInset } from "./useIOSNativeKeyboardInset";
+import { useIOSNativeKeyboardInset, useViewportKeyboardOpen } from "./useIOSNativeKeyboardInset";
 import { useIOSViewportLock } from "./useIOSViewportLock";
 
 const HEIGHT_VAR = "--omnigent-viewport-height";
-let viewport: EventTarget & { height: number; offsetTop: number };
+let viewport: EventTarget & { height: number; offsetTop: number; scale?: number };
 let nativeViewport: { width: number; height: number } | null;
 let nativeListeners: Set<() => void>;
 let setDocumentScrollEnabled: ReturnType<typeof vi.fn>;
@@ -171,5 +171,55 @@ describe("iOS keyboard layout", () => {
     changeKeyboard(464, 464);
     expect(shellHeight()).toBe("");
     expect(result.current).toBe(0);
+  });
+});
+
+describe("useViewportKeyboardOpen", () => {
+  it("tracks docked iOS native keyboards and ignores floating iPad toolbars", () => {
+    const { result } = renderHook(() => useViewportKeyboardOpen(true));
+    expect(result.current).toBe(false);
+
+    changeKeyboard(685, 834);
+    expect(result.current).toBe(false);
+
+    changeKeyboard(542, 542);
+    expect(result.current).toBe(true);
+
+    changeKeyboard(834, 834);
+    expect(result.current).toBe(false);
+  });
+
+  it("tracks web visualViewport shrinks above threshold, ignores zoom/floating toolbars, and stays false when disabled", () => {
+    vi.stubGlobal("omnigentNative", undefined);
+    vi.stubGlobal("innerWidth", 390);
+    vi.stubGlobal("innerHeight", 844);
+    viewport.height = 844;
+    viewport.scale = 1;
+
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useViewportKeyboardOpen(enabled),
+      { initialProps: { enabled: true } },
+    );
+    expect(result.current).toBe(false);
+
+    // Browser chrome or floating toolbar (< 160px) does not trigger keyboard-open.
+    changeKeyboard(695, 844);
+    expect(result.current).toBe(false);
+
+    // Pinch-zoom shrinks visualViewport height without a software keyboard.
+    viewport.scale = 1.25;
+    changeKeyboard(675, 844);
+    expect(result.current).toBe(false);
+
+    // A real keyboard opening while zoomed shrinks visualViewport further.
+    changeKeyboard(434, 844);
+    expect(result.current).toBe(true);
+
+    viewport.scale = 1;
+    changeKeyboard(542, 844);
+    expect(result.current).toBe(true);
+
+    rerender({ enabled: false });
+    expect(result.current).toBe(false);
   });
 });

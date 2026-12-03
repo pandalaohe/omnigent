@@ -14,7 +14,7 @@ import type * as UseHarnessInventoryModule from "@/hooks/useHarnessInventory";
 import type * as UseSessionLiveMcpServersModule from "@/hooks/useSessionLiveMcpServers";
 import type * as UseAgentsModule from "@/hooks/useAgents";
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -622,6 +622,79 @@ describe("Composer status line (branch + context ring)", () => {
     expect(quota.closest('[data-testid="composer-status-line"]')).not.toBeNull();
     expect(ring.closest('[data-testid="composer-workspace-controls"]')).not.toBeNull();
   });
+
+  it.each([true, false])(
+    "tightens status-line and form bottom padding only on mobile while the keyboard is open (mobile=%s)",
+    (mobile) => {
+      const mediaQuery = window.matchMedia("(max-width: 1180.98px)");
+      vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+        ...mediaQuery,
+        media: query,
+        matches: mobile && query === "(max-width: 1180.98px)",
+      }));
+      const viewport = Object.assign(new EventTarget(), { height: 844, offsetTop: 0 });
+      vi.stubGlobal("innerHeight", 844);
+      vi.stubGlobal("visualViewport", viewport);
+      try {
+        const codexRateLimits: NonNullable<Parameters<typeof Composer>[0]["codexRateLimits"]> = {
+          captured_at: Math.floor(Date.now() / 1000),
+          limits: [
+            {
+              limit_id: "codex",
+              windows: [{ kind: "secondary", used_percent: 69, window_duration_mins: 10_080 }],
+            },
+          ],
+        };
+        useChatStore.setState({
+          sessionHarness: "codex-native",
+          llmModel: "gpt-5.6-sol",
+        });
+
+        const { container } = renderComposer({ codexRateLimits });
+        const form = container.querySelector("form.chat-composer-form");
+        const tray = statusLine();
+        const quota = screen.getByTestId("composer-provider-usage-limits");
+        expect(quota).toHaveTextContent("w:69%");
+        expect(form).not.toHaveAttribute("data-keyboard-open");
+        expect(tray).toHaveClass("pb-1.5");
+        expect(tray).not.toHaveClass("pb-0");
+        if (mobile) {
+          expect(form).toHaveClass("pb-[max(16px,env(safe-area-inset-bottom))]");
+        } else {
+          expect(form).toHaveClass("pb-[max(20px,env(safe-area-inset-bottom))]");
+        }
+
+        act(() => {
+          viewport.height = 542;
+          viewport.dispatchEvent(new Event("resize"));
+        });
+
+        expect(quota.closest('[data-testid="composer-status-line"]')).toBe(tray);
+        if (mobile) {
+          expect(form).toHaveAttribute("data-keyboard-open", "true");
+          expect(form).toHaveClass("pb-1");
+          expect(form).not.toHaveClass("pb-[max(16px,env(safe-area-inset-bottom))]");
+          expect(tray).toHaveClass("pb-0");
+          expect(tray).not.toHaveClass("pb-1.5");
+        } else {
+          expect(form).not.toHaveAttribute("data-keyboard-open");
+          expect(form).toHaveClass("pb-[max(20px,env(safe-area-inset-bottom))]");
+          expect(tray).toHaveClass("pb-1.5");
+        }
+
+        act(() => {
+          viewport.height = 844;
+          viewport.dispatchEvent(new Event("resize"));
+        });
+
+        expect(form).not.toHaveAttribute("data-keyboard-open");
+        expect(tray).toHaveClass("pb-1.5");
+        expect(tray).not.toHaveClass("pb-0");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("keeps the last Codex reading when the Host has no fresh measurement", () => {
     bindHost("windows-pc");

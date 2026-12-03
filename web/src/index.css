@@ -2252,8 +2252,8 @@ html[data-electron-mac] .breadcrumb-folder {
     );
   }
 
-  [data-ios-native] .chat-composer-form,
-  [data-android-native] .chat-composer-form {
+  [data-ios-native] .chat-composer-form:not([data-keyboard-open="true"]),
+  [data-android-native] .chat-composer-form:not([data-keyboard-open="true"]) {
     padding-bottom: max(16px, var(--omnigent-safe-bottom));
   }
 }
