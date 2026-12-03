@@ -53,6 +53,9 @@ _FOLDED_ROLE = "folded"
 # With no native child list, one process-table walk is at most this frequent
 # even while the server holds a fast-sampling lease.
 _FALLBACK_TREE_INTERVAL_S = 60.0
+# Swap changes slowly and psutil.swap_memory() is expensive on Windows (~330 ms
+# per call), so sample it at most once per minute even under a 10 s fast lease.
+_SWAP_SAMPLE_INTERVAL_S = 60.0
 
 _CHILD_BUFFER_SIZE = 1024
 
@@ -184,6 +187,7 @@ class ResourceSampler:
         self._fresh_proc_cache: dict[tuple[int, float], _ProcSample] = {}
         self._native_supported: bool | None = None
         self._fallback_tree: tuple[float, dict[int, list[int]]] | None = None
+        self._swap_cache: tuple[float, tuple[int | None, int | None]] | None = None
         self._cpu_reading_usable = False
 
     def sample(
@@ -394,11 +398,7 @@ class ResourceSampler:
             cpu_count = psutil.cpu_count(logical=True)
         except Exception:  # noqa: BLE001 — independent optional metric
             cpu_count = None
-        try:
-            swap = psutil.swap_memory()
-            swap_used, swap_total = int(swap.used), int(swap.total)
-        except Exception:  # noqa: BLE001
-            swap_used = swap_total = None
+        swap_used, swap_total = self._sample_swap_memory()
         if telemetry_snap is not None and telemetry_snap.mem_sampled:
             mem_used = telemetry_snap.mem_used
             mem_total = telemetry_snap.mem_total
@@ -451,6 +451,19 @@ class ResourceSampler:
             gpu=gpu_frame,
             user_idle_s=user_idle_s,
         )
+
+    def _sample_swap_memory(self) -> tuple[int | None, int | None]:
+        now = time.monotonic()
+        cached = self._swap_cache
+        if cached is not None and now - cached[0] < _SWAP_SAMPLE_INTERVAL_S:
+            return cached[1]
+        try:
+            swap = psutil.swap_memory()
+            reading: tuple[int | None, int | None] = (int(swap.used), int(swap.total))
+        except Exception:  # noqa: BLE001
+            reading = (None, None)
+        self._swap_cache = (now, reading)
+        return reading
 
     def _machine_cpu_pct(self) -> float:
         self._cpu_reading_usable = False

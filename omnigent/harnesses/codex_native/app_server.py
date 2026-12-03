@@ -216,7 +216,7 @@ _PICKER_CATALOG_WAIT_SECONDS = 2.0
 # Optional attribution gets separate bounds for cold app-server startup and
 # config/read. The request stays short even when the server takes time to start.
 _PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS = 2.0
-_PROVIDER_PROBE_READ_TIMEOUT_SECONDS = 1.0
+_PROVIDER_PROBE_READ_TIMEOUT_SECONDS = 3.0
 _PROVIDER_ATTRIBUTION_WRITE_TIMEOUT_SECONDS = 0.1
 _MODEL_DISCOVERY_CACHE_SECONDS = 300.0
 _CONTEXT_CATALOG_TIMEOUT_SECONDS = 2.0

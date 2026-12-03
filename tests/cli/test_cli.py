@@ -4796,9 +4796,11 @@ def test_run_harness_acp_slug_embeds_with_remote_server(
     assert env["HARNESS_ACP_COMMAND"] == "agent stdio"
 
 
+@pytest.mark.parametrize("init_timeout_s", [120, 180])
 def test_run_harness_acp_slug_embeds_all_fields(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    init_timeout_s: int,
 ) -> None:
     """All ACP agent fields survive --harness acp:<slug> embedding round-trip.
 
@@ -4828,7 +4830,7 @@ def test_run_harness_acp_slug_embeds_all_fields(
                             "send_model": True,
                             "model": "qwen-vl-max",
                             "env_passthrough": ["QWEN_API_KEY"],
-                            "init_timeout_s": 120,
+                            "init_timeout_s": init_timeout_s,
                             "slug": "qwen",
                             "permission_concepts": {"review": "read-only"},
                         }
@@ -4859,7 +4861,7 @@ def test_run_harness_acp_slug_embeds_all_fields(
     assert acp_agent["send_model"] is True
     assert acp_agent["model"] == "qwen-vl-max"
     assert acp_agent["env_passthrough"] == ["QWEN_API_KEY"]
-    assert acp_agent["init_timeout_s"] == 120
+    assert acp_agent["init_timeout_s"] == init_timeout_s
     assert acp_agent["permission_concepts"] == {"review": "read-only"}
     # Verify spawn env respects the embedded fields
     env = _build_acp_spawn_env(load(generated))
@@ -4868,7 +4870,7 @@ def test_run_harness_acp_slug_embeds_all_fields(
     assert env["HARNESS_ACP_SEND_MODEL"] == "1"
     assert env["HARNESS_ACP_MODEL"] == "qwen-vl-max"
     assert env["HARNESS_ACP_ENV_PASSTHROUGH"] == "QWEN_API_KEY"
-    assert env["HARNESS_ACP_INIT_TIMEOUT_S"] == "120.0"
+    assert env["HARNESS_ACP_INIT_TIMEOUT_S"] == f"{float(init_timeout_s)}"
     assert json.loads(env["HARNESS_ACP_PERMISSION_CONCEPTS"]) == {"review": "read-only"}
 
 

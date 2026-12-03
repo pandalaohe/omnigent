@@ -128,7 +128,10 @@ from omnigent.models.model_catalog_store import (
     read_catalog,
     write_catalog,
 )
-from omnigent.onboarding.acp_auth import classify_permission_options
+from omnigent.onboarding.acp_auth import (
+    DEFAULT_ACP_INIT_TIMEOUT_S,
+    classify_permission_options,
+)
 from omnigent.process_logging import current_process_log_path, display_log_path
 from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
@@ -475,8 +478,9 @@ _RUNNING_TOOL_TIMEOUT_SECONDS = 3600.0
 _ACP_IDLE_TRACE_LIMIT = 20
 _ACP_TRACE_LABEL = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 
-# Upper bound for Antigravity background notification and post-prompt waits.
-_AGY_BACKGROUND_WAIT_SECONDS = 30.0 * 60.0
+# Upper bound for Antigravity background notification and post-prompt waits,
+# matching the harness's one-hour idle window for running tools.
+_AGY_BACKGROUND_WAIT_SECONDS = _RUNNING_TOOL_TIMEOUT_SECONDS
 # agy needs time to resume after its notification timer expires.
 _AGY_NOTIFICATION_RESUME_GRACE_SECONDS = 10.0
 # Quiet settle window after Antigravity background work clears, so a follow-up
@@ -500,7 +504,7 @@ def _accumulate_acp_usage(acc: dict[str, int], part: dict[str, Any] | None) -> N
 
 
 # Default deadline for each initial ACP handshake / session setup RPC.
-_INIT_TIMEOUT_SECONDS = 180.0
+_INIT_TIMEOUT_SECONDS = DEFAULT_ACP_INIT_TIMEOUT_S
 
 # Agent stderr kept for diagnostics: how many trailing lines to retain, how many
 # to quote in a turn error, and the per-line cap (a chatty CLI can emit one

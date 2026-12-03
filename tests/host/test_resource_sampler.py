@@ -457,3 +457,85 @@ def test_payload_cap_folds_remaining_rows_under_nearest_kept_parent() -> None:
     assert summary.cpu_pct == 14.0
     assert summary.rss == 14
     assert summary.started_at is None
+
+
+def test_swap_memory_is_cached_for_sixty_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = SimpleNamespace(value=100.0)
+    monkeypatch.setattr(
+        sampler_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.value,
+            time=lambda: clock.value,
+        ),
+    )
+    calls = 0
+
+    def fake_swap() -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(used=calls * 10, total=1000)
+
+    monkeypatch.setattr(sampler_mod.psutil, "swap_memory", fake_swap)
+    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid())
+
+    first = sampler._machine_metrics()
+    assert (first.swap_used, first.swap_total) == (10, 1000)
+    assert calls == 1
+
+    # Fast-cadence samples inside 60 s reuse the cached swap reading.
+    for delta in (10.0, 20.0, 50.0, 59.0):
+        clock.value = 100.0 + delta
+        cached = sampler._machine_metrics()
+        assert (cached.swap_used, cached.swap_total) == (10, 1000)
+    assert calls == 1
+
+    # Once 60 s elapse, swap_memory is sampled again.
+    clock.value = 160.0
+    refreshed = sampler._machine_metrics()
+    assert (refreshed.swap_used, refreshed.swap_total) == (20, 1000)
+    assert calls == 2
+
+
+def test_failed_swap_memory_is_cached_for_sixty_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = SimpleNamespace(value=100.0)
+    monkeypatch.setattr(
+        sampler_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.value,
+            time=lambda: clock.value,
+        ),
+    )
+    calls = 0
+
+    def failing_swap() -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        raise OSError("swap unavailable")
+
+    monkeypatch.setattr(sampler_mod.psutil, "swap_memory", failing_swap)
+    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid())
+
+    first = sampler._machine_metrics()
+    assert (first.swap_used, first.swap_total) == (None, None)
+    assert calls == 1
+
+    # Fast-cadence samples inside 60 s do not hammer a failing swap_memory().
+    for delta in (10.0, 20.0, 50.0, 59.0):
+        clock.value = 100.0 + delta
+        cached = sampler._machine_metrics()
+        assert (cached.swap_used, cached.swap_total) == (None, None)
+    assert calls == 1
+
+    # After 60 s elapse, the sampler retries once.
+    clock.value = 160.0
+    retried = sampler._machine_metrics()
+    assert (retried.swap_used, retried.swap_total) == (None, None)
+    assert calls == 2

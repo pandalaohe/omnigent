@@ -9,18 +9,19 @@ from omnigent.onboarding.acp_auth import (
 )
 
 
-@pytest.mark.parametrize("value", [120, 0.5])
+@pytest.mark.parametrize("value", [30, 120, 180, 0.5])
 def test_init_timeout_parses_and_round_trips(value: float) -> None:
     row = {"name": "Slow", "command": "slow acp", "init_timeout_s": value}
     entries = acp_agents({"acp": {"agents": [row]}})
     assert entries[0].init_timeout_s == value
+    assert entries[0].init_timeout_explicit is True
     assert acp_agents_settings(entries) == {"acp": {"agents": [row]}}
 
 
-def test_init_timeout_defaults_to_thirty_seconds() -> None:
+def test_init_timeout_defaults_to_one_hundred_eighty_seconds() -> None:
     row = {"name": "Fast", "command": "fast acp"}
     entries = acp_agents({"acp": {"agents": [row]}})
-    assert entries[0].init_timeout_s == 30.0
+    assert entries[0].init_timeout_s == 180.0
     assert acp_agents_settings(entries) == {"acp": {"agents": [row]}}
 
 

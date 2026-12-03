@@ -78,6 +78,7 @@ from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.onboarding.acp_auth import (
+    DEFAULT_ACP_INIT_TIMEOUT_S,
     AcpAgentEntry,
     classify_permission_options,
     parse_init_timeout_s,
@@ -197,6 +198,15 @@ async def probe_agy_startup_models(entry: AcpAgentEntry) -> list[dict[str, objec
             executor._cleanup_agy_runtime_temp_dir()
 
 
+def _resolve_probe_timeout_s(entry: AcpAgentEntry, timeout_s: float | None) -> float:
+    """Resolve the model-probe budget, keeping un-overridden defaults inside 60 s."""
+    if timeout_s is not None:
+        return parse_init_timeout_s(timeout_s)
+    return parse_init_timeout_s(
+        max(60.0, entry.init_timeout_s) if entry.has_custom_init_timeout else 60.0
+    )
+
+
 async def probe_acp_model_options(
     entry: AcpAgentEntry, *, timeout_s: float | None = None
 ) -> AcpProbeResult:
@@ -208,9 +218,9 @@ async def probe_acp_model_options(
     started = time.monotonic()
     timed_out_at: float | None = None
     cleanup_budget = 0.0
-    effective_timeout_s = max(60.0, entry.init_timeout_s) if timeout_s is None else timeout_s
+    effective_timeout_s = 60.0
     try:
-        effective_timeout_s = parse_init_timeout_s(effective_timeout_s)
+        effective_timeout_s = _resolve_probe_timeout_s(entry, timeout_s)
         # The default leaves 55s active: 32.3s observed plus 22.7s margin, and 5s cleanup.
         cleanup_budget = min(5.0, effective_timeout_s / 5)
         with tempfile.TemporaryDirectory(prefix="model-probe-") as cwd:
@@ -483,7 +493,7 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> AcpExecut
         host_permission_tier=False,
         inject_system_prompt=inject_system_prompt,
         init_timeout_s=parse_init_timeout_s(
-            float(os.environ.get("HARNESS_ACP_INIT_TIMEOUT_S", "180"))
+            float(os.environ.get("HARNESS_ACP_INIT_TIMEOUT_S", str(DEFAULT_ACP_INIT_TIMEOUT_S)))
         ),
         permission_concepts=parse_permission_concepts(
             json.loads(os.environ.get("HARNESS_ACP_PERMISSION_CONCEPTS", "{}"))

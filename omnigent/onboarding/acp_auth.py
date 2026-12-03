@@ -43,6 +43,9 @@ ACP_CONFIG_KEY = "acp"
 _AGENTS_FIELD = "agents"
 
 
+DEFAULT_ACP_INIT_TIMEOUT_S: float = 180.0
+
+
 @dataclass(frozen=True)
 class AcpAgentEntry:
     """One configured ACP agent.
@@ -68,7 +71,7 @@ class AcpAgentEntry:
         starts unauthenticated. Names only — values are read from the host
         environment at spawn, never stored in the config file.
     :param init_timeout_s: Positive finite seconds per initialization, authentication
-        or session-setup RPC. Defaults to 30.
+        or session-setup RPC. Defaults to 180.
     """
 
     slug: str
@@ -80,9 +83,15 @@ class AcpAgentEntry:
     omnigent_mcp: bool = True
     inject_system_prompt: bool = True
     env_passthrough: tuple[str, ...] = ()
-    init_timeout_s: float = 30.0
+    init_timeout_s: float = DEFAULT_ACP_INIT_TIMEOUT_S
+    init_timeout_explicit: bool = False
     permission_concepts: Mapping[str, str] = field(default_factory=dict)
     permission_tier: str | None = None
+
+    @property
+    def has_custom_init_timeout(self) -> bool:
+        """Whether init_timeout_s was explicitly authored or differs from the default."""
+        return self.init_timeout_explicit or self.init_timeout_s != DEFAULT_ACP_INIT_TIMEOUT_S
 
 
 def parse_permission_concepts(raw: object) -> dict[str, str]:
@@ -224,6 +233,7 @@ def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
             raise ValueError(
                 "acp agent permission_tier must be ask, plan, accept-edits, auto, or full"
             )
+        has_explicit_timeout = "init_timeout_s" in raw
         entries.append(
             AcpAgentEntry(
                 slug=slug,
@@ -235,7 +245,10 @@ def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
                 omnigent_mcp=omnigent_mcp,
                 inject_system_prompt=inject_system_prompt,
                 env_passthrough=parse_env_passthrough(raw.get("env_passthrough")),
-                init_timeout_s=parse_init_timeout_s(raw.get("init_timeout_s", 30.0)),
+                init_timeout_s=parse_init_timeout_s(
+                    raw["init_timeout_s"] if has_explicit_timeout else DEFAULT_ACP_INIT_TIMEOUT_S
+                ),
+                init_timeout_explicit=has_explicit_timeout,
                 permission_concepts=parse_permission_concepts(raw.get("permission_concepts")),
                 permission_tier=permission_tier,
             )
@@ -302,7 +315,7 @@ def acp_agents_settings(entries: list[AcpAgentEntry]) -> dict[str, object]:
             item["inject_system_prompt"] = False
         if e.env_passthrough:
             item["env_passthrough"] = list(e.env_passthrough)
-        if e.init_timeout_s != 30.0:
+        if e.has_custom_init_timeout:
             item["init_timeout_s"] = e.init_timeout_s
         if e.permission_concepts:
             item["permission_concepts"] = dict(e.permission_concepts)

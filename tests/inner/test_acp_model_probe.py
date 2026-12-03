@@ -274,3 +274,44 @@ async def test_probe_cleans_helper_after_agent_exits(tmp_path, monkeypatch, grou
         if child is not None:
             with contextlib.suppress(psutil.NoSuchProcess):
                 child.kill()
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected_timeout_s"),
+    [
+        (
+            AcpAgentEntry(slug="default-custom", name="Default", command="neutral acp"),
+            60.0,  # fits server's 65 s refresh deadline
+        ),
+        (
+            AcpAgentEntry(
+                slug="explicit-slow",
+                name="Explicit",
+                command="neutral acp",
+                init_timeout_s=120.0,
+                init_timeout_explicit=True,
+            ),
+            120.0,
+        ),
+        (
+            AcpAgentEntry(
+                slug="explicit-180",
+                name="Explicit180",
+                command="neutral acp",
+                init_timeout_s=180.0,
+                init_timeout_explicit=True,
+            ),
+            180.0,
+        ),
+    ],
+)
+def test_probe_keeps_default_budget_inside_server_refresh_window(
+    entry: AcpAgentEntry, expected_timeout_s: float
+) -> None:
+    from omnigent.inner.acp_harness import _resolve_probe_timeout_s
+    from omnigent.server.routes.hosts import _ACP_MODEL_REFRESH_TIMEOUT_S
+
+    resolved = _resolve_probe_timeout_s(entry, None)
+    assert resolved == expected_timeout_s
+    if not entry.init_timeout_explicit:
+        assert resolved < _ACP_MODEL_REFRESH_TIMEOUT_S

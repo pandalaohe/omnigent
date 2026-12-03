@@ -139,7 +139,12 @@ def command_models(output: str) -> list[dict[str, Any]]:
 def _source_catalog(harness: str, source: ModelSource) -> tuple[str, str, Any]:
     if source.lane != "agent":
         return "model-source", fingerprint_of(harness, source), None
-    from omnigent.onboarding.acp_auth import AcpAgentEntry, acp_agents, resolve_acp_agent
+    from omnigent.onboarding.acp_auth import (
+        DEFAULT_ACP_INIT_TIMEOUT_S,
+        AcpAgentEntry,
+        acp_agents,
+        resolve_acp_agent,
+    )
 
     entry = (
         resolve_acp_agent(harness[4:])
@@ -167,7 +172,12 @@ def _source_catalog(harness: str, source: ModelSource) -> tuple[str, str, Any]:
             slug=harness,
             name=row.label,
             command=join_command_argv([executable, *row.args]),
-            init_timeout_s=row.init_timeout_s if row.init_timeout_s is not None else 30.0,
+            init_timeout_s=(
+                row.init_timeout_s
+                if row.init_timeout_s is not None
+                else DEFAULT_ACP_INIT_TIMEOUT_S
+            ),
+            init_timeout_explicit=row.init_timeout_s is not None,
             permission_concepts=row.permission_concepts,
         )
     if entry is None:

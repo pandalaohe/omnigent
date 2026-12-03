@@ -6,6 +6,11 @@ import { Input } from "@/components/ui/input";
 import { useSessionCollabPreferences } from "@/hooks/useSessionCollabPreferences";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import {
+  STANDING_APPROVAL_ITEM_MAX_CHARS,
+  STANDING_APPROVAL_MAX_EXCEPTIONS,
+  STANDING_APPROVAL_MAX_KINDS,
+} from "@/lib/sessionCollabPreferences";
+import {
   ProjectSessionChoiceField,
   type ProjectChoiceOverride,
 } from "@/pages/settings/sessionChoice/ProjectSessionChoiceField";
@@ -18,9 +23,9 @@ export interface ProjectOrchestrationDraft {
 }
 
 const KNOWN_APPROVAL_KEYS = ["install", "merge", "release", "answer-child-approvals"] as const;
-const MAX_REMOVED_KINDS = 32;
-const MAX_EXCEPTIONS = 5;
-const MAX_EXCEPTION_LEN = 120;
+const MAX_REMOVED_KINDS = STANDING_APPROVAL_MAX_KINDS;
+const MAX_EXCEPTIONS = STANDING_APPROVAL_MAX_EXCEPTIONS;
+const MAX_EXCEPTION_LEN = STANDING_APPROVAL_ITEM_MAX_CHARS;
 
 export function seedOrchestrationDraft(
   orchestration: ProjectConfig["orchestration"],
@@ -406,7 +411,7 @@ export function ProjectOrchestrationView({
                 maxLength={MAX_EXCEPTION_LEN}
                 disabled={disabled || exceptions.length >= MAX_EXCEPTIONS}
                 aria-label="Approval exception"
-                placeholder="Add an exception (1–120 characters)"
+                placeholder={`Add an exception (1–${MAX_EXCEPTION_LEN} characters)`}
                 data-testid="project-orchestration-exception-input"
                 onChange={(event) => {
                   setExceptionInput(event.target.value);
@@ -434,8 +439,8 @@ export function ProjectOrchestrationView({
             {exceptionError && (
               <p role="alert" className="text-xs text-destructive">
                 {exceptionError === "length"
-                  ? "Enter an exception with 1–120 characters."
-                  : "At most 5 exceptions are allowed."}
+                  ? `Enter an exception with 1–${MAX_EXCEPTION_LEN} characters.`
+                  : `At most ${MAX_EXCEPTIONS} exceptions are allowed.`}
               </p>
             )}
           </div>

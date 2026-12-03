@@ -160,3 +160,105 @@ def test_timeout_kills_and_returns_without_waiting_for_descendants(
 
     assert time.monotonic() - started < 2.5
     assert "Pre-launch command timed out" in caplog.text
+
+
+def test_configured_pre_launch_timeout_overrides_default(
+    tmp_path: Path,
+    workspace: Path,
+    record: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pre_launch_command, "PRE_LAUNCH_TIMEOUT_S", 0.1)
+    stub = _write_stub(
+        tmp_path / "slow-ok.sh",
+        '#!/bin/sh\nsleep 0.35\nprintf "done\\n" >> "$PRE_LAUNCH_STUB_RECORD"\n',
+    )
+    config = _write_config(
+        tmp_path / "config.yaml",
+        pre_launch_command=[str(stub)],
+        pre_launch_timeout_s=2.0,
+    )
+
+    run_pre_launch_command(config, workspace)
+
+    assert record.exists()
+    assert record.read_text() == "done\n"
+
+
+def test_pre_launch_timeout_clamps_above_max(
+    tmp_path: Path,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(pre_launch_command, "PRE_LAUNCH_TIMEOUT_MAX_S", 0.25)
+    stub = _write_stub(tmp_path / "hook.sh", _TIMEOUT_STUB)
+    config = _write_config(
+        tmp_path / "config.yaml",
+        pre_launch_command=[str(stub)],
+        pre_launch_timeout_s=60.0,
+    )
+
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger=pre_launch_command.__name__):
+        run_pre_launch_command(config, workspace)
+
+    assert time.monotonic() - started < 2.5
+    assert "clamping" in caplog.text
+    assert "Pre-launch command timed out" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -5, True, "15", None, float("inf"), float("nan"), {"secret": "do-not-log"}],
+)
+def test_invalid_pre_launch_timeout_warns_and_falls_back(
+    tmp_path: Path,
+    workspace: Path,
+    record: Path,
+    caplog: pytest.LogCaptureFixture,
+    bad_timeout: object,
+) -> None:
+    stub = _write_stub(tmp_path / "hook.sh", _STUB)
+    config = _write_config(
+        tmp_path / "config.yaml",
+        pre_launch_command=[str(stub)],
+        pre_launch_timeout_s=bad_timeout,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=pre_launch_command.__name__):
+        run_pre_launch_command(config, workspace)
+
+    assert "Invalid host.pre_launch_timeout_s" in caplog.text
+    assert "do-not-log" not in caplog.text
+    assert record.read_text() == f"cwd={workspace}\n"
+
+
+def test_malformed_yaml_redacts_raw_input_from_warning(
+    tmp_path: Path,
+    workspace: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("host:\n  pre_launch_timeout_s: *secret-canary-value\n")
+
+    with caplog.at_level(logging.WARNING, logger=pre_launch_command.__name__):
+        run_pre_launch_command(config, workspace)
+
+    assert "could not read host.pre_launch_command" in caplog.text
+    assert "secret-canary-value" not in caplog.text
+
+
+def test_pre_launch_timeout_default_and_max_leave_launch_headroom() -> None:
+    from omnigent.onboarding.harness_install import READINESS_CLI_PROBE_TIMEOUT_S
+    from omnigent.server.routes._host_launch import _DEFAULT_LAUNCH_TIMEOUT_S
+
+    # Default works without a host config entry and matches the 15 s cap so
+    # readiness check + pre-launch hook still leave 5 s for spawn and ack.
+    assert pre_launch_command.PRE_LAUNCH_TIMEOUT_S == 15.0
+    assert pre_launch_command.PRE_LAUNCH_TIMEOUT_S == pre_launch_command.PRE_LAUNCH_TIMEOUT_MAX_S
+    assert pre_launch_command._parse_pre_launch_timeout({}) == 15.0
+    assert (
+        READINESS_CLI_PROBE_TIMEOUT_S + pre_launch_command.PRE_LAUNCH_TIMEOUT_MAX_S
+        <= _DEFAULT_LAUNCH_TIMEOUT_S - 5.0
+    )

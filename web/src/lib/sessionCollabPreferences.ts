@@ -10,6 +10,7 @@ export const USER_PREFERENCES_DIRTY_STORAGE_KEY = "omnigent:user-preferences-dir
 export const QUOTA_PERIOD_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 export const STANDING_APPROVAL_ITEM_MAX_CHARS = 240;
 export const STANDING_APPROVAL_MAX_KINDS = 32;
+export const STANDING_APPROVAL_MAX_EXCEPTIONS = 32;
 
 /** Field names are the stored JSON keys the server accessor reads. */
 export interface SessionCollabPreferences {

@@ -90,4 +90,56 @@ describe("ProjectOrchestrationView", () => {
       "Use account settings",
     );
   });
+
+  it("matches server limits for standing-approval exceptions (32 items, 240 chars)", () => {
+    const spy = vi.fn();
+    const initialFive = Array.from({ length: 5 }, (_, index) => `exception-${index + 1}`);
+    renderWithQuery({ standing_approval: { exceptions: initialFive } }, spy);
+
+    fireEvent.click(screen.getByTestId("project-orchestration-toggle"));
+    const input = screen.getByTestId("project-orchestration-exception-input") as HTMLInputElement;
+    const addButton = screen.getByTestId("project-orchestration-exception-add");
+
+    expect(input).not.toBeDisabled();
+    expect(input.maxLength).toBe(240);
+
+    // A 6th exception of 200 chars (above the old 5-item / 120-char limits) succeeds.
+    const longException = "x".repeat(200);
+    fireEvent.change(input, { target: { value: longException } });
+    fireEvent.click(addButton);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        standing_approval: { exceptions: [...initialFive, longException] },
+      }),
+    );
+
+    // Above 240 chars shows the length error with the server limit.
+    fireEvent.change(input, { target: { value: "y".repeat(241) } });
+    fireEvent.click(addButton);
+    expect(screen.getByRole("alert")).toHaveTextContent("1–240 characters");
+  });
+
+  it("accepts the 32nd standing-approval exception and disables further additions", () => {
+    const spy = vi.fn();
+    const thirtyOne = Array.from({ length: 31 }, (_, index) => `exception-${index + 1}`);
+    renderWithQuery({ standing_approval: { exceptions: thirtyOne } }, spy);
+
+    fireEvent.click(screen.getByTestId("project-orchestration-toggle"));
+    const input = screen.getByTestId("project-orchestration-exception-input");
+    const addButton = screen.getByTestId("project-orchestration-exception-add");
+
+    expect(input).not.toBeDisabled();
+    expect(addButton).not.toBeDisabled();
+
+    fireEvent.change(input, { target: { value: "exception-32" } });
+    fireEvent.click(addButton);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        standing_approval: { exceptions: [...thirtyOne, "exception-32"] },
+      }),
+    );
+
+    expect(input).toBeDisabled();
+    expect(addButton).toBeDisabled();
+  });
 });
