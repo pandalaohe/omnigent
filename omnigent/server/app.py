@@ -7202,6 +7202,19 @@ def create_app(
             _logger.exception("Failed to classify child recovery for runner %s", runner_id)
             eager_root_ids.update(idle_root_ids)
 
+        async def recover_children(conv: Conversation, client: httpx.AsyncClient) -> None:
+            try:
+                await restore_active_children(
+                    conv,
+                    client,
+                    conversation_store,
+                    runner_session_initializer,
+                    connection=connection,
+                    store_slots=store_slots,
+                )
+            except Exception:
+                _logger.exception("Failed to restore children of %s", conv.id)
+
         async def recover_root(conv: Conversation, client: httpx.AsyncClient) -> None:
             with runner_log_scope(conv.id, runner_id):
                 try:
@@ -7303,13 +7316,8 @@ def create_app(
                             conv.id, conversation_store, require_disconnect_code=True
                         )
                     if initialize_runtime:
-                        await restore_active_children(
-                            conv,
-                            client,
-                            conversation_store,
-                            runner_session_initializer,
-                            generation=connection.generation,
-                            store_slots=store_slots,
+                        recoveries.create_task(
+                            recover_children(conv, client), name=f"restore-children-{conv.id}"
                         )
                 except Exception as exc:
                     if tunnel_registry.get(runner_id) is not connection:
@@ -7350,14 +7358,22 @@ def create_app(
                     else:
                         _logger.exception("Failed to re-assign session %s on reconnect", conv.id)
 
-        # A hung initialization delays only its own tree. All tasks are joined and
-        # cancelled with this connection; no detached recovery or shared deadline.
+        # A hung initialization delays only its own tree. Root and child tasks
+        # share the store budget and are cancelled with this connection.
         async with asyncio.TaskGroup() as recoveries:
-            for conv, client in roots:
+            root_tasks = [
                 recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
+                for conv, client in roots
+            ]
+            await asyncio.gather(*root_tasks)
+            # A child can wait on a lease held by an operation that needs this
+            # runner. Let pending work resume while child recovery waits.
+            await asyncio.gather(
+                archive_close_coordinator.trigger_pending(runner_id=runner_id),
+                subtree_cancel_coordinator.trigger_pending(runner_id=runner_id),
+            )
+            _schedule_succession_resume(runner_id)
 
-        archive_close_coordinator.trigger_pending(runner_id=runner_id)
-        subtree_cancel_coordinator.trigger_pending(runner_id=runner_id)
         if cli_retention_coordinator is not None and host_store is not None:
             for host_id in {conv.host_id for conv in convs if conv.host_id is not None}:
                 host = await asyncio.to_thread(host_store.get_host, host_id)
@@ -7384,11 +7400,6 @@ def create_app(
                     )
                 else:
                     cli_retention_coordinator.trigger(host_id)
-
-        # A succession whose successor was waiting for this runner (the
-        # ``target_not_ready`` gate) resumes now. Detached so the connect
-        # handshake never waits on a store scan.
-        _schedule_succession_resume(runner_id)
 
     def _mint_managed_runner_token(runner_id: str, ttl_seconds: int) -> str | None:
         assert runner_account_store is not None and auth_provider is not None
@@ -7578,8 +7589,10 @@ def create_app(
                 system_status.push_load_lines(host_registry, conn.workspace_id, conn.host_id)
             if cli_retention_coordinator is not None:
                 cli_retention_coordinator.trigger(host_id)
-            archive_close_coordinator.trigger_pending(host_id=host_id)
-            subtree_cancel_coordinator.trigger_pending(host_id=host_id)
+            await asyncio.gather(
+                archive_close_coordinator.trigger_pending(host_id=host_id),
+                subtree_cancel_coordinator.trigger_pending(host_id=host_id),
+            )
             pending = getattr(app.state, "pending_session_opens", None)
             if pending is not None and host_registry.get(host_id) is not None:
                 pending.trigger(host_id)

@@ -499,7 +499,7 @@ async def test_restart_recovers_each_cascaded_worktree_and_keeps_explicit_choice
     # Host state and RPC remain mocked here; the existing host suite exercises real Git safety.
     removal = AsyncMock(side_effect=remove)
     with patch.object(_sessions_facade, "_remove_session_worktree_best_effort", removal):
-        coordinator.trigger_pending()
+        await coordinator.trigger_pending()
         await coordinator.wait_for_idle()
     assert {call.kwargs["branch"] for call in removal.await_args_list} == (
         set() if mode == "never" else {"clean", "local", "dirty"}

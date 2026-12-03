@@ -105,20 +105,22 @@ class ArchiveCloseCoordinator:
                 self._scan_loop(), name="cli-release-intent-reconcile"
             )
         try:
-            self._trigger_all_workspaces()
+            await self._trigger_all_workspaces()
         except Exception:
             _logger.warning("Could not start CLI release recovery scan", exc_info=True)
 
-    def _trigger_all_workspaces(self) -> None:
+    async def _trigger_all_workspaces(self) -> None:
         """Discover due work without assuming the lifespan's default tenant."""
         now = int(time.time())
-        workspaces = self._conversation_store.pending_archive_close_workspaces()
-        workspaces.update(self._intent_store.due_workspaces(now=now))
+        workspaces = await asyncio.to_thread(
+            self._conversation_store.pending_archive_close_workspaces
+        )
+        workspaces.update(await asyncio.to_thread(self._intent_store.due_workspaces, now=now))
         if not workspaces:
             workspaces.add(current_workspace_id())
         for workspace_id in workspaces:
             with workspace_scope(workspace_id):
-                self.trigger_pending()
+                await self.trigger_pending()
 
     def trigger(self, session_id: str) -> asyncio.Task[None]:
         """Expand one newly committed archive request; return its (possibly running) task."""
@@ -133,7 +135,7 @@ class ArchiveCloseCoordinator:
         self._retain_task(task, key=key, roots=True)
         return task
 
-    def trigger_pending(
+    async def trigger_pending(
         self,
         *,
         host_id: str | None = None,
@@ -141,8 +143,12 @@ class ArchiveCloseCoordinator:
     ) -> None:
         """Schedule pending roots and due target intents visible in this workspace."""
         try:
-            roots = self._conversation_store.list_pending_archive_closes(limit=200)
-            intents = self._intent_store.list_due(now=int(time.time()), limit=200)
+            roots = await asyncio.to_thread(
+                self._conversation_store.list_pending_archive_closes, limit=200
+            )
+            intents = await asyncio.to_thread(
+                self._intent_store.list_due, now=int(time.time()), limit=200
+            )
         except Exception:
             _logger.warning("Could not list pending CLI release work", exc_info=True)
             return
@@ -208,7 +214,7 @@ class ArchiveCloseCoordinator:
         while True:
             await asyncio.sleep(self._scan_interval_seconds)
             try:
-                self._trigger_all_workspaces()
+                await self._trigger_all_workspaces()
             except asyncio.CancelledError:
                 raise
             except Exception:

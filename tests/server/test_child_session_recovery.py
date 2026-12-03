@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, Mock
+from typing import Any, cast
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import httpx
 import pytest
@@ -16,6 +17,8 @@ import pytest
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.transports.ws_tunnel.registry import RunnerSession
 from omnigent.server.child_session_recovery import (
     RECOVERY_STORE_CONCURRENCY,
     restore_active_children,
@@ -546,8 +549,49 @@ async def test_failed_child_init_does_not_recover_its_descendants_or_block_sibli
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["transient", "persistently_busy", "other_conflict"])
+async def test_child_restore_retries_busy_host_admission(
+    recovery_tree: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    scenario: str,
+) -> None:
+    store, parent, child, relay, _, initializer = recovery_tree
+    row = child()
+    replace = store.replace_runner_id
+    busy = "Host admission lease is busy; retry the session operation"
+    message = "Worktree removal is unresolved" if scenario == "other_conflict" else busy
+    failure = OmnigentError(message, code=ErrorCode.CONFLICT)
+    rebind = Mock(
+        side_effect=[failure, failure, DEFAULT] if scenario == "transient" else failure,
+        wraps=replace,
+    )
+    monkeypatch.setattr(store, "replace_runner_id", rebind)
+    initialize = Mock(return_value=httpx.Response(201))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(initialize), base_url="http://runner"
+    ) as client:
+        await restore_active_children(parent, client, store, initializer)
+
+    if scenario == "transient":
+        assert rebind.call_count == 3
+        assert store.get_conversation(row.id).runner_id == "new"
+        initialize.assert_called_once()
+        relay.assert_called_once()
+        assert f"Failed to restore child session {row.id}" not in caplog.text
+    else:
+        assert rebind.call_count == (8 if scenario == "persistently_busy" else 1)
+        assert store.get_conversation(row.id).runner_id == "old"
+        initialize.assert_not_called()
+        relay.assert_not_called()
+        assert f"Failed to restore child session {row.id}" in caplog.text
+        assert message in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_lease", [False, True])
 async def test_concurrent_rebind_is_preserved(
-    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch, busy_lease: bool
 ) -> None:
     store, parent, child, relay, _, initializer = recovery_tree
     row = child()
@@ -555,14 +599,184 @@ async def test_concurrent_rebind_is_preserved(
 
     def competing_rebind(session_id: str, runner_id: str, **kwargs: Any) -> Conversation:
         replace(session_id, "manual")
+        if busy_lease:
+            raise OmnigentError(
+                "Host admission lease is busy; retry the session operation",
+                code=ErrorCode.CONFLICT,
+            )
         return replace(session_id, runner_id, **kwargs)
 
-    monkeypatch.setattr(store, "replace_runner_id", competing_rebind)
+    rebind = Mock(wraps=competing_rebind)
+    monkeypatch.setattr(store, "replace_runner_id", rebind)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: pytest.fail("stale init"))
     ) as client:
         await restore_active_children(parent, client, store, initializer)
     assert store.get_conversation(row.id).runner_id == "manual"
+    rebind.assert_called_once()
+    relay.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["archive", "close"])
+async def test_child_restore_rechecks_lifecycle_after_rebinding(
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    store, parent, child, relay, _, initializer = recovery_tree
+    row = child()
+    replace_runner = store.replace_runner_id
+
+    def change_before_rebinding(session_id: str, runner_id: str, **kwargs: Any) -> Conversation:
+        assert session_id == row.id
+        if change == "archive":
+            store.update_conversation(session_id, archived=True)
+        else:
+            store.set_labels(session_id, {"omnigent.closed": "true"})
+        return replace_runner(session_id, runner_id, **kwargs)
+
+    monkeypatch.setattr(store, "replace_runner_id", change_before_rebinding)
+    initialize = Mock(return_value=httpx.Response(201))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(initialize), base_url="http://runner"
+    ) as client:
+        await restore_active_children(parent, client, store, initializer)
+
+    initialize.assert_not_called()
+    relay.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_child_rebound_during_initialization_does_not_attach_old_relay(
+    recovery_tree: Any,
+) -> None:
+    store, parent, child, relay, _, initializer = recovery_tree
+    row = child()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(_: httpx.Request) -> httpx.Response:
+        entered.set()
+        await release.wait()
+        return httpx.Response(201)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://runner"
+    ) as client:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(restore_active_children(parent, client, store, initializer))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                store.replace_runner_id(row.id, "manual")
+            finally:
+                release.set()
+
+    relay.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_replacement_recovers_binding_committed_by_cancelled_generation(
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, parent, child, relay, _, _ = recovery_tree
+    row = child()
+    old_connection = cast(
+        RunnerSession, SimpleNamespace(generation=1, close_code=None, runner_id="new")
+    )
+    new_connection = cast(
+        RunnerSession, SimpleNamespace(generation=2, close_code=None, runner_id="new")
+    )
+    registry = SimpleNamespace(connection=old_connection)
+    initializer = RunnerSessionInitializer(
+        Mock(get=lambda _: registry.connection), server_version="test"
+    )
+    entered, scanned = asyncio.Event(), asyncio.Event()
+    release, written = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    replace_runner, get_rows = store.replace_runner_id, store.get_conversations
+
+    def paused_write(*args: Any, **kwargs: Any) -> Conversation:
+        if not written.is_set():
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                assert release.wait(5)
+                return replace_runner(*args, **kwargs)
+            finally:
+                written.set()
+        return replace_runner(*args, **kwargs)
+
+    def scan_rows(ids: list[str]) -> dict[str, Conversation]:
+        rows = get_rows(ids)
+        if row.id in rows and registry.connection is new_connection:
+            loop.call_soon_threadsafe(scanned.set)
+            assert written.wait(5)
+        return rows
+
+    monkeypatch.setattr(store, "replace_runner_id", paused_write)
+    monkeypatch.setattr(store, "get_conversations", scan_rows)
+    old_init, new_init = (
+        Mock(return_value=httpx.Response(201)),
+        Mock(return_value=httpx.Response(201)),
+    )
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(old_init), base_url="http://old"
+        ) as old_client,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(new_init), base_url="http://new"
+        ) as new_client,
+    ):
+        async with asyncio.TaskGroup() as group:
+            older = group.create_task(
+                restore_active_children(
+                    parent, old_client, store, initializer, connection=old_connection
+                )
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                registry.connection = new_connection
+                older.cancel()
+                group.create_task(
+                    restore_active_children(
+                        parent, new_client, store, initializer, connection=new_connection
+                    )
+                )
+                await asyncio.wait_for(scanned.wait(), 5)
+            finally:
+                release.set()
+    old_init.assert_not_called()
+    new_init.assert_called_once()
+    relay.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_deferred_idle_ancestor_stops_when_its_interrupted_descendant_is_archived(
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import child_session_recovery as recovery
+
+    store, parent, child, relay, _, _ = recovery_tree
+    ancestor = child(status="idle")
+    descendant = child(owner=ancestor)
+    connection = cast(
+        RunnerSession, SimpleNamespace(generation=1, close_code=None, runner_id="new")
+    )
+    initializer = RunnerSessionInitializer(Mock(get=lambda _: connection), server_version="test")
+    busy = OmnigentError("Host admission lease is busy", code=ErrorCode.CONFLICT)
+    rebind = Mock(wraps=store.replace_runner_id, side_effect=[busy] * 8 + [DEFAULT])
+    monkeypatch.setattr(store, "replace_runner_id", rebind)
+
+    async def sleep(delay: float) -> None:
+        if delay >= 5:
+            store.update_conversation(descendant.id, archived=True)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(recovery, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep})))
+    initialize = Mock(return_value=httpx.Response(201))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(initialize), base_url="http://runner"
+    ) as client:
+        await restore_active_children(parent, client, store, initializer, connection=connection)
+    assert rebind.call_count == 8
+    initialize.assert_not_called()
     relay.assert_not_called()
 
 
@@ -720,7 +934,7 @@ async def test_scheduled_restoration_is_shared_only_within_one_generation(
     release = asyncio.Event()
     completed: list[int] = []
 
-    async def restore(*_: Any, generation: int) -> None:
+    async def restore(*_: Any, generation: int, **_kwargs: Any) -> None:
         started.put_nowait(generation)
         await release.wait()
         completed.append(generation)
@@ -783,6 +997,44 @@ async def test_message_handshake_does_not_wait_for_child_initialization(
             await asyncio.wait_for(restored.wait(), timeout=5)
     assert requests == [parent.id, row.id]
     assert store.get_conversation(row.id).runner_id == parent.runner_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_message_handshake_cannot_start_deferred_child_recovery(
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    from omnigent.server import child_session_recovery as recovery
+    from omnigent.server.routes import sessions
+
+    store, parent, child, relay, recovered, _ = recovery_tree
+    child()
+    registry = SimpleNamespace(connection=SimpleNamespace(generation=1))
+    initializer = RunnerSessionInitializer(
+        Mock(get=lambda _: registry.connection), server_version="test"
+    )
+    if disconnect:
+        recovered.side_effect = lambda *_: setattr(registry, "connection", None)
+    pending: dict[object, asyncio.Task[None]] = {}
+    monkeypatch.setattr(recovery, "_restoration_tasks", pending)
+    busy = OmnigentError("Host admission lease is busy", code=ErrorCode.CONFLICT)
+    terminal = OmnigentError("Other conflict", code=ErrorCode.CONFLICT)
+    rebind = Mock(side_effect=[busy] * 8 + [terminal])
+    monkeypatch.setattr(store, "replace_runner_id", rebind)
+
+    async def sleep(_: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(recovery, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep})))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(201)), base_url="http://runner"
+    ) as client:
+        await sessions._ensure_runner_session_initialized(
+            parent.id, parent, client, store, initializer, suppress_recovery_turn=True
+        )
+        await asyncio.wait_for(asyncio.gather(*pending.values()), 5)
+    assert rebind.call_count == (0 if disconnect else 8)
+    relay.assert_not_called()
 
 
 @pytest.mark.asyncio
