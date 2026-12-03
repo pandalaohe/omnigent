@@ -2020,7 +2020,7 @@ def test_codex_route_pins_select_by_tile_with_plain_catalog_models():
     settings = parse_session_choice(raw)
     selected = pick(settings, request=request)
     assert (selected.pool, selected.link.model) == ("pool-primary", "route-primary/gpt-example")
-    assert selected.warnings == ()
+    assert selected.warnings == ("pool-primary: quota unknown",)
     warned = pick(settings, request=request, readings={"pool-primary": reading(used=90)})
     assert (warned.pool, warned.link.model) == ("pool-secondary", "route-secondary/gpt-example")
     assert warned.skipped[0].why == "reserve"
@@ -2331,6 +2331,7 @@ def test_tile_lines(mode, pct, stop, used, days, state, warn, cut):
     assert tile_line(limits, quota, FloorOff(until="manual"), NOW).state == (
         "exhausted" if used == 100 else "ok"
     )
+    quota.read_at = NOW
     stale_line = tile_line(limits, quota.model_copy(update={"freshness": "old"}), None, NOW)
     assert stale_line.state == (state if state in {"warn", "stop"} else "unknown")
     assert stale_line.remaining_pct == pytest.approx(100 - used)
@@ -3012,7 +3013,44 @@ def test_link_permission_tier_schema_roundtrip_and_tool_docs():
     assert "permissionTier" in schema["description"]
 
 
-def test_stale_unavailable_and_null_readings_enforce_retained_reserve_until_reset():
+@pytest.mark.parametrize("used", [96, 98])
+def test_pick_allows_old_or_unbound_quota_before_the_old_reset(used):
+    settings = table(
+        limits={
+            "pool-0": {
+                "reserve": {"mode": "total", "window": "7d", "pct": 4, "stopPct": 2},
+                "maxRunning": 1,
+            }
+        }
+    )
+    fresh = reading(used=used).model_copy(update={"read_at": NOW})
+    reason = "reserve" if used == 96 else "stop"
+    assert pick(settings, readings={"pool-0": fresh}).skipped[0].why == reason
+    stale = fresh.model_copy(update={"freshness": "old", "reason": "stale_report"})
+    recent = pick(settings, readings={"pool-0": stale}, now=NOW + 60).skipped[0]
+    assert (recent.why, recent.until) == (reason, NOW + 900)
+
+    for quota, now in (
+        (stale, NOW + 900),
+        (stale.model_copy(update={"reason": "no_report"}), NOW + 60),
+        (stale.model_copy(update={"read_at": None}), NOW + 60),
+        (None, NOW + 60),
+    ):
+        readings = {"pool-0": quota} if quota is not None else {}
+        choice = pick(settings, readings=readings, now=now)
+        assert choice.pool == "pool-0"
+        assert "pool-0: quota unknown" in choice.payload()["warnings"]
+        at_capacity = pick(settings, readings=readings, running={"pool-0": ("running",)}, now=now)
+        assert at_capacity.skipped[0].why == "busy"
+
+    exhausted = reading(used=100).model_copy(update={"read_at": NOW})
+    without_stop = table(
+        limits={"pool-0": {"reserve": {"mode": "total", "window": "7d", "pct": 4}}}
+    )
+    assert pick(without_stop, readings={"pool-0": exhausted}).skipped[0].why == "exhausted"
+
+
+def test_stale_unavailable_and_null_readings_enforce_retained_reserve_during_grace():
     from omnigent.server.session_choice import TileLimits, tile_line
     from omnigent.usage.contract import UsageBalance, UsageWindowView
 
@@ -3024,7 +3062,7 @@ def test_stale_unavailable_and_null_readings_enforce_retained_reserve_until_rese
     )
 
     # Stale reading below warn line enforces reserve and keeps its age/value.
-    stale_warn = reading(used=96, freshness="old")
+    stale_warn = reading(used=96, freshness="old").model_copy(update={"read_at": NOW - 60})
     warn_line = tile_line(limits, stale_warn, None, NOW)
     assert warn_line.state == "warn"
     assert warn_line.remaining_pct == pytest.approx(4.0)
@@ -3034,14 +3072,14 @@ def test_stale_unavailable_and_null_readings_enforce_retained_reserve_until_rese
     assert picked.pool == "pool-1" and picked.skipped[0].why == "reserve"
 
     # Stale reading below stop line enforces stop even when exempt/user-named.
-    stale_stop = reading(used=98, freshness="old")
+    stale_stop = reading(used=98, freshness="old").model_copy(update={"read_at": NOW - 60})
     stop_line = tile_line(limits, stale_stop, None, NOW)
     assert stop_line.state == "stop"
     assert stop_line.remaining_pct == pytest.approx(2.0)
     assert stop_line.read_at == stale_stop.read_at
 
     # Stale reading above reserve stays unknown (admits) while keeping remaining_pct and age.
-    stale_above = reading(used=80, freshness="old")
+    stale_above = reading(used=80, freshness="old").model_copy(update={"read_at": NOW - 60})
     above_line = tile_line(limits, stale_above, None, NOW)
     assert above_line.state == "unknown"
     assert above_line.remaining_pct == pytest.approx(20.0)
@@ -3083,6 +3121,9 @@ def test_stale_unavailable_and_null_readings_enforce_retained_reserve_until_rese
     assert retained_line.remaining_pct == pytest.approx(4.0)
     assert retained_line.read_at == NOW - 600
     assert pick(settings, readings={"pool-0": balance_only}).pool == "pool-1"
+    choice = pick(settings, readings={"pool-0": balance_only}, now=NOW + 301)
+    assert choice.pool == "pool-0"
+    assert "pool-0: quota unknown" in choice.payload()["warnings"]
 
 
 def test_select_skips_project_blocked_agent_before_unavailable() -> None:

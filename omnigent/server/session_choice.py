@@ -1042,13 +1042,18 @@ class TileLine:
     source: str | None = None
 
 
+# Tolerate a brief feed interruption using the last observation of this window.
+# A later empty report or a balance refresh cannot extend that observation's lifetime.
+_RESERVE_GRACE_SECONDS = 15 * 60
+
+
 def tile_line(
     limits: TileLimits,
     reading: UsageAccountView | None,
     floor_off: FloorOff | None,
     now: float,
 ) -> TileLine:
-    """Evaluate fresh window and balance sections, retaining reserve state until reset."""
+    """Evaluate fresh quota, retaining reserve state briefly across missing readings."""
     reserve = limits.reserve
     health = (reading.mark or {}).get("provider_refusal") if reading is not None else None
     if reading is not None and reading.state == "stopped" and isinstance(health, dict):
@@ -1151,24 +1156,31 @@ def tile_line(
     )
 
     effective_line: TileLine | None = None
+
+    def recent_reserve(candidate: UsageWindowView, read_at: float | None) -> TileLine | None:
+        if read_at is None or reading.reason == "no_report":
+            return None
+        expires = read_at + _RESERVE_GRACE_SECONDS
+        if expires <= now:
+            return None
+        line = evaluate_reserve(
+            candidate,
+            replace(result, read_at=read_at),
+            released_flag=released,
+            stale_reason=reading.reason or "stale_report",
+        )
+        if line.state in {"warn", "stop"}:
+            return replace(line, clears_at=min(line.clears_at or expires, expires))
+        return line
+
     if usable and not is_stale:
         assert window is not None
         effective_line = evaluate_reserve(window, result, released_flag=released)
     elif usable:
         assert window is not None
-        effective_line = evaluate_reserve(
-            window,
-            replace(result, read_at=reading.read_at),
-            released_flag=released,
-            stale_reason=reading.reason or "stale_report",
-        )
+        effective_line = recent_reserve(window, reading.read_at)
     elif retained_usable is not None:
-        effective_line = evaluate_reserve(
-            retained_usable[0],
-            replace(result, read_at=retained_usable[1]),
-            released_flag=released,
-            stale_reason=reading.reason or "stale_report",
-        )
+        effective_line = recent_reserve(*retained_usable)
 
     if is_stale:
         return effective_line if effective_line is not None else result
@@ -2228,6 +2240,11 @@ def plan_choice(
         else:
             state = reading.state if reading is not None else None
         warnings += (f"{pool} may not last until its reset",) if state == "low" else ()
+        if any(
+            cap.reserve is not None and line.state == "unknown"
+            for cap, line in candidate_lines(settings, link, request, readings, floor_off, now)
+        ):
+            warnings += (f"{pool}: quota unknown",)
         key = picked[1][1:]
         slot = winner_slots[key]
         row = tiers[key[2]][key[3]]
