@@ -11626,6 +11626,8 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
 def test_archive_and_unfile_checks_family_before_changing_rep(
     conversation_store, tmp_path, split_database
 ):
+    from omnigent.stores.conversation_store import family_pinned_label_key
+
     store = conversation_store
     if split_database:
         store = SqlAlchemyConversationStore(
@@ -11637,6 +11639,8 @@ def test_archive_and_unfile_checks_family_before_changing_rep(
     store.add_new_sibling(source.id, sibling.id, user_id="alice")
     project_id = "a" * 32
     store.set_conversation_project(source.id, project_id)
+    store.set_family_pin(source.id, "42", user_id="alice")
+    pin_key = family_pinned_label_key("alice")
     store.set_labels(source.id, {"omni_project": "Legacy project"})
     store.set_labels(sibling.id, {"omni_project": "Legacy project"})
     source = store.get_conversation(source.id)
@@ -11648,13 +11652,16 @@ def test_archive_and_unfile_checks_family_before_changing_rep(
         expect_archived=False,
         expect_revision=source.archive_revision + 1,
         move_to_project="",
-        expected_project_family_id=source.family_id,
+        expected_archive_family_id=source.family_id,
+        family_pin_value="",
+        family_pin_user_id="alice",
     )
     assert stale.archive_outcome == "conflict"
     assert not stale.conversation.archived
     members = store.get_session_family(source.id)
     assert all(member.project_id == project_id for member in members)
     assert all(member.labels.get("omni_project") == "Legacy project" for member in members)
+    assert all(member.labels.get(pin_key) == "42" for member in members)
 
     applied = store.update_conversation_with_changes(
         source.id,
@@ -11662,7 +11669,9 @@ def test_archive_and_unfile_checks_family_before_changing_rep(
         expect_archived=False,
         expect_revision=source.archive_revision,
         move_to_project="",
-        expected_project_family_id=source.family_id,
+        expected_archive_family_id=source.family_id,
+        family_pin_value="",
+        family_pin_user_id="alice",
     )
     assert applied.archive_outcome == "applied"
     assert applied.conversation.archived
@@ -11671,6 +11680,7 @@ def test_archive_and_unfile_checks_family_before_changing_rep(
     assert [member.id for member in members if not member.archived] == [sibling.id]
     assert all(member.project_id is None for member in members)
     assert all("omni_project" not in member.labels for member in members)
+    assert all(pin_key not in member.labels for member in members)
 
 
 @pytest.mark.asyncio

@@ -1089,7 +1089,9 @@ async def apply_session_archive_transition(
     project_archive_batch: str | None = None,
     expected_binding: Conversation | None = None,
     move_to_project: str | None = None,
-    expected_project_family_id: str | None = None,
+    expected_archive_family_id: str | None = None,
+    family_pin_value: str | None = None,
+    family_pin_user_id: str | None = None,
     **update_fields: Any,
 ) -> ConversationUpdateResult:
     """Apply an archive write and its runner lifecycle for session and project callers."""
@@ -1109,9 +1111,13 @@ async def apply_session_archive_transition(
         condition_kwargs["project_archive_batch"] = project_archive_batch
     if expected_binding is not None:
         condition_kwargs["expected_binding"] = expected_binding
+    if move_to_project is not None or family_pin_value is not None:
+        condition_kwargs["expected_archive_family_id"] = expected_archive_family_id
     if move_to_project is not None:
+        condition_kwargs["move_to_project"] = move_to_project
+    if family_pin_value is not None:
         condition_kwargs.update(
-            move_to_project=move_to_project, expected_project_family_id=expected_project_family_id
+            family_pin_value=family_pin_value, family_pin_user_id=family_pin_user_id
         )
     close_on_archive = False
     archive_stop_when_idle = False
@@ -8678,6 +8684,7 @@ def register_core_routes(
             set_project = False
 
         archive_moves_project = body.archived is True and set_project
+        archive_family_pin = family_pin_value if body.archived is True else None
         write_body = body
         if defer_archive:
             # A terminal can reject the settings after they are saved. Keep the
@@ -8849,7 +8856,9 @@ def register_core_routes(
                 move_to_project=body.project_id
                 if archive_moves_project and not defer_archive
                 else None,
-                expected_project_family_id=conv.family_id,
+                expected_archive_family_id=conv.family_id,
+                family_pin_value=archive_family_pin if not defer_archive else None,
+                family_pin_user_id=user_id,
             )
             updated = update_result.conversation
             runtime_settings = acp_settings or pi_settings
@@ -9416,16 +9425,19 @@ def register_core_routes(
                 expect_archived=bool(conv.archived),
                 expect_revision=conv.archive_revision,
                 move_to_project=body.project_id if archive_moves_project else None,
-                expected_project_family_id=conv.family_id,
+                expected_archive_family_id=conv.family_id,
+                family_pin_value=archive_family_pin,
+                family_pin_user_id=user_id,
             )
             if archive_result.archive_outcome == "conflict" or (
-                archive_result.archive_outcome == "already" and archive_moves_project
+                archive_result.archive_outcome == "already"
+                and (archive_moves_project or archive_family_pin is not None)
             ):
                 raise OmnigentError(
                     "The archive state changed while applying settings. Reload and try again.",
                     code=ErrorCode.CONFLICT,
                 )
-        if family_pin_value is not None:
+        if family_pin_value is not None and archive_family_pin is None:
             await asyncio.to_thread(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id
             )

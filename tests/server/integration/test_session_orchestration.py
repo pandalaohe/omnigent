@@ -3678,6 +3678,40 @@ async def test_family_project_removal_precedes_archive(auth_client, peers, db_ur
     assert not snapshot["family"]["pinned"]
 
 
+@pytest.mark.parametrize("legacy_unpin", [True, False], ids=["legacy-unpin", "explicit-pin"])
+async def test_archive_and_unfile_updates_family_pin(auth_client, peers, db_uri, legacy_unpin):
+    source, _, _ = peers
+    source_id = source["id"]
+    sibling = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": source["agent_id"], "sibling_source_id": source_id},
+    )
+    assert sibling.status_code == 201, sibling.text
+    sibling_id = sibling.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_conversation_project(source_id, "a" * 32)
+    if legacy_unpin:
+        pinned = await auth_client.patch(
+            f"/v1/sessions/{source_id}", json={"labels": {"omnigent.pinned": "42"}}
+        )
+        assert pinned.status_code == 200, pinned.text
+        assert pinned.json()["family"]["pinned"]
+
+    pin = {"labels": {"omnigent.pinned": ""}} if legacy_unpin else {"family_pinned": True}
+    archived = await auth_client.patch(
+        f"/v1/sessions/{source_id}", json={"archived": True, "project_id": "", **pin}
+    )
+    family = store.get_session_family(source_id)
+    assert (archived.status_code, {member.project_id for member in family}) == (200, {None}), (
+        archived.text
+    )
+    assert store.get_conversation(source_id).archived
+    sibling_snapshot = (await auth_client.get(f"/v1/sessions/{sibling_id}")).json()
+    assert sibling_snapshot["archived"] is False
+    expected_pinned = not legacy_unpin
+    assert sibling_snapshot["family"]["pinned"] is expected_pinned
+
+
 @pytest.mark.parametrize("scenario", ["allowed", "foreign_host", "restricted", "shared_source"])
 @pytest.mark.parametrize("nested", [False, True])
 async def test_scripted_host_worktree_respects_ownership_and_policy(
