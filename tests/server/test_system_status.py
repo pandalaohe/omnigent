@@ -1523,3 +1523,193 @@ def test_brief_coverage_counts_distinct_minutes(tmp_path: Path) -> None:
     text = _brief(hub, now)
 
     assert "coverage 300/1440 min" in text
+
+
+def test_cpu_load_lines_persist_rollback_safe_and_hooks_expire_on_read(tmp_path: Path) -> None:
+    """cpu_load_lines stay top-level (rollback-safe) and status_entries expire at read time."""
+    from omnigent.host.frames import HostStatusEntry, ResourceGpu
+
+    hub = SystemStatusHub(tmp_path, None)
+    now = 1_800_000_000.0
+    _connect(hub, host_id="host_win", now=now, workspace_id=1)
+
+    stored = hub.put_settings(
+        {"cpu_load_lines": {"hosts": {"host_win": {"heavy": 80, "new_session": 92}}}},
+        workspace_id=1,
+    )
+    assert "load_lines" in stored and stored["load_lines"] == {}
+    assert stored["cpu_load_lines"]["1"]["hosts"]["host_win"] == {
+        "heavy": 80.0,
+        "new_session": 92.0,
+    }
+    system_status.write_settings(hub.settings_path, stored)
+    hub.close()
+
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_win", now=now, workspace_id=1)
+        assert hub.effective_cpu_load_lines(1, "host_win").heavy == 80.0
+        assert hub.effective_cpu_load_lines(2, "host_win").heavy == 85.0
+        assert hub.load_lines_frame(1, "host_win").cpu_heavy == 80.0
+        assert hub.load_lines_frame(1, "host_win").cpu_new_session == 92.0
+
+        frame = replace(
+            _frame(),
+            sampled_at=datetime.fromtimestamp(now, UTC).isoformat(),
+            machine=replace(
+                _frame().machine,
+                cpu_pct=90.0,
+                cpu_pct_10s=93.5,
+                cpu_pct_60s=90.0,
+                cpu_count=24,
+                gpu=ResourceGpu(util_pct=44.0, vram_used_mb=5000.0, vram_total_mb=24564.0),
+                user_idle_s=12.0,
+            ),
+            load_level=LoadLevelReport(
+                level="heavy_hold",
+                reason="cpu",
+                since=datetime.fromtimestamp(now - 30, UTC).isoformat(),
+                heavy=4.0,
+                new_session=5.0,
+                lines_synced_at=None,
+                basis="cpu",
+                cpu_heavy=80.0,
+                cpu_new_session=92.0,
+                decision_cpu_pct=90.0,
+                decision_mem_pct=25.0,
+            ),
+            status_entries=[
+                HostStatusEntry(
+                    writer="queue",
+                    label="Mode",
+                    value="active",
+                    reason="user active",
+                    since=datetime.fromtimestamp(now - 10, UTC).isoformat(),
+                    expires_at=datetime.fromtimestamp(now + 20, UTC).isoformat(),
+                )
+            ],
+        )
+        hub.ingest(host_id="host_win", workspace_id=1, frame=frame, now=now)
+        live = hub.host_load(1, "host_win", now=now + 5, include_decision=True)
+        assert live["level_basis"] == "cpu"
+        assert live["cpu_pct"] == {"10s": 93.5, "60s": 90.0}
+        assert live["cpu_lines"] == {"heavy": 80.0, "new_session": 92.0}
+        assert live["cpu_lines_source"] == "host"
+        assert live["gpu"]["util_pct"] == 44.0
+        assert live["user_idle_s"] == 12.0
+        assert live["decision_cpu_pct"] == 90.0
+        assert len(live["status_entries"]) == 1
+        assert live["status_entries"][0]["writer"] == "queue"
+
+        # Past expires_at (now + 25), status_entries must filter out even before next snapshot.
+        later = hub.host_load(1, "host_win", now=now + 25)
+        assert later["status_entries"] == []
+
+        with pytest.raises(ValueError):
+            hub.put_settings(
+                {"cpu_load_lines": {"hosts": {"host_win": {"heavy": 95, "new_session": 85}}}},
+                workspace_id=1,
+            )
+    finally:
+        hub.close()
+
+
+def test_view_omits_status_entries_from_nested_last_snapshot(tmp_path: Path) -> None:
+    """Fix 6: status view exposes filtered status_entries once, omitting raw last_snapshot copy."""
+    from omnigent.host.frames import HostStatusEntry
+
+    now = 1_796_210_000.0
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_win", now=now, workspace_id=1)
+        frame = replace(
+            _frame(),
+            sampled_at=datetime.fromtimestamp(now, UTC).isoformat(),
+            status_entries=[
+                HostStatusEntry(
+                    writer="live",
+                    label="Mode",
+                    value="active",
+                    reason=None,
+                    since=None,
+                    expires_at=datetime.fromtimestamp(now + 60, UTC).isoformat(),
+                ),
+                HostStatusEntry(
+                    writer="stale",
+                    label="Old",
+                    value="expired",
+                    reason=None,
+                    since=None,
+                    expires_at=datetime.fromtimestamp(now - 5, UTC).isoformat(),
+                ),
+            ],
+        )
+        hub.ingest(host_id="host_win", workspace_id=1, frame=frame, now=now)
+        view = hub.view(
+            user_id="alice",
+            is_admin=True,
+            own_host_ids=set(),
+            own_offline_hosts=[],
+            workspace_id=1,
+            summary=False,
+        )
+        host_row = next(row for row in view["hosts"] if row["host_id"] == "host_win")
+        assert host_row["last_snapshot"] is not None
+        assert "status_entries" not in host_row["last_snapshot"]
+        # Only live (unexpired) entry is exposed at top level; if now > expires_at it filters out.
+        live = hub.host_load(1, "host_win", now=now + 10)
+        assert [e["writer"] for e in live["status_entries"]] == ["live"]
+    finally:
+        hub.close()
+
+
+def test_host_load_exposes_presence_omits_raw_snapshot_copy_and_expires(tmp_path: Path) -> None:
+    """S3: hub exposes presence + active_cpu_share once, degrades stale/offline to unknown."""
+    from omnigent.host.frames import HostPresenceReport
+
+    now = 1_796_210_000.0
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_win", now=now, workspace_id=1)
+        frame = replace(
+            _frame(),
+            sampled_at=datetime.fromtimestamp(now, UTC).isoformat(),
+            presence=HostPresenceReport(
+                state="active",
+                since=datetime.fromtimestamp(now - 60, UTC).isoformat(),
+                reading_at=datetime.fromtimestamp(now, UTC).isoformat(),
+                signals={
+                    "user_idle_s": 5.0,
+                    "display_required": False,
+                    "session_locked": False,
+                    "live_play": False,
+                    "live_play_reason": None,
+                },
+            ),
+            active_cpu_share=60.0,
+        )
+        hub.ingest(host_id="host_win", workspace_id=1, frame=frame, now=now)
+        view = hub.view(
+            user_id="alice",
+            is_admin=True,
+            own_host_ids=set(),
+            own_offline_hosts=[],
+            workspace_id=1,
+            summary=False,
+        )
+        host_row = next(row for row in view["hosts"] if row["host_id"] == "host_win")
+        assert host_row["last_snapshot"] is not None
+        assert "presence" not in host_row["last_snapshot"]
+        assert "active_cpu_share" not in host_row["last_snapshot"]
+
+        fresh = hub.host_load(1, "host_win", now=now + 10)
+        assert fresh["presence"]["state"] == "active"
+        assert fresh["active_cpu_share"] == 60.0
+
+        # Past MAX_READING_AGE_S -> presence degrades to unknown and active_cpu_share clears.
+        stale = hub.host_load(1, "host_win", now=now + 200)
+        assert stale["presence"]["state"] == "unknown"
+        assert stale["presence"]["since"] is None
+        assert stale["active_cpu_share"] is None
+    finally:
+        hub.close()

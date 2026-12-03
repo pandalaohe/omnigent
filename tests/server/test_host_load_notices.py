@@ -433,3 +433,43 @@ async def test_queue_disabled_notice_does_not_promise_automatic_start(enabled_no
     await _tick(h)
     assert "queuing is disabled" in h.posts[0][1]
     assert "queued and start automatically" not in h.posts[0][1]
+
+
+async def test_cpu_basis_notice_and_hosts_line_use_cpu_units(enabled_notices):
+    from omnigent.server.host_load_notices import hosts_line
+
+    h = enabled_notices
+    _parent(h)
+    now = h.clock.now
+    _connect(h.hub, host_id=HOST_A, now=now, workspace_id=0)
+    stamp = datetime.fromtimestamp(now, UTC).isoformat()
+    frame = _frame(mem_used=50, mem_total=100)
+    h.hub.ingest(
+        host_id=HOST_A,
+        workspace_id=0,
+        now=now,
+        frame=replace(
+            frame,
+            sampled_at=stamp,
+            machine=replace(frame.machine, cpu_pct=91.0, cpu_pct_10s=94.0, cpu_pct_60s=91.0),
+            load_level=LoadLevelReport(
+                level="heavy_hold",
+                reason="cpu",
+                since=stamp,
+                heavy=4.0,
+                new_session=5.0,
+                lines_synced_at=None,
+                basis="cpu",
+                cpu_heavy=85.0,
+                cpu_new_session=95.0,
+                decision_cpu_pct=91.0,
+                decision_mem_pct=50.0,
+            ),
+        ),
+    )
+    await _tick(h)
+    assert len(h.posts) == 1
+    assert "current CPU line 85%" in h.posts[0][1]
+    assert "deciding window averaged 91.0% CPU and 50.0% memory" in h.posts[0][1]
+    assert "per core" not in h.posts[0][1]
+    assert "94% CPU heavy_hold" in hosts_line(h.hub, 0, {HOST_A}, now)

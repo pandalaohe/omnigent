@@ -37,7 +37,20 @@ from omnigent.host.frames import (
     HostResourceSnapshotFrame,
     encode_host_frame,
 )
-from omnigent.host.load_level import FACTORY_LINES, MAX_READING_AGE_S, Level, LoadLines
+from omnigent.host.host_telemetry import validate_status_hook_dict
+from omnigent.host.load_level import (
+    FACTORY_CPU_LINES,
+    FACTORY_LINES,
+    MAX_READING_AGE_S,
+    CpuLoadLines,
+    Level,
+    LoadLines,
+)
+from omnigent.host.presence import (
+    normalize_presence_dict,
+    unknown_presence_dict,
+    valid_active_cpu_share,
+)
 from omnigent.server.performance_metrics import (
     ServerMetricsSnapshot,
     ServerPerformanceMetrics,
@@ -187,6 +200,9 @@ class _HostEntry:
     last_received_at: float | None = None
     last_sampled_at: float | None = None
     last_snapshot: dict[str, Any] | None = None
+    status_entries: list[dict[str, Any]] = field(default_factory=list)
+    presence: dict[str, Any] | None = None
+    active_cpu_share: float | None = None
     last_runner_count: int = 0
     points: list[dict[str, Any]] = field(default_factory=list)
     minute_buffer: list[dict[str, Any]] = field(default_factory=list)
@@ -349,6 +365,12 @@ class SystemStatusHub:
                 entry, _STATE_ONLINE if entry.load_capable else _STATE_NEEDS_UPDATE, now
             )
             snapshot = asdict(frame)
+            raw_hooks = snapshot.pop("status_entries", None)
+            entry.status_entries = raw_hooks if isinstance(raw_hooks, list) else []
+            raw_presence = snapshot.pop("presence", None)
+            entry.presence = raw_presence if isinstance(raw_presence, dict) else None
+            raw_share = snapshot.pop("active_cpu_share", None)
+            entry.active_cpu_share = valid_active_cpu_share(raw_share)
             entry.last_snapshot = snapshot
             entry.last_received_at = now
             try:
@@ -1006,6 +1028,7 @@ class SystemStatusHub:
             settings.pop("load_notices_enabled", None)
             settings["load_lines"] = self._workspace_lines(workspace_id)
             settings["load_lines"]["notices_enabled"] = self.notices_enabled(workspace_id)
+            settings["cpu_load_lines"] = self._workspace_cpu_lines(workspace_id)
         return settings
 
     def put_settings(self, payload: dict[str, Any], *, workspace_id: int = 0) -> dict[str, Any]:
@@ -1047,6 +1070,17 @@ class SystemStatusHub:
                 settings[key][workspace_key] = _patch_load_lines(
                     self._workspace_lines(workspace_id), value
                 )
+            elif key == "cpu_load_lines":
+                patched_cpu = _patch_cpu_load_lines(self._workspace_cpu_lines(workspace_id), value)
+                cpu_map = dict(settings.get("cpu_load_lines", {}))
+                if patched_cpu == _factory_workspace_cpu_lines():
+                    cpu_map.pop(workspace_key, None)
+                else:
+                    cpu_map[workspace_key] = patched_cpu
+                if cpu_map:
+                    settings["cpu_load_lines"] = cpu_map
+                else:
+                    settings.pop("cpu_load_lines", None)
             else:
                 settings[key] = _coerce_setting(key, value)
         if settings != self._settings:
@@ -1059,11 +1093,23 @@ class SystemStatusHub:
             self._settings["load_lines"].get(str(workspace_id), _factory_workspace_lines())
         )
 
+    def _workspace_cpu_lines(self, workspace_id: int) -> dict[str, Any]:
+        stored = self._settings.get("cpu_load_lines", {})
+        if isinstance(stored, dict) and str(workspace_id) in stored:
+            return copy.deepcopy(stored[str(workspace_id)])
+        return _factory_workspace_cpu_lines()
+
     def effective_load_lines(self, workspace_id: int, host_id: str) -> LoadLines:
         """Resolve a host override, workspace default, then the factory lines."""
         workspace = self._workspace_lines(workspace_id)
         pair = workspace["hosts"].get(host_id, workspace["default"])
         return LoadLines(pair["heavy"], pair["new_session"], self._settings["mem_pct"])
+
+    def effective_cpu_load_lines(self, workspace_id: int, host_id: str) -> CpuLoadLines:
+        """Resolve a host CPU-line override, workspace default, then factory lines."""
+        workspace = self._workspace_cpu_lines(workspace_id)
+        pair = workspace["hosts"].get(host_id, workspace["default"])
+        return CpuLoadLines(pair["heavy"], pair["new_session"], self._settings["mem_pct"])
 
     def queue_enabled(self, workspace_id: int) -> bool:
         """Whether agent-created children may be held in this workspace."""
@@ -1090,8 +1136,14 @@ class SystemStatusHub:
     def load_lines_frame(self, workspace_id: int, host_id: str) -> HostLoadLinesFrame:
         """Build the server-owned configuration sent on connect or settings change."""
         lines = self.effective_load_lines(workspace_id, host_id)
+        cpu_lines = self.effective_cpu_load_lines(workspace_id, host_id)
         return HostLoadLinesFrame(
-            lines.heavy, lines.new_session, lines.mem_pct, self._lines_revision
+            lines.heavy,
+            lines.new_session,
+            lines.mem_pct,
+            self._lines_revision,
+            cpu_heavy=cpu_lines.heavy,
+            cpu_new_session=cpu_lines.new_session,
         )
 
     def push_load_lines(
@@ -1127,10 +1179,12 @@ class SystemStatusHub:
     ) -> dict[str, Any]:
         """Current host-reported load; stale or disconnected telemetry fails open."""
         entry = self._entries.get((workspace_id, host_id))
+        effective_now = time.time() if now is None else now
         if entry is not None:
-            self._expire_load(entry, time.time() if now is None else now)
+            self._expire_load(entry, effective_now)
         snapshot = entry.last_snapshot or {} if entry is not None else {}
         machine = snapshot.get("machine", {})
+        report = snapshot.get("load_level") or {}
         workspace = self._settings["load_lines"].get(str(workspace_id))
         source = (
             "host"
@@ -1139,24 +1193,76 @@ class SystemStatusHub:
             if workspace is not None
             else "factory"
         )
+        cpu_workspace = self._settings.get("cpu_load_lines", {}).get(str(workspace_id))
+        cpu_source = (
+            "host"
+            if cpu_workspace and host_id in cpu_workspace["hosts"]
+            else "default"
+            if cpu_workspace is not None
+            else "factory"
+        )
         lines = self.effective_load_lines(workspace_id, host_id)
-        load = {
+        cpu_lines = self.effective_cpu_load_lines(workspace_id, host_id)
+        cpu_10s = machine.get("cpu_pct_10s") if isinstance(machine, dict) else None
+        cpu_60s = machine.get("cpu_pct_60s") if isinstance(machine, dict) else None
+        if cpu_10s is None and isinstance(machine, dict) and "cpu_pct" in machine:
+            cpu_10s = machine.get("cpu_pct")
+        cpu_pct: dict[str, float | None] | None = (
+            {"10s": cpu_10s, "60s": cpu_60s} if machine else None
+        )
+        basis = report.get("basis") if report.get("basis") in ("load", "cpu") else "load"
+        fresh_snapshot = (
+            entry is not None
+            and entry.state == _STATE_ONLINE
+            and entry.last_received_at is not None
+            and 0 <= effective_now - entry.last_received_at <= MAX_READING_AGE_S
+            and entry.last_sampled_at is not None
+            and 0 <= effective_now - entry.last_sampled_at <= MAX_READING_AGE_S
+        )
+        status_entries: list[dict[str, Any]] = []
+        if fresh_snapshot and entry is not None:
+            for item in entry.status_entries:
+                if not isinstance(item, dict):
+                    continue
+                writer = item.get("writer")
+                if not isinstance(writer, str):
+                    continue
+                validated = validate_status_hook_dict(writer, item, now=effective_now)
+                if validated is not None:
+                    status_entries.append(asdict(validated))
+        presence_out = (
+            normalize_presence_dict(entry.presence, now=effective_now)
+            if fresh_snapshot and entry is not None and entry.presence is not None
+            else unknown_presence_dict()
+        )
+        load: dict[str, Any] = {
             "load_per_core": machine.get("load_per_core"),
             "load_equiv": machine.get("load_equiv"),
             "estimate": machine.get("estimate", False),
             "cpu_count": machine.get("cpu_count"),
+            "cpu_pct": cpu_pct,
+            "level_basis": basis,
             "level": entry.level if entry is not None else "unknown",
             "reason": entry.reason if entry is not None else None,
             "level_since": entry.level_since if entry is not None else None,
             "lines": {"heavy": lines.heavy, "new_session": lines.new_session},
             "lines_source": source,
+            "cpu_lines": {"heavy": cpu_lines.heavy, "new_session": cpu_lines.new_session},
+            "cpu_lines_source": cpu_source,
             "queued_children": self._queued_children.get((workspace_id, host_id), 0),
             "mem_pct": _mem_pct(machine) if machine else None,
+            "gpu": machine.get("gpu") if fresh_snapshot else None,
+            "user_idle_s": machine.get("user_idle_s") if fresh_snapshot else None,
+            "status_entries": status_entries,
+            "presence": presence_out,
+            "active_cpu_share": (
+                entry.active_cpu_share if fresh_snapshot and entry is not None else None
+            ),
             "sampled_at": snapshot.get("sampled_at"),
         }
         if include_decision and load["level"] != "unknown":
-            report = snapshot.get("load_level") or {}
             load["decision_load_per_core"] = report.get("decision_load_per_core")
+            load["decision_cpu_pct"] = report.get("decision_cpu_pct")
             load["decision_mem_pct"] = report.get("decision_mem_pct")
         return load
 
@@ -1187,6 +1293,8 @@ class SystemStatusHub:
         entry.level, entry.reason = level, reason
         if since is not None:
             entry.level_since = since
+        elif level == "unknown":
+            entry.level_since = None
         elif old != level:
             entry.level_since = datetime.fromtimestamp(now, UTC).isoformat()
         if old == level:
@@ -1242,6 +1350,21 @@ class SystemStatusHub:
                     }
                     if enabled_workspaces:
                         settings[key] = enabled_workspaces
+                elif key == "cpu_load_lines" and isinstance(value, dict):
+                    cpu_workspaces: dict[str, Any] = {}
+                    for workspace_id, workspace in value.items():
+                        try:
+                            if not isinstance(workspace_id, str) or not workspace_id.isdecimal():
+                                continue
+                            patched_cpu = _patch_cpu_load_lines(
+                                _factory_workspace_cpu_lines(), workspace
+                            )
+                            if patched_cpu != _factory_workspace_cpu_lines():
+                                cpu_workspaces[workspace_id] = patched_cpu
+                        except ValueError:
+                            continue
+                    if cpu_workspaces:
+                        settings[key] = cpu_workspaces
                 else:
                     settings[key] = _coerce_setting(key, value)
             except ValueError:
@@ -1349,6 +1472,9 @@ class SystemStatusHub:
 
     def _reset_telemetry(self, entry: _HostEntry) -> None:
         entry.last_snapshot = None
+        entry.status_entries = []
+        entry.presence = None
+        entry.active_cpu_share = None
         entry.last_runner_count = 0
         entry.points = []
         entry.minute_buffer = []
@@ -1428,6 +1554,52 @@ def _factory_workspace_lines() -> dict[str, Any]:
         "hosts": {},
         "queue_enabled": False,
     }
+
+
+def _factory_workspace_cpu_lines() -> dict[str, Any]:
+    return {
+        "default": {
+            "heavy": FACTORY_CPU_LINES.heavy,
+            "new_session": FACTORY_CPU_LINES.new_session,
+        },
+        "hosts": {},
+    }
+
+
+def _coerce_cpu_load_pair(value: Any) -> dict[str, float]:
+    if not isinstance(value, dict) or set(value) != {"heavy", "new_session"}:
+        raise ValueError("CPU load lines must contain both heavy and new_session")
+    if any(
+        isinstance(item, bool) or not isinstance(item, (int, float)) for item in value.values()
+    ):
+        raise ValueError("CPU load lines must be numbers")
+    try:
+        lines = CpuLoadLines(
+            float(value["heavy"]), float(value["new_session"]), FACTORY_CPU_LINES.mem_pct
+        )
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("CPU load lines require 0 < heavy < new_session <= 100") from exc
+    return {"heavy": lines.heavy, "new_session": lines.new_session}
+
+
+def _patch_cpu_load_lines(current: dict[str, Any], patch: Any) -> dict[str, Any]:
+    """Validate the whole CPU-lines patch before publishing settings."""
+    if not isinstance(patch, dict) or set(patch) - {"default", "hosts"}:
+        raise ValueError("cpu_load_lines must contain only default and hosts")
+    result = copy.deepcopy(current)
+    if "default" in patch:
+        result["default"] = _coerce_cpu_load_pair(patch["default"])
+    if "hosts" in patch:
+        if not isinstance(patch["hosts"], dict):
+            raise ValueError("cpu_load_lines.hosts must be an object")
+        for host_id, pair in patch["hosts"].items():
+            if not isinstance(host_id, str) or not 1 <= len(host_id) <= 64:
+                raise ValueError("cpu_load_lines host ids must be 1-64 characters")
+            if pair is None:
+                result["hosts"].pop(host_id, None)
+            else:
+                result["hosts"][host_id] = _coerce_cpu_load_pair(pair)
+    return result
 
 
 def _coerce_load_pair(value: Any) -> dict[str, float]:
@@ -1558,12 +1730,28 @@ def _online_host_brief_lines(
     if not isinstance(machine, dict):
         lines.append("Latest: no sample")
     else:
-        lines.append(
-            f"Latest: cpu {float(machine.get('cpu_pct', 0.0)):.1f}% | "
-            f"memory {_mem_pct(machine):.1f}% | "
-            f"disk {_machine_disk_pct(machine):.1f}% | "
-            f"load {_format_load(machine.get('load1'))}"
-        )
+        cpu_10s = machine.get("cpu_pct_10s")
+        cpu_60s = machine.get("cpu_pct_60s")
+        if isinstance(cpu_10s, (int, float)) and isinstance(cpu_60s, (int, float)):
+            cpu_part = f"cpu {float(cpu_10s):.1f}% (60s {float(cpu_60s):.1f}%)"
+        else:
+            cpu_part = f"cpu {float(machine.get('cpu_pct', 0.0)):.1f}%"
+        mode_part = entry.level
+        if entry.reason:
+            mode_part += f" ({entry.reason})"
+        parts = [
+            cpu_part,
+            f"memory {_mem_pct(machine):.1f}%",
+            f"disk {_machine_disk_pct(machine):.1f}%",
+            f"load {_format_load(machine.get('load1'))}",
+            f"mode {mode_part}",
+        ]
+        gpu = machine.get("gpu")
+        if isinstance(gpu, dict) and isinstance(gpu.get("util_pct"), (int, float)):
+            used_mb = float(gpu.get("vram_used_mb", 0))
+            total_mb = float(gpu.get("vram_total_mb", 0))
+            parts.append(f"gpu {float(gpu['util_pct']):.0f}% ({used_mb:.0f}/{total_mb:.0f} MB)")
+        lines.append("Latest: " + " | ".join(parts))
     points = [point for point in entry.points if float(point.get("t", 0.0)) >= cutoff]
     if not points:
         lines.extend(["24h: no data", ""])

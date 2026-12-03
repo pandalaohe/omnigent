@@ -48,26 +48,45 @@ def hosts_line(hub: SystemStatusHub, workspace_id: int, hosts: set[str], now: fl
     rows = []
     for host in sorted(hosts):
         load = hub.host_load(workspace_id, host, now=now)
-        value = load["load_per_core"]
-        reading = f"{value:.2f}" if value is not None else "unknown"
-        rows.append(f"{hub.host_name(workspace_id, host)} {reading}/core {load['level']}")
+        if load.get("level_basis") == "cpu":
+            cpu_pct = load.get("cpu_pct") or {}
+            cpu_val = cpu_pct.get("10s") if isinstance(cpu_pct, dict) else None
+            reading = f"{cpu_val:.0f}% CPU" if isinstance(cpu_val, (int, float)) else "unknown CPU"
+            rows.append(f"{hub.host_name(workspace_id, host)} {reading} {load['level']}")
+        else:
+            value = load["load_per_core"]
+            reading = f"{value:.2f}" if value is not None else "unknown"
+            rows.append(f"{hub.host_name(workspace_id, host)} {reading}/core {load['level']}")
     return "Hosts: " + "; ".join(rows)
 
 
 def _notice(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any]) -> str:
     level = load["level"]
-    value = load.get("decision_load_per_core")
+    basis = load.get("level_basis", "load")
     memory = load.get("decision_mem_pct")
-    decision = (
-        f" The deciding minute averaged {value:.2f} per core and {memory:.1f}% memory."
-        if value is not None and memory is not None
-        else ""
-    )
+    if basis == "cpu":
+        cpu_val = load.get("decision_cpu_pct")
+        decision = (
+            f" The deciding window averaged {cpu_val:.1f}% CPU and {memory:.1f}% memory."
+            if cpu_val is not None and memory is not None
+            else ""
+        )
+    else:
+        value = load.get("decision_load_per_core")
+        decision = (
+            f" The deciding minute averaged {value:.2f} per core and {memory:.1f}% memory."
+            if value is not None and memory is not None
+            else ""
+        )
     prefix = f"[System: host load] Host {hub.host_name(workspace, host)} "
+    cpu_lines = load.get("cpu_lines") or {}
     if level == "heavy_hold":
         if load["reason"] == "memory":
             threshold = hub.effective_load_lines(workspace, host).mem_pct
             detail = f"current memory line {threshold:g}%"
+        elif basis == "cpu" or load["reason"] == "cpu":
+            cpu_heavy = cpu_lines.get("heavy", hub.effective_cpu_load_lines(workspace, host).heavy)
+            detail = f"current CPU line {cpu_heavy:g}%"
         else:
             detail = f"current load line {load['lines']['heavy']:g} per core"
         return (
@@ -83,16 +102,21 @@ def _notice(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any
             else "New child-session queuing is disabled. Do not dispatch new child sessions "
             "or heavy test runs to this host until it is clear."
         )
-        return (
-            prefix
-            + f"is on new-session hold (current line {load['lines']['new_session']:g} per core)."
-            f"{decision} {action}"
-        )
+        if basis == "cpu" or load["reason"] == "cpu":
+            cpu_new = cpu_lines.get(
+                "new_session", hub.effective_cpu_load_lines(workspace, host).new_session
+            )
+            line_desc = f"current CPU line {cpu_new:g}%"
+        else:
+            line_desc = f"current line {load['lines']['new_session']:g} per core"
+        return prefix + f"is on new-session hold ({line_desc}).{decision} {action}"
     if level in {"normal", "spare"}:
-        return (
-            prefix + f"is clear (current heavy-work line {load['lines']['heavy']:g} per core)."
-            f"{decision} Heavy work may resume."
-        )
+        if basis == "cpu":
+            cpu_heavy = cpu_lines.get("heavy", hub.effective_cpu_load_lines(workspace, host).heavy)
+            clear_desc = f"current heavy-work CPU line {cpu_heavy:g}%"
+        else:
+            clear_desc = f"current heavy-work line {load['lines']['heavy']:g} per core"
+        return prefix + f"is clear ({clear_desc}).{decision} Heavy work may resume."
     return (
         prefix + "load is unknown. Query sys_host_load for a fresh reading before scheduling work."
     )

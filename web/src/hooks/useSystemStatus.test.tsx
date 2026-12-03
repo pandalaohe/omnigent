@@ -30,6 +30,7 @@ vi.mock("@/lib/sessionUpdatesSocket", () => ({
 }));
 
 import {
+  cpuLoadLinePairError,
   loadLinePairError,
   useSystemStatus,
   useSystemStatusSummary,
@@ -269,5 +270,20 @@ describe("loadLinePairError", () => {
     [Number.NaN, 5, "Enter both lines as numbers."],
   ])("heavy %s, new-session %s -> %s", (heavy, newSession, expected) => {
     expect(loadLinePairError(heavy, newSession)).toBe(expected);
+  });
+});
+
+describe("cpuLoadLinePairError", () => {
+  it.each([
+    [85, 95, null],
+    [1, 100, null],
+    [95, 95, "The heavy-work line must be below the new-session line."],
+    [96, 95, "The heavy-work line must be below the new-session line."],
+    [0, 95, "The heavy-work line must be above 0."],
+    [-1, 95, "The heavy-work line must be above 0."],
+    [85, 100.5, "The new-session line can be at most 100."],
+    [Number.NaN, 95, "Enter both lines as numbers."],
+  ])("cpu heavy %s, new-session %s -> %s", (heavy, newSession, expected) => {
+    expect(cpuLoadLinePairError(heavy, newSession)).toBe(expected);
   });
 });

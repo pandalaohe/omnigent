@@ -43,7 +43,24 @@ from omnigent.harness_availability import (
     is_harness_availability,
 )
 from omnigent.host.harness_startup import HarnessStartup
-from omnigent.host.load_level import LEVELS, Level, LoadLines
+from omnigent.host.host_telemetry import (
+    STATUS_HOOK_MAX_FILES,
+    validate_status_hook_dict,
+)
+from omnigent.host.load_level import (
+    LEVELS,
+    LOAD_BASES,
+    LOAD_REASONS,
+    CpuLoadLines,
+    Level,
+    LoadBasis,
+    LoadLines,
+)
+from omnigent.host.presence import (
+    PRESENCE_MODES,
+    PresenceMode,
+    valid_active_cpu_share,
+)
 from omnigent.inner.native_attachments import (
     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
     CAP_FILESYSTEM_ATTACHMENTS,
@@ -785,6 +802,37 @@ RESOURCE_PROCESS_ROLES = frozenset(
 
 
 @dataclass
+class ResourceGpu:
+    """10 s rolling NVIDIA GPU utilization and VRAM summary."""
+
+    util_pct: float
+    vram_used_mb: float
+    vram_total_mb: float
+
+
+@dataclass
+class HostStatusEntry:
+    """One generic opaque status entry from ``<data dir>/run/host-status.d/<writer>.json``."""
+
+    writer: str
+    label: str
+    value: str
+    reason: str | None = None
+    since: str | None = None
+    expires_at: str = ""
+
+
+@dataclass
+class HostPresenceReport:
+    """Additive host user-presence summary carried on resource snapshots."""
+
+    state: PresenceMode
+    since: str | None = None
+    reading_at: str | None = None
+    signals: dict[str, Any] | None = None
+
+
+@dataclass
 class ResourceMachine:
     """Machine-wide resource metrics for one host snapshot.
 
@@ -810,6 +858,10 @@ class ResourceMachine:
     swap_total: int | None = None
     load_equiv: float | None = None
     estimate: bool = False
+    cpu_pct_10s: float | None = None
+    cpu_pct_60s: float | None = None
+    gpu: ResourceGpu | None = None
+    user_idle_s: float | None = None
 
 
 @dataclass
@@ -822,9 +874,13 @@ class LoadLevelReport:
     heavy: float
     new_session: float
     lines_synced_at: str | None
-    # Averages from the completed minute behind the scheduling transition, when attributable.
+    # Averages from the completed minute/window behind the transition, when attributable.
     decision_load_per_core: float | None = None
     decision_mem_pct: float | None = None
+    basis: LoadBasis = "load"
+    cpu_heavy: float | None = None
+    cpu_new_session: float | None = None
+    decision_cpu_pct: float | None = None
 
 
 @dataclass
@@ -835,6 +891,8 @@ class HostLoadLinesFrame:
     new_session: float
     mem_pct: float
     revision: int
+    cpu_heavy: float | None = None
+    cpu_new_session: float | None = None
 
 
 @dataclass
@@ -898,6 +956,9 @@ class HostResourceSnapshotFrame:
     sampler_cpu_ms: float
     monitor_rss_delta: int
     load_level: LoadLevelReport | None = None
+    status_entries: list[HostStatusEntry] = field(default_factory=list)
+    presence: HostPresenceReport | None = None
+    active_cpu_share: float | None = None
 
 
 @dataclass
@@ -3323,6 +3384,10 @@ def encode_host_frame(frame: HostFrame) -> str:
                     "swap_total": frame.machine.swap_total,
                     "load_equiv": frame.machine.load_equiv,
                     "estimate": frame.machine.estimate,
+                    "cpu_pct_10s": frame.machine.cpu_pct_10s,
+                    "cpu_pct_60s": frame.machine.cpu_pct_60s,
+                    "gpu": asdict(frame.machine.gpu) if frame.machine.gpu is not None else None,
+                    "user_idle_s": frame.machine.user_idle_s,
                 },
                 "processes": [
                     {
@@ -3340,11 +3405,30 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "runner_count": frame.runner_count,
                 "sampler_cpu_ms": frame.sampler_cpu_ms,
                 "monitor_rss_delta": frame.monitor_rss_delta,
-                "load_level": asdict(frame.load_level) if frame.load_level is not None else None,
+                "load_level": (
+                    _encode_load_level(frame.load_level) if frame.load_level is not None else None
+                ),
+                "status_entries": [asdict(entry) for entry in frame.status_entries],
+                **({"presence": asdict(frame.presence)} if frame.presence is not None else {}),
+                **(
+                    {"active_cpu_share": frame.active_cpu_share}
+                    if frame.active_cpu_share is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostLoadLinesFrame):
-        return _encode_payload({"kind": HostFrameKind.LOAD_LINES.value, **asdict(frame)})
+        payload: dict[str, Any] = {
+            "kind": HostFrameKind.LOAD_LINES.value,
+            "heavy": frame.heavy,
+            "new_session": frame.new_session,
+            "mem_pct": frame.mem_pct,
+            "revision": frame.revision,
+        }
+        if frame.cpu_heavy is not None and frame.cpu_new_session is not None:
+            payload["cpu_heavy"] = frame.cpu_heavy
+            payload["cpu_new_session"] = frame.cpu_new_session
+        return _encode_payload(payload)
     if isinstance(frame, HostResourceSamplingFrame):
         return _encode_payload(
             {
@@ -4123,8 +4207,21 @@ def _decode_known_host_frame(
                 _required_float(msg, "new_session"),
                 _required_float(msg, "mem_pct"),
             )
+            cpu_heavy = _optional_nullable_float(msg, "cpu_heavy")
+            cpu_new_session = _optional_nullable_float(msg, "cpu_new_session")
+            if (cpu_heavy is None) != (cpu_new_session is None):
+                raise ValueError("host.load_lines cpu_heavy and cpu_new_session must both be set")
+            if cpu_heavy is not None and cpu_new_session is not None:
+                cpu_lines = CpuLoadLines(cpu_heavy, cpu_new_session, lines.mem_pct)
+                cpu_heavy = cpu_lines.heavy
+                cpu_new_session = cpu_lines.new_session
             return HostLoadLinesFrame(
-                lines.heavy, lines.new_session, lines.mem_pct, _required_int(msg, "revision")
+                lines.heavy,
+                lines.new_session,
+                lines.mem_pct,
+                _required_int(msg, "revision"),
+                cpu_heavy=cpu_heavy,
+                cpu_new_session=cpu_new_session,
             )
         case HostFrameKind.RESOURCE_SAMPLING:
             return _decode_resource_sampling(msg)
@@ -5405,7 +5502,91 @@ def _decode_resource_snapshot(msg: _JsonObject) -> HostResourceSnapshotFrame:
         sampler_cpu_ms=_required_float(msg, "sampler_cpu_ms"),
         monitor_rss_delta=_required_int(msg, "monitor_rss_delta"),
         load_level=_decode_load_level(msg),
+        status_entries=_decode_status_entries(msg),
+        presence=_decode_presence(msg),
+        active_cpu_share=_decode_active_cpu_share(msg),
     )
+
+
+def _decode_presence(msg: _JsonObject) -> HostPresenceReport | None:
+    """Decode optional additive ``presence``; degrade malformed payloads to ``None``."""
+    raw = msg.get("presence")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    state = raw.get("state")
+    if not isinstance(state, str) or state not in PRESENCE_MODES:
+        return None
+    since = raw.get("since")
+    if since is not None and not isinstance(since, str):
+        return None
+    reading_at = raw.get("reading_at")
+    if reading_at is not None and not isinstance(reading_at, str):
+        return None
+    signals_raw = raw.get("signals")
+    if signals_raw is not None and not isinstance(signals_raw, dict):
+        return None
+    return HostPresenceReport(
+        state=cast(PresenceMode, state),
+        since=since if state != "unknown" else None,
+        reading_at=reading_at,
+        signals=dict(signals_raw) if isinstance(signals_raw, dict) else None,
+    )
+
+
+def _decode_active_cpu_share(msg: _JsonObject) -> float | None:
+    """Decode optional additive ``active_cpu_share``; degrade invalid values to ``None``."""
+    raw = msg.get("active_cpu_share")
+    if raw is None:
+        return None
+    return valid_active_cpu_share(raw)
+
+
+def _decode_resource_gpu(raw: object) -> ResourceGpu | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("machine.gpu must be an object or null")
+    util = _required_float(raw, "util_pct")
+    used = _required_float(raw, "vram_used_mb")
+    total = _required_float(raw, "vram_total_mb")
+    if not (0.0 <= util <= 100.0 and used >= 0.0 and total > 0.0):
+        raise ValueError("machine.gpu values out of range")
+    return ResourceGpu(util_pct=util, vram_used_mb=used, vram_total_mb=total)
+
+
+def _decode_status_entries(msg: _JsonObject) -> list[HostStatusEntry]:
+    raw = msg.get("status_entries")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("status_entries must be a list")
+    entries: list[HostStatusEntry] = []
+    for item in raw:
+        if len(entries) >= STATUS_HOOK_MAX_FILES:
+            break
+        if not isinstance(item, dict):
+            continue
+        writer = item.get("writer")
+        if not isinstance(writer, str):
+            continue
+        # Validate shape and length bounds without discarding entries based on
+        # clock skew at frame decode time; SystemStatusHub filters expiry on read.
+        validated = validate_status_hook_dict(writer, item, now=float("-inf"))
+        if validated is None:
+            continue
+        entries.append(
+            HostStatusEntry(
+                writer=validated.writer,
+                label=validated.label,
+                value=validated.value,
+                reason=validated.reason,
+                since=validated.since,
+                expires_at=validated.expires_at,
+            )
+        )
+    return entries
 
 
 def _decode_resource_machine(msg: _JsonObject) -> ResourceMachine:
@@ -5432,7 +5613,21 @@ def _decode_resource_machine(msg: _JsonObject) -> ResourceMachine:
         else None,
         load_equiv=_optional_nullable_float(machine, "load_equiv"),
         estimate=_required_bool(machine, "estimate") if "estimate" in machine else False,
+        cpu_pct_10s=_optional_nullable_float(machine, "cpu_pct_10s"),
+        cpu_pct_60s=_optional_nullable_float(machine, "cpu_pct_60s"),
+        gpu=_decode_resource_gpu(machine.get("gpu")),
+        user_idle_s=_optional_nullable_float(machine, "user_idle_s"),
     )
+
+
+def _encode_load_level(report: LoadLevelReport) -> dict[str, Any]:
+    payload: dict[str, Any] = asdict(report)
+    if report.reason == "cpu":
+        # Rolled-back servers reject reason="cpu" and drop the whole snapshot;
+        # keep wire reason legacy-valid ("load") and carry "cpu" additively.
+        payload["reason"] = "load"
+        payload["reason_detail"] = "cpu"
+    return payload
 
 
 def _decode_load_level(msg: _JsonObject) -> LoadLevelReport | None:
@@ -5445,8 +5640,14 @@ def _decode_load_level(msg: _JsonObject) -> LoadLevelReport | None:
     if level not in LEVELS:
         raise ValueError(f"Unsupported load level: {level}")
     reason = _optional_nullable_str(raw, "reason")
-    if reason not in (None, "load", "memory"):
+    if reason is not None and reason not in LOAD_REASONS:
         raise ValueError(f"Unsupported load reason: {reason}")
+    reason_detail = _optional_nullable_str(raw, "reason_detail")
+    if reason_detail is not None and reason_detail in LOAD_REASONS:
+        reason = reason_detail
+    basis_raw = _optional_nullable_str(raw, "basis") or "load"
+    if basis_raw not in LOAD_BASES:
+        raise ValueError(f"Unsupported load basis: {basis_raw}")
     return LoadLevelReport(
         level=cast(Level, level),
         reason=reason,
@@ -5456,6 +5657,10 @@ def _decode_load_level(msg: _JsonObject) -> LoadLevelReport | None:
         lines_synced_at=_optional_nullable_str(raw, "lines_synced_at"),
         decision_load_per_core=_optional_nullable_float(raw, "decision_load_per_core"),
         decision_mem_pct=_optional_nullable_float(raw, "decision_mem_pct"),
+        basis=cast(LoadBasis, basis_raw),
+        cpu_heavy=_optional_nullable_float(raw, "cpu_heavy"),
+        cpu_new_session=_optional_nullable_float(raw, "cpu_new_session"),
+        decision_cpu_pct=_optional_nullable_float(raw, "decision_cpu_pct"),
     )
 
 

@@ -540,3 +540,46 @@ def test_load_lines_admin_authority_uses_current_workspace(tmp_path: Path, db_ur
         == 400
     )
     hub.close()
+
+
+def test_put_cpu_load_lines_pushes_updated_frame(tmp_path: Path) -> None:
+    """Editing cpu_load_lines via PUT /v1/system/settings pushes HostLoadLinesFrame."""
+    registry = HostRegistry()
+    host_win = "w" * 32
+    hello = HostHelloFrame(
+        version="test",
+        frame_protocol_version=1,
+        name="win-box",
+        runners=[],
+        capabilities=[CAP_RESOURCE_SNAPSHOT, CAP_LOAD_LEVEL_V1],
+    )
+    conn = registry.register(host_win, SimpleNamespace(), hello, _ALICE, workspace_id=1)
+    client, hub = _build(tmp_path, admins=(_ALICE,), host_registry=registry)
+    hub.host_changed(
+        host_id=host_win,
+        workspace_id=1,
+        owner=_ALICE,
+        name="win-box",
+        conn_capabilities=[CAP_RESOURCE_SNAPSHOT, CAP_LOAD_LEVEL_V1],
+        now=0.0,
+    )
+    headers = {"X-Test-User": _ALICE, "X-Test-Workspace": "1"}
+    resp = client.put(
+        "/v1/system/settings",
+        headers=headers,
+        json={"cpu_load_lines": {"hosts": {host_win: {"heavy": 78, "new_session": 90}}}},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["cpu_load_lines"]["hosts"][host_win] == {"heavy": 78.0, "new_session": 90.0}
+    pushed = json.loads(conn.outbound_queue.get_nowait().data)
+    assert pushed["cpu_heavy"] == 78.0
+    assert pushed["cpu_new_session"] == 90.0
+    assert (
+        client.put(
+            "/v1/system/settings",
+            headers=headers,
+            json={"cpu_load_lines": {"hosts": {host_win: {"heavy": 90, "new_session": 80}}}},
+        ).status_code
+        == 400
+    )
+    hub.close()

@@ -99,3 +99,216 @@ def test_atomic_json_replaces_and_refuses_symlink(tmp_path: Path) -> None:
         atomic_write_json(link, {"bad": 3})
     assert path.read_text() == '{"new": 2}'
     assert not list(path.parent.glob("*.tmp"))
+
+
+def test_cpu_level_state_warmup_saturation_deadband_and_staleness() -> None:
+    """Windows CPU classifier warms up, enters holds without flapping, and fails open."""
+    from omnigent.host.load_level import FACTORY_CPU_LINES, CpuLevelState, CpuLoadLines
+
+    state = CpuLevelState()
+    # Warmup (< 10 s covered) -> unknown even at 99 % CPU.
+    assert state.step(
+        10.0,
+        cpu_pct_60s=99.0,
+        covered_s=8.0,
+        mem_pct=50.0,
+        reading_at=10.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("unknown", None)
+
+    # Idle -> spare.
+    assert state.step(
+        20.0,
+        cpu_pct_60s=20.0,
+        covered_s=20.0,
+        mem_pct=50.0,
+        reading_at=20.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("spare", None)
+
+    # Rising into normal (clears spare at >= 65 %).
+    assert state.step(
+        40.0,
+        cpu_pct_60s=62.0,
+        covered_s=40.0,
+        mem_pct=50.0,
+        reading_at=40.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("spare", None)
+    assert state.step(
+        45.0,
+        cpu_pct_60s=66.0,
+        covered_s=45.0,
+        mem_pct=50.0,
+        reading_at=45.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("normal", None)
+
+    # Saturation -> heavy_hold at >= 85 %, holds across deadband 81-84 %.
+    assert state.step(
+        50.0,
+        cpu_pct_60s=86.0,
+        covered_s=50.0,
+        mem_pct=50.0,
+        reading_at=50.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("heavy_hold", "cpu")
+    assert state.decision_reading == (86.0, 50.0)
+    assert state.step(
+        55.0,
+        cpu_pct_60s=82.0,
+        covered_s=55.0,
+        mem_pct=50.0,
+        reading_at=55.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("heavy_hold", "cpu")
+
+    # Above 95 % -> new_session_hold; step-down clears decision_reading.
+    assert state.step(
+        60.0,
+        cpu_pct_60s=96.0,
+        covered_s=60.0,
+        mem_pct=50.0,
+        reading_at=60.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("new_session_hold", "cpu")
+    assert state.decision_reading == (96.0, 50.0)
+    assert state.step(
+        70.0,
+        cpu_pct_60s=88.0,
+        covered_s=60.0,
+        mem_pct=50.0,
+        reading_at=70.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("heavy_hold", "cpu")
+    assert state.decision_reading is None
+
+    # Drops below 80 % -> clears to normal with deciding reading.
+    assert state.step(
+        80.0,
+        cpu_pct_60s=78.0,
+        covered_s=60.0,
+        mem_pct=50.0,
+        reading_at=80.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("normal", None)
+    assert state.decision_reading == (78.0, 50.0)
+
+    # Memory breach -> heavy_hold with reason="memory".
+    assert state.step(
+        90.0,
+        cpu_pct_60s=20.0,
+        covered_s=60.0,
+        mem_pct=92.0,
+        reading_at=90.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("heavy_hold", "memory")
+
+    # Stale reading (> 180 s) -> fail-open unknown.
+    assert state.step(
+        300.0,
+        cpu_pct_60s=98.0,
+        covered_s=60.0,
+        mem_pct=95.0,
+        reading_at=90.0,
+        lines=FACTORY_CPU_LINES,
+    ) == ("unknown", None)
+
+    with pytest.raises(ValueError):
+        CpuLoadLines(heavy=95.0, new_session=85.0, mem_pct=90.0)
+    with pytest.raises(ValueError):
+        CpuLoadLines(heavy=85.0, new_session=101.0, mem_pct=90.0)
+
+
+def test_read_local_load_schema_v2_and_v1_fallback(tmp_path: Path) -> None:
+    """read_local_load parses schema v2 (cpu_pct, since, gpu, user_idle_s) and v1 fallback."""
+    from omnigent.host.load_level import read_local_load, utc_iso
+
+    now = 1_800_000_000.0
+    path = tmp_path / "run" / "host-load.json"
+    v2 = {
+        "schema_version": 2,
+        "schema": 2,
+        "host_id": "host_win",
+        "sampled_at": utc_iso(now),
+        "reading_at": utc_iso(now),
+        "cpu_count": 24,
+        "cpu_pct": {"10s": 94.5, "60s": 89.2},
+        "mem_pct": 55.0,
+        "load1": None,
+        "load_equiv": None,
+        "estimate": False,
+        "load_per_core": None,
+        "level_basis": "cpu",
+        "level": "heavy_hold",
+        "reason": "cpu",
+        "since": utc_iso(now - 20),
+        "lines": {"heavy": 4.0, "new_session": 5.0},
+        "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+        "lines_synced_at": None,
+        "gpu": {"util_pct": 12.0, "vram_used_mb": 3400.0, "vram_total_mb": 24564.0},
+        "user_idle_s": 42.5,
+        "path": str(path),
+    }
+    atomic_write_json(path, v2)
+    decoded, fresh = read_local_load(path, now=now + 3)
+    assert fresh is True
+    assert decoded["schema_version"] == 2
+    assert decoded["cpu_pct"] == {"10s": 94.5, "60s": 89.2}
+    assert decoded["level"] == "heavy_hold"
+    assert decoded["reason"] == "cpu"
+    assert decoded["since"] == utc_iso(now - 20)
+    assert decoded["gpu"]["util_pct"] == 12.0
+    assert decoded["user_idle_s"] == 42.5
+
+    # Schema v1 file written by an older daemon still reads cleanly.
+    v1 = {
+        "schema": 1,
+        "host_id": "host_old",
+        "sampled_at": utc_iso(now),
+        "reading_at": utc_iso(now),
+        "cpu_count": 12,
+        "load1": 2.4,
+        "load_equiv": 2.4,
+        "estimate": False,
+        "load_per_core": 0.2,
+        "mem_pct": 40.0,
+        "level": "spare",
+        "reason": None,
+        "lines": {"heavy": 4.0, "new_session": 5.0},
+        "lines_synced_at": None,
+        "path": str(path),
+    }
+    atomic_write_json(path, v1)
+    decoded_v1, fresh_v1 = read_local_load(path, now=now + 5)
+    assert fresh_v1 is True
+    assert decoded_v1["level"] == "spare"
+    assert decoded_v1["cpu_pct"] == {"10s": None, "60s": None}
+    assert decoded_v1["level_basis"] == "load"
+    assert decoded_v1["gpu"] is None
+    assert decoded_v1["user_idle_s"] is None
+
+
+def test_atomic_write_json_does_not_retry_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 8: shared atomic_write_json stays byte-identical (no PermissionError retry)."""
+    import sys
+    import time
+
+    from omnigent.util import atomic_json
+
+    calls = 0
+
+    def deny_replace(_src: object, _dst: object) -> None:
+        nonlocal calls
+        calls += 1
+        raise PermissionError("locked by reader")
+
+    # Force win32 branch so POSIX runners also fail on the old 4-attempt retry (base=4, head=1).
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    monkeypatch.setattr(atomic_json.os, "replace", deny_replace)
+    with pytest.raises(PermissionError):
+        atomic_write_json(tmp_path / "lock.json", {"pid": 1})
+    assert calls == 1

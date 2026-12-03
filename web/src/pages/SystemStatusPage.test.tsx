@@ -78,14 +78,14 @@ vi.mock("@/hooks/useSidebarData", () => {
   return { useLoadedConversations: () => loaded };
 });
 
-import { fanOutLabels, SystemStatusPage } from "./SystemStatusPage";
+import { fanOutLabels, formatRulerTicks, SystemStatusPage } from "./SystemStatusPage";
 
 const MB = 1024 * 1024;
 
 function hostSnapshot() {
   const now = Date.now() / 1000;
   return {
-    sampled_at: "2026-09-29T09:25:00+00:00",
+    sampled_at: new Date(now * 1000).toISOString(),
     interval_s: 60,
     machine: {
       cpu_pct: 91,
@@ -679,12 +679,20 @@ type LoadFields = Partial<
     | "load_equiv"
     | "estimate"
     | "cpu_count"
+    | "cpu_pct"
+    | "level_basis"
     | "level"
     | "reason"
+    | "level_since"
     | "lines"
     | "lines_source"
+    | "cpu_lines"
+    | "cpu_lines_source"
     | "queued_children"
     | "mem_pct"
+    | "gpu"
+    | "user_idle_s"
+    | "status_entries"
   >
 >;
 
@@ -722,8 +730,8 @@ describe("SystemStatusPage host load", () => {
   it.each([
     ["spare", 0.4, "Spare capacity"],
     ["normal", 2.1, "Normal"],
-    ["heavy_hold", 4.3, "Above heavy-work line"],
-    ["new_session_hold", 6.2, "Above new-session line"],
+    ["heavy_hold", 4.3, "Heavy work waiting"],
+    ["new_session_hold", 6.2, "New sessions waiting"],
     ["unknown", null, "Incomplete data"],
   ] as const)("names level %s in text beside its colour", (level, perCore, label) => {
     const row = renderLoad({ level, load_per_core: perCore });
@@ -794,7 +802,7 @@ describe("SystemStatusPage host load", () => {
       mem_pct: 92,
     });
     expect(within(row).getByTestId("host-load-level")).toHaveTextContent(
-      "Above heavy-work line (memory 92%)",
+      "Heavy work waiting (memory 92%)",
     );
   });
 
@@ -1203,5 +1211,408 @@ describe("SystemStatusPage chart and panel entry", () => {
       </QueryClientProvider>,
     );
     expect(await screen.findByRole("dialog", { name: "Monitor settings" })).toBeInTheDocument();
+  });
+});
+
+describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
+  it("renders CPU 10s/60s, memory percent with bytes detail, GPU, user idle, and mode reason+since", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-02T14:20:00Z") });
+    const view = viewWithLoad({
+      level_basis: "cpu",
+      level: "heavy_hold",
+      reason: "cpu",
+      level_since: "2026-12-02T14:17:00+00:00",
+      load_per_core: null,
+      load_equiv: null,
+      estimate: false,
+      cpu_count: 24,
+      cpu_pct: { "10s": 94.2, "60s": 88.5 },
+      mem_pct: 65.6,
+      cpu_lines: { heavy: 85, new_session: 95 },
+      cpu_lines_source: "default",
+      gpu: { util_pct: 22, vram_used_mb: 4608, vram_total_mb: 24576 },
+      user_idle_s: 185,
+      status_entries: [
+        {
+          writer: "scheduler",
+          label: "Queue mode",
+          value: "away (2/4)",
+          reason: "idle >= 5m",
+          since: "2026-12-02T14:15:00+00:00",
+          expires_at: "2026-12-02T14:30:00+00:00",
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const card = screen.getByTestId("host-card-host_1");
+    expect(within(card).getByText("94.2%")).toBeInTheDocument();
+    expect(within(card).getByText("60s avg 88.5%")).toBeInTheDocument();
+    expect(within(card).getByText("65.6%")).toBeInTheDocument();
+    expect(within(card).getByText("21 MB / 32 MB")).toBeInTheDocument();
+    expect(within(card).getByText("GPU")).toBeInTheDocument();
+    expect(within(card).getByText("22%")).toBeInTheDocument();
+    expect(within(card).getByText("VRAM 4.5 / 24.0 GB")).toBeInTheDocument();
+    expect(within(card).getByText("User idle")).toBeInTheDocument();
+    expect(within(card).getByText("3 min")).toBeInTheDocument();
+
+    const loadRow = within(card).getByTestId("host-load-host_1");
+    expect(loadRow).toHaveTextContent("CPU 60s 88.5%");
+    expect(loadRow).toHaveTextContent("(24 cores)");
+    expect(within(loadRow).queryByTestId("host-load-equiv")).toBeNull();
+    expect(within(loadRow).getByTestId("host-load-level")).toHaveTextContent(
+      "Heavy work waiting (CPU)",
+    );
+    expect(within(loadRow).getByTestId("host-load-since")).toHaveTextContent("for 3 min");
+    expect(within(loadRow).getByTestId("host-load-tick-heavy")).toHaveTextContent("85%");
+    expect(within(loadRow).getByTestId("host-load-tick-new_session")).toHaveTextContent("95%");
+    expect(within(loadRow).getByTestId("host-load-heavy-mark").style.left).toBe("85%");
+    expect(within(loadRow).getByTestId("host-load-new-session-mark").style.left).toBe("95%");
+    expect(within(loadRow).getByTestId("host-load-marker").style.left).toBe("88.5%");
+
+    const hooks = within(card).getByTestId("host-status-entries");
+    const entry = within(hooks).getByTestId("host-status-entry-scheduler");
+    expect(entry).toHaveTextContent("Queue mode");
+    expect(entry).toHaveTextContent("away (2/4)");
+    expect(entry).toHaveTextContent("idle >= 5m");
+    expect(entry).toHaveTextContent("for 5 min");
+  });
+
+  it("omits GPU, User idle, and status hook section when absent, empty, or cleared as stale", () => {
+    const view = viewWithLoad({
+      level_basis: "load",
+      gpu: null,
+      user_idle_s: null,
+      status_entries: [],
+    });
+    // Even if the older snapshot still holds GPU / idle, explicit null from
+    // host_load() (stale snapshot) must suppress both tiles.
+    Object.assign(view.hosts[0].last_snapshot!.machine, {
+      gpu: { util_pct: 80, vram_used_mb: 8192, vram_total_mb: 24576 },
+      user_idle_s: 90,
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const card = screen.getByTestId("host-card-host_1");
+    expect(within(card).queryByText("GPU")).toBeNull();
+    expect(within(card).queryByText("User idle")).toBeNull();
+    expect(within(card).queryByTestId("host-status-entries")).toBeNull();
+  });
+
+  it("edits and resets per-host CPU lines via cpu_load_lines on CPU-basis hosts", () => {
+    mocks.update.mutate = vi.fn((_patch: unknown, options?: { onSuccess?: () => void }) =>
+      options?.onSuccess?.(),
+    );
+    const row = renderLoad({
+      level_basis: "cpu",
+      level: "normal",
+      load_per_core: null,
+      load_equiv: null,
+      cpu_pct: { "10s": 70, "60s": 68 },
+      cpu_lines: { heavy: 80, new_session: 92 },
+      cpu_lines_source: "host",
+    });
+
+    expect(within(row).getByTestId("host-load-own-lines")).toHaveTextContent("Own lines");
+    fireEvent.click(within(row).getByTestId("host-load-tick-heavy"));
+    const input = screen.getByLabelText("Heavy work (% CPU)");
+    expect(input).toHaveValue(80);
+    fireEvent.change(input, { target: { value: "96" } });
+    fireEvent.submit(screen.getByTestId("host-line-form-heavy"));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The heavy-work line must be below the new-session line.",
+    );
+    expect(mocks.update.mutate).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "82" } });
+    fireEvent.submit(screen.getByTestId("host-line-form-heavy"));
+    expect(mocks.update.mutate).toHaveBeenCalledWith(
+      { cpu_load_lines: { hosts: { host_1: { heavy: 82, new_session: 92 } } } },
+      expect.anything(),
+    );
+
+    fireEvent.click(within(row).getByTestId("host-load-tick-heavy"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset to default" }));
+    expect(mocks.update.mutate).toHaveBeenCalledWith(
+      { cpu_load_lines: { hosts: { host_1: null } } },
+      expect.anything(),
+    );
+  });
+
+  it("renders status hook text literally without HTML interpretation", () => {
+    const view = viewWithLoad({
+      status_entries: [
+        {
+          writer: "custom",
+          label: "<b>Raw</b>",
+          value: "<script>alert(1)</script>",
+          reason: "<img>",
+          since: null,
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const hooks = screen.getByTestId("host-status-entries");
+    expect(hooks).toHaveTextContent("<b>Raw</b>");
+    expect(hooks).toHaveTextContent("<script>alert(1)</script>");
+    expect(hooks.querySelector("script")).toBeNull();
+    expect(hooks.querySelector("b")).toBeNull();
+    expect(hooks.querySelector("img")).toBeNull();
+  });
+
+  it("shows POSIX load reason with since-time and handles missing 60s CPU reading cleanly", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-02T14:20:00Z") });
+    const posixRow = renderLoad({
+      level_basis: "load",
+      level: "heavy_hold",
+      reason: "load",
+      level_since: "2026-12-02T14:16:00+00:00",
+      load_per_core: 4.4,
+    });
+    expect(within(posixRow).getByTestId("host-load-level")).toHaveTextContent(
+      "Heavy work waiting (load)",
+    );
+    expect(within(posixRow).getByTestId("host-load-since")).toHaveTextContent("for 4 min");
+    cleanup();
+
+    const cpuWarmupRow = renderLoad({
+      level_basis: "cpu",
+      level: "unknown",
+      reason: null,
+      level_since: null,
+      load_per_core: null,
+      load_equiv: null,
+      cpu_pct: { "10s": null, "60s": null },
+      cpu_lines: { heavy: 85, new_session: 95 },
+      cpu_lines_source: "factory",
+    });
+    expect(cpuWarmupRow).toHaveTextContent("No CPU reading");
+    expect(within(cpuWarmupRow).queryByTestId("host-load-marker")).toBeNull();
+    expect(within(cpuWarmupRow).queryByTestId("host-load-since")).toBeNull();
+  });
+
+  it("filters expired hook entries on the 1 s clock between polls and hides the section when empty", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-02T14:20:00Z") });
+    const view = viewWithLoad({
+      status_entries: [
+        {
+          writer: "short",
+          label: "Short",
+          value: "active",
+          reason: null,
+          since: null,
+          expires_at: "2026-12-02T14:20:05+00:00",
+        },
+        {
+          writer: "longer",
+          label: "Longer",
+          value: "queued",
+          reason: null,
+          since: null,
+          expires_at: "2026-12-02T14:20:10+00:00",
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    expect(screen.getByTestId("host-status-entry-short")).toBeInTheDocument();
+    expect(screen.getByTestId("host-status-entry-longer")).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(6_000);
+    });
+    expect(screen.queryByTestId("host-status-entry-short")).toBeNull();
+    expect(screen.getByTestId("host-status-entry-longer")).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(screen.queryByTestId("host-status-entries")).toBeNull();
+  });
+
+  it("wraps a 64-char unbroken hook label with min-w-0 and break-words", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-02T14:20:00Z") });
+    const longLabel = "A".repeat(64);
+    const view = viewWithLoad({
+      status_entries: [
+        {
+          writer: "long",
+          label: longLabel,
+          value: "ok",
+          reason: null,
+          since: null,
+          expires_at: "2026-12-02T14:30:00+00:00",
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const labelEl = within(screen.getByTestId("host-status-entry-long")).getByText(longLabel);
+    expect(labelEl).toHaveClass("min-w-0", "max-w-full", "break-words");
+  });
+
+  it("shows unavailable instead of 0.0% for null CPU windows or zero memory total, keeping legacy scalar fallback", () => {
+    const cpuView = viewWithLoad({
+      level_basis: "cpu",
+      level: "unknown",
+      cpu_pct: { "10s": null, "60s": null },
+      mem_pct: 0,
+      cpu_lines: { heavy: 85, new_session: 95 },
+    });
+    cpuView.hosts[0].last_snapshot!.machine.cpu_pct = 0;
+    cpuView.hosts[0].last_snapshot!.machine.mem_used = 0;
+    cpuView.hosts[0].last_snapshot!.machine.mem_total = 0;
+    mocks.status.current = { data: cpuView, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const cpuCard = screen.getByTestId("host-card-host_1");
+    expect(within(cpuCard).queryByText("0.0%")).toBeNull();
+    const unavailableValues = within(cpuCard).getAllByText("—");
+    expect(unavailableValues.length).toBeGreaterThanOrEqual(2);
+    cleanup();
+
+    // Legacy host without windowed cpu_pct still falls back to scalar machine.cpu_pct.
+    const legacyView = makeView({ server: false });
+    legacyView.hosts[0].last_snapshot!.machine.cpu_pct = 42.5;
+    mocks.status.current = { data: legacyView, isLoading: false, isError: false, error: null };
+    renderPage();
+    expect(within(screen.getByTestId("host-card-host_1")).getByText("42.5%")).toBeInTheDocument();
+  });
+
+  it("drops the current ruler marker when level is unknown or snapshot is stale while keeping last-known metrics", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-02T14:20:00Z") });
+    const unknownView = viewWithLoad({
+      level_basis: "cpu",
+      level: "unknown",
+      reason: null,
+      level_since: "2026-12-02T14:15:00+00:00",
+      cpu_pct: { "10s": 91.0, "60s": 88.5 },
+      cpu_lines: { heavy: 85, new_session: 95 },
+    });
+    mocks.status.current = { data: unknownView, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    let card = screen.getByTestId("host-card-host_1");
+    expect(within(card).getByText("91.0%")).toBeInTheDocument();
+    expect(within(card).getByText("60s avg 88.5%")).toBeInTheDocument();
+    expect(within(card).queryByTestId("host-load-marker")).toBeNull();
+    expect(within(card).queryByTestId("host-load-since")).toBeNull();
+    cleanup();
+
+    const staleView = viewWithLoad({
+      level_basis: "cpu",
+      level: "heavy_hold",
+      reason: "cpu",
+      level_since: "2026-12-02T14:10:00+00:00",
+      cpu_pct: { "10s": 91.0, "60s": 88.5 },
+      cpu_lines: { heavy: 85, new_session: 95 },
+    });
+    staleView.hosts[0].last_snapshot!.sampled_at = new Date(Date.now() - 200_000).toISOString();
+    mocks.status.current = { data: staleView, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    card = screen.getByTestId("host-card-host_1");
+    expect(within(card).getByText("91.0%")).toBeInTheDocument();
+    expect(within(card).queryByTestId("host-load-marker")).toBeNull();
+    expect(within(card).queryByTestId("host-load-since")).toBeNull();
+  });
+
+  it("bounds precision and spaces near-equal CPU thresholds by measured width while keeping exact values in the editor", () => {
+    expect(formatRulerTicks({ heavy: 99.81, new_session: 99.91 }, "cpu")).toEqual([
+      "99.8%",
+      "99.9%",
+    ]);
+    expect(formatRulerTicks({ heavy: 99.81, new_session: 99.84 }, "cpu")).toEqual([
+      "99.81%",
+      "99.84%",
+    ]);
+    const spaced = fanOutLabels([288, 288], 34, 300, [52, 52]);
+    expect(spaced[1] - spaced[0]).toBeGreaterThanOrEqual(56);
+    expect(spaced[1] + 26).toBeLessThanOrEqual(300);
+    expect(spaced[0] - 26).toBeGreaterThanOrEqual(0);
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains("relative") && this.classList.contains("h-6")) {
+          return {
+            width: 300,
+            height: 24,
+            top: 0,
+            left: 0,
+            bottom: 24,
+            right: 300,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          };
+        }
+        if (this.classList.contains("whitespace-nowrap")) {
+          return {
+            width: 52,
+            height: 24,
+            top: 0,
+            left: 0,
+            bottom: 24,
+            right: 52,
+            x: 0,
+            y: 0,
+            toJSON: () => ({}),
+          };
+        }
+        return {
+          width: 0,
+          height: 0,
+          top: 0,
+          left: 0,
+          bottom: 0,
+          right: 0,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        };
+      });
+    try {
+      const row = renderLoad({
+        level_basis: "cpu",
+        level: "normal",
+        cpu_pct: { "10s": 50, "60s": 50 },
+        cpu_lines: { heavy: 99.81, new_session: 99.91 },
+        cpu_lines_source: "host",
+      });
+      const heavyTick = within(row).getByTestId("host-load-tick-heavy");
+      const newTick = within(row).getByTestId("host-load-tick-new_session");
+      expect(heavyTick).toHaveTextContent("99.8%");
+      expect(newTick).toHaveTextContent("99.9%");
+      const heavyLeft = Number.parseFloat(heavyTick.parentElement!.style.left);
+      const newLeft = Number.parseFloat(newTick.parentElement!.style.left);
+      expect(newLeft - heavyLeft).toBeGreaterThanOrEqual(56);
+
+      fireEvent.click(heavyTick);
+      expect(screen.getByLabelText("Heavy work (% CPU)")).toHaveValue(99.81);
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it("labels hold mode neutrally during deadband hysteresis below the heavy line", () => {
+    const row = renderLoad({
+      level_basis: "cpu",
+      level: "heavy_hold",
+      reason: "cpu",
+      cpu_pct: { "10s": 81.0, "60s": 82.0 },
+      cpu_lines: { heavy: 85, new_session: 95 },
+    });
+    expect(row).toHaveTextContent("CPU 60s 82.0%");
+    const badge = within(row).getByTestId("host-load-level");
+    expect(badge).toHaveTextContent("Heavy work waiting (CPU)");
+    expect(badge).not.toHaveTextContent("Above heavy-work line");
   });
 });

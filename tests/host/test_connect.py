@@ -14896,14 +14896,20 @@ async def test_load_publisher_keeps_writing_without_a_tunnel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import itertools
+    from collections import namedtuple
+
     from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
     from omnigent.util.atomic_json import atomic_write_json
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    monkeypatch.setattr(connect_mod.shutil, "which", lambda _name: None)
     host = _make_host_process()
     sampler = _FakeResourceSampler()
     host._resource_sampler = sampler
-    clock = SimpleNamespace(value=0.0)
+    clock = SimpleNamespace(value=1000.0, busy=0.0, idle=0.0)
     monkeypatch.setattr(
         connect_mod,
         "time",
@@ -14913,56 +14919,1080 @@ async def test_load_publisher_keeps_writing_without_a_tunnel(
             thread_time=time.thread_time,
         ),
     )
-    original_sample = sampler.sample
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: times_type(clock.busy, 0.0, clock.idle, 0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 12.0)
 
-    def sample(**kwargs: Any) -> HostResourceSnapshotFrame:
-        frame = original_sample(**kwargs)
-        clock.value += 60
-        frame.machine.cpu_count = 24
-        frame.machine.load_per_core = 2.0
-        frame.machine.load_equiv = 48.0
-        frame.machine.estimate = True
-        sampler.sample_load_per_core = 0.5
-        return frame
-
-    monkeypatch.setattr(sampler, "sample", sample)
     writes: list[dict[str, Any]] = []
     complete = asyncio.Event()
     loop = asyncio.get_running_loop()
 
+    real_wait_for = asyncio.wait_for
+
+    async def fake_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None and frame.f_locals.get("self") is host._resource_wake:
+            if host._resource_wake.is_set():
+                return await coro
+            coro.close()
+            if timeout is not None and timeout > 0:
+                clock.value += timeout
+                clock.busy += timeout * 1.0
+                clock.idle += timeout * 9.0
+            await asyncio.sleep(0)
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", fake_wait_for)
+
     def write(path: Path, payload: dict[str, Any]) -> None:
         atomic_write_json(path, payload)
         writes.append(payload)
-        if len(writes) == 11:
+        if len(writes) >= 5:
             loop.call_soon_threadsafe(complete.set)
 
     monkeypatch.setattr(connect_mod, "atomic_write_json", write)
     task = asyncio.create_task(host._resource_publisher_loop())
     try:
-        await asyncio.wait_for(complete.wait(), timeout=3)
+        await real_wait_for(complete.wait(), timeout=5)
     finally:
         await _cancel(task)
         host._resource_executor_for().shutdown(wait=True)
         _cleanup_host(host)
-    assert len(writes) >= 11
-    instants = [datetime.fromisoformat(str(p["sampled_at"])).timestamp() for p in writes[:11]]
-    assert instants == list(range(60, 721, 60))[:11]
+    assert len(writes) >= 5
+    instants = [datetime.fromisoformat(str(p["sampled_at"])).timestamp() for p in writes[:5]]
+    assert all(b - a == 5.0 for a, b in itertools.pairwise(instants))
     payload = json.loads((tmp_path / "run" / "host-load.json").read_text())
+    assert payload["schema_version"] == 2
+    assert payload["level_basis"] == "cpu"
     assert payload["level"] == "spare"
+    assert payload["cpu_pct"]["10s"] == pytest.approx(10.0)
+    assert payload["user_idle_s"] == 12.0
     assert payload["reading_at"] == payload["sampled_at"]
+
+
+async def test_load_publisher_stall_causes_no_catchup_burst_and_wakes_on_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 5 s slow snapshot does not trigger a catch-up tick burst; hold entry wakes WS snapshot."""
+    import itertools
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    monkeypatch.setattr(connect_mod.shutil, "which", lambda _name: None)
+    host = _make_host_process()
+    sampler = _FakeResourceSampler()
+    host._resource_sampler = sampler
+    clock = SimpleNamespace(value=1000.0, busy=0.0, idle=0.0, stalled=False)
+    monkeypatch.setattr(
+        connect_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.value,
+            time=lambda: clock.value,
+            thread_time=time.thread_time,
+        ),
+    )
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: times_type(clock.busy, 0.0, clock.idle, 0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    tick_times: list[float] = []
+    snapshot_times: list[float] = []
+    done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    real_wait_for = asyncio.wait_for
+
+    async def fake_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None and frame.f_locals.get("self") is host._resource_wake:
+            if host._resource_wake.is_set():
+                return await coro
+            coro.close()
+            if timeout is not None and timeout > 0:
+                clock.value += timeout
+                # High CPU (92 %) so host enters heavy_hold once >= 10 s covered.
+                clock.busy += timeout * 9.2
+                clock.idle += timeout * 0.8
+            await asyncio.sleep(0)
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", fake_wait_for)
+
+    original_tick = host._tick_telemetry
+
+    def tick() -> bool:
+        tick_times.append(clock.value)
+        return original_tick()
+
+    original_publish = host._publish_local_load
+
+    def slow_first_publish() -> bool:
+        result = original_publish()
+        if not clock.stalled:
+            clock.stalled = True
+            # Simulate a 5 s stall on the telemetry worker during the first publish.
+            clock.value += 5.0
+            clock.busy += 46.0
+            clock.idle += 4.0
+        return result
+
+    original_sample = sampler.sample
+
+    def record_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
+        snapshot_times.append(clock.value)
+        if len(snapshot_times) >= 2:
+            loop.call_soon_threadsafe(done.set)
+        return original_sample(**kwargs)
+
+    monkeypatch.setattr(host, "_tick_telemetry", tick)
+    monkeypatch.setattr(host, "_publish_local_load", slow_first_publish)
+    monkeypatch.setattr(sampler, "sample", record_sample)
+    task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        await real_wait_for(done.wait(), timeout=5)
+    finally:
+        await _cancel(task)
+        host._resource_executor_for().shutdown(wait=True)
+        _cleanup_host(host)
+
+    # Every pair of ticks must have >= 1 s gap (zero catch-up burst after the 5 s stall).
+    assert len(tick_times) >= 6
+    assert all(b - a >= 1.0 for a, b in itertools.pairwise(tick_times))
+    # First post-stall tick measures the real 5 s interval, then resumes 1 s cadence.
+    assert tick_times[1] - tick_times[0] == pytest.approx(5.0)
+    assert tick_times[2] - tick_times[1] == pytest.approx(1.0)
+    # Second WS snapshot fired early on hold transition (< 60 s idle interval, >= 10 s spacing).
+    assert len(snapshot_times) >= 2
+    assert 10.0 <= snapshot_times[1] - snapshot_times[0] < 60.0
+    assert host._load_report is not None
+    assert host._load_report.level == "heavy_hold"
+    assert host._load_report.reason == "cpu"
 
 
 async def test_load_lines_handler_updates_effective_lines() -> None:
     from omnigent.host.frames import HostLoadLinesFrame
+    from omnigent.host.load_level import FACTORY_CPU_LINES
 
     host = _make_host_process()
     try:
-        await host._dispatch_host_frame(_RecordingWS(), HostLoadLinesFrame(3, 4, 88, 2))
+        await host._dispatch_host_frame(
+            _RecordingWS(), HostLoadLinesFrame(3, 4, 88, 2, cpu_heavy=80.0, cpu_new_session=92.0)
+        )
         await host._dispatch_host_frame(_RecordingWS(), HostLoadLinesFrame(2, 3, 88, 1))
         assert host._load_lines.heavy == 3
         assert host._load_lines.new_session == 4
         assert host._load_lines.mem_pct == 88
+        assert host._cpu_load_lines.heavy == 80.0
+        assert host._cpu_load_lines.new_session == 92.0
+        assert host._cpu_load_lines.mem_pct == 88
         assert host._load_lines_synced_at is not None
+
+        # Fix 7: newer frame from an older server omitting CPU lines resets to factory CPU lines.
+        await host._dispatch_host_frame(_RecordingWS(), HostLoadLinesFrame(3, 4, 86, 3))
+        assert host._cpu_load_lines.heavy == FACTORY_CPU_LINES.heavy
+        assert host._cpu_load_lines.new_session == FACTORY_CPU_LINES.new_session
+        assert host._cpu_load_lines.mem_pct == 86
+    finally:
+        _cleanup_host(host)
+
+
+def _stub_host_for_run(host: HostProcess, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub non-telemetry loops so ``host.run()`` exercises telemetry cleanly."""
+    from omnigent.host import connect as connect_mod
+
+    async def _park(*_args: object, **_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    host._zygote_disabled = True
+    monkeypatch.setattr(host, "_connect_and_serve", _park)
+    monkeypatch.setattr(host, "_server_status_monitor_loop", _park)
+    monkeypatch.setattr(host, "_orphan_reaper_loop", _park)
+    monkeypatch.setattr(host, "_start_workspace_socket", AsyncMock(return_value=None))
+    monkeypatch.setattr(host, "_start_capability_discovery", lambda: None)
+    monkeypatch.setattr(host, "_ensure_model_options_prewarm", lambda: None)
+    monkeypatch.setattr(connect_mod, "watch_for_resume", _park)
+    monkeypatch.setattr(
+        connect_mod.HostMaintenanceJanitor,
+        "for_host",
+        classmethod(lambda _cls, **_kw: SimpleNamespace(start=lambda: None, shutdown=AsyncMock())),
+    )
+
+
+async def test_gpu_poll_runs_independently_off_event_loop_with_exception_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 2 & 3: host.run() polls GPU off-loop independently with exception backoff."""
+    import threading
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    host = _make_host_process()
+    host._resource_sampler = _FakeResourceSampler()
+    _stub_host_for_run(host, monkeypatch)
+
+    loop_thread_id = threading.get_ident()
+    which_threads: list[int] = []
+    probe_started = threading.Event()
+    release_probe = threading.Event()
+    sleep_delays: list[float] = []
+    backoff_hit = asyncio.Event()
+    probe_calls = 0
+
+    def fake_which(_name: str) -> str:
+        which_threads.append(threading.get_ident())
+        return "/usr/bin/nvidia-smi"
+
+    def crashing_probe(_binary: str) -> tuple[Any, bool]:
+        nonlocal probe_calls
+        probe_calls += 1
+        probe_started.set()
+        if probe_calls == 1:
+            release_probe.wait(timeout=3.0)
+        raise RuntimeError("driver exploded")
+
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+        if delay >= 60.0:
+            backoff_hit.set()
+            await real_sleep(60.0)
+        await real_sleep(0)
+
+    monkeypatch.setattr(connect_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(connect_mod, "probe_nvidia_smi_sync", crashing_probe)
+    monkeypatch.setattr(connect_mod.asyncio, "sleep", fake_sleep)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    run_task = asyncio.create_task(host.run())
+    try:
+        # Wait until GPU probe is blocked inside worker thread, then prove publisher still writes.
+        assert await asyncio.to_thread(probe_started.wait, 3.0)
+        deadline = time.monotonic() + 3.0
+        while not (tmp_path / "run" / "host-load.json").exists() and time.monotonic() < deadline:
+            await real_sleep(0.02)
+        assert (tmp_path / "run" / "host-load.json").exists()
+        assert which_threads and which_threads[0] != loop_thread_id
+
+        # Unblock probe and verify 3 escaped exceptions trigger 60 s backoff.
+        release_probe.set()
+        await asyncio.wait_for(backoff_hit.wait(), timeout=3.0)
+        assert host._gpu_consecutive_failures >= 3
+        assert any(d >= 60.0 for d in sleep_delays)
+    finally:
+        release_probe.set()
+        await _cancel(run_task)
+        _cleanup_host(host)
+
+
+async def test_gpu_discovery_transient_exception_retries_with_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 R2 Fix 2: transient shutil.which errors back off and retry instead of disabling GPU."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.host_telemetry import GpuSnapshot
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    host = _make_host_process()
+    host._resource_sampler = _FakeResourceSampler()
+    _stub_host_for_run(host, monkeypatch)
+
+    which_calls = 0
+    sleep_delays: list[float] = []
+    sample_recorded = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def flaky_which(_name: str) -> str:
+        nonlocal which_calls
+        which_calls += 1
+        if which_calls <= 3:
+            raise OSError("temporary PATH failure")
+        return "/usr/bin/nvidia-smi"
+
+    def good_probe(_binary: str) -> tuple[GpuSnapshot, bool]:
+        loop.call_soon_threadsafe(sample_recorded.set)
+        return GpuSnapshot(util_pct=33.0, vram_used_mb=2048.0, vram_total_mb=16384.0), False
+
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+        if sample_recorded.is_set():
+            await real_sleep(60.0)
+        await real_sleep(0)
+
+    monkeypatch.setattr(connect_mod.shutil, "which", flaky_which)
+    monkeypatch.setattr(connect_mod, "probe_nvidia_smi_sync", good_probe)
+    monkeypatch.setattr(connect_mod.asyncio, "sleep", fake_sleep)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    run_task = asyncio.create_task(host.run())
+    try:
+        await asyncio.wait_for(sample_recorded.wait(), timeout=3.0)
+        # Allow record_gpu_sample after probe returns on event loop.
+        await real_sleep(0.05)
+        assert which_calls == 4
+        assert not host._gpu_disabled
+        assert host._gpu_binary == "/usr/bin/nvidia-smi"
+        assert any(d >= 60.0 for d in sleep_delays)
+        snap = host._telemetry.snapshot(time.monotonic())
+        assert snap.gpu is not None
+        assert snap.gpu.util_pct == 33.0
+    finally:
+        await _cancel(run_task)
+        _cleanup_host(host)
+
+
+async def test_snapshot_emits_unknown_when_published_report_reading_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1 R2 Fix 1: classify=False snapshot emits unknown when cached report reading > 180 s."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.load_level import MAX_READING_AGE_S
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", True)
+    host = _make_host_process()
+    host._resource_sampler = _FakeResourceSampler()
+
+    now_wall = 1_796_210_000.0
+    monkeypatch.setattr(connect_mod.time, "time", lambda: now_wall)
+    monkeypatch.setattr(connect_mod.os, "getloadavg", lambda: (50.0, 50.0, 50.0), raising=False)
+    monkeypatch.setattr(connect_mod.psutil, "cpu_count", lambda logical=True: 10)
+    times_type = namedtuple("scputimes", "user system idle")
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    try:
+        # Drive 4 completed minutes of 5.0/core load through _publish_local_load to enter hold.
+        for minute in range(4):
+            now_wall = 1_796_210_000.0 + minute * 60.0
+            host._telemetry.tick_1hz(1000.0 + minute * 60.0, now_wall)
+            host._publish_local_load()
+        assert host._load_report is not None
+        assert host._load_report.level in ("heavy_hold", "new_session_hold")
+
+        add_calls = 0
+        orig_add = host._load_state.add_sample
+
+        def count_add(*args: Any, **kwargs: Any) -> None:
+            nonlocal add_calls
+            add_calls += 1
+            orig_add(*args, **kwargs)
+
+        monkeypatch.setattr(host._load_state, "add_sample", count_add)
+
+        # Fresh snapshot within MAX_READING_AGE_S reuses the published hold without re-sampling.
+        now_wall += 10.0
+        fresh_frame = decode_host_frame(
+            host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+        )
+        assert isinstance(fresh_frame, HostResourceSnapshotFrame)
+        assert fresh_frame.load_level is not None
+        assert fresh_frame.load_level.level in ("heavy_hold", "new_session_hold")
+        assert add_calls == 0
+
+        # Publisher stalls > MAX_READING_AGE_S: snapshot emits unknown, still no add_sample.
+        now_wall += MAX_READING_AGE_S + 5.0
+        stale_frame = decode_host_frame(
+            host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+        )
+        assert isinstance(stale_frame, HostResourceSnapshotFrame)
+        assert stale_frame.load_level is not None
+        assert stale_frame.load_level.level == "unknown"
+        assert stale_frame.load_level.reason is None
+        assert add_calls == 0
+    finally:
+        _cleanup_host(host)
+
+
+async def test_presence_escalation_publishes_within_2s_reloads_share_and_expires_on_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S3: live-play escalates to host-load.json (<10 s), config reloads, stale -> unknown."""
+    from collections import namedtuple
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.load_level import MAX_READING_AGE_S
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 55\n", encoding="utf-8")
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    _stub_host_for_run(host, monkeypatch)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    display_calls = 0
+
+    def fake_display_probe() -> tuple[bool, bool]:
+        nonlocal display_calls
+        display_calls += 1
+        return False, False
+
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", fake_display_probe)
+    # Slow down periodic publish so escalation MUST trigger an immediate write (< 10 s vs 30 s).
+    monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
+    monkeypatch.setattr(connect_mod, "_TELEMETRY_TICK_INTERVAL_S", 0.1)
+
+    load_path = tmp_path / "run" / "host-load.json"
+    run_task = asyncio.create_task(host.run())
+    try:
+        # Initial unattended publish -> away with active_cpu_share=55.0.
+        deadline = time.monotonic() + 3.0
+        while not load_path.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert load_path.exists()
+        initial = json.loads(load_path.read_text(encoding="utf-8"))
+        assert initial["presence"]["state"] == "away"
+        assert initial["active_cpu_share"] == 55.0
+
+        # Drop fresh live-play.json between 30 s periodic publishes -> must publish within <= 10 s.
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        t_drop = time.monotonic()
+        now_w = time.time()
+        (hook_dir / "live-play.json").write_text(
+            json.dumps(
+                {
+                    "label": "live_play",
+                    "value": "on",
+                    "reason": "bench.exe",
+                    "since": datetime.fromtimestamp(now_w, UTC).isoformat(),
+                    "expires_at": datetime.fromtimestamp(now_w + 30.0, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        escalated = None
+        while time.monotonic() - t_drop < 10.0:
+            data = json.loads(load_path.read_text(encoding="utf-8"))
+            if data.get("presence", {}).get("state") == "live_play":
+                escalated = data
+                break
+            await asyncio.sleep(0.05)
+        assert escalated is not None, "presence escalation did not publish within 10 s"
+        assert display_calls >= 1
+        assert escalated["presence"]["signals"]["live_play"] is True
+        assert escalated["presence"]["signals"]["live_play_reason"] == "bench.exe"
+    finally:
+        await _cancel(run_task)
+
+    # Config mtime reload picks up updated active_cpu_share on next publish without restart.
+    cfg.write_text("host:\n  active_cpu_share: 70\n", encoding="utf-8")
+    stat_res = cfg.stat()
+    os.utime(cfg, (stat_res.st_atime, stat_res.st_mtime + 2.0))
+    host._publish_local_load()
+    reloaded = json.loads(load_path.read_text(encoding="utf-8"))
+    assert reloaded["active_cpu_share"] == 70.0
+
+    # Stale cached presence (> MAX_READING_AGE_S) emits unknown on classify=False snapshot reuse.
+    future_wall = time.time() + MAX_READING_AGE_S + 10.0
+    monkeypatch.setattr(connect_mod.time, "time", lambda: future_wall)
+    stale_frame = decode_host_frame(
+        host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+    )
+    assert isinstance(stale_frame, HostResourceSnapshotFrame)
+    assert stale_frame.presence is not None
+    assert stale_frame.presence.state == "unknown"
+    assert stale_frame.presence.since is None
+    _cleanup_host(host)
+
+
+async def test_presence_escalation_publishes_within_2s_while_snapshot_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H3/L1: blocking process-tree walk never delays 1 Hz presence escalation > 2 s."""
+    import threading
+    from collections import namedtuple
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 55\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_h3_block", name="h3-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    sampler = _FakeResourceSampler()
+    orig_sample = sampler.sample
+    snapshot_entered = threading.Event()
+    snapshot_exited = threading.Event()
+    release_snapshot = threading.Event()
+    sample_count = 0
+
+    def blocking_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
+        nonlocal sample_count
+        sample_count += 1
+        if sample_count == 1:
+            snapshot_entered.set()
+            try:
+                release_snapshot.wait()
+            finally:
+                snapshot_exited.set()
+        return orig_sample(**kwargs)
+
+    monkeypatch.setattr(sampler, "sample", blocking_sample)
+    host._resource_sampler = sampler
+    _stub_host_for_run(host, monkeypatch)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+    monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
+    monkeypatch.setattr(connect_mod, "_TELEMETRY_TICK_INTERVAL_S", 0.1)
+
+    load_path = tmp_path / "run" / "host-load.json"
+    run_task = asyncio.create_task(host.run())
+    try:
+        # Wait until process-tree snapshot is actively blocking its worker thread.
+        deadline = time.monotonic() + 3.0
+        while not snapshot_entered.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert snapshot_entered.is_set(), "blocking snapshot did not start"
+
+        # Drop live-play.json WHILE snapshot is still blocked; host-load.json must update <= 2 s.
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        now_w = time.time()
+        t_drop = time.monotonic()
+        (hook_dir / "live-play.json").write_text(
+            json.dumps(
+                {
+                    "label": "live_play",
+                    "value": "on",
+                    "reason": "blocked_snap.exe",
+                    "since": datetime.fromtimestamp(now_w, UTC).isoformat(),
+                    "expires_at": datetime.fromtimestamp(now_w + 30.0, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        escalated = None
+        while time.monotonic() - t_drop < 1.8:
+            if load_path.exists():
+                data = json.loads(load_path.read_text(encoding="utf-8"))
+                if data.get("presence", {}).get("state") == "live_play":
+                    escalated = data
+                    break
+            await asyncio.sleep(0.05)
+        assert escalated is not None, "blocked snapshot prevented <= 2 s presence escalation"
+        assert not snapshot_exited.is_set(), "snapshot worker exited before escalation completed"
+        assert not release_snapshot.is_set()
+    finally:
+        release_snapshot.set()
+        await _cancel(run_task)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
+        if snapshot_entered.is_set():
+            assert snapshot_exited.wait(timeout=5.0), "blocked snapshot worker failed to join"
+        _cleanup_host(host)
+
+
+async def test_presence_escalation_meets_2s_deadline_at_production_1hz_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 L1: production 1 Hz tick cadence publishes live-play escalation within <= 2 s."""
+    from collections import namedtuple
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.identity import HostIdentity
+
+    assert connect_mod._TELEMETRY_TICK_INTERVAL_S == 1.0
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 50\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_1hz_deadline", name="1hz-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    _stub_host_for_run(host, monkeypatch)
+
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+    monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
+
+    load_path = tmp_path / "run" / "host-load.json"
+    run_task = asyncio.create_task(host.run())
+    try:
+        deadline = time.monotonic() + 3.0
+        while not load_path.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert load_path.exists()
+        assert json.loads(load_path.read_text(encoding="utf-8"))["presence"]["state"] == "away"
+
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        now_w = time.time()
+        t_drop = time.monotonic()
+        (hook_dir / "live-play.json").write_text(
+            json.dumps(
+                {
+                    "label": "live_play",
+                    "value": "on",
+                    "reason": "prod_1hz.exe",
+                    "since": datetime.fromtimestamp(now_w, UTC).isoformat(),
+                    "expires_at": datetime.fromtimestamp(now_w + 30.0, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        escalated_at: float | None = None
+        while time.monotonic() - t_drop <= 2.0:
+            data = json.loads(load_path.read_text(encoding="utf-8"))
+            if data.get("presence", {}).get("state") == "live_play":
+                escalated_at = time.monotonic() - t_drop
+                break
+            await asyncio.sleep(0.05)
+        assert escalated_at is not None and escalated_at <= 2.0
+    finally:
+        await _cancel(run_task)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
+        _cleanup_host(host)
+
+
+async def test_host_stop_drains_inflight_telemetry_write_before_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 H3: cancelling publisher drains an in-flight host-load.json write before returning."""
+    import threading
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 50\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_drain_test", name="drain-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 5.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+
+    write_started = threading.Event()
+    write_finished = threading.Event()
+    orig_write = host._write_host_load_file
+
+    def slow_write(**kwargs: Any) -> Any:
+        write_started.set()
+        time.sleep(0.25)
+        try:
+            return orig_write(**kwargs)
+        finally:
+            write_finished.set()
+
+    monkeypatch.setattr(host, "_write_host_load_file", slow_write)
+    pub_task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        deadline = time.monotonic() + 3.0
+        while not write_started.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert write_started.is_set()
+        pub_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pub_task
+        assert write_finished.is_set(), (
+            "publisher returned while telemetry write was still in flight"
+        )
+    finally:
+        assert write_finished.wait(timeout=3.0)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
+        _cleanup_host(host)
+
+
+async def test_snapshot_presence_freshness_reads_clock_after_state_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 #2: WS snapshot copies presence under _state_lock BEFORE reading wall clock."""
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host.identity import HostIdentity
+    from omnigent.host.presence import PresenceSignals, PresenceSnapshot
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 50\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_clock_race", name="race-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    iso = datetime.fromtimestamp(1000.005, UTC).isoformat()
+    host._presence_snapshot = PresenceSnapshot(
+        state="active",
+        since=iso,
+        reading_at=iso,
+        signals=PresenceSignals(
+            user_idle_s=1.0, display_required=False, session_locked=False, live_play=False
+        ),
+    )
+    host._presence_reading_at = 1000.000
+
+    # Simulate the exact cross-thread race on the presence _state_lock acquisition
+    # (2nd lock entry, after _load_report copy): wall clock is 1000.000 before lock,
+    # telemetry thread updates _presence_reading_at=1000.005 right before snapshot
+    # enters _resolved_presence_report's lock, and wall clock is 1000.010 after lock.
+    wall_now = [1000.000]
+    real_lock = host._state_lock
+    lock_entries = [0]
+
+    class _RacingLock:
+        def __enter__(self) -> None:
+            real_lock.acquire()
+            lock_entries[0] += 1
+            if lock_entries[0] == 2:
+                host._presence_reading_at = 1000.005
+                wall_now[0] = 1000.010
+
+        def __exit__(self, *exc: object) -> None:
+            real_lock.release()
+
+    host._state_lock = _RacingLock()  # type: ignore[assignment]
+    monkeypatch.setattr(connect_mod.time, "time", lambda: wall_now[0])
+    try:
+        frame = decode_host_frame(
+            host._sample_resource_snapshot({}, None, 60, publish=False, classify=False)
+        )
+        assert isinstance(frame, HostResourceSnapshotFrame)
+        assert frame.presence is not None
+        assert frame.presence.state == "active"
+    finally:
+        host._state_lock = real_lock
+        _cleanup_host(host)
+
+
+async def test_failed_presence_transition_write_retries_on_next_telemetry_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 #4: a transition write failing through retries stays pending and retries next tick."""
+    from collections import namedtuple
+    from datetime import UTC, datetime
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.identity import HostIdentity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("host:\n  active_cpu_share: 50\n", encoding="utf-8")
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_retry_write", name="retry-host"),
+        server_url="http://localhost:8000",
+        config_path=cfg,
+    )
+    host._resource_sampler = _FakeResourceSampler()
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0, 0.0, 0.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 600.0)
+    monkeypatch.setattr(connect_mod, "read_display_required_and_lock", lambda: (False, False))
+    monkeypatch.setattr(connect_mod, "_HOST_LOAD_PUBLISH_INTERVAL_S", 30.0)
+    monkeypatch.setattr(connect_mod, "_TELEMETRY_TICK_INTERVAL_S", 0.1)
+
+    orig_atomic = connect_mod.atomic_write_json
+    fail_live_play_attempts = [4]  # Fail all 4 retries of the transition publish, then succeed.
+
+    def flaky_atomic(path: Path, payload: dict[str, Any]) -> None:
+        if (
+            payload.get("presence", {}).get("state") == "live_play"
+            and fail_live_play_attempts[0] > 0
+        ):
+            fail_live_play_attempts[0] -= 1
+            raise PermissionError("simulated Windows reader lock")
+        orig_atomic(path, payload)
+
+    monkeypatch.setattr(connect_mod, "atomic_write_json", flaky_atomic)
+
+    load_path = tmp_path / "run" / "host-load.json"
+    pub_task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        deadline = time.monotonic() + 3.0
+        while not load_path.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert json.loads(load_path.read_text(encoding="utf-8"))["presence"]["state"] == "away"
+
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True, exist_ok=True)
+        now_w = time.time()
+        t_drop = time.monotonic()
+        (hook_dir / "live-play.json").write_text(
+            json.dumps(
+                {
+                    "label": "live_play",
+                    "value": "on",
+                    "reason": "retry_write.exe",
+                    "since": datetime.fromtimestamp(now_w, UTC).isoformat(),
+                    "expires_at": datetime.fromtimestamp(now_w + 30.0, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        recovered = None
+        while time.monotonic() - t_drop < 1.5:
+            data = json.loads(load_path.read_text(encoding="utf-8"))
+            if data.get("presence", {}).get("state") == "live_play":
+                recovered = data
+                break
+            await asyncio.sleep(0.05)
+        assert fail_live_play_attempts[0] == 0
+        assert recovered is not None, "failed transition write was not retried on next tick"
+    finally:
+        await _cancel(pub_task)
+        if host._resource_executor is not None:
+            host._resource_executor.shutdown(wait=True)
+        _cleanup_host(host)
+
+
+async def test_posix_publisher_feeds_level_state_only_from_5s_publish_not_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 5 & 9: _publish_local_load classifies once; WS snapshot adds no POSIX samples."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", True)
+    monkeypatch.setattr(connect_mod.os, "getloadavg", lambda: (12.0, 12.0, 12.0), raising=False)
+    host = _make_host_process()
+    sampler = _FakeResourceSampler()
+    sampler.sample_load_per_core = 1.0
+    host._resource_sampler = sampler
+
+    times_type = namedtuple("scputimes", "user nice system idle")
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 0.0, 90.0)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+
+    add_calls = 0
+    orig_add = host._load_state.add_sample
+
+    def spy_add(*args: Any, **kwargs: Any) -> None:
+        nonlocal add_calls
+        add_calls += 1
+        orig_add(*args, **kwargs)
+
+    monkeypatch.setattr(host._load_state, "add_sample", spy_add)
+
+    build_calls = 0
+    orig_build = host._build_load_report
+
+    def spy_build(*args: Any, **kwargs: Any) -> Any:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(host, "_build_load_report", spy_build)
+
+    snap_done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    orig_sample = sampler.sample
+
+    def on_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
+        loop.call_soon_threadsafe(snap_done.set)
+        return orig_sample(**kwargs)
+
+    monkeypatch.setattr(sampler, "sample", on_sample)
+    task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        await asyncio.wait_for(snap_done.wait(), timeout=3.0)
+        await asyncio.sleep(0.05)
+    finally:
+        await _cancel(task)
+        host._resource_executor_for().shutdown(wait=True)
+        _cleanup_host(host)
+
+    # 1 publish + 1 snapshot ran: add_sample and _build_load_report ran ONLY in publish.
+    assert add_calls == 1
+    assert build_calls == 1
+
+
+async def test_write_host_load_file_retries_windows_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 8: Windows PermissionError retry is scoped to host-load.json writes."""
+    from omnigent.host import connect as connect_mod
+    from omnigent.host.frames import LoadLevelReport
+    from omnigent.util.atomic_json import atomic_write_json
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod.sys, "platform", "win32")
+    monkeypatch.setattr(connect_mod.time, "sleep", lambda _s: None)
+    host = _make_host_process()
+    attempts = 0
+
+    def flaky_write(path: Path, payload: dict[str, Any]) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("reader holds file")
+        atomic_write_json(path, payload)
+
+    monkeypatch.setattr(connect_mod, "atomic_write_json", flaky_write)
+    try:
+        report = LoadLevelReport(
+            level="spare",
+            reason=None,
+            since="2026-12-02T14:00:00+00:00",
+            heavy=4.0,
+            new_session=5.0,
+            lines_synced_at=None,
+            basis="cpu",
+            cpu_heavy=85.0,
+            cpu_new_session=95.0,
+        )
+        host._write_host_load_file(
+            now_wall=1_796_210_000.0,
+            reading_at=1_796_210_000.0,
+            cpu_count=24,
+            cpu_pct_10s=10.0,
+            cpu_pct_60s=10.0,
+            mem_pct=50.0,
+            load1=None,
+            load_equiv_val=None,
+            load_per_core=None,
+            gpu=None,
+            user_idle_s=None,
+            report=report,
+        )
+        assert attempts == 3
+        assert (tmp_path / "run" / "host-load.json").exists()
     finally:
         _cleanup_host(host)
 

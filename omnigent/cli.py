@@ -12668,14 +12668,43 @@ def host_load(json_output: bool) -> None:
         if json_output:
             click.echo(json.dumps(payload))
         else:
-            load = payload["load_per_core"]
-            click.echo(
-                f"level: {payload['level']}  load/core: {load if load is not None else 'unknown'}"
+            reason = f" ({payload['reason']})" if payload.get("reason") else ""
+            since = f"  since {payload['since']}" if payload.get("since") else ""
+            cpu_pct = payload.get("cpu_pct") or {}
+            cpu_10s = cpu_pct.get("10s")
+            cpu_60s = cpu_pct.get("60s")
+            cpu_text = (
+                f"{cpu_10s:.1f}% (60s {cpu_60s:.1f}%)"
+                if isinstance(cpu_10s, (int, float)) and isinstance(cpu_60s, (int, float))
+                else (f"{cpu_10s:.1f}%" if isinstance(cpu_10s, (int, float)) else "unknown")
             )
-            click.echo(
-                f"lines: heavy {payload['lines']['heavy']} / "
-                f"new session {payload['lines']['new_session']}"
-            )
+            mem = payload.get("mem_pct")
+            mem_text = f"{mem:.1f}%" if isinstance(mem, (int, float)) else "unknown"
+            click.echo(f"level: {payload['level']}{reason}{since}")
+            click.echo(f"cpu: {cpu_text}  mem: {mem_text}")
+            if payload.get("level_basis") == "cpu":
+                cpu_lines = payload.get("cpu_lines") or {}
+                click.echo(
+                    f"cpu lines: heavy {cpu_lines.get('heavy', 85)}% / "
+                    f"new session {cpu_lines.get('new_session', 95)}%"
+                )
+            else:
+                load = payload["load_per_core"]
+                click.echo(f"load/core: {load if load is not None else 'unknown'}")
+                click.echo(
+                    f"lines: heavy {payload['lines']['heavy']} / "
+                    f"new session {payload['lines']['new_session']}"
+                )
+            presence = payload.get("presence")
+            if isinstance(presence, dict) and isinstance(presence.get("state"), str):
+                p_since = f"  since {presence['since']}" if presence.get("since") else ""
+                share = payload.get("active_cpu_share")
+                share_text = (
+                    f"  active_cpu_share {share:g}%"
+                    if isinstance(share, (int, float)) and not isinstance(share, bool)
+                    else ""
+                )
+                click.echo(f"presence: {presence['state']}{p_since}{share_text}")
             click.echo(f"path: {payload['path']}")
     except BrokenPipeError:
         _silence_broken_stdout()

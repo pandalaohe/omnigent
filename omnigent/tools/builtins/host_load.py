@@ -18,12 +18,16 @@ class SysHostLoadTool(Tool):
     def description(cls) -> str:
         return (
             "Read current load and scheduling advice for every host visible to you. "
-            "Returns host identity, connection state, cores, load per core, load level "
-            "and reason, effective heavy-work and new-session lines, memory use, "
-            "queued children, and sampling time. Spare hosts have capacity for more "
-            "work; heavy_hold means wait before new heavy work; new_session_hold "
-            "also means defer new child sessions. Unknown levels mean telemetry is "
-            "unavailable or stale, not confirmed spare capacity. Does not change settings."
+            "Returns host identity, connection state, cores, measured whole-machine CPU % "
+            "(10 s and 60 s rolling means), memory %, load per core (POSIX), load level with "
+            "basis, reason and since-time, effective heavy-work and new-session lines, optional "
+            "GPU utilization/VRAM, user idle seconds, host user-presence state "
+            "(active/away/live_play/unknown with signals), configured active_cpu_share ceiling, "
+            "generic host status hook entries, queued "
+            "children, and sampling time. Spare hosts have capacity for more work; heavy_hold "
+            "means wait before new heavy work; new_session_hold also means defer new child "
+            "sessions. Unknown levels mean telemetry is unavailable or stale, not confirmed spare "
+            "capacity. Does not change settings."
         )
 
     def get_schema(self) -> dict[str, Any]:

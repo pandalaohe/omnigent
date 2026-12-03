@@ -41,6 +41,29 @@ export interface SystemStatusSummary {
   findings: SystemStatusFinding[];
 }
 
+/** 10 s rolling NVIDIA GPU utilization and VRAM summary. */
+export interface SystemResourceGpu {
+  util_pct: number;
+  vram_used_mb: number;
+  vram_total_mb: number;
+}
+
+/** One generic opaque status entry from ``run/host-status.d/<writer>.json``. */
+export interface SystemHostStatusEntry {
+  writer: string;
+  label: string;
+  value: string;
+  reason: string | null;
+  since: string | null;
+  expires_at: string;
+}
+
+/** Whole-machine rolling CPU percentages (10 s and 60 s). */
+export interface SystemHostCpuPct {
+  "10s": number | null;
+  "60s": number | null;
+}
+
 /** Machine-wide metrics from one host snapshot. */
 export interface SystemMachineMetrics {
   cpu_pct: number;
@@ -49,6 +72,10 @@ export interface SystemMachineMetrics {
   disk_used: number;
   disk_total: number;
   load1: number | null;
+  cpu_pct_10s?: number | null;
+  cpu_pct_60s?: number | null;
+  gpu?: SystemResourceGpu | null;
+  user_idle_s?: number | null;
 }
 
 /** One omnigent-owned process in a host snapshot (`pid` 0 on folded rows). */
@@ -94,6 +121,9 @@ export interface SystemLoadLinePair {
 /** Where a host's effective lines come from. */
 export type SystemLoadLinesSource = "host" | "default" | "factory";
 
+/** Which metric drives a host's load classification. */
+export type SystemHostLoadBasis = "load" | "cpu";
+
 /** One inventory row in the full view. */
 export interface SystemStatusHost {
   host_id: string;
@@ -107,19 +137,31 @@ export interface SystemStatusHost {
   // Host load; absent from servers that predate the load lines.
   /** 1-minute load divided by logical cores. */
   load_per_core?: number | null;
-  /** The 1-minute load the per-core value divides; estimated on Windows. */
+  /** The 1-minute load the per-core value divides; estimated on legacy Windows hosts. */
   load_equiv?: number | null;
-  /** Whether `load_equiv` is an estimate (Windows has no native load average). */
+  /** Whether `load_equiv` is an estimate (legacy Windows hosts). */
   estimate?: boolean;
   cpu_count?: number | null;
+  /** Measured whole-machine CPU % rolling means (10 s and 60 s). */
+  cpu_pct?: SystemHostCpuPct | null;
+  /** `"cpu"` on Windows hosts classifying from measured CPU %, else `"load"`. */
+  level_basis?: SystemHostLoadBasis;
   level?: SystemHostLoadLevel;
-  /** What set the current hold: `"load"` or `"memory"`. */
+  /** What set the current hold: `"load"`, `"cpu"`, or `"memory"`. */
   reason?: string | null;
+  /** ISO-8601 timestamp when `level` last changed. */
+  level_since?: string | null;
   lines?: SystemLoadLinePair;
   lines_source?: SystemLoadLinesSource;
+  cpu_lines?: SystemLoadLinePair;
+  cpu_lines_source?: SystemLoadLinesSource;
   /** Agent-created child sessions waiting for this host to drop below its new-session line. */
   queued_children?: number;
   mem_pct?: number | null;
+  gpu?: SystemResourceGpu | null;
+  user_idle_s?: number | null;
+  /** Unexpired generic status hook entries reported by the host. */
+  status_entries?: SystemHostStatusEntry[];
 }
 
 /** One server process point; `req` / `err` are deltas since the prior tick. */
@@ -205,6 +247,12 @@ export interface SystemLoadLinesSettings {
   notices_enabled?: boolean;
 }
 
+/** The current workspace's CPU-percent load lines (used by Windows hosts). */
+export interface SystemCpuLoadLinesSettings {
+  default: SystemLoadLinePair;
+  hosts: Record<string, SystemLoadLinePair>;
+}
+
 /** `GET|PUT /v1/system/settings` mapping. */
 export interface SystemStatusSettings {
   cpu_pct: number;
@@ -215,6 +263,8 @@ export interface SystemStatusSettings {
   health_check: HealthCheckSettings;
   /** Absent from servers that predate the load lines. */
   load_lines?: SystemLoadLinesSettings;
+  /** Absent from servers that predate CPU-percent load lines. */
+  cpu_load_lines?: SystemCpuLoadLinesSettings;
   /** Shipped prompt to show when `health_check.prompt` is null. */
   default_health_check_prompt: string;
 }
@@ -233,13 +283,26 @@ export interface SystemLoadLinesUpdate {
   notices_enabled?: boolean;
 }
 
+/** A CPU load-lines patch; a `null` host entry removes its override (follow the default). */
+export interface SystemCpuLoadLinesUpdate {
+  default?: SystemLoadLinePair;
+  hosts?: Record<string, SystemLoadLinePair | null>;
+}
+
 /** A partial settings PUT body; the server merges the groups it receives. */
 export type SystemStatusSettingsUpdate = Partial<
-  SystemStatusThresholds & { health_check: HealthCheckSettings; load_lines: SystemLoadLinesUpdate }
+  SystemStatusThresholds & {
+    health_check: HealthCheckSettings;
+    load_lines: SystemLoadLinesUpdate;
+    cpu_load_lines: SystemCpuLoadLinesUpdate;
+  }
 >;
 
 /** Highest line the server accepts, per core. */
 export const MAX_LOAD_LINE = 64;
+
+/** Highest CPU-percent line the server accepts. */
+export const MAX_CPU_LOAD_LINE = 100;
 
 /** A typed line value; blank reads as missing rather than 0. */
 export function parseLoadLine(text: string): number {
@@ -253,6 +316,17 @@ export function loadLinePairError(heavy: number, newSession: number): string | n
   if (heavy <= 0) return "The heavy-work line must be above 0.";
   if (heavy >= newSession) return "The heavy-work line must be below the new-session line.";
   if (newSession > MAX_LOAD_LINE) return `The new-session line can be at most ${MAX_LOAD_LINE}.`;
+  return null;
+}
+
+/** The server's rule for a CPU-percent line pair (0 < heavy < new_session <= 100). */
+export function cpuLoadLinePairError(heavy: number, newSession: number): string | null {
+  if (!Number.isFinite(heavy) || !Number.isFinite(newSession))
+    return "Enter both lines as numbers.";
+  if (heavy <= 0) return "The heavy-work line must be above 0.";
+  if (heavy >= newSession) return "The heavy-work line must be below the new-session line.";
+  if (newSession > MAX_CPU_LOAD_LINE)
+    return `The new-session line can be at most ${MAX_CPU_LOAD_LINE}.`;
   return null;
 }
 

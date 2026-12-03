@@ -1,0 +1,544 @@
+"""Unit tests for the 1 Hz host telemetry sampler, GPU/idle probes, and status hook reader."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import subprocess
+from collections import namedtuple
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from omnigent.host import host_telemetry as telemetry_mod
+from omnigent.host.host_telemetry import (
+    GpuSnapshot,
+    HostTelemetrySampler,
+    StatusHookEntry,
+    parse_nvidia_smi_csv,
+    probe_nvidia_smi_sync,
+    read_status_hooks,
+    read_user_idle_seconds,
+)
+
+_WinCpuTimes = namedtuple("scputimes", "user system idle interrupt dpc")
+_PosixCpuTimes = namedtuple("scputimes", "user nice system idle")
+
+
+def _utc_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, UTC).isoformat(timespec="seconds")
+
+
+def test_1hz_cpu_ring_windows_subtracts_interrupt_and_dpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows system time already includes interrupt and dpc; do not double-count them."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "win32")
+    # 10 s of busy (user=5, system=5, of which interrupt=2, dpc=1) + 10 s idle => 50.0 % busy.
+    readings = iter(
+        [
+            _WinCpuTimes(user=100.0, system=100.0, idle=200.0, interrupt=10.0, dpc=5.0),
+            _WinCpuTimes(user=105.0, system=105.0, idle=210.0, interrupt=12.0, dpc=6.0),
+        ]
+    )
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: next(readings))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=400),
+    )
+
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(now_mono=100.0, now_wall=1_700_000_000.0)
+    first = sampler.snapshot(now_mono=100.0)
+    assert first.cpu_pct_10s is None
+    assert first.cpu_pct_60s is None
+    assert first.mem_pct == 60.0
+
+    sampler.tick_1hz(now_mono=101.0, now_wall=1_700_000_001.0)
+    second = sampler.snapshot(now_mono=101.0)
+    assert second.cpu_pct_10s == pytest.approx(50.0)
+    assert second.cpu_pct_60s == pytest.approx(50.0)
+    assert second.reading_at == 1_700_000_001.0
+
+
+def test_1hz_cpu_ring_handles_5s_stall_and_skips_zero_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 5 s stall weights the real elapsed interval and ignores zero-interval ticks."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "darwin")
+    state = SimpleNamespace(busy=0.0, idle=0.0)
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: _PosixCpuTimes(user=state.busy, nice=0.0, system=0.0, idle=state.idle),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+
+    sampler = HostTelemetrySampler()
+    # Baseline at t=0
+    sampler.tick_1hz(now_mono=0.0, now_wall=1_700_000_000.0)
+    # 5 normal 1 s ticks at 10 % CPU (t=1..5)
+    for t in range(1, 6):
+        state.busy += 1.0
+        state.idle += 9.0
+        sampler.tick_1hz(now_mono=float(t), now_wall=1_700_000_000.0 + t)
+
+    # Zero-interval tick at t=5 must be ignored without corrupting the baseline.
+    sampler.tick_1hz(now_mono=5.0, now_wall=1_700_000_005.0)
+
+    # 5 s stall (t=5 -> t=10) at 100 % CPU across the entire 5 s interval.
+    state.busy += 50.0
+    sampler.tick_1hz(now_mono=10.0, now_wall=1_700_000_010.0)
+
+    snap = sampler.snapshot(now_mono=10.0)
+    # 5 s at 10 % + 5 s at 100 % => exact duration-weighted mean = 55.0 %.
+    assert snap.cpu_pct_10s == pytest.approx(55.0)
+    assert snap.cpu_pct_60s == pytest.approx(55.0)
+    assert snap.cpu_covered_s == pytest.approx(10.0)
+
+
+def test_1hz_cpu_ring_10s_vs_60s_rolling_means(monkeypatch: pytest.MonkeyPatch) -> None:
+    """10 s mean reflects recent burst while 60 s mean smooths over the full minute."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "linux")
+    state = SimpleNamespace(busy=0.0, idle=0.0)
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: _PosixCpuTimes(user=state.busy, nice=0.0, system=0.0, idle=state.idle),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(now_mono=0.0, now_wall=1_700_000_000.0)
+    # 50 s at 10 % CPU, then 10 s at 100 % CPU.
+    for t in range(1, 51):
+        state.busy += 1.0
+        state.idle += 9.0
+        sampler.tick_1hz(now_mono=float(t), now_wall=1_700_000_000.0 + t)
+    for t in range(51, 61):
+        state.busy += 10.0
+        sampler.tick_1hz(now_mono=float(t), now_wall=1_700_000_000.0 + t)
+
+    snap = sampler.snapshot(now_mono=60.0)
+    assert snap.cpu_pct_10s == pytest.approx(100.0)
+    assert snap.cpu_pct_60s == pytest.approx(25.0)
+
+
+def test_parse_nvidia_smi_csv_picks_busiest_gpu_and_skips_bad_rows() -> None:
+    """Multi-GPU output selects highest util_pct (tie-break VRAM); [N/A] rows are skipped."""
+    raw = "[N/A], 0, 0\n12, 2048, 24564\n87, 10240, 24564\nbad-line\n"
+    parsed = parse_nvidia_smi_csv(raw)
+    assert parsed == GpuSnapshot(util_pct=87.0, vram_used_mb=10240.0, vram_total_mb=24564.0)
+    assert parse_nvidia_smi_csv("[N/A], [N/A], [N/A]\n") is None
+    assert parse_nvidia_smi_csv("") is None
+
+
+def test_gpu_rolling_window_and_staleness() -> None:
+    """GPU readings average over the 10 s rolling window and clear once stale."""
+    sampler = HostTelemetrySampler()
+    sampler.record_gpu_sample(100.0, GpuSnapshot(20.0, 2000.0, 24564.0))
+    sampler.record_gpu_sample(105.0, GpuSnapshot(60.0, 4000.0, 24564.0))
+    snap = sampler.snapshot(now_mono=105.0)
+    assert snap.gpu == GpuSnapshot(util_pct=40.0, vram_used_mb=3000.0, vram_total_mb=24564.0)
+    # Past 15 s freshness limit -> clears cleanly to None.
+    assert sampler.snapshot(now_mono=121.0).gpu is None
+
+
+def test_probe_nvidia_smi_uses_create_no_window_and_handles_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows GPU probe passes CREATE_NO_WINDOW and signals missing binary cleanly."""
+    seen: list[dict[str, Any]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="45, 3500, 24564\n", stderr="")
+
+    monkeypatch.setattr(telemetry_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "win32")
+    monkeypatch.setattr(telemetry_mod.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    sample, missing = probe_nvidia_smi_sync("nvidia-smi")
+    assert not missing
+    assert sample == GpuSnapshot(45.0, 3500.0, 24564.0)
+    assert seen[0]["creationflags"] == 0x08000000
+    assert seen[0]["timeout"] == 2.0
+
+    def raise_missing(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("nvidia-smi")
+
+    monkeypatch.setattr(telemetry_mod.subprocess, "run", raise_missing)
+    sample2, missing2 = probe_nvidia_smi_sync("nvidia-smi")
+    assert sample2 is None
+    assert missing2 is True
+
+
+def test_user_idle_windows_interactive_wraparound_and_session0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows returns wraparound-safe seconds in interactive sessions and None in Session 0."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "win32")
+    # 32-bit wraparound: dwTime = 0xFFFF_F000, tick = 0x0000_1000 => delta = 0x2000 ms = 8.192 s.
+    monkeypatch.setattr(
+        telemetry_mod,
+        "_windows_idle_raw",
+        lambda: (1, True, 0xFFFFF000, 0x00001000),
+    )
+    assert read_user_idle_seconds() == pytest.approx(8.2)
+
+    # Session 0 must return None, never bogus uptime.
+    monkeypatch.setattr(telemetry_mod, "_windows_idle_raw", lambda: (0, False, 0, 500_000))
+    assert read_user_idle_seconds() is None
+
+    # Non-visible window station returns None.
+    monkeypatch.setattr(telemetry_mod, "_windows_idle_raw", lambda: (1, False, 1000, 5000))
+    assert read_user_idle_seconds() is None
+
+
+def test_user_idle_linux_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux returns None without probing display sockets."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "linux")
+    assert read_user_idle_seconds() is None
+
+
+def test_read_status_hooks_validation_caps_expiry_and_no_dir_creation(tmp_path: Path) -> None:
+    """Status hook reader never creates the dir, enforces caps/expiry, and drops extras."""
+    now = 1_800_000_000.0
+    hook_dir = tmp_path / "run" / "host-status.d"
+    assert read_status_hooks(tmp_path, now=now) == []
+    assert not hook_dir.exists(), "host must never create run/host-status.d"
+
+    hook_dir.mkdir(parents=True)
+    # Valid entry with extra writer-private keys.
+    (hook_dir / "alpha.json").write_text(
+        json.dumps(
+            {
+                "label": "Queue mode",
+                "value": "active · 1/2",
+                "reason": "user active",
+                "since": _utc_iso(now - 30),
+                "expires_at": _utc_iso(now + 120),
+                "private_debug": "must-not-relay",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Expired entry -> skipped.
+    (hook_dir / "expired.json").write_text(
+        json.dumps(
+            {
+                "label": "Old",
+                "value": "gone",
+                "expires_at": _utc_iso(now - 1),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Naive timestamp -> skipped.
+    (hook_dir / "naive.json").write_text(
+        json.dumps(
+            {
+                "label": "Naive",
+                "value": "bad",
+                "expires_at": "2099-01-01T00:00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Control character in label -> skipped.
+    (hook_dir / "ctrl.json").write_text(
+        json.dumps(
+            {
+                "label": "Bad\nLabel",
+                "value": "x",
+                "expires_at": _utc_iso(now + 120),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Oversized (> 4096 B) -> skipped.
+    (hook_dir / "huge.json").write_text(
+        json.dumps(
+            {
+                "label": "Huge",
+                "value": "ok",
+                "expires_at": _utc_iso(now + 120),
+                "pad": "x" * 5000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Hidden dotfile / .tmp -> skipped.
+    (hook_dir / ".alpha.json.tmp").write_text(
+        json.dumps({"label": "Tmp", "value": "no", "expires_at": _utc_iso(now + 120)}),
+        encoding="utf-8",
+    )
+    # Symlink -> skipped (if platform allows symlinks).
+    with contextlib.suppress(OSError):
+        (hook_dir / "link.json").symlink_to(hook_dir / "alpha.json")
+
+    entries = read_status_hooks(tmp_path, now=now)
+    assert entries == [
+        StatusHookEntry(
+            writer="alpha",
+            label="Queue mode",
+            value="active · 1/2",
+            reason="user active",
+            since=_utc_iso(now - 30),
+            expires_at=_utc_iso(now + 120),
+        )
+    ]
+
+    # Cap at 16 candidate files in a fresh hook dir.
+    cap_root = tmp_path / "cap_case"
+    cap_dir = cap_root / "run" / "host-status.d"
+    cap_dir.mkdir(parents=True)
+    for idx in range(20):
+        (cap_dir / f"w{idx:02d}.json").write_text(
+            json.dumps(
+                {
+                    "label": f"L{idx}",
+                    "value": f"V{idx}",
+                    "expires_at": _utc_iso(now + 120),
+                }
+            ),
+            encoding="utf-8",
+        )
+    capped = read_status_hooks(cap_root, now=now)
+    assert len(capped) == 16
+
+
+def test_status_hooks_fstat_reparse_candidate_cap_and_recursion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 3: cap 16 candidates before parsing, catch RecursionError, skip non-regular/reparse."""
+    import os
+    import stat
+
+    now = 1_796_210_000.0
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+
+    # (a) 16 invalid JSON files sorted before valid 'zz_valid.json' -> cap 16 BEFORE parsing -> [].
+    for idx in range(16):
+        (hook_dir / f"{idx:02d}_bad.json").write_text("{not-json", encoding="utf-8")
+    (hook_dir / "zz_valid.json").write_text(
+        json.dumps({"label": "Late", "value": "ok", "expires_at": _utc_iso(now + 120)}),
+        encoding="utf-8",
+    )
+    assert read_status_hooks(tmp_path, now=now) == []
+
+    # Clean up and test (b) deeply nested JSON (RecursionError) isolated to that file.
+    for path in list(hook_dir.iterdir()):
+        path.unlink()
+    (hook_dir / "01_deep.json").write_text("[" * 1500 + "]" * 1500, encoding="utf-8")
+    (hook_dir / "02_good.json").write_text(
+        json.dumps({"label": "Good", "value": "alive", "expires_at": _utc_iso(now + 120)}),
+        encoding="utf-8",
+    )
+    entries = read_status_hooks(tmp_path, now=now)
+    assert [e.writer for e in entries] == ["02_good"]
+
+    # (c) FIFO / non-regular handle detected via os.fstat -> skipped without reading.
+    real_fstat = os.fstat
+
+    def fake_fstat(fd: int) -> Any:
+        st = real_fstat(fd)
+        return SimpleNamespace(
+            st_mode=(st.st_mode & ~0o170000) | stat.S_IFIFO,
+            st_size=st.st_size,
+        )
+
+    monkeypatch.setattr(telemetry_mod.os, "fstat", fake_fstat)
+    assert read_status_hooks(tmp_path, now=now) == []
+    monkeypatch.setattr(telemetry_mod.os, "fstat", real_fstat)
+
+    # (d) Reparse point (Windows FILE_ATTRIBUTE_REPARSE_POINT = 0x0400) via lstat -> skipped.
+    real_lstat = os.lstat
+
+    def fake_lstat(path: Any) -> Any:
+        st = real_lstat(path)
+        if Path(path).name == "02_good.json":
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=st.st_size,
+                st_file_attributes=0x0400,
+            )
+        return st
+
+    monkeypatch.setattr(telemetry_mod.os, "lstat", fake_lstat)
+    assert read_status_hooks(tmp_path, now=now) == []
+
+
+def test_cpu_ring_rejects_counter_discontinuity_and_rebaselines_after_stale_gap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 4: inconsistent CPU counter deltas are dropped; gaps > MAX_READING_AGE_S rebaseline."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "win32")
+    # Sequence: baseline -> 2 valid 50% ticks -> busy rollback -> idle rollback -> stale 240s gap.
+    readings = iter(
+        [
+            _WinCpuTimes(100.0, 0.0, 100.0, 0.0, 0.0),  # t=1000 baseline
+            _WinCpuTimes(105.0, 0.0, 105.0, 0.0, 0.0),  # t=1001 50%
+            _WinCpuTimes(110.0, 0.0, 110.0, 0.0, 0.0),  # t=1002 50%
+            _WinCpuTimes(108.0, 0.0, 120.0, 0.0, 0.0),  # t=1003 busy rollback (-2, total +8)
+            _WinCpuTimes(
+                120.0, 0.0, 115.0, 0.0, 0.0
+            ),  # t=1004 idle rollback (busy +12 > total +7)
+            _WinCpuTimes(200.0, 0.0, 200.0, 0.0, 0.0),  # t=1244 gap=240s > 180s -> rebaseline
+            _WinCpuTimes(209.0, 0.0, 201.0, 0.0, 0.0),  # t=1245 fresh 1s 90%
+        ]
+    )
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: next(readings))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(1000.0, 1_796_200_000.0)
+    sampler.tick_1hz(1001.0, 1_796_200_001.0)
+    sampler.tick_1hz(1002.0, 1_796_200_002.0)
+    snap_ok = sampler.snapshot(1002.0)
+    assert snap_ok.cpu_pct_10s == pytest.approx(50.0)
+    assert snap_ok.reading_at == pytest.approx(1_796_200_002.0)
+
+    # Partial rollbacks must NOT clamp to 0% or 100% or advance reading_at.
+    sampler.tick_1hz(1003.0, 1_796_200_003.0)
+    sampler.tick_1hz(1004.0, 1_796_200_004.0)
+    snap_after_disc = sampler.snapshot(1004.0)
+    assert snap_after_disc.cpu_pct_10s == pytest.approx(50.0)
+    assert snap_after_disc.cpu_sample_count == 2
+    assert snap_after_disc.reading_at == pytest.approx(1_796_200_002.0)
+
+    # Gap > MAX_READING_AGE_S (240 s) clears ring & rebaselines (never fills 60 s from 1 delta).
+    sampler.tick_1hz(1244.0, 1_796_200_244.0)
+    snap_rebased = sampler.snapshot(1244.0)
+    assert snap_rebased.cpu_pct_60s is None
+    assert snap_rebased.cpu_covered_s == 0.0
+
+    # Next 1 s tick starts fresh 1 s coverage at 90%.
+    sampler.tick_1hz(1245.0, 1_796_200_245.0)
+    snap_fresh = sampler.snapshot(1245.0)
+    assert snap_fresh.cpu_pct_60s == pytest.approx(90.0)
+    assert snap_fresh.cpu_covered_s == pytest.approx(1.0)
+
+
+def test_memory_probe_failure_invalidates_stale_percentage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 5: virtual_memory failure clears mem_pct instead of reusing an old percentage."""
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "win32")
+    state = {"busy": 0.0, "idle": 0.0, "fail_mem": False}
+
+    def fake_cpu() -> Any:
+        state["busy"] += 2.0
+        state["idle"] += 8.0
+        return _WinCpuTimes(state["busy"], 0.0, state["idle"], 0.0, 0.0)
+
+    def fake_mem() -> Any:
+        if state["fail_mem"]:
+            raise OSError("memory probe failed")
+        return SimpleNamespace(total=1000, available=500)
+
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", fake_cpu)
+    monkeypatch.setattr(telemetry_mod.psutil, "virtual_memory", fake_mem)
+
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(1000.0, 1_796_200_000.0)
+    sampler.tick_1hz(1001.0, 1_796_200_001.0)
+    assert sampler.snapshot(1001.0).mem_pct == pytest.approx(50.0)
+
+    state["fail_mem"] = True
+    sampler.tick_1hz(1002.0, 1_796_200_002.0)
+    snap = sampler.snapshot(1002.0)
+    assert snap.mem_pct is None
+    assert snap.mem_total == 0
+
+
+def test_status_hook_truncates_overlong_fields_with_ellipsis_and_keeps_entry(
+    tmp_path: Path,
+) -> None:
+    """L2: over-long label/value (>64) or reason (>160) truncate with ellipsis and stay kept."""
+    from omnigent.host.host_telemetry import (
+        STATUS_HOOK_MAX_LABEL_LEN,
+        STATUS_HOOK_MAX_REASON_LEN,
+        STATUS_HOOK_MAX_VALUE_LEN,
+        LivePlayHookCache,
+    )
+
+    now = 1_800_000_000.0
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+
+    long_label = "Label-" + ("L" * 80)
+    long_value = "Value-" + ("V" * 80)
+    long_reason = "/opt/work/games/deep/nested/" + ("subpath/" * 25) + "game.exe"
+    assert len(long_label) > STATUS_HOOK_MAX_LABEL_LEN
+    assert len(long_value) > STATUS_HOOK_MAX_VALUE_LEN
+    assert len(long_reason) > STATUS_HOOK_MAX_REASON_LEN
+
+    (hook_dir / "custom.json").write_text(
+        json.dumps(
+            {
+                "label": long_label,
+                "value": long_value,
+                "reason": long_reason,
+                "expires_at": _utc_iso(now + 120),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hook_dir / "live-play.json").write_text(
+        json.dumps(
+            {
+                "label": "live_play",
+                "value": "on",
+                "reason": long_reason,
+                "expires_at": _utc_iso(now + 30),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    entries = read_status_hooks(tmp_path, now=now)
+    by_writer = {entry.writer: entry for entry in entries}
+    assert "custom" in by_writer
+    custom = by_writer["custom"]
+    assert custom.label == f"{long_label[: STATUS_HOOK_MAX_LABEL_LEN - 1]}…"
+    assert custom.value == f"{long_value[: STATUS_HOOK_MAX_VALUE_LEN - 1]}…"
+    assert custom.reason == f"{long_reason[: STATUS_HOOK_MAX_REASON_LEN - 1]}…"
+    assert len(custom.label) == STATUS_HOOK_MAX_LABEL_LEN
+    assert len(custom.value) == STATUS_HOOK_MAX_VALUE_LEN
+    assert custom.reason is not None and len(custom.reason) == STATUS_HOOK_MAX_REASON_LEN
+
+    active, lp_reason, _ = LivePlayHookCache().read(tmp_path, now=now)
+    assert active is True
+    assert lp_reason == f"{long_reason[: STATUS_HOOK_MAX_REASON_LEN - 1]}…"
+
+    # 4096-byte cap still drops oversized files even when individual fields truncate.
+    (hook_dir / "oversized.json").write_text(
+        json.dumps(
+            {
+                "label": "Oversized",
+                "value": "ok",
+                "reason": "r" * 4200,
+                "expires_at": _utc_iso(now + 120),
+            }
+        ),
+        encoding="utf-8",
+    )
+    entries_after = read_status_hooks(tmp_path, now=now)
+    assert "oversized" not in {entry.writer for entry in entries_after}
