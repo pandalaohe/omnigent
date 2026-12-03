@@ -847,11 +847,11 @@ describe("Workspace rail content width", () => {
     }
   });
 
-  it("preserves saved legacy base across a failed IPC read and clears it on mid-shrink reload", async () => {
+  it("preserves saved legacy base across a failed IPC read and clears it on explicit false or mid-shrink reload", async () => {
     setInnerWidth(2200);
     writePanelSizePreference("chatPreferredWidthPx", 1200);
     resetWidthStoreForTesting();
-    let settingFailed = false;
+    let settingState: boolean | "fail" = true;
     const fit = vi.fn();
     const w = window as unknown as { omnigentDesktop?: Record<string, unknown> };
     const prevDesktop = w.omnigentDesktop;
@@ -861,8 +861,8 @@ describe("Workspace rail content width", () => {
       notify: vi.fn(),
       rightSidebarWindow: {
         getWidensWindow: async () => {
-          if (settingFailed) throw new Error("ipc failed");
-          return true;
+          if (settingState === "fail") throw new Error("ipc failed");
+          return settingState;
         },
         setWidensWindow: async () => true,
         opened: vi.fn(),
@@ -893,7 +893,7 @@ describe("Workspace rail content width", () => {
       });
       expect(rail().style.width).toBe("1096px");
 
-      settingFailed = true;
+      settingState = "fail";
       mount1.unmount();
       resetWidthStoreForTesting();
       const mount2 = renderShell();
@@ -902,7 +902,7 @@ describe("Workspace rail content width", () => {
         await Promise.resolve();
       });
 
-      settingFailed = false;
+      settingState = true;
       mount2.unmount();
       resetWidthStoreForTesting();
       const mount3 = renderShell();
@@ -953,13 +953,68 @@ describe("Workspace rail content width", () => {
         rightRailTab: "subagents",
         selectedFilePath: null,
       });
-      renderShell();
+      const mount5 = renderShell();
       await act(async () => {
         await Promise.resolve();
       });
       act(() => {
         setInnerWidth(2824);
         window.dispatchEvent(new Event("resize"));
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
+      await flushFrame();
+      expect(rail().style.width).toBe("480px");
+      act(() => {
+        setInnerWidth(2724);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("380px");
+
+      // Part 3: Explicit `false` setting read clears saved growth so a later re-enabled mount does not arm shrink targets.
+      fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+      await flushFrame();
+      mount5.unmount();
+      resetWidthStoreForTesting();
+      setInnerWidth(1400);
+      writeSessionWorkspaceState("conv_ws", {
+        open: true,
+        rightRailTab: "subagents",
+        selectedFilePath: null,
+      });
+      const mount6 = renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      await flushFrame();
+      act(() => {
+        setInnerWidth(2624);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("1096px");
+
+      settingState = false;
+      mount6.unmount();
+      resetWidthStoreForTesting();
+      const mount7 = renderShell();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      settingState = true;
+      mount7.unmount();
+      resetWidthStoreForTesting();
+      setInnerWidth(2824);
+      writeSessionWorkspaceState("conv_ws", {
+        open: true,
+        rightRailTab: "subagents",
+        selectedFilePath: null,
+      });
+      renderShell();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
       });
       fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
       await flushFrame();
