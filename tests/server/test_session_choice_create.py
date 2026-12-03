@@ -5075,3 +5075,544 @@ async def test_queued_codex_routed_session_ignores_unmapped_modelless_meter_paus
     )
     assert await queue.release(env.app, second_id, HOST)
     queue._start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_f2_require_work_type_child_omitted_unknown_and_alias(choice_env):
+    """Strict require_work_type refuses omitted/unknown ids cleanly; omitted keeps legacy."""
+    env = choice_env
+    settings = deepcopy(env.settings)
+    settings["workTypes"] = [
+        {"id": "work", "label": "Work"},
+        {"id": "small-design", "label": "Small", "aliases": ["small-ui"]},
+    ]
+    settings["hosts"][HOST]["small-design"] = [
+        [{"preset": "p1", "links": [settings["presets"][1]["links"][0]]}]
+    ]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+
+    # Legacy behavior untouched when require_work_type omitted.
+    legacy_omitted = await env.client.post(
+        "/v1/sessions", headers=HEADERS, json={"parent_session_id": env.parent.id}
+    )
+    assert legacy_omitted.status_code == 201, legacy_omitted.text
+    assert legacy_omitted.json()["session_choice"]["flags"] == ["work_type_omitted"]
+
+    legacy_unknown = await create(env, work_type="orchestration")
+    assert legacy_unknown.status_code == 201, legacy_unknown.text
+    assert legacy_unknown.json()["session_choice"]["flags"] == ["unknown_work_type"]
+
+    before_count = len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+
+    # Strict: omitted and unknown work_types refuse with 409 and create no conversation row.
+    strict_omitted = await env.client.post(
+        "/v1/sessions",
+        headers=HEADERS,
+        json={"parent_session_id": env.parent.id, "require_work_type": True},
+    )
+    assert strict_omitted.status_code == 409, strict_omitted.text
+    assert strict_omitted.json()["detail"]["code"] == "work_type_required"
+    assert set(strict_omitted.json()["detail"]["eligible_work_types"]) == {"work", "small-design"}
+
+    strict_unknown = await create(env, work_type="orchestration", require_work_type=True)
+    assert strict_unknown.status_code == 409, strict_unknown.text
+    assert strict_unknown.json()["detail"]["code"] == "unknown_work_type"
+    assert "small-design" in strict_unknown.json()["detail"]["eligible_work_types"]
+
+    assert (
+        len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+        == before_count
+    )
+
+    # Strict: enabled alias resolves to exact profile row and creates child.
+    strict_alias = await create(env, work_type="small-ui", require_work_type=True)
+    assert strict_alias.status_code == 201, strict_alias.text
+    assert strict_alias.json()["session_choice"]["work_type"] == "small-design"
+    assert strict_alias.json()["agent_id"] == env.agents[1]["id"]
+
+
+@pytest.mark.asyncio
+async def test_f2_require_work_type_named_off_pin_target_mismatch_and_top_level(
+    choice_env, db_uri, monkeypatch
+):
+    """Strict child selection rejects named, off/pin, unconfigured host/profile, and top-level."""
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server import session_families
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    env = choice_env
+    host_b = "2" * 32
+    env.app.state.host_store.upsert_on_connect(host_b, "host-b", RESERVED_USER_LOCAL)
+    projects = env.app.state.project_store or SqlAlchemyProjectStore(db_uri)
+    env.app.state.project_store = projects
+    agent_a = env.agents[0]["id"]
+    agent_b = env.agents[1]["id"]
+
+    settings = deepcopy(env.settings)
+    settings["workTypes"] = [
+        {"id": "work", "label": "Work"},
+        {"id": "review", "label": "Review"},
+    ]
+    # Note: host_b configures "work" only, NOT "review" (target mismatch).
+    settings["hosts"][host_b] = {
+        "work": [[{"preset": "p0", "links": [settings["presets"][0]["links"][0]]}]]
+    }
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+
+    off_proj = projects.create(
+        "f" * 31 + "1",
+        "OffProj",
+        None,
+        {
+            "calling_defaults": {HOST: {"agent_id": agent_b}},
+            "orchestration": {"session_choice": "off"},
+        },
+    )
+    pin_proj = projects.create(
+        "f" * 31 + "2",
+        "PinProj",
+        None,
+        {
+            "calling_defaults": {HOST: {"agent_id": agent_b}},
+            "orchestration": {"session_choice": {"pin": "p1"}},
+        },
+    )
+
+    before_children = len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+
+    # Mixed explicit/named overrides fail closed.
+    for extra in (
+        {"agent_id": agent_a, "user_named": True},
+        {"agent_id": agent_a, "choice_reason": "need a"},
+        {"agent_id": agent_a},
+    ):
+        resp = await create(env, work_type="work", require_work_type=True, **extra)
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["detail"]["code"] == "named_choice_conflict"
+
+    # Project off -> 409 (no silent project-default launch!).
+    off_resp = await create(env, work_type="work", project_id=off_proj.id, require_work_type=True)
+    assert off_resp.status_code == 409, off_resp.text
+    assert off_resp.json()["detail"]["code"] == "session_choice_off"
+
+    # Project pin -> 409 (no silent pin override!).
+    pin_resp = await create(env, work_type="work", project_id=pin_proj.id, require_work_type=True)
+    assert pin_resp.status_code == 409, pin_resp.text
+    assert pin_resp.json()["detail"]["code"] == "session_choice_pinned"
+
+    # Target mismatch ("review" not configured on host_b) -> 409.
+    mismatch = await create(
+        env, work_type="review", host_id=host_b, workspace="/opt/work", require_work_type=True
+    )
+    assert mismatch.status_code == 409, mismatch.text
+    assert mismatch.json()["detail"]["code"] == "work_type_unavailable"
+    assert mismatch.json()["detail"]["eligible_work_types"] == ["work"]
+
+    # Choice globally disabled -> 409 (no silent agent launch!).
+    disabled = deepcopy(settings)
+    disabled["enabled"] = False
+    rev = env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+    env.prefs.replace_session_choice(RESERVED_USER_LOCAL, disabled, rev)
+    off_global = await create(env, work_type="work", require_work_type=True)
+    assert off_global.status_code == 409, off_global.text
+    assert off_global.json()["detail"]["code"] == "session_choice_unavailable"
+
+    assert (
+        len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+        == before_children
+    )
+
+    # Independent/top-level strict entry stays held on both /sessions and /orchestrated.
+    direct_top = await env.client.post(
+        "/v1/sessions",
+        headers=HEADERS,
+        json={
+            "agent_id": agent_a,
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "work_type": "work",
+            "require_work_type": True,
+        },
+    )
+    assert direct_top.status_code == 409, direct_top.text
+    assert direct_top.json()["detail"]["code"] == "work_type_unsupported"
+
+    monkeypatch.setattr(
+        routes_core, "require_orchestration_source", lambda *_args, **_kwargs: env.parent
+    )
+    monkeypatch.setattr(
+        session_families, "authorize_sibling_source", lambda *_args, **_kwargs: env.parent
+    )
+    top_resp = await env.client.post(
+        "/v1/sessions/orchestrated",
+        headers={**HEADERS, ORCHESTRATION_SOURCE_HEADER: env.parent.id},
+        json={
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "work_type": "work",
+            "require_work_type": True,
+        },
+    )
+    assert top_resp.status_code == 409, top_resp.text
+    assert top_resp.json()["detail"]["code"] == "work_type_unsupported"
+
+
+@pytest.mark.asyncio
+async def test_f2_require_work_type_pool_full_host_hold_and_reserve_stop_exclude(choice_env):
+    """Strict child respects pool_full queue, host_load_hold, and reserve/stop/exclude refusals."""
+    from omnigent.server.host_load_queue import LABEL as HOST_LOAD_LABEL
+    from omnigent.usage.contract import UsageReport
+
+    env = choice_env
+    settings = deepcopy(env.settings)
+    settings["workTypes"] = [
+        {"id": "work", "label": "Work", "ifFull": "queue"},
+        {"id": "strict-ask", "label": "Strict Ask", "ifFull": "ask"},
+        {"id": "load-work", "label": "Load Work", "ifFull": "queue"},
+        {"id": "quota-ask", "label": "Quota Ask", "ifFull": "ask"},
+    ]
+    # Single link tier on work types; load-work uses pool-1; quota-ask uses capped pool-quota.
+    link0 = settings["presets"][0]["links"][0]
+    link1 = settings["presets"][1]["links"][0]
+    quota_link = {"agent": link1["agent"], "model": "test-model", "meter": "pool-quota"}
+    settings["presets"].append({"id": "p-quota", "name": "P Quota", "links": [quota_link]})
+    settings["hosts"][HOST]["work"] = [[{"preset": "p0", "links": [link0]}]]
+    settings["hosts"][HOST]["strict-ask"] = [[{"preset": "p0", "links": [link0]}]]
+    settings["hosts"][HOST]["load-work"] = [[{"preset": "p1", "links": [link1]}]]
+    settings["hosts"][HOST]["quota-ask"] = [[{"preset": "p-quota", "links": [quota_link]}]]
+    settings["limits"]["pool-quota"] = {
+        "reserve": {"mode": "total", "window": "7d", "pct": 15, "stopPct": 5}
+    }
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+
+    first = await create(env, work_type="work", require_work_type=True)
+    assert first.status_code == 201, first.text
+    first_id = first.json()["id"]
+    env.store.set_runner_id(first_id, "c" * 32)
+    env.store.touch_runner_liveness(["c" * 32], int(time.time()))
+    env.store.set_session_live_status(first_id, "running")
+
+    # pool_full queues cleanly on strict work_type.
+    queued = await create(env, work_type="work", require_work_type=True)
+    assert queued.status_code == 201, queued.text
+    assert queued.json()["session_choice"]["outcome"] == "hold"
+    assert queued.json()["startup"]["reason"] == "pool_full"
+
+    # Non-holdable exclusion returns 409 session_choice_ask with no handle.
+    excluded = await create(
+        env, work_type="strict-ask", exclude=["pool-0"], require_work_type=True
+    )
+    assert excluded.status_code == 409, excluded.text
+    assert excluded.json()["detail"]["code"] == "session_choice_ask"
+    assert excluded.json()["detail"]["skipped"][0]["why"] == "excluded"
+
+    # Quota reserve and stop lines refuse strict child selection with 409 and no handle.
+    now = time.time()
+    for used, expected_why in ((88, "reserve"), (96, "stop")):
+        env.app.state.agent_quota_service.report_account(
+            RESERVED_USER_LOCAL,
+            "pool-quota",
+            UsageReport.model_validate(
+                {
+                    "observed_at": now,
+                    "windows": [
+                        {
+                            "id": "7d",
+                            "percent_used": used,
+                            "resets_at": now + 86400,
+                        }
+                    ],
+                }
+            ),
+            now=now,
+        )
+        quota_refusal = await create(env, work_type="quota-ask", require_work_type=True)
+        assert quota_refusal.status_code == 409, quota_refusal.text
+        assert quota_refusal.json()["detail"]["code"] == "session_choice_ask"
+        assert quota_refusal.json()["detail"]["skipped"][0]["why"] == expected_why
+
+    # Host load hold keeps host_load_hold on strict child create.
+    from omnigent.host.load_level import FACTORY_LINES
+
+    env.app.state.system_status = SimpleNamespace(
+        queue_enabled=lambda _ws: True,
+        host_load=lambda _ws, _hid: {
+            "level": "new_session_hold",
+            "load_per_core": 2.4,
+            "lines": {"heavy": FACTORY_LINES.heavy, "new_session": FACTORY_LINES.new_session},
+        },
+    )
+    held = await create(env, work_type="load-work", require_work_type=True)
+    assert held.status_code == 201, held.text
+    assert held.json()["labels"][HOST_LOAD_LABEL] == f"queued@{HOST}"
+    assert held.json()["startup"]["status"] == "queued"
+    assert held.json()["startup_hold"]["host_id"] == HOST
+    assert held.json()["host_load"]["level"] == "new_session_hold"
+    assert not start_allowed(env.store.get_conversation(held.json()["id"]))
+
+
+@pytest.mark.asyncio
+async def test_r1_f1_strict_create_refuses_without_choice_header_and_missing_caller(
+    choice_env,
+):
+    """Strict require_work_type must refuse with 409 instead of bypassing admission."""
+    from fastapi import HTTPException
+
+    from omnigent.server.schemas import ProjectSessionCreateRequest
+    from omnigent.server.session_choice_runtime import admit_create
+
+    env = choice_env
+    before_children = len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+
+    # Without X-Omnigent-Session-Choice header, passing require_work_type=True must refuse 409
+    # and never fall through to legacy creation even when an explicit agent is supplied.
+    no_header = await env.client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Create-Origin": "agent"},
+        json={
+            "parent_session_id": env.parent.id,
+            "agent_id": env.agents[0]["id"],
+            "work_type": "work",
+            "require_work_type": True,
+        },
+    )
+    assert no_header.status_code == 409, no_header.text
+    assert no_header.json()["detail"]["code"] == "session_choice_unavailable"
+
+    top_no_header = await env.client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Create-Origin": "agent"},
+        json={
+            "agent_id": env.agents[0]["id"],
+            "host_id": HOST,
+            "workspace": "/opt/work/project",
+            "work_type": "work",
+            "require_work_type": True,
+        },
+    )
+    assert top_no_header.status_code == 409, top_no_header.text
+    assert top_no_header.json()["detail"]["code"] == "work_type_unsupported"
+
+    assert (
+        len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+        == before_children
+    )
+
+    # Direct admit_create with missing caller must also refuse 409 instead of yielding None.
+    body = ProjectSessionCreateRequest(
+        parent_session_id=env.parent.id,
+        host_id=HOST,
+        workspace="/opt/work/project",
+        work_type="work",
+        require_work_type=True,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        async with admit_create(env.app, body, None, None):
+            pass
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail["code"] == "session_choice_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_r1_f2_strict_admission_uses_effective_project_once_for_admission_and_filing(
+    choice_env, db_uri, monkeypatch
+):
+    """Resolve effective project once before strict admission."""
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    env = choice_env
+    projects = env.app.state.project_store or SqlAlchemyProjectStore(db_uri)
+    env.app.state.project_store = projects
+    agent_a = env.agents[0]["id"]
+    agent_b = env.agents[1]["id"]
+
+    active_proj = projects.create(
+        "e" * 31 + "1",
+        "ActiveProj",
+        None,
+        {"calling_defaults": {HOST: {"agent_id": agent_a}}},
+    )
+    off_proj = projects.create(
+        "e" * 31 + "2",
+        "WorkspaceOffProj",
+        None,
+        {
+            "calling_defaults": {HOST: {"agent_id": agent_b}},
+            "orchestration": {"session_choice": "off"},
+        },
+    )
+
+    # Case 1: Parent is filed in active_proj, but child workspace resolves to off_proj -> 409 off.
+    env.store.set_conversation_project(env.parent.id, active_proj.id)
+    env.parent = env.store.get_conversation(env.parent.id)
+    env.app.state.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(hello=SimpleNamespace(configured_harnesses=None, capabilities=()))
+            if hid == HOST
+            else None
+        )
+    )
+
+    async def fake_validate_workspace(**kwargs):
+        return kwargs["workspace"]
+
+    monkeypatch.setattr(orchestration, "validate_workspace", fake_validate_workspace)
+
+    off_calls = 0
+
+    async def resolve_off(**_kwargs):
+        nonlocal off_calls
+        off_calls += 1
+        return off_proj
+
+    monkeypatch.setattr(orchestration, "project_owning_workspace", resolve_off)
+    before_children = len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+
+    refused = await create(
+        env,
+        workspace="/opt/work/off-proj",
+        work_type="work",
+        require_work_type=True,
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "session_choice_off"
+    assert off_calls == 1
+    assert (
+        len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+        == before_children
+    )
+
+    # Case 2: Parent is filed in off_proj, but workspace resolves to active_proj -> admitted once
+    # under active_proj and filed into active_proj without calling project_owning_workspace twice.
+    env.store.set_conversation_project(env.parent.id, off_proj.id)
+    env.parent = env.store.get_conversation(env.parent.id)
+    active_calls = 0
+
+    async def resolve_active(**_kwargs):
+        nonlocal active_calls
+        active_calls += 1
+        return active_proj
+
+    monkeypatch.setattr(orchestration, "project_owning_workspace", resolve_active)
+    admitted = await create(
+        env,
+        workspace="/opt/work/active-proj",
+        work_type="work",
+        require_work_type=True,
+    )
+    assert admitted.status_code == 201, admitted.text
+    assert admitted.json()["project_id"] == active_proj.id
+    assert admitted.json()["session_choice"]["work_type"] == "work"
+    assert active_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_r2_2_non_strict_cross_project_workspace_keeps_f1_admission_and_filing(
+    project_choice_env, monkeypatch
+):
+    """Non-strict create admits under caller's project while filing into workspace project."""
+    from omnigent.server.routes._sessions import orchestration
+
+    env = project_choice_env
+    projects = env.projects
+    agent_a = env.agents[0]["id"]
+    agent_b = env.agents[1]["id"]
+
+    parent_proj = projects.create(
+        "e" * 31 + "3",
+        "ParentActiveProj",
+        None,
+        {"calling_defaults": {HOST: {"agent_id": agent_a}}},
+    )
+    ws_off_proj = projects.create(
+        "e" * 31 + "4",
+        "WorkspaceOffOtherProj",
+        None,
+        {
+            "calling_defaults": {HOST: {"agent_id": agent_b}},
+            "orchestration": {"session_choice": "off"},
+        },
+    )
+
+    env.store.set_conversation_project(env.parent.id, parent_proj.id)
+    env.parent = env.store.get_conversation(env.parent.id)
+    env.app.state.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(hello=SimpleNamespace(configured_harnesses=None, capabilities=()))
+            if hid == HOST
+            else None
+        )
+    )
+
+    async def resolve_ws_proj(**_kwargs):
+        return ws_off_proj
+
+    monkeypatch.setattr(orchestration, "project_owning_workspace", resolve_ws_proj)
+
+    # Non-strict (omitted/False): F1 admits via parent's policy and files into ws_off_proj.
+    omitted_res = await create(env, workspace="/opt/work/other-proj", work_type="work")
+    assert omitted_res.status_code == 201, omitted_res.text
+    assert omitted_res.json()["project_id"] == ws_off_proj.id
+    assert omitted_res.json()["session_choice"]["outcome"] == "pick"
+
+    explicit_false = await create(
+        env, workspace="/opt/work/other-proj", work_type="work", require_work_type=False
+    )
+    assert explicit_false.status_code == 201, explicit_false.text
+    assert explicit_false.json()["project_id"] == ws_off_proj.id
+    assert explicit_false.json()["session_choice"]["outcome"] == "pick"
+
+    # Strict create on the exact same cross-project workspace admits under ws_off_proj -> 409 off.
+    strict_res = await create(
+        env, workspace="/opt/work/other-proj", work_type="work", require_work_type=True
+    )
+    assert strict_res.status_code == 409, strict_res.text
+    assert strict_res.json()["detail"]["code"] == "session_choice_off"
+
+
+@pytest.mark.asyncio
+async def test_r2_5_empty_choice_reason_admitted_automatically_reports_session_choice(choice_env):
+    """Empty choice_reason falls back to automatic admission and choice_source='session_choice'."""
+    env = choice_env
+    res = await env.client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Session-Choice": "1", "X-Omnigent-Create-Origin": "agent"},
+        json={
+            "parent_session_id": env.parent.id,
+            "agent_id": env.agents[1]["id"],
+            "choice_reason": "",
+            "work_type": "work",
+        },
+    )
+    assert res.status_code == 201, res.text
+    body = res.json()
+    assert body["session_choice"]["outcome"] == "pick"
+    assert body["agent_id"] == env.agents[0]["id"]
+    assert body["choice_source"] == "session_choice"
+
+    named = await env.client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Session-Choice": "1", "X-Omnigent-Create-Origin": "agent"},
+        json={
+            "parent_session_id": env.parent.id,
+            "agent_id": env.agents[1]["id"],
+            "choice_reason": "need specialized model",
+            "work_type": "work",
+        },
+    )
+    assert named.status_code == 201, named.text
+    assert named.json()["choice_source"] == "explicit_agent"

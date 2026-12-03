@@ -993,3 +993,462 @@ async def test_candidate_preview_matches_modelless_v1_link_and_configured_in_tie
     assert body["configuredInTiers"] is True
     assert body["check"] == {"state": "blocked", "reason": "paused"}
     assert body["legacyChecks"]["linkMaxRunning"] == 0
+
+
+@pytest.mark.asyncio
+async def test_f2_scoped_read_matches_preview_and_includes_reserve_stop_exclude_paused(
+    preview_env, db_uri
+):
+    """Scoped choice read reuses preview/admission state for reserve/stop/exclude/paused."""
+    from omnigent.server.session_choice import state_for
+    from omnigent.server.session_choice_external import ExternalAdmission, ExternalRefusal
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    env = preview_env
+    agents: SqlAlchemyAgentStore = env.app.state.agent_store
+    agent2 = agents.create("a" * 31 + "2", "agent-two", "test:///two")
+    agent3 = agents.create("a" * 31 + "3", "agent-three", "test:///three")
+    agent4 = agents.create("a" * 31 + "4", "agent-four", "test:///four")
+    now = time.time()
+    env.catalogs.upsert(
+        HOST,
+        "codex-native",
+        [{"id": "model-x", "isDefault": True}, {"id": "model-y"}],
+        int(now),
+    )
+    review_links = [
+        {"agent": env.agent, "model": "model-x", "meter": "pool-stop"},
+        {"agent": agent2.id, "model": "model-y", "meter": "pool-reserve"},
+        {"agent": agent3.id, "model": "model-x", "meter": "pool-paused"},
+        {"agent": agent4.id, "model": "model-y", "meter": "pool-cool"},
+    ]
+    ext_rule = {
+        "host": HOST,
+        "agent": agent2.id,
+        "admittedByRouter": True,
+        "routeTiles": ["pool-reserve"],
+    }
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "review", "label": "Review", "ifFull": "ask"}],
+        "presets": [{"id": "p0", "name": "P0", "links": review_links}],
+        "hosts": {HOST: {"review": [[{"preset": "p0", "links": review_links}]]}},
+        "externalAdmission": [ext_rule],
+        "limits": {
+            "pool-stop": {"reserve": {"mode": "total", "window": "weekly", "stopPct": 5}},
+            "pool-reserve": {"reserve": {"mode": "total", "window": "weekly", "pct": 15}},
+            "pool-paused": {"maxRunning": 0},
+        },
+        "limitRules": [
+            {
+                "id": "rule-stop",
+                "agent": env.agent,
+                "model": "model-x",
+                "reserve": {"mode": "total", "window": "weekly", "stopPct": 5},
+            },
+            {
+                "id": "rule-reserve",
+                "agent": agent2.id,
+                "model": "model-y",
+                "reserve": {"mode": "total", "window": "weekly", "pct": 15},
+            },
+            {"id": "rule-paused", "agent": agent3.id, "model": "model-x", "maxRunning": 0},
+            {
+                "id": "rule-cool",
+                "agent": agent4.id,
+                "model": "model-y",
+                "reserve": {"mode": "total", "window": "weekly", "pct": 15},
+            },
+        ],
+    }
+    env.app.state.agent_quota_service.report_account(
+        OWNER,
+        "pool-stop",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 97,
+                    "window_minutes": 10080,
+                    "resets_at": now + 3600,
+                }
+            ],
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        OWNER,
+        "pool-reserve",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 90,
+                    "window_minutes": 10080,
+                    "resets_at": now + 3600,
+                }
+            ],
+        ),
+        now=now,
+    )
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+    state = state_for(env.app)
+    state.cooldowns[(OWNER, "pool-cool")] = now + 500
+    parsed_rule = ExternalAdmission.model_validate(ext_rule)
+    state.external_admission.exclusions[(OWNER, HOST, agent2.id)] = ExternalRefusal(
+        (OWNER, HOST, agent2.id), parsed_rule, now + 400, None
+    )
+
+    preview = await env.client.post(
+        URL + "/preview", json={"mode": "selection", "host_id": HOST, "work_type": "review"}
+    )
+    assert preview.status_code == 200, preview.text
+    scoped = await env.client.get(URL, params={"target_host": HOST, "profile": "review"})
+    assert scoped.status_code == 200, scoped.text
+    body = scoped.json()
+    assert body["mode"] == "scoped"
+    assert body["savedRevision"] == saved.json()["revision"]
+    assert body["available"] is False
+    assert body["selection"]["outcome"] == preview.json()["outcome"] == "ask"
+    assert [item["why"] for item in body["selection"]["skipped"]] == [
+        item["why"] for item in preview.json()["skipped"]
+    ]
+    assert body["exclusions"][agent2.id] >= now + 300
+    assert body["cooldowns"]["pool-cool"] >= now + 400
+    assert body["pausedAgents"][agent3.id]["paused_models"] == ["model-x"]
+
+
+@pytest.mark.asyncio
+async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
+    preview_env, monkeypatch
+):
+    """Scoped GET is strictly read-only: no catalog sync/upsert or exclusion pruning."""
+    from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
+    from omnigent.server import session_choice_runtime
+    from omnigent.server.session_choice import SessionChoice
+    from omnigent.server.session_choice_external import ExternalAdmission, ExternalRefusal
+
+    env = preview_env
+    agent2_created = await create_test_agent(
+        env.client,
+        name="pi-two",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+    )
+    agent2_id = agent2_created["id"]
+    now = time.time()
+
+    # Persisted catalogs are intentionally stale/missing with online host advertising capability.
+    env.catalogs.upsert(
+        HOST,
+        "codex-native",
+        [{"id": "model-persisted", "isDefault": True}],
+        1,
+    )
+    env.catalogs.upsert(
+        HOST,
+        "pi-native",
+        [{"id": "pi-stale-model", "isDefault": True}],
+        1,
+    )
+    env.app.state.host_registry = SimpleNamespace(
+        get=lambda hid: (
+            SimpleNamespace(
+                hello=SimpleNamespace(
+                    configured_harnesses=None,
+                    capabilities=(CAP_CACHED_MODEL_OPTIONS,),
+                )
+            )
+            if hid == HOST
+            else None
+        )
+    )
+    upsert_calls = []
+    orig_upsert = env.catalogs.upsert
+
+    def spy_upsert(*args, **kwargs):
+        upsert_calls.append(args)
+        return orig_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(env.catalogs, "upsert", spy_upsert)
+
+    async def forbid_sync(*_args, **_kwargs):
+        raise AssertionError("_sync_pair must not run on scoped GET")
+
+    from omnigent.server.routes import calling_defaults
+
+    monkeypatch.setattr(calling_defaults, "_sync_pair", forbid_sync)
+
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [
+            {
+                "id": "p0",
+                "name": "P0",
+                "links": [
+                    {"agent": env.agent, "model": "model-persisted"},
+                    {"agent": agent2_id, "model": "model-missing-in-stale-cache"},
+                ],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [
+                                {"agent": env.agent, "model": "model-persisted"},
+                                {"agent": agent2_id, "model": "model-missing-in-stale-cache"},
+                            ],
+                        }
+                    ]
+                ]
+            }
+        },
+        "limitRules": [],
+        "externalAdmission": [
+            {"host": HOST, "agent": env.agent, "admittedByRouter": True, "routeTiles": ["p0"]}
+        ],
+    }
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+
+    state = state_for(env.app)
+    ext_rule = settings["externalAdmission"][0]
+    parsed_rule = ExternalAdmission.model_validate(ext_rule)
+    active_key = (OWNER, HOST, env.agent)
+    expired_key = (OWNER, HOST, agent2_id)
+    pending_expired_key = ("resp-expired", "err-expired")
+    state.external_admission.exclusions[active_key] = ExternalRefusal(
+        active_key, parsed_rule, now + 400, None
+    )
+    state.external_admission.exclusions[expired_key] = ExternalRefusal(
+        expired_key, parsed_rule, now - 10, None
+    )
+    state.external_admission.pending[pending_expired_key] = ExternalRefusal(
+        expired_key, parsed_rule, now - 10, None
+    )
+
+    scoped = await env.client.get(URL, params={"target_host": HOST, "profile": "work"})
+    assert scoped.status_code == 200, scoped.text
+    assert upsert_calls == []
+    assert (
+        next(row for row in env.catalogs.list([HOST]) if row["harness"] == "pi-native")[
+            "fetched_at"
+        ]
+        == 1
+    )
+    assert active_key in state.external_admission.exclusions
+    assert expired_key in state.external_admission.exclusions
+    assert pending_expired_key in state.external_admission.pending
+    assert env.agent in scoped.json()["exclusions"]
+    assert agent2_id not in scoped.json()["exclusions"]
+    # Prove this exact stale pi-native fixture DOES trip _sync_pair when refresh_catalogs=True.
+    with pytest.raises(AssertionError, match="_sync_pair must not run on scoped GET"):
+        await session_choice_runtime.context_request(
+            env.app,
+            OWNER,
+            HOST,
+            SessionChoice.model_validate(settings),
+            None,
+            refresh_catalogs=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_r1_f9_resolved_preset_carries_winning_row_identity_not_agent_model_rematch(
+    preview_env,
+):
+    """resolvedRow.preset uses winning selector row identity over shared agent+model rows."""
+    env = preview_env
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "strategy": "drain",
+        "workTypes": [{"id": "review", "label": "Review"}],
+        "presets": [
+            {
+                "id": "preset-capped",
+                "name": "Capped",
+                "links": [{"agent": env.agent, "model": "model-x", "meter": "meter-busy"}],
+            },
+            {
+                "id": "preset-winner",
+                "name": "Winner",
+                "links": [{"agent": env.agent, "model": "model-x", "meter": "meter-free"}],
+            },
+        ],
+        "hosts": {
+            HOST: {
+                "review": [
+                    [
+                        {
+                            "preset": "preset-capped",
+                            "links": [
+                                {"agent": env.agent, "model": "model-x", "meter": "meter-busy"}
+                            ],
+                        },
+                        {
+                            "preset": "preset-winner",
+                            "links": [
+                                {"agent": env.agent, "model": "model-x", "meter": "meter-free"}
+                            ],
+                        },
+                    ]
+                ]
+            }
+        },
+        "limits": {"meter-busy": {"maxRunning": 1}, "meter-free": {"maxRunning": 2}},
+        "limitRules": [],
+    }
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+    # Occupy meter-busy so Row 0 is skipped and Row 1 (same agent + model) wins.
+    from omnigent.server.session_choice import CHOICE_LABEL
+
+    env.app.state.conversation_store.create_conversation(
+        agent_id=env.agent,
+        kind="sub_agent",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        model_override="model-x",
+        parent_conversation_id=env.parent,
+        labels={
+            SLOT_LABEL: f"admitted@{HOST}@meter-busy@{int(time.time())}",
+            CHOICE_LABEL: json.dumps({"pool": "meter-busy", "model": "model-x"}),
+        },
+    )
+    scoped = await env.client.get(URL, params={"target_host": HOST, "profile": "review"})
+    assert scoped.status_code == 200, scoped.text
+    body = scoped.json()
+    assert body["available"] is True
+    assert body["resolvedRow"]["preset"] == "preset-winner"
+
+
+@pytest.mark.asyncio
+async def test_r2_1_scoped_get_writes_no_quota_evidence_or_tier_snapshot(
+    preview_env, db_uri, monkeypatch
+):
+    """Scoped GET reads pool quota without persisting tier events or snapshots."""
+    from omnigent.server.session_choice_external import ExternalAdmission, ExternalRefusal
+    from omnigent.stores.usage_evidence_store import UsageEvidenceStore
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+
+    env = preview_env
+    evidence = UsageEvidenceStore(db_uri)
+    service = env.app.state.agent_quota_service
+    service.event_store = evidence
+    now = time.time()
+
+    ext_rule = {
+        "host": HOST,
+        "agent": env.agent,
+        "admittedByRouter": True,
+        "routeTiles": ["pool-low"],
+    }
+    settings = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [{"id": "review", "label": "Review"}],
+        "presets": [
+            {
+                "id": "p0",
+                "name": "P0",
+                "links": [{"agent": env.agent, "model": "model-x", "meter": "pool-low"}],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "review": [
+                    [
+                        {
+                            "preset": "p0",
+                            "links": [
+                                {"agent": env.agent, "model": "model-x", "meter": "pool-low"}
+                            ],
+                        }
+                    ]
+                ]
+            }
+        },
+        "externalAdmission": [ext_rule],
+        "limitRules": [
+            {
+                "id": "rule-stop",
+                "agent": env.agent,
+                "model": "model-x",
+                "reserve": {"mode": "total", "window": "weekly", "stopPct": 5},
+            }
+        ],
+    }
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+
+    # 99% used pushes remaining_pct below low_below_pct, which record_quota_tiers would persist.
+    service.report_account(
+        OWNER,
+        "pool-low",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 99,
+                    "window_minutes": 10080,
+                    "resets_at": now + 3600,
+                }
+            ],
+        ),
+        now=now,
+    )
+    # Activate an external exclusion so external_link_exclusions ALSO evaluates quota readings.
+    state = state_for(env.app)
+    state.external_admission.exclusions[(OWNER, HOST, env.agent)] = ExternalRefusal(
+        (OWNER, HOST, env.agent),
+        ExternalAdmission.model_validate(ext_rule),
+        now + 400,
+        None,
+    )
+
+    writes: list[tuple[str, object]] = []
+    orig_insert = evidence.insert_events_in_session
+    orig_snap_write = UsageSnapshotStore.write_in_session
+
+    def spy_insert(*args, **kwargs):
+        writes.append(("insert", args))
+        return orig_insert(*args, **kwargs)
+
+    def spy_snap_write(session, owner, key, payload):
+        writes.append(("snapshot", key))
+        return orig_snap_write(session, owner, key, payload)
+
+    monkeypatch.setattr(evidence, "insert_events_in_session", spy_insert)
+    monkeypatch.setattr(UsageSnapshotStore, "write_in_session", staticmethod(spy_snap_write))
+
+    assert evidence.read_events(OWNER)[0] == []
+    scoped = await env.client.get(URL, params={"target_host": HOST, "profile": "review"})
+    assert scoped.status_code == 200, scoped.text
+    assert writes == []
+    assert evidence.read_events(OWNER)[0] == []
+    assert "usage.events.tiers" not in UsageSnapshotStore(db_uri).read(OWNER)

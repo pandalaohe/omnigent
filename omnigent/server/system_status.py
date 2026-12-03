@@ -1169,7 +1169,7 @@ class SystemStatusHub:
         entry = self._entries.get((workspace_id, host_id))
         return entry.name if entry is not None else host_id
 
-    def host_load(
+    def peek_host_load(
         self,
         workspace_id: int,
         host_id: str,
@@ -1177,11 +1177,49 @@ class SystemStatusHub:
         now: float | None = None,
         include_decision: bool = False,
     ) -> dict[str, Any]:
+        """Read current host load without mutating expiry state or emitting transitions."""
+        return self.host_load(
+            workspace_id,
+            host_id,
+            now=now,
+            include_decision=include_decision,
+            mutate=False,
+        )
+
+    def host_load(
+        self,
+        workspace_id: int,
+        host_id: str,
+        *,
+        now: float | None = None,
+        include_decision: bool = False,
+        mutate: bool = True,
+    ) -> dict[str, Any]:
         """Current host-reported load; stale or disconnected telemetry fails open."""
-        entry = self._entries.get((workspace_id, host_id))
         effective_now = time.time() if now is None else now
-        if entry is not None:
+        entry = self._entries.get((workspace_id, host_id))
+        if entry is not None and mutate:
             self._expire_load(entry, effective_now)
+            level: Level = entry.level
+            reason = entry.reason
+            level_since = entry.level_since
+        elif entry is not None:
+            if self._is_load_expired(entry, effective_now):
+                level = "unknown"
+                reason = None
+                level_since = (
+                    entry.level_since
+                    if entry.level == "unknown"
+                    else datetime.fromtimestamp(effective_now, UTC).isoformat()
+                )
+            else:
+                level = entry.level
+                reason = entry.reason
+                level_since = entry.level_since
+        else:
+            level = "unknown"
+            reason = None
+            level_since = None
         snapshot = entry.last_snapshot or {} if entry is not None else {}
         machine = snapshot.get("machine", {})
         report = snapshot.get("load_level") or {}
@@ -1242,9 +1280,9 @@ class SystemStatusHub:
             "cpu_count": machine.get("cpu_count"),
             "cpu_pct": cpu_pct,
             "level_basis": basis,
-            "level": entry.level if entry is not None else "unknown",
-            "reason": entry.reason if entry is not None else None,
-            "level_since": entry.level_since if entry is not None else None,
+            "level": level,
+            "reason": reason,
+            "level_since": level_since,
             "lines": {"heavy": lines.heavy, "new_session": lines.new_session},
             "lines_source": source,
             "cpu_lines": {"heavy": cpu_lines.heavy, "new_session": cpu_lines.new_session},
@@ -1271,14 +1309,18 @@ class SystemStatusHub:
         changes, self._level_changes = self._level_changes, []
         return changes
 
-    def _expire_load(self, entry: _HostEntry, now: float) -> None:
-        if (
+    @staticmethod
+    def _is_load_expired(entry: _HostEntry, now: float) -> bool:
+        return (
             entry.state != _STATE_ONLINE
             or entry.last_received_at is None
             or not 0 <= now - entry.last_received_at <= MAX_READING_AGE_S
             or entry.last_sampled_at is None
             or not 0 <= now - entry.last_sampled_at <= MAX_READING_AGE_S
-        ):
+        )
+
+    def _expire_load(self, entry: _HostEntry, now: float) -> None:
+        if self._is_load_expired(entry, now):
             self._set_level(entry, "unknown", None, None, now)
 
     def _set_level(

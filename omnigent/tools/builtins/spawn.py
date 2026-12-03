@@ -1300,6 +1300,14 @@ class SysSessionCreateTool(Tool):
                             ),
                         },
                         **choice_arguments(),
+                        "require_work_type": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "Require exact work_type admission on child dispatch; "
+                                "refuses instead of falling back to defaults."
+                            ),
+                        },
                         "config_path": {
                             "type": "string",
                             "description": (

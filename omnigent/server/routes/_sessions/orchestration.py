@@ -17628,6 +17628,192 @@ def _creator_permission_launch_options(
     )
 
 
+@dataclass(frozen=True)
+class _CreateProjectContext:
+    body: SessionCreateInput
+    request_fields_set: frozenset[str]
+    parent_conv: Conversation | None
+    parent_project: Project | None
+    parent_host_id: str | None
+    source_project: Project | None
+    explicit_project: Project | None
+    explicit_project_checked: bool
+    effective_project: Project | None
+
+
+async def _resolve_create_project_context(
+    *,
+    conversation_store: ConversationStore,
+    body: SessionCreateInput,
+    request: Request,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
+    project_store: ProjectStore | None,
+    created_by_project_id: str | None,
+    request_fields_set: frozenset[str] | None = None,
+    require_missing_parent_access: bool = True,
+) -> _CreateProjectContext:
+    resolved_fields = (
+        request_fields_set if request_fields_set is not None else frozenset(body.model_fields_set)
+    )
+    admission_enabled = getattr(request.app.state, "startup_admission", None) is not None
+    parent_conv: Conversation | None = None
+    parent_project: Project | None = None
+    parent_host_id: str | None = None
+    if body.parent_session_id is not None:
+        parent_conv = await asyncio.to_thread(
+            conversation_store.get_conversation, body.parent_session_id
+        )
+        if admission_enabled and (parent_conv is not None or require_missing_parent_access):
+            await _require_access(
+                user_id,
+                body.parent_session_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+            )
+        if parent_conv is not None:
+            parent_host_id = (
+                effective_host_id(conversation_store, parent_conv)
+                if admission_enabled
+                else parent_conv.host_id
+            )
+            if (admission_enabled and parent_host_id is not None) or (
+                parent_host_id is None and parent_conv.runner_id is not None
+            ):
+                inherited_fields: dict[str, Any] = {}
+                if body.host_id is None and parent_host_id is not None:
+                    inherited_fields["host_id"] = parent_host_id
+                if (
+                    "workspace" not in resolved_fields
+                    and body.workspace is None
+                    and body.host_id in (None, parent_host_id)
+                ):
+                    inherited_fields["workspace"] = parent_conv.workspace
+                if inherited_fields:
+                    body = body.model_copy(update=inherited_fields)
+            if (
+                "project_id" not in resolved_fields
+                and parent_conv.project_id is not None
+                and project_store is not None
+            ):
+                parent_project = await asyncio.to_thread(
+                    project_store.get, parent_conv.project_id, user_id=user_id
+                )
+            if (
+                "project_id" not in resolved_fields
+                and "workspace" in resolved_fields
+                and project_store is not None
+            ):
+                host_registry = getattr(request.app.state, "host_registry", None)
+                host_store = getattr(request.app.state, "host_store", None)
+                owning_host_id = body.host_id or parent_host_id
+                if (
+                    host_registry is not None
+                    and host_store is not None
+                    and owning_host_id is not None
+                    and body.workspace
+                ):
+                    try:
+                        await _authorize_host_for_workspace(
+                            user_id=user_id,
+                            host_id=owning_host_id,
+                            host_store=host_store,
+                            host_registry=host_registry,
+                        )
+                    except Exception:  # noqa: BLE001 - optional lookup never fails a create
+                        pass
+                    else:
+                        try:
+                            if admission_enabled:
+                                from omnigent.server.routes._session_create_validation import (
+                                    _require_absolute_host_workspace,
+                                )
+
+                                canonical_owning_workspace = _require_absolute_host_workspace(
+                                    body.workspace
+                                )
+                            else:
+                                canonical_owning_workspace = await validate_workspace(
+                                    host_registry=host_registry,
+                                    host_id=owning_host_id,
+                                    workspace=body.workspace,
+                                    spec_cwd=None,
+                                    host_name_for_errors=None,
+                                )
+                            owning = await project_owning_workspace(
+                                project_store=project_store,
+                                binding_store=getattr(
+                                    request.app.state, "project_host_binding_store", None
+                                ),
+                                user_id=user_id,
+                                host_id=owning_host_id,
+                                workspace=canonical_owning_workspace,
+                            )
+                            if owning is not None:
+                                parent_project = owning
+                        except Exception:  # noqa: BLE001 - optional lookup never fails a create
+                            _logger.warning(
+                                "Project lookup for child workspace %r failed; keeping the "
+                                "parent's project",
+                                body.workspace,
+                                exc_info=True,
+                            )
+
+    source_project: Project | None = None
+    if (
+        created_by_project_id is not None
+        and "project_id" not in resolved_fields
+        and project_store is not None
+    ):
+        source_project = await asyncio.to_thread(
+            project_store.get, created_by_project_id, user_id=user_id
+        )
+
+    explicit_project: Project | None = None
+    explicit_project_checked = False
+    if (
+        "project_id" in resolved_fields
+        and body.project_id is not None
+        and project_store is not None
+    ):
+        explicit_project = await asyncio.to_thread(
+            project_store.get, body.project_id, user_id=user_id
+        )
+        explicit_project_checked = True
+
+    if "project_id" in resolved_fields:
+        effective_project = (
+            explicit_project
+            if explicit_project is not None and explicit_project.archived_at is None
+            else None
+        )
+    elif body.parent_session_id is not None:
+        effective_project = (
+            parent_project
+            if parent_project is not None and parent_project.archived_at is None
+            else None
+        )
+    else:
+        effective_project = (
+            source_project
+            if source_project is not None and source_project.archived_at is None
+            else None
+        )
+
+    return _CreateProjectContext(
+        body=body,
+        request_fields_set=resolved_fields,
+        parent_conv=parent_conv,
+        parent_project=parent_project,
+        parent_host_id=parent_host_id,
+        source_project=source_project,
+        explicit_project=explicit_project,
+        explicit_project_checked=explicit_project_checked,
+        effective_project=effective_project,
+    )
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -17643,23 +17829,93 @@ async def _create_session_from_existing_agent(
     )
 
     if request.headers.get(CHOICE_PROTOCOL_HEADER) != "1":
+        if getattr(body, "require_work_type", False):
+            if body.parent_session_id is None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "work_type_unsupported",
+                        "reason": "require_work_type applies only to child dispatch",
+                    },
+                )
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_choice_unavailable",
+                    "reason": "require_work_type requires active Session Choice admission",
+                    "message": "Strict work-type selection requires Session Choice admission.",
+                },
+            )
         return await _create_session_from_existing_agent_impl(
             conversation_store, agent_store, runner_router, body, request, **kwargs
         )
-    caller_id = body.parent_session_id or kwargs.get("created_by_session_id")
-    caller = (
-        await asyncio.to_thread(conversation_store.get_conversation, caller_id)
-        if caller_id
-        else None
+    if not getattr(body, "require_work_type", False):
+        caller_id = body.parent_session_id or kwargs.get("created_by_session_id")
+        caller = (
+            await asyncio.to_thread(conversation_store.get_conversation, caller_id)
+            if caller_id
+            else None
+        )
+        async with admit_create(request.app, body, caller, kwargs.get("user_id")) as selection:
+            return await _create_session_from_existing_agent_impl(
+                conversation_store,
+                agent_store,
+                runner_router,
+                selection.body if selection else body,
+                request,
+                choice_admission=selection if isinstance(selection, CreateChoice) else None,
+                **kwargs,
+            )
+
+    user_id = kwargs.get("user_id")
+    permission_store = kwargs.get("permission_store")
+    project_store = kwargs.get("project_store") or getattr(
+        request.app.state, "project_store", None
     )
-    async with admit_create(request.app, body, caller, kwargs.get("user_id")) as selection:
+    created_by_project_id = kwargs.get("created_by_project_id")
+    project_ctx = await _resolve_create_project_context(
+        conversation_store=conversation_store,
+        body=body,
+        request=request,
+        user_id=user_id,
+        permission_store=permission_store,
+        project_store=project_store,
+        created_by_project_id=created_by_project_id,
+        require_missing_parent_access=False,
+    )
+    if (
+        "project_id" in project_ctx.request_fields_set
+        and body.project_id is not None
+        and body.workflow_id is None
+    ):
+        if project_store is None or project_ctx.explicit_project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if project_ctx.explicit_project.archived_at is not None:
+            from omnigent.errors import ProjectArchivedError
+
+            raise ProjectArchivedError(
+                project_ctx.explicit_project.id, project_ctx.explicit_project.name
+            )
+    caller: Conversation | None = project_ctx.parent_conv
+    if caller is None and body.parent_session_id is None and kwargs.get("created_by_session_id"):
+        caller = await asyncio.to_thread(
+            conversation_store.get_conversation, kwargs["created_by_session_id"]
+        )
+    async with admit_create(
+        request.app,
+        project_ctx.body,
+        caller,
+        user_id,
+        project=project_ctx.effective_project,
+    ) as selection:
         return await _create_session_from_existing_agent_impl(
             conversation_store,
             agent_store,
             runner_router,
-            selection.body if selection else body,
+            selection.body if selection else project_ctx.body,
             request,
             choice_admission=selection if isinstance(selection, CreateChoice) else None,
+            pre_resolved_context=project_ctx,
             **kwargs,
         )
 
@@ -17716,6 +17972,7 @@ async def _create_session_from_existing_agent_impl(
     created_by_scheduled_task_id: str | None = None,
     created_by: Conversation | None = None,
     launched_by_scheduled_task_id: str | None = None,
+    pre_resolved_context: _CreateProjectContext | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -17763,6 +18020,9 @@ async def _create_session_from_existing_agent_impl(
         fails authorization.
     """
     from omnigent.server.routes._session_create_validation import (
+        _UNSET as _VALIDATION_UNSET,
+    )
+    from omnigent.server.routes._session_create_validation import (
         resolve_project_session_create,
         server_sandbox_providers,
         session_creation_source_tier,
@@ -17780,133 +18040,59 @@ async def _create_session_from_existing_agent_impl(
             permission_store=getattr(request.app.state, "permission_store", None),
         )
 
-    request_fields_set = body.model_fields_set
+    if pre_resolved_context is not None:
+        project_ctx = pre_resolved_context
+    else:
+        project_ctx = await _resolve_create_project_context(
+            conversation_store=conversation_store,
+            body=body,
+            request=request,
+            user_id=user_id,
+            permission_store=permission_store,
+            project_store=project_store,
+            created_by_project_id=created_by_project_id,
+        )
+        body = project_ctx.body
+    request_fields_set = project_ctx.request_fields_set
     explicit_project_label = "omni_project" in (body.labels or {})
     admission_enabled = getattr(request.app.state, "startup_admission", None) is not None
-    # The owner-checked project / host lookup feeds a child's calling defaults,
-    # so it runs before the resolver; a child naming a workspace takes the
-    # project owning that directory instead. The parent row is reused below.
-    parent_conv: Conversation | None = None
-    parent_project: Project | None = None
-    parent_host_id: str | None = None
-    if body.parent_session_id is not None:
-        if admission_enabled:
-            await _require_access(
-                user_id,
-                body.parent_session_id,
-                LEVEL_READ,
-                permission_store,
-                conversation_store,
-            )
-        parent_conv = conversation_store.get_conversation(body.parent_session_id)
-        if parent_conv is not None:
-            parent_host_id = (
-                effective_host_id(conversation_store, parent_conv)
-                if admission_enabled
-                else parent_conv.host_id
-            )
-            if (admission_enabled and parent_host_id is not None) or (
-                parent_host_id is None and parent_conv.runner_id is not None
-            ):
-                inherited_fields: dict[str, Any] = {}
-                if body.host_id is None and parent_host_id is not None:
-                    inherited_fields["host_id"] = parent_host_id
-                if (
-                    "workspace" not in request_fields_set
-                    and body.workspace is None
-                    and body.host_id in (None, parent_host_id)
-                ):
-                    inherited_fields["workspace"] = parent_conv.workspace
-                if inherited_fields:
-                    body = body.model_copy(update=inherited_fields)
-            if (
-                "project_id" not in request_fields_set
-                and parent_conv.project_id is not None
-                and project_store is not None
-            ):
-                parent_project = await asyncio.to_thread(
-                    project_store.get, parent_conv.project_id, user_id=user_id
-                )
-            if (
-                "project_id" not in request_fields_set
-                and "workspace" in request_fields_set
-                and project_store is not None
-            ):
-                host_registry = getattr(request.app.state, "host_registry", None)
-                host_store = getattr(request.app.state, "host_store", None)
-                owning_host_id = body.host_id or parent_host_id
-                if (
-                    host_registry is not None
-                    and host_store is not None
-                    and owning_host_id is not None
-                    and body.workspace
-                ):
-                    # Ownership before the stat round-trip: a non-owner falls
-                    # through silently to the parent's project and the normal
-                    # validation below still rejects an explicit foreign host.
-                    try:
-                        await _authorize_host_for_workspace(
-                            user_id=user_id,
-                            host_id=owning_host_id,
-                            host_store=host_store,
-                            host_registry=host_registry,
-                        )
-                    except Exception:  # noqa: BLE001 - optional lookup never fails a create
-                        pass
-                    else:
-                        try:
-                            if admission_enabled:
-                                from omnigent.server.routes._session_create_validation import (
-                                    _require_absolute_host_workspace,
-                                )
-
-                                canonical_owning_workspace = _require_absolute_host_workspace(
-                                    body.workspace
-                                )
-                            else:
-                                canonical_owning_workspace = await validate_workspace(
-                                    host_registry=host_registry,
-                                    host_id=owning_host_id,
-                                    workspace=body.workspace,
-                                    spec_cwd=None,
-                                    host_name_for_errors=None,
-                                )
-                            owning = await project_owning_workspace(
-                                project_store=project_store,
-                                binding_store=getattr(
-                                    request.app.state, "project_host_binding_store", None
-                                ),
-                                user_id=user_id,
-                                host_id=owning_host_id,
-                                workspace=canonical_owning_workspace,
-                            )
-                            if owning is not None:
-                                parent_project = owning
-                        except Exception:  # noqa: BLE001 - optional lookup never fails a create
-                            _logger.warning(
-                                "Project lookup for child workspace %r failed; keeping the "
-                                "parent's project",
-                                body.workspace,
-                                exc_info=True,
-                            )
-    source_project: Project | None = None
-    if (
-        created_by_project_id is not None
-        and "project_id" not in request_fields_set
-        and project_store is not None
-    ):
-        source_project = await asyncio.to_thread(
-            project_store.get, created_by_project_id, user_id=user_id
+    parent_conv = project_ctx.parent_conv
+    parent_project = project_ctx.parent_project
+    parent_host_id = project_ctx.parent_host_id
+    if body.parent_session_id is not None and admission_enabled and parent_conv is None:
+        await _require_access(
+            user_id,
+            body.parent_session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
         )
+    source_project = project_ctx.source_project
     independent_j1_default = (
         created_by_session_id is not None
         and body.parent_session_id is None
         and body.sub_agent_name is None
-        and "agent_id" not in request_fields_set
+        and "agent_id" not in body.model_fields_set
     )
     # Validate client-supplied model_resolution labels before project/model
     # resolution writes server-owned notes; general reserved labels run after strip.
     _reject_model_resolution_label_seed(body.labels)
+    effective_choice_source: Literal["session_choice", "project_default", "explicit_agent"] | None
+    if body.sub_agent_name is not None:
+        effective_choice_source = None
+    elif choice_admission is not None:
+        admitted_source = getattr(choice_admission, "choice_source", None)
+        if admitted_source in {"session_choice", "explicit_agent"}:
+            effective_choice_source = admitted_source
+        else:
+            named_explicit = getattr(body, "agent_id", None) is not None and (
+                getattr(body, "user_named", False) or bool(getattr(body, "choice_reason", None))
+            )
+            effective_choice_source = "explicit_agent" if named_explicit else "session_choice"
+    elif "agent_id" in body.model_fields_set and getattr(body, "agent_id", None) is not None:
+        effective_choice_source = "explicit_agent"
+    else:
+        effective_choice_source = "project_default"
     calling_warnings: list[str] = []
     project_resolution = await resolve_project_session_create(
         body=body,
@@ -17942,6 +18128,11 @@ async def _create_session_from_existing_agent_impl(
                 or choice_admission.choice.link is None
                 or choice_admission.choice.link.model is None
             )
+        ),
+        pre_resolved_project=(
+            project_ctx.explicit_project
+            if project_ctx.explicit_project_checked
+            else _VALIDATION_UNSET
         ),
     )
     body = project_resolution.body
@@ -19888,6 +20079,8 @@ async def _create_session_from_existing_agent_impl(
     response.notes = notes_from_labels(conv.labels)
     if resolved_permission_tier_source is not None:
         response.permission_tier_source = resolved_permission_tier_source
+    if effective_choice_source is not None:
+        response.choice_source = effective_choice_source
     if choice_admission is not None and choice_admission.committed_drain:
         assert response.session_choice is not None
         response.session_choice["reason"] = choice_admission.choice.reason

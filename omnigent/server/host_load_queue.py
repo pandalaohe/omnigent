@@ -96,23 +96,30 @@ async def decide_hold(
     return None
 
 
-def create_presentation(request: Any, response: Any, host_id: str | None) -> None:
-    if request.headers.get("x-omnigent-create-origin", "").strip().lower() != "agent":
-        return
-    hub = getattr(request.app.state, "system_status", None)
-    load: dict[str, Any] = (
-        hub.host_load(current_workspace_id(), host_id or "")
-        if hub is not None
-        else {
+def host_load_summary(hub: Any, host_id: str | None, *, read_only: bool = False) -> dict[str, Any]:
+    """Build the API ``host_load`` summary dictionary for *host_id*."""
+    if hub is None:
+        load: dict[str, Any] = {
             "level": "unknown",
             "load_per_core": None,
             "lines": {"heavy": FACTORY_LINES.heavy, "new_session": FACTORY_LINES.new_session},
         }
-    )
-    response.host_load = {
+    elif read_only and hasattr(hub, "peek_host_load"):
+        load = hub.peek_host_load(current_workspace_id(), host_id or "")
+    else:
+        load = hub.host_load(current_workspace_id(), host_id or "")
+    return {
         "host_id": host_id,
         **{key: load[key] for key in ("load_per_core", "level", "lines")},
     }
+
+
+def create_presentation(request: Any, response: Any, host_id: str | None) -> None:
+    if request.headers.get("x-omnigent-create-origin", "").strip().lower() != "agent":
+        return
+    hub = getattr(request.app.state, "system_status", None)
+    load = host_load_summary(hub, host_id)
+    response.host_load = load
     if response.labels.get(LABEL):
         response.startup = {
             "status": "queued",

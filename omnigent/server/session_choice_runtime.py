@@ -32,6 +32,7 @@ from omnigent.server.session_choice import (
     SLOT_LABEL,
     Choice,
     ChoiceRequest,
+    ChoiceState,
     DrainLock,
     Link,
     PermissionTierSource,
@@ -53,6 +54,7 @@ from omnigent.server.session_choice import (
     needs_route_model,
     ordered_links,
     parse_session_choice,
+    peek_state_for,
     pool_limits,
     pool_of,
     pool_of_session,
@@ -901,14 +903,39 @@ async def observe_external_admission(
             )
 
 
-def external_route_inputs(app, owner, host, now):
+def _pool_readings(
+    service: Any, context: QuotaContext, *, now: float, read_only: bool
+) -> dict[str, Any]:
+    """Read pool tiles, disabling evidence persistence when ``read_only`` is supported."""
+    if not read_only:
+        return service.pool_readings(context, now=now)
+    import inspect
+
+    fn = service.pool_readings
+    try:
+        params = inspect.signature(fn).parameters
+        accepts = "record_evidence" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        return fn(context, now=now, record_evidence=False)
+    return fn(context, now=now)
+
+
+def external_route_inputs(app, owner, host, now, *, read_only: bool = False):
     service = getattr(app.state, "agent_quota_service", None)
     prefs = getattr(app.state, "user_preferences_store", None)
     readings = _read(
         app,
         owner,
         "external route quota",
-        lambda: service.pool_readings(QuotaContext(owner, host), now=now) if service else {},
+        lambda: (
+            _pool_readings(service, QuotaContext(owner, host), now=now, read_only=read_only)
+            if service
+            else {}
+        ),
         None,
     )
     floors = _read(
@@ -921,12 +948,24 @@ def external_route_inputs(app, owner, host, now):
     return readings, floors
 
 
-def external_link_exclusions(app, settings, request, now):
-    state = state_for(app).external_admission
-    state.prune(now)
+_UNSET = object()
+
+
+def external_link_exclusions(app, settings, request, now, *, prune: bool = True):
+    choice_state = state_for(app) if prune else peek_state_for(app)
+    if choice_state is None:
+        return {}
+    state = choice_state.external_admission
+    if prune:
+        state.prune(now)
     readings, floors = (
-        external_route_inputs(app, request.owner, request.host, now)
-        if any(scope[:2] == (request.owner, request.host) for scope in state.exclusions)
+        external_route_inputs(
+            app, request.owner, request.host, now, read_only=bool(request.preview or not prune)
+        )
+        if any(
+            scope[:2] == (request.owner, request.host) and item.until > now
+            for scope, item in state.exclusions.items()
+        )
         else (None, None)
     )
     saved = (
@@ -940,7 +979,9 @@ def external_link_exclusions(app, settings, request, now):
         if request.preview
         else None
     )
-    return state.active(settings, request, readings, floors, now, saved_settings=saved)
+    return state.active(
+        settings, request, readings, floors, now, saved_settings=saved, prune=prune
+    )
 
 
 def _read(app: Any, owner: str, name: str, operation: Any, default: Any):
@@ -983,6 +1024,8 @@ async def context_request(
     load_controls: bool = False,
     managed: bool = False,
     sandbox_provider: str | None = None,
+    refresh_catalogs: bool = True,
+    prune_exclusions: bool = True,
     **options: Any,
 ) -> ChoiceRequest:
     """Verify missing candidate models against the host when its cache is stale."""
@@ -994,6 +1037,7 @@ async def context_request(
 
     options["project_config"] = project_config
     options["load_controls"] = load_controls
+    options["prune_exclusions"] = prune_exclusions
     if settings.schema_version == 2:
         options["master"] = await load_master(owner, app.state.user_preferences_store)
 
@@ -1067,6 +1111,8 @@ async def context_request(
         request = await asyncio.to_thread(
             _context_request, app, owner, host, settings, caller, **options
         )
+    if not refresh_catalogs:
+        return request
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
     registry = getattr(app.state, "host_registry", None)
     connection = registry.get(host) if registry is not None else None
@@ -1159,6 +1205,7 @@ def _context_request(
     additional_agents: tuple[str, ...] = (),
     catalog_harness_override: str | None = None,
     catalog_override_agent: str | None = None,
+    prune_exclusions: bool = True,
 ) -> ChoiceRequest:
     from omnigent.harness_availability import harness_launch_availability
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl, _resolve_llm_model
@@ -1346,7 +1393,10 @@ def _context_request(
         managed_models=managed_models,
     )
     return replace(
-        request, link_exclusions=external_link_exclusions(app, settings, request, time.time())
+        request,
+        link_exclusions=external_link_exclusions(
+            app, settings, request, time.time(), prune=prune_exclusions
+        ),
     )
 
 
@@ -1458,7 +1508,12 @@ def inputs(app: Any, settings: SessionChoice, request: ChoiceRequest, now: float
             app,
             request.owner,
             "quota",
-            lambda: service.pool_readings(QuotaContext(request.owner, request.host), now=now),
+            lambda: _pool_readings(
+                service,
+                QuotaContext(request.owner, request.host),
+                now=now,
+                read_only=bool(request.preview),
+            ),
             {},
         )
         if service
@@ -1479,7 +1534,8 @@ def inputs(app: Any, settings: SessionChoice, request: ChoiceRequest, now: float
         if prefs
         else {}
     )
-    readings = state_for(app).quota_readings(request.owner, readings, now, request.provider_groups)
+    choice_state = (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
+    readings = choice_state.quota_readings(request.owner, readings, now, request.provider_groups)
     floors = canonical_pool_values(floors, request.provider_groups)
     return readings, running, floors
 
@@ -1534,6 +1590,7 @@ class CreateChoice:
     committed_drain: bool = False
     permission_tier_source: PermissionTierSource = "host_default"
     inherit_project_effort: bool = False
+    choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
 
     async def project_effort(
         self, app: Any, project_config: dict, host: str, harness: str | None, model: str | None
@@ -1886,6 +1943,8 @@ async def admit_create(
     body: Any,
     caller: Conversation | None,
     user_id: str | None,
+    *,
+    project: Any = _UNSET,
 ) -> AsyncIterator[CreateChoice | _AdmitBodyOverride | None]:
     from omnigent.calling_defaults import default_agent_for_host_or_legacy
     from omnigent.runner.routing import routing_host_id
@@ -1893,7 +1952,36 @@ async def admit_create(
     from omnigent.server.routes._auth_helpers import require_access
     from omnigent.server.session_collab import collab_owner_for
 
+    require_work_type = bool(getattr(body, "require_work_type", False))
+    if require_work_type and body.parent_session_id is None:
+        raise HTTPException(
+            409,
+            {
+                "code": "work_type_unsupported",
+                "reason": "require_work_type applies only to child dispatch",
+            },
+        )
     if caller is None or body.sub_agent_name is not None or body.harness_override == "auto":
+        if require_work_type:
+            if caller is None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_unavailable",
+                        "reason": "Caller session was not found for strict work-type selection",
+                        "message": "Strict work-type selection requires a live caller session.",
+                    },
+                )
+            raise HTTPException(
+                409,
+                {
+                    "code": "work_type_unsupported",
+                    "reason": (
+                        "require_work_type cannot be used with sub_agent_name or "
+                        "harness_override='auto'"
+                    ),
+                },
+            )
         yield None
         return
     permissions = app.state.permission_store
@@ -1903,15 +1991,36 @@ async def admit_create(
     owner = collab_owner_for(caller, conversations, permissions)
     host = body.host_id or routing_host_id(caller, conversations)
     if not host:
+        if require_work_type:
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_choice_unavailable",
+                    "reason": "Target host is unavailable for strict work_type selection",
+                },
+            )
         yield None
         return
-    project_id = body.project_id if "project_id" in body.model_fields_set else caller.project_id
-    projects = getattr(app.state, "project_store", None)
-    project = projects.get(project_id, user_id=user_id) if projects and project_id else None
+    if project is _UNSET:
+        project_id = (
+            body.project_id if "project_id" in body.model_fields_set else caller.project_id
+        )
+        projects = getattr(app.state, "project_store", None)
+        project = projects.get(project_id, user_id=user_id) if projects and project_id else None
     override = (
         (project.config.get("orchestration") or {}).get("session_choice") if project else None
     )
     if override == "off":
+        if require_work_type:
+            raise HTTPException(
+                409,
+                {
+                    "code": "session_choice_off",
+                    "reason": "Session choice is disabled for this project",
+                    "work_type": body.work_type,
+                    "eligible_work_types": [],
+                },
+            )
         yield None
         return
     pin = override.get("pin") if isinstance(override, dict) else None
@@ -1927,6 +2036,18 @@ async def admit_create(
         state = state_for(app)
         settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
         if not active_on(settings, host):
+            if require_work_type:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_unavailable",
+                        "reason": "Session choice is not active on target host",
+                        "work_type": body.work_type,
+                        "host_id": host,
+                        "eligible_work_types": [],
+                        "savedRevision": snapshot.revision,
+                    },
+                )
             yield None
             return
         if j1_applies:
@@ -1943,8 +2064,90 @@ async def admit_create(
             settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
         revision = snapshot.revision
         if not active_on(settings, host):
+            if require_work_type:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_unavailable",
+                        "reason": "Session choice is not active on target host",
+                        "work_type": body.work_type,
+                        "host_id": host,
+                        "eligible_work_types": [],
+                        "savedRevision": revision,
+                    },
+                )
             yield None
             return
+        eligible_work_types = [
+            wt.id for wt in settings.work_types if settings.hosts.get(host, {}).get(wt.id)
+        ]
+        all_work_types = [wt.id for wt in settings.work_types]
+        selected_work_type = body.work_type
+        if require_work_type:
+            if pin is not None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_pinned",
+                        "reason": f"Project pin {pin!r} conflicts with strict work_type selection",
+                        "pin": pin,
+                        "work_type": body.work_type,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            if body.agent_id is not None:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "named_choice_conflict",
+                        "reason": (
+                            "require_work_type cannot be combined with explicit agent selection"
+                        ),
+                        "work_type": body.work_type,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            if not isinstance(body.work_type, str) or not body.work_type.strip():
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "work_type_required",
+                        "reason": "work_type is required when require_work_type=true",
+                        "work_types": all_work_types,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            requested_profile = body.work_type.strip()
+            resolved_work, work_flags = resolve_work_type(settings, requested_profile)
+            if "unknown_work_type" in work_flags:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "unknown_work_type",
+                        "reason": f"Unknown work_type {body.work_type!r}",
+                        "requested_work_type": body.work_type,
+                        "work_types": all_work_types,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            if not settings.hosts.get(host, {}).get(resolved_work.id):
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "work_type_unavailable",
+                        "reason": f"work_type {resolved_work.id!r} is not configured on host",
+                        "work_type": resolved_work.id,
+                        "host_id": host,
+                        "work_types": all_work_types,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            selected_work_type = resolved_work.id
         now = time.time()
         from omnigent.server.permission_tiers import is_acp_permission_harness
 
@@ -1990,7 +2193,7 @@ async def admit_create(
         try:
             plan = state.select(
                 settings,
-                body.work_type,
+                selected_work_type,
                 request,
                 readings,
                 running,
@@ -2149,7 +2352,11 @@ async def admit_create(
                     {
                         **receipt,
                         "code": code,
-                        **({"reason": PAUSED_REASON} if failure.why == "paused" else {}),
+                        **(
+                            {"reason": PAUSED_REASON, "paused": True}
+                            if failure.why == "paused"
+                            else {}
+                        ),
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,
@@ -2177,8 +2384,18 @@ async def admit_create(
                 }
                 for item in choice.skipped
             ]
+            all_paused_ask = (
+                bool(choice.skipped) and all(item.why == "paused" for item in choice.skipped)
+            ) or choice.reason.startswith(PAUSED_REASON)
             raise HTTPException(
-                409, {"code": "session_choice_ask", **payload, "savedRevision": revision}
+                409,
+                {
+                    "code": "session_choice_ask",
+                    **payload,
+                    "savedRevision": revision,
+                    **({"eligible_work_types": eligible_work_types} if require_work_type else {}),
+                    **({"paused": True} if all_paused_ask else {}),
+                },
             )
         assert choice.link is not None
         link = choice.link
@@ -2277,6 +2494,7 @@ async def admit_create(
                 and link.effort is None
                 and "reasoning_effort" not in body.model_fields_set
             ),
+            choice_source="explicit_agent" if named else "session_choice",
         )
 
 

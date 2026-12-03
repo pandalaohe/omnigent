@@ -165,10 +165,14 @@ class ExternalAdmissionState:
         now: float,
         *,
         saved_settings: SessionChoice | None = None,
+        prune: bool = True,
     ) -> dict[str, float]:
-        self.prune(now)
+        if prune:
+            self.prune(now)
         result = {}
         for scope, item in tuple(self.exclusions.items()):
+            if item.until <= now:
+                continue
             owner, host, agent = scope
             if (owner, host) != (request.owner, request.host):
                 continue

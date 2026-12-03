@@ -58,6 +58,7 @@ _logger = logging.getLogger(__name__)
 #: Request fields the calling-defaults chain may fill; presence (even a
 #: JSON ``null``) always wins over a default.
 _CALLING_FIELDS = frozenset({"agent_id", "harness_override", "model_override", "reasoning_effort"})
+_UNSET = object()
 
 
 def session_acp_harness(
@@ -525,6 +526,7 @@ async def resolve_project_session_create(
     warnings: list[str] | None = None,
     launchable_sandbox_providers: Collection[str] = (),
     apply_model_map: bool = True,
+    pre_resolved_project: Project | Any | None = _UNSET,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -546,12 +548,15 @@ async def resolve_project_session_create(
     explicit_fields = fields_set & _CALLING_FIELDS
     project: Project | None = None
     if "project_id" in fields_set and project_id is not None:
-        if project_store is None:
-            raise OmnigentError(
-                "Project not found",
-                code=ErrorCode.NOT_FOUND,
-            )
-        project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+        if pre_resolved_project is not _UNSET:
+            project = pre_resolved_project
+        else:
+            if project_store is None:
+                raise OmnigentError(
+                    "Project not found",
+                    code=ErrorCode.NOT_FOUND,
+                )
+            project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if project.archived_at is not None:

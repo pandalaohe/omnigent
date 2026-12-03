@@ -67,8 +67,26 @@ class SysSessionChoiceReadTool(_ChoiceTool):
         "Read your session choice document and revision: work types, per-host tiers, "
         "preset fallback chains (including optional per-link permissionTier), "
         "explicit single-scope and multi-member Agent/Host/Model limit rules, legacy pool limits, "
-        "ability order, supported document capabilities, and active drain locks."
+        "ability order, supported document capabilities, and active drain locks. "
+        "Pass target_host, project, or profile for scoped target diagnostics."
     )
+    properties = {
+        "target_host": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional target host id or exact name to scope diagnostics.",
+        },
+        "project": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional project id or name for override and blocked-agent checks.",
+        },
+        "profile": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional work_type profile id or alias to inspect.",
+        },
+    }
 
 
 class SysSessionChoiceUpdateTool(_ChoiceTool):

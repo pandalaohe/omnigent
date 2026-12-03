@@ -2503,6 +2503,7 @@ class AgentQuotaService:
         now: float | None = None,
         include_marks: bool = True,
         display_source_rejections: bool = True,
+        record_evidence: bool = True,
     ) -> UsageOverview:
         now = time.time() if now is None else now
         tiers, quotas = self._quotas(QuotaContext(owner, None), now=now, all_hosts=True)
@@ -2581,13 +2582,15 @@ class AgentQuotaService:
         missing = AgentQuota("unknown", None, None, (), reason="no_report")
         if include_marks and self.usage_enabled and self.hours_store is not None:
             try:
-                projected = self.activity(owner, range_key="h24", now=now)
+                projected = self.activity(
+                    owner, range_key="h24", now=now, record_evidence=record_evidence
+                )
                 marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
                 for account in accounts:
                     account.mark = marks.get(account.id)
             except Exception:
                 _logger.warning("Could not read usage error marks", exc_info=True)
-        if self.event_store is not None:
+        if record_evidence and self.event_store is not None:
             self.event_store.record_quota_tiers(owner, accounts, tiers, now)
         if display_source_rejections:
             records = dict(account_records)
@@ -2668,10 +2671,13 @@ class AgentQuotaService:
         account: str | None = None,
         include_models: bool = False,
         now: float | None = None,
+        record_evidence: bool = True,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
         zone = ZoneInfo(tz)
-        overview = self.overview(owner, now=now, include_marks=False)
+        overview = self.overview(
+            owner, now=now, include_marks=False, record_evidence=record_evidence
+        )
         views = {item.id: item for item in overview.accounts}
         workspace = current_workspace_id()
         with self._lock:
@@ -3319,7 +3325,11 @@ class AgentQuotaService:
         }
 
     def pool_readings(
-        self, context: QuotaContext, *, now: float | None = None
+        self,
+        context: QuotaContext,
+        *,
+        now: float | None = None,
+        record_evidence: bool = True,
     ) -> dict[str, UsageAccountView]:
         """Read the same tiles as the board, including reset data for selection."""
         from omnigent.models.model_reference import canonical_pool
@@ -3330,7 +3340,10 @@ class AgentQuotaService:
         return {
             canonical_pool(tile.id, groups): tile
             for tile in self.overview(
-                context.owner_id, now=now, display_source_rejections=False
+                context.owner_id,
+                now=now,
+                display_source_rejections=False,
+                record_evidence=record_evidence,
             ).accounts
         }
 

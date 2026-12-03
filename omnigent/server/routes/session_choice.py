@@ -487,17 +487,47 @@ def create_session_choice_router(
         }
 
     @router.get("/me/session-choice")
-    async def read(request: Request) -> dict[str, Any]:
-        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        result = await asyncio.to_thread(preferences().session_choice, owner, include_runtime=True)
-        return {
-            **result,
-            "capabilities": {
-                "documentVersions": [1, 2],
-                "limitRules": True,
-                "effectiveLimits": True,
-            },
-        }
+    async def read(
+        request: Request,
+        target_host: str | None = None,
+        project: str | None = None,
+        profile: str | None = None,
+        caller_id: str | None = None,
+    ) -> dict[str, Any]:
+        for key, value in (
+            ("target_host", target_host),
+            ("project", project),
+            ("profile", profile),
+        ):
+            if value is not None and not value.strip():
+                raise HTTPException(422, f"{key} must be non-empty")
+        auth_user = require_user(request, auth_provider)
+        owner = auth_user or RESERVED_USER_LOCAL
+        if target_host is None and project is None and profile is None:
+            result = await asyncio.to_thread(
+                preferences().session_choice, owner, include_runtime=True
+            )
+            return {
+                **result,
+                "capabilities": {
+                    "documentVersions": [1, 2],
+                    "limitRules": True,
+                    "effectiveLimits": True,
+                },
+            }
+        from omnigent.server.session_choice_preview import scoped_choice_diagnostics
+
+        return await scoped_choice_diagnostics(
+            request.app,
+            owner,
+            preferences(),
+            user_id=auth_user,
+            target_host=target_host.strip() if target_host is not None else None,
+            project=project.strip() if project is not None else None,
+            profile=profile.strip() if profile is not None else None,
+            caller_id=caller_id.strip() if caller_id and caller_id.strip() else None,
+            enforce_host_owner=auth_provider is not None,
+        )
 
     @router.put("/me/session-choice", dependencies=[Depends(require_json_content_type)])
     async def update(request: Request) -> dict[str, Any]:

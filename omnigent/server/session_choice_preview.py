@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from omnigent.server.session_choice import (
     SLOT_LABEL,
+    ChoiceState,
     Link,
     RunningSnapshot,
     SessionChoice,
@@ -21,17 +22,28 @@ from omnigent.server.session_choice import (
     active_on,
     candidate_lines,
     evaluate_binding_caps,
+    floor_off_active,
     needs_route_model,
     ordered_links,
     parse_session_choice,
+    paused_summary,
+    peek_state_for,
     pool_limits,
     pool_of,
     resolve_binding_caps,
     resolve_work_type,
+    revalidate_drain_locks,
     rule_limits,
 )
-from omnigent.server.session_choice_runtime import context_request, inputs
+from omnigent.server.session_choice_runtime import (
+    authorize_agents,
+    context_request,
+    inputs,
+    limit_receipt,
+)
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
+
+_UNSET = object()
 
 
 def read_preview_settings(store, owner, *, draft=None):
@@ -431,4 +443,430 @@ async def candidate_preview(
             else None,
         },
         "admission": False,
+    }
+
+
+def _is_store_id(value: str) -> bool:
+    from omnigent.db.db_models import uuid_to_bytes
+
+    try:
+        uuid_to_bytes(value)
+    except ValueError:
+        return False
+    return True
+
+
+async def _resolve_scoped_project(
+    app: Any,
+    owner: str,
+    project_arg: str | None,
+    caller: Any,
+) -> Any:
+    """Resolve an owner-scoped project from *project_arg* or *caller.project_id*."""
+    project_store = getattr(app.state, "project_store", None)
+    if project_arg is not None:
+        if project_store is None:
+            raise HTTPException(404, "Project not found")
+        found = (
+            await asyncio.to_thread(project_store.get, project_arg, user_id=owner)
+            if _is_store_id(project_arg)
+            else None
+        )
+        if found is not None:
+            return found
+        projects = await asyncio.to_thread(project_store.list, user_id=owner, archived="include")
+        matches = [item for item in projects if item.name.casefold() == project_arg.casefold()]
+        if len(matches) > 1:
+            raise HTTPException(
+                409,
+                {
+                    "code": "project_ambiguous",
+                    "message": f"Project name {project_arg!r} matches several projects.",
+                    "candidates": [{"id": item.id, "name": item.name} for item in matches],
+                },
+            )
+        if not matches:
+            raise HTTPException(404, "Project not found")
+        return matches[0]
+    if caller is not None and caller.project_id and project_store is not None:
+        return await asyncio.to_thread(project_store.get, caller.project_id, user_id=owner)
+    return None
+
+
+async def _resolve_scoped_host(
+    app: Any,
+    owner: str,
+    target_host: str | None,
+    caller: Any,
+    project_obj: Any,
+    settings: SessionChoice,
+    *,
+    enforce_host_owner: bool,
+) -> tuple[str | None, Any]:
+    """Resolve target host row/id scoped to *owner*, or infer cleanly when omitted."""
+    from omnigent.runner.routing import routing_host_id
+
+    host_store = getattr(app.state, "host_store", None)
+    conv_store = getattr(app.state, "conversation_store", None)
+    if target_host is not None:
+        if host_store is None:
+            raise HTTPException(404, "Host not found")
+        row = (
+            await asyncio.to_thread(host_store.get_host, target_host)
+            if _is_store_id(target_host)
+            else None
+        )
+        if row is not None:
+            if enforce_host_owner and getattr(row, "user_id", None) != owner:
+                raise HTTPException(404, "Host not found")
+            return row.host_id, row
+        rows = await asyncio.to_thread(host_store.list_hosts, owner)
+        named = [item for item in rows if (item.name or "").casefold() == target_host.casefold()]
+        if len(named) > 1:
+            raise HTTPException(
+                409,
+                {
+                    "code": "host_ambiguous",
+                    "message": f"Host name {target_host!r} matches several hosts.",
+                },
+            )
+        if not named:
+            raise HTTPException(404, "Host not found")
+        return named[0].host_id, named[0]
+
+    inferred: str | None = (
+        routing_host_id(caller, conv_store) if caller is not None and conv_store else None
+    )
+    if inferred is None and project_obj is not None:
+        raw_host = (project_obj.config or {}).get("host_id")
+        if raw_host == "__sandbox__":
+            raise HTTPException(
+                400,
+                {
+                    "code": "sandbox_host_unsupported",
+                    "message": "Sandbox projects do not have a local host.",
+                },
+            )
+        if isinstance(raw_host, str) and raw_host:
+            inferred = raw_host
+    if inferred is None and host_store is not None:
+        owned_rows = await asyncio.to_thread(host_store.list_hosts, owner)
+        if len(owned_rows) == 1:
+            inferred = owned_rows[0].host_id
+        elif len(settings.hosts) == 1:
+            candidate = next(iter(settings.hosts))
+            row = (
+                await asyncio.to_thread(host_store.get_host, candidate)
+                if _is_store_id(candidate)
+                else None
+            )
+            if row is not None and (
+                not enforce_host_owner or getattr(row, "user_id", None) == owner
+            ):
+                return row.host_id, row
+    if inferred is None:
+        return None, None
+    if inferred == "__sandbox__":
+        raise HTTPException(
+            400,
+            {
+                "code": "sandbox_host_unsupported",
+                "message": "Sandbox projects do not have a local host.",
+            },
+        )
+    if not _is_store_id(inferred):
+        raise HTTPException(404, "Host not found")
+    host_row = (
+        await asyncio.to_thread(host_store.get_host, inferred) if host_store is not None else None
+    )
+    if host_store is not None and (
+        host_row is None
+        or getattr(host_row, "deleted_at", None) is not None
+        or (enforce_host_owner and getattr(host_row, "user_id", None) != owner)
+    ):
+        raise HTTPException(404, "Host not found")
+    return inferred, host_row
+
+
+async def scoped_choice_diagnostics(
+    app: Any,
+    owner: str,
+    store: Any,
+    *,
+    user_id: Any = _UNSET,
+    target_host: str | None = None,
+    project: str | None = None,
+    profile: str | None = None,
+    caller_id: str | None = None,
+    enforce_host_owner: bool = False,
+) -> dict[str, Any]:
+    """Return read-only admission diagnostics scoped to *target_host* / *project* / *profile*."""
+    from omnigent.calling_defaults import default_agent_for_host_or_legacy
+    from omnigent.server.auth import LEVEL_READ
+    from omnigent.server.routes._auth_helpers import require_access
+    from omnigent.server.session_collab import collab_owner_for
+    from omnigent.stores.host_store import host_is_live
+
+    auth_user = owner if user_id is _UNSET else user_id
+    settings, saved = await asyncio.to_thread(read_preview_settings, store, owner)
+    stored = await asyncio.to_thread(store.session_choice, owner, include_runtime=True)
+    conv_store = getattr(app.state, "conversation_store", None)
+    perm_store = getattr(app.state, "permission_store", None)
+
+    caller = None
+    if caller_id is not None:
+        if conv_store is None or not _is_store_id(caller_id):
+            raise HTTPException(404, "Session not found")
+        caller = await asyncio.to_thread(conv_store.get_conversation, caller_id)
+        if caller is None or (
+            await asyncio.to_thread(collab_owner_for, caller, conv_store, perm_store) != owner
+        ):
+            raise HTTPException(404, "Session not found")
+        if perm_store is not None:
+            await require_access(auth_user, caller.id, LEVEL_READ, perm_store, conv_store)
+
+    project_obj = await _resolve_scoped_project(app, auth_user, project, caller)
+    host_id, host_row = await _resolve_scoped_host(
+        app,
+        owner,
+        target_host,
+        caller,
+        project_obj,
+        settings,
+        enforce_host_owner=enforce_host_owner,
+    )
+    capabilities = {"documentVersions": [1, 2], "limitRules": True, "effectiveLimits": True}
+    profiles_base = [
+        {
+            "id": wt.id,
+            "label": wt.label,
+            "aliases": list(wt.aliases),
+            "ifFull": wt.if_full,
+            "configuredOnHost": bool(host_id and settings.hosts.get(host_id, {}).get(wt.id)),
+            "tierCount": len(settings.hosts.get(host_id, {}).get(wt.id, ())) if host_id else 0,
+        }
+        for wt in settings.work_types
+    ]
+    override = (
+        (project_obj.config.get("orchestration") or {}).get("session_choice")
+        if project_obj is not None
+        else None
+    )
+    pin = override.get("pin") if isinstance(override, dict) else None
+    project_override: Any = (
+        "off" if override == "off" else ({"pin": pin} if pin is not None else None)
+    )
+    if host_id is None:
+        return {
+            "mode": "scoped",
+            "revision": saved.revision,
+            "savedRevision": saved.revision,
+            "enabled": settings.enabled,
+            "policyActive": False,
+            "available": False,
+            "reason": "target_host_required",
+            "targetHost": None,
+            "project": (
+                {
+                    "id": project_obj.id,
+                    "name": project_obj.name,
+                    "override": project_override,
+                    "blockedAgents": [],
+                    "defaultAgent": None,
+                }
+                if project_obj is not None
+                else None
+            ),
+            "requestedProfile": profile,
+            "profileMatched": None if profile is None else False,
+            "profiles": profiles_base,
+            "eligibleProfiles": [],
+            "selection": None,
+            "resolvedRow": None,
+            "paused": [],
+            "pausedAgents": {},
+            "exclusions": {},
+            "cooldowns": {},
+            "floors": {},
+            "runtime": stored.get("runtime"),
+            "capabilities": capabilities,
+        }
+
+    choice_request = await context_request(
+        app,
+        owner,
+        host_id,
+        settings,
+        caller,
+        user_id=auth_user,
+        preview=True,
+        project_config=project_obj.config if project_obj is not None else None,
+        pin=pin,
+        block_host=host_id,
+        use_block_host=True,
+        independent=False,
+        refresh_catalogs=False,
+        prune_exclusions=False,
+    )
+    choice_request = await authorize_agents(app, choice_request)
+    now = time.time()
+    readings, running, floors = await asyncio.to_thread(inputs, app, settings, choice_request, now)
+    locks = revalidate_drain_locks(settings, saved.locks.values(), saved.revision, project=True)
+    paused_items, paused_agents = paused_summary(
+        settings, host_id, choice_request.products, choice_request.provider_groups
+    )
+    state = peek_state_for(app)
+    cooldowns = (
+        {
+            pool: until
+            for (user, pool), until in state.cooldowns.items()
+            if user == owner and until > now
+        }
+        if state is not None
+        else {}
+    )
+    floors_view = {
+        pool: {
+            **asdict(entry),
+            "active": floor_off_active(entry, readings.get(pool), now),
+        }
+        for pool, entry in floors.items()
+    }
+    exclusions = dict(choice_request.link_exclusions or {})
+    matched_wt = (
+        next((wt for wt in settings.work_types if profile == wt.id or profile in wt.aliases), None)
+        if profile is not None
+        else (resolve_work_type(settings, None)[0] if settings.work_types else None)
+    )
+    profile_matched = None if profile is None else matched_wt is not None
+    eligible_profiles = [item["id"] for item in profiles_base if item["configuredOnHost"]]
+
+    selection: dict[str, Any] | None = None
+    resolved_row: dict[str, Any] | None = None
+    available = False
+    reason = "session_choice_disabled"
+    if project_override == "off":
+        reason = "project_session_choice_off"
+    elif profile is not None and not profile_matched:
+        reason = "unknown_work_type"
+    elif not settings.enabled:
+        reason = "session_choice_disabled"
+    elif not active_on(settings, host_id):
+        reason = "host_unconfigured"
+    elif matched_wt is not None and not settings.hosts.get(host_id, {}).get(matched_wt.id):
+        reason = "profile_unconfigured_on_host"
+    elif pin is not None:
+        reason = "session_choice_pinned"
+    elif matched_wt is not None:
+        selector_state = state if state is not None else ChoiceState()
+        plan = selector_state.select(
+            settings,
+            matched_wt.id,
+            choice_request,
+            readings,
+            running,
+            floors,
+            now=now,
+            drain_locks=locks,
+            settings_revision=saved.revision,
+        )
+        choice = plan.choice
+        selection = dict(choice.payload())
+        if choice.link is not None:
+            selected_receipt = await asyncio.to_thread(
+                limit_receipt,
+                app,
+                settings,
+                saved.revision,
+                choice.link,
+                choice_request,
+                running,
+                now,
+            )
+            selection.update(selected_receipt)
+            resolved_row = {
+                "work_type": choice.work_type,
+                "tier": choice.tier,
+                "preset": choice.preset if choice.preset is not None else pin,
+                "agent": choice.link.agent_id,
+                "model": choice.link.model,
+                "effort": choice.link.effort,
+                "pool": choice.pool,
+                **(
+                    {"permissionTier": choice.link.permission_tier}
+                    if choice.link.permission_tier is not None
+                    else {}
+                ),
+                **selected_receipt,
+            }
+        selection["skipped"] = [
+            {
+                **item.payload(),
+                **await asyncio.to_thread(
+                    limit_receipt,
+                    app,
+                    settings,
+                    saved.revision,
+                    item.link,
+                    choice_request,
+                    running,
+                    now,
+                ),
+                "lines": [
+                    asdict(line)
+                    for _, line in candidate_lines(
+                        settings, item.link, choice_request, readings, floors, now
+                    )
+                ],
+            }
+            for item in choice.skipped
+        ]
+        available = choice.outcome == "pick"
+        reason = choice.reason
+
+    host_registry = getattr(app.state, "host_registry", None)
+    host_live = (
+        bool(host_registry.get(host_id))
+        if host_registry is not None
+        else (host_is_live(host_row) if host_row is not None else False)
+    )
+    project_view = (
+        {
+            "id": project_obj.id,
+            "name": project_obj.name,
+            "override": project_override,
+            "blockedAgents": sorted(choice_request.blocked),
+            "defaultAgent": default_agent_for_host_or_legacy(project_obj.config, host_id),
+        }
+        if project_obj is not None
+        else None
+    )
+    return {
+        "mode": "scoped",
+        "revision": saved.revision,
+        "savedRevision": saved.revision,
+        "enabled": settings.enabled,
+        "policyActive": active_on(settings, host_id),
+        "available": available,
+        "reason": reason,
+        "targetHost": {
+            "id": host_id,
+            "name": getattr(host_row, "name", None) or host_id,
+            "online": host_live,
+            "status": getattr(host_row, "status", None),
+        },
+        "project": project_view,
+        "requestedProfile": profile,
+        "profileMatched": profile_matched,
+        "profiles": profiles_base,
+        "eligibleProfiles": eligible_profiles,
+        "selection": selection,
+        "resolvedRow": resolved_row,
+        "paused": paused_items,
+        "pausedAgents": paused_agents,
+        "exclusions": exclusions,
+        "cooldowns": cooldowns,
+        "floors": floors_view,
+        "runtime": stored.get("runtime"),
+        "capabilities": capabilities,
     }

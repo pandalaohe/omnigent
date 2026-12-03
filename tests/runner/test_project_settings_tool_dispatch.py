@@ -259,3 +259,61 @@ async def test_session_create_surfaces_agent_blocked_409_without_ambiguous_warni
     assert parsed["error"] == "agent_blocked_for_project"
     assert parsed["message"] == blocked_msg
     assert "could not be confirmed" not in raw
+
+
+@pytest.mark.asyncio
+async def test_f2_session_choice_read_scoped_query_and_validation() -> None:
+    """Bare sys_session_choice_read omits query params; scoped filters forward cleanly."""
+    requests: list[tuple[str, dict[str, str]]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.append((str(request.url.path), dict(request.url.params)))
+        return httpx.Response(200, json={"mode": "scoped", "revision": "r2", "available": True})
+
+    schemas = {
+        schema["function"]["name"]: schema["function"]
+        for schema in ToolManager(AgentSpec(spec_version=1)).get_tool_schemas()
+    }
+    scoped_args = {"target_host": "host-one", "project": "Target", "profile": "review"}
+    validate(scoped_args, schemas["sys_session_choice_read"]["parameters"])
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(receive)
+    ) as client:
+        scoped_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_choice_read",
+                arguments=json.dumps(scoped_args),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        invalid_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_choice_read",
+                arguments=json.dumps({"target_host": "   "}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+        extra_out = json.loads(
+            await execute_tool(
+                tool_name="sys_session_choice_read",
+                arguments=json.dumps({"unknown_arg": "x"}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+    assert scoped_out["mode"] == "scoped"
+    assert len(requests) == 1
+    assert requests[0] == (
+        "/v1/me/session-choice",
+        {
+            "target_host": "host-one",
+            "project": "Target",
+            "profile": "review",
+            "caller_id": "conv_caller",
+        },
+    )
+    assert "error" in invalid_out
+    assert "error" in extra_out
