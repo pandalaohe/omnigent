@@ -177,7 +177,7 @@ class ResourceSampler:
         self._fresh_proc_cache: dict[tuple[int, float], _ProcSample] = {}
         self._native_supported: bool | None = None
         self._fallback_tree: tuple[float, dict[int, list[int]]] | None = None
-        self._swap_cache: tuple[float, tuple[int, int]] | None = None
+        self._swap_cache: tuple[float, tuple[int | None, int | None]] | None = None
         self._loadavg_started_at: float | None = None
         self._cpu_minute: int | None = None
         self._cpu_minute_sum = 0.0
@@ -428,9 +428,9 @@ class ResourceSampler:
             return cached[1]
         try:
             swap = psutil.swap_memory()
-            reading = (int(swap.used), int(swap.total))
+            reading: tuple[int | None, int | None] = (int(swap.used), int(swap.total))
         except Exception:  # noqa: BLE001
-            return None, None
+            reading = (None, None)
         self._swap_cache = (now, reading)
         return reading
 

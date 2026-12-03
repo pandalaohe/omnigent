@@ -87,20 +87,23 @@ try:
     # snapshot, so warm it here and measure the sampler itself.
     encode_host_frame(HostResourceSamplingFrame(interval_s=10, lease_s=40))
 
-    runner_sessions = {parent.pid: "conv_budget"}
-    native = measure(
-        lambda: ResourceSampler(data_dir=data_dir, daemon_pid=os.getpid()),
-        runner_sessions,
-    )
-
-    # Windows path: no native child list, one table snapshot per 60 s. Step
-    # the sampler's clock 10 s per sample so 60 samples exercise ~10 rescans.
+    # Advance the sampler's clock 10 s per sample on both paths so 60 samples
+    # exercise 10 simulated minutes (~10 swap/fallback refreshes).
     clock = _Clock()
 
     def advance_clock():
         clock.value += 10.0
 
     resource_sampler.time = clock
+    runner_sessions = {parent.pid: "conv_budget"}
+    native = measure(
+        lambda: ResourceSampler(data_dir=data_dir, daemon_pid=os.getpid()),
+        runner_sessions,
+        on_sample=advance_clock,
+    )
+
+    # Windows path: no native child list, one table snapshot per 60 s.
+    clock.value = 1000.0
     resource_sampler.child_pids = lambda pid: None
     fallback = measure(
         lambda: ResourceSampler(data_dir=data_dir, daemon_pid=os.getpid()),

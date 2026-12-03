@@ -9281,7 +9281,10 @@ def _materialize_harness_launcher_file(
             agent_dict["env_passthrough"] = list(acp_agent.env_passthrough)
         from omnigent.onboarding.acp_auth import DEFAULT_ACP_INIT_TIMEOUT_S
 
-        if acp_agent.init_timeout_s != DEFAULT_ACP_INIT_TIMEOUT_S:
+        if (
+            acp_agent.init_timeout_explicit
+            or acp_agent.init_timeout_s != DEFAULT_ACP_INIT_TIMEOUT_S
+        ):
             agent_dict["init_timeout_s"] = acp_agent.init_timeout_s
         if acp_agent.permission_concepts:
             agent_dict["permission_concepts"] = dict(acp_agent.permission_concepts)

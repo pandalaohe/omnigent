@@ -208,7 +208,10 @@ def test_pre_launch_timeout_clamps_above_max(
     assert "Pre-launch command timed out" in caplog.text
 
 
-@pytest.mark.parametrize("bad_timeout", [0, -5, True, "15", None, float("inf"), float("nan")])
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -5, True, "15", None, float("inf"), float("nan"), {"secret": "do-not-log"}],
+)
 def test_invalid_pre_launch_timeout_warns_and_falls_back(
     tmp_path: Path,
     workspace: Path,
@@ -227,4 +230,16 @@ def test_invalid_pre_launch_timeout_warns_and_falls_back(
         run_pre_launch_command(config, workspace)
 
     assert "Invalid host.pre_launch_timeout_s" in caplog.text
+    assert "do-not-log" not in caplog.text
     assert record.read_text() == f"cwd={workspace}\n"
+
+
+def test_pre_launch_timeout_max_leaves_launch_headroom() -> None:
+    from omnigent.onboarding.harness_install import READINESS_CLI_PROBE_TIMEOUT_S
+    from omnigent.server.routes._host_launch import _DEFAULT_LAUNCH_TIMEOUT_S
+
+    # Readiness check + max pre-launch hook must leave time for spawn and ack.
+    assert (
+        READINESS_CLI_PROBE_TIMEOUT_S + pre_launch_command.PRE_LAUNCH_TIMEOUT_MAX_S
+        <= _DEFAULT_LAUNCH_TIMEOUT_S - 5.0
+    )

@@ -177,6 +177,7 @@ def _source_catalog(harness: str, source: ModelSource) -> tuple[str, str, Any]:
                 if row.init_timeout_s is not None
                 else DEFAULT_ACP_INIT_TIMEOUT_S
             ),
+            init_timeout_explicit=row.init_timeout_s is not None,
             permission_concepts=row.permission_concepts,
         )
     if entry is None:

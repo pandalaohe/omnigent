@@ -119,12 +119,27 @@ describe("ProjectOrchestrationView", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("1–240 characters");
   });
 
-  it("caps standing-approval exceptions at 32 items", () => {
-    const thirtyTwo = Array.from({ length: 32 }, (_, index) => `exception-${index + 1}`);
-    renderWithQuery({ standing_approval: { exceptions: thirtyTwo } });
+  it("accepts the 32nd standing-approval exception and disables further additions", () => {
+    const spy = vi.fn();
+    const thirtyOne = Array.from({ length: 31 }, (_, index) => `exception-${index + 1}`);
+    renderWithQuery({ standing_approval: { exceptions: thirtyOne } }, spy);
 
     fireEvent.click(screen.getByTestId("project-orchestration-toggle"));
-    expect(screen.getByTestId("project-orchestration-exception-input")).toBeDisabled();
-    expect(screen.getByTestId("project-orchestration-exception-add")).toBeDisabled();
+    const input = screen.getByTestId("project-orchestration-exception-input");
+    const addButton = screen.getByTestId("project-orchestration-exception-add");
+
+    expect(input).not.toBeDisabled();
+    expect(addButton).not.toBeDisabled();
+
+    fireEvent.change(input, { target: { value: "exception-32" } });
+    fireEvent.click(addButton);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        standing_approval: { exceptions: [...thirtyOne, "exception-32"] },
+      }),
+    );
+
+    expect(input).toBeDisabled();
+    expect(addButton).toBeDisabled();
   });
 });

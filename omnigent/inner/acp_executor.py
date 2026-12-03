@@ -127,7 +127,10 @@ from omnigent.models.model_catalog_store import (
     read_catalog,
     write_catalog,
 )
-from omnigent.onboarding.acp_auth import classify_permission_options
+from omnigent.onboarding.acp_auth import (
+    DEFAULT_ACP_INIT_TIMEOUT_S,
+    classify_permission_options,
+)
 from omnigent.process_logging import current_process_log_path, display_log_path
 from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
@@ -404,7 +407,7 @@ def _accumulate_acp_usage(acc: dict[str, int], part: dict[str, Any] | None) -> N
 
 
 # Default deadline for each initial ACP handshake / session setup RPC.
-_INIT_TIMEOUT_SECONDS = 180.0
+_INIT_TIMEOUT_SECONDS = DEFAULT_ACP_INIT_TIMEOUT_S
 
 # Agent stderr kept for diagnostics: how many trailing lines to retain, how many
 # to quote in a turn error, and the per-line cap (a chatty CLI can emit one

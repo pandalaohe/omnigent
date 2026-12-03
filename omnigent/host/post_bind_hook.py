@@ -218,6 +218,21 @@ class _CommandConfigError(Exception):
     """A configured host command is present but not a usable argv list."""
 
 
+def _parse_command(host_section: object, key: str = "post_bind_command") -> list[str] | None:
+    """Validate ``host.<key>`` from an already-loaded ``host`` mapping."""
+    if not isinstance(host_section, dict) or key not in host_section:
+        return None
+    raw = host_section[key]
+    if not isinstance(raw, list) or not raw or not all(isinstance(item, str) for item in raw):
+        raise _CommandConfigError(f"host.{key} must be a non-empty list of strings")
+    executable = raw[0]
+    if not os.path.isabs(executable):
+        raise _CommandConfigError(f"host.{key} must start with an absolute path")
+    if executable.lower().endswith((".bat", ".cmd")):
+        raise _CommandConfigError(f"host.{key} must not be a .bat/.cmd file")
+    return list(raw)
+
+
 def _load_command(config_path: Path, key: str = "post_bind_command") -> list[str] | None:
     """Read ``host.<key>`` from the host's config file.
 
@@ -238,18 +253,7 @@ def _load_command(config_path: Path, key: str = "post_bind_command") -> list[str
         raise _CommandConfigError(f"could not read host.{key}: {exc}") from exc
     if not isinstance(cfg, dict):
         return None
-    host_section = cfg.get("host")
-    if not isinstance(host_section, dict) or key not in host_section:
-        return None
-    raw = host_section[key]
-    if not isinstance(raw, list) or not raw or not all(isinstance(item, str) for item in raw):
-        raise _CommandConfigError(f"host.{key} must be a non-empty list of strings")
-    executable = raw[0]
-    if not os.path.isabs(executable):
-        raise _CommandConfigError(f"host.{key} must start with an absolute path")
-    if executable.lower().endswith((".bat", ".cmd")):
-        raise _CommandConfigError(f"host.{key} must not be a .bat/.cmd file")
-    return list(raw)
+    return _parse_command(cfg.get("host"), key)
 
 
 def _host_env() -> dict[str, str]:

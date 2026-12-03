@@ -5,7 +5,8 @@ so no server-side value can choose what runs. It runs once per launch in the
 launch workspace, shell-free, and is best-effort: a malformed key, a failure
 or a timeout is logged and the launch goes ahead. Hosts whose pre-launch
 command needs more headroom may set ``host.pre_launch_timeout_s`` (default
-10 s, capped at 20 s to fit the server's 30 s UI launch wait).
+10 s, capped at 15 s so readiness check, pre-launch hook, and runner spawn
+stay inside the server's 30 s UI launch wait).
 """
 
 from __future__ import annotations
@@ -21,31 +22,22 @@ import yaml
 from omnigent.host.post_bind_hook import (
     _CommandConfigError,
     _host_env,
-    _load_command,
+    _parse_command,
     _read_tail,
 )
 
 _logger = logging.getLogger(__name__)
 
 # Default and maximum wall-clock cap on one run. Module constants so tests can
-# lower them. The server waits 30 s for a UI launch's result, and the harness
-# check before this may already take 10 s, so 20 s is the upper bound.
+# lower them. The server waits 30 s for a UI launch's result, the readiness
+# check before this may take up to 10 s, and runner spawn + ack follow, so
+# 15 s reserves 5 s for spawn and acknowledgement.
 PRE_LAUNCH_TIMEOUT_S: float = 10.0
-PRE_LAUNCH_TIMEOUT_MAX_S: float = 20.0
+PRE_LAUNCH_TIMEOUT_MAX_S: float = 15.0
 
 
-def _load_pre_launch_timeout(config_path: Path) -> float:
-    """Read optional ``host.pre_launch_timeout_s`` with clamping and fallback."""
-    if not config_path.exists():
-        return PRE_LAUNCH_TIMEOUT_S
-    try:
-        with open(config_path) as fh:
-            cfg = yaml.safe_load(fh)
-    except (OSError, yaml.YAMLError):
-        return PRE_LAUNCH_TIMEOUT_S
-    if not isinstance(cfg, dict):
-        return PRE_LAUNCH_TIMEOUT_S
-    host_section = cfg.get("host")
+def _parse_pre_launch_timeout(host_section: object) -> float:
+    """Parse optional ``host.pre_launch_timeout_s`` with clamping and fallback."""
     if not isinstance(host_section, dict) or "pre_launch_timeout_s" not in host_section:
         return PRE_LAUNCH_TIMEOUT_S
     raw = host_section["pre_launch_timeout_s"]
@@ -57,8 +49,8 @@ def _load_pre_launch_timeout(config_path: Path) -> float:
         value = math.nan
     if not math.isfinite(value) or value <= 0:
         _logger.warning(
-            "Invalid host.pre_launch_timeout_s %r; using %g s",
-            raw,
+            "Invalid host.pre_launch_timeout_s (%s); using %g s",
+            type(raw).__name__,
             PRE_LAUNCH_TIMEOUT_S,
         )
         return PRE_LAUNCH_TIMEOUT_S
@@ -73,6 +65,24 @@ def _load_pre_launch_timeout(config_path: Path) -> float:
     return value
 
 
+def _load_pre_launch_config(config_path: Path) -> tuple[list[str] | None, float]:
+    """Read ``host.pre_launch_command`` and ``pre_launch_timeout_s`` from one YAML snapshot."""
+    if not config_path.exists():
+        return None, PRE_LAUNCH_TIMEOUT_S
+    try:
+        with open(config_path) as fh:
+            cfg = yaml.safe_load(fh)
+    except (OSError, yaml.YAMLError) as exc:
+        raise _CommandConfigError(f"could not read host.pre_launch_command: {exc}") from exc
+    if not isinstance(cfg, dict):
+        return None, PRE_LAUNCH_TIMEOUT_S
+    host_section = cfg.get("host")
+    argv = _parse_command(host_section, "pre_launch_command")
+    if argv is None:
+        return None, PRE_LAUNCH_TIMEOUT_S
+    return argv, _parse_pre_launch_timeout(host_section)
+
+
 def run_pre_launch_command(config_path: Path, workspace: Path) -> None:
     """Run ``host.pre_launch_command`` in ``workspace`` when it is configured.
 
@@ -84,13 +94,12 @@ def run_pre_launch_command(config_path: Path, workspace: Path) -> None:
     :param workspace: The launch workspace, used as the command's cwd.
     """
     try:
-        argv = _load_command(config_path, "pre_launch_command")
+        argv, timeout_s = _load_pre_launch_config(config_path)
     except _CommandConfigError as exc:
         _logger.warning("Pre-launch command not run: %s", exc)
         return
     if argv is None:
         return
-    timeout_s = _load_pre_launch_timeout(config_path)
     # Output goes to a temp file, never a pipe: no reader can block on a
     # descendant that inherited the write end.
     with tempfile.TemporaryFile() as output:

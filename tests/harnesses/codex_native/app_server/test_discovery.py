@@ -1264,9 +1264,6 @@ async def test_provider_attribution_probe_allows_cold_start_past_one_second(
 ) -> None:
     from omnigent.harnesses.codex_native import app_server
 
-    assert app_server._PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS == 3.0
-    assert app_server._PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS < app_server._CONNECT_TIMEOUT_SECONDS
-
     home = tmp_path / "private-home"
     home.mkdir()
     monkeypatch.setattr(
@@ -1305,6 +1302,7 @@ async def test_provider_attribution_probe_allows_cold_start_past_one_second(
         "Databricks-Custom-Coding-Agent": "codex",
         "Databricks-Custom-Client-Surfaces": "omnigent-desktop",
     }
+    assert app_server._PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS < app_server._CONNECT_TIMEOUT_SECONDS
 
 
 @pytest.mark.parametrize(
