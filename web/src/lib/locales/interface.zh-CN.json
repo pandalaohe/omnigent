@@ -95,7 +95,7 @@
   "agentControlsModelWhenAskedFor": "请求模型名",
   "agentControlsModelSend": "实际发送",
   "agentControlsModelAddRule": "添加规则",
-  "agentControlsModelRequestedPlaceholder": "例如 claude-opus",
+  "agentControlsModelRequestedPlaceholder": "例如 my-model",
   "agentControlsModelTargetPlaceholder": "选择或输入模型",
   "agentControlsModelEmpty": "尚未配置模型映射。",
   "agentControlsModelCustomHint": "使用自定义模型：{{value}}",

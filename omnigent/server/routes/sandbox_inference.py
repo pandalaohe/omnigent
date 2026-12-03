@@ -122,6 +122,27 @@ def _managed_model_candidate(
     )
 
 
+async def inherited_inference_snapshot(
+    conversation_store: Any, parent_session_id: str | None
+) -> dict[str, Any] | None:
+    """The inference snapshot a child create inherits from its parent, if any.
+
+    Admission and create both need it: admission judges a mapped pick against
+    the destination the child will launch on, and create copies it. One
+    function keeps the two readings identical.
+
+    :param conversation_store: Store the parent row is read from.
+    :param parent_session_id: The create's parent session, or ``None``.
+    :returns: A deep copy of the parent's snapshot, or ``None``.
+    """
+    if not parent_session_id:
+        return None
+    parent = await asyncio.to_thread(conversation_store.get_conversation, parent_session_id)
+    if parent is None or parent.inference_snapshot is None:
+        return None
+    return copy.deepcopy(parent.inference_snapshot)
+
+
 async def prepare_create_inference(
     request: Request,
     body: Any,
@@ -133,8 +154,16 @@ async def prepare_create_inference(
     model_override: str | None = None,
     labels: dict[str, str] | None = None,
     warnings: list[str] | None = None,
+    admitted_model: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Capture the accepted configuration before a session or sandbox exists."""
+    """Capture the accepted configuration before a session or sandbox exists.
+
+    :param admitted_model: The model Session Choice already admitted, when the
+        create went through admission. It is honoured as-is: re-reading the
+        rules here could persist a different model than the receipt, pool and
+        limit accounting described, so the admitted value wins over a rule
+        edited in between.
+    """
     harness = actual_harness(spec, harness_override)
     if (
         harness == "auto"
@@ -147,11 +176,8 @@ async def prepare_create_inference(
         )
     snapshot = None
     if body.parent_session_id:
-        parent = await asyncio.to_thread(
-            conversation_store.get_conversation, body.parent_session_id
-        )
-        if parent is not None and parent.inference_snapshot is not None:
-            snapshot = copy.deepcopy(parent.inference_snapshot)
+        snapshot = await inherited_inference_snapshot(conversation_store, body.parent_session_id)
+        if snapshot is not None:
             snapshot["harness"] = harness
     if snapshot is None and body.host_type == "managed":
         snapshot = await inference_service(request).prepare(
@@ -342,6 +368,10 @@ async def prepare_create_inference(
             )
         return snapshot, selected_catalog_model(catalog, model_override)
 
+    if admitted_model is not None:
+        # Admission already resolved and recorded this pick; honour it and keep
+        # the provenance it carries rather than re-applying a changed rule.
+        return snapshot, selected_catalog_model(catalog, admitted_model)
     resolved_model = candidate
     if candidate and (prefs_store is not None or prior_note is not None):
         context = ResolutionContext(

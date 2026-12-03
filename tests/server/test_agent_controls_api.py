@@ -956,6 +956,80 @@ def test_agent_controls_patch_refuses_alias_chain_and_skips_in_snapshot(
         assert any("Ignored chained" in w for w in snapshot["warnings"])
 
 
+def test_concurrent_patch_cannot_restore_a_retargeted_model_marker(
+    tmp_path: Path, db_uri: str
+) -> None:
+    """M6: a second stale client re-sending A -> C cannot resurrect A's old marker."""
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        assert (
+            client.patch(
+                "/v1/me/preferences/agent_controls",
+                json={
+                    "value": {
+                        "version": 1,
+                        "agents": {"codex-native": {"model": {"map": {"A": "B"}}}},
+                    }
+                },
+            ).status_code
+            == 200
+        )
+        prefs.record_agent_control_failure(
+            RESERVED_USER_LOCAL,
+            harness="codex-native",
+            entry_id="model:A",
+            host="box",
+            message="B missing",
+            date_str="2026-12-01",
+        )
+        fetched = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0]
+        assert fetched is not None
+        carried_failures = fetched["failures"]
+        retarget = {
+            "version": 1,
+            "agents": {"codex-native": {"model": {"map": {"A": "C"}}}},
+        }
+
+        # Client 1 retargets A and sends the marker it fetched.
+        first = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {**retarget, "failures": carried_failures}},
+        )
+        assert first.status_code == 200, first.text
+        assert "failures" not in (prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {})
+
+        # Client 2 still holds the pre-retarget document and sends the SAME
+        # retarget with the SAME stale marker. The locked row now says A -> C,
+        # so the marker must not come back.
+        second = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {**retarget, "failures": carried_failures}},
+        )
+        assert second.status_code == 200, second.text
+        after = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {}
+        assert "failures" not in after
+        assert after["agents"]["codex-native"]["model"]["map"] == {"A": "C"}
+
+        # An unchanged rule still keeps its marker (the preserve rule is intact).
+        prefs.record_agent_control_failure(
+            RESERVED_USER_LOCAL,
+            harness="codex-native",
+            entry_id="model:A",
+            host="box",
+            message="C missing",
+            date_str="2026-12-01",
+        )
+        kept = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {}
+        assert kept["failures"]["codex-native"]["model:A"]["message"] == "C missing"
+        same_rule = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {**retarget, "failures": kept["failures"]}},
+        )
+        assert same_rule.status_code == 200, same_rule.text
+        final = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {}
+        assert final["failures"]["codex-native"]["model:A"]["message"] == "C missing"
+
+
 def test_round_trip_patch_and_initialize_drop_stale_model_failure_markers(
     tmp_path: Path, db_uri: str
 ) -> None:

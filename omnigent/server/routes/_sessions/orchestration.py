@@ -6033,6 +6033,16 @@ async def _persist_external_conversation_item_unlocked(
         legacy reasoning item returns ``(None, True)`` without changing history.
     """
     item = _new_external_conversation_item(session_id, body)
+    if isinstance(item.data, ErrorData):
+        from omnigent.server.model_resolution import annotate_mapped_model_error
+
+        annotated = annotate_mapped_model_error(
+            item.data.message, conv.labels, conv.model_override, code=item.data.code
+        )
+        if annotated != item.data.message:
+            item = item.model_copy(
+                update={"data": item.data.model_copy(update={"message": annotated})}
+            )
     if "recovery_after" in body.data:
         after = body.data["recovery_after"]
         if (
@@ -10549,6 +10559,13 @@ async def _persist_native_terminal_failure(
         user_item,
         conversation_store,
     )
+    from omnigent.server.model_resolution import annotate_mapped_model_error
+
+    annotated_error = annotate_mapped_model_error(
+        error.message, conv.labels, conv.model_override, code=error.code
+    )
+    if annotated_error != error.message:
+        error = error.model_copy(update={"message": annotated_error})
     error_persist_result = await _relay_persist_error_once(
         conversation_store,
         session_id,
@@ -14786,6 +14803,24 @@ async def _relay_runner_stream_once(
                                 else None
                             )
                             if status == "failed" and status_error is not None:
+                                from omnigent.server.model_resolution import (
+                                    annotate_mapped_model_error,
+                                )
+
+                                relay_conv = await asyncio.to_thread(
+                                    conversation_store.get_conversation, session_id
+                                )
+                                if relay_conv is not None:
+                                    annotated_status = annotate_mapped_model_error(
+                                        status_error.message,
+                                        relay_conv.labels,
+                                        relay_conv.model_override,
+                                        code=status_error.code,
+                                    )
+                                    if annotated_status != status_error.message:
+                                        status_error = status_error.model_copy(
+                                            update={"message": annotated_status}
+                                        )
                                 await _persist_session_status_error_labels(
                                     session_id,
                                     status_error,
@@ -15172,6 +15207,35 @@ async def _relay_runner_stream_once(
                             ):
                                 raw_error.update(delivery_identity)
                     if error_item is not None:
+                        if isinstance(error_item.data, ErrorData):
+                            from omnigent.server.model_resolution import (
+                                annotate_mapped_model_error,
+                            )
+
+                            relay_error_conv = await asyncio.to_thread(
+                                conversation_store.get_conversation, session_id
+                            )
+                            if relay_error_conv is not None:
+                                annotated_error_message = annotate_mapped_model_error(
+                                    error_item.data.message,
+                                    relay_error_conv.labels,
+                                    relay_error_conv.model_override,
+                                    code=error_item.data.code,
+                                )
+                                if annotated_error_message != error_item.data.message:
+                                    error_item = error_item.model_copy(
+                                        update={
+                                            "data": error_item.data.model_copy(
+                                                update={"message": annotated_error_message}
+                                            )
+                                        }
+                                    )
+                                    for envelope in (event, event.get("response")):
+                                        if not isinstance(envelope, dict):
+                                            continue
+                                        envelope_error = envelope.get("error")
+                                        if isinstance(envelope_error, dict):
+                                            envelope_error["message"] = annotated_error_message
                         raw_input_stable_id = event.get("input_stable_id")
                         if delivery_identity and isinstance(error_item.data, ErrorData):
                             error_item = error_item.model_copy(
@@ -18340,6 +18404,13 @@ async def _create_session_from_existing_agent_impl(
                 model_override=model_override,
                 labels=inference_labels,
                 warnings=calling_warnings,
+                # Admission already resolved this pick; the admitted value wins
+                # a rule edited between admission and persistence.
+                admitted_model=(
+                    choice_admission.choice.link.model
+                    if choice_admission is not None and choice_admission.choice.link is not None
+                    else None
+                ),
             )
             if inference_labels != (body.labels or {}):
                 body = body.model_copy(update={"labels": inference_labels})

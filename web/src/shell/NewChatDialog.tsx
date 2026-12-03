@@ -6930,6 +6930,9 @@ function NewChatLandingContent({
     void resolveCallingSeed({
       projectId: seedProjectId,
       hostId: seedHostId,
+      // A hostless target launches on this provider, so Default is resolved
+      // against its catalog rather than the host's.
+      sandboxProvider: seedHostId === null ? sandboxProvider : null,
       hostLabel:
         seedHostId === null
           ? sandboxProvider !== null

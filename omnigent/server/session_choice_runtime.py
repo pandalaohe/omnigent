@@ -954,6 +954,17 @@ def _read(app: Any, owner: str, name: str, operation: Any, default: Any):
         return default
 
 
+def _snapshot_is_configured(snapshot: Mapping[str, Any] | None) -> bool:
+    """Whether a saved inference snapshot binds a provider for its harness."""
+    if not isinstance(snapshot, Mapping):
+        return False
+    if not snapshot.get("runtime_config") or not snapshot.get("harness"):
+        return False
+    from omnigent.server.routes.sandbox_inference import configured_snapshot
+
+    return configured_snapshot(dict(snapshot))
+
+
 def _has_model_mappings(controls_doc: Mapping[str, Any] | None) -> bool:
     if not isinstance(controls_doc, Mapping):
         return False
@@ -980,9 +991,16 @@ async def context_request(
     load_controls: bool = False,
     managed: bool = False,
     sandbox_provider: str | None = None,
+    inherited_snapshot: dict[str, Any] | None = None,
     **options: Any,
 ) -> ChoiceRequest:
-    """Verify missing candidate models against the host when its cache is stale."""
+    """Verify missing candidate models against the host when its cache is stale.
+
+    :param inherited_snapshot: The parent session's saved inference snapshot
+        when this create inherits one. The child keeps that binding, so it is
+        the destination its models must be judged against — not the provider's
+        current defaults, which the child never launches on.
+    """
     from omnigent.calling_defaults import load_master
     from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
     from omnigent.server.routes._host_launch import resolve_host_owner
@@ -998,7 +1016,12 @@ async def context_request(
         _context_request, app, owner, host, settings, caller, **options
     )
     managed_models: dict[str, frozenset[str] | None] | None = None
-    if managed and load_controls and _has_model_mappings(request.controls):
+    if (
+        managed
+        and load_controls
+        and _has_model_mappings(request.controls)
+        and inherited_snapshot is None
+    ):
         from omnigent.server.routes.sandbox_inference import (
             actual_harness,
             resolve_sandbox_catalog,
@@ -1064,6 +1087,43 @@ async def context_request(
         request = await asyncio.to_thread(
             _context_request, app, owner, host, settings, caller, **options
         )
+    elif (
+        load_controls
+        and _has_model_mappings(request.controls)
+        and inherited_snapshot is not None
+        and _snapshot_is_configured(inherited_snapshot)
+    ):
+        # A child inheriting a saved provider binding launches on THAT provider,
+        # so admission must judge a mapped pick by its catalog. Otherwise a
+        # model the snapshot offers is refused before create can use it.
+        from omnigent.server.inference_catalog import SandboxInferenceService
+
+        service = getattr(app.state, "inference_catalog", None)
+        if service is None:
+            service = SandboxInferenceService(app.state)
+            app.state.inference_catalog = service
+        inherited_catalog = await service.catalog(inherited_snapshot)
+        inherited_record = (
+            {"models": inherited_catalog.get("models", []), "error": None}
+            if inherited_catalog.get("status") == "ready"
+            else {
+                "models": [],
+                "error": inherited_catalog.get("error")
+                or inherited_catalog.get("status")
+                or "unavailable",
+            }
+        )
+        inherited_ids = usable_catalog(inherited_record)
+        inherited_models = {
+            agent_id: inherited_ids
+            for agent_id, harness in request.harnesses.items()
+            if agent_id not in request.unavailable and harness == inherited_snapshot.get("harness")
+        }
+        if inherited_models:
+            options["managed_models"] = inherited_models
+            request = await asyncio.to_thread(
+                _context_request, app, owner, host, settings, caller, **options
+            )
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
     registry = getattr(app.state, "host_registry", None)
     connection = registry.get(host) if registry is not None else None
@@ -1859,6 +1919,17 @@ async def admit_create(
         if catalog_harness and not is_acp_permission_harness(catalog_harness):
             catalog_harness = canonicalize_harness(catalog_harness) or catalog_harness
         block_host = None if body.host_type == "managed" else host
+        # A child of a parent with a saved inference binding inherits it at
+        # create; admission judges models against that same destination.
+        inherited_snapshot: dict[str, Any] | None = None
+        if body.parent_session_id:
+            from omnigent.server.routes.sandbox_inference import (
+                inherited_inference_snapshot,
+            )
+
+            inherited_snapshot = await inherited_inference_snapshot(
+                conversations, body.parent_session_id
+            )
         request = await context_request(
             app,
             owner,
@@ -1870,6 +1941,7 @@ async def admit_create(
             load_controls=True,
             managed=body.host_type == "managed",
             sandbox_provider=body.sandbox_provider,
+            inherited_snapshot=inherited_snapshot,
             block_host=block_host,
             use_block_host=True,
             additional_agents=(body.agent_id,)

@@ -23,6 +23,7 @@ from omnigent.models.model_reference import (
     ModelResolution,
     ProviderGroups,
     alias_pairs,
+    equivalent_ids,
     provider_groups,
     resolve_saved_model,
 )
@@ -161,6 +162,7 @@ class ResolutionNote:
     outcome: str
     host: str
     target: str | None = None
+    reason: str | None = None
 
     def payload(self) -> dict[str, str]:
         data = {
@@ -172,9 +174,14 @@ class ResolutionNote:
         }
         if self.target and self.target != self.model:
             data["target"] = self.target
+        if self.reason:
+            data["reason"] = self.reason
         return data
 
     def warning(self) -> str:
+        if self.reason:
+            rule = f"Model {self.target!r} (from mapping {self.saved} \u2192 {self.target})"
+            return f"{rule}: {self.reason}."
         if self.outcome in {"missing", "unverified"}:
             if self.target:
                 if self.outcome == "unverified":
@@ -200,8 +207,44 @@ class ResolutionContext:
     groups: ProviderGroups = field(default_factory=dict)
     notes: list[ResolutionNote] = field(default_factory=list)
     controls: Mapping[str, Any] | None = None
+    # A stored model that an earlier rule already produced, keyed by the id as
+    # stored: (setting, host, model) -> the note that produced it. Resolution
+    # returns the id unchanged instead of applying a rule that names it, so a
+    # rule added after the switch cannot chain old -> new -> newer.
+    prior_mapped: Mapping[tuple[str, str, str], Mapping[str, str]] = field(default_factory=dict)
 
     def resolve(self, harness: str | None, saved: str, setting: str) -> ModelResolution:
+        # Prior provenance applies only when the id IS what an earlier rule
+        # produced, and only on the resume boundary (a stored session model).
+        # A create-side pick gets the current rules applied to it, so the index
+        # is only consulted for a stored ``session`` model there.
+        prior = (
+            self._prior_selection(setting, saved)
+            if setting in {"session", "member"} or setting.startswith("member:")
+            else None
+        )
+        if prior is not None:
+            # This id is what an earlier rule produced; keep it and its provenance.
+            result = resolve_saved_model(
+                saved, usable_catalog(self.records.get(harness or "")), self.groups
+            )
+            prior_setting = prior.get("setting")
+            note = ResolutionNote(
+                prior_setting if isinstance(prior_setting, str) else setting,
+                str(prior.get("saved") or saved),
+                result.model,
+                "mapped",
+                self.host,
+                target=str(prior.get("target") or prior.get("model") or saved),
+            )
+            if note not in self.notes:
+                self.notes.append(note)
+            return replace(
+                result,
+                saved=str(prior.get("saved") or saved),
+                outcome="mapped",
+                target=note.target,
+            )
         result = resolve_catalog_model(
             saved,
             usable_catalog(self.records.get(harness or "")),
@@ -224,6 +267,51 @@ class ResolutionContext:
             )
             if note not in self.notes:
                 self.notes.append(note)
+        return result
+
+    def _prior_selection(self, setting: str, saved: str) -> Mapping[str, str] | None:
+        """The note that produced ``saved``, including its alias-equivalent forms."""
+        if not self.prior_mapped:
+            return None
+        normalized = setting if setting.startswith("member:") else "session"
+        for candidate in equivalent_ids(saved, self.groups):
+            hit = self.prior_mapped.get((normalized, self.host, candidate))
+            if hit is not None:
+                return hit
+            hit = self.prior_mapped.get(("session", self.host, candidate))
+            if hit is not None and normalized == "session":
+                return hit
+        return None
+
+    def resolve_required(self, harness: str | None, saved: str, setting: str) -> ModelResolution:
+        """Resolve one pick whose mapped target must be proven on this host.
+
+        Unlike :meth:`resolve`, a mapped pick whose target is absent from a
+        usable catalog (``missing``) or whose catalog cannot prove it
+        (``unverified``) is a hard ``OmnigentError``: create, live PATCH and
+        fork share this one rule, so a stale rule never silently substitutes
+        a model or reaches a runner that cannot start it.
+
+        :param harness: The launching agent's harness, whose rules apply.
+        :param saved: The id as saved or picked, before any rule.
+        :param setting: Provenance label for the note, e.g. ``"patch"``.
+        :returns: The resolution; its ``model`` is what to launch.
+        :raises OmnigentError: ``INVALID_INPUT`` for a mapped target this host
+            does not offer or cannot verify, naming ``saved \u2192 target``.
+        """
+        result = self.resolve(harness, saved, setting)
+        if result.target is not None and result.outcome in {"missing", "unverified"}:
+            raise OmnigentError(
+                ResolutionNote(
+                    setting,
+                    saved,
+                    result.model,
+                    result.outcome,
+                    self.host,
+                    target=result.target,
+                ).warning(),
+                code=ErrorCode.INVALID_INPUT,
+            )
         return result
 
     def labels(self) -> dict[str, str]:
@@ -252,12 +340,57 @@ class ResolutionContext:
         ]
 
 
+def agent_controls_document(preferences: Any, owner: str) -> Mapping[str, Any] | None:
+    """Read the owner's ``agent_controls`` document, or ``None`` when unusable.
+
+    An unreadable or absent document means no rule layer, never a hard failure:
+    the caller resolves exactly as it would with an empty table.
+
+    :param preferences: The preference store, or ``None``.
+    :param owner: Account whose rules apply, e.g. a session owner's user id.
+    :returns: The stored document, or ``None``.
+    """
+    read = getattr(preferences, "read_agent_controls", None)
+    if not callable(read):
+        return None
+    try:
+        loaded = read(owner)
+    except Exception:  # a preference fault must not fail a create or model switch
+        _logger.warning("Could not read agent controls for %s", owner, exc_info=True)
+        return None
+    if isinstance(loaded, tuple) and len(loaded) == 2:
+        document, unreadable = loaded
+        if not unreadable and isinstance(document, Mapping):
+            return document
+        return None
+    return loaded if isinstance(loaded, Mapping) else None
+
+
 async def resolution_context(
-    *, host: str | None, owner: str, preferences: Any = None, catalogs: Any = None
+    *,
+    host: str | None,
+    owner: str,
+    preferences: Any = None,
+    catalogs: Any = None,
+    load_controls: bool = True,
+    prior_labels: Mapping[str, str] | None = None,
 ) -> ResolutionContext:
+    """Read one host's catalogs and the owner's model rules for a resolution.
+
+    :param prior_labels: The session's labels when resolving an existing row;
+        their mapped notes index what an earlier rule already produced.
+    """
     groups = await asyncio.to_thread(read_provider_groups, preferences, owner)
     records = await asyncio.to_thread(catalogs.list, [host]) if host and catalogs else []
-    return ResolutionContext(host or "", {row["harness"]: row for row in records}, groups)
+    controls = await asyncio.to_thread(agent_controls_document, preferences, owner)
+    return ResolutionContext(
+        host or "",
+        {row["harness"]: row for row in records},
+        groups,
+        notes=[],
+        controls=controls if load_controls else None,
+        prior_mapped=prior_mapped_selections(prior_labels, groups) if prior_labels else {},
+    )
 
 
 async def resolve_session_model(
@@ -271,17 +404,32 @@ async def resolve_session_model(
     catalogs: Any = None,
 ) -> Any:
     """Resolve effective model ids at the shared create/resume boundary."""
-    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl, _resolve_llm_model
+    from omnigent.server.routes._sessions.helpers import (
+        _resolve_harness_impl,
+        _resolve_llm_model,
+        effective_host_id,
+    )
     from omnigent.server.session_collab import collab_owner_for
 
+    has_members = any(key.startswith(MEMBER_LABEL_PREFIX) for key in conversation.labels)
     if not conversation.agent_id or (
-        not conversation.host_id
-        and not any(key.startswith(MEMBER_LABEL_PREFIX) for key in conversation.labels)
+        not conversation.host_id and not has_members and not conversation.model_override
     ):
         return conversation
+    # A child row often carries no host of its own: its launch host is the
+    # nearest host-bound ancestor's, and the catalog of THAT host is what
+    # decides its model. Reading only the raw column would leave such a child
+    # unresolved while the same id resolves at create.
+    session_host = conversation.host_id or await asyncio.to_thread(
+        effective_host_id, conversations, conversation
+    )
     owner = await asyncio.to_thread(collab_owner_for, conversation, conversations, permissions)
     context = await resolution_context(
-        host=conversation.host_id, owner=owner, preferences=preferences, catalogs=catalogs
+        host=session_host,
+        owner=owner,
+        preferences=preferences,
+        catalogs=catalogs,
+        prior_labels=conversation.labels,
     )
     harness = await asyncio.to_thread(
         _resolve_harness_impl,
@@ -294,16 +442,25 @@ async def resolve_session_model(
         _resolve_llm_model, conversation, agent_store=agents, agent_cache=agent_cache
     )
     session_resolved_model: str | None = None
-    if saved and conversation.host_id:
+    if saved and (session_host or conversation.model_override):
         result = context.resolve(harness, saved, "session")
         session_resolved_model = result.model
-        if result.model != saved:
+        # Resume never rewrites to a target it cannot prove: a mapped pick whose
+        # destination lacks the model keeps the saved id (with the evidence note)
+        # so the session stays startable; create and live PATCH refuse instead.
+        if result.model != saved and not (
+            result.target is not None and result.outcome in {"missing", "unverified"}
+        ):
             await asyncio.to_thread(
                 conversations.update_conversation, conversation.id, model_override=result.model
             )
             conversation.model_override = result.model
+        if result.target is not None and result.outcome in {"missing", "unverified"}:
+            session_resolved_model = saved
 
-    contexts = {conversation.host_id: context}
+    contexts: dict[str, ResolutionContext] = {session_host: context} if session_host else {}
+    if not session_host and context.notes:
+        contexts[""] = context
     labels = {}
     for key, raw in conversation.labels.items():
         if not key.startswith(MEMBER_LABEL_PREFIX):
@@ -315,18 +472,26 @@ async def resolve_session_model(
             or not isinstance(entry.get("harness"), str)
         ):
             continue
-        host = entry.get("host") or conversation.host_id
+        host = entry.get("host") or session_host
         if not isinstance(host, str) or not host:
             continue
         if host not in contexts:
             contexts[host] = await resolution_context(
-                host=host, owner=owner, preferences=preferences, catalogs=catalogs
+                host=host,
+                owner=owner,
+                preferences=preferences,
+                catalogs=catalogs,
+                prior_labels=conversation.labels,
             )
         evidence = contexts[host].resolve(
             entry["harness"], entry["model"], f"member:{key[len(MEMBER_LABEL_PREFIX) :]}"
         )
-        changed = evidence.model != entry["model"]
-        entry["model"] = evidence.model
+        unproven_target = evidence.target is not None and evidence.outcome in {
+            "missing",
+            "unverified",
+        }
+        changed = evidence.model != entry["model"] and not unproven_target
+        entry["model"] = entry["model"] if unproven_target else evidence.model
         if entry.get("unavailable") == MEMBER_UNAVAILABLE_MODEL_MISSING:
             entry.pop("unavailable")
             changed = True
@@ -437,6 +602,141 @@ async def resolve_app_session_model(app: Any, conversation: Any) -> Any:
 def notes_from_labels(labels: Mapping[str, str]) -> list[dict[str, str]]:
     notes = decode_json_labels(labels, RESOLUTION_LABEL)
     return [note for note in notes if isinstance(note, dict)] if isinstance(notes, list) else []
+
+
+# Failures that carry no information about the model: naming a mapping rule in
+# them would blame the rule for an unrelated fault.
+_UNRELATED_FAILURE_CODES = frozenset(
+    {
+        "workspace_missing",
+        "session_agent_missing",
+        "codex_reauth_required",
+        "codex_provider_auth_failed",
+        "rate_limit_exceeded",
+        "transient_upstream_error",
+        "client_update_required",
+        "content_policy_refusal",
+    }
+)
+
+
+def mapped_session_note(
+    labels: Mapping[str, str] | None,
+    model_override: str | None = None,
+) -> dict[str, str] | None:
+    """The mapped rule currently in effect for one session, if any.
+
+    A note counts only when it produced the session's *current* model, so a
+    rule that was switched away from cannot be blamed for a later failure.
+
+    :param labels: The session's labels, read for ``omnigent.model_resolution``.
+    :param model_override: The session's stored model; when given, only a note
+        whose ``model`` equals it qualifies.
+    :returns: The matching note, or ``None``.
+    """
+    if not labels:
+        return None
+    override = (
+        model_override.strip()
+        if isinstance(model_override, str) and model_override.strip()
+        else None
+    )
+    for note in reversed(notes_from_labels(labels)):
+        if _is_member_setting(note) or note.get("outcome") != "mapped":
+            continue
+        raw_saved = note.get("saved")
+        raw_model = note.get("model")
+        if (
+            isinstance(raw_saved, str)
+            and raw_saved.strip()
+            and isinstance(raw_model, str)
+            and raw_model.strip()
+            and (override is None or raw_model.strip() == override)
+        ):
+            return note
+    return None
+
+
+def mapped_rule_text(note: Mapping[str, str]) -> str:
+    """Render ``A \u2192 B`` (with the launched id when it differs) for a note."""
+    saved = str(note.get("saved") or "").strip()
+    target = str(note.get("target") or note.get("model") or "").strip()
+    resolved = str(note.get("model") or "").strip()
+    rule = f"{saved} \u2192 {target}"
+    return f"{rule} ({resolved})" if resolved and resolved != target else rule
+
+
+def annotate_mapped_model_error(
+    message: str,
+    labels: Mapping[str, str] | None,
+    model_override: str | None = None,
+    *,
+    code: str | None = None,
+) -> str:
+    """Name the active mapping rule in a model-related failure message.
+
+    A user whose pick was mapped sees ``A \u2192 B`` in the failure itself, so a
+    refused or unsupported model is traceable to the rule that chose it. Codes
+    that say nothing about the model are left alone.
+
+    :param message: The failure text a user will read.
+    :param labels: The session's labels, read for the active rule.
+    :param model_override: The session's stored model, to match the rule.
+    :param code: The failure's error code, when the caller has one.
+    :returns: The message, with `` (model mapping: A \u2192 B)`` appended when a
+        rule applies and the marker is not already present.
+    """
+    if not isinstance(message, str) or not message.strip():
+        return message
+    if code and code in _UNRELATED_FAILURE_CODES:
+        return message
+    note = mapped_session_note(labels, model_override)
+    if note is None:
+        return message
+    marker = f"model mapping: {mapped_rule_text(note)}"
+    if marker in message:
+        return message
+    return f"{message} ({marker})"
+
+
+def prior_mapped_selections(
+    labels: Mapping[str, str], groups: ProviderGroups | None = None
+) -> dict[tuple[str, str, str], dict[str, str]]:
+    """Index the stored models an earlier rule produced, for single-pass resolution.
+
+    A switch stores the rule's *target*, so on the next resume the stored id is
+    the rule's output, not its input. Indexing those ids (plus their
+    provider-alias equivalents) lets resolution keep them instead of applying a
+    rule that now names them, which would chain ``A \u2192 B`` into
+    ``B \u2192 C`` one resume at a time.
+
+    :param labels: The session's labels, read for ``omnigent.model_resolution``.
+    :param groups: Provider-alias groups, so an alias spelling of a target also
+        counts as that target.
+    :returns: ``(setting, host, model)`` to the note that produced it.
+    """
+    prior: dict[tuple[str, str, str], dict[str, str]] = {}
+    for note in notes_from_labels(labels):
+        if (
+            note.get("outcome") != "mapped"
+            or not isinstance(note.get("model"), str)
+            or not isinstance(note.get("saved"), str)
+            or not isinstance(note.get("host"), str)
+            or not isinstance(note.get("setting"), str)
+        ):
+            continue
+        setting = note["setting"] if note["setting"].startswith("member:") else "session"
+        candidates: list[str] = []
+        for raw in (note["model"], note.get("target")):
+            if isinstance(raw, str) and raw.strip() and raw.strip() not in candidates:
+                candidates.append(raw.strip())
+                if groups:
+                    for equivalent in equivalent_ids(raw.strip(), groups):
+                        if equivalent not in candidates:
+                            candidates.append(equivalent)
+        for candidate in candidates:
+            prior[(setting, note["host"], candidate)] = dict(note)
+    return prior
 
 
 @dataclass(frozen=True)
