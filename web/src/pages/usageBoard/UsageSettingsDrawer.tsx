@@ -111,6 +111,7 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
         <h2 id="usage-settings-display-heading" className="text-sm font-semibold">
           {t("settingsDisplayTitle")}
         </h2>
+        <p className="text-xs text-muted-foreground">{t("settingsDisplayScope")}</p>
         {overview.isPending && !overview.data ? (
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Spinner className="size-3.5" aria-hidden="true" />

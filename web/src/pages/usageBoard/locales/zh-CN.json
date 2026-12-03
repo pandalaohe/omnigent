@@ -144,6 +144,7 @@
   "settingsConnectTitle": "接入",
   "settingsPricingTitle": "计价",
   "settingsDisplayTitle": "显示",
+  "settingsDisplayScope": "这些开关控制哪些账号显示在号池页。",
   "settingsDisplayEmpty": "尚无已上报的账户或池子。",
   "settingsDisplayShow": "在看板上显示 {{name}}",
   "settingsDisplayLastPush": "上次推送：{{date}}",

@@ -327,23 +327,34 @@ it("shows empty Issues only after a successful empty read", async () => {
   expect(screen.getByText("No source issues in this range.")).toBeTruthy();
 });
 
-it("keeps hidden accounts out of the Analysis request and rows", async () => {
+it("includes pools hidden from the grid in Analysis and applies only the Analysis selection", async () => {
   patchUsageBoardPreferences({ hidden: ["litellm", "pi"] });
   mount();
   const list = await screen.findByRole("table", { name: "Each item" });
-  expect(within(list).queryByText("LiteLLM")).toBeNull();
+  expect(within(list).getByText("LiteLLM")).toBeTruthy();
   expect(
     fetchMock.mock.calls
       .filter(([path]) => path.includes("/analysis?"))
       .map(([path]) => new URL(path, "https://app.example.test").searchParams.getAll("account")),
-  ).toEqual([["claude", "codex", "grok"]]);
+  ).toEqual([[]]);
+  cleanup();
+  mount("/usage/board/analysis?account=litellm");
+  await screen.findByRole("table", { name: "Each item" });
+  expect(
+    fetchMock.mock.calls.some(([path]) => {
+      const url = new URL(path, "https://app.example.test");
+      return url.pathname.endsWith("/analysis") && url.searchParams.get("account") === "litellm";
+    }),
+  ).toBe(true);
 });
 
-it("opens Analysis from overview cost and reaches ranged Issues", async () => {
+it("opens Analysis from Pools and reaches ranged Issues", async () => {
   mount("/usage/board");
-  const summary = await screen.findByRole("region", { name: "Cost" });
-  await waitFor(() => expect(summary.textContent).toContain("$"));
-  fireEvent.click(within(summary).getByRole("link", { name: "View in Analysis" }));
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Usage pages" })).getByRole("link", {
+      name: "Analysis",
+    }),
+  );
   await screen.findByRole("heading", { name: "Usage", level: 1 });
   await screen.findByRole("table", { name: "Each item" });
   fireEvent.click(screen.getByText("Analysis tools"));
@@ -420,8 +431,8 @@ it("loads Issues, account activity and account models while the board switch is 
   );
   cleanup();
   mount("/usage/board/litellm/issues");
-  await screen.findByRole("heading", { name: "LiteLLM · Issues", level: 1 });
-  expect((await screen.findByRole("region", { name: "Failures" })).textContent).toContain(
+  const drawer = await screen.findByRole("dialog", { name: "LiteLLM" });
+  expect((await within(drawer).findByRole("region", { name: "Failures" })).textContent).toContain(
     "timeout",
   );
   cleanup();

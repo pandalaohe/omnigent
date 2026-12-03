@@ -1,7 +1,6 @@
 import { useEffect } from "react";
 import { Link, useLocation, useSearchParams } from "@/lib/routing";
 import { boardExitProps, useBoardPath } from "@/lib/boardFrame";
-import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageBoardFrame } from "./UsageBoardFrame";
 import { useUsageOverview } from "./usageBoardData";
 import {
@@ -60,47 +59,18 @@ export function UsageCostPage() {
     }
   }, [canonical, keepLegacyQuery, raw, setSearch]);
   const overview = useUsageOverview(true, false);
-  const hidden = useUsageContextPreferences().board.hidden;
-  const visibleAccounts = overview.data?.accounts.filter(({ id }) => !hidden.includes(id)) ?? [];
-  const accountKeys = visibleAccounts.map(({ id }) => id);
-  const accounts = new Map(visibleAccounts.map(({ id, display_name }) => [id, display_name]));
-  const scopedAccounts = filter.account.length
-    ? filter.account.filter((id) => !hidden.includes(id))
-    : accountKeys;
-  const awaitScope = !!hidden.length && !filter.account.length && !overview.data;
-  const invalidScope =
-    !!hidden.length && !awaitScope && (scopedAccounts.length === 0 || scopedAccounts.length > 64);
-  const effectiveFilter = hidden.length ? { ...filter, account: scopedAccounts } : filter;
-  const reading = useUsageAnalysisV2(effectiveFilter, {
-    enabled: !awaitScope && !invalidScope,
-    keepResults: true,
-  });
+  const overviewAccounts = overview.data?.accounts ?? [];
+  const accountKeys = overviewAccounts.map(({ id }) => id);
+  const accounts = new Map(overviewAccounts.map(({ id, display_name }) => [id, display_name]));
+  const reading = useUsageAnalysisV2(filter, { keepResults: true });
   const outdated = reading.error instanceof AnalysisFilterMismatch;
-  const previousAccounts = reading.data?.filter.account;
-  const placeholderMayIncludeHidden =
-    reading.isPlaceholderData &&
-    hidden.length > 0 &&
-    (!previousAccounts?.length || previousAccounts.some((key) => hidden.includes(key)));
-  const result =
-    outdated || awaitScope || invalidScope || placeholderMayIncludeHidden
-      ? undefined
-      : reading.data;
-  const updating = !!result && reading.isPlaceholderData;
+  const data = outdated ? undefined : reading.data;
+  const updating = !!data && reading.isPlaceholderData;
   const resultGroup =
-    analysisDimensions.find((group) => group === result?.filter.group) ?? filter.group;
+    analysisDimensions.find((group) => group === data?.filter.group) ?? filter.group;
   const groupFilter = { ...filter, group: resultGroup };
-  const showAccount = (item: UsageAnalysisV2["groups"][number]) =>
-    typeof item.key === "string" && !hidden.includes(item.key);
-  const data =
-    result && hidden.length
-      ? {
-          ...result,
-          facets: { ...result.facets, account: result.facets.account.filter(showAccount) },
-          groups: resultGroup === "account" ? result.groups.filter(showAccount) : result.groups,
-        }
-      : result;
   const hosts = new Map(
-    visibleAccounts.flatMap((account) =>
+    overviewAccounts.flatMap((account) =>
       (account.hosts ?? []).map((host) => [host.host_id, host] as const),
     ),
   );
@@ -152,19 +122,7 @@ export function UsageCostPage() {
           {t("readErrorTitle")}. {reading.error.message}
         </p>
       ) : null}
-      {awaitScope && overview.error ? (
-        <p className="ua-v2-status" role="alert">
-          {t("accountsReadError")}
-        </p>
-      ) : null}
-      {invalidScope ? (
-        <p className="ua-v2-status" role="status">
-          {scopedAccounts.length ? t("selectUpToAccounts") : t("noSelectedAccountsOnBoard")}
-        </p>
-      ) : null}
-      {(reading.isPending || placeholderMayIncludeHidden) &&
-      !invalidScope &&
-      !(awaitScope && overview.error) ? (
+      {reading.isPending ? (
         <p className="ua-v2-status" role="status">
           {t("readingUsage")}
         </p>
@@ -193,13 +151,13 @@ export function UsageCostPage() {
             <AnalysisV2Items data={data} filter={groupFilter} label={name} toggle={toggle} />
             <V2Records
               data={data}
-              filter={effectiveFilter}
+              filter={filter}
               label={name}
               onSelectDay={(day) => change({ ...filter, day })}
             />
             <V2Hosts
               data={data}
-              filter={effectiveFilter}
+              filter={filter}
               hosts={hosts}
               onHost={(key) => toggle("host", key)}
             />
@@ -226,18 +184,14 @@ export function UsageCostPage() {
               {paymentRestricted(filter) ? (
                 <PaymentUnknown />
               ) : (
-                <V2Payback
-                  data={data}
-                  filter={{ ...effectiveFilter, group: resultGroup }}
-                  names={accounts}
-                />
+                <V2Payback data={data} filter={groupFilter} names={accounts} />
               )}
             </AnalysisSection>
             <AnalysisSection id="remaining" title={sections.remaining} folded>
               {paymentRestricted(filter) ? (
                 <AnalysisUnknown reason={t("closingByAccountDateOnly")} />
               ) : (
-                <V2QuotaClosings filter={effectiveFilter} names={accounts} />
+                <V2QuotaClosings filter={filter} names={accounts} />
               )}
             </AnalysisSection>
             <V2CacheSavings data={data} />
