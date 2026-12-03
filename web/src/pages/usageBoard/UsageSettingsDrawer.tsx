@@ -8,6 +8,7 @@ import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { patchUsageBoardPreferences } from "@/lib/usageContextPreferences";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { useUsageOverview } from "./usageBoardData";
 import { formatFullDate } from "./usageBoardFormat";
@@ -16,6 +17,7 @@ import { UsageSourceConnect } from "./UsageSourceConnect";
 import { UsagePriceSourceSettings } from "./UsagePriceSourceSettings";
 import { UsagePricingPanel } from "./UsagePricingPanel";
 import { QuotaPreferencesSettings } from "./QuotaPreferencesSettings";
+import { useUsageThemeScope } from "./usageThemeScope";
 import { t } from "./usageText";
 
 interface UsageSettingsDrawerProps {
@@ -45,6 +47,7 @@ function useIsDesktopDrawer(): boolean {
 
 export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettingsDrawerProps) {
   const isDesktop = useIsDesktopDrawer();
+  const themeScope = useUsageThemeScope(theme);
   const info = useServerInfo();
   const board = useUsageContextPreferences().board;
   const overview = useUsageOverview(open);
@@ -53,6 +56,16 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
   const needsCredentials = pushCredentialsRequired(info);
   const apiKeysAvailable = info !== "loading" && info.api_keys_available === true;
   const swipeStartX = useRef<number | null>(null);
+  const wasOpenRef = useRef(false);
+  const openerRef = useRef<HTMLElement | null>(null);
+
+  // Capture whichever element triggered the URL-driven drawer so closing can
+  // restore focus to it (falling back to the header gear on a direct link).
+  if (open && !wasOpenRef.current && typeof document !== "undefined") {
+    const active = document.activeElement;
+    openerRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+  }
+  wasOpenRef.current = open;
 
   function setShown(accountId: string, shown: boolean) {
     const next = new Set(board.hidden);
@@ -68,8 +81,19 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
         <DialogPrimitive.Content
           data-testid="usage-settings-drawer"
           className={cn("usage-drawer usage-palette", theme)}
+          data-theme={themeScope.dataTheme}
+          style={themeScope.style}
           onInteractOutside={(event) => {
             if (isDesktop) event.preventDefault();
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const target =
+              openerRef.current && openerRef.current.isConnected
+                ? openerRef.current
+                : document.querySelector<HTMLElement>('[data-testid="usage-settings-trigger"]');
+            target?.focus();
+            openerRef.current = null;
           }}
         >
           <div
@@ -175,7 +199,31 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
               <h2 id="usage-settings-display-heading" className="text-sm font-semibold">
                 {t("settingsDisplayTitle")}
               </h2>
-              {accounts.length === 0 ? (
+              {overview.isPending && !overview.data ? (
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Spinner className="size-3.5" aria-hidden="true" />
+                  <span>{t("readingUsage")}</span>
+                </div>
+              ) : overview.error && !overview.data ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs">
+                  <div>
+                    <p className="font-medium text-destructive">{t("readErrorTitle")}</p>
+                    <p className="text-muted-foreground">
+                      {overview.error instanceof Error
+                        ? overview.error.message
+                        : t("readErrorFallback")}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void overview.refetch()}
+                  >
+                    {t("retryButton")}
+                  </Button>
+                </div>
+              ) : accounts.length === 0 ? (
                 <p className="text-xs text-muted-foreground">{t("settingsDisplayEmpty")}</p>
               ) : (
                 <ul className="divide-y divide-border rounded-lg border border-border">

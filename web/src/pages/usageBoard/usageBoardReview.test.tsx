@@ -10,7 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ServerInfo } from "@/lib/capabilities";
 import { readSessionCollabPreferences } from "@/lib/sessionCollabPreferences";
+import { PALETTES } from "@/lib/themePalette";
 import { DEFAULT_USAGE_CONTEXT_PREFERENCES } from "@/lib/usageContextPreferences";
+import { useThemeModePreviewStore } from "@/store/themeModePreview";
+import { useThemePaletteStore } from "@/store/themePalette";
 import type * as PrefsModule from "@/lib/usageContextPreferences";
 import type * as UsageBoardDataModule from "@/pages/usageBoard/usageBoardData";
 
@@ -339,26 +342,101 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
     expect(within(drawer).getByRole("button", { name: "Save quota display" })).toBeTruthy();
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Close settings" }));
-    await waitFor(() =>
-      expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board"),
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId("board-location").textContent).toBe("/usage/board");
+      expect(screen.queryByRole("dialog", { name: "Usage settings" })).toBeNull();
+    });
 
-    fireEvent.click(screen.getByTestId("usage-settings-trigger"));
-    expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board?settings=1");
+    const trigger = screen.getByTestId("usage-settings-trigger");
+    trigger.focus();
+    fireEvent.click(trigger);
+    expect(screen.getByTestId("board-location").textContent).toBe("/usage/board?settings=1");
     const reopened = screen.getByRole("dialog", { name: "Usage settings" });
     fireEvent.keyDown(reopened, { key: "Escape" });
-    await waitFor(() =>
-      expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board"),
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId("board-location").textContent).toBe("/usage/board");
+      expect(screen.queryByRole("dialog", { name: "Usage settings" })).toBeNull();
+      expect(trigger).toHaveFocus();
+    });
 
-    fireEvent.click(screen.getByTestId("usage-settings-trigger"));
+    trigger.focus();
+    fireEvent.click(trigger);
     const header = screen
       .getByRole("dialog", { name: "Usage settings" })
       .querySelector(".usage-drawer-header") as HTMLElement;
     fireEvent.pointerDown(header, { clientX: 20 });
     fireEvent.pointerUp(header, { clientX: 110 });
-    await waitFor(() =>
-      expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board"),
+    await waitFor(() => {
+      expect(screen.getByTestId("board-location").textContent).toBe("/usage/board");
+      expect(screen.queryByRole("dialog", { name: "Usage settings" })).toBeNull();
+      expect(trigger).toHaveFocus();
+    });
+  });
+
+  it("shows Display loading and retryable failure states instead of empty state", () => {
+    mocks.overview.current = { isPending: true, error: null, refetch: vi.fn(), data: undefined };
+    renderBoard("/usage/board?settings=1");
+    const loadingDrawer = screen.getByRole("dialog", { name: "Usage settings" });
+    expect(within(loadingDrawer).getByText("Reading your usage…")).toBeTruthy();
+    expect(within(loadingDrawer).queryByText("No accounts reported yet.")).toBeNull();
+    cleanup();
+
+    const refetch = vi.fn();
+    mocks.overview.current = {
+      isPending: false,
+      error: new Error("timeout"),
+      refetch,
+      data: undefined,
+    };
+    renderBoard("/usage/board?settings=1");
+    const errorDrawer = screen.getByRole("dialog", { name: "Usage settings" });
+    const display = within(errorDrawer)
+      .getByRole("heading", { name: "Display" })
+      .closest("section")!;
+    expect(within(display).getByText("Usage could not be read")).toBeTruthy();
+    expect(within(display).getByText("timeout")).toBeTruthy();
+    expect(within(display).queryByText("No accounts reported yet.")).toBeNull();
+    fireEvent.click(within(display).getByRole("button", { name: "Retry" }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    mocks.overview.current = { ...LOADED, data: { accounts: [] } };
+    renderBoard("/usage/board?settings=1");
+    const emptyDrawer = screen.getByRole("dialog", { name: "Usage settings" });
+    expect(within(emptyDrawer).getByText("No accounts reported yet.")).toBeTruthy();
+  });
+
+  it("scopes ?theme= and active palette onto board and drawer without writing preview store", () => {
+    const github = PALETTES.find((palette) => palette.id === "github")!;
+    useThemePaletteStore.setState({ selection: "github" });
+    useThemeModePreviewStore.setState({ mode: null });
+    try {
+      const { container } = renderBoard("/usage/board?theme=light&settings=1");
+      expect(useThemeModePreviewStore.getState().mode).toBeNull();
+      const scroll = container.querySelector(".usage-scroll") as HTMLElement;
+      expect(scroll).toHaveAttribute("data-theme", "github");
+      expect(scroll.style.getPropertyValue("--background")).toBe(github.tokens.light.background);
+      const drawer = screen.getByTestId("usage-settings-drawer");
+      expect(drawer).toHaveAttribute("data-theme", "github");
+      expect(drawer.style.getPropertyValue("--background")).toBe(github.tokens.light.background);
+    } finally {
+      useThemePaletteStore.setState({ selection: "omni" });
+    }
+  });
+
+  it("resets the Pools tab link to /usage/board when leaving account details", () => {
+    renderBoard("/usage/board?account=codex&view=details");
+    const tabs = screen.getByRole("navigation", { name: "Usage pages" });
+    expect(within(tabs).getByRole("link", { name: "Pools" })).toHaveAttribute(
+      "href",
+      "/usage/board",
+    );
+    cleanup();
+    renderBoard("/frame/usage/board?theme=dark&account=codex&view=details");
+    const frameTabs = screen.getByRole("navigation", { name: "Usage pages" });
+    expect(within(frameTabs).getByRole("link", { name: "Pools" })).toHaveAttribute(
+      "href",
+      "/frame/usage/board?theme=dark",
     );
   });
 

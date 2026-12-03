@@ -250,7 +250,7 @@ export function QuotaPreferencesSettings() {
           <span className="ml-2 text-xs font-normal text-muted-foreground">
             {draft.quotaPeriodDefault || t("quotaAutomaticLabel")}
             {Object.keys(draft.quotaPeriods).length > 0 &&
-              ` · ${Object.keys(draft.quotaPeriods).length} exceptions`}
+              ` · ${t("quotaExceptionsCount", { count: Object.keys(draft.quotaPeriods).length })}`}
           </span>
         </summary>
         <div className="mt-3 flex items-center gap-1.5 text-sm font-medium">

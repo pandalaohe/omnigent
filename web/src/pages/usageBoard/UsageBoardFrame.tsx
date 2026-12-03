@@ -3,18 +3,18 @@ import { useBoardPath, usageBoardTheme } from "@/lib/boardFrame";
 // its right, the in-module Settings drawer (?settings=1), and the loading / failed / off states.
 
 import { SettingsIcon } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { useLocation, Link, useSearchParams } from "@/lib/routing";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { setThemeModePreview } from "@/store/themeModePreview";
 import { cn } from "@/lib/utils";
 import { t } from "./usageText";
 import { formatAge } from "./usageBoardFormat";
 import { analysisLink, analysisPath } from "./usageAnalysisFilters";
 import { UsageName } from "./UsageName";
 import { UsageSettingsDrawer } from "./UsageSettingsDrawer";
+import { useUsageThemeScope } from "./usageThemeScope";
 import "./usageBoard.css";
 
 interface UsageBoardFrameProps {
@@ -49,16 +49,10 @@ export function UsageBoardFrame({
   const [search, setSearch] = useSearchParams();
   const analysis = location.pathname.endsWith(analysisPath);
   const theme = usageBoardTheme(search);
+  const themeScope = useUsageThemeScope(theme);
   const settingsOpen = search.get("settings") === "1";
   const overview = boardPath("/usage/board");
   const tabSearch = stripSettingsParam(search);
-  const overviewTarget = tabSearch.toString() ? `${overview}?${tabSearch.toString()}` : overview;
-
-  useEffect(() => {
-    if (!theme) return;
-    setThemeModePreview(theme);
-    return () => setThemeModePreview(null);
-  }, [theme]);
 
   function setSettingsOpen(open: boolean) {
     const next = new URLSearchParams(search);
@@ -68,7 +62,11 @@ export function UsageBoardFrame({
   }
 
   return (
-    <div className={cn("usage-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", theme)}>
+    <div
+      className={cn("usage-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", theme)}
+      data-theme={themeScope.dataTheme}
+      style={themeScope.style}
+    >
       <div className="usage-surface @container">
         <header className="usage-top">
           <h1>
@@ -79,7 +77,7 @@ export function UsageBoardFrame({
             )}
           </h1>
           <nav className="usage-tabs" aria-label={t("usagePages")}>
-            <Link to={overviewTarget} aria-current={!analysis ? "page" : undefined}>
+            <Link to={overview} aria-current={!analysis ? "page" : undefined}>
               {t("usageTab")}
             </Link>
             <Link

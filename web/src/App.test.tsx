@@ -304,6 +304,11 @@ function renderRoute(
 }
 
 describe("Usage board routes", () => {
+  beforeAll(async () => {
+    await import("@/pages/usageBoard");
+  });
+  afterEach(() => cleanup());
+
   it("stays unregistered when the deployment turns the module off", () => {
     renderRoute("/usage/board", {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: false });
     expect(screen.getByText("not found")).toBeInTheDocument();
@@ -316,6 +321,25 @@ describe("Usage board routes", () => {
       expect(screen.queryByText("not found")).toBeNull();
     },
   );
+
+  it("redirects /settings/quota to /usage/board?settings=1 through the app router", async () => {
+    function AppLocationProbe() {
+      const { pathname, search } = useRouterLocation();
+      return <output data-testid="app-location">{pathname + search}</output>;
+    }
+    render(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, usage_board_enabled: true }}>
+        <MemoryRouter initialEntries={["/settings/quota?host=server"]}>
+          <AppLocationProbe />
+          <App />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+    expect(await screen.findByRole("heading", { name: "Usage" })).toBeInTheDocument();
+    expect(screen.getByTestId("app-location")).toHaveTextContent(
+      "/usage/board?host=server&settings=1",
+    );
+  });
 });
 
 describe("Task board route", () => {

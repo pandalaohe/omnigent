@@ -314,6 +314,10 @@ export function settingsLegacyDestination(
   if (index >= 0 && segments[index + 1] === "runtime-resources") {
     return `${segments.slice(0, index).join("/")}/system`;
   }
+  // Usage settings live in the module's in-page Settings drawer.
+  if (index >= 0 && segments[index + 1] === "quota") {
+    return `${segments.slice(0, index).join("/")}/usage/board?settings=1`;
+  }
   const legacy = LEGACY_SETTINGS_SECTIONS[segments[index + 1]];
   if (index < 0 || !legacy || (segments[index + 1] === "session-collab" && !sessionCollabEnabled))
     return null;

@@ -188,7 +188,10 @@ function AppRedirect({ to }: { to: string }) {
   const navigate = useNavigate();
   const { search, hash } = useLocation();
   useEffect(() => {
-    navigate({ pathname: to, search, hash }, { replace: true });
+    const [pathname, toSearch] = to.split("?");
+    const merged = new URLSearchParams(search);
+    for (const [key, value] of new URLSearchParams(toSearch)) merged.set(key, value);
+    navigate({ pathname, search: merged.size ? `?${merged}` : "", hash }, { replace: true });
   }, [navigate, to, search, hash]);
   return null;
 }
@@ -431,6 +434,10 @@ function AppRoutes({ basename }: AppProps) {
               <Route
                 path={`${prefix}/usage/board/:accountId/settings`}
                 element={<UsageBoardAccountSettingsPage />}
+              />
+              <Route
+                path={`${prefix}/settings/quota`}
+                element={<AppRedirect to={`${prefix}/usage/board?settings=1`} />}
               />
             </>
           )}

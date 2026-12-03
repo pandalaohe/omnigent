@@ -740,6 +740,7 @@ describe("SettingsPage", () => {
       "/settings/agents/custom/agent%2Fone?host=server",
     ],
     ["/settings/system-status?host=server", "/system?host=server&monitor=1"],
+    ["/settings/quota?host=server", "/usage/board?host=server&settings=1"],
   ])("redirects %s while preserving its selected context", async (path, destination) => {
     renderPage(path, <FullLocationProbe />);
     await waitFor(() => expect(screen.getByTestId("full-location").textContent).toBe(destination));
