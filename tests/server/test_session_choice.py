@@ -2374,6 +2374,43 @@ def test_exhaustion_counts_balance_sections(windows, freshness, amount, expires,
     assert tile_line(TileLimits(), quota, FloorOff(until="manual"), NOW).state == state
 
 
+@pytest.mark.parametrize("fresh_section", ["windows", "wallet"])
+def test_fresh_quota_keeps_base_retained_hard_stop(fresh_section):
+    from omnigent.server.session_choice import TileLimits, tile_line
+    from omnigent.usage.contract import UsageBalance
+
+    limits = TileLimits.model_validate(
+        {"reserve": {"mode": "total", "window": "7d", "stopPct": 4}}
+    )
+    reset_at = NOW + 86400
+    quota = reading(used=100).model_copy(update={"read_at": NOW - 60})
+    retained = reading(used=98).windows[0]
+    retained.resets_at = reset_at
+    if fresh_section == "windows":
+        quota.windows[0].id = "5h"
+    else:
+        quota.windows = []
+        quota.freshness = "none"
+        quota.balances = [UsageBalance(id="credit", remaining=0, unit="USD")]
+        quota.balance_freshness = "fresh"
+        quota.balance_read_at = NOW
+    quota._retained_windows = {"7d": (retained, NOW - 1000)}
+    line = tile_line(limits, quota, None, NOW)
+    assert (line.state, line.remaining_pct, line.clears_at) == ("stop", 2, reset_at)
+
+
+@pytest.mark.parametrize("until", ["manual", "reset"])
+def test_unknown_reserve_keeps_active_floor_release(until):
+    from omnigent.server.session_choice import TileLimits, tile_line
+
+    limits = TileLimits.model_validate({"reserve": {"mode": "total", "window": "7d", "pct": 4}})
+    quota = reading(used=98, freshness="old").model_copy(update={"read_at": NOW - 900})
+    floor = FloorOff(until=until, windows={"7d": (NOW + 3600, 98)})
+    for evidence in (quota, None):
+        line = tile_line(limits, evidence, floor, NOW)
+        assert (line.state, line.released) == ("unknown", True)
+
+
 def test_stop_ignores_warning_exemption_and_is_holdable():
     settings = table(
         (1,),
@@ -3010,6 +3047,22 @@ def test_link_permission_tier_schema_roundtrip_and_tool_docs():
     schema = SysSessionChoiceUpdateTool().get_schema()["function"]
     assert "members" in schema["description"]
     assert "permissionTier" in schema["description"]
+
+
+def test_all_stale_quota_releases_the_eligible_pick_after_grace():
+    settings = table(
+        limits={
+            "pool-0": {"reserve": {"mode": "total", "window": "7d", "pct": 4}, "maxRunning": 1}
+        }
+    )
+    stale = reading(used=96, freshness="old").model_copy(update={"read_at": NOW})
+    quotas = {"pool-0": stale}
+    assert pick(settings, readings=quotas, now=NOW + 899).skipped[0].why == "reserve"
+    choice = pick(settings, readings=quotas, now=NOW + 900)
+    assert choice.pool == "pool-0"
+    assert choice.warnings == ("pool-0: quota unknown",)
+    busy = pick(settings, readings=quotas, running={"pool-0": ("running",)}, now=NOW + 900)
+    assert busy.skipped[0].why == "busy"
 
 
 def test_stale_unavailable_and_null_readings_enforce_retained_reserve_until_reset():

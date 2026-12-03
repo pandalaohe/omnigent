@@ -1041,13 +1041,35 @@ class TileLine:
     source: str | None = None
 
 
+_RESERVE_GRACE_SECONDS = 15 * 60
+_STALE_RESERVE_EXPIRED = "stale_reserve_expired"
+
+
+def _pool_readings_expired(reading: UsageAccountView, now: float) -> bool:
+    observations = reading._pool_observations
+    if observations is None:
+        # Synthetic views and callers without a pool projection carry only local evidence.
+        fresh = bool(
+            (reading.windows and reading.freshness == "fresh")
+            or (reading.balances and reading.balance_freshness == "fresh")
+        )
+        timestamps = [observed_at for _, observed_at in reading._retained_windows.values()]
+        if reading.windows and reading.read_at is not None:
+            timestamps.append(reading.read_at)
+        if reading.balances and reading.balance_read_at is not None:
+            timestamps.append(reading.balance_read_at)
+        observations = fresh, max(timestamps, default=None)
+    fresh, observed_at = observations
+    return not fresh and observed_at is not None and observed_at + _RESERVE_GRACE_SECONDS <= now
+
+
 def tile_line(
     limits: TileLimits,
     reading: UsageAccountView | None,
     floor_off: FloorOff | None,
     now: float,
 ) -> TileLine:
-    """Evaluate fresh window and balance sections, retaining reserve state until reset."""
+    """Evaluate the base quota lines unless the entire pool's evidence has aged out."""
     reserve = limits.reserve
     health = (reading.mark or {}).get("provider_refusal") if reading is not None else None
     if reading is not None and reading.state == "stopped" and isinstance(health, dict):
@@ -1069,7 +1091,15 @@ def tile_line(
         else None,
     )
     if reading is None:
-        return result
+        return replace(
+            result, released=floor_off is not None and floor_off_active(floor_off, None, now)
+        )
+    if reserve is not None and _pool_readings_expired(reading, now):
+        return replace(
+            result,
+            reason=_STALE_RESERVE_EXPIRED,
+            released=floor_off is not None and floor_off_active(floor_off, reading, now),
+        )
 
     def usable_window(candidate: UsageWindowView | None) -> bool:
         return bool(
@@ -1368,6 +1398,17 @@ def candidate_lines(settings, link, request, readings, floor_off, now):
     return tuple(
         (cap, tile_line(cap, readings.get(pool), floor_off.get(pool), now)) for cap in limits
     )
+
+
+def unknown_quota_warning(
+    settings, link, request, readings, floor_off, now, pool
+) -> tuple[str, ...]:
+    if any(
+        line.reason == _STALE_RESERVE_EXPIRED
+        for _, line in candidate_lines(settings, link, request, readings, floor_off, now)
+    ):
+        return (f"{pool}: quota unknown",)
+    return ()
 
 
 def _legacy_max_running(
@@ -2391,6 +2432,7 @@ def plan_choice(
         else:
             state = reading.state if reading is not None else None
         warnings += (f"{pool} may not last until its reset",) if state == "low" else ()
+        warnings += unknown_quota_warning(settings, link, request, readings, floor_off, now, pool)
         key = picked[1][1:]
         slot = winner_slots[key]
         row = tiers[key[2]][key[3]]

@@ -135,6 +135,13 @@ def _fresh(snapshot: dict[str, Any], now: float) -> bool:
 _MAX_RETAINED_WINDOWS = 16
 
 
+def _reserve_read_at(previous: dict[str, Any], observed: float, now: float) -> float:
+    # Replaying a capture must not move its original receipt time forward.
+    if previous.get("read_at") == observed:
+        now = min(now, previous.get("reserve_read_at") or observed)
+    return min(observed, now)
+
+
 def _bound_last_windows(retained: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Keep durable retained reserve history bounded well below the snapshot decode limit."""
     if len(retained) <= _MAX_RETAINED_WINDOWS:
@@ -675,6 +682,7 @@ class AgentQuotaService:
                     "host_id": host_id,
                     "project_snapshot": project,
                     "read_at": captured,
+                    "reserve_read_at": _reserve_read_at(previous or {}, captured, now),
                     "last_attempt_at": captured,
                     "last_attempt_status": "available",
                     "fresh_until": snapshot.get("fresh_until"),
@@ -1075,6 +1083,8 @@ class AgentQuotaService:
                             section.get("read_at"),
                             now,
                         )
+                    previous_reading = record if name == "windows" else section
+                    section["reserve_read_at"] = _reserve_read_at(previous_reading, observed, now)
                     stored[name] = data[name]
                     section.update(read_at=observed, fresh_until=report.fresh_until)
             else:
@@ -1282,6 +1292,7 @@ class AgentQuotaService:
                         now,
                     )
                     record["report"] = report.stored()
+                    record["reserve_read_at"] = _reserve_read_at(record, observed, now)
                     record["read_at"] = observed
                     record["fresh_until"] = report.fresh_until
                     _clear_source_rejection(record, report, now)
@@ -3337,15 +3348,40 @@ class AgentQuotaService:
 
         now = time.time() if now is None else now
         groups = read_provider_groups(self.preferences, context.owner_id)
-        return {
-            canonical_pool(tile.id, groups): tile
-            for tile in self.overview(
-                context.owner_id,
-                now=now,
-                display_source_rejections=False,
-                record_evidence=record_evidence,
-            ).accounts
-        }
+        result: dict[str, UsageAccountView] = {}
+        for tile in self.overview(
+            context.owner_id,
+            now=now,
+            display_source_rejections=False,
+            record_evidence=record_evidence,
+        ).accounts:
+            pool = canonical_pool(tile.id, groups)
+            previous = result.get(pool)
+            if previous and previous._pool_observations and tile._pool_observations:
+                previous_fresh, previous_at = previous._pool_observations
+                fresh, observed_at = tile._pool_observations
+                tile._pool_observations = (
+                    previous_fresh or fresh,
+                    max(previous_at or 0, observed_at or 0) or None,
+                )
+            result[pool] = tile
+        return result
+
+    def _pool_observations(
+        self, records: list[dict[str, Any]], now: float
+    ) -> tuple[bool, float | None]:
+        """Describe pool freshness without changing its primary or retained windows."""
+        return (
+            any(self._freshness(item, now) == "fresh" for item in records),
+            max(
+                (
+                    float(item.get("reserve_read_at") or item["read_at"])
+                    for item in records
+                    if item.get("read_at") is not None
+                ),
+                default=None,
+            ),
+        )
 
     def _native_account(
         self,
@@ -3381,6 +3417,7 @@ class AgentQuotaService:
             product=product,
             display_name=snapshot.get("display_name") or product,
         )
+        view._pool_observations = self._pool_observations([item for _, _, item in records], now)
         view.hosts = [
             UsageHostView(
                 host_id=host_id or "",
@@ -3463,17 +3500,23 @@ class AgentQuotaService:
             display_name=(report.display_name if report else None) or account_id,
             extra_last_windows=extra_retained or None,
         )
+        quota_records = [item for _, _, item in native_records]
         if report is not None:
             view.plan = report.plan
             view.band = report.band
             view.details_url = str(report.details_url) if report.details_url else None
             view.renews_at = report.renews_at
+            if report.windows:
+                quota_records.append(record)
         if isinstance(report, UsageReportV2):
             view.balances = report.balances
             section = (record.get("sections") or {}).get("balances") or {}
             view.balance_read_at = section.get("read_at")
             view.balance_freshness = self._freshness(section, now)
             view.source_type = report.source_type
+            if report.balances:
+                quota_records.append(section)
+        view._pool_observations = self._pool_observations(quota_records, now)
         view.source = record.get("source")
         view.source_at = record.get("source_at")
         host_id = record.get("host_id")
@@ -3789,7 +3832,14 @@ class AgentQuotaService:
                     self._accounts[key] = self._merge_hydrated_record(
                         self._accounts.get(key),
                         record,
-                        ("report", "read_at", "fresh_until", "pinned_window", "reset_marks"),
+                        (
+                            "report",
+                            "read_at",
+                            "reserve_read_at",
+                            "fresh_until",
+                            "pinned_window",
+                            "reset_marks",
+                        ),
                     )
                     continue
                 if not storage_key.startswith("usage.agent."):
@@ -3802,7 +3852,14 @@ class AgentQuotaService:
                 self._display[key] = self._merge_hydrated_record(
                     self._display.get(key),
                     record,
-                    ("snapshot", "read_at", "fresh_until", "pinned_window", "reset_marks"),
+                    (
+                        "snapshot",
+                        "read_at",
+                        "reserve_read_at",
+                        "fresh_until",
+                        "pinned_window",
+                        "reset_marks",
+                    ),
                 )
                 if dirty_key in self._dirty:
                     self._dirty[dirty_key] = self._display[key]

@@ -2285,6 +2285,55 @@ async def test_named_quota_lines(choice_env, used, user_named, exempt, code, sch
         assert response.json()["detail"]["code"] == code
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unknown_pool", ["pool-0", "pool-1"])
+async def test_named_pick_warns_about_the_final_pool(choice_env, unknown_pool):
+    from omnigent.usage.contract import UsageReport
+
+    env = choice_env
+    for pool in ("pool-0", "pool-1"):
+        env.settings["limits"].setdefault(pool, {})["reserve"] = {
+            "mode": "total",
+            "window": "7d",
+            "pct": 15,
+        }
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    now = time.time()
+    healthy_pool = "pool-1" if unknown_pool == "pool-0" else "pool-0"
+    env.app.state.agent_quota_service.report_account(
+        RESERVED_USER_LOCAL,
+        healthy_pool,
+        UsageReport.model_validate(
+            {
+                "observed_at": now,
+                "windows": [{"id": "7d", "percent_used": 25, "resets_at": now + 86400}],
+            }
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        RESERVED_USER_LOCAL,
+        unknown_pool,
+        UsageReport.model_validate(
+            {
+                "observed_at": now - 1000,
+                "fresh_until": now - 950,
+                "windows": [{"id": "7d", "percent_used": 96, "resets_at": now + 86400}],
+            }
+        ),
+        now=now - 1000,
+    )
+    named = await create(env, agent_id=env.agents[1]["id"], choice_reason="specific need")
+    assert named.status_code == 201, named.text
+    choice = named.json()["session_choice"]
+    assert choice["pool"] == "pool-1"
+    assert choice["warnings"] == (["pool-1: quota unknown"] if unknown_pool == "pool-1" else [])
+
+
 def save_rules(env, rules):
     env.settings.update(schemaVersion=2, limitRules=rules, limits={})
     env.settings["hosts"][HOST]["work"] = env.settings["hosts"][HOST]["work"][:1]

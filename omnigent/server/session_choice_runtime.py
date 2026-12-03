@@ -64,6 +64,7 @@ from omnigent.server.session_choice import (
     resolved_link,
     state_for,
     tile_line,
+    unknown_quota_warning,
 )
 from omnigent.server.session_choice_external import (
     ExternalRefusal,
@@ -2362,6 +2363,11 @@ async def admit_create(
                         "reset": failure.until,
                     },
                 )
+            warnings = tuple(
+                warning
+                for warning in choice.warnings
+                if warning != f"{choice.pool}: quota unknown"
+            )
             choice = replace(
                 choice,
                 outcome="pick",
@@ -2370,6 +2376,8 @@ async def admit_create(
                 pool=pool,
                 reason="Named by user" if body.user_named else body.choice_reason,
                 flags=("user_named" if body.user_named else "choice_reason",),
+                warnings=warnings
+                + unknown_quota_warning(settings, link, request, readings, floors, now, pool),
                 notes=model_notes(link, request),
                 model_was_omitted=model_was_omitted,
             )
