@@ -616,7 +616,7 @@ def create_agent_quota_router(
             request, range_key, from_date, to_date, tz, account, include == "models", chart=chart
         )
 
-    @router.get("/me/usage/issues")
+    @router.get("/me/usage/issues", operation_id="read_activity_v1_me_usage_issues_get")
     async def read_issues(
         request: Request,
         range_key: Annotated[RangeKey, Query(alias="range")] = "d7",

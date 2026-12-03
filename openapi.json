@@ -38213,7 +38213,7 @@
     },
     "/v1/me/usage/issues": {
       "get": {
-        "operationId": "read_issues_v1_me_usage_issues_get",
+        "operationId": "read_activity_v1_me_usage_issues_get",
         "parameters": [
           {
             "in": "query",

@@ -1257,9 +1257,9 @@ async def test_activity_chart_is_optional_and_projects_both_units(service, monke
     assert own_period["chart"]["tokens"][-1]["now"] == 90
     assert item["hosts"][0]["share_pct"] == 100
     schema = app.openapi()
-    assert "chart" not in {
-        p["name"] for p in schema["paths"]["/v1/me/usage/issues"]["get"]["parameters"]
-    }
+    issues = schema["paths"]["/v1/me/usage/issues"]["get"]
+    assert issues["operationId"] == "read_activity_v1_me_usage_issues_get"
+    assert "chart" not in {parameter["name"] for parameter in issues["parameters"]}
     assert (
         schema["paths"]["/v1/me/usage/activity"]["get"]["responses"]["200"]["content"][
             "application/json"
