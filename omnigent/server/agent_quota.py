@@ -1426,16 +1426,24 @@ class AgentQuotaService:
         self._hydrate(owner)
         key = (current_workspace_id(), owner, account_id)
         hours_store, requests_store = self.hours_store, self.requests_store
-        cleaned = run_usage_cleanup(
+        deleted_requests = False
+
+        def delete_requests() -> None:
+            nonlocal deleted_requests
+            # A retry of a failed batch must retain previously committed deletions.
+            while requests_store is not None and requests_store.delete_account_batch(
+                owner, account_id
+            ):
+                deleted_requests = True
+
+        run_usage_cleanup(
             hours=lambda: hours_store.delete_account(owner, account_id) if hours_store else None,
-            requests=lambda: (
-                requests_store.delete_account(owner, account_id) if requests_store else False
-            ),
+            requests=delete_requests,
         )
         with self._lock:
             record = self._accounts.get(key)
             if record is None:
-                return bool(cleaned["requests"])
+                return deleted_requests
             self._accounts.pop(key)
             self._dirty[(key[0], owner, self._account_key(account_id))] = _DELETE
             product = record.get("product")

@@ -275,7 +275,7 @@ def test_account_and_user_deletion_removes_rows_and_hours(
 
     hours_store.delete_account(OWNER, "acct-a")
     assert store.has_scope_rows(OWNER, hour=HOUR, accounts=("acct-a",))
-    assert store.delete_account(OWNER, "acct-a")
+    assert [store.delete_account_batch(OWNER, "acct-a") for _ in range(4)] == [1, 1, 1, 0]
     assert store.read_page(OWNER, hour=HOUR, accounts=("acct-a",), limit=10).rows == []
     assert store.read_page(OWNER, hour=HOUR, accounts=("acct-a",), limit=10).sections is None
     assert [
@@ -338,8 +338,8 @@ def test_prune_removes_expired_rows_and_hours_in_batches(
             )
 
     # Batch size of 1 forces multi-batch loop inside prune().
-    assert store.prune_requests(cutoff_epoch=now - 30 * 86400, limit=1) == 1
-    assert store.prune_requests(cutoff_epoch=now - 30 * 86400, limit=5000) >= 1
+    assert store.prune_requests(cutoff_epoch=now - 30 * 86400, limit=1).deleted == 1
+    assert store.prune_requests(cutoff_epoch=now - 30 * 86400, limit=5000).deleted >= 1
 
     for ws in (0, 9):
         with workspace_scope(ws):
@@ -399,7 +399,57 @@ def test_prune_preserves_timestamp_refreshed_after_selection(db_uri: str) -> Non
     assert refreshes == [True]
     page = store.read_page(OWNER, hour=HOUR, accounts=("acct-alpha",))
     assert [row.id for row in page.rows] == ["refreshed"]
-    assert removed == 1
+    assert removed.selected == 2
+    assert removed.deleted == 1
+
+
+def test_retention_continues_after_entire_batch_is_refreshed(db_uri, monkeypatch) -> None:
+    store = UsageRequestsStore(db_uri)
+    evidence = UsageEvidenceService(UsageEvidenceStore(db_uri), requests_store=store)
+    now = HOUR + 900
+    old_hour = HOUR - 91 * 86400
+    store.ingest(
+        OWNER,
+        [
+            _record("refreshed", at="2026-08-01T10:00:00Z"),
+            _record("expired", at="2026-08-01T11:00:00Z"),
+        ],
+        [("acct-alpha", old_hour, {"relay": UsageRequestSection(state="ok")})],
+        now=now,
+    )
+    monkeypatch.setattr("omnigent.server.usage_evidence.now_epoch", lambda: now)
+    prune_batch = store.prune_requests
+    monkeypatch.setattr(
+        store,
+        "prune_requests",
+        lambda *, cutoff_epoch: prune_batch(cutoff_epoch=cutoff_epoch, limit=1),
+    )
+    refreshed = False
+
+    def refresh_first_candidate(state) -> None:
+        nonlocal refreshed
+        if (
+            not refreshed
+            and state.is_delete
+            and state.statement.table.name == SqlUsageRequestRow.__tablename__
+        ):
+            state.session.connection().execute(
+                update(SqlUsageRequestRow)
+                .where(SqlUsageRequestRow.request_id == "refreshed")
+                .values(at=parse_at_us("2026-11-05T12:15:00Z"))
+            )
+            refreshed = True
+
+    sql_event.listen(Session, "do_orm_execute", refresh_first_candidate)
+    try:
+        evidence.prune()
+    finally:
+        sql_event.remove(Session, "do_orm_execute", refresh_first_candidate)
+
+    assert refreshed
+    assert store.prune_requests(cutoff_epoch=now - 90 * 86400).selected == 0
+    page = store.read_page(OWNER, hour=HOUR, accounts=("acct-alpha",))
+    assert [row.id for row in page.rows] == ["refreshed"]
 
 
 def test_concurrent_replay_has_one_acceptor(db_uri: str) -> None:

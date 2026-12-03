@@ -1527,7 +1527,9 @@ async def test_requests_maximum_key_cursor_round_trip(service, monkeypatch) -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["only-hour", "unbound-owned", "expired-proxy-cursor"])
+@pytest.mark.parametrize(
+    "scenario", ["only-hour", "proxy-unavailable", "unbound-owned", "expired-proxy-cursor"]
+)
 async def test_requests_transition_without_local_rows(service, monkeypatch, scenario) -> None:
     monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
     service.report_account(
@@ -1540,7 +1542,9 @@ async def test_requests_transition_without_local_rows(service, monkeypatch, scen
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             endpoint = "/v1/me/usage/requests"
-            if scenario == "only-hour":
+            if scenario in ("only-hour", "proxy-unavailable"):
+                if scenario == "proxy-unavailable":
+                    gateway.status_override = (503, {"error": "upstream-unavailable"})
                 push = await client.post(
                     endpoint,
                     json={
@@ -1560,7 +1564,8 @@ async def test_requests_transition_without_local_rows(service, monkeypatch, scen
                 )
                 assert response.status_code == 200
                 body = response.json()
-                assert [row["id"] for row in body["rows"]] == ["req-00", "req-01"]
+                expected_ids = [] if scenario == "proxy-unavailable" else ["req-00", "req-01"]
+                assert [row["id"] for row in body["rows"]] == expected_ids
                 assert body["state"] == "partial"
                 assert body["sections"]["relay"]["state"] == "partial"
                 assert gateway.requests[0][1]["account"] == ["acct-alpha"]
@@ -1588,6 +1593,35 @@ async def test_requests_transition_without_local_rows(service, monkeypatch, scen
                 assert len(gateway.requests) == 1
     finally:
         gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_request_only_account_delete_keeps_committed_progress_after_retry(
+    service, monkeypatch
+) -> None:
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    app = _make_intake_app(service)
+    store = service.requests_store
+    delete_batch = store._delete_batch
+    batch_calls = 0
+
+    def fail_first_confirmation(session, owner, account):
+        nonlocal batch_calls
+        batch_calls += 1
+        if batch_calls == 2:
+            raise RuntimeError("confirmation interrupted")
+        return delete_batch(session, owner, account)
+
+    monkeypatch.setattr(store, "_delete_batch", fail_first_confirmation)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        push = await client.post("/v1/me/usage/requests", json={"rows": [_local_row("delete-me")]})
+        assert push.json()["accepted"] == 1
+        response = await client.delete("/v1/me/usage/accounts/acct-alpha")
+        assert response.status_code == 204
+        assert batch_calls == 3
+        assert (await client.delete("/v1/me/usage/accounts/acct-alpha")).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -1621,7 +1655,9 @@ def test_usage_cleanup_retries_only_failed_stores(service, kind, permanent) -> N
         calls.append("requests")
         if permanent:
             raise RuntimeError("requests failure")
-        return 0 if kind == "retention" else True
+        if kind == "retention":
+            return SimpleNamespace(selected=0)
+        return int(calls.count("requests") == 1)
 
     if kind == "retention":
         cleanup = UsageEvidenceService(
@@ -1631,7 +1667,7 @@ def test_usage_cleanup_retries_only_failed_stores(service, kind, permanent) -> N
         ).prune
     else:
         service.hours_store = SimpleNamespace(delete_account=clean_hours)
-        service.requests_store = SimpleNamespace(delete_account=clean_requests)
+        service.requests_store = SimpleNamespace(delete_account_batch=clean_requests)
 
         def cleanup():
             return service.delete_account(OWNER, "acct-alpha")
@@ -1647,4 +1683,9 @@ def test_usage_cleanup_retries_only_failed_stores(service, kind, permanent) -> N
     else:
         result = cleanup()
         assert result is (True if kind == "account" else None)
-        assert calls == ["hours", "requests", "hours"]
+        expected_calls = (
+            ["hours", "requests", "hours"]
+            if kind == "retention"
+            else ["hours", "requests", "requests", "hours"]
+        )
+        assert calls == expected_calls

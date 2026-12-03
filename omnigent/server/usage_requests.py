@@ -695,12 +695,17 @@ async def fetch_usage_requests(
                     return (
                         await _read_local(filters.cursor) if filters.cursor is not None else local
                     )
-                page = await _proxy_usage_requests(
-                    filters,
-                    request_source=request_source,
-                    upstream_accounts=upstream_accounts,
-                    timeout_s=timeout_s,
-                )
+                try:
+                    page = await _proxy_usage_requests(
+                        filters,
+                        request_source=request_source,
+                        upstream_accounts=upstream_accounts,
+                        timeout_s=timeout_s,
+                    )
+                except UsageRequestsError as exc:
+                    if local.sections and exc.status_code in {502, 503, 504}:
+                        return local.model_copy(update={"state": "partial"})
+                    raise
                 if local.sections:
                     sections = {**(page.sections or {}), **local.sections}
                     state = (

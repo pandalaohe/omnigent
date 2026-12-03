@@ -358,9 +358,11 @@ class UsageEvidenceService:
                 pass
 
         def prune_requests() -> None:
-            while self.requests_store is not None and self.requests_store.prune_requests(
-                cutoff_epoch=requests_cutoff
+            while (
+                self.requests_store is not None
+                and self.requests_store.prune_requests(cutoff_epoch=requests_cutoff).selected
             ):
+                # A full batch may have been refreshed between selection and deletion.
                 pass
 
         run_usage_cleanup(

@@ -50,6 +50,12 @@ _DELETE_BATCH_SIZE = 100
 MAX_HOUR_SECTIONS_JSON_BYTES = 16_000
 
 
+@dataclass(frozen=True)
+class UsageRequestPruneBatch:
+    selected: int
+    deleted: int
+
+
 def encode_hour_sections(sections: Mapping[str, UsageRequestSection]) -> str:
     return json.dumps(
         {
@@ -636,19 +642,16 @@ class UsageRequestsStore:
                 return len(keys)
         return 0
 
-    def delete_account(self, owner: str, account: str) -> bool:
-        """Remove one usage account's request data in bounded transactions."""
+    def delete_account_batch(self, owner: str, account: str) -> int:
+        """Remove one batch of a usage account's request data."""
 
         def write(session: Session) -> int:
             self._lock(session, owner)
             return self._delete_batch(session, owner, account)
 
-        deleted = False
-        while run_write_transaction(
+        return run_write_transaction(
             self.sessions._write_session(), "delete_usage_request_account", write
-        ):
-            deleted = True
-        return deleted
+        )
 
     @staticmethod
     def delete_tombstoned_owner(session: Session, owner: str) -> int:
@@ -658,14 +661,14 @@ class UsageRequestsStore:
             return 0
         return UsageRequestsStore._delete_batch(session, owner, None)
 
-    def prune_requests(self, *, cutoff_epoch: int, limit: int = 5000) -> int:
+    def prune_requests(self, *, cutoff_epoch: int, limit: int = 5000) -> UsageRequestPruneBatch:
         """Delete one bounded batch of expired request rows and hours across all workspaces."""
         if not 1 <= limit <= 5000:
             raise ValueError("prune limit must be between 1 and 5000")
         cutoff_us = int(cutoff_epoch) * 1_000_000
         cutoff_hour = hours_of(int(cutoff_epoch))
 
-        def write(session: Session) -> int:
+        def write(session: Session) -> UsageRequestPruneBatch:
             removed = 0
             row_pk = [
                 SqlUsageRequestRow.workspace_id,
@@ -691,7 +694,8 @@ class UsageRequestsStore:
                 )
                 removed += cast(CursorResult[Any], result).rowcount
 
-            if len(expired_rows) < limit:
+            selected = len(expired_rows)
+            if selected < limit:
                 hour_pk = [
                     SqlUsageRequestHour.workspace_id,
                     SqlUsageRequestHour.owner_id,
@@ -709,8 +713,9 @@ class UsageRequestsStore:
                 # 4 PK cols * 200 = 800 bind parameters (< 999 SQLite limit).
                 for batch in batched(expired_hours, 200):
                     session.execute(delete(SqlUsageRequestHour).where(tuple_(*hour_pk).in_(batch)))
+                selected += len(expired_hours)
                 removed += len(expired_hours)
 
-            return removed
+            return UsageRequestPruneBatch(selected=selected, deleted=removed)
 
         return run_write_transaction(self.sessions._write_session(), "prune_usage_requests", write)
