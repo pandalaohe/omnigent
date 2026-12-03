@@ -487,7 +487,12 @@ function AppShellImpl() {
   const [openPanels, setOpenPanels] = useState<DefaultWorkspaceTab[]>(() =>
     conversationId ? (readSessionWorkspaceState(conversationId).openPanels ?? []) : [],
   );
+  const restoredFixedPageRef = useRef<{
+    conversationId: string | undefined;
+    tab: RightRailTab;
+  } | null>(null);
   const selectRightRailTab = useCallback((next: RightRailTab | null) => {
+    restoredFixedPageRef.current = null;
     // The tabs sidebar shows a page in its tab; the classic selection stays as it was saved.
     if (tabsModeRef.current) {
       const tabsSession = tabsSessionRef.current;
@@ -2018,6 +2023,10 @@ function AppShellImpl() {
       selectedFilePath === null &&
       selectedTerminalKey === null &&
       isDefaultWorkspaceTab(rightRailTab) &&
+      !(
+        restoredFixedPageRef.current?.conversationId === conversationId &&
+        restoredFixedPageRef.current?.tab === rightRailTab
+      ) &&
       !readPinnedWorkspaceTabs().includes(rightRailTab) &&
       !openPanels.includes(rightRailTab)
     )
@@ -2025,6 +2034,7 @@ function AppShellImpl() {
         openPanels.filter((tab) => railTabsAvailable[tab]).at(-1) ?? fallbackWorkspaceTab,
       );
   }, [
+    conversationId,
     rightRailTab,
     openPanels,
     selectedFilePath,
@@ -2702,8 +2712,15 @@ function AppShellImpl() {
   // per-tab file to stash and restore; switching tabs just closes any
   // open file to reveal the picked tab's scope list.
   const handleRightRailTabChange = useCallback(
-    (next: RightRailTab | null, opts?: { explicit?: boolean }) => {
-      selectRightRailTab(next);
+    (next: RightRailTab | null, opts?: { explicit?: boolean; fixed?: boolean }) => {
+      if (opts?.fixed && next !== null) {
+        // The fallback page belongs to the rail even when it isn't pinned.
+        // Don't turn it back into the closable tab the user just removed.
+        restoredFixedPageRef.current = { conversationId, tab: next };
+        setRightRailTab(next);
+      } else {
+        selectRightRailTab(next);
+      }
       // Browser/side-chat are dynamic soft-tab modes, and WorkspacePanel's
       // fallback redirect is automatic — neither is the user's own pick, so
       // neither becomes the last explicit tab new sessions inherit.
@@ -2722,7 +2739,7 @@ function AppShellImpl() {
         setSelectedTerminalKey(null);
       }
     },
-    [selectedFilePath, selectedTerminalKey, clearFileViewerUrl, selectRightRailTab],
+    [conversationId, selectedFilePath, selectedTerminalKey, clearFileViewerUrl, selectRightRailTab],
   );
   const closeWorkspacePanel = useCallback(
     (tab: DefaultWorkspaceTab) => {
@@ -2899,9 +2916,16 @@ function AppShellImpl() {
   // Side-chat and sub-agent tabs opened elsewhere must stay reachable from a
   // phone's drawer even where this viewer or harness can't start side chats.
   const [hasSideChatTabs, setHasSideChatTabs] = useState(false);
-  const mobileTabDrawer = shellsPanelOpen ? "shells" : sideChatsPanelOpen ? "sidechat" : null;
+  const mobileTabDrawer =
+    panelOpen && !terminalFirst
+      ? "expanded-shell"
+      : shellsPanelOpen
+        ? "shells"
+        : sideChatsPanelOpen
+          ? "sidechat"
+          : null;
   const mobileDrawerHasTabs =
-    mobileTabDrawer === "shells" ? openTerminals.length > 0 : hasSideChatTabs;
+    mobileTabDrawer === "sidechat" ? hasSideChatTabs : openTerminals.length > 0;
   const previousMobileTabsRef = useRef({
     conversationId,
     drawer: mobileTabDrawer,
@@ -2925,7 +2949,8 @@ function AppShellImpl() {
       return;
 
     const saved = mobileViewBeforeTabsRef.current;
-    if (mobileTabDrawer === "shells") setShellsPanelOpen(false);
+    if (mobileTabDrawer === "expanded-shell") setPanelInitialKey(null);
+    else if (mobileTabDrawer === "shells") setShellsPanelOpen(false);
     else setSideChatsPanelOpen(false);
     showMobileWorkspaceView(
       (saved?.conversationId === conversationId ? saved?.view : null) ??
@@ -2938,10 +2963,12 @@ function AppShellImpl() {
     mobileDrawerHasTabs,
     showFilesPanel,
     showMobileWorkspaceView,
+    setPanelInitialKey,
   ]);
 
   const openTerminalsPanel = useCallback(
     (key: string) => {
+      if (mobileViewport) captureMobileViewBeforeTabs();
       setSelectedFilePath(null); // close file viewer
       clearFileViewerUrl();
       setExecutionLogsKey(null); // close execution-logs panel
@@ -2952,7 +2979,7 @@ function AppShellImpl() {
       setGithubPanelOpen(false); // close mobile github drawer
       setPanelInitialKey(key);
     },
-    [clearFileViewerUrl, setPanelInitialKey],
+    [captureMobileViewBeforeTabs, clearFileViewerUrl, mobileViewport, setPanelInitialKey],
   );
 
   // Open a shell as a tab in the desktop workspace rail (the mobile path
@@ -4201,7 +4228,6 @@ function AppShellImpl() {
                     onBrowserTabOpened={revealRightPanel}
                     onTabShortcut={handleWorkspaceTabShortcut}
                     onReveal={revealRightPanel}
-                    onHide={rightPanelOpen ? toggleRightPanel : undefined}
                     changedCount={changedCount}
                     subagentsWorking={subagentsWorking}
                     agentCount={agentCount}

@@ -51,6 +51,7 @@ import {
 import {
   type DefaultWorkspaceTab,
   defaultWorkspaceTabs,
+  isDefaultWorkspaceTab,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
@@ -761,9 +762,13 @@ interface WorkspacePanelProps {
   /**
    * Switch rail tabs. AppShell owns the side effects (clearing any open
    * file + its comments + URL) so they can't drift from the tab state.
-   * ``explicit: false`` marks an automatic redirect (not a user pick).
+   * ``explicit: false`` marks an automatic redirect, and ``fixed`` restores
+   * a page without creating an unpinned strip tab for it.
    */
-  onRightRailTabChange: (next: RightRailTab | null, opts?: { explicit?: boolean }) => void;
+  onRightRailTabChange: (
+    next: RightRailTab | null,
+    opts?: { explicit?: boolean; fixed?: boolean },
+  ) => void;
   /** Unpinned built-in pages opened as closable tabs for this session. */
   openPanels: DefaultWorkspaceTab[];
   onClosePanel: (tab: DefaultWorkspaceTab) => void;
@@ -783,8 +788,6 @@ interface WorkspacePanelProps {
   onTabShortcut?: (tab: RightRailTab) => void;
   /** Reveal the workspace when a global shortcut opens a tab. */
   onReveal?: () => void;
-  /** Hide the rail; desktop Close uses it when no tab on screen can close. */
-  onHide?: () => void;
   /** Count of changed files, shown as the Changes tab badge. */
   changedCount: number;
   /** How many child agents are actively working (Agents tab badge). */
@@ -1008,7 +1011,6 @@ function WorkspacePanelImpl({
   onBrowserTabOpened,
   onTabShortcut,
   onReveal,
-  onHide,
   changedCount,
   subagentsWorking,
   agentCount,
@@ -1773,12 +1775,14 @@ function WorkspacePanelImpl({
     event.stopPropagation();
     selectPermanentTab(tab);
   };
-  const browserFallbackTab = visibleOpenPanels.at(-1) ?? visiblePermanentTabs[0] ?? null;
   const fixedPage =
     selectedFilePath === null &&
     selectedTerminalKey === null &&
     rightRailTab !== null &&
-    visiblePermanentTabs.some((tab) => tab === rightRailTab)
+    (rightRailTab === "archive" ||
+      visiblePermanentTabs.some((tab) => tab === rightRailTab) ||
+      ((rightRailTab === "files" || rightRailTab === "subagents") &&
+        !visibleOpenPanels.includes(rightRailTab)))
       ? rightRailTab
       : null;
   const fixedPageBeforeTabsRef = useRef<RightRailTab | null>(null);
@@ -1797,8 +1801,8 @@ function WorkspacePanelImpl({
     const lastTabLeft =
       previous.conversationId === conversationId && openTabCount === 0 && previous.hasNonFileTabs;
     const returnPage = before ?? (showFilesPanel ? "files" : "subagents");
-    if (open && lastTabLeft && visiblePermanentTabs.length > 0 && rightRailTab !== returnPage) {
-      onRightRailTabChange(returnPage, { explicit: false });
+    if (open && lastTabLeft && rightRailTab !== returnPage) {
+      onRightRailTabChange(returnPage, { explicit: false, fixed: true });
       return;
     }
     if (open && fixedPage !== null) fixedPageBeforeTabsRef.current = fixedPage;
@@ -1811,7 +1815,27 @@ function WorkspacePanelImpl({
       selectedFilePath === null &&
       selectedTerminalKey === null
     ) {
-      onRightRailTabChange(before ?? browserFallbackTab, { explicit: false });
+      if (open) {
+        const keys = JSON.parse(openTabsSignature) as string[];
+        const remaining = panelOptionsRef.current.filter(
+          (option) => keys.includes(option.key) && !option.disabled,
+        );
+        // Browser tabs sit before side chats. Prefer the closest tab to the
+        // left, then the first one to the right.
+        const neighbour =
+          rightRailTab === "browser"
+            ? (remaining.findLast((option) => !option.key.startsWith("sidechat:")) ?? remaining[0])
+            : remaining.at(-1);
+        if (neighbour !== undefined) {
+          if (isDefaultWorkspaceTab(neighbour.key)) {
+            onRightRailTabChange(neighbour.key, { explicit: false });
+          } else {
+            neighbour.select();
+          }
+          return;
+        }
+      }
+      onRightRailTabChange(returnPage, { explicit: false, fixed: true });
     }
   }, [
     rightRailTab,
@@ -1821,13 +1845,12 @@ function WorkspacePanelImpl({
     conversationId,
     selectedFilePath,
     selectedTerminalKey,
-    browserFallbackTab,
     open,
+    openTabsSignature,
     openTabCount,
     hasNonFileTabs,
     fixedPage,
     showFilesPanel,
-    visiblePermanentTabs.length,
     onRightRailTabChange,
   ]);
   // Whether the picker's current interaction came from the pointer or the
@@ -1931,7 +1954,8 @@ function WorkspacePanelImpl({
   const filesPanelMounted = showFilesPanel && !pending && scopeView === "files";
   const filesPanelActive = filesPanelMounted && !terminalShown && selectedFilePath === null;
   // Desktop Close (⌘W / Ctrl+W) while the rail, or its embedded browser view,
-  // has focus: close the tab on screen, or hide the rail on a fixed page.
+  // has focus: close the tab on screen. A fixed page consumes Close so
+  // only the workspace collapse control and shortcut can hide the rail.
   // Otherwise AppShell's handler leaves the session.
   useDesktopCommand(
     "close",
@@ -1958,11 +1982,8 @@ function WorkspacePanelImpl({
         void closeBrowserTab(browsers.selected);
       } else if (openPanel !== undefined) {
         closePanel(openPanel);
-      } else if (onHide) {
-        onHide();
-        return true;
       } else {
-        return false;
+        return true;
       }
       // Keep focus in the rail, so the next Close closes the tab shown next.
       railContentRef.current?.focus({ preventScroll: true });
@@ -1971,19 +1992,24 @@ function WorkspacePanelImpl({
     { priority: 10 },
   );
   // Back to the tab, and the focus, that a just-opened browser tab came from.
-  const returnFrom = ({ railTab, focus }: ReturnPoint) => {
+  const returnFrom = ({ tabId, railTab, focus }: ReturnPoint) => {
     returnPointRef.current = null;
-    if (open && railTab !== null && openTerminals.includes(railTab)) {
+    const survivingTab =
+      open && railTab !== null && railTab !== `browser:${tabId}` && openTabKeys.includes(railTab);
+    if (survivingTab && openTerminals.includes(railTab)) {
       // A shell takes focus when shown; only let it if focus was in the rail.
       openTerminalTab(railTab, { focus: focus !== null && "rail" in focus });
-    } else if (open) {
+    } else if (survivingTab) {
       panelOptions.find((option) => option.key === railTab)?.select();
     }
     if (focus && "element" in focus) {
       if (focus.element.isConnected) focus.element.focus();
     } else if (focus && "browser" in focus && railTab?.startsWith("browser:")) {
-      const tabId = railTab.slice("browser:".length);
-      setBrowserFocus({ viewId: browserViewId(conversationId, tabId), target: focus.browser });
+      const returnTabId = railTab.slice("browser:".length);
+      setBrowserFocus({
+        viewId: browserViewId(conversationId, returnTabId),
+        target: focus.browser,
+      });
     }
   };
   returnFromRef.current = returnFrom;
