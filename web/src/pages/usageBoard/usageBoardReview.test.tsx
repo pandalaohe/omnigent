@@ -383,6 +383,60 @@ describe("arrangement", () => {
   });
 });
 
+describe("Pools signals", () => {
+  it("shows server attention for visible pools and opens the indicated quota window", async () => {
+    const data = usageBoardData();
+    data.attention = [
+      {
+        account_id: "codex",
+        severity: "critical",
+        reasons: ["over_90"],
+        window_id: "7d",
+        used_pct: 94,
+        reset_at: null,
+      },
+      {
+        account_id: "claude",
+        severity: "warning",
+        reasons: ["stale_report"],
+        window_id: null,
+        used_pct: null,
+        reset_at: null,
+      },
+    ];
+    mocks.board.current = { ...DEFAULT_USAGE_CONTEXT_PREFERENCES.board, hidden: ["claude"] };
+    mocks.overview.current = { ...LOADED, data };
+    renderBoard();
+    expect(screen.getByText("Needs attention · 1")).toBeTruthy();
+    expect(within(screen.getByTestId("usage-overview")).getByText("Over 90% used")).toBeTruthy();
+    const section = screen.getByText("Needs attention · 1").closest("details")!;
+    section.open = true;
+    fireEvent.click(within(section).getByRole("button", { name: /Codex.*Over 90% used/ }));
+    const drawer = await screen.findByRole("dialog");
+    expect(drawer.querySelector("[data-focused=true]")).toBeTruthy();
+    expect(screen.getByTestId("board-location")).toHaveTextContent("quotaFocus=7d");
+  });
+
+  it("links a host's reported reading to its pool and shows its freshness", async () => {
+    const data = usageBoardData();
+    const host = data.accounts[0].hosts[0];
+    host.observed_at = host.read_at;
+    host.freshness = "old";
+    mocks.overview.current = { ...LOADED, data };
+    renderBoard();
+    const section = screen.getByText("Reported by host").closest("details")!;
+    section.open = true;
+    const entry = within(section).getByRole("button", {
+      name: /workstation.*Codex.*Stale reading/,
+    });
+    expect(entry.querySelector("time")).toHaveAttribute("datetime");
+    fireEvent.click(entry);
+    const drawer = await screen.findByRole("dialog");
+    expect(within(drawer).getByText(/Stale reading/)).toBeTruthy();
+    expect(screen.getByTestId("board-location")).toHaveTextContent("reportHost=h1");
+  });
+});
+
 describe("detail tips on a phone", () => {
   it("opens the window card by tapping its ring", async () => {
     renderBoard("/usage/board?account=codex&view=details");

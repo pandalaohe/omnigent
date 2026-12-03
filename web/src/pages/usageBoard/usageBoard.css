@@ -276,6 +276,36 @@ main[data-shell-header="visible"] .usage-scroll {
 }
 
 /* Bands and tiles */
+.usage-pool-signal {
+  display: flex;
+  min-height: 44px;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  border-radius: 6px;
+  padding: 4px 8px;
+  text-align: start;
+  font-size: var(--usage-fs-xs);
+  overflow-wrap: anywhere;
+}
+.usage-pool-signal:hover {
+  background: var(--usage-band);
+}
+.usage-pool-signal:focus-visible {
+  outline: 2px solid var(--ring);
+}
+.usage-attention-label {
+  border-radius: 4px;
+  padding: 1px 4px;
+  background: var(--usage-warn-bg);
+  color: var(--usage-warn);
+  font-size: var(--usage-fs-xs);
+}
+.usage-attention-label[data-severity="critical"] {
+  background: var(--usage-crit-bg);
+  color: var(--usage-crit);
+}
 .usage-bands {
   display: flex;
   flex-direction: column;

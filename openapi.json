@@ -24145,6 +24145,78 @@
         "title": "UsageAnalysisView",
         "type": "object"
       },
+      "UsageAttention": {
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "reasons": {
+            "items": {
+              "enum": [
+                "over_90",
+                "over_70",
+                "fast_pace",
+                "stale_report",
+                "rejected"
+              ],
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "reset_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reset At"
+          },
+          "severity": {
+            "enum": [
+              "critical",
+              "warning"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "used_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Used Pct"
+          },
+          "window_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Window Id"
+          }
+        },
+        "required": [
+          "account_id",
+          "severity",
+          "reasons"
+        ],
+        "title": "UsageAttention",
+        "type": "object"
+      },
       "UsageBalance": {
         "properties": {
           "expires_at": {
@@ -24276,6 +24348,22 @@
       },
       "UsageHostView": {
         "properties": {
+          "freshness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "fresh",
+                  "old",
+                  "none"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Freshness"
+          },
           "host_id": {
             "title": "Host Id",
             "type": "string"
@@ -24283,6 +24371,18 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
           },
           "read_at": {
             "anyOf": [
@@ -24327,6 +24427,20 @@
             },
             "title": "Agents",
             "type": "object"
+          },
+          "attention": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UsageAttention"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attention"
           },
           "generated_at": {
             "format": "double",

@@ -43,6 +43,8 @@ export function clearUsagePool(search: URLSearchParams): URLSearchParams {
   next.delete("pool");
   next.delete("focus");
   next.delete("poolView");
+  next.delete("quotaFocus");
+  next.delete("reportHost");
   return next;
 }
 

@@ -37,6 +37,7 @@ import { UsageEvents } from "./UsageEvents";
 import { UsageBalances } from "./UsageBalances";
 import { UsageName } from "./UsageName";
 import { analysisLink, filterFromQuery } from "./usageAnalysisFilters";
+import { hostReportFreshness } from "./UsagePoolSignals";
 
 export function UsageAccountPage({ accountId }: { accountId: string }) {
   const boardPath = useBoardPath();
@@ -46,6 +47,12 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
   const overview = useUsageOverview(enabled);
   const [search] = useSearchParams();
   const focus = search.get("focus");
+  const quotaFocus = search.get("quotaFocus") ?? focus;
+  const reportHost = search.get("reportHost");
+  const reportingHost = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (reportHost) reportingHost.current?.scrollIntoView?.({ block: "nearest" });
+  }, [accountId, reportHost]);
   const { state } = useLocation();
   const [eventsOpen, setEventsOpen] = useState(false);
   const activity = useUsageAccountActivity(accountId, focus, enabled);
@@ -113,7 +120,7 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
 
       <div className="usage-account-detail min-w-0">
         <div className="usage-detail-grid">
-          <UsageAccountQuota account={account} focus={focus} />
+          <UsageAccountQuota account={account} focus={quotaFocus} />
 
           <div className="grid grid-cols-1 gap-2">
             <UsagePoolCost account={account} />
@@ -169,7 +176,7 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
           />
         </details>
         <div className="mt-2 min-w-0">
-          <details className="usage-card usage-fold min-w-0">
+          <details className="usage-card usage-fold min-w-0" open={reportHost ? true : undefined}>
             <summary>{t("overviewHosts")}</summary>
             {account.hosts.length === 0 ? (
               <p className="usage-caption">
@@ -180,7 +187,8 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
                 {account.hosts.map((host) => (
                   <li
                     key={host.host_id || host.name}
-                    className="flex min-h-9 min-w-0 items-center justify-between gap-2 border-t border-border/60 py-1.5 first:border-t-0 text-xs"
+                    ref={host.host_id === reportHost ? reportingHost : undefined}
+                    className="flex min-h-9 min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 py-1.5 first:border-t-0 text-xs"
                   >
                     {!focus && drill.range === (board.range?.key ?? "d7") ? (
                       <Link
@@ -217,6 +225,15 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
                         </span>
                       );
                     })()}
+                    {host.observed_at != null ? (
+                      <span className="text-muted-foreground">
+                        <time dateTime={new Date(host.observed_at * 1000).toISOString()}>
+                          {formatFullDate(host.observed_at)}
+                        </time>
+                        {" · "}
+                        {hostReportFreshness(host)}
+                      </span>
+                    ) : null}
                     <span className="shrink-0 text-muted-foreground">
                       {host.read_at === null
                         ? t("noReading")
@@ -248,11 +265,14 @@ export function UsageAccountQuota({
   const stale = isStale(account);
   const empty = neverRead(account);
   const groups = groupWindows(account.windows);
-  groups.sort((a, b) => Number(b.key === focus) - Number(a.key === focus));
+  const focusKey = groups.find(
+    (group) => group.key === focus || group.windows.some((window) => window.id === focus),
+  )?.key;
+  groups.sort((a, b) => Number(b.key === focusKey) - Number(a.key === focusKey));
   const focusedGroup = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (focus) focusedGroup.current?.scrollIntoView?.({ block: "nearest" });
-  }, [account.id, focus]);
+  }, [account.id, focus, focusKey]);
   return (
     <section className="usage-card">
       <div className="usage-card-head">
@@ -272,9 +292,9 @@ export function UsageAccountQuota({
           return (
             <div
               key={group.key || "main"}
-              ref={group.key === focus ? focusedGroup : undefined}
+              ref={group.key === focusKey ? focusedGroup : undefined}
               data-pool={group.key}
-              data-focused={group.key === focus || undefined}
+              data-focused={group.key === focusKey || undefined}
             >
               {group.tag ? <p className="usage-group-tag">{group.tag}</p> : null}
               <div className="usage-window-grid">

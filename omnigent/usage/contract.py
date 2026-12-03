@@ -371,6 +371,8 @@ class UsageHostView(BaseModel):
     host_id: str
     name: str
     read_at: float | None = None
+    observed_at: float | None = None
+    freshness: Literal["fresh", "old", "none"] | None = None
     windows: list[UsageWindowView] = Field(default_factory=list)
 
 
@@ -411,12 +413,25 @@ class UsageAccountView(BaseModel):
     _retained_windows: dict[str, tuple[UsageWindowView, float]] = PrivateAttr(default_factory=dict)
 
 
+UsageAttentionReason = Literal["over_90", "over_70", "fast_pace", "stale_report", "rejected"]
+
+
+class UsageAttention(BaseModel):
+    account_id: str
+    severity: Literal["critical", "warning"]
+    reasons: list[UsageAttentionReason]
+    window_id: str | None = None
+    used_pct: float | None = None
+    reset_at: float | None = None
+
+
 class UsageOverview(BaseModel):
     schema_version: Literal[1] = 1
     generated_at: float
     tiers: dict[str, float | None]
     accounts: list[UsageAccountView]
     agents: dict[str, dict[str, Any]]
+    attention: list[UsageAttention] | None = None
 
 
 class AnalysisSpan(BaseModel):

@@ -1331,6 +1331,69 @@ async def test_usage_routes_auth_isolation_validation_and_delete(request, db_uri
 
 
 @pytest.mark.asyncio
+async def test_usage_overview_attention_and_host_observations_are_owner_scoped(request, db_uri):
+    app = request.getfixturevalue("auth_app")
+    service = app.state.agent_quota_service
+    service.usage_enabled = True
+    other = "other@example.test"
+    _make_user(db_uri, OWNER, is_admin=False)
+    _make_user(db_uri, other, is_admin=False)
+    service.host_store.upsert_on_connect(HOST, "Host", OWNER)
+    now = int(time.time())
+    old = now - 3700
+    window = {
+        "id": "weekly",
+        "kind": "weekly",
+        "percent_used": 94,
+        "window_minutes": 10080,
+        "resets_at": now + 4 * 86400,
+    }
+    for account_id, observed in (("fresh-pool", now), ("old-pool", old)):
+        service.report_account(
+            OWNER,
+            account_id,
+            usage_report(windows=[window], observed_at=observed, host_id=HOST),
+            now=observed,
+        )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/me/usage", headers=_headers(OWNER))
+        assert response.status_code == 200
+        payload = response.json()
+        foreign = await client.get("/v1/me/usage", headers=_headers(other))
+        assert foreign.status_code == 200
+        assert "attention" not in foreign.json()
+        assert "fresh-pool" not in {item["id"] for item in foreign.json()["accounts"]}
+    assert payload["attention"] == [
+        {
+            "account_id": "fresh-pool",
+            "severity": "critical",
+            "reasons": ["over_90", "fast_pace"],
+            "window_id": "weekly",
+            "used_pct": 94,
+            "reset_at": window["resets_at"],
+        },
+        {
+            "account_id": "old-pool",
+            "severity": "warning",
+            "reasons": ["stale_report"],
+            "window_id": None,
+            "used_pct": None,
+            "reset_at": None,
+        },
+    ]
+    accounts = {item["id"]: item for item in payload["accounts"]}
+    for account_id, observed, expected in (("fresh-pool", now, "fresh"), ("old-pool", old, "old")):
+        host = accounts[account_id]["hosts"][0]
+        assert (host["host_id"], host["observed_at"], host["freshness"]) == (
+            HOST,
+            observed,
+            expected,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("version", [1, 2])
 async def test_deployment_off_keeps_quota_ingest_and_hides_usage_display(db_uri, version):
     service = service_with_store(db_uri)

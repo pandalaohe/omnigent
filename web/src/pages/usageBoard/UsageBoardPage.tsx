@@ -13,6 +13,7 @@ import { UsageBoardFrame } from "./UsageBoardFrame";
 import { useUsageOverview } from "./usageBoardData";
 import { useUsageActivity } from "./usageActivityData";
 import { UsagePoolGroups } from "./UsagePoolGroups";
+import { UsagePoolSignals } from "./UsagePoolSignals";
 import { onBoardAccounts } from "./usageBoardLayout";
 import { t } from "./usageText";
 
@@ -21,7 +22,14 @@ export function UsageBoardPage() {
   const overview = useUsageOverview(true);
   const [search, setSearch] = useSearchParams();
   const rawAccounts = overview.data?.accounts ?? [];
-  const hasPools = onBoardAccounts(board, rawAccounts).length > 0;
+  const visibleAccounts = onBoardAccounts(board, rawAccounts);
+  const hasPools = visibleAccounts.length > 0;
+  const visibleIds = new Set(visibleAccounts.map(({ id }) => id));
+  const attention = new Map(
+    overview.data?.attention
+      ?.filter((item) => visibleIds.has(item.account_id))
+      .map((item) => [item.account_id, item]),
+  );
   const location = useLocation();
   const navigate = useNavigate();
   const pool = search.get("settings") === "1" ? null : search.get("pool") || null;
@@ -45,13 +53,20 @@ export function UsageBoardPage() {
     else navigate({ search: poolSearch().toString(), hash: location.hash }, { replace: true });
   }
 
-  function openPool(accountId: string, group?: string) {
-    if (pool === accountId && (group === undefined || group === focus)) {
+  function openPool(
+    accountId: string,
+    group?: string,
+    evidence?: { windowId?: string; hostId?: string },
+  ) {
+    if (!evidence && pool === accountId && (group === undefined || group === focus)) {
       closePool();
       return;
     }
+    const next = poolSearch(accountId, group);
+    if (evidence?.windowId) next.set("quotaFocus", evidence.windowId);
+    if (evidence?.hostId) next.set("reportHost", evidence.hostId);
     navigate(
-      { search: poolSearch(accountId, group).toString(), hash: location.hash },
+      { search: next.toString(), hash: location.hash },
       { replace: !!pool, state: { fromPools: pool ? location.state?.fromPools === true : true } },
     );
   }
@@ -70,13 +85,24 @@ export function UsageBoardPage() {
       error={overview.error}
     >
       {hasPools ? (
-        <UsagePoolGroups
-          accounts={rawAccounts}
-          board={board}
-          amounts={amounts}
-          selected={pool}
-          onOpen={openPool}
-        />
+        <div className="flex min-w-0 flex-col gap-3">
+          <UsagePoolSignals
+            accounts={visibleAccounts}
+            attention={attention}
+            onAttention={(item) =>
+              openPool(item.account_id, undefined, { windowId: item.window_id ?? undefined })
+            }
+            onHost={(accountId, hostId) => openPool(accountId, undefined, { hostId })}
+          />
+          <UsagePoolGroups
+            accounts={rawAccounts}
+            board={board}
+            amounts={amounts}
+            attention={attention}
+            selected={pool}
+            onOpen={openPool}
+          />
+        </div>
       ) : rawAccounts.length === 0 && !overview.error ? (
         <section
           className="usage-card flex flex-col items-start gap-3"

@@ -19,7 +19,7 @@ import {
 } from "@/lib/usageContextPreferences";
 import { UsageTile } from "./UsageTile";
 import type { UsageAmount } from "./usageActivityData";
-import type { UsageAccountView } from "./usageBoardData";
+import type { UsageAccountView, UsageAttention } from "./usageBoardData";
 import {
   boardBands,
   moveTile,
@@ -129,12 +129,14 @@ export function UsagePoolGroups({
   accounts,
   board,
   amounts,
+  attention,
   selected,
   onOpen,
 }: {
   accounts: UsageAccountView[];
   board: UsageBoardPreferences;
   amounts: Map<string, UsageAmount>;
+  attention: Map<string, UsageAttention>;
   selected: string | null;
   onOpen: (account: string, group?: string) => void;
 }) {
@@ -309,6 +311,7 @@ export function UsagePoolGroups({
                     pinnedWindowId={board.windows[account.id]}
                     renewal={renewalOf(account, board.renewals[account.id])}
                     amount={amounts.get(account.id)}
+                    attention={attention.get(account.id)}
                     selected={selected === account.id}
                     onOpen={() => onOpen(account.id)}
                     onOpenGroup={(group) => onOpen(account.id, group)}

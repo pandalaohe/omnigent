@@ -580,8 +580,14 @@ def create_agent_quota_router(
             owner, {account.id: account for account in overview.accounts}, overview.generated_at
         )
         overview.accounts = list(effective.values())
+        from omnigent.usage.attention import usage_attention
+
+        overview.attention = usage_attention(overview.accounts) or None
         return JSONResponse(
-            overview.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"}
+            overview.model_dump(
+                mode="json", exclude={"attention"} if overview.attention is None else None
+            ),
+            headers={"Cache-Control": "private, no-store"},
         )
 
     @router.delete("/me/usage/accounts/{account_id}", status_code=204)

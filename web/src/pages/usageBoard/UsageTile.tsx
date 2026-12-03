@@ -18,7 +18,8 @@ import type { ReactNode } from "react";
 
 import { cn } from "@/lib/utils";
 
-import type { UsageAccountView } from "./usageBoardData";
+import type { UsageAccountView, UsageAttention } from "./usageBoardData";
+import { attentionLabel } from "./UsagePoolSignals";
 import {
   accountTone,
   daysUntil,
@@ -69,6 +70,7 @@ interface UsageTileProps {
   shownModel?: string;
   floorControl?: ReactNode;
   amount?: UsageAmount;
+  attention?: UsageAttention;
   tokens?: boolean;
 }
 
@@ -85,6 +87,7 @@ export function UsageTile({
   shownModel,
   floorControl,
   amount,
+  attention,
   tokens = false,
 }: UsageTileProps) {
   const boardPath = useBoardPath();
@@ -233,6 +236,11 @@ export function UsageTile({
         </span>
         <UsageName className="usage-tile-plan">{plan || "\u00a0"}</UsageName>
       </div>
+      {attention?.reasons[0] ? (
+        <span className="usage-attention-label self-start" data-severity={attention.severity}>
+          {attentionLabel(attention.reasons[0])}
+        </span>
+      ) : null}
       <div className="usage-units">
         {(picks.length
           ? picks

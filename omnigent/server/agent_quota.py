@@ -3383,6 +3383,8 @@ class AgentQuotaService:
                 host_id=host_id or "",
                 name=self._host_name(host_id),
                 read_at=item.get("read_at"),
+                observed_at=item.get("read_at"),
+                freshness=self._freshness(item, now),
                 windows=self._window_views(
                     _native_windows(item.get("snapshot") or {}, product),
                     self._freshness(item, now) == "fresh",
@@ -3485,24 +3487,34 @@ class AgentQuotaService:
             native_record = host_readings.get(host_id, ({}, []))[0]
             if (record.get("read_at") or 0) >= (native_record.get("read_at") or 0):
                 host_readings[host_id] = (record, report.windows)
-        view.hosts = [
-            UsageHostView(
-                host_id=native_host or "",
-                name=self._host_name(native_host),
-                read_at=native_record.get("read_at"),
-                windows=self._window_views(
-                    windows,
-                    self._freshness(native_record, now) == "fresh",
-                    now,
-                    tiers,
-                    None,
-                )[0],
+        view.hosts = []
+        for reporting_host, (reading, windows) in sorted(
+            host_readings.items(),
+            key=lambda entry: entry[0] or "",
+        ):
+            freshness = self._freshness(reading, now)
+            read_at = reading.get("read_at")
+            observed_at = read_at
+            observation_freshness = freshness
+            if reading is record and report is not None:
+                observed_at = float(report.observed_at)
+                if observed_at != read_at:
+                    balances = (record.get("sections") or {}).get("balances") or {}
+                    observation_freshness = (
+                        self._freshness(balances, now)
+                        if balances.get("read_at") == observed_at
+                        else "none"
+                    )
+            view.hosts.append(
+                UsageHostView(
+                    host_id=reporting_host or "",
+                    name=self._host_name(reporting_host),
+                    read_at=read_at,
+                    observed_at=observed_at,
+                    freshness=observation_freshness,
+                    windows=self._window_views(windows, freshness == "fresh", now, tiers, None)[0],
+                )
             )
-            for native_host, (native_record, windows) in sorted(
-                host_readings.items(),
-                key=lambda entry: entry[0] or "",
-            )
-        ]
         return view
 
     def _account_view(
