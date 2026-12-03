@@ -121,6 +121,10 @@ function computeAutoWidth(
   return Math.max(pminEff, Math.min(desired, autoCap));
 }
 
+function clampToRailSpace(width: number, minimum: number, available: number): number {
+  return Math.max(0, Math.min(available, Math.max(minimum, width)));
+}
+
 // ---------------------------------------------------------------------------
 // Module-level normal width store (no-kind fallback + legacy migration)
 // ---------------------------------------------------------------------------
@@ -234,6 +238,8 @@ interface DragTarget {
 interface WideEpisode {
   /** User's chosen middle width, kept even when the viewport constrains it. */
   manualChatWidth?: number;
+  recalledPanelWidth?: number;
+  lastLayout?: { viewport: number; available: number; minimum: number; width: number };
 }
 
 interface WideAnchorState {
@@ -353,16 +359,40 @@ export function useResizableInlinePanel(
     family !== "normal";
   const viewportWidth = typeof window === "undefined" ? null : window.innerWidth;
   const available = viewportWidth === null ? null : viewportWidth - reservedPx - GAP_PX;
-  const wideEpisode = options?.smartWideEpisode ? (wideEpisodeRef.current ?? {}) : null;
   const savedWideWidth = prefs.rememberWidePanelDrag ? prefs.widePanelDragWidthPx : undefined;
-  const recalledChatWidth =
-    wideEpisode !== null &&
-    wideEpisodeRef.current === null &&
-    available !== null &&
-    savedWideWidth !== undefined
-      ? Math.max(chatMinWidthPx, available - Math.max(minWidthPx, savedWideWidth))
+  const wideEpisode = options?.smartWideEpisode
+    ? (wideEpisodeRef.current ?? { recalledPanelWidth: savedWideWidth })
+    : null;
+  const previousLayout = wideEpisode?.lastLayout;
+  const recalledWidth =
+    wideEpisode?.manualChatWidth === undefined ? wideEpisode?.recalledPanelWidth : undefined;
+  const fitTarget = fitTargetRef.current;
+  const resized =
+    previousLayout !== undefined &&
+    viewportWidth !== null &&
+    previousLayout.viewport !== viewportWidth;
+  // Native targets arrive before setBounds. Keep the remembered rail width
+  // through frames moving toward that target, then anchor chat for user resizes.
+  const followingFit =
+    resized &&
+    fitTarget !== null &&
+    viewportWidth > previousLayout.viewport &&
+    viewportWidth >= fitTarget.startWidth &&
+    viewportWidth <= fitTarget.targetWidth + 2;
+  const fitSettled = followingFit && Math.abs(viewportWidth - fitTarget.targetWidth) <= 2;
+  const recalledChatAnchor =
+    recalledWidth !== undefined && resized && !followingFit
+      ? previousLayout.available -
+        clampToRailSpace(recalledWidth, previousLayout.minimum, previousLayout.available)
       : undefined;
-  const wideChatWidth = wideEpisode?.manualChatWidth ?? recalledChatWidth;
+  const minimumDropAnchor =
+    previousLayout !== undefined &&
+    minWidthPx < previousLayout.minimum &&
+    previousLayout.width > previousLayout.available - (wideEpisode?.manualChatWidth ?? chatAutoMin)
+      ? previousLayout.available - previousLayout.width
+      : undefined;
+  const wideChatWidth =
+    minimumDropAnchor ?? wideEpisode?.manualChatWidth ?? recalledChatAnchor ?? chatAutoMin;
 
   const prevWideAnchor = wideAnchorRef.current;
   // Omit `reservedPx` from `wideAnchorKey` so viewport-driven sidebar clamps preserve the lock
@@ -463,12 +493,15 @@ export function useResizableInlinePanel(
 
   let resolvedWidth = baselineWidth;
   if (wideEpisode !== null && available !== null) {
-    resolvedWidth =
-      wideChatWidth === undefined
-        ? computeAutoWidth(available, minWidthPx, reservedPx, chatMinWidthPx, chatAutoMin)
-        : clamp(available - wideChatWidth, minWidthPx, reservedPx, chatMinWidthPx);
-  } else if (smartLayout && family === "normal") {
-    resolvedWidth = clamp(manualEntry?.px ?? desired, minWidthPx, reservedPx, chatMinWidthPx);
+    const wideDesired =
+      recalledWidth !== undefined &&
+      recalledChatAnchor === undefined &&
+      minimumDropAnchor === undefined
+        ? recalledWidth
+        : available - wideChatWidth;
+    resolvedWidth = clampToRailSpace(wideDesired, minWidthPx, available);
+  } else if (smartLayout && family === "normal" && available !== null) {
+    resolvedWidth = clampToRailSpace(manualEntry?.px ?? desired, minWidthPx, available);
   }
   let nextWideAnchor: WideAnchorState | null = null;
   if (isWideLockActive) {
@@ -515,14 +548,26 @@ export function useResizableInlinePanel(
   // Prune closed items for this owner synchronously so a reopened item starts auto again,
   // while items belonging to other sessions remain intact across session switches.
   useLayoutEffect(() => {
-    if (wideEpisode !== null && recalledChatWidth !== undefined) {
-      wideEpisode.manualChatWidth = recalledChatWidth;
+    if (wideEpisode !== null && viewportWidth !== null && available !== null) {
+      wideEpisode.manualChatWidth =
+        (recalledWidth !== undefined && fitSettled ? available - resolvedWidth : undefined) ??
+        minimumDropAnchor ??
+        wideEpisode.manualChatWidth ??
+        recalledChatAnchor;
+      wideEpisode.lastLayout = {
+        viewport: viewportWidth,
+        available,
+        minimum: minWidthPx,
+        width: resolvedWidth,
+      };
     }
     narrowDefaultRef.current = narrowDefault;
     wideEpisodeRef.current = wideEpisode;
     if (!isWideLockActive) {
       wideAnchorRef.current = null;
-      fitTargetRef.current = null;
+      if (wideEpisode === null || fitSettled || (resized && !followingFit)) {
+        fitTargetRef.current = null;
+      }
     } else {
       wideAnchorRef.current = nextWideAnchor;
       if (clearFitTargetAfterCommit) {
@@ -571,9 +616,14 @@ export function useResizableInlinePanel(
   const reservedRef = useRef(reservedPx);
   reservedRef.current = reservedPx;
   const chatMinRef = useRef(chatMinWidthPx);
-  chatMinRef.current = chatMinWidthPx;
+  chatMinRef.current =
+    smartLayout && available !== null
+      ? Math.max(0, Math.min(chatMinWidthPx, available - Math.max(minWidthPx, resolvedWidth)))
+      : chatMinWidthPx;
   const persistEnabledRef = useRef(persistEnabled);
   persistEnabledRef.current = persistEnabled;
+  const smartLayoutRef = useRef(smartLayout);
+  smartLayoutRef.current = smartLayout;
   const onRefitRef = useRef(content?.onRefit);
   onRefitRef.current = content?.onRefit;
   // Frozen at mousedown so content switching mid-drag writes to the item/kind started on.
@@ -630,9 +680,9 @@ export function useResizableInlinePanel(
   useEffect(() => {
     function onResize() {
       setStoredWidthRaw(
-        preferredWidth !== null
-          ? clamp(preferredWidth, minWidthRef.current, 0, chatMinRef.current)
-          : null,
+        smartLayoutRef.current || preferredWidth === null
+          ? preferredWidth
+          : clamp(preferredWidth, minWidthRef.current, 0, chatMinRef.current),
       );
       bumpViewport();
     }
@@ -687,6 +737,7 @@ export function useResizableInlinePanel(
     }
     const episode = wideEpisodeRef.current;
     if (episode !== null) {
+      episode.recalledPanelWidth = undefined;
       episode.manualChatWidth =
         fitPx === null
           ? undefined

@@ -172,6 +172,9 @@ import {
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
   PANE_CORNERS_ENTRY,
+  COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY,
+  WIDE_PANEL_DRAG_ENTRY,
+  REMEMBERED_PANEL_WIDTHS_ENTRY,
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
@@ -1153,43 +1156,48 @@ function WideWorkspaceLayoutSettings() {
     subscribePanelSizePreferences,
     getPanelSizePreferencesSnapshot,
   );
-  const collapseId = useId();
-  const dragId = useId();
   return (
     <>
-      <div className="flex items-start justify-between gap-3">
-        <SettingsLabel
-          label="Collapse the left sidebar when a file or web page opens"
-          note={null}
-          labelId={collapseId}
-          description="The sidebar returns when you switch to a narrow Workspace tab or close Workspace."
-        />
+      <SettingsItem
+        entry={COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY}
+        className="flex items-start justify-between gap-3"
+      >
+        <SettingsEntryLabel entry={COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY} note={null} />
         <Switch
-          aria-labelledby={collapseId}
+          {...settingsControlProps(COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY)}
           checked={prefs.collapseSidebarForWideContent === true}
           onCheckedChange={(value) =>
             writeWideLayoutSetting("collapseSidebarForWideContent", value)
           }
           className="mt-0.5 shrink-0"
         />
-      </div>
-      <div className="mt-4 flex items-start justify-between gap-3 border-t border-border pt-4">
-        <SettingsLabel label="When you resize a wide panel" note={null} labelId={dragId} />
-        <Select
-          value={prefs.rememberWidePanelDrag ? "remember" : "once"}
-          onValueChange={(value) =>
-            writeWideLayoutSetting("rememberWidePanelDrag", value === "remember")
-          }
-        >
-          <SelectTrigger aria-labelledby={dragId} size="sm" className="w-auto shrink-0">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="once">This time only</SelectItem>
-            <SelectItem value="remember">Remember my drag</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
+      </SettingsItem>
+      <SettingsItem
+        entry={WIDE_PANEL_DRAG_ENTRY}
+        className="mt-4 flex items-start justify-between gap-3 border-t border-border pt-4"
+      >
+        <SettingsEntryLabel entry={WIDE_PANEL_DRAG_ENTRY} note={null} />
+        <SettingsOwner entry={WIDE_PANEL_DRAG_ENTRY}>
+          <Select
+            value={prefs.rememberWidePanelDrag ? "remember" : "once"}
+            onValueChange={(value) =>
+              writeWideLayoutSetting("rememberWidePanelDrag", value === "remember")
+            }
+          >
+            <SelectTrigger
+              {...settingsControlProps(WIDE_PANEL_DRAG_ENTRY)}
+              size="sm"
+              className="w-auto shrink-0"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent {...settingsOverlayProps(WIDE_PANEL_DRAG_ENTRY)}>
+              <SelectItem value="once">{WIDE_PANEL_DRAG_ENTRY.choices[0]}</SelectItem>
+              <SelectItem value="remember">{WIDE_PANEL_DRAG_ENTRY.choices[1]}</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingsOwner>
+      </SettingsItem>
     </>
   );
 }
@@ -1745,9 +1753,12 @@ function AppearanceSection() {
             <div className="mt-4 border-t border-border pt-4">
               <WideWorkspaceLayoutSettings />
             </div>
-            <div className="mt-4 border-t border-border pt-4">
+            <SettingsItem
+              entry={REMEMBERED_PANEL_WIDTHS_ENTRY}
+              className="mt-4 border-t border-border pt-4"
+            >
               <RememberedPanelWidthsSetting />
-            </div>
+            </SettingsItem>
             <div className="mt-4 border-t border-border pt-4">
               <InheritLastRightRailTabSetting />
             </div>

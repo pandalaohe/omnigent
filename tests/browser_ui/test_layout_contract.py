@@ -1040,7 +1040,7 @@ def test_right_panel_middle_min_875_and_wide_resize_desktop_and_phone(
 
     # Compact desktop 1280x800 and phone 390x844 remain clean with zero overflow.
     page.set_viewport_size({"width": 1280, "height": 800})
-    expect(rail).to_have_css("width", "472px", timeout=10_000)
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
     assert_layout(page.locator("body"), "right-panel-lay005-desktop-1280", shot_dir)
     page.screenshot(path=str(shot_dir / "right-panel-lay005-desktop-1280.png"))
 
@@ -1085,4 +1085,22 @@ def test_wide_panel_collapses_and_restores_the_left_sidebar(
     rail.get_by_role("tab", name="Agents").click()
     expect(sidebar).to_have_css("width", "320px")
     expect(rail).to_have_css("width", "540px")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def test_compact_desktop_preserves_wide_rail_minimum_with_a_500px_sidebar(
+    page: Page, chat_session_contract: ChatSessionContract
+) -> None:
+    chat = chat_session_contract
+    sid, html_path = _seed_right_panel_html_contract(chat)
+    _install_right_panel_seed(page, sid, "wide_sidebar_seeded", {"sidebarWidthPx": 500})
+    open_live(page, chat, {"width": 1600, "height": 900})
+    page.goto(f"{chat.url}?file={html_path}&preview=1")
+    rail = page.get_by_role("complementary", name="Workspace")
+    expect(rail.locator('iframe[title="HTML preview"]')).to_be_visible(timeout=15_000)
+    page.set_viewport_size({"width": 1200, "height": 900})
+    expect(page.locator('aside[aria-label="Conversations"]')).to_have_css("width", "500px")
+    expect(rail).to_have_css("width", "240px")
+    chat_box = page.locator("[data-chat-surface]").bounding_box()
+    assert chat_box is not None and 458 <= chat_box["width"] <= 462
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")

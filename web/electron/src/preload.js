@@ -295,16 +295,29 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     setWidensWindow: (enabled) =>
       ipcRenderer.invoke("omnigent:set-right-sidebar-widens-window", enabled === true),
     /** The user opened the right sidebar, `width` CSS px wide. Fire-and-forget. */
-    opened: (width) =>
-      ipcRenderer.send("omnigent:right-sidebar-visibility", { open: true, width: Number(width) }),
+    opened: (width, animate) =>
+      ipcRenderer.send("omnigent:right-sidebar-visibility", {
+        open: true,
+        width: Number(width),
+        animate,
+      }),
     /** The user closed the right sidebar. Fire-and-forget. */
-    closed: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { open: false }),
+    closed: (animate) =>
+      ipcRenderer.send("omnigent:right-sidebar-visibility", { open: false, animate }),
     /** Forget the previous session's growth without resizing the window. */
     reset: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { reset: true }),
     /** Grow/shrink the window to fit `need` CSS px of content width inside the work area. */
-    fit: (need) => ipcRenderer.send("omnigent:right-sidebar-visibility", { fit: Number(need) }),
+    fit: (need, options) =>
+      ipcRenderer.send("omnigent:right-sidebar-visibility", {
+        fit: Number(need),
+        growOnly: options?.growOnly === true,
+        animate: options?.animate,
+      }),
     /** Return a grown window to its pre-growth base width when the right panel closes. */
-    release: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { release: true }),
+    release: (animate) =>
+      ipcRenderer.send("omnigent:right-sidebar-visibility", { release: true, animate }),
+    cancelPendingFit: () =>
+      ipcRenderer.send("omnigent:right-sidebar-visibility", { cancelPendingFit: true }),
     /** Subscribe to changes of the window-fitting setting broadcast from main across windows. */
     onWidensWindowChanged: (callback) => {
       const listener = (_event, enabled) => callback(enabled === true);

@@ -209,6 +209,34 @@ export const WORKSPACE_PANEL_DEFAULT_ENTRY = settingsEntry({
   choices: ["Open", "Collapsed"],
 });
 
+export const COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY = settingsEntry({
+  id: "collapse-sidebar-for-wide-content",
+  section: "appearance",
+  label: "Collapse the left sidebar when a file or web page opens",
+  description: "The sidebar returns when you switch to a narrow Workspace tab or close Workspace.",
+  keywords: ["workspace", "left sidebar", "collapse", "file", "browser", "wide panel"],
+});
+
+export const WIDE_PANEL_DRAG_ENTRY = settingsEntry({
+  id: "wide-panel-drag",
+  section: "appearance",
+  label: "When you resize a wide panel",
+  description: "Choose whether the next file or web page uses the width you set by dragging.",
+  keywords: ["workspace", "right sidebar", "drag", "splitter", "remember", "width"],
+  choices: ["This time only", "Remember my drag"],
+});
+
+export const REMEMBERED_PANEL_WIDTHS_ENTRY = settingsEntry({
+  id: "remembered-panel-widths",
+  section: "appearance",
+  label: "Remembered panel widths",
+  description: "Widths saved by dragging the right panel on this device.",
+  keywords: ["workspace", "right sidebar", "saved", "width", "reset"],
+  parts: { view: "View widths", reset: "Reset remembered panel widths" },
+  focus: "view",
+  overlays: { view: {} },
+});
+
 export const WORKSPACE_TABS_ENTRY = settingsEntry({
   id: "workspace-tabs",
   section: "appearance",
@@ -282,6 +310,9 @@ export const APPEARANCE_SETTINGS = [
   SHOW_FINAL_ANSWER_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
+  COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY,
+  WIDE_PANEL_DRAG_ENTRY,
+  REMEMBERED_PANEL_WIDTHS_ENTRY,
   WORKSPACE_TABS_ENTRY,
   DEFAULT_WORKSPACE_TAB_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,

@@ -387,6 +387,32 @@ afterEach(() => {
 });
 
 describe("workspace_sidebar_v2", () => {
+  it("keeps the default docked width as the viewport resizes on New Tab", async () => {
+    setViewport(1500);
+    const oldWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 1500 });
+      renderShell(withFlag(true));
+      await screen.findByTestId("tabs-host");
+      act(() =>
+        tabs.host?.onContentChange?.({
+          ownerId: "conv_ws",
+          kind: null,
+          itemId: "new-tab",
+          openItemIds: ["new-tab"],
+        }),
+      );
+      expect(tabs.host?.width).toBe(540);
+      act(() => {
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: 1600 });
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(tabs.host?.width).toBe(540);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: oldWidth });
+    }
+  });
+
   it("shows the tabs sidebar in a desktop window when the flag is on", async () => {
     setViewport(DESKTOP);
     renderShell(withFlag(true));

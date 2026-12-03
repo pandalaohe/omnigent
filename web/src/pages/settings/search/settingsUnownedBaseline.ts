@@ -1202,10 +1202,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/SettingsPage.tsx › WidenWorkspaceForContentControl › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/TurnRail.tsx › TurnRail › button": { count: 1, reason: FORK_CONTROL_REASON },
   "src/pages/instructions/ChildSessionsPanel.tsx › ChildSessionsPanel › Button": {
     count: 4,

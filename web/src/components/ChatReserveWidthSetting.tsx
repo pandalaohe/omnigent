@@ -3,6 +3,9 @@ import { NumericField, SettingRow } from "@/components/SettingsFields";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { PANEL_KIND_LABELS, PANEL_KINDS, type PanelKind } from "@/lib/panelKind";
+import { REMEMBERED_PANEL_WIDTHS_ENTRY } from "@/pages/settings/search/catalog/appearance";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 import {
   CHAT_RESERVE_DEFAULT_PX,
   CHAT_RESERVE_MAX_PX,
@@ -69,12 +72,13 @@ export function RememberedPanelWidthsSetting() {
 
   return (
     <SettingRow
-      label="Remembered panel widths"
-      hint="Widths saved by dragging the right panel on this device."
+      label={REMEMBERED_PANEL_WIDTHS_ENTRY.label}
+      hint={REMEMBERED_PANEL_WIDTHS_ENTRY.description}
     >
       <Popover>
         <PopoverTrigger asChild>
           <Button
+            {...settingsControlProps(REMEMBERED_PANEL_WIDTHS_ENTRY, "view")}
             type="button"
             variant="outline"
             size="sm"
@@ -87,7 +91,11 @@ export function RememberedPanelWidthsSetting() {
                 : `${count} kinds`}
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-64">
+        <PopoverContent
+          {...settingsOverlayProps(REMEMBERED_PANEL_WIDTHS_ENTRY, "view")}
+          align="end"
+          className="w-64"
+        >
           <div className="text-xs font-medium text-foreground">Remembered panel widths</div>
           {entries.length === 0 && wideDragWidth === undefined ? (
             <p className="text-xs text-muted-foreground">No per-kind widths saved yet.</p>
@@ -112,6 +120,7 @@ export function RememberedPanelWidthsSetting() {
         </PopoverContent>
       </Popover>
       <Button
+        {...settingsControlProps(REMEMBERED_PANEL_WIDTHS_ENTRY, "reset")}
         type="button"
         variant="ghost"
         size="sm"

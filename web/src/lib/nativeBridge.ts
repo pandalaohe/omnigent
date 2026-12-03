@@ -491,15 +491,16 @@ export interface RightSidebarWindowBridge {
   /** Resolves false when the shell couldn't save it. */
   setWidensWindow: (enabled: boolean) => Promise<boolean>;
   /** The user opened the right sidebar, `width` CSS px wide. */
-  opened: (width: number) => void;
+  opened: (width: number, animate?: boolean) => void;
   /** The user closed the right sidebar. */
-  closed: () => void;
+  closed: (animate?: boolean) => void;
   /** Forget the previous session's growth without resizing; absent on older shells. */
   reset?: () => void;
   /** Fit the window to `need` CSS px of content width; absent on older shells. */
-  fit?: (need: number) => void;
+  fit?: (need: number, options?: { growOnly?: boolean; animate?: boolean }) => void;
   /** Return a grown window to its pre-growth width; absent on older shells. */
-  release?: () => void;
+  release?: (animate?: boolean) => void;
+  cancelPendingFit?: () => void;
   /** Subscribe to changes of the window-fitting setting broadcast across windows. */
   onWidensWindowChanged?: (callback: (enabled: boolean) => void) => () => void;
   /** Subscribe to inner CSS width targets emitted before `fit` resizes the window. */
@@ -1436,12 +1437,17 @@ export function resetRightSidebarWindowTracking(): void {
 }
 
 /** Tell a supporting shell the user opened (`width` CSS px) or closed the right sidebar. */
-export function reportRightSidebarVisibility(open: boolean, width: number): void {
+export function reportRightSidebarVisibility(
+  open: boolean,
+  width: number,
+  animate?: boolean,
+): void {
   if (!supportsWidenWindowForRightSidebar()) return;
   const bridge = electronApi()?.rightSidebarWindow;
+  const motion: [] | [boolean] = animate === undefined ? [] : [animate];
   try {
-    if (open) bridge?.opened(width);
-    else bridge?.closed();
+    if (open) bridge?.opened(width, ...motion);
+    else bridge?.closed(...motion);
   } catch (err) {
     console.warn("[nativeBridge] electron right sidebar report failed:", err);
   }
@@ -1466,22 +1472,34 @@ export function supportsRightSidebarFitTarget(): boolean {
 }
 
 /** Ask a supporting shell to fit the window to `need` CSS px of content width. */
-export function fitWindowToRightSidebar(need: number): void {
+export function fitWindowToRightSidebar(
+  need: number,
+  options?: { growOnly?: boolean; animate?: boolean },
+): void {
   if (!supportsFitWindowToRightSidebar()) return;
   try {
-    electronApi()?.rightSidebarWindow?.fit?.(need);
+    electronApi()?.rightSidebarWindow?.fit?.(need, ...(options ? [options] : []));
   } catch (err) {
     console.warn("[nativeBridge] electron right sidebar fit failed:", err);
   }
 }
 
 /** Ask a supporting shell to return a grown window to its pre-growth width. */
-export function releaseWindowFromRightSidebar(): void {
+export function releaseWindowFromRightSidebar(animate?: boolean): void {
   if (!supportsFitWindowToRightSidebar()) return;
   try {
-    electronApi()?.rightSidebarWindow?.release?.();
+    electronApi()?.rightSidebarWindow?.release?.(...(animate === undefined ? [] : [animate]));
   } catch (err) {
     console.warn("[nativeBridge] electron right sidebar release failed:", err);
+  }
+}
+
+/** Cancel deferred native sizing when the visible layout already fits. */
+export function cancelPendingRightSidebarFit(): void {
+  try {
+    electronApi()?.rightSidebarWindow?.cancelPendingFit?.();
+  } catch (err) {
+    console.warn("[nativeBridge] electron right sidebar fit cancellation failed:", err);
   }
 }
 

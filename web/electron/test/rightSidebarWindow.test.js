@@ -44,7 +44,12 @@ function fakeWindow({
   return win;
 }
 
-function harness({ enabled = true, saveFails = false, workArea = WORK_AREA } = {}) {
+function harness({
+  enabled = true,
+  saveFails = false,
+  workArea = WORK_AREA,
+  animate = false,
+} = {}) {
   let stored = enabled ? { [WIDEN_WINDOW_FOR_RIGHT_SIDEBAR_SETTING]: true } : {};
   const controller = createRightSidebarWindow({
     loadSettings: () => ({ ...stored }),
@@ -53,9 +58,46 @@ function harness({ enabled = true, saveFails = false, workArea = WORK_AREA } = {
       stored = { ...next };
     },
     workAreaFor: () => workArea,
+    animate,
   });
   return { controller, settings: () => stored };
 }
+
+it("preserves a manually enlarged window on grow-only requests and honors instant native fit", () => {
+  const { controller } = harness({ animate: true, workArea: { ...WORK_AREA, width: 2400 } });
+  const win = fakeWindow({ bounds: { x: 100, y: 50, width: 1400, height: 700 } });
+  assert.equal(controller.fit(win, 1443, { growOnly: true, animate: false }), true);
+  assert.equal(win.state.setBounds[0].animate, false);
+  win.state.bounds.width = 2000;
+  assert.equal(controller.fit(win, 1923, { growOnly: true }), false);
+  assert.equal(win.state.bounds.width, 2000);
+  win.state.bounds.width = 1250;
+  assert.equal(controller.fit(win, 1300, { growOnly: true }), true);
+  assert.equal(win.state.bounds.width, 1300);
+});
+
+it("keeps fit options through maximized deferral and cancels a pending fit on release", () => {
+  const { controller } = harness({ animate: true });
+  const win = fakeWindow({ maximized: true });
+  assert.equal(controller.fit(win, 1200, { growOnly: true, animate: false }), false);
+  win.state.maximized = false;
+  assert.equal(controller.restored(win), true);
+  assert.equal(win.state.setBounds[0].animate, false);
+
+  const other = fakeWindow({ maximized: true });
+  controller.fit(other, 1200, { growOnly: true });
+  controller.release(other);
+  other.state.maximized = false;
+  assert.equal(controller.restored(other), false);
+  assert.deepEqual(other.state.setBounds, []);
+
+  const alreadyFits = fakeWindow({ maximized: true });
+  controller.fit(alreadyFits, 1200, { growOnly: true });
+  controller.cancelPendingFit(alreadyFits);
+  alreadyFits.state.maximized = false;
+  assert.equal(controller.restored(alreadyFits), false);
+  assert.deepEqual(alreadyFits.state.setBounds, []);
+});
 
 describe("widenedBounds", () => {
   it("adds the width on the right when the screen has room", () => {

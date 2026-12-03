@@ -5957,10 +5957,16 @@ function registerIpc() {
     // Only the window's own page speaks for its sidebar, not a frame inside it.
     if (event.senderFrame !== event.sender.mainFrame) return;
     if (report?.reset === true) rightSidebarWindow.forget(win);
-    else if (report?.release === true) rightSidebarWindow.release(win);
-    else if (typeof report?.fit === "number") rightSidebarWindow.fit(win, report.fit);
-    else if (report?.open === true) rightSidebarWindow.opened(win, report.width);
-    else if (report?.open === false) rightSidebarWindow.closed(win);
+    else if (report?.cancelPendingFit === true) rightSidebarWindow.cancelPendingFit(win);
+    else if (report?.release === true) rightSidebarWindow.release(win, report.animate !== false);
+    else if (typeof report?.fit === "number") {
+      rightSidebarWindow.fit(win, report.fit, {
+        growOnly: report.growOnly === true,
+        animate: report.animate !== false,
+      });
+    } else if (report?.open === true)
+      rightSidebarWindow.opened(win, report.width, report.animate !== false);
+    else if (report?.open === false) rightSidebarWindow.closed(win, report.animate !== false);
   });
 
   // A main window's document can render the floating panel for its server, until it's replaced.
