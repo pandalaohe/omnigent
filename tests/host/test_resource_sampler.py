@@ -532,3 +532,44 @@ def test_windows_varying_cpu_is_averaged_only_once(
         # Queue/core 3.7 plus mean CPU share 1/6 stays below the heavy line.
         assert machine.load_per_core == pytest.approx(3.8666666667)
         assert state.step((minute + 1) * 60, FACTORY_LINES) == ("normal", None)
+
+
+def test_swap_memory_is_cached_for_sixty_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = SimpleNamespace(value=100.0)
+    monkeypatch.setattr(
+        sampler_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.value,
+            time=lambda: clock.value,
+        ),
+    )
+    calls = 0
+
+    def fake_swap() -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(used=calls * 10, total=1000)
+
+    monkeypatch.setattr(sampler_mod.psutil, "swap_memory", fake_swap)
+    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid())
+
+    first = sampler._machine_metrics()
+    assert (first.swap_used, first.swap_total) == (10, 1000)
+    assert calls == 1
+
+    # Fast-cadence samples inside 60 s reuse the cached swap reading.
+    for delta in (10.0, 20.0, 50.0, 59.0):
+        clock.value = 100.0 + delta
+        cached = sampler._machine_metrics()
+        assert (cached.swap_used, cached.swap_total) == (10, 1000)
+    assert calls == 1
+
+    # Once 60 s elapse, swap_memory is sampled again.
+    clock.value = 160.0
+    refreshed = sampler._machine_metrics()
+    assert (refreshed.swap_used, refreshed.swap_total) == (20, 1000)
+    assert calls == 2
