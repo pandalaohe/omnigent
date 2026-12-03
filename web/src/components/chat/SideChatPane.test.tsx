@@ -1816,7 +1816,12 @@ describe("grid cell composer shares its session's draft", () => {
       `Compare [Attached file: src/app.ts] with [Session: "Fix CI" id=sess_fix subagent=no]\n\n${SESSION_MENTION_HINT}`,
       "agent_side",
       undefined,
-      { pinnedConversationId: childId },
+      {
+        pinnedConversationId: childId,
+        viewingEligible: true,
+        viewingTagsSessions: true,
+        viewingDismissed: true,
+      },
     );
     // The bridge mirrors the cleared composer, so the shared draft empties too.
     expect(getSessionDraft(childId)).toBeUndefined();
@@ -1905,7 +1910,12 @@ describe("grid cell composer shares its session's draft", () => {
       `/review [Session: "Fix CI" id=sess_fix subagent=no]\n\n${SESSION_MENTION_HINT}`,
       "agent_side",
       undefined,
-      { pinnedConversationId: childId },
+      {
+        pinnedConversationId: childId,
+        viewingEligible: true,
+        viewingTagsSessions: true,
+        viewingDismissed: true,
+      },
     );
   });
 
@@ -2065,7 +2075,7 @@ describe("grid cell composer shares its session's draft", () => {
       serializeReplyDraft(replyDraft),
       "agent_side",
       undefined,
-      { pinnedConversationId: childId, replyDraft },
+      { pinnedConversationId: childId, replyDraft, viewingEligible: true, viewingDismissed: true },
     );
   });
 
@@ -2089,6 +2099,9 @@ describe("grid cell composer shares its session's draft", () => {
     fireEvent.click(screen.getByTestId("side-chat-send"));
     expect(send).toHaveBeenCalledExactlyOnceWith(sent, "agent_side", undefined, {
       pinnedConversationId: childId,
+      viewingEligible: true,
+      viewingTagsSessions: true,
+      viewingDismissed: true,
     });
   });
 
@@ -2114,6 +2127,8 @@ describe("grid cell composer shares its session's draft", () => {
     fireEvent.click(screen.getByTestId("side-chat-send"));
     expect(send).toHaveBeenCalledExactlyOnceWith("Ping @Fix CI", "agent_side", undefined, {
       pinnedConversationId: childId,
+      viewingEligible: true,
+      viewingDismissed: true,
     });
   });
 
@@ -2125,6 +2140,9 @@ describe("grid cell composer shares its session's draft", () => {
     fireEvent.click(screen.getByTestId("side-chat-send"));
     expect(send).toHaveBeenCalledExactlyOnceWith(sent, "agent_side", undefined, {
       pinnedConversationId: childId,
+      viewingEligible: true,
+      viewingTagsSessions: true,
+      viewingDismissed: true,
     });
   });
 
@@ -2145,7 +2163,7 @@ describe("grid cell composer shares its session's draft", () => {
       expect.stringMatching(/^\/help\n\n```local-review-comment\n/),
       "agent_side",
       undefined,
-      { pinnedConversationId: childId },
+      { pinnedConversationId: childId, viewingEligible: true, viewingDismissed: true },
     );
   });
 
@@ -2250,6 +2268,9 @@ describe("grid cell composer shares its session's draft", () => {
     fireEvent.click(screen.getByTestId("side-chat-send"));
     expect(send).toHaveBeenCalledExactlyOnceWith(queuedText, "agent_side", undefined, {
       pinnedConversationId: childId,
+      viewingEligible: true,
+      viewingTagsSessions: true,
+      viewingDismissed: true,
     });
   });
 
@@ -2285,6 +2306,9 @@ describe("grid cell composer shares its session's draft", () => {
     expect(send).toHaveBeenCalledExactlyOnceWith(queued.text, "agent_side", undefined, {
       pinnedConversationId: childId,
       replyDraft: queued.replyDraft,
+      viewingEligible: true,
+      viewingTagsSessions: true,
+      viewingDismissed: true,
     });
   });
 
@@ -2359,6 +2383,8 @@ describe("grid cell composer shares its session's draft", () => {
 
     expect(send).toHaveBeenCalledExactlyOnceWith("Redirect now", "agent_side", undefined, {
       pinnedConversationId: childId,
+      viewingEligible: true,
+      viewingDismissed: true,
     });
     expect(useChatStore.getState().queuedMessages).toEqual([]);
   });
@@ -3573,7 +3599,7 @@ describe("grid cell @-mention picker", () => {
       "[Attached file: readme.md]",
       "agent_side",
       undefined,
-      { pinnedConversationId: childId },
+      { pinnedConversationId: childId, viewingEligible: true, viewingDismissed: true },
     );
   });
 
@@ -3593,7 +3619,12 @@ describe("grid cell @-mention picker", () => {
       `[Session: "Fix CI" id=sess_fix subagent=no]\n\n${SESSION_MENTION_HINT}`,
       "agent_side",
       undefined,
-      { pinnedConversationId: childId },
+      {
+        pinnedConversationId: childId,
+        viewingEligible: true,
+        viewingTagsSessions: true,
+        viewingDismissed: true,
+      },
     );
   });
 
@@ -3659,6 +3690,8 @@ describe("grid cell @-mention picker", () => {
     fireEvent.keyDown(input(), { key: "Enter" });
     expect(send).toHaveBeenCalledExactlyOnceWith("@nomatch", "agent_side", undefined, {
       pinnedConversationId: childId,
+      viewingEligible: true,
+      viewingDismissed: true,
     });
   });
 
@@ -3691,6 +3724,8 @@ describe("grid cell @-mention picker", () => {
     fireEvent.keyDown(input(), { key: "Enter" });
     expect(send).toHaveBeenCalledExactlyOnceWith("hello", "agent_side", undefined, {
       pinnedConversationId: childId,
+      viewingEligible: true,
+      viewingDismissed: true,
     });
   });
 
@@ -3706,6 +3741,8 @@ describe("grid cell @-mention picker", () => {
     fireEvent.click(screen.getByTestId("side-chat-send"));
     expect(send).toHaveBeenCalledExactlyOnceWith("note @readme.md", "agent_side", undefined, {
       pinnedConversationId: childId,
+      viewingEligible: true,
+      viewingDismissed: true,
     });
   });
 
