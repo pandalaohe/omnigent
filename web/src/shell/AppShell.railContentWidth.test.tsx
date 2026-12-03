@@ -846,4 +846,131 @@ describe("Workspace rail content width", () => {
       w.omnigentDesktop = prevDesktop;
     }
   });
+
+  it("preserves saved legacy base across a failed IPC read and clears it on mid-shrink reload", async () => {
+    setInnerWidth(2200);
+    writePanelSizePreference("chatPreferredWidthPx", 1200);
+    resetWidthStoreForTesting();
+    let settingFailed = false;
+    const fit = vi.fn();
+    const w = window as unknown as { omnigentDesktop?: Record<string, unknown> };
+    const prevDesktop = w.omnigentDesktop;
+    w.omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow: {
+        getWidensWindow: async () => {
+          if (settingFailed) throw new Error("ipc failed");
+          return true;
+        },
+        setWidensWindow: async () => true,
+        opened: vi.fn(),
+        closed: vi.fn(),
+        fit,
+        release: vi.fn(),
+      },
+    };
+    const flushFrame = () =>
+      act(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => resolve());
+          }),
+      );
+    try {
+      // Part 1: Failed IPC read (`null`) preserves saved growth; later successful reload shrinks cleanly.
+      setInnerWidth(1400);
+      const mount1 = renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      await flushFrame();
+      act(() => {
+        setInnerWidth(2624);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("1096px");
+
+      settingFailed = true;
+      mount1.unmount();
+      resetWidthStoreForTesting();
+      const mount2 = renderShell();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      settingFailed = false;
+      mount2.unmount();
+      resetWidthStoreForTesting();
+      const mount3 = renderShell();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
+      await flushFrame();
+      expect(fit).toHaveBeenLastCalledWith(2008);
+      act(() => {
+        setInnerWidth(2008);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("480px");
+      fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+      await flushFrame();
+
+      // Part 2: Grow 2200 -> 2624, dispatch shrink <= 2200, reload BEFORE resize completes -> must not restore stale base.
+      mount3.unmount();
+      resetWidthStoreForTesting();
+      setInnerWidth(2200);
+      writeSessionWorkspaceState("conv_ws", {
+        open: true,
+        rightRailTab: "subagents",
+        selectedFilePath: null,
+      });
+      const mount4 = renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      await flushFrame();
+      act(() => {
+        setInnerWidth(2624);
+        window.dispatchEvent(new Event("resize"));
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
+      await flushFrame();
+      expect(fit).toHaveBeenLastCalledWith(2008);
+      mount4.unmount();
+      resetWidthStoreForTesting();
+
+      // Reload settled at 2200 on Agents tab, expand to 2824, open narrow HTML -> declined fit must NOT swallow shrink.
+      setInnerWidth(2200);
+      writeSessionWorkspaceState("conv_ws", {
+        open: true,
+        rightRailTab: "subagents",
+        selectedFilePath: null,
+      });
+      renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      act(() => {
+        setInnerWidth(2824);
+        window.dispatchEvent(new Event("resize"));
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
+      await flushFrame();
+      expect(rail().style.width).toBe("480px");
+      act(() => {
+        setInnerWidth(2724);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("380px");
+    } finally {
+      w.omnigentDesktop = prevDesktop;
+    }
+  });
 });

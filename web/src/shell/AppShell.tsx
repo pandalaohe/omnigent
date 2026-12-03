@@ -1513,6 +1513,15 @@ function AppShellImpl() {
         setLegacyFitBaseWidth(null);
         return;
       }
+      if (
+        growthStartWidth === null &&
+        legacyFitBaseWidthRef.current !== null &&
+        targetWidth <= legacyFitBaseWidthRef.current
+      ) {
+        // Electron clears fitStates synchronously when shrinking back to/below baseWidth;
+        // mirror that clear immediately so a reload mid-resize cannot restore stale growth.
+        setLegacyFitBaseWidth(null);
+      }
       const expire = () => {
         clearLegacyFitSettle();
         if (
@@ -1568,12 +1577,18 @@ function AppShellImpl() {
       clearLegacyFitSettle();
       return;
     }
+    if (
+      legacyFitBaseWidthRef.current !== null &&
+      typeof window !== "undefined" &&
+      window.innerWidth <= legacyFitBaseWidthRef.current
+    ) {
+      setLegacyFitBaseWidth(null);
+    }
     let cancelled = false;
     void getWidenWindowForRightSidebar().then((enabled) => {
       if (!cancelled) {
-        const on = enabled === true;
-        setLegacyFitWidensWindow(on);
-        if (!on) setLegacyFitBaseWidth(null);
+        setLegacyFitWidensWindow(enabled === true);
+        if (enabled === false) setLegacyFitBaseWidth(null);
       }
     });
     const unsubscribe = subscribeWidenWindowForRightSidebarChange((enabled) => {
