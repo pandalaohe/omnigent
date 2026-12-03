@@ -3,15 +3,20 @@
 The command comes from the host's startup config (``host.pre_launch_command``),
 so no server-side value can choose what runs. It runs once per launch in the
 launch workspace, shell-free, and is best-effort: a malformed key, a failure
-or a timeout is logged and the launch goes ahead.
+or a timeout is logged and the launch goes ahead. Hosts whose pre-launch
+command needs more headroom may set ``host.pre_launch_timeout_s`` (default
+10 s, capped at 20 s to fit the server's 30 s UI launch wait).
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import subprocess
 import tempfile
 from pathlib import Path
+
+import yaml
 
 from omnigent.host.post_bind_hook import (
     _CommandConfigError,
@@ -22,10 +27,50 @@ from omnigent.host.post_bind_hook import (
 
 _logger = logging.getLogger(__name__)
 
-# Wall-clock cap on one run. A module constant so tests can lower it. The
-# server waits 30 s for a UI launch's result, and the harness check before
-# this may already take 10 s.
+# Default and maximum wall-clock cap on one run. Module constants so tests can
+# lower them. The server waits 30 s for a UI launch's result, and the harness
+# check before this may already take 10 s, so 20 s is the upper bound.
 PRE_LAUNCH_TIMEOUT_S: float = 10.0
+PRE_LAUNCH_TIMEOUT_MAX_S: float = 20.0
+
+
+def _load_pre_launch_timeout(config_path: Path) -> float:
+    """Read optional ``host.pre_launch_timeout_s`` with clamping and fallback."""
+    if not config_path.exists():
+        return PRE_LAUNCH_TIMEOUT_S
+    try:
+        with open(config_path) as fh:
+            cfg = yaml.safe_load(fh)
+    except (OSError, yaml.YAMLError):
+        return PRE_LAUNCH_TIMEOUT_S
+    if not isinstance(cfg, dict):
+        return PRE_LAUNCH_TIMEOUT_S
+    host_section = cfg.get("host")
+    if not isinstance(host_section, dict) or "pre_launch_timeout_s" not in host_section:
+        return PRE_LAUNCH_TIMEOUT_S
+    raw = host_section["pre_launch_timeout_s"]
+    try:
+        value = (
+            float(raw) if not isinstance(raw, bool) and isinstance(raw, int | float) else math.nan
+        )
+    except OverflowError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        _logger.warning(
+            "Invalid host.pre_launch_timeout_s %r; using %g s",
+            raw,
+            PRE_LAUNCH_TIMEOUT_S,
+        )
+        return PRE_LAUNCH_TIMEOUT_S
+    if value > PRE_LAUNCH_TIMEOUT_MAX_S:
+        _logger.warning(
+            "host.pre_launch_timeout_s %g s exceeds %g s max; clamping to %g s",
+            value,
+            PRE_LAUNCH_TIMEOUT_MAX_S,
+            PRE_LAUNCH_TIMEOUT_MAX_S,
+        )
+        return PRE_LAUNCH_TIMEOUT_MAX_S
+    return value
 
 
 def run_pre_launch_command(config_path: Path, workspace: Path) -> None:
@@ -45,6 +90,7 @@ def run_pre_launch_command(config_path: Path, workspace: Path) -> None:
         return
     if argv is None:
         return
+    timeout_s = _load_pre_launch_timeout(config_path)
     # Output goes to a temp file, never a pipe: no reader can block on a
     # descendant that inherited the write end.
     with tempfile.TemporaryFile() as output:
@@ -62,13 +108,13 @@ def run_pre_launch_command(config_path: Path, workspace: Path) -> None:
             _logger.warning("Pre-launch command failed to start in %s: %s", workspace, exc)
             return
         try:
-            exit_code = proc.wait(timeout=PRE_LAUNCH_TIMEOUT_S)
+            exit_code = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
             _logger.warning(
-                "Pre-launch command timed out after %.0f s in %s: %s",
-                PRE_LAUNCH_TIMEOUT_S,
+                "Pre-launch command timed out after %g s in %s: %s",
+                timeout_s,
                 workspace,
                 _read_tail(output),
             )

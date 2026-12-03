@@ -160,3 +160,71 @@ def test_timeout_kills_and_returns_without_waiting_for_descendants(
 
     assert time.monotonic() - started < 2.5
     assert "Pre-launch command timed out" in caplog.text
+
+
+def test_configured_pre_launch_timeout_overrides_default(
+    tmp_path: Path,
+    workspace: Path,
+    record: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pre_launch_command, "PRE_LAUNCH_TIMEOUT_S", 0.1)
+    stub = _write_stub(
+        tmp_path / "slow-ok.sh",
+        '#!/bin/sh\nsleep 0.35\nprintf "done\\n" >> "$PRE_LAUNCH_STUB_RECORD"\n',
+    )
+    config = _write_config(
+        tmp_path / "config.yaml",
+        pre_launch_command=[str(stub)],
+        pre_launch_timeout_s=2.0,
+    )
+
+    run_pre_launch_command(config, workspace)
+
+    assert record.exists()
+    assert record.read_text() == "done\n"
+
+
+def test_pre_launch_timeout_clamps_above_max(
+    tmp_path: Path,
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(pre_launch_command, "PRE_LAUNCH_TIMEOUT_MAX_S", 0.25)
+    stub = _write_stub(tmp_path / "hook.sh", _TIMEOUT_STUB)
+    config = _write_config(
+        tmp_path / "config.yaml",
+        pre_launch_command=[str(stub)],
+        pre_launch_timeout_s=60.0,
+    )
+
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger=pre_launch_command.__name__):
+        run_pre_launch_command(config, workspace)
+
+    assert time.monotonic() - started < 2.5
+    assert "clamping" in caplog.text
+    assert "Pre-launch command timed out" in caplog.text
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -5, True, "15", None, float("inf"), float("nan")])
+def test_invalid_pre_launch_timeout_warns_and_falls_back(
+    tmp_path: Path,
+    workspace: Path,
+    record: Path,
+    caplog: pytest.LogCaptureFixture,
+    bad_timeout: object,
+) -> None:
+    stub = _write_stub(tmp_path / "hook.sh", _STUB)
+    config = _write_config(
+        tmp_path / "config.yaml",
+        pre_launch_command=[str(stub)],
+        pre_launch_timeout_s=bad_timeout,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=pre_launch_command.__name__):
+        run_pre_launch_command(config, workspace)
+
+    assert "Invalid host.pre_launch_timeout_s" in caplog.text
+    assert record.read_text() == f"cwd={workspace}\n"
