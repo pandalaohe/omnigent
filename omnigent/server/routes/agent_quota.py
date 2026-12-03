@@ -532,6 +532,10 @@ def create_agent_quota_router(
         except ValueError:
             await reject_report(owner, account_id)
             raise HTTPException(422, "Invalid usage report") from None
+        retirement = body.quota_lockout_retirement if isinstance(body, UsageReportV2) else None
+        if retirement is not None and retirement.account_id != account_id:
+            await reject_report(owner, account_id)
+            raise HTTPException(422, "quota_lockout_retirement_account_mismatch")
         now = time.time()
         if not accept_snapshot(body.observed_at, now=now):
             await reject_report(owner, account_id)

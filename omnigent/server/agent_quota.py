@@ -152,6 +152,8 @@ def _record_last_windows(
     windows: list[UsageWindow],
     observed: float,
     now: float,
+    *,
+    lockout_publication: bool = False,
 ) -> None:
     """Retain the newest unexpired reading per window id for reserve continuity."""
     retained: dict[str, dict[str, Any]] = {}
@@ -175,6 +177,8 @@ def _record_last_windows(
                 "window": window.model_dump(mode="json", exclude_none=True),
                 "read_at": observed,
             }
+            if lockout_publication and window.percent_used == 100:
+                retained[window.id]["lockout_published_at"] = observed
     if retained:
         record["last_windows"] = _bound_last_windows(retained)
     else:
@@ -198,6 +202,33 @@ def _seed_last_windows_from_stored(
         return
     if previous.windows:
         _record_last_windows(record, previous.windows, float(read_at), now)
+
+
+def _lockout_publication(record: dict[str, Any], window_id: str, last_attempt: float) -> float:
+    entry = (record.get("last_windows") or {}).get(window_id) or {}
+    if (entry.get("window") or {}).get("percent_used") == 100:
+        return float(entry.get("lockout_published_at") or last_attempt)
+    windows = (record.get("report") or {}).get("windows") or []
+    if any(window["id"] == window_id and window.get("percent_used") == 100 for window in windows):
+        return last_attempt
+    return 0
+
+
+def _replays_retired_lockout(
+    window: UsageWindow, observed: float, retirements: dict[str, float]
+) -> bool:
+    return window.percent_used == 100 and observed <= retirements.get(window.id, 0)
+
+
+def _preserve_held_windows(
+    incoming: list[dict[str, Any]], previous: dict[str, Any], held: set[str]
+) -> list[dict[str, Any]]:
+    by_id = {window["id"]: window for window in previous.get("windows", [])}
+    return [
+        by_id[window["id"]] if window["id"] in held else window
+        for window in incoming
+        if window["id"] not in held or window["id"] in by_id
+    ]
 
 
 def _is_weekly_window(window: UsageWindow) -> bool:
@@ -795,11 +826,18 @@ class AgentQuotaService:
                         and report.quota_source_rejection is None
                     ):
                         assert session is not None
+                        retirements = result[1].get("quota_lockout_retirements") or {}
                         self.quota_closing_store.record_in_session(
                             session,
                             owner,
                             account_id,
-                            report.windows,
+                            [
+                                window
+                                for window in report.windows
+                                if not _replays_retired_lockout(
+                                    window, float(report.observed_at), retirements
+                                )
+                            ],
                             observed_at=int(report.observed_at),
                             source=report.source or source,
                             polling_seconds=report.polling_seconds,
@@ -821,8 +859,17 @@ class AgentQuotaService:
                     ) from exc
                 key = (current_workspace_id(), owner, account_id)
                 with self._lock:
+                    previous = self._accounts.get(key) or {}
                     self._accounts[key] = record
                     self._dirty[(key[0], owner, self._account_key(account_id))] = record
+                    old_snapshot = previous.get("routing_snapshot")
+                    if snapshot is not None and old_snapshot is not None:
+                        slot = (key[0], owner, record.get("host_id"), record["product"])
+                        if snapshot["captured_at"] < old_snapshot[
+                            "captured_at"
+                        ] and old_snapshot == self._snapshots.get(slot):
+                            # Re-select across accounts when this account replaces its own lockout.
+                            self._rebuild_projection(*slot)
                 if snapshot is not None:
                     self._store_snapshot(
                         owner,
@@ -833,12 +880,12 @@ class AgentQuotaService:
                     )
             else:
                 outcome = None
-                self._report_account(owner, account_id, report, now=now)
+                windows = self._report_account(owner, account_id, report, now=now)
                 if self.quota_closing_store is not None and report.status == "available":
                     self.quota_closing_store.record(
                         owner,
                         account_id,
-                        report.windows,
+                        windows,
                         observed_at=int(report.observed_at),
                         source=source,
                         polling_seconds=report.polling_seconds,
@@ -1025,6 +1072,7 @@ class AgentQuotaService:
             "observed_at",
             "fresh_until",
             "quota_source_rejection",
+            "quota_lockout_retirement",
         }:
             if name != "pool_relation" or data[name] is not None:
                 stored[name] = data[name]
@@ -1054,16 +1102,62 @@ class AgentQuotaService:
         )
         windows_changed = False
         windows_retracted = False
+        windows_written: list[UsageWindow] = []
         for name in ("windows", "balances"):
             if name not in reading_sections:
                 continue
             section = dict(sections.get(name) or {})
-            if observed < float(section.get("last_attempt_at") or 0):
+            last_attempt = float(section.get("last_attempt_at") or 0)
+            older = observed < last_attempt
+            section_data = data[name]
+            retired_window = None
+            if name == "windows" and report.status == "available":
+                retirements = dict(record.get("quota_lockout_retirements") or {})
+                held = {
+                    window.id
+                    for window in report.windows
+                    if _replays_retired_lockout(window, observed, retirements)
+                }
+                retirement = report.quota_lockout_retirement
+                if retirement is not None:
+                    window_id = retirement.window_id
+                    lockout = _lockout_publication(record, window_id, last_attempt)
+                    published = float(retirement.published_at)
+                    if published <= max(lockout, retirements.get(window_id, 0)):
+                        held.add(window_id)
+                    else:
+                        retirements[window_id] = published
+                        record["quota_lockout_retirements"] = retirements
+                        if lockout:
+                            retired_window = window_id
+                windows_written = [
+                    window
+                    for window in report.windows
+                    if window.id not in held and (not older or window.id == retired_window)
+                ]
+                if (held or older) and not windows_written:
+                    outcome.older_sections.append(name)
+                    continue
+                if older and retired_window is not None:
+                    # The retirement bypasses observation ordering for its own window only.
+                    previous_windows = {
+                        window["id"]: window for window in stored.get("windows", [])
+                    }
+                    if retired_window in previous_windows or len(previous_windows) < 16:
+                        previous_windows[retired_window] = next(
+                            window for window in section_data if window["id"] == retired_window
+                        )
+                    section_data = list(previous_windows.values())
+                elif held:
+                    section_data = _preserve_held_windows(section_data, stored, held)
+            elif older:
                 outcome.older_sections.append(name)
                 continue
-            section.update(last_attempt_at=observed, last_attempt_status=report.status)
+            section.update(
+                last_attempt_at=max(last_attempt, observed), last_attempt_status=report.status
+            )
             if report.status == "available":
-                if name == "windows" and not data[name] and stored.get("windows"):
+                if name == "windows" and not section_data and stored.get("windows"):
                     # Keep the last known windows (with their read_at) across an empty refresh.
                     section["last_attempt_status"] = "unavailable"
                     windows_retracted = True
@@ -1075,7 +1169,9 @@ class AgentQuotaService:
                             section.get("read_at"),
                             now,
                         )
-                    stored[name] = data[name]
+                        if retired_window is not None:
+                            (record.get("last_windows") or {}).pop(retired_window, None)
+                    stored[name] = section_data
                     section.update(read_at=observed, fresh_until=report.fresh_until)
             else:
                 self._append_log(
@@ -1147,12 +1243,14 @@ class AgentQuotaService:
             record["activity_schema_version"] = 2
         marks = dict(record.get("reset_marks") or {})
         if windows_changed and report.status == "available" and not windows_retracted:
-            for window in merged.windows:
+            for window in windows_written:
                 span = window_start(window, now)
                 if span is not None:
                     marks[window.id] = next_mark(marks.get(window.id), *span)
-            if merged.windows:
-                _record_last_windows(record, merged.windows, observed, now)
+            if windows_written:
+                _record_last_windows(
+                    record, windows_written, observed, now, lockout_publication=True
+                )
         record["reset_marks"] = marks
         record["report"] = merged.stored()
         if event:
@@ -1196,7 +1294,7 @@ class AgentQuotaService:
         report: UsageReport,
         *,
         now: float | None = None,
-    ) -> None:
+    ) -> list[UsageWindow]:
         now = time.time() if now is None else now
         self._hydrate(owner)
         from omnigent.harness_plugins import native_agents
@@ -1206,10 +1304,17 @@ class AgentQuotaService:
         snapshot: dict[str, Any] | None = None
         with self._lock:
             previous = self._accounts.get(key)
+            retirements = (previous or {}).get("quota_lockout_retirements") or {}
+            held = {
+                window.id
+                for window in report.windows
+                if _replays_retired_lockout(window, observed, retirements)
+            }
+            windows_written = [window for window in report.windows if window.id not in held]
             if previous is not None and observed < float(
                 previous.get("last_report_at") or previous.get("last_attempt_at") or 0
             ):
-                return
+                return windows_written
             if (
                 previous is None
                 and sum(1 for ws, user, _ in self._accounts if (ws, user) == key[:2]) >= 32
@@ -1226,7 +1331,7 @@ class AgentQuotaService:
             if previous is not None and observed < float(
                 previous.get("last_report_at") or previous.get("last_attempt_at") or 0
             ):
-                return
+                return windows_written
             if (
                 previous is None
                 and sum(1 for ws, user, _ in self._accounts if (ws, user) == key[:2]) >= 32
@@ -1254,16 +1359,19 @@ class AgentQuotaService:
             )
             record["product"] = product
             record["host_id"] = host_id
-            record["last_attempt_at"] = observed
-            record["last_report_at"] = observed
-            record["last_attempt_status"] = report.status
             windows_retracted = False
+            windows_held = report.status == "available" and bool(held) and not windows_written
+            if not windows_held or report.activity is not None:
+                record["last_report_at"] = observed
+            if not windows_held:
+                record["last_attempt_at"] = observed
+                record["last_attempt_status"] = report.status
             if report.status == "available":
                 if report.activity is not None and self.hours_store is not None:
                     record["has_activity"] = True
                     record["activity_schema_version"] = 1
                     record["activity_writer"] = "report"
-                if report.pinned_window is not None:
+                if report.pinned_window is not None and report.pinned_window not in held:
                     record["pinned_window"] = report.pinned_window
                 previous_windows = ((previous or {}).get("report") or {}).get("windows") or []
                 if not report.windows and previous_windows:
@@ -1274,7 +1382,23 @@ class AgentQuotaService:
                     record["report"] = updated_report
                     record["last_attempt_status"] = "unavailable"
                     windows_retracted = True
-                else:
+                elif not windows_held:
+                    if held:
+                        effective_windows = _preserve_held_windows(
+                            report.stored()["windows"], {"windows": previous_windows}, held
+                        )
+                        report = report.model_copy(
+                            update={
+                                "windows": [
+                                    UsageWindow.model_validate(w) for w in effective_windows
+                                ],
+                                "pinned_window": (
+                                    report.pinned_window
+                                    if report.pinned_window not in held
+                                    else None
+                                ),
+                            }
+                        )
                     _seed_last_windows_from_stored(
                         record,
                         (previous or {}).get("report"),
@@ -1286,30 +1410,31 @@ class AgentQuotaService:
                     record["fresh_until"] = report.fresh_until
                     _clear_source_rejection(record, report, now)
                     marks = dict(record.get("reset_marks") or {})
-                    for window in report.windows:
+                    for window in windows_written:
                         span = window_start(window, now)
                         if span is not None:
                             start, length = span
                             marks[window.id] = next_mark(marks.get(window.id), start, length)
                     record["reset_marks"] = marks
-                    if report.windows:
-                        _record_last_windows(record, report.windows, observed, now)
+                    if windows_written:
+                        _record_last_windows(record, windows_written, observed, now)
             else:
                 self._append_log(owner, record, "read_failed", observed)
-            record["sections"] = {
-                "windows": {
-                    name: record.get(name)
-                    for name in (
-                        "read_at",
-                        "fresh_until",
-                        "last_attempt_at",
-                        "last_attempt_status",
-                    )
+            if not windows_held:
+                record["sections"] = {
+                    "windows": {
+                        name: record.get(name)
+                        for name in (
+                            "read_at",
+                            "fresh_until",
+                            "last_attempt_at",
+                            "last_attempt_status",
+                        )
+                    }
                 }
-            }
             self._accounts[key] = record
             self._dirty[(key[0], owner, self._account_key(account_id))] = record
-            if product is not None:
+            if product is not None and not windows_held:
                 windows = (
                     [] if report.status == "unavailable" or windows_retracted else report.windows
                 )
@@ -1337,6 +1462,7 @@ class AgentQuotaService:
                 record["routing_snapshot"] = deepcopy(snapshot)
         if product is not None and snapshot is not None:
             self._store_snapshot(owner, host_id, product, snapshot, now=now)
+        return windows_written
 
     def _append_log(
         self,

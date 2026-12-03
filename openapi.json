@@ -34211,6 +34211,44 @@
                             ],
                             "title": "Product"
                           },
+                          "quota_lockout_retirement": {
+                            "anyOf": [
+                              {
+                                "description": "The publication order of an explicit recovery for one account window.",
+                                "properties": {
+                                  "account_id": {
+                                    "maxLength": 32,
+                                    "minLength": 1,
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                    "title": "Account Id",
+                                    "type": "string"
+                                  },
+                                  "published_at": {
+                                    "exclusiveMinimum": 0,
+                                    "title": "Published At",
+                                    "type": "number"
+                                  },
+                                  "window_id": {
+                                    "maxLength": 32,
+                                    "minLength": 1,
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                    "title": "Window Id",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "account_id",
+                                  "window_id",
+                                  "published_at"
+                                ],
+                                "title": "QuotaLockoutRetirement",
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "quota_source_rejection": {
                             "anyOf": [
                               {
@@ -35969,6 +36007,44 @@
                           }
                         ],
                         "title": "Product"
+                      },
+                      "quota_lockout_retirement": {
+                        "anyOf": [
+                          {
+                            "description": "The publication order of an explicit recovery for one account window.",
+                            "properties": {
+                              "account_id": {
+                                "maxLength": 32,
+                                "minLength": 1,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                "title": "Account Id",
+                                "type": "string"
+                              },
+                              "published_at": {
+                                "exclusiveMinimum": 0,
+                                "title": "Published At",
+                                "type": "number"
+                              },
+                              "window_id": {
+                                "maxLength": 32,
+                                "minLength": 1,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                "title": "Window Id",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "account_id",
+                              "window_id",
+                              "published_at"
+                            ],
+                            "title": "QuotaLockoutRetirement",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "quota_source_rejection": {
                         "anyOf": [

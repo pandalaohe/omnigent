@@ -1125,6 +1125,118 @@ async def test_quota_source_rejection_route_requires_status_only_report(db_uri):
         assert tile["windows"] == [] and tile["read_at"] is None
 
 
+async def test_quota_lockout_retirement_put_replaces_legacy_block(db_uri):
+    app = FastAPI()
+    service = service_with_store(db_uri)
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None),
+        prefix="/v1",
+    )
+    now = time.time()
+    weekly = {
+        "id": "7d",
+        "kind": "weekly",
+        "percent_used": 14.14455,
+        "window_minutes": 10080,
+        "resets_at": int(now) + 604800,
+    }
+    sample = {
+        "schema_version": 2,
+        "source": "example-agent",
+        "observed_at": now - 120,
+        "fresh_until": now + 2580,
+        "pinned_window": "7d",
+        "windows": [weekly],
+        "quota_lockout_retirement": {
+            "account_id": "example",
+            "window_id": "7d",
+            "published_at": now - 30,
+        },
+    }
+    exhausted = sample | {
+        "schema_version": 1,
+        "observed_at": now - 60,
+        "windows": [weekly | {"percent_used": 100}],
+    }
+    del exhausted["quota_lockout_retirement"]
+    context = QuotaContext(RESERVED_USER_LOCAL, None)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        path = "/v1/me/usage/accounts/example"
+        assert (await client.put(path, json=exhausted)).status_code == 204
+        assert (await client.put(f"{path}-other", json=exhausted)).status_code == 204
+        assert service.pool_readings(context, now=now)["example"].state == "exhausted"
+        invalid = await client.put(f"{path}-other", json=sample)
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"].startswith("quota_lockout_retirement_account_mismatch")
+        response = await client.put(path, json=sample)
+        assert response.status_code == 200
+        assert response.json()["older_sections"] == []
+        accounts = (await client.get("/v1/me/usage")).json()["accounts"]
+        tiles = {tile["id"]: tile for tile in accounts}
+        assert tiles["example"]["windows"][0]["percent_used"] == 14.14455
+        assert tiles["example"]["read_at"] == now - 120
+        assert service.pool_readings(context, now=now)["example"].state != "exhausted"
+        assert service.pool_readings(context, now=now)["example"].freshness == "fresh"
+        assert service.pool_readings(context, now=now + 2581)["example"].freshness == "old"
+        assert tiles["example-other"]["state"] == "exhausted"
+        # A legacy producer can replay the same lockout at the fence.
+        replay = exhausted | {"observed_at": now - 30}
+        assert (await client.put(path, json=replay)).status_code == 204
+        reading = service.pool_readings(context, now=now)["example"]
+        assert reading.windows[0].percent_used == 14.14455
+        assert reading.read_at == now - 120
+
+
+def test_quota_lockout_retirement_orders_only_the_named_window_across_restart(db_uri):
+    service = service_with_store(db_uri)
+    week = {"id": "7d", "kind": "weekly", "resets_at": NOW + 3600, "percent_used": 100}
+    session = {"id": "5h", "kind": "session", "resets_at": NOW + 1800, "percent_used": 40}
+
+    def write(observed, windows, published=None, fresh_until=NOW + 600):
+        body = {
+            "schema_version": 2,
+            "observed_at": observed,
+            "windows": windows,
+            "pinned_window": "7d",
+            "product": "antigravity",
+            "fresh_until": fresh_until,
+        }
+        if published is not None:
+            body["quota_lockout_retirement"] = {
+                "account_id": "example",
+                "window_id": "7d",
+                "published_at": published,
+            }
+        report = UsageReportV2.model_validate(body)
+        return service.report_account(OWNER, "example", report, now=NOW)
+
+    def percentages():
+        view = service.pool_readings(QuotaContext(OWNER, None), now=NOW)["example"]
+        return {window.id: window.percent_used for window in view.windows}
+
+    measured = week | {"percent_used": 14}
+    write(NOW - 60, [week, session])
+    # Equal publication cannot replace the stored lockout even at equal observation time.
+    write(NOW - 60, [measured], published=NOW - 60)
+    assert percentages() == {"7d": 100, "5h": 40}
+    write(NOW - 90, [measured, session | {"percent_used": 5}], published=NOW - 30)
+    assert percentages() == {"7d": 14, "5h": 40}
+    context = QuotaContext(OWNER, None)
+    assert service.quotas(context, now=NOW)[1]["antigravity"].state != "exhausted"
+    service = service_with_store(db_uri)
+    # An equal-fence replay cannot resurrect 7d, but its newer 5h reading still applies.
+    write(NOW - 30, [week, session | {"percent_used": 60}])
+    assert percentages() == {"7d": 14, "5h": 60}
+    write(NOW - 90, [measured], published=NOW - 30)
+    assert percentages() == {"7d": 14, "5h": 60}
+    write(NOW - 29, [week, session | {"percent_used": 70}])
+    assert percentages() == {"7d": 100, "5h": 70}
+    write(NOW - 90, [measured], published=NOW - 30)
+    assert percentages() == {"7d": 100, "5h": 70}
+
+
 def test_linked_account_restart_restores_routing_projection(db_uri):
     store = UsageSnapshotStore(db_uri)
     first = service_with_store(db_uri, store)
