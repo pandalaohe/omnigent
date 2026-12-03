@@ -1999,6 +1999,15 @@ const rightSidebarWindow = createRightSidebarWindow({
   saveSettings,
   workAreaFor: (bounds) => screen.getDisplayMatching(bounds).workArea,
   animate: process.platform === "darwin",
+  onFitTarget: (win, innerCssPx) => {
+    if (!win.isDestroyed() && serverPageShown(win) === "app") {
+      try {
+        win.webContents.send("omnigent:right-sidebar-fit-target", innerCssPx);
+      } catch {
+        /* window tearing down */
+      }
+    }
+  },
 });
 
 // Main-window documents that can render the floating New Agent panel (see registerIpc).

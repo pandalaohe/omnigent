@@ -24,6 +24,7 @@ import {
   refreshDbcert,
   reportRightSidebarVisibility,
   resetRightSidebarWindowTracking,
+  subscribeRightSidebarFitTarget,
   onNativeNotificationActivated,
   onNativeSidebarDrag,
   PRE_MANIFEST_BASELINE,
@@ -1039,6 +1040,25 @@ describe("right sidebar window bridge", () => {
       throw new Error("ipc down");
     });
     expect(() => resetRightSidebarWindowTracking()).not.toThrow();
+  });
+
+  it("subscribes to fit targets cleanly and tolerates missing or failing handlers", () => {
+    const calls: number[] = [];
+    expect(() => subscribeRightSidebarFitTarget((w) => calls.push(w))()).not.toThrow();
+
+    const listeners: ((w: number) => void)[] = [];
+    const unsubSpy = vi.fn();
+    installRightSidebarWindow({
+      onFitTarget: (cb: (w: number) => void) => {
+        listeners.push(cb);
+        return unsubSpy;
+      },
+    });
+    const unsubscribe = subscribeRightSidebarFitTarget((w) => calls.push(w));
+    listeners[0]?.(1640);
+    expect(calls).toEqual([1640]);
+    unsubscribe();
+    expect(unsubSpy).toHaveBeenCalledOnce();
   });
 });
 

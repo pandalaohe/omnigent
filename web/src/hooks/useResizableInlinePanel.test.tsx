@@ -158,6 +158,7 @@ describe("useResizableInlinePanel no-kind / legacy fallback", () => {
 
 describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
   it("remembers each kind independently and falls back to legacy family keys", () => {
+    setInnerWidth(2300);
     writePanelSizePreference("inlinePanelWidthPx", 500);
     writePanelSizePreference("inlinePanelWideWidthPx", 820);
     writePanelSizePreference("inlinePanelBrowserWidthPx", 1040);
@@ -171,7 +172,7 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
     // Falls back to inlinePanelWidthPx (500).
     expect(result.current.panelWidth).toBe(500);
     // Drag Agents to 700: writes only subagents kind width.
-    dragTo(result, 2000 - 700);
+    dragTo(result, 2300 - 700);
     expect(result.current.panelWidth).toBe(700);
     expect(readPanelKindWidth("subagents")).toBe(700);
     expect(readPanelKindWidth("files")).toBeNull();
@@ -180,7 +181,7 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
     // Switch to Files: still gets fallback 500, then drag to 800.
     rerender({ content: makeContent("files") });
     expect(result.current.panelWidth).toBe(500);
-    dragTo(result, 2000 - 800);
+    dragTo(result, 2300 - 800);
     expect(result.current.panelWidth).toBe(800);
     expect(readPanelKindWidth("files")).toBe(800);
     expect(readPanelKindWidth("subagents")).toBe(700);
@@ -268,6 +269,7 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
   });
 
   it("holds drags on fitted items for that open item only without writing the kind, and double-click re-fits", () => {
+    setInnerWidth(2100);
     const onRefit = vi.fn();
     const pdfA = `${SESSION}:file:a.pdf`;
     const pdfB = `${SESSION}:file:b.pdf`;
@@ -289,11 +291,11 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
     expect(result.current.handleProps.title).toBe(RESIZE_HANDLE_TITLE);
 
     // Drag fitted PDF to 1000: holds for pdfA, does NOT persist pdf kind width.
-    dragTo(result, 2000 - 1000);
+    dragTo(result, 2100 - 1000);
     expect(result.current.panelWidth).toBe(1000);
     expect(readPanelKindWidth("pdf")).toBeNull();
 
-    // Switch to pdfB (unfitted, fitWidth null): uses fallback, NOT 1000.
+    // Switch to pdfB (unfitted, fitWidth null): uses fallback (890 at 2100px), NOT 1000.
     rerender({
       content: makeContent("pdf", {
         itemId: pdfB,
@@ -302,7 +304,7 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
         onRefit,
       }),
     });
-    expect(result.current.panelWidth).toBe(840);
+    expect(result.current.panelWidth).toBe(890);
 
     // Switch back to pdfA (still open): restores manual 1000.
     rerender({
@@ -343,8 +345,8 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
     expect(result.current.panelWidth).toBe(700);
 
     // Switch to conv_b: conv_a's open item must NOT be pruned.
-    // At 2000px with 320px sidebar and 600px chat min, available - Cmin = 1072,
-    // so conv_b's 1096 fit clamps to 1072.
+    // At 2000px with 320px sidebar and 875px default chat min, available - Cmin = 797,
+    // so conv_b's 1096 fit clamps to 797.
     rerender({
       sessionId: "conv_b",
       content: makeContent("html", {
@@ -354,7 +356,7 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
         fitWidth: 1096,
       }),
     });
-    expect(result.current.panelWidth).toBe(1072);
+    expect(result.current.panelWidth).toBe(797);
 
     // Switch back to conv_a: manual 700 is preserved.
     rerender({
@@ -368,7 +370,7 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
     });
     expect(result.current.panelWidth).toBe(700);
 
-    // Close itemA (missing from openItemIds for conv_a), then reopen it: starts auto (960) again.
+    // Close itemA (missing from openItemIds for conv_a), then reopen it: starts auto (capped at 797) again.
     rerender({
       sessionId: "conv_a",
       content: makeContent("files", {
@@ -386,7 +388,7 @@ describe("useResizableInlinePanel per-kind widths and D4 state machine", () => {
         fitWidth: 960,
       }),
     });
-    expect(result.current.panelWidth).toBe(960);
+    expect(result.current.panelWidth).toBe(797);
   });
 
   it("computes windowNeed as R + G + Cpref + max(desired, Pmin) and falls back when widen is off", () => {
@@ -561,5 +563,205 @@ describe("useResizableInlinePanel drag overlay and #15249 guard", () => {
       window.dispatchEvent(new MouseEvent("mouseup", { clientX: 1400 }));
     });
     expect(readPanelKindWidth("subagents")).toBe(600);
+  });
+});
+
+function resizeWindow(px: number): void {
+  act(() => {
+    setInnerWidth(px);
+    window.dispatchEvent(new Event("resize"));
+  });
+}
+
+function middleWidth(viewport: number, reserved: number, panelWidth: number): number {
+  return viewport - reserved - 8 - panelWidth;
+}
+
+describe("useResizableInlinePanel wide-content Cmin 875 and window resize lock", () => {
+  it("defaults chat reserve minimum to 875 and continues respecting user overrides", () => {
+    setInnerWidth(2000);
+    const { result, rerender } = renderHook(
+      ({ content }) => useResizableInlinePanel(SESSION, content, undefined, 320),
+      {
+        initialProps: {
+          content: makeContent("html", { fitWidth: 1096 }),
+        },
+      },
+    );
+    // A = 2000 - 320 - 8 = 1672; A - Cmin(875) = 797.
+    expect(result.current.panelWidth).toBe(797);
+    expect(middleWidth(2000, 320, result.current.panelWidth)).toBe(875);
+
+    act(() => writePanelSizePreference("inlinePanelChatReserveWidthPx", 1000));
+    rerender({ content: makeContent("html", { fitWidth: 1096 }) });
+    expect(result.current.panelWidth).toBe(672);
+    expect(middleWidth(2000, 320, result.current.panelWidth)).toBe(1000);
+
+    act(() => writePanelSizePreference("inlinePanelChatReserveWidthPx", null));
+    rerender({ content: makeContent("html", { fitWidth: 1096 }) });
+    expect(result.current.panelWidth).toBe(797);
+  });
+
+  it("moves only the right panel on window resize with wide content, yielding Pmin -> H -> PminEff on narrow windows", () => {
+    setInnerWidth(2400);
+    const { result } = renderHook(
+      ({ content, minWidth }) => useResizableInlinePanel(SESSION, content, minWidth, 320),
+      {
+        initialProps: {
+          content: makeContent("html", { fitWidth: 960 }),
+          minWidth: 240 as number | undefined,
+        },
+      },
+    );
+    // Initial A = 2072; html desired 960 -> middle = 1112.
+    expect(result.current.panelWidth).toBe(960);
+    expect(middleWidth(2400, 320, result.current.panelWidth)).toBe(1112);
+
+    // Growing window moves ONLY right panel; middle remains locked at 1112.
+    resizeWindow(2700);
+    expect(result.current.panelWidth).toBe(1260);
+    expect(middleWidth(2700, 320, result.current.panelWidth)).toBe(1112);
+
+    // Shrinking window moves ONLY right panel down while panel >= Pmin (240).
+    resizeWindow(1800);
+    expect(result.current.panelWidth).toBe(360);
+    expect(middleWidth(1800, 320, result.current.panelWidth)).toBe(1112);
+
+    // Further shrink hits Pmin (240), then middle yields toward H = 480.
+    resizeWindow(1500); // A = 1172 -> A - 1112 = 60 < 240 -> P stops at 240, M = 932
+    expect(result.current.panelWidth).toBe(240);
+    expect(middleWidth(1500, 320, result.current.panelWidth)).toBe(932);
+
+    resizeWindow(1000); // A = 672 -> PminEff = min(240, 672 - 480) = 192, M = 480
+    expect(result.current.panelWidth).toBe(192);
+    expect(middleWidth(1000, 320, result.current.panelWidth)).toBe(480);
+
+    // Widening back restores M -> 1112 cleanly and then grows right panel.
+    resizeWindow(2400);
+    expect(result.current.panelWidth).toBe(960);
+    expect(middleWidth(2400, 320, result.current.panelWidth)).toBe(1112);
+  });
+
+  it("stops at comments Pmin (720) before yielding middle on shrink, and prevents unremembered files from splitting window resize", () => {
+    setInnerWidth(2000);
+    const { result, rerender } = renderHook(
+      ({ content, minWidth }) => useResizableInlinePanel(SESSION, content, minWidth, 320),
+      {
+        initialProps: {
+          content: makeContent("file"),
+          minWidth: 240,
+        },
+      },
+    );
+    // Unremembered file starts at wideDefault clamped by Cmin = 875: P = 797, M = 875.
+    expect(result.current.panelWidth).toBe(797);
+    expect(middleWidth(2000, 320, result.current.panelWidth)).toBe(875);
+
+    // Window growth goes 100% to right panel (never 50/50 split).
+    resizeWindow(2400);
+    expect(result.current.panelWidth).toBe(1197);
+    expect(middleWidth(2400, 320, result.current.panelWidth)).toBe(875);
+
+    // Comments open (Pmin = 720): re-anchors cleanly, then shrink stops at 720 and yields middle.
+    rerender({ content: makeContent("file"), minWidth: 720 });
+    expect(result.current.panelWidth).toBe(1197);
+    resizeWindow(1800); // A = 1472 -> A - 875 = 597 < 720 -> P stops at 720, M = 752
+    expect(result.current.panelWidth).toBe(720);
+    expect(middleWidth(1800, 320, result.current.panelWidth)).toBe(752);
+  });
+
+  it("locks manual middle width on wide content during window resize and restores remembered narrow width on close", () => {
+    setInnerWidth(2200);
+    writePanelKindWidth("subagents", 520);
+    resetWidthStoreForTesting();
+
+    const { result, rerender } = renderHook(
+      ({ content }) => useResizableInlinePanel(SESSION, content, undefined, 320),
+      {
+        initialProps: {
+          content: makeContent("subagents"),
+        },
+      },
+    );
+    expect(result.current.panelWidth).toBe(520);
+
+    // Open HTML and manually drag handle so middle is 772 (< 875).
+    rerender({ content: makeContent("html", { fitWidth: 960 }) });
+    dragTo(result, 2200 - 1100);
+    expect(result.current.panelWidth).toBe(1100);
+    expect(middleWidth(2200, 320, result.current.panelWidth)).toBe(772);
+
+    // Resizing window wider and narrower preserves manual middle width 772.
+    resizeWindow(2400);
+    expect(result.current.panelWidth).toBe(1300);
+    expect(middleWidth(2400, 320, result.current.panelWidth)).toBe(772);
+
+    resizeWindow(1700);
+    expect(result.current.panelWidth).toBe(600);
+    expect(middleWidth(1700, 320, result.current.panelWidth)).toBe(772);
+
+    // Closing wide HTML back to Agents at 1700px respects Cmin=875 (497px); widening to 1800px restores full 520px while middle fills remaining space.
+    rerender({ content: makeContent("subagents") });
+    expect(result.current.panelWidth).toBe(497);
+    expect(middleWidth(1700, 320, result.current.panelWidth)).toBe(875);
+    resizeWindow(1800);
+    expect(result.current.panelWidth).toBe(520);
+    expect(middleWidth(1800, 320, result.current.panelWidth)).toBe(952);
+  });
+
+  it("distinguishes programmatic Electron fit resizes from user window resizes and refits on double-click", () => {
+    setInnerWidth(1400);
+    let emitFitTarget: ((targetInnerWidth: number) => void) | null = null;
+    const subscribeFitTarget = (cb: (targetInnerWidth: number) => void) => {
+      emitFitTarget = cb;
+      return () => {
+        emitFitTarget = null;
+      };
+    };
+
+    const onRefit = vi.fn();
+    const { result } = renderHook(
+      ({ content }) =>
+        useResizableInlinePanel(
+          SESSION,
+          content,
+          undefined,
+          320,
+          true,
+          undefined,
+          false,
+          SESSION,
+          subscribeFitTarget,
+        ),
+      {
+        initialProps: {
+          content: makeContent("html", { fitWidth: 1096, onRefit }),
+        },
+      },
+    );
+
+    // Initially at 1400px: A = 1072, P = 240, M = 832 (Cmin = 875 clamps auto, capped at Pmin 240).
+    expect(result.current.panelWidth).toBe(240);
+
+    // Programmatic Electron fit to Cpref (900) + desired (1096): 320 + 8 + 900 + 1096 = 2324.
+    act(() => {
+      emitFitTarget?.(2324);
+    });
+    resizeWindow(1800);
+    resizeWindow(2324);
+    expect(result.current.panelWidth).toBe(1096);
+    expect(middleWidth(2324, 320, result.current.panelWidth)).toBe(900);
+
+    // Subsequent user window resize locks middle at 900 and grows only the right panel.
+    resizeWindow(2524);
+    expect(result.current.panelWidth).toBe(1296);
+    expect(middleWidth(2524, 320, result.current.panelWidth)).toBe(900);
+
+    // Double-clicking the handle re-anchors back to desired fitWidth (1096).
+    act(() => {
+      result.current.handleProps.onDoubleClick();
+    });
+    expect(onRefit).toHaveBeenCalledTimes(1);
+    expect(result.current.panelWidth).toBe(1096);
   });
 });

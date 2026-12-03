@@ -15,7 +15,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { panelKindFamily, type PanelKind } from "@/lib/panelKind";
+import { isWidePanelKind, panelKindFamily, type PanelKind } from "@/lib/panelKind";
 import {
   CHAT_RESERVE_DEFAULT_PX,
   effectiveChatPreferredWidth,
@@ -227,6 +227,18 @@ interface DragTarget {
   previousItemState: ManualItemState | undefined;
 }
 
+interface WideAnchorState {
+  anchorKey: string;
+  chatWidth: number;
+  unrememberedWideDefault: number | null;
+  lastWindowWidth: number;
+}
+
+interface FitTargetState {
+  startWidth: number;
+  targetWidth: number;
+}
+
 /**
  * Makes the always-visible right inline panel resizable via a drag handle on
  * its left edge, sizing automatically per content kind and content fit while
@@ -241,6 +253,7 @@ export function useResizableInlinePanel(
   chatMinWidthPx = CHAT_MIN_WIDTH_PX,
   canvasMode = false,
   dragScopeKey: string | null = sessionId,
+  subscribeFitTarget?: (callback: (targetInnerWidthPx: number) => void) => () => void,
 ) {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const prefs = useSyncExternalStore(
@@ -262,10 +275,14 @@ export function useResizableInlinePanel(
   // Per-open-item manual overrides kept in memory while each item stays open.
   const itemStates = useRef(new Map<string, ManualItemState>());
   const lastResetVersionRef = useRef(resetVersion);
+  const wideAnchorRef = useRef<WideAnchorState | null>(null);
+  const fitTargetRef = useRef<FitTargetState | null>(null);
+  const actionVersionRef = useRef(0);
   let effectiveRaw = raw;
   if (lastResetVersionRef.current !== resetVersion) {
     lastResetVersionRef.current = resetVersion;
     itemStates.current.clear();
+    wideAnchorRef.current = null;
     preferredWidth = prefs.inlinePanelWidthPx ?? null;
     storedWidth = preferredWidth;
     effectiveRaw = storedWidth;
@@ -289,37 +306,146 @@ export function useResizableInlinePanel(
   const chatPreferred = effectiveChatPreferredWidth(prefs);
   const chatAutoMin = canvasMode ? chatMinWidthPx : Math.max(chatMinWidthPx, chatMinSetting);
 
+  const manualEntry =
+    effectiveItemId !== null ? itemStates.current.get(effectiveItemId) : undefined;
+  const rememberedKind =
+    effectiveKind !== null ? prefs.inlinePanelKindWidthsPx?.[effectiveKind] : undefined;
+  const family = effectiveKind !== null ? panelKindFamily(effectiveKind) : "normal";
+  const familyWidthPref =
+    family === "browser"
+      ? prefs.inlinePanelBrowserWidthPx
+      : family === "wide"
+        ? prefs.inlinePanelWideWidthPx
+        : undefined;
+  const isWideContent = !canvasMode && effectiveKind !== null && isWidePanelKind(effectiveKind);
+  const viewportWidth = typeof window === "undefined" ? null : window.innerWidth;
+
+  const prevWideAnchor = wideAnchorRef.current;
+  const wideAnchorKey = isWideContent
+    ? [
+        sessionId ?? "",
+        effectiveKind,
+        effectiveItemId ?? "",
+        fitPx ?? "",
+        rememberedKind ?? "",
+        familyWidthPref ?? "",
+        reservedPx,
+        chatAutoMin,
+        chatMinWidthPx,
+        resetVersion,
+        manualEntry?.px ?? "auto",
+        actionVersionRef.current,
+      ].join("|")
+    : null;
+
+  const needsUnrememberedWideDefault =
+    isWideContent &&
+    !hasFit &&
+    rememberedKind === undefined &&
+    family === "wide" &&
+    familyWidthPref === undefined;
+  const reusedWideAnchor =
+    isWideContent && prevWideAnchor !== null && prevWideAnchor.anchorKey === wideAnchorKey;
+
+  let isProgrammaticFit = false;
+  let clearFitTargetAfterCommit = false;
+  if (
+    reusedWideAnchor &&
+    viewportWidth !== null &&
+    viewportWidth !== prevWideAnchor.lastWindowWidth
+  ) {
+    const activeFit = fitTargetRef.current;
+    if (activeFit !== null) {
+      const deltaFromStart = viewportWidth - activeFit.startWidth;
+      const targetDelta = activeFit.targetWidth - activeFit.startWidth;
+      const reached = Math.abs(viewportWidth - activeFit.targetWidth) <= 2;
+      const sameDirection =
+        targetDelta === 0
+          ? reached
+          : deltaFromStart * targetDelta >= 0 &&
+            Math.abs(deltaFromStart) <= Math.abs(targetDelta) + 4;
+      if (reached || sameDirection) {
+        isProgrammaticFit = true;
+        if (reached) clearFitTargetAfterCommit = true;
+      } else {
+        clearFitTargetAfterCommit = true;
+      }
+    }
+  }
+
+  const unrememberedWideDefault = needsUnrememberedWideDefault
+    ? reusedWideAnchor && prevWideAnchor.unrememberedWideDefault !== null
+      ? prevWideAnchor.unrememberedWideDefault
+      : wideDefaultWidthPx(normalWidth, reservedPx)
+    : null;
+
   let desired: number;
   if (effectiveKind === null) {
     desired = normalWidth;
   } else if (hasFit) {
     desired = fitPx;
+  } else if (rememberedKind !== undefined) {
+    desired = rememberedKind;
+  } else if (family === "browser") {
+    desired = familyWidthPref ?? BROWSER_TARGET_WIDTH_PX;
+  } else if (family === "wide") {
+    desired =
+      unrememberedWideDefault ?? familyWidthPref ?? wideDefaultWidthPx(normalWidth, reservedPx);
   } else {
-    const rememberedKind = prefs.inlinePanelKindWidthsPx?.[effectiveKind];
-    if (rememberedKind !== undefined) {
-      desired = rememberedKind;
-    } else {
-      const family = panelKindFamily(effectiveKind);
-      if (family === "browser") {
-        desired = prefs.inlinePanelBrowserWidthPx ?? BROWSER_TARGET_WIDTH_PX;
-      } else if (family === "wide") {
-        desired = prefs.inlinePanelWideWidthPx ?? wideDefaultWidthPx(normalWidth, reservedPx);
-      } else {
-        desired = normalWidth;
-      }
-    }
+    desired = normalWidth;
   }
 
-  const manualEntry =
-    effectiveItemId !== null ? itemStates.current.get(effectiveItemId) : undefined;
-
   let resolvedWidth: number;
-  if (effectiveKind === null) {
-    resolvedWidth = clamp(normalWidth, minWidthPx, reservedPx, chatMinWidthPx);
-  } else if (manualEntry !== undefined) {
-    resolvedWidth = clamp(manualEntry.px, minWidthPx, reservedPx, chatMinWidthPx);
+  let nextWideAnchor: WideAnchorState | null = null;
+  if (!isWideContent) {
+    if (effectiveKind === null) {
+      resolvedWidth = clamp(normalWidth, minWidthPx, reservedPx, chatMinWidthPx);
+    } else if (manualEntry !== undefined) {
+      resolvedWidth = clamp(manualEntry.px, minWidthPx, reservedPx, chatMinWidthPx);
+    } else {
+      resolvedWidth = computeAutoWidth(
+        desired,
+        minWidthPx,
+        reservedPx,
+        chatMinWidthPx,
+        chatAutoMin,
+      );
+    }
+  } else if (reusedWideAnchor && (!isProgrammaticFit || manualEntry !== undefined)) {
+    // Keep the middle column locked on window resize until the right panel hits PminEff.
+    resolvedWidth =
+      viewportWidth === null
+        ? clamp(desired, minWidthPx, reservedPx, chatMinWidthPx)
+        : clamp(
+            viewportWidth - reservedPx - GAP_PX - prevWideAnchor.chatWidth,
+            minWidthPx,
+            reservedPx,
+            chatMinWidthPx,
+          );
+    nextWideAnchor = {
+      anchorKey: wideAnchorKey!,
+      chatWidth: prevWideAnchor.chatWidth,
+      unrememberedWideDefault,
+      lastWindowWidth: viewportWidth ?? prevWideAnchor.lastWindowWidth,
+    };
   } else {
-    resolvedWidth = computeAutoWidth(desired, minWidthPx, reservedPx, chatMinWidthPx, chatAutoMin);
+    resolvedWidth =
+      manualEntry !== undefined
+        ? clamp(manualEntry.px, minWidthPx, reservedPx, chatMinWidthPx)
+        : computeAutoWidth(desired, minWidthPx, reservedPx, chatMinWidthPx, chatAutoMin);
+    const available = viewportWidth === null ? null : viewportWidth - reservedPx - GAP_PX;
+    const chatWidth =
+      available === null
+        ? chatAutoMin
+        : manualEntry !== undefined
+          ? available - resolvedWidth
+          : Math.max(chatAutoMin, available - resolvedWidth);
+    nextWideAnchor = {
+      anchorKey: wideAnchorKey!,
+      chatWidth,
+      unrememberedWideDefault,
+      lastWindowWidth: viewportWidth ?? 0,
+    };
   }
 
   const effectiveDesired =
@@ -333,6 +459,15 @@ export function useResizableInlinePanel(
   // Prune closed items for this owner synchronously so a reopened item starts auto again,
   // while items belonging to other sessions remain intact across session switches.
   useLayoutEffect(() => {
+    if (!isWideContent) {
+      wideAnchorRef.current = null;
+      fitTargetRef.current = null;
+    } else {
+      wideAnchorRef.current = nextWideAnchor;
+      if (clearFitTargetAfterCommit) {
+        fitTargetRef.current = null;
+      }
+    }
     const ownerId = content?.ownerId;
     if (!ownerId) return;
     const openSet = new Set(content.openItemIds);
@@ -342,6 +477,16 @@ export function useResizableInlinePanel(
       }
     }
   });
+
+  useEffect(() => {
+    if (!subscribeFitTarget) return;
+    return subscribeFitTarget((targetInnerWidthPx) => {
+      fitTargetRef.current = {
+        startWidth: typeof window === "undefined" ? targetInnerWidthPx : window.innerWidth,
+        targetWidth: Math.round(targetInnerWidthPx),
+      };
+    });
+  }, [subscribeFitTarget]);
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const minWidthRef = useRef(minWidthPx);
@@ -452,6 +597,7 @@ export function useResizableInlinePanel(
     if (effectiveItemId !== null) {
       itemStates.current.delete(effectiveItemId);
     }
+    actionVersionRef.current += 1;
     onRefitRef.current?.();
     bumpViewport();
   }, [persistEnabled, effectiveItemId]);
@@ -488,6 +634,7 @@ export function useResizableInlinePanel(
       if (!hasFit) {
         writePanelKindWidth(effectiveKind, next);
       }
+      actionVersionRef.current += 1;
       bumpViewport();
     },
     [
@@ -518,6 +665,7 @@ export function useResizableInlinePanel(
         setStoredWidth(next);
       } else if (target.itemId !== null) {
         itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
+        actionVersionRef.current += 1;
         bumpViewport();
       }
       pending = null;

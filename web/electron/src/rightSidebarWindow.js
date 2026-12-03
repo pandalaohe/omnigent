@@ -64,7 +64,13 @@ function safeOrigin(url) {
 }
 
 /** `workAreaFor(bounds)` gives the work area of the window's display; `animate` is macOS-only. */
-function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, animate = false }) {
+function createRightSidebarWindow({
+  loadSettings,
+  saveSettings,
+  workAreaFor,
+  animate = false,
+  onFitTarget,
+}) {
   /** Legacy protocol: what each window grew by for its sidebar, until the sidebar closes. */
   const growths = new WeakMap();
   /** Legacy protocol: bounds to restore a window to whose sidebar closed while maximized/full screen. */
@@ -153,6 +159,15 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
    * Fit protocol: ensure the window can hold `needCssPx` of content width inside the
    * current display's work area, growing from `baseWidth` or shrinking back toward it.
    */
+  function applyFitBounds(win, nextBounds, chromeWidth, zoom) {
+    if (typeof onFitTarget === "function") {
+      const safeZoom = zoom > 0 ? zoom : 1;
+      const targetInnerCssPx = Math.round(Math.max(0, nextBounds.width - chromeWidth) / safeZoom);
+      onFitTarget(win, targetInnerCssPx);
+    }
+    win.setBounds(nextBounds, animate);
+  }
+
   function fit(win, needCssPx) {
     if (
       typeof needCssPx !== "number" ||
@@ -193,7 +208,7 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
       const plan = widenedBounds(bounds, workArea, targetWidth - bounds.width);
       if (!plan) return false;
       fitStates.set(win, { baseWidth: bounds.width, shiftX: plan.growth.shiftX });
-      win.setBounds(plan.bounds, animate);
+      applyFitBounds(win, plan.bounds, chromeWidth, zoom);
       return true;
     }
 
@@ -205,7 +220,7 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
         baseWidth: state.baseWidth,
         shiftX: state.shiftX + plan.growth.shiftX,
       });
-      win.setBounds(plan.bounds, animate);
+      applyFitBounds(win, plan.bounds, chromeWidth, zoom);
       return true;
     }
 
@@ -217,7 +232,7 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
             ? bounds.x
             : Math.max(workArea.x, Math.min(bounds.x - state.shiftX, right - desiredWidth));
         clearFit(win);
-        win.setBounds({ ...bounds, x: nextX, width: desiredWidth }, animate);
+        applyFitBounds(win, { ...bounds, x: nextX, width: desiredWidth }, chromeWidth, zoom);
         return true;
       }
       let nextX = bounds.x;
@@ -228,7 +243,7 @@ function createRightSidebarWindow({ loadSettings, saveSettings, workAreaFor, ani
         nextShiftX = state.shiftX + (nextX - bounds.x);
       }
       fitStates.set(win, { baseWidth: state.baseWidth, shiftX: nextShiftX });
-      win.setBounds({ ...bounds, x: nextX, width: desiredWidth }, animate);
+      applyFitBounds(win, { ...bounds, x: nextX, width: desiredWidth }, chromeWidth, zoom);
       return true;
     }
 

@@ -95,6 +95,7 @@ import {
   releaseWindowFromRightSidebar,
   reportRightSidebarVisibility,
   resetRightSidebarWindowTracking,
+  subscribeRightSidebarFitTarget,
   subscribeWidenWindowForRightSidebarChange,
   supportsBrowser,
   supportsFitWindowToRightSidebar,
@@ -1450,6 +1451,7 @@ function AppShellImpl() {
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
     canvasMode,
     conversationId ?? null,
+    subscribeRightSidebarFitTarget,
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.

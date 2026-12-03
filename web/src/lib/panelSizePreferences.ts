@@ -62,7 +62,7 @@ export type PanelSharePreferenceKey = (typeof SHARE_KEYS)[number];
 
 const STORAGE_KEY = "omnigent:panel-size-preferences";
 const CHANGED_EVENT = "omnigent:panel-size-preferences-changed";
-export const CHAT_RESERVE_DEFAULT_PX = 600;
+export const CHAT_RESERVE_DEFAULT_PX = 875;
 export const CHAT_RESERVE_MIN_PX = 480;
 export const CHAT_RESERVE_MAX_PX = 1600;
 export const CHAT_PREFERRED_DEFAULT_PX = 900;

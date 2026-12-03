@@ -312,6 +312,16 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
       return () =>
         ipcRenderer.removeListener("omnigent:right-sidebar-widens-window-changed", listener);
     },
+    /** Subscribe to inner CSS width targets emitted before `fit` resizes the window. */
+    onFitTarget: (callback) => {
+      const listener = (_event, targetInnerCssPx) => {
+        if (typeof targetInnerCssPx === "number" && Number.isFinite(targetInnerCssPx)) {
+          callback(targetInnerCssPx);
+        }
+      };
+      ipcRenderer.on("omnigent:right-sidebar-fit-target", listener);
+      return () => ipcRenderer.removeListener("omnigent:right-sidebar-fit-target", listener);
+    },
   },
   /** The runner picked during onboarding for this server ("local" |
    *  "remote"), returned once, else null. */

@@ -298,8 +298,8 @@ describe("Workspace rail content width", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
       await flushFrame();
-      // A = 2100 - 320 - 8 = 1772; A - Cmin(600) = 1172 >= 1096 -> panel takes 1096.
-      expect(rail().style.width).toBe("1096px");
+      // A = 2100 - 320 - 8 = 1772; A - Cmin(875) = 897 < 1096 -> panel takes 897.
+      expect(rail().style.width).toBe("897px");
       // 320 + 8 + 900 + 1096 = 2324
       expect(fit).toHaveBeenLastCalledWith(2324);
 
@@ -405,20 +405,20 @@ describe("Workspace rail content width", () => {
         key: "ArrowRight",
       });
     narrow();
-    expect(rail().style.width).toBe("1004px");
+    expect(rail().style.width).toBe("737px");
     fireEvent.click(screen.getByRole("button", { name: "Other session" }));
     narrow();
     narrow();
-    expect(rail().style.width).toBe("964px");
+    expect(rail().style.width).toBe("697px");
     fireEvent.click(screen.getByRole("button", { name: "First session" }));
-    expect(rail().style.width).toBe("1004px");
+    expect(rail().style.width).toBe("737px");
     fireEvent.click(screen.getByRole("button", { name: "Other session" }));
-    expect(rail().style.width).toBe("964px");
+    expect(rail().style.width).toBe("697px");
   });
 
   it.each([
-    [1920, "1024px"],
-    [1440, "552px"],
+    [1920, "757px"],
+    [1440, "277px"],
   ])("sizes browser tabs at a %i px viewport respecting chat minimum", (viewport, expected) => {
     setInnerWidth(viewport);
     writePanelSizePreference("sidebarWidthPx", 280);
@@ -435,9 +435,9 @@ describe("Workspace rail content width", () => {
     expect(screen.getByTestId("sidebar-width")).toHaveTextContent("280");
     const handle = screen.getByRole("separator", { name: "Resize panel" });
     fireEvent.keyDown(handle, { key: "ArrowRight" });
-    const draggedWidth = viewport === 1920 ? "1004px" : "532px";
+    const draggedWidth = viewport === 1920 ? "737px" : "257px";
     expect(rail().style.width).toBe(draggedWidth);
-    expect(readPanelKindWidth("browser")).toBe(viewport === 1920 ? 1004 : 532);
+    expect(readPanelKindWidth("browser")).toBe(viewport === 1920 ? 737 : 257);
     fireEvent.click(screen.getByRole("tab", { name: "Browser 2" }));
     fireEvent.keyDown(handle, { key: "ArrowRight" });
     fireEvent.click(screen.getByRole("tab", { name: "Browser 1" }));
@@ -460,7 +460,7 @@ describe("Workspace rail content width", () => {
     expect(readPanelSizePreference("sidebarWidthPx")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Open file" }));
-    expect(rail().style.width).toBe("840px");
+    expect(rail().style.width).toBe("797px");
     expect(screen.getByTestId("sidebar-width")).toHaveTextContent("320");
     expect(readPanelSizePreference("sidebarWidthPx")).toBeNull();
     expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
@@ -476,14 +476,14 @@ describe("Workspace rail content width", () => {
     renderShell();
 
     fireEvent.click(screen.getByRole("button", { name: "Open file" }));
-    expect(rail().style.width).toBe("840px");
+    expect(rail().style.width).toBe("797px");
 
     fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
     expect(rail().style.width).toBe("");
     expect(rail()).toHaveAttribute("data-maximized");
 
     fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
-    expect(rail().style.width).toBe("840px");
+    expect(rail().style.width).toBe("797px");
   });
 
   it("keeps the normal width for an opened file when the setting is off", () => {
@@ -519,5 +519,84 @@ describe("Workspace rail content width", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open file" }));
     expect(phoneRail().style.width).toBe("600px");
+  });
+
+  it("keeps middle width locked during wide-content resize and restores remembered narrow width on close", () => {
+    setInnerWidth(2000);
+    writePanelKindWidth("subagents", 540);
+    resetWidthStoreForTesting();
+    writeSessionWorkspaceState("conv_ws", { rightRailTab: "subagents" });
+
+    renderShell();
+    expect(rail().style.width).toBe("540px");
+
+    // Open HTML (fitWidth 1096): clamped against default Cmin = 875 -> 797px.
+    fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+    expect(rail().style.width).toBe("797px");
+
+    // Growing window adds 100% of delta to the right panel.
+    act(() => {
+      setInnerWidth(2300);
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(rail().style.width).toBe("1097px");
+
+    // Shrinking window removes 100% of delta from the right panel (to 1800 -> 597px).
+    act(() => {
+      setInnerWidth(1800);
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(rail().style.width).toBe("597px");
+
+    // Closing wide content back to Agents returns rail to remembered 540px.
+    selectTab(/^Agents/);
+    expect(rail().style.width).toBe("540px");
+  });
+
+  it("lets programmatic desktop fit reach Cpref before locking middle on subsequent user resize", async () => {
+    setInnerWidth(1400);
+    const fitListeners: ((targetInnerCssPx: number) => void)[] = [];
+    const w = window as unknown as { omnigentDesktop?: Record<string, unknown> };
+    const prevDesktop = w.omnigentDesktop;
+    w.omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow: {
+        getWidensWindow: async () => true,
+        setWidensWindow: async () => true,
+        opened: vi.fn(),
+        closed: vi.fn(),
+        fit: vi.fn(),
+        release: vi.fn(),
+        onFitTarget: (cb: (targetInnerCssPx: number) => void) => {
+          fitListeners.push(cb);
+          return () => {};
+        },
+      },
+    };
+    try {
+      renderShell();
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      // Initial 1400px window (320 sidebar): A = 1072, P stops at Pmin 240 while M = 832.
+      expect(rail().style.width).toBe("240px");
+
+      // Desktop fit grows window toward Cpref(900) + HTML(1096) -> 2324.
+      act(() => {
+        fitListeners.forEach((cb) => cb(2324));
+        setInnerWidth(2324);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("1096px");
+
+      // User window resize afterward locks middle at 900 and grows only the rail.
+      act(() => {
+        setInnerWidth(2524);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("1296px");
+    } finally {
+      w.omnigentDesktop = prevDesktop;
+    }
   });
 });

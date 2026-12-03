@@ -20,10 +20,10 @@ afterEach(() => {
 });
 
 describe("Workspace layout width settings", () => {
-  it("saves chat minimum (480–1600), rejects out-of-range drafts, and resets to 600", () => {
+  it("saves chat minimum (480–1600), rejects out-of-range drafts, and resets to 875", () => {
     render(<ChatReserveWidthSetting />);
     const input = screen.getByRole("spinbutton", { name: "Chat minimum width" });
-    expect(input).toHaveValue(600);
+    expect(input).toHaveValue(875);
     fireEvent.change(input, { target: { value: "1400" } });
     expect(readPanelSizePreference("inlinePanelChatReserveWidthPx")).toBe(1400);
     fireEvent.change(input, { target: { value: "1800" } });
@@ -31,7 +31,7 @@ describe("Workspace layout width settings", () => {
     expect(input).toHaveValue(1400);
     expect(readPanelSizePreference("inlinePanelChatReserveWidthPx")).toBe(1400);
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
-    expect(input).toHaveValue(600);
+    expect(input).toHaveValue(875);
     expect(readPanelSizePreference("inlinePanelChatReserveWidthPx")).toBeNull();
   });
 

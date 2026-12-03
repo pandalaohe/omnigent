@@ -804,13 +804,9 @@ def test_session_file_finder_layout(
     expect(page).to_have_url(re.compile(r"line=123"))
 
 
-def test_right_panel_width_journey_desktop_and_phone(
-    page: Page,
-    chat_session_contract: ChatSessionContract,
-    output_path: str,
-) -> None:
-    """Right panel remembers kind widths, fits HTML content with Cmin, and keeps 390px clean."""
-    chat = chat_session_contract
+def _seed_right_panel_html_contract(
+    chat: ChatSessionContract,
+) -> tuple[str, str]:
     sid = chat.session_id
     html_path = "reports/fit.html"
     nonce = "layout-fit-nonce"
@@ -874,26 +870,51 @@ def test_right_panel_width_journey_desktop_and_phone(
     chat.contract.route(
         chat.contract.base_url + "/v1/artifacts/fit-token/fit.html", serve_artifact
     )
+    return sid, html_path
 
-    # Seed initial prefs ONCE (guarded by sessionStorage so reload proves true persistence).
-    # Leave inlinePanelKindWidthsPx empty so the real handle resize creates the Agents entry.
+
+def _install_right_panel_seed(
+    page: Page,
+    sid: str,
+    seed_key: str,
+    prefs: dict[str, Any],
+) -> None:
     ws_state = [{"id": sid, "state": {"open": True, "rightRailTab": "subagents"}}]
-    prefs = {
-        "sidebarWidthPx": 320,
-        "inlinePanelWidthPx": 480,
-        "inlinePanelKindWidthsPx": {},
-        "inlinePanelChatReserveWidthPx": 600,
-        "chatPreferredWidthPx": 900,
-    }
     ws_state_json = json.dumps(json.dumps(ws_state))
     prefs_json = json.dumps(json.dumps(prefs))
+    seed_key_json = json.dumps(seed_key)
     page.add_init_script(
-        "if (!sessionStorage.getItem('lay001_seeded')) {"
-        "sessionStorage.setItem('lay001_seeded', '1');"
+        f"if (!sessionStorage.getItem({seed_key_json})) {{"
+        f"sessionStorage.setItem({seed_key_json}, '1');"
         f"localStorage.setItem('omnigent:session-workspace-state', {ws_state_json});"
         f"localStorage.setItem('omnigent:panel-size-preferences', {prefs_json});"
         "localStorage.setItem('omnigent:default-workspace-panel', 'open');"
         "}"
+    )
+
+
+def test_right_panel_width_journey_desktop_and_phone(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Right panel remembers kind widths, locks middle on resize, and keeps 390px clean."""
+    chat = chat_session_contract
+    sid, html_path = _seed_right_panel_html_contract(chat)
+
+    # Seed initial prefs ONCE (guarded by sessionStorage so reload proves true persistence).
+    # Leave inlinePanelKindWidthsPx empty so the real handle resize creates the Agents entry.
+    _install_right_panel_seed(
+        page,
+        sid,
+        "lay001_seeded",
+        {
+            "sidebarWidthPx": 320,
+            "inlinePanelWidthPx": 480,
+            "inlinePanelKindWidthsPx": {},
+            "inlinePanelChatReserveWidthPx": 600,
+            "chatPreferredWidthPx": 900,
+        },
     )
 
     shot_dir = Path(output_path)
@@ -922,19 +943,19 @@ def test_right_panel_width_journey_desktop_and_phone(
     expect(rail.locator('iframe[title="HTML preview"]')).to_be_visible(timeout=15_000)
     expect(rail).to_have_css("width", "1032px", timeout=10_000)
 
-    # Narrow to 1600px: auto fit clamps to 672px so chat keeps Cmin (600px).
+    # Narrow to 1600px (-440px): middle stays 688px (680 + 8px gap), rail shrinks 1032 -> 592px.
     page.set_viewport_size({"width": 1600, "height": 900})
-    expect(rail).to_have_css("width", "672px", timeout=10_000)
+    expect(rail).to_have_css("width", "592px", timeout=10_000)
     chat_surface = page.locator("[data-chat-surface]")
     chat_box = chat_surface.bounding_box()
-    assert chat_box is not None and chat_box["width"] >= 598
+    assert chat_box is not None and 686 <= chat_box["width"] <= 690
     page.screenshot(path=str(shot_dir / "right-panel-desktop-html-1600.png"))
 
-    # Switch back to Agents -> rail returns to 540px and chat recovers space toward Cpref.
+    # Switch back to Agents -> rail returns to 540px and chat fills remaining 732px.
     rail.get_by_role("tab", name="Agents").click()
     expect(rail).to_have_css("width", "540px", timeout=10_000)
     recovered_box = chat_surface.bounding_box()
-    assert recovered_box is not None and recovered_box["width"] > chat_box["width"] + 100
+    assert recovered_box is not None and recovered_box["width"] >= chat_box["width"] + 50
 
     # Phone 390px: no inline rail and zero horizontal overflow.
     page.set_viewport_size({"width": 390, "height": 844})
@@ -943,3 +964,88 @@ def test_right_panel_width_journey_desktop_and_phone(
     expect(rail).not_to_be_visible()
     assert_layout(page.locator("body"), "right-panel-phone-390", shot_dir)
     page.screenshot(path=str(shot_dir / "right-panel-phone-390.png"))
+
+
+def test_right_panel_middle_min_875_and_wide_resize_desktop_and_phone(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Default 875px Cmin caps auto wide panels; resize moves only rail; close restores narrow."""
+    chat = chat_session_contract
+    sid, html_path = _seed_right_panel_html_contract(chat)
+    _install_right_panel_seed(
+        page,
+        sid,
+        "lay005_seeded",
+        {
+            "sidebarWidthPx": 320,
+            "inlinePanelWidthPx": 480,
+            "inlinePanelKindWidthsPx": {},
+            "chatPreferredWidthPx": 900,
+        },
+    )
+
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    # Desktop 2000px: set remembered Agents width to 540px via handle.
+    open_live(page, chat, {"width": 2000, "height": 900})
+    rail = page.get_by_role("complementary", name="Workspace")
+    expect(rail).to_be_visible(timeout=15_000)
+    separator = page.get_by_role("separator", name="Resize panel")
+    separator.focus()
+    for _ in range(3):
+        separator.press("ArrowLeft")
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
+
+    # Open wide HTML (fit 1032px): default Cmin = 875px caps rail to 797px (2000 - 320 - 8 - 875).
+    page.goto(f"{chat.url}?file={html_path}&preview=1")
+    expect(rail).to_be_visible(timeout=15_000)
+    expect(rail.locator('iframe[title="HTML preview"]')).to_be_visible(timeout=15_000)
+    expect(rail).to_have_css("width", "797px", timeout=10_000)
+    chat_surface = page.locator("[data-chat-surface]")
+    box_2000 = chat_surface.bounding_box()
+    assert box_2000 is not None and 881 <= box_2000["width"] <= 885
+    page.screenshot(path=str(shot_dir / "right-panel-lay005-html-2000.png"))
+
+    # Grow desktop to 2300px (+300px): middle keeps its width (883px) and ONLY rail grows (1097px).
+    page.set_viewport_size({"width": 2300, "height": 900})
+    expect(rail).to_have_css("width", "1097px", timeout=10_000)
+    box_2300 = chat_surface.bounding_box()
+    assert box_2300 is not None and abs(box_2300["width"] - box_2000["width"]) <= 2
+    page.screenshot(path=str(shot_dir / "right-panel-lay005-html-2300.png"))
+
+    # Shrink to 1300px (A = 972): right panel stops at Pmin (240px) and middle yields (740px).
+    page.set_viewport_size({"width": 1300, "height": 900})
+    expect(rail).to_have_css("width", "240px", timeout=10_000)
+    box_1300 = chat_surface.bounding_box()
+    assert box_1300 is not None and 738 <= box_1300["width"] <= 742
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+    # Widen back to 1800px (A = 1472): middle restores 883px and right panel sits at 597px.
+    page.set_viewport_size({"width": 1800, "height": 900})
+    expect(rail).to_have_css("width", "597px", timeout=10_000)
+    box_1800 = chat_surface.bounding_box()
+    assert box_1800 is not None and abs(box_1800["width"] - box_2000["width"]) <= 2
+
+    # Close HTML back to Agents -> rail restores 540px and middle fills remaining 940px.
+    rail.get_by_role("button", name="Close fit.html", exact=True).click()
+    expect(rail).to_have_css("width", "540px", timeout=10_000)
+    box_agents = chat_surface.bounding_box()
+    assert box_agents is not None and 938 <= box_agents["width"] <= 942
+    assert_layout(page.locator("body"), "right-panel-lay005-agents-1800", shot_dir)
+    page.screenshot(path=str(shot_dir / "right-panel-lay005-agents-1800.png"))
+
+    # Compact desktop 1280x800 and phone 390x844 remain clean with zero overflow.
+    page.set_viewport_size({"width": 1280, "height": 800})
+    expect(rail).to_have_css("width", "240px", timeout=10_000)
+    assert_layout(page.locator("body"), "right-panel-lay005-desktop-1280", shot_dir)
+    page.screenshot(path=str(shot_dir / "right-panel-lay005-desktop-1280.png"))
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(chat.url)
+    expect(chat_surface).to_be_visible(timeout=15_000)
+    expect(rail).not_to_be_visible()
+    assert_layout(page.locator("body"), "right-panel-lay005-phone-390", shot_dir)
+    page.screenshot(path=str(shot_dir / "right-panel-lay005-phone-390.png"))
