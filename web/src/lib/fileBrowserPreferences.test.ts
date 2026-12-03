@@ -2,12 +2,10 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
-  DEFAULT_SEND_VIEWING_MARKER,
   FILE_BROWSER_STORAGE_KEY,
-  readFileBrowserPreferences,
-  readSendViewingMarker,
-  useSendViewingMarker,
-  writeSendViewingMarker,
+  readViewingMarkerMode,
+  useViewingMarkerMode,
+  writeViewingMarkerMode,
 } from "./fileBrowserPreferences";
 
 describe("fileBrowserPreferences", () => {
@@ -15,43 +13,36 @@ describe("fileBrowserPreferences", () => {
     localStorage.clear();
   });
 
-  it("defaults sendViewingMarker to on when nothing is stored", () => {
-    expect(DEFAULT_SEND_VIEWING_MARKER).toBe(true);
-    expect(readSendViewingMarker()).toBe(true);
-    expect(readFileBrowserPreferences()).toEqual({ sendViewingMarker: true });
+  it.each([
+    [null, "unchecked"],
+    ["true", "unchecked"],
+    ['{"sendViewingMarker":true}', "unchecked"],
+    ["false", "hidden"],
+    ['{"sendViewingMarker":false}', "hidden"],
+    ["{not-json", "unchecked"],
+  ])("reads legacy stored preference %s as %s", (stored, mode) => {
+    if (stored !== null) localStorage.setItem(FILE_BROWSER_STORAGE_KEY, stored);
+    expect(readViewingMarkerMode()).toBe(mode);
   });
 
-  it("stores false as JSON under file_browser key and removes key when reset to default", () => {
-    expect(writeSendViewingMarker(false)).toBe(true);
-    expect(localStorage.getItem(FILE_BROWSER_STORAGE_KEY)).toBe(
-      JSON.stringify({ sendViewingMarker: false }),
-    );
-    expect(readSendViewingMarker()).toBe(false);
+  it("stores each non-default mode, removes the default, and notifies mounted readers", () => {
+    const { result } = renderHook(useViewingMarkerMode);
+    expect(result.current).toBe("unchecked");
 
-    expect(writeSendViewingMarker(true)).toBe(true);
+    for (const mode of ["checked", "hidden"] as const) {
+      act(() => {
+        expect(writeViewingMarkerMode(mode)).toBe(true);
+      });
+      expect(localStorage.getItem(FILE_BROWSER_STORAGE_KEY)).toBe(
+        JSON.stringify({ sendViewingMarker: mode }),
+      );
+      expect(result.current).toBe(mode);
+    }
+
+    act(() => {
+      expect(writeViewingMarkerMode("unchecked")).toBe(true);
+    });
     expect(localStorage.getItem(FILE_BROWSER_STORAGE_KEY)).toBeNull();
-    expect(readSendViewingMarker()).toBe(true);
-  });
-
-  it("handles corrupt stored values safely and notifies mounted readers", () => {
-    localStorage.setItem(FILE_BROWSER_STORAGE_KEY, "{not-json");
-    expect(readSendViewingMarker()).toBe(true);
-
-    localStorage.setItem(FILE_BROWSER_STORAGE_KEY, "false");
-    expect(readSendViewingMarker()).toBe(false);
-
-    localStorage.clear();
-    const { result } = renderHook(() => useSendViewingMarker());
-    expect(result.current).toBe(true);
-
-    act(() => {
-      writeSendViewingMarker(false);
-    });
-    expect(result.current).toBe(false);
-
-    act(() => {
-      writeSendViewingMarker(true);
-    });
-    expect(result.current).toBe(true);
+    expect(result.current).toBe("unchecked");
   });
 });

@@ -12,7 +12,12 @@ import { gridCellComposerKey, useChatStore, type SideChatComposerDraft } from "@
 /** The composer entry a session draft seeds: its text, quote cards and attachments. */
 function composerFromSessionDraft(draft: SessionDraft): SideChatComposerDraft {
   const { text, quotes } = restoreReplyDraft(draft.text, draft.replyDraft);
-  return { text, files: draft.files, ...(quotes.length > 0 ? { quotes } : {}) };
+  return {
+    text,
+    files: draft.files,
+    ...(quotes.length > 0 ? { quotes } : {}),
+    queuedViewingDismissed: draft.queuedViewingDismissed,
+  };
 }
 
 /** Write a composer entry into its session's draft; tags whose token is gone drop out. */
@@ -30,6 +35,7 @@ function saveComposerToSessionDraft(
     text: serializeReplyDraft({ quotes, text }),
     files: composer?.files ?? [],
     replyDraft: snapshotReplyDraft({ quotes, text }),
+    queuedViewingDismissed: composer?.queuedViewingDismissed,
     ...(mentions ? { mentions } : {}),
   });
 }
@@ -51,6 +57,7 @@ function sameDraftContent(
   const draftFiles = draft?.files ?? [];
   return (
     (draft?.text ?? "") === serializeReplyDraft({ quotes, text }) &&
+    draft?.queuedViewingDismissed === composer?.queuedViewingDismissed &&
     JSON.stringify(draft?.replyDraft ?? null) ===
       JSON.stringify(snapshotReplyDraft({ quotes, text }) ?? null) &&
     files.length === draftFiles.length &&
@@ -70,6 +77,7 @@ function mergeSessionDraft(
     text: seeded?.text ?? "",
     files: seeded?.files ?? [],
     quotes: seeded?.quotes,
+    queuedViewingDismissed: seeded?.queuedViewingDismissed,
   };
 }
 
@@ -80,7 +88,8 @@ function sameComposerContent(
   return (
     first?.text === second?.text &&
     first?.quotes === second?.quotes &&
-    first?.files === second?.files
+    first?.files === second?.files &&
+    first?.queuedViewingDismissed === second?.queuedViewingDismissed
   );
 }
 

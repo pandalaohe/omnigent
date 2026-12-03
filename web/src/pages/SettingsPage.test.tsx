@@ -29,7 +29,7 @@ import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as ContextUsageModule from "@/components/ContextUsageSettings";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import { CONTEXT_INDICATOR_STORAGE_KEY } from "@/lib/contextIndicatorPreferences";
-import { FILE_BROWSER_STORAGE_KEY, readSendViewingMarker } from "@/lib/fileBrowserPreferences";
+import { FILE_BROWSER_STORAGE_KEY, readViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { interfaceText } from "@/lib/interfaceText";
 import { OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY } from "@/lib/subagentPanelPreferences";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
@@ -3699,24 +3699,18 @@ describe("Task board group", () => {
   });
 });
 
-describe("Composer viewing marker toggle", () => {
-  it("defaults to checked and persists file_browser preference updates", () => {
+describe("Composer Viewing chip setting", () => {
+  it("offers and persists all three starting modes", () => {
     renderPage("/settings/general");
-    const group = screen.getByTestId("settings-group-composer");
-    const toggle = within(group).getByTestId("send-viewing-marker-toggle");
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    expect(readSendViewingMarker()).toBe(true);
+    const composer = screen.getByTestId("settings-group-composer");
+    const select = within(composer).getByRole("combobox", { name: "Viewing chip" });
+    expect(select).toHaveValue("unchecked");
 
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-checked", "false");
-    expect(readSendViewingMarker()).toBe(false);
-    expect(localStorage.getItem(FILE_BROWSER_STORAGE_KEY)).toBe(
-      JSON.stringify({ sendViewingMarker: false }),
-    );
-
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    expect(readSendViewingMarker()).toBe(true);
+    for (const mode of ["checked", "hidden", "unchecked"]) {
+      fireEvent.change(select, { target: { value: mode } });
+      expect(select).toHaveValue(mode);
+      expect(readViewingMarkerMode()).toBe(mode);
+    }
     expect(localStorage.getItem(FILE_BROWSER_STORAGE_KEY)).toBeNull();
   });
 });

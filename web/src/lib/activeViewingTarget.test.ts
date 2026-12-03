@@ -2,13 +2,9 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import {
-  claimViewingDismissal,
   clearClassicViewingTarget,
-  clearViewingTargetDismissal,
-  dismissViewingTargetForMessage,
   formatViewingMarker,
   formatViewingTargetPath,
-  isViewingTargetDismissed,
   lookupSentViewingSource,
   normalizeViewingTarget,
   publishActiveViewingTarget,
@@ -17,8 +13,10 @@ import {
   readPublishedViewingTarget,
   recordSentViewingSource,
   resetActiveViewingTargetsForTests,
+  setViewingIncluded,
   setViewingSourceMode,
   usePublishedViewingTarget,
+  useIsViewingIncluded,
   viewingTargetFromWorkspacePlace,
 } from "./activeViewingTarget";
 
@@ -78,6 +76,7 @@ describe("activeViewingTarget", () => {
   });
 
   it("treats classic viewer null and unregistered classic state as authoritative over stale tabs state", () => {
+    setViewingIncluded("conv_1", true);
     const source = Symbol("classic");
     publishActiveViewingTarget("conv_1", { kind: "workspace", path: "src/stale.ts" });
     publishClassicViewingTarget(source, "conv_1", null);
@@ -99,33 +98,23 @@ describe("activeViewingTarget", () => {
     });
   });
 
-  it("reserves one-shot composer dismissal per claimed draft even across file switches", () => {
+  it("keeps an explicit session choice and honors previously submitted choices", () => {
     const fileA = { kind: "workspace", path: "src/a.ts" } as const;
     const fileB = { kind: "workspace", path: "src/b.ts" } as const;
     publishActiveViewingTarget("conv_1", fileA);
-    dismissViewingTargetForMessage("conv_1");
-    expect(isViewingTargetDismissed("conv_1")).toBe(true);
+    publishActiveViewingTarget("conv_2", fileA);
     expect(readEffectiveViewingTarget("conv_1")).toBeNull();
-    expect(readEffectiveViewingTarget("conv_1", { ignoreComposerDismissal: true })).toEqual(fileA);
 
-    // Switching files while composing preserves the ✕ dismissal.
+    setViewingIncluded("conv_1", true);
+    expect(readEffectiveViewingTarget("conv_1")).toEqual(fileA);
+    expect(readEffectiveViewingTarget("conv_2")).toBeNull();
     publishActiveViewingTarget("conv_1", fileB);
-    expect(isViewingTargetDismissed("conv_1")).toBe(true);
-    expect(readEffectiveViewingTarget("conv_1")).toBeNull();
-
-    // Submit 1 claims the dismissal cleanly; immediately re-arms for submit 2.
-    expect(claimViewingDismissal("conv_1")).toBe(true);
-    expect(claimViewingDismissal("conv_1")).toBe(false);
-    expect(isViewingTargetDismissed("conv_1")).toBe(false);
     expect(readEffectiveViewingTarget("conv_1")).toEqual(fileB);
-    expect(
-      readEffectiveViewingTarget("conv_1", { suppressed: true, ignoreComposerDismissal: true }),
-    ).toBeNull();
 
-    dismissViewingTargetForMessage("conv_1");
+    setViewingIncluded("conv_1", false);
     expect(readEffectiveViewingTarget("conv_1")).toBeNull();
-    clearViewingTargetDismissal("conv_1");
-    expect(readEffectiveViewingTarget("conv_1")).toEqual(fileB);
+    expect(readEffectiveViewingTarget("conv_1", { suppressed: false })).toEqual(fileB);
+    expect(readEffectiveViewingTarget("conv_1", { suppressed: true })).toBeNull();
 
     recordSentViewingSource("conv_1", ["stable-1", "item-1"], {
       text: "explain [Viewing: example.md]",
@@ -135,5 +124,17 @@ describe("activeViewingTarget", () => {
       text: "explain [Viewing: example.md]",
       generatedMarker: "[Viewing: src/a.ts]",
     });
+  });
+
+  it("updates the displayed choice when the same session is toggled in another tab", () => {
+    const { result } = renderHook(() => useIsViewingIncluded("conv_1"));
+    expect(result.current).toBe(false);
+
+    act(() => {
+      const key = "omnigent.viewingIncluded:conv_1";
+      window.localStorage.setItem(key, "true");
+      window.dispatchEvent(new StorageEvent("storage", { key, storageArea: window.localStorage }));
+    });
+    expect(result.current).toBe(true);
   });
 });

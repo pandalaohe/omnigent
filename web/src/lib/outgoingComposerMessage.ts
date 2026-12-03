@@ -75,7 +75,7 @@ export interface PendingViewingSubmission {
   base: OutgoingMessagePayload;
   tagsSessions: boolean;
   viewingEligible: boolean;
-  viewingDismissed: boolean;
+  viewingDismissed?: boolean;
   claimed: boolean;
 }
 
@@ -297,7 +297,7 @@ export function applyViewingMarkerToOutgoing(
 
 /**
  * Resolve and attach `[Viewing: <path>]` for a message at delivery time from live
- * viewing target, preference and one-shot dismissal state.
+ * viewing target and the submitted inclusion choice.
  */
 export function prepareViewingDelivery(
   payload: {
@@ -312,7 +312,6 @@ export function prepareViewingDelivery(
     viewingEligible?: boolean;
     viewingTagsSessions?: boolean;
     suppressed?: boolean;
-    ignoreComposerDismissal?: boolean;
   } = {},
 ): {
   text: string;
@@ -329,7 +328,6 @@ export function prepareViewingDelivery(
   }
   const target = readEffectiveViewingTarget(conversationId, {
     suppressed: options.suppressed,
-    ignoreComposerDismissal: options.ignoreComposerDismissal,
   });
   const { outgoing, viewingBaseDraft } = applyViewingMarkerToOutgoing(
     {

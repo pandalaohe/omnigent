@@ -3945,7 +3945,7 @@ describe("grid cell viewing marker regressions", () => {
     clearSessionDrafts();
   });
 
-  const renderViewingGridCell = () =>
+  const renderViewingSideChat = (props: Omit<Parameters<typeof SideChatPane>[0], "childId">) =>
     renderPane(
       <CapabilitiesProvider
         info={{
@@ -3954,10 +3954,72 @@ describe("grid cell viewing marker regressions", () => {
         }}
       >
         <TooltipProvider>
-          <SideChatPane childId={childId} fullSession gridComposer={{}} />
+          <SideChatPane childId={childId} {...props} />
         </TooltipProvider>
       </CapabilitiesProvider>,
     );
+  const renderViewingGridCell = () =>
+    renderViewingSideChat({ fullSession: true, gridComposer: {} });
+
+  it("uses a workspace side-chat tab's Viewing choice for idle and queued sends", () => {
+    publishActiveViewingTarget(childId, { kind: "workspace", path: "src/tab.ts" });
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({ sessionStatus: "idle", boundAgentId: "agent_side" });
+    renderViewingSideChat({ workspaceTab: true });
+
+    const toggle = screen.getByRole("checkbox", { name: "Include Viewing: src/tab.ts" });
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.click(toggle);
+    fireEvent.change(input, { target: { value: "idle" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenLastCalledWith(
+      "idle\n\n[Viewing: src/tab.ts]",
+      "agent_side",
+      undefined,
+      expect.objectContaining({ viewingEligible: true, viewingDismissed: false }),
+    );
+
+    act(() => entry.setState({ sessionStatus: "running" }));
+    fireEvent.click(toggle);
+    fireEvent.change(input, { target: { value: "queued" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      { text: "queued", viewingEligible: true, viewingDismissed: true },
+    ]);
+    fireEvent.click(toggle);
+    act(() => entry.setState({ sessionStatus: "idle" }));
+    expect(send.mock.calls.at(-1)?.[0]).toBe("queued");
+  });
+
+  it.each(["ArrowUp", "Edit queued message"])(
+    "keeps a side-chat queue row's Viewing choice through %s",
+    (method) => {
+      publishActiveViewingTarget(childId, { kind: "workspace", path: "src/app.ts" });
+      const entry = conversationRegistry.acquire(childId);
+      entry.setState({ sessionStatus: "running", boundAgentId: "agent_side" });
+      renderViewingGridCell();
+      act(() =>
+        useChatStore.setState({
+          queuedMessages: [
+            {
+              conversationId: childId,
+              queueId: "viewing",
+              text: "recall",
+              viewingDismissed: false,
+            },
+          ],
+        }),
+      );
+      const input = screen.getByTestId("side-chat-input");
+      if (method === "ArrowUp") fireEvent.keyDown(input, { key: "ArrowUp" });
+      else fireEvent.click(screen.getByRole("button", { name: method }));
+      expect(input).toHaveValue("recall");
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(useChatStore.getState().queuedMessages).toMatchObject([
+        { text: "recall", viewingDismissed: false },
+      ]);
+    },
+  );
 
   it("omits [Viewing: ...] from native slash commands (/side, /btw, /compact, /goal, skills) and queued sends", async () => {
     mockSession.snapshot = { hostId: "h1", workspace: "/opt/work/app" };
@@ -3977,6 +4039,7 @@ describe("grid cell viewing marker regressions", () => {
     });
     renderHook(() => useSharedSessionDraft(childId));
     renderViewingGridCell();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include Viewing: src/app.ts" }));
     expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/app.ts");
 
     const input = screen.getByTestId("side-chat-input");
@@ -4119,7 +4182,7 @@ describe("grid cell viewing marker regressions", () => {
       ),
     );
 
-    // Queue edit keeps quote, @session tag, authored [Viewing: example.md], and dismissal.
+    // Queue edit keeps quote, @session tag, authored [Viewing: example.md] and the session choice.
     act(() => conversationRegistry.acquire(childId).setState({ sessionStatus: "running" }));
     publishActiveViewingTarget(childId, { kind: "workspace", path: "src/app.ts" });
     act(() =>
@@ -4142,10 +4205,13 @@ describe("grid cell viewing marker regressions", () => {
     expect(screen.getByTestId("side-chat-input")).toHaveValue(
       "explain @Fix CI\n\n[Viewing: example.md]",
     );
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Include Viewing: src/app.ts" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
   });
 
-  it("keeps ✕ suppression across file switches, reserves per submit before settle, and restores it on failed-send restore", async () => {
+  it("keeps the Viewing choice across file switches, concurrent submits, and failed-send restore", async () => {
     const { store } = workspaceTabsSession(childId);
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/app.ts" } }, { opener: "user" });
@@ -4166,14 +4232,17 @@ describe("grid cell viewing marker regressions", () => {
     );
     send.mockResolvedValueOnce(true);
     renderViewingGridCell();
-    fireEvent.click(screen.getByTestId("composer-viewing-dismiss"));
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Include Viewing: src/app.ts" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
 
-    // Switching files while the draft is still unsent preserves ✕ dismissal.
+    // Switching files preserves the unchecked state.
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/other.ts" } }, { opener: "user" });
     });
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    const viewingToggle = screen.getByRole("checkbox", { name: "Include Viewing: src/other.ts" });
+    expect(viewingToggle).toHaveAttribute("aria-checked", "false");
 
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "attempt 1" } });
@@ -4186,8 +4255,9 @@ describe("grid cell viewing marker regressions", () => {
       expect.objectContaining({ viewingEligible: true, viewingDismissed: true }),
     );
 
-    // Claiming attempt 1 re-arms the chip immediately for a second submit before attempt 1 settles.
-    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/other.ts");
+    // Check it again before attempt 1 settles. A late failure keeps the current selection.
+    expect(viewingToggle).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(viewingToggle);
     fireEvent.change(input, { target: { value: "attempt 2" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(send).toHaveBeenNthCalledWith(
@@ -4195,14 +4265,14 @@ describe("grid cell viewing marker regressions", () => {
       "attempt 2\n\n[Viewing: src/other.ts]",
       "agent_side",
       undefined,
-      expect.not.objectContaining({ viewingDismissed: true }),
+      expect.objectContaining({ viewingDismissed: false }),
     );
     resolveFirst(true);
     await act(async () => {
       await Promise.resolve();
     });
 
-    // Failed send recovery also preserves authored [Viewing: example.md] + quote + dismissal.
+    // Failed send recovery also preserves authored [Viewing: example.md] and its quote.
     const failedReply: StoredReplyDraft = {
       version: 1,
       quotes: [{ before: "Before", text: "Q" }],
@@ -4227,6 +4297,12 @@ describe("grid cell viewing marker regressions", () => {
     expect(screen.getByTestId("side-chat-input")).toHaveValue(
       "retry text\n\n[Viewing: example.md]",
     );
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Include Viewing: src/other.ts" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send.mock.calls.at(-1)?.[0]).toBe(serializeReplyDraft(failedReply));
+    expect(send.mock.calls.at(-1)?.[3]).toMatchObject({ viewingDismissed: true });
   });
 });

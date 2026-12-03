@@ -1,13 +1,14 @@
 /**
  * Tracks the currently open file in the active Files place (tabs or classic viewer) per
- * conversation, manages one-message dismissal state, and records generated `[Viewing: <path>]`
+ * conversation, manages the session's inclusion choice, and records generated `[Viewing: <path>]`
  * suffixes so recall/retry paths restore only authored text.
  */
 
 import { useSyncExternalStore } from "react";
 
-import { readSendViewingMarker } from "./fileBrowserPreferences";
+import { readViewingMarkerMode } from "./fileBrowserPreferences";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
+import { isStorageEventFor } from "./storedChoicePreference";
 
 /** Target file surfaced in the composer's Viewing chip and outgoing marker. */
 export type ViewingTarget =
@@ -28,7 +29,8 @@ const MAX_SENT_VIEWING_PER_SESSION = 100;
 const publishedTargets = new Map<string, ViewingTarget | null>();
 const classicTargets = new Map<symbol, { conversationId: string; target: ViewingTarget | null }>();
 const viewingSourceModes = new Map<symbol, "tabs" | "classic">();
-const dismissedComposers = new Set<string>();
+const unsavedViewingChoices = new Map<string, boolean>();
+const VIEWING_CHOICE_STORAGE_PREFIX = "omnigent.viewingIncluded:";
 const listenersBySession = new Map<string, Set<() => void>>();
 const modeListeners = new Set<() => void>();
 const sentViewingBySession = new Map<string, Map<string, SentViewingSource>>();
@@ -213,7 +215,7 @@ export function readClassicViewingTarget(conversationId: string): {
 }
 
 /**
- * Current raw open file for `conversationId`, before applying user setting or dismissal.
+ * Current raw open file for `conversationId`, before applying the inclusion choice.
  * When classic mode is active (`classicTargets` or registered classic source), never fall
  * back to stale cached `publishedTargets` when no classic target is open for `conversationId`.
  */
@@ -225,59 +227,68 @@ export function readLiveRawViewingTarget(conversationId: string | undefined): Vi
   return publishedTargets.get(conversationId) ?? null;
 }
 
-/**
- * Resolve the effective viewing target for delivery in `conversationId` right now:
- * honors `file_browser.sendViewingMarker` and skips when `suppressed` or (unless
- * `ignoreComposerDismissal` is set for queued/retry sends) the composer dismissal is active.
- */
+/** Resolve the live file using the submitted choice, or the current choice for older sends. */
 export function readEffectiveViewingTarget(
   conversationId: string | null | undefined,
-  options: { suppressed?: boolean; ignoreComposerDismissal?: boolean } = {},
+  options: { suppressed?: boolean } = {},
 ): ViewingTarget | null {
-  if (!conversationId || options.suppressed || !readSendViewingMarker()) return null;
-  if (!options.ignoreComposerDismissal && dismissedComposers.has(conversationId)) {
-    return null;
+  if (!conversationId || readViewingMarkerMode() === "hidden") return null;
+  const included =
+    options.suppressed === undefined ? isViewingIncluded(conversationId) : !options.suppressed;
+  return included ? readLiveRawViewingTarget(conversationId) : null;
+}
+
+function viewingChoiceStorageKey(conversationId: string): string {
+  return VIEWING_CHOICE_STORAGE_PREFIX + conversationId;
+}
+
+function storeViewingChoice(conversationId: string, included: boolean): void {
+  try {
+    window.localStorage.setItem(viewingChoiceStorageKey(conversationId), String(included));
+    unsavedViewingChoices.delete(conversationId);
+  } catch {
+    unsavedViewingChoices.set(conversationId, included);
   }
-  return readLiveRawViewingTarget(conversationId);
 }
 
-/** Dismiss the viewing marker for the current unsent draft in `conversationId`. */
-export function dismissViewingTargetForMessage(
-  conversationId: string,
-  _target?: ViewingTarget | null,
-): void {
-  if (dismissedComposers.has(conversationId)) return;
-  dismissedComposers.add(conversationId);
+export function setViewingIncluded(conversationId: string, included: boolean): void {
+  storeViewingChoice(conversationId, included);
   notifySessionListeners(conversationId);
 }
 
-/**
- * Atomically claim and clear the composer's one-shot dismissal for `conversationId`,
- * reserving the skip for that one submitted draft/queue row regardless of file switches
- * while immediately re-arming the chip for subsequent drafts.
- */
-export function claimViewingDismissal(conversationId: string | undefined): boolean {
-  if (!conversationId || !dismissedComposers.delete(conversationId)) return false;
-  notifySessionListeners(conversationId);
-  return true;
+export function isViewingIncluded(conversationId: string | undefined): boolean {
+  if (!conversationId || typeof window === "undefined") return false;
+  const mode = readViewingMarkerMode();
+  const unsaved = unsavedViewingChoices.get(conversationId);
+  if (unsaved !== undefined) return mode !== "hidden" && unsaved;
+  try {
+    const stored = window.localStorage.getItem(viewingChoiceStorageKey(conversationId));
+    if (stored === "true" || stored === "false") return mode !== "hidden" && stored === "true";
+  } catch {
+    // Use the configured default when storage is unavailable.
+  }
+  const included = mode === "checked";
+  storeViewingChoice(conversationId, included);
+  return included;
 }
 
-/** Clear any one-message dismissal in `conversationId`. */
-export function clearViewingTargetDismissal(conversationId: string): void {
-  if (!dismissedComposers.delete(conversationId)) return;
-  notifySessionListeners(conversationId);
-}
-
-/** True when `conversationId`'s current unsent draft has dismissed the viewing marker. */
-export function isViewingTargetDismissed(conversationId: string | undefined): boolean {
-  return conversationId ? dismissedComposers.has(conversationId) : false;
-}
-
-/** Subscribe reactively to whether `conversationId`'s composer has dismissed the viewing marker. */
-export function useIsViewingTargetDismissed(conversationId: string | undefined): boolean {
+export function useIsViewingIncluded(conversationId: string | undefined): boolean {
   return useSyncExternalStore(
-    (listener) => subscribePublishedViewingTarget(conversationId, listener),
-    () => isViewingTargetDismissed(conversationId),
+    (listener) => {
+      if (!conversationId) return () => {};
+      const unsubscribe = subscribePublishedViewingTarget(conversationId, listener);
+      const onStorage = (event: StorageEvent) => {
+        if (!isStorageEventFor(event, viewingChoiceStorageKey(conversationId))) return;
+        unsavedViewingChoices.delete(conversationId);
+        listener();
+      };
+      window.addEventListener("storage", onStorage);
+      return () => {
+        unsubscribe();
+        window.removeEventListener("storage", onStorage);
+      };
+    },
+    () => isViewingIncluded(conversationId),
     () => false,
   );
 }
@@ -427,14 +438,17 @@ export function lookupSentViewingSource(
   return null;
 }
 
-/** Clear all published viewing targets, dismissals and tracked metadata in tests. */
+/** Clear all published viewing targets, inclusion choices and tracked metadata in tests. */
 export function resetActiveViewingTargetsForTests(): void {
   const sessionIds = new Set([...listenersBySession.keys()]);
   for (const entry of classicTargets.values()) sessionIds.add(entry.conversationId);
   publishedTargets.clear();
   classicTargets.clear();
   viewingSourceModes.clear();
-  dismissedComposers.clear();
+  for (const key of Object.keys(window.localStorage)) {
+    if (key.startsWith(VIEWING_CHOICE_STORAGE_PREFIX)) window.localStorage.removeItem(key);
+  }
+  unsavedViewingChoices.clear();
   sentViewingBySession.clear();
   writeStoredSentViewing({});
   for (const sessionId of sessionIds) {

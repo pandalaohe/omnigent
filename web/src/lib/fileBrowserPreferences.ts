@@ -13,50 +13,39 @@ import { isStorageEventFor } from "./storedChoicePreference";
 
 export const FILE_BROWSER_STORAGE_KEY = "omnigent:file-browser";
 
+export type ViewingMarkerMode = "checked" | "unchecked" | "hidden";
+
 export interface FileBrowserPreferences {
-  /** Whether outgoing user messages snapshot and append `[Viewing: <path>]` when viewing a file. */
-  sendViewingMarker: boolean;
+  sendViewingMarker: ViewingMarkerMode;
 }
 
-export const DEFAULT_SEND_VIEWING_MARKER = true;
+const DEFAULT_VIEWING_MARKER_MODE: ViewingMarkerMode = "unchecked";
 
-export const DEFAULT_FILE_BROWSER_PREFERENCES: FileBrowserPreferences = {
-  sendViewingMarker: DEFAULT_SEND_VIEWING_MARKER,
+const DEFAULT_FILE_BROWSER_PREFERENCES: FileBrowserPreferences = {
+  sendViewingMarker: DEFAULT_VIEWING_MARKER_MODE,
 };
 
 const CHANGE_EVENT = `${FILE_BROWSER_STORAGE_KEY}-change`;
 
-function parseFileBrowserPreferences(raw: string | null): FileBrowserPreferences {
-  if (raw === null) return DEFAULT_FILE_BROWSER_PREFERENCES;
-  if (raw === "false") return { sendViewingMarker: false };
-  if (raw === "true") return { sendViewingMarker: true };
+function readFileBrowserPreferences(): FileBrowserPreferences {
+  if (typeof window === "undefined") return DEFAULT_FILE_BROWSER_PREFERENCES;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === "boolean") return { sendViewingMarker: parsed };
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const candidate = (parsed as { sendViewingMarker?: unknown }).sendViewingMarker;
-      if (typeof candidate === "boolean") {
-        return { sendViewingMarker: candidate };
-      }
-    }
+    const parsed: unknown = JSON.parse(
+      window.localStorage.getItem(FILE_BROWSER_STORAGE_KEY) ?? "null",
+    );
+    const mode =
+      typeof parsed === "object" && parsed !== null && "sendViewingMarker" in parsed
+        ? parsed.sendViewingMarker
+        : parsed;
+    if (mode === false || mode === "hidden") return { sendViewingMarker: "hidden" };
+    if (mode === "checked") return { sendViewingMarker: mode };
   } catch {
-    // Corrupted localStorage falls back cleanly to defaults.
+    // Unavailable or malformed storage uses the default.
   }
   return DEFAULT_FILE_BROWSER_PREFERENCES;
 }
 
-/** Read the persisted `file_browser` preferences, defaulting to viewing marker on. */
-export function readFileBrowserPreferences(): FileBrowserPreferences {
-  if (typeof window === "undefined") return DEFAULT_FILE_BROWSER_PREFERENCES;
-  try {
-    return parseFileBrowserPreferences(window.localStorage.getItem(FILE_BROWSER_STORAGE_KEY));
-  } catch {
-    return DEFAULT_FILE_BROWSER_PREFERENCES;
-  }
-}
-
-/** Read whether the viewing marker should be shown above the composer and appended on send. */
-export function readSendViewingMarker(): boolean {
+export function readViewingMarkerMode(): ViewingMarkerMode {
   return readFileBrowserPreferences().sendViewingMarker;
 }
 
@@ -66,14 +55,14 @@ export function notifyFileBrowserPreferencesChanged(): void {
 }
 
 /** Persist the viewing-marker toggle and notify subscribers. */
-export function writeSendViewingMarker(enabled: boolean): boolean {
+export function writeViewingMarkerMode(mode: ViewingMarkerMode): boolean {
   if (typeof window === "undefined") return false;
   let saved = true;
   try {
-    if (enabled === DEFAULT_SEND_VIEWING_MARKER) {
+    if (mode === DEFAULT_VIEWING_MARKER_MODE) {
       window.localStorage.removeItem(FILE_BROWSER_STORAGE_KEY);
     } else {
-      const payload: FileBrowserPreferences = { sendViewingMarker: enabled };
+      const payload: FileBrowserPreferences = { sendViewingMarker: mode };
       window.localStorage.setItem(FILE_BROWSER_STORAGE_KEY, JSON.stringify(payload));
     }
   } catch {
@@ -96,11 +85,10 @@ export function subscribeFileBrowserPreferences(listener: () => void): () => voi
   };
 }
 
-/** Reactive toggle for attaching `[Viewing: <path>]` to outgoing user messages. */
-export function useSendViewingMarker(): boolean {
+export function useViewingMarkerMode(): ViewingMarkerMode {
   return useSyncExternalStore(
     subscribeFileBrowserPreferences,
-    readSendViewingMarker,
-    () => DEFAULT_SEND_VIEWING_MARKER,
+    readViewingMarkerMode,
+    () => DEFAULT_VIEWING_MARKER_MODE,
   );
 }

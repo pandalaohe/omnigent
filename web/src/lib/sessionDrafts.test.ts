@@ -19,6 +19,19 @@ describe("session drafts", () => {
     expect(getSessionDraft("conversation")).toEqual({ text, files: [] });
   });
 
+  it.each([false, true])("restores the recalled queue choice %s with its draft", async (choice) => {
+    const { setSessionDraft } = await import("./sessionDrafts");
+    setSessionDraft("conversation", {
+      text: "recalled",
+      files: [],
+      queuedViewingDismissed: choice,
+    });
+
+    vi.resetModules();
+    const { getSessionDraft } = await import("./sessionDrafts");
+    expect(getSessionDraft("conversation")?.queuedViewingDismissed).toBe(choice);
+  });
+
   it("persists explicit cards and authored Markdown across a reload", async () => {
     const replyDraft: StoredReplyDraft = {
       version: 1,

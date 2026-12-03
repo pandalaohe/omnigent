@@ -5,16 +5,19 @@ import { ComposerViewingChip } from "./ComposerViewingChip";
 
 describe("ComposerViewingChip", () => {
   it("renders nothing when target is null", () => {
-    const { container } = render(<ComposerViewingChip target={null} onDismiss={vi.fn()} />);
+    const { container } = render(
+      <ComposerViewingChip target={null} included={false} onToggle={vi.fn()} />,
+    );
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("displays Viewing: <path> with full-path title and triggers dismiss on ✕", () => {
-    const onDismiss = vi.fn();
+  it("displays Viewing: <path> with full-path title and toggles inclusion", () => {
+    const onToggle = vi.fn();
     render(
       <ComposerViewingChip
         target={{ kind: "workspace", path: "src/pages/ChatPage.tsx" }}
-        onDismiss={onDismiss}
+        included={true}
+        onToggle={onToggle}
       />,
     );
 
@@ -22,11 +25,11 @@ describe("ComposerViewingChip", () => {
     expect(chip).toHaveTextContent("Viewing: src/pages/ChatPage.tsx");
     expect(screen.getByTitle("src/pages/ChatPage.tsx")).toBeInTheDocument();
 
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Remove Viewing: src/pages/ChatPage.tsx for this message",
-      }),
-    );
-    expect(onDismiss).toHaveBeenCalledTimes(1);
+    const toggle = screen.getByRole("checkbox", {
+      name: "Include Viewing: src/pages/ChatPage.tsx",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+    expect(onToggle).toHaveBeenCalledTimes(1);
   });
 });

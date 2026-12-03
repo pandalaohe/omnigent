@@ -158,7 +158,11 @@ import {
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
 } from "@/pages/settings/search/catalog/general";
-import { useSendViewingMarker, writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
+import {
+  useViewingMarkerMode,
+  writeViewingMarkerMode,
+  type ViewingMarkerMode,
+} from "@/lib/fileBrowserPreferences";
 import {
   APPEARANCE_DATA_ENTRY,
   CODE_FONT_FAMILY_ENTRY,
@@ -2378,25 +2382,42 @@ function AlwaysSteerControl() {
   );
 }
 
-/**
- * Send the open Files tab path as `[Viewing: <path>]` with outgoing messages (on by default).
- */
 function SendViewingMarkerControl() {
-  const enabled = useSendViewingMarker();
+  const mode = useViewingMarkerMode();
+  const [saveFailed, setSaveFailed] = useState(false);
   return (
     <SettingsItem
       entry={SEND_VIEWING_MARKER_ENTRY}
       className="flex items-start justify-between gap-6"
     >
-      <SettingsEntryLabel entry={SEND_VIEWING_MARKER_ENTRY} className="flex-1" note={null} />
-      <Switch
-        {...settingsControlProps(SEND_VIEWING_MARKER_ENTRY)}
-        checked={enabled}
-        onCheckedChange={writeSendViewingMarker}
-        data-testid="send-viewing-marker-toggle"
-        className="mt-0.5 shrink-0"
+      <div className="min-w-0 flex-1">
+        <SettingsEntryLabel entry={SEND_VIEWING_MARKER_ENTRY} note={null} />
+        {saveFailed && (
+          <span role="alert" className="text-sm text-destructive">
+            Couldn&apos;t save this preference in this browser or app.
+          </span>
+        )}
+      </div>
+      <Select
+        value={mode}
+        onValueChange={(value) =>
+          setSaveFailed(!writeViewingMarkerMode(value as ViewingMarkerMode))
+        }
         componentId="settings.general.send_viewing_marker"
-      />
+        valueHasNoPii
+      >
+        <SelectTrigger
+          {...settingsControlProps(SEND_VIEWING_MARKER_ENTRY)}
+          className="w-44 shrink-0"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent {...settingsOverlayProps(SEND_VIEWING_MARKER_ENTRY)}>
+          <SelectItem value="checked">Checked by default</SelectItem>
+          <SelectItem value="unchecked">Unchecked by default</SelectItem>
+          <SelectItem value="hidden">Hide Viewing chip</SelectItem>
+        </SelectContent>
+      </Select>
     </SettingsItem>
   );
 }

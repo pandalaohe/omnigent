@@ -14,9 +14,8 @@ import {
   resetWorkspaceTabsSessionsForTests,
   workspaceTabsSession,
 } from "@/shell/workspaceTabs/workspaceTabsSessions";
-import { writeSendViewingMarker } from "@/lib/fileBrowserPreferences";
+import { writeViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import {
-  clearViewingTargetDismissal,
   publishActiveViewingTarget,
   readEffectiveViewingTarget,
   recordSentViewingSource,
@@ -12526,27 +12525,107 @@ describe("Composer viewing marker", () => {
   function renderViewingComposer(conversationId = "conv_viewing") {
     const previous = useChatStore.getState();
     onTestFinished(() => useChatStore.setState(previous, true));
-    setComposerState({ conversationId, skills: [] });
+    setComposerState({ conversationId, sessionHarness: "claude-sdk", skills: [] });
     const onSend = vi.fn();
     const props = composerProps({ onSend });
-    render(
-      <CapabilitiesProvider
-        info={{
-          ...FALLBACK_SERVER_INFO,
-          features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
-        }}
-      >
-        <QueryClientProvider client={new QueryClient()}>
-          <TooltipProvider>
-            <Composer {...props} />
-          </TooltipProvider>
-        </QueryClientProvider>
-      </CapabilitiesProvider>,
-    );
-    return { onSend, props };
+    const mount = () =>
+      render(
+        <CapabilitiesProvider
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
+          }}
+        >
+          <QueryClientProvider client={new QueryClient()}>
+            <TooltipProvider>
+              <Composer {...props} />
+            </TooltipProvider>
+          </QueryClientProvider>
+        </CapabilitiesProvider>,
+      );
+    return { onSend, props, mount, ...mount() };
   }
 
-  it("snapshots the switched file at send time, drops on close, and respects ✕ for one message", async () => {
+  it("keeps the recalled Viewing exclusion when the composer remounts", () => {
+    const id = "conv_viewing_recalled_remount";
+    const { onSend, unmount, mount } = renderViewingComposer(id);
+    act(() => {
+      publishActiveViewingTarget(id, { kind: "workspace", path: "src/live.ts" });
+      useChatStore.setState({
+        queuedMessages: [
+          {
+            conversationId: id,
+            queueId: "recalled",
+            text: "exclude the file",
+            viewingDismissed: true,
+          },
+        ],
+      });
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit queued message" }));
+    expect(textarea()).toHaveValue("exclude the file");
+    unmount();
+
+    mount();
+    expect(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" })).toBeChecked();
+    expect(textarea()).toHaveValue("exclude the file");
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend.mock.calls[0]?.[0]).toBe("exclude the file");
+  });
+
+  it.each(["failed_viewing", undefined])(
+    "keeps the submitted Viewing choice for an unchanged restored retry (id %s)",
+    (stableId) => {
+      const id = "conv_viewing_main_retry";
+      const { onSend } = renderViewingComposer(id);
+      act(() => publishActiveViewingTarget(id, { kind: "workspace", path: "src/live.ts" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" }));
+      act(() => {
+        useChatStore.setState({
+          failedSendDraft: {
+            conversationId: id,
+            stableId,
+            text: "try again",
+            files: [],
+            viewingDismissed: true,
+          },
+        });
+      });
+      expect(textarea()).toHaveValue("try again");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(onSend.mock.calls[0]?.[0]).toBe("try again");
+
+      fireEvent.change(textarea(), { target: { value: "new message" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(onSend.mock.calls[1]?.[0]).toBe("new message\n\n[Viewing: src/live.ts]");
+    },
+  );
+
+  it.each(["ArrowUp", "Edit queued message"])(
+    "keeps a recalled queue row's Viewing choice through %s",
+    (method) => {
+      const id = "conv_viewing_main_queue";
+      const { onSend } = renderViewingComposer(id);
+      act(() => {
+        publishActiveViewingTarget(id, { kind: "workspace", path: "src/live.ts" });
+        useChatStore.setState({
+          queuedMessages: [
+            { conversationId: id, queueId: "queued", text: "queued draft", viewingDismissed: true },
+          ],
+        });
+      });
+      fireEvent.click(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" }));
+      if (method === "ArrowUp") fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      else fireEvent.click(screen.getByRole("button", { name: method }));
+      expect(textarea()).toHaveValue("queued draft");
+      fireEvent.change(textarea(), { target: { value: "edited queued draft" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(onSend.mock.calls[0]?.[0]).toBe("edited queued draft");
+    },
+  );
+
+  it("starts unchecked and keeps the per-session Viewing choice across sends and file switches", async () => {
     const { store } = workspaceTabsSession("conv_viewing");
     const { onSend } = renderViewingComposer("conv_viewing");
 
@@ -12556,6 +12635,9 @@ describe("Composer viewing marker", () => {
       await store.open({ place: { kind: "files", path: "src/first.ts" } }, { opener: "user" });
     });
     expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/first.ts");
+    const viewingToggle = screen.getByRole("checkbox", { name: "Include Viewing: src/first.ts" });
+    expect(viewingToggle).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(viewingToggle);
 
     act(() => {
       useChatStore.getState().addComposerAttachment({ path: "src/queued.ts", isDir: false });
@@ -12574,21 +12656,26 @@ describe("Composer viewing marker", () => {
       "[Attached: src/queued.ts] review this\n\n[Viewing: src/second.ts]",
     );
 
-    // 2. Clicking ✕ hides the chip even across file switches, and applies only to the next submit.
-    fireEvent.click(screen.getByTestId("composer-viewing-dismiss"));
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    // 2. Uncheck for subsequent messages. The chip stays visible across file switches.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include Viewing: src/second.ts" }));
     await act(async () => {
       await store.open({ place: { kind: "files", path: "src/third.ts" } }, { opener: "user" });
     });
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    const switchedToggle = screen.getByRole("checkbox", { name: "Include Viewing: src/third.ts" });
+    expect(switchedToggle).toHaveAttribute("aria-checked", "false");
     fireEvent.change(textarea(), { target: { value: "no marker message" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(onSend.mock.calls[1]?.[0]).toBe("no marker message");
 
-    expect(screen.getByTestId("composer-viewing-chip")).toHaveTextContent("Viewing: src/third.ts");
+    expect(switchedToggle).toHaveAttribute("aria-checked", "false");
+    fireEvent.change(textarea(), { target: { value: "still no marker" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend.mock.calls[2]?.[0]).toBe("still no marker");
+
+    fireEvent.click(switchedToggle);
     fireEvent.change(textarea(), { target: { value: "marker returns" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(onSend.mock.calls[2]?.[0]).toBe("marker returns\n\n[Viewing: src/third.ts]");
+    expect(onSend.mock.calls[3]?.[0]).toBe("marker returns\n\n[Viewing: src/third.ts]");
 
     // 3. Closing the active file clears the chip and omits any marker.
     const tabId = store.selectedTabId()!;
@@ -12598,10 +12685,11 @@ describe("Composer viewing marker", () => {
     expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
     fireEvent.change(textarea(), { target: { value: "after close" } });
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(onSend.mock.calls[3]?.[0]).toBe("after close");
+    expect(onSend.mock.calls[4]?.[0]).toBe("after close");
   });
 
   it("sends none when file_browser setting is off and keeps slash/shell commands clean", async () => {
+    writeViewingMarkerMode("checked");
     const { store } = workspaceTabsSession("conv_viewing_setting");
     await act(async () => {
       await store.open({ place: { kind: "files", path: "README.md" } }, { opener: "user" });
@@ -12636,7 +12724,7 @@ describe("Composer viewing marker", () => {
 
     // Turning the setting off hides the chip and sends none.
     act(() => {
-      writeSendViewingMarker(false);
+      writeViewingMarkerMode("hidden");
     });
     expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
     fireEvent.change(textarea(), { target: { value: "explain readme" } });
@@ -12645,6 +12733,7 @@ describe("Composer viewing marker", () => {
   });
 
   it("omits [Viewing: ...] from native slash commands sent as plaintext (/side, /btw, /goal, skills)", async () => {
+    writeViewingMarkerMode("checked");
     const previousState = useChatStore.getState();
     onTestFinished(() => useChatStore.setState(previousState, true));
     const { store } = workspaceTabsSession("conv_viewing_cmd");
@@ -12737,6 +12826,7 @@ describe("Composer viewing marker", () => {
   });
 
   it("splices [Viewing: ...] once before @session hint while keeping inline + tray attachment order", async () => {
+    writeViewingMarkerMode("checked");
     const previousState = useChatStore.getState();
     onTestFinished(() => {
       composerChildSessions.children = [];
@@ -12891,18 +12981,20 @@ describe("Composer viewing marker", () => {
       }),
     );
 
-    // ArrowUp queue recall keeps authored [Viewing: example.md], quote, attachment position, @auth tag, and ✕.
+    // ArrowUp queue recall keeps the authored marker, quote, attachment position, and @auth tag.
     fireEvent.keyDown(textarea(), { key: "ArrowUp" });
     expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("quoted");
     expect(textarea()).toHaveValue("before [image 1] look at\n\n[Viewing: example.md]\n\n@auth");
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
     expect(readEffectiveViewingTarget("conv_viewing_recall")).toBeNull();
 
     // Queue edit path preserves the same structure without stripping authored [Viewing: example.md].
     fireEvent.change(textarea(), { target: { value: "" } });
     act(() => {
       publishActiveViewingTarget("conv_viewing_recall", { kind: "workspace", path: "src/live.ts" });
-      clearViewingTargetDismissal("conv_viewing_recall");
       useChatStore.setState({
         queuedMessages: [
           {
@@ -12923,12 +13015,14 @@ describe("Composer viewing marker", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit queued message" }));
     expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("quoted");
     expect(textarea()).toHaveValue("before [image 1] look at\n\n[Viewing: example.md]\n\n@auth");
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
 
-    // Failed send recovery on a clean composer preserves authored [Viewing: example.md] and re-arms ✕ dismissal.
+    // Failed send recovery on a clean composer preserves authored [Viewing: example.md] while the unchecked choice stays visible.
     unmount();
     clearSessionDrafts();
-    clearViewingTargetDismissal("conv_viewing_recall");
     act(() => {
       publishActiveViewingTarget("conv_viewing_recall", { kind: "workspace", path: "src/live.ts" });
     });
@@ -12959,7 +13053,10 @@ describe("Composer viewing marker", () => {
       });
     });
     expect(textarea()).toHaveValue("check this\n\n[Viewing: example.md]");
-    expect(screen.queryByTestId("composer-viewing-chip")).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
   });
 
   it("strips only the tracked generated suffix on main-chat Edit and resend, never authored [Viewing: ...]", async () => {

@@ -9,10 +9,10 @@ export interface SessionDraft extends ComposerDraft {
   /** Files and sessions tagged with "@", so restored tokens still expand on send. */
   mentions?: TaggedMentions;
   reviewComments?: Comment[];
+  queuedViewingDismissed?: boolean;
 }
 
-type StoredDraft =
-  string | (ComposerDraft & { mentions?: TaggedMentions; reviewComments?: Comment[] });
+type StoredDraft = string | Omit<SessionDraft, "files">;
 
 const SESSION_DRAFTS_KEY = "omnigent.sessionDrafts";
 const listeners = new Set<() => void>();
@@ -47,12 +47,17 @@ function loadDraftsFromStorage(): Map<string, SessionDraft> {
             (comment) => isLocalReviewComment(comment) && comment.conversation_id === id,
           )
         : [];
+      const queuedViewingDismissed =
+        entry && typeof entry === "object" && "queuedViewingDismissed" in entry
+          ? entry.queuedViewingDismissed
+          : undefined;
       if (draft && (draft.text || reviewComments.length))
         drafts.set(id, {
           ...draft,
           files: [],
           ...(mentions ? { mentions } : {}),
           ...(reviewComments.length ? { reviewComments } : {}),
+          ...(typeof queuedViewingDismissed === "boolean" ? { queuedViewingDismissed } : {}),
         });
     }
     return drafts;
@@ -72,12 +77,18 @@ function saveDraftsToStorage(): void {
           ? draft.mentions
           : undefined;
       entries[id] =
-        draft.replyDraft || tagged || draft.reviewComments?.length
+        draft.replyDraft ||
+        tagged ||
+        draft.reviewComments?.length ||
+        draft.queuedViewingDismissed !== undefined
           ? {
               text: draft.text,
               ...(draft.reviewComments?.length ? { reviewComments: draft.reviewComments } : {}),
               ...(draft.replyDraft ? { replyDraft: draft.replyDraft } : {}),
               ...(tagged ? { mentions: tagged } : {}),
+              ...(draft.queuedViewingDismissed !== undefined
+                ? { queuedViewingDismissed: draft.queuedViewingDismissed }
+                : {}),
             }
           : draft.text;
     }

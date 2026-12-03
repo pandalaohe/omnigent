@@ -1,43 +1,39 @@
 /**
  * Combines the `file_browser` viewing-marker preference, the session's active
- * Files place (tabs sidebar or classic file viewer fallback), and one-message
- * chip dismissal into the composer's live viewing target.
+ * Files place (tabs sidebar or classic file viewer fallback), and the session's
+ * inclusion choice into the composer's live viewing state.
  */
 
 import { useCallback, useContext, useEffect } from "react";
 
 import {
-  clearViewingTargetDismissal,
-  dismissViewingTargetForMessage,
   hasPublishedViewingTarget,
   normalizeViewingTarget,
   useIsClassicViewingActive,
-  useIsViewingTargetDismissed,
+  setViewingIncluded,
+  useIsViewingIncluded,
   usePublishedViewingTarget,
   type ViewingTarget,
 } from "@/lib/activeViewingTarget";
-import { useSendViewingMarker } from "@/lib/fileBrowserPreferences";
+import { useViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { ensureWorkspaceViewingSync } from "@/shell/workspaceTabsRouting";
 
 export interface SessionViewingState {
-  /** Active target when preference is enabled and not dismissed for this draft. */
-  activeTarget: ViewingTarget | null;
-  /** Dismiss the chip and marker for the current unsent draft (`✕` on chip). */
-  dismissForNextMessage: () => void;
-  /** Reset any remaining composer dismissal once an outgoing message is submitted. */
-  consumeAfterSend: () => void;
+  target: ViewingTarget | null;
+  included: boolean;
+  toggleIncluded: () => void;
 }
 
-/** Resolve the composer's live viewing target and one-message dismiss controls. */
 export function useSessionViewingTarget(conversationId: string | undefined): SessionViewingState {
-  const enabled = useSendViewingMarker();
+  const mode = useViewingMarkerMode();
+  const enabled = mode !== "hidden";
   const tabsSidebar = useTabsSidebar();
   const fileViewer = useContext(FileViewerContext);
   const publishedTarget = usePublishedViewingTarget(conversationId);
   const isClassicActive = useIsClassicViewingActive();
-  const dismissed = useIsViewingTargetDismissed(conversationId);
+  const included = useIsViewingIncluded(conversationId);
 
   useEffect(() => {
     if (!enabled || !tabsSidebar || !conversationId) return;
@@ -65,17 +61,9 @@ export function useSessionViewingTarget(conversationId: string | undefined): Ses
         ? null
         : publishedTarget;
 
-  const activeTarget = enabled && rawTarget !== null && !dismissed ? rawTarget : null;
+  const toggleIncluded = useCallback(() => {
+    if (conversationId) setViewingIncluded(conversationId, !included);
+  }, [conversationId, included]);
 
-  const dismissForNextMessage = useCallback(() => {
-    if (!conversationId || !rawTarget) return;
-    dismissViewingTargetForMessage(conversationId);
-  }, [conversationId, rawTarget]);
-
-  const consumeAfterSend = useCallback(() => {
-    if (!conversationId) return;
-    clearViewingTargetDismissal(conversationId);
-  }, [conversationId]);
-
-  return { activeTarget, dismissForNextMessage, consumeAfterSend };
+  return { target: enabled ? rawTarget : null, included, toggleIncluded };
 }

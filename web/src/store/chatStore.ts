@@ -338,7 +338,7 @@ export interface SendOptions {
   /** Whether a queued or deferred copy may resolve `[Viewing: ...]` at delivery time. */
   viewingEligible?: boolean;
   viewingTagsSessions?: boolean;
-  /** True when the draft's one-shot composer `✕` dismissal was claimed for this send. */
+  /** Whether the submitted draft excludes its viewing marker. */
   viewingDismissed?: boolean;
 }
 
@@ -866,7 +866,7 @@ export interface QueuedMessage {
   viewingEligible?: boolean;
   /** True when queued text carries a trailing `SESSION_MENTION_HINT`. */
   viewingTagsSessions?: boolean;
-  /** True when this queued row claimed the composer's one-shot `✕` dismissal. */
+  /** Whether the queued draft excludes its viewing marker. */
   viewingDismissed?: boolean;
 }
 
@@ -1404,6 +1404,8 @@ export interface SideChatComposerDraft {
    *  consumed by the composer. */
   autoFocus?: boolean;
   quotes?: ReplyQuote[];
+  /** Submitted Viewing choice carried by a row recalled from the queue. */
+  queuedViewingDismissed?: boolean;
   text: string;
   files: File[];
 }
@@ -2286,7 +2288,7 @@ export async function retryFailedAttachmentSend(
         files,
         composerParts: composerParts ?? parts,
         replyDraft,
-        ...(viewingDismissed ? { viewingDismissed: true } : {}),
+        ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
         replaceComposer: true,
         attachmentRetryCardId: stableId,
         onRestored: () => clearFailedAttachmentSend(conversationId, stableId),
@@ -2304,7 +2306,6 @@ export async function retryFailedAttachmentSend(
       viewingEligible,
       viewingTagsSessions,
       suppressed: viewingDismissed,
-      ignoreComposerDismissal: true,
     },
   );
   await useChatStore.getState().send(delivery.text, retryAgent, files, {
@@ -2316,7 +2317,7 @@ export async function retryFailedAttachmentSend(
     ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
     ...(viewingEligible !== undefined ? { viewingEligible } : {}),
     ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-    ...(viewingDismissed ? { viewingDismissed: true } : {}),
+    ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
   });
 }
 
@@ -2886,7 +2887,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const viewingMeta = {
       ...(opts?.viewingEligible !== undefined ? { viewingEligible: opts.viewingEligible } : {}),
       ...(opts?.viewingTagsSessions ? { viewingTagsSessions: opts.viewingTagsSessions } : {}),
-      ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
+      ...(opts?.viewingDismissed !== undefined ? { viewingDismissed: opts.viewingDismissed } : {}),
     };
     if (
       !waitingForHost &&
@@ -2901,7 +2902,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           viewingEligible: opts?.viewingEligible,
           viewingTagsSessions: opts?.viewingTagsSessions,
           suppressed: opts?.viewingDismissed,
-          ignoreComposerDismissal: true,
         },
       );
       void get().send(delivery.text, boundAgentId, files, {
@@ -3000,14 +3000,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   steerMessage: (queueId) => {
     const s = get();
     const target = s.queuedMessages.find((m) => m.queueId === queueId);
-    const agentId = target?.agentId ?? s.boundAgentId;
-    if (target === undefined || agentId === null) return;
+    if (target === undefined) return;
+    const targetState = queueTarget(get, target.conversationId)?.state;
+    const agentId = target.agentId ?? targetState?.boundAgentId;
+    if (!agentId) return;
     if (sideChatSettingsPending(target.conversationId)) return;
     if (waitsForHost(s.queuedMessages, target.conversationId)) return;
     if (target.command === "compact" && rejectBusyCompact(target.conversationId)) return;
     // Nothing can be steered past a first message still held for startup; it stays queued.
-    const targetState = setterForState(target.conversationId);
-    if (targetState !== null && holdsInitialDraft(targetState)) return;
+    if (targetState !== undefined && holdsInitialDraft(targetState)) return;
     // Remove BEFORE the POST so a concurrent flush can't also send it.
     setActive({ queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId) });
     const delivery = prepareViewingDeliveryForQueued(target);
@@ -3268,7 +3269,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ? { viewingEligible: head.viewingEligible }
               : {}),
             ...(head.viewingTagsSessions ? { viewingTagsSessions: head.viewingTagsSessions } : {}),
-            ...(head.viewingDismissed ? { viewingDismissed: true } : {}),
+            ...(head.viewingDismissed !== undefined
+              ? { viewingDismissed: head.viewingDismissed }
+              : {}),
             pinnedConversationId: conversationId,
             backgroundQueue: true,
             onError: requeue,
@@ -3304,7 +3307,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ? { viewingEligible: head.viewingEligible }
               : {}),
             ...(head.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-            ...(head.viewingDismissed ? { viewingDismissed: true } : {}),
+            ...(head.viewingDismissed !== undefined
+              ? { viewingDismissed: head.viewingDismissed }
+              : {}),
           });
           setterFor(conversationId)((state) => ({ blocks: [...state.blocks, card] }));
           return;
@@ -3389,10 +3394,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const pinnedId = opts?.pinnedConversationId ?? null;
     const pinnedSetter: typeof setActive = pinnedId === null ? setActive : setterFor(pinnedId);
     const pinnedState = pinnedId === null ? get() : setterForState(pinnedId);
-    const retryId =
-      opts?.retryingUpload || opts?.external ? null : (pinnedState?.pendingRetryStableId ?? null);
-    const restoredDraft =
-      opts?.retryingUpload || opts?.external ? null : (pinnedState?.restoredSendDraft ?? null);
+    // An explicit stable id identifies a message already submitted, including
+    // a queue row. Legacy background rows can still arrive without one.
+    const consumesComposer =
+      opts?.stableId === undefined &&
+      !opts?.backgroundQueue &&
+      !opts?.retryingUpload &&
+      !opts?.external;
+    const retryId = consumesComposer ? (pinnedState?.pendingRetryStableId ?? null) : null;
+    const restoredDraft = consumesComposer ? (pinnedState?.restoredSendDraft ?? null) : null;
     // Submitting consumes what the composer held, a restored failed send
     // included: drop its tracker too, or delivery evidence for that send could
     // later retract a NEW draft that merely repeats the same text.
@@ -3401,7 +3411,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
     const composerConversationId =
       restoredDraft?.conversationId ?? pinnedId ?? get().conversationId;
-    if (!opts?.retryingUpload && composerConversationId !== null)
+    if (consumesComposer && composerConversationId !== null)
       forgetRestoredSend(composerConversationId);
     const baseDraft = opts?.viewingBaseDraft;
     const viewingSource = toSentViewingSource(baseDraft);
@@ -3499,7 +3509,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ...(opts?.viewingTagsSessions
                 ? { viewingTagsSessions: opts.viewingTagsSessions }
                 : {}),
-              ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
+              ...(opts?.viewingDismissed !== undefined
+                ? { viewingDismissed: opts.viewingDismissed }
+                : {}),
             },
           ],
         }));
@@ -3654,7 +3666,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
               }
             : {}),
-          ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
+          ...(opts?.viewingDismissed !== undefined
+            ? { viewingDismissed: opts.viewingDismissed }
+            : {}),
         });
       }
       if (initialDraft && !(await waitForInitialDispatch(sessionId, tempId))) return false;
@@ -3706,7 +3720,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                       ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
                     }
                   : {}),
-                ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
+                ...(opts?.viewingDismissed !== undefined
+                  ? { viewingDismissed: opts.viewingDismissed }
+                  : {}),
                 replaceComposer: true,
               },
             }));
@@ -3777,7 +3793,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ? { viewingEligible: opts.viewingEligible }
               : {}),
             ...(opts?.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-            ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
+            ...(opts?.viewingDismissed !== undefined
+              ? { viewingDismissed: opts.viewingDismissed }
+              : {}),
           });
           write((state) => ({
             pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
@@ -3978,7 +3996,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...(sentOnScreen ? {} : { offScreen: true }),
           ...(opts?.viewingEligible !== undefined ? { viewingEligible: opts.viewingEligible } : {}),
           ...(opts?.viewingTagsSessions ? { viewingTagsSessions: opts.viewingTagsSessions } : {}),
-          ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
+          ...(opts?.viewingDismissed !== undefined
+            ? { viewingDismissed: opts.viewingDismissed }
+            : {}),
         });
       }
       const callerHandlesError = heldForHost || opts?.onError !== undefined;
@@ -4079,7 +4099,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                   ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
                 }
               : {}),
-            ...(opts?.viewingDismissed ? { viewingDismissed: true } : {}),
+            ...(opts?.viewingDismissed !== undefined
+              ? { viewingDismissed: opts.viewingDismissed }
+              : {}),
           },
         });
       }
@@ -5318,7 +5340,6 @@ function prepareViewingDeliveryForQueued(message: QueuedMessage) {
     viewingEligible: message.viewingEligible,
     viewingTagsSessions: message.viewingTagsSessions,
     suppressed: message.viewingDismissed,
-    ignoreComposerDismissal: true,
   });
 }
 
@@ -5337,7 +5358,9 @@ function queuedSendOptions(
     ...(delivery?.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
     ...(message.viewingEligible !== undefined ? { viewingEligible: message.viewingEligible } : {}),
     ...(message.viewingTagsSessions ? { viewingTagsSessions: message.viewingTagsSessions } : {}),
-    ...(message.viewingDismissed ? { viewingDismissed: true } : {}),
+    ...(message.viewingDismissed !== undefined
+      ? { viewingDismissed: message.viewingDismissed }
+      : {}),
     onError: (error) => {
       setActive((s) => {
         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};
@@ -5927,7 +5950,7 @@ useChatStore.subscribe((state, previous) => {
               text: m.text,
               authorId,
               replyDraft: m.replyDraft,
-              ...(m.viewingDismissed ? { viewingDismissed: true } : {}),
+              ...(m.viewingDismissed !== undefined ? { viewingDismissed: m.viewingDismissed } : {}),
             },
           ],
     );
@@ -9889,6 +9912,29 @@ export function restoredSendDraftUnchanged(
   );
 }
 
+/** An unchanged restored draft keeps its submitted Viewing choice. */
+export function restoredViewingDismissal(
+  restored: ConversationState["restoredSendDraft"],
+  conversationId: string | null | undefined,
+  text: string,
+  files: File[] | undefined,
+  replyDraft: StoredReplyDraft | undefined,
+): boolean | undefined {
+  if (
+    !restored ||
+    restored.conversationId !== conversationId ||
+    restored.delivered ||
+    restored.senderUnconfirmed ||
+    restored.viewingDismissed === undefined
+  ) {
+    return undefined;
+  }
+  if (restoredSendDraftUnchanged(restored, restored.stableId, text, files, replyDraft)) {
+    return restored.viewingDismissed;
+  }
+  return undefined;
+}
+
 function restoredWireSendUnchanged(
   restored: ConversationState["restoredSendDraft"],
   stableId: string,
@@ -9922,6 +9968,18 @@ export function takeFailedSendDraft(
   const failed = state?.failedSendDraft;
   if (!state || !failed || failed.conversationId !== conversationId) return null;
   const delivered = committedItemProvesDelivery(state.blocks, failed);
+  if (
+    !delivered &&
+    hasDraft &&
+    failed.recovered &&
+    failed.viewingDismissed !== undefined &&
+    !failed.replaceComposer
+  ) {
+    // Keep a recovered message's explicit choice apart from any newer input.
+    setterFor(conversationId)({ failedSendDraft: null });
+    restoreRecoveredViewingQueue(conversationId, [failed]);
+    return null;
+  }
   // Added after newer input, the text goes out as a new message.
   const appended = hasDraft && appendsRecovered && failed.recovered === true;
   const forceReplace = failed.replaceComposer === true;
@@ -9930,17 +9988,24 @@ export function takeFailedSendDraft(
   const patch: Partial<ConversationState> = { failedSendDraft: null };
   if (!delivered) patch.pendingRetryStableId = tracked ? (failed.stableId ?? null) : null;
   // A discarded failure must not untrack an earlier draft still in the composer.
-  if (tracked && failed.stableId) {
+  // A draft rebuilt from multiple messages or an upload can carry a Viewing
+  // choice without a reusable send id. Track it under a fresh local id.
+  const stableId =
+    failed.stableId ??
+    (tracked && failed.viewingDismissed !== undefined ? randomUUID().replace(/-/g, "") : undefined);
+  if (tracked && stableId) {
     patch.restoredSendDraft = {
       conversationId,
-      stableId: failed.stableId,
+      stableId,
       text: failed.text,
       files: failed.files,
       ...(failed.composerParts ? { composerParts: failed.composerParts } : {}),
       replyDraft: failed.replyDraft,
       ...(failed.sentText !== undefined ? { sentText: failed.sentText } : {}),
       ...(failed.sentReplyDraft !== undefined ? { sentReplyDraft: failed.sentReplyDraft } : {}),
-      ...(failed.viewingDismissed ? { viewingDismissed: true } : {}),
+      ...(failed.viewingDismissed !== undefined
+        ? { viewingDismissed: failed.viewingDismissed }
+        : {}),
       serverRefused: failed.serverRefused,
       delivered: false,
     };
@@ -9951,13 +10016,15 @@ export function takeFailedSendDraft(
     const authorId = getCurrentUserId();
     if (textOnly && authorId !== null) {
       rememberRestoredSend(conversationId, {
-        stableId: failed.stableId,
+        stableId,
         text: failed.text,
         authorId,
         ...(failed.replyDraft ? { replyDraft: failed.replyDraft } : {}),
         ...(failed.sentText !== undefined ? { sentText: failed.sentText } : {}),
         ...(failed.sentReplyDraft ? { sentReplyDraft: failed.sentReplyDraft } : {}),
-        ...(failed.viewingDismissed ? { viewingDismissed: true } : {}),
+        ...(failed.viewingDismissed !== undefined
+          ? { viewingDismissed: failed.viewingDismissed }
+          : {}),
       });
     } else {
       forgetRestoredSend(conversationId);
@@ -10090,6 +10157,15 @@ function unsentSendToRestore(
   );
   const [first] = sends;
   if (first === undefined) return null;
+  const restored = peekRestoredSend(conversationId);
+  const selected =
+    restored?.authorId === viewerId ? restored.viewingDismissed : first.viewingDismissed;
+  if (sends.some((send) => send.viewingDismissed !== selected)) {
+    // Incompatible choices can't share a composer draft. Hold each row for a
+    // deliberate retry or edit, including when the composer is already occupied.
+    restoreRecoveredViewingQueue(conversationId, sends);
+    return null;
+  }
   // Joined as drafts, not text, so each message keeps its reply cards.
   const joined = sends
     .map((send) => restoreReplyDraft(send.text, send.replyDraft))
@@ -10105,13 +10181,31 @@ function unsentSendToRestore(
           stableId: first.stableId,
           ...(first.sentText !== undefined ? { sentText: first.sentText } : {}),
           ...(first.sentReplyDraft ? { sentReplyDraft: first.sentReplyDraft } : {}),
-          ...(first.viewingDismissed ? { viewingDismissed: true } : {}),
         }
       : {}),
+    ...(first.viewingDismissed !== undefined ? { viewingDismissed: first.viewingDismissed } : {}),
     ...(replyDraft ? { replyDraft } : {}),
     serverRefused: false,
     recovered: true,
   };
+}
+
+function restoreRecoveredViewingQueue(
+  conversationId: string,
+  sends: readonly Pick<QueuedMessage, "stableId" | "text" | "replyDraft" | "viewingDismissed">[],
+): void {
+  useChatStore.getState().restoreQueuedMessages(
+    sends.map((send) => ({
+      queueId: `q_${++queueSeq}`,
+      conversationId,
+      stableId: send.stableId ?? randomUUID().replace(/-/g, ""),
+      text: send.text,
+      replyDraft: send.replyDraft,
+      requiresRetry: true,
+      viewingEligible: send.viewingDismissed !== undefined,
+      viewingDismissed: send.viewingDismissed,
+    })),
+  );
 }
 
 /**
@@ -10147,7 +10241,7 @@ function restoredSendAfterReload(
     ...(send.replyDraft ? { replyDraft: send.replyDraft } : {}),
     ...(send.sentText !== undefined ? { sentText: send.sentText } : {}),
     ...(send.sentReplyDraft ? { sentReplyDraft: send.sentReplyDraft } : {}),
-    ...(send.viewingDismissed ? { viewingDismissed: true } : {}),
+    ...(send.viewingDismissed !== undefined ? { viewingDismissed: send.viewingDismissed } : {}),
     serverRefused: true,
     delivered: confirmedWebSendIds(items).includes(send.stableId),
     ...(viewerId === null ? { senderUnconfirmed: true } : {}),
