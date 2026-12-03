@@ -3909,6 +3909,13 @@ async def _complete_cascade_rotation(
     if status in {"done", "retired"}:
         pending["done"] = True
         atomic_write_json(request_path, pending)
+        # The successor is a NEW session, so it carries no external_session_id:
+        # agy's adoption callback only records on a placeholder, and this cascade
+        # is already bound. Record it here or the moved-to cascade is
+        # unsearchable, and a lookup for the conversation the user is actually
+        # looking at answers nothing. Idempotent: the store keeps the first value
+        # and this is re-entered on a retried /clear.
+        await _record_external_session_id(client, new_session_id, new_cascade_id)
     if status == "retired":
         raise AntigravityClearError(
             "clear_succession_retired: another succession owns the session"

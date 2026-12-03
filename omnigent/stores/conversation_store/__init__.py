@@ -438,6 +438,28 @@ ROTATION_SUCCESSOR_LABEL_KEY = "omnigent.rotation_successor"
 # In-place /clear replay boundary: cold history loads start strictly after this
 # item ID while leaving the full pre-clear transcript visible in the UI.
 HISTORY_CLEAR_AFTER_LABEL_KEY = "omnigent.history_clear_after"
+
+# Every ACP thread id this session has bound, oldest first, comma-separated.
+# The live id's own label (``omnigent.acp.session_id``) is overwritten on each
+# ACP ``session/new`` — in-place ``/clear`` included — so the pre-clear id a
+# tool recorded would otherwise be unrecoverable. This history is what the
+# read-only lookup resolves such an id against. Bounded: the oldest ids drop
+# off a session that rotates very often, and the live id is always present.
+ACP_SESSION_ID_HISTORY_LABEL_KEY = "omnigent.acp.session_id.history"
+# Separator and escape for an id that may contain the separator or a space. Ids
+# are percent-encoded (``%`` then ``,``) so the split is reversible and every
+# stored id is exact: a truncated id would silently alias a sibling prefix.
+ACP_SESSION_ID_HISTORY_SEPARATOR = ","
+ACP_SESSION_ID_HISTORY_ESCAPE_PREFIX = "%"
+# The history shares one label column (see ``LABEL_VALUE_MAX_LEN``); the count is
+# a budget only. Entries are dropped whole, newest-last, never cut.
+ACP_SESSION_ID_HISTORY_MAX_IDS = 6
+#: The label column ceiling (kept as a literal so the store package does not
+#: import the DB models just for a bound; ``tests/stores`` pins them together).
+_ACP_HISTORY_VALUE_MAX_LEN = 256
+#: Longest ESCAPED entry, measured after escaping: a single id that fits the
+#: whole column is storable exactly; one that does not is not stored at all.
+_ACP_HISTORY_ID_MAX_LEN = _ACP_HISTORY_VALUE_MAX_LEN
 SUCCESSION_OPERATION_LABEL_KEYS = frozenset(
     {
         SUCCEEDED_BY_LABEL_KEY,
@@ -447,6 +469,50 @@ SUCCESSION_OPERATION_LABEL_KEYS = frozenset(
         ROTATION_SUCCESSOR_LABEL_KEY,
     }
 )
+
+
+def _encode_acp_history_id(acp_session_id: str) -> str:
+    """Escape one ACP thread id for the history label.
+
+    Only the separator (and the escape itself) need escaping, so a plain UUID
+    stays byte-identical and the encoding is reversible for any id.
+
+    :param acp_session_id: The exact id as the agent reported it.
+    :returns: The id, safe to join on :data:`ACP_SESSION_ID_HISTORY_SEPARATOR`.
+    """
+    escaped = acp_session_id.replace(
+        ACP_SESSION_ID_HISTORY_ESCAPE_PREFIX, ACP_SESSION_ID_HISTORY_ESCAPE_PREFIX * 2
+    )
+    return escaped.replace(ACP_SESSION_ID_HISTORY_SEPARATOR, "%2C")
+
+
+def _decode_acp_history_id(encoded: str) -> str:
+    """Reverse :func:`_encode_acp_history_id` for one history entry.
+
+    :param encoded: One separator-delimited entry from the history label.
+    :returns: The id it was written from (a malformed entry decodes as itself,
+        so it matches nothing rather than something wrong).
+    """
+    out: list[str] = []
+    index = 0
+    while index < len(encoded):
+        char = encoded[index]
+        if char != ACP_SESSION_ID_HISTORY_ESCAPE_PREFIX:
+            out.append(char)
+            index += 1
+            continue
+        if encoded[index : index + 3] == "%2C":
+            out.append(ACP_SESSION_ID_HISTORY_SEPARATOR)
+            index += 3
+            continue
+        if encoded[index : index + 2] == "%" * 2:
+            out.append(ACP_SESSION_ID_HISTORY_ESCAPE_PREFIX)
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
 
 # Per-session secret keying artifact-link tokens; server-internal (never
 # client-settable, never shown to viewers). Deleting or rotating it revokes
@@ -609,6 +675,10 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.startup",
         "omnigent.launched_model",
         "omnigent.acp.session_id",
+        # The rotated-away ids belong to THIS session's vendor threads. A fork
+        # opens its own thread, so carrying them would make one id resolve to
+        # two sessions and stop resolving at all.
+        ACP_SESSION_ID_HISTORY_LABEL_KEY,
         "omnigent.auto_title_disabled",
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
         CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY,
@@ -2387,6 +2457,114 @@ class ConversationStore(ABC):
     def list_label_values(self, key: str) -> dict[str, str]:
         """Return conversation ids and values for one key in this workspace."""
         ...
+
+    def record_acp_session_id(self, conversation_id: str, acp_session_id: str) -> None:
+        """Append one ACP thread id to the session's bounded history.
+
+        The live id's label is overwritten by every ACP ``session/new``; this
+        history is what still answers "which session was this old thread?"
+        afterwards. Blank ids are ignored and a repeat is a no-op.
+
+        Stored ids stay exact. The whole list shares one label column, so the
+        OLDEST entries drop whole when the count or the length budget is reached;
+        an entry is never shortened, because a prefix would resolve for an id it
+        does not own. An id too long to store exactly is not stored at all.
+
+        :param conversation_id: Session the thread was bound to.
+        :param acp_session_id: Id the ACP agent reported, e.g. a vendor UUID.
+        :raises ConversationNotFoundError: If the session does not exist.
+        """
+        # Kept verbatim: trimming would make "thread " and "thread" the same id,
+        # so a lookup for one would answer for the other.
+        if not acp_session_id.strip():
+            return
+        normalized = acp_session_id
+        if len(_encode_acp_history_id(normalized)) > _ACP_HISTORY_ID_MAX_LEN:
+            # An entry that cannot be stored exactly is not stored at all: a
+            # prefix would alias its siblings. The live label still holds the
+            # current thread for as long as it is current.
+            return
+        encoded = _encode_acp_history_id(normalized)
+
+        def change(labels: dict[str, str]) -> LabelGroupChange:
+            known = [
+                value
+                for value in labels.get(ACP_SESSION_ID_HISTORY_LABEL_KEY, "").split(
+                    ACP_SESSION_ID_HISTORY_SEPARATOR
+                )
+                if value
+            ]
+            if encoded in known:
+                return LabelGroupChange({}, set())
+            kept = [*known, encoded][-ACP_SESSION_ID_HISTORY_MAX_IDS:]
+            # The column is a hard ceiling: drop whole entries, oldest first, until
+            # the join fits. Never shorten an entry — that would alias.
+            while kept and (
+                len(ACP_SESSION_ID_HISTORY_SEPARATOR.join(kept)) > _ACP_HISTORY_VALUE_MAX_LEN
+            ):
+                kept.pop(0)
+            if not kept:
+                return LabelGroupChange({}, set())
+            return LabelGroupChange(
+                {ACP_SESSION_ID_HISTORY_LABEL_KEY: ACP_SESSION_ID_HISTORY_SEPARATOR.join(kept)},
+                set(),
+            )
+
+        self.mutate_label_group(conversation_id, "omnigent.acp.", change)
+
+    def find_acp_session_id_candidates(self, acp_session_id: str) -> set[str]:
+        """Every session that recorded *acp_session_id*, live label or history.
+
+        A set rather than one id so a caller can tell a miss from a collision: an
+        ACP thread id is only unique by convention, and a lookup that silently
+        picked one of two would name the wrong session.
+
+        One key scan of ``conversation_labels`` per call. An ACP thread id has no
+        column of its own, and a lookup is an occasional operator act rather than
+        a hot path, so a scan is the right trade against a migration.
+
+        :param acp_session_id: An ACP thread id, live or rotated away.
+        :returns: The ids of every session that recorded it (often empty).
+        """
+        # Matched verbatim, exactly as written: a lookup must never resolve an id
+        # the session did not record.
+        wanted = acp_session_id
+        if not wanted.strip():
+            return set()
+        from omnigent.sdk_permission_modes import ACP_SESSION_ID_LABEL_KEY
+
+        live = {
+            conversation_id
+            for conversation_id, value in self.list_label_values(ACP_SESSION_ID_LABEL_KEY).items()
+            if value == wanted
+        }
+        historical = {
+            conversation_id
+            for conversation_id, history in self.list_label_values(
+                ACP_SESSION_ID_HISTORY_LABEL_KEY
+            ).items()
+            if wanted
+            in (
+                _decode_acp_history_id(value)
+                for value in history.split(ACP_SESSION_ID_HISTORY_SEPARATOR)
+            )
+        }
+        return live | historical
+
+    def find_conversation_by_acp_session_id(self, acp_session_id: str) -> str | None:
+        """Return the one session whose ACP history holds *acp_session_id*.
+
+        Ambiguity is a miss, not a guess: if a rotation bug or a copied label
+        left one id on two sessions, it must not resolve to whichever row sorted
+        first — the caller would then act on the wrong session. A caller that
+        needs to tell the two apart uses
+        :meth:`find_acp_session_id_candidates`.
+
+        :param acp_session_id: An ACP thread id, live or rotated away.
+        :returns: The owning session id, or ``None`` when absent or ambiguous.
+        """
+        matches = self.find_acp_session_id_candidates(acp_session_id)
+        return next(iter(matches)) if len(matches) == 1 else None
 
     @abstractmethod
     def compare_and_set_label(

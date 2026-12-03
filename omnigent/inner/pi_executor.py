@@ -110,7 +110,7 @@ from omnigent.permission_tiers.pi_private import (
 )
 from omnigent.pi_prompt import pi_prompt_args
 from omnigent.pi_timeouts import COLD_START_TIMEOUT_S
-from omnigent.runner.identity import OMNIGENT_SESSION_ENV_VAR
+from omnigent.runner.identity import OMNIGENT_SESSION_ENV_VAR, OMNIGENT_SESSION_ID_ENV_VAR
 from omnigent.sdk_peer_delivery import ReportPeerOutcome, SDKPeerInput, SDKPeerOutcome
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
@@ -1587,6 +1587,7 @@ _PI_ENV_ALLOW_EXACT: frozenset[str] = frozenset(
         "SHELL",
         "TZ",
         OMNIGENT_SESSION_ENV_VAR,  # "inside Omnigent" marker (CLAUDE_CODE/CODEX analog)
+        OMNIGENT_SESSION_ID_ENV_VAR,  # the Omnigent conversation id its shells name
     }
 )
 _STREAM_READ_CHUNK_SIZE = 65536

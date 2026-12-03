@@ -14545,7 +14545,13 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    for reserved in (ACP_SESSION_ID_LABEL_KEY, AUTO_TITLE_DISABLED_LABEL_KEY):
+    from omnigent.stores.conversation_store import ACP_SESSION_ID_HISTORY_LABEL_KEY
+
+    for reserved in (
+        ACP_SESSION_ID_LABEL_KEY,
+        ACP_SESSION_ID_HISTORY_LABEL_KEY,
+        AUTO_TITLE_DISABLED_LABEL_KEY,
+    ):
         if any(_may_collate_to(key, reserved, prefix=False) for key in labels):
             raise OmnigentError(
                 f"label {reserved!r} is server-internal and cannot be set by clients",

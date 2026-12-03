@@ -38,6 +38,7 @@ from omnigent.git_commands import run_git
 from omnigent.permission_tiers import PERMISSION_TIERS, PermissionTier
 from omnigent.runner.identity import (
     OMNIGENT_SESSION_ENV_VAR,
+    OMNIGENT_SESSION_ID_ENV_VAR,
     strip_runner_auth_secrets,
 )
 from omnigent.sandbox.copy_on_write import SHARED_ENVIRONMENT_VAR, CopyOnWriteEnvironment
@@ -173,6 +174,9 @@ _DEFAULT_ENV_PASSTHROUGH: tuple[str, ...] = (
     # way CLAUDE_CODE / CODEX are visible in their agents' shells. Set on
     # the runner via runner.identity.OMNIGENT_SESSION_ENV_VAR.
     OMNIGENT_SESSION_ENV_VAR,
+    # The Omnigent conversation id, for a shell that has to name its own
+    # session (see runner.identity.OMNIGENT_SESSION_ID_ENV_VAR).
+    OMNIGENT_SESSION_ID_ENV_VAR,
     # Windows system / profile constants (SYSTEMROOT is mandatory for Winsock,
     # USERPROFILE for Path.home(), etc.); a no-op on POSIX. See _platform.
     *WINDOWS_ENV_PASSTHROUGH,

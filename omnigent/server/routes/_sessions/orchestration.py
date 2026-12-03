@@ -14552,10 +14552,36 @@ async def _relay_runner_stream_once(
                             and 0 < len(acp_sid.strip()) <= 256
                         ):
                             with contextlib.suppress(ConversationNotFoundError):
+                                # Record BEFORE the live label moves: an id already
+                                # sitting in the live label (recorded by an older
+                                # build that kept no history) is otherwise erased by
+                                # this write and can never be looked up again.
+                                current = await asyncio.to_thread(
+                                    conversation_store.get_conversation, session_id
+                                )
+                                outgoing = (
+                                    (current.labels or {}).get(ACP_SESSION_ID_LABEL_KEY)
+                                    if current is not None
+                                    else None
+                                )
+                                if outgoing and outgoing.strip() != acp_sid.strip():
+                                    await asyncio.to_thread(
+                                        conversation_store.record_acp_session_id,
+                                        session_id,
+                                        outgoing,
+                                    )
                                 await asyncio.to_thread(
                                     conversation_store.set_labels,
                                     session_id,
                                     {ACP_SESSION_ID_LABEL_KEY: acp_sid.strip()},
+                                )
+                                # The live label is overwritten by the next
+                                # session/new; keep every observed id so an old one
+                                # still resolves to this session.
+                                await asyncio.to_thread(
+                                    conversation_store.record_acp_session_id,
+                                    session_id,
+                                    acp_sid,
                                 )
                         continue
                     if evt_type == "session.auto_title":

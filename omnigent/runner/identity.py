@@ -93,6 +93,16 @@ RUNNER_SIGN_IN_PENDING_WAIT_S = 150.0
 OMNIGENT_SESSION_ENV_VAR = "OMNIGENT"
 OMNIGENT_SESSION_ENV_VALUE = "1"
 
+# The Omnigent conversation id, exported for agent shells that must name the
+# session they belong to. A vendor CLI mints and rotates its OWN conversation id
+# (an ACP ``session/new``, an agy ``/clear``), so a shell keyed on that id loses
+# the session exactly when the conversation moves. This one is minted by
+# Omnigent and survives the harness's rotation. It names a session, not a
+# credential: a runtime that knows its conversation id stamps it, and the
+# deny-by-default scrubbers admit it through their shared base so a harness that
+# cannot stamp it still passes an inherited value through.
+OMNIGENT_SESSION_ID_ENV_VAR = "OMNIGENT_SESSION_ID"
+
 # Env vars carrying the runner's control-plane auth secret. The tunnel
 # binding token is seeded into the runner process by the launcher and
 # reused as the runner-side request auth token, but must never reach a

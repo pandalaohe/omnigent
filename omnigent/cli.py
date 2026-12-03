@@ -8542,6 +8542,134 @@ def session_export(session_id: str, output: str | None, server: str | None) -> N
     click.echo(f"Exported {n_items} item(s) from {session_id} to {out_path}")
 
 
+#: An ancestor walk longer than this is a cycle or a corrupted tree; the walk
+#: stops rather than spending a request per hop forever.
+_SESSION_LOOKUP_MAX_HOPS = 64
+
+
+@session.command("lookup")
+@click.option(
+    "--harness-session",
+    "harness_session_id",
+    required=True,
+    metavar="ID",
+    help=(
+        "The agent CLI's own session/conversation id, e.g. an old ACP session id or "
+        "an Antigravity conversation id. An agent shell also gets the Omnigent "
+        "session id directly as OMNIGENT_SESSION_ID."
+    ),
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print the session and its chain as JSON.",
+)
+@click.option(
+    "--server",
+    default=None,
+    help=(
+        "Omnigent server URL. "
+        "Defaults to the configured server, or a local server already running."
+    ),
+)
+def session_lookup(harness_session_id: str, as_json: bool, server: str | None) -> None:
+    """Find the Omnigent session that a harness's own conversation id belongs to.
+
+    Agent CLIs record the id their own conversation carries, and rotate it on
+    their own ``/clear``. Anything that recorded such an id earlier — an audit
+    trail, an external tool, a note — can still resolve it to the Omnigent
+    session, and see the parent chain it sits in, with this read-only lookup.
+    Only sessions the caller may read are ever named.
+
+    \b
+    Examples:
+      omnigent session lookup --harness-session 68caaeac-1f2b-4c3d-9e8f-0123456789ab
+      omnigent session lookup --harness-session 0f1e2d3c --json
+    """
+    import httpx
+
+    from omnigent.chat import _remote_headers
+
+    cfg = _load_effective_config()
+    resolved_server = _resolve_attach_server_url(server, cfg.get("server"))
+    if resolved_server is None:
+        # A read-only lookup never spawns (or config-drift respawns) a daemon:
+        # if no explicit, configured or already-healthy server exists, say so.
+        raise click.ClickException(
+            "No Omnigent server is reachable. Pass --server, or start one first."
+        )
+
+    base_url = resolved_server.api_base
+    with httpx.Client(
+        base_url=base_url,
+        headers=_remote_headers(
+            server_url=base_url,
+            host_id=None,
+            org_id=resolved_server.org_id,
+        ),
+        timeout=30.0,
+        trust_env=_trust_env_for(base_url),
+    ) as client:
+        # The id goes as a query value, not a path segment: a harness id may
+        # contain "/" or "?", which no amount of quoting makes a safe segment.
+        match = client.get("/v1/sessions/by-harness-session/_", params={"id": harness_session_id})
+        match.raise_for_status()
+        rows = match.json().get("data") or []
+        if not rows:
+            raise click.ClickException(
+                f"No session records harness session {harness_session_id!r}."
+            )
+        found = rows[0]
+        session_id = str(found["id"])
+
+        chain, parent, seen = [session_id], found.get("parent_session_id"), {session_id}
+        for _hop in range(_SESSION_LOOKUP_MAX_HOPS):
+            if not isinstance(parent, str) or not parent or parent in seen:
+                break
+            snapshot = client.get(f"/v1/sessions/{parent}", params={"include_items": "false"})
+            if snapshot.status_code == 404:
+                # An ancestor this caller cannot read ends the visible chain.
+                break
+            snapshot.raise_for_status()
+            body = snapshot.json()
+            chain.insert(0, parent)
+            seen.add(parent)
+            parent = body.get("parent_session_id")
+
+        # A shell whose harness rotated its conversation names a session that has
+        # since handed over; the LOGICAL session is the end of that chain, and
+        # the one a caller should act on. The route already resolved it, and only
+        # names a successor this caller may read.
+        succeeded_by = found.get("succeeded_by")
+        logical_session_id = (
+            succeeded_by if isinstance(succeeded_by, str) and succeeded_by else session_id
+        )
+
+    payload = {
+        "harness_session_id": harness_session_id,
+        "session_id": session_id,
+        "logical_session_id": logical_session_id,
+        "parent_session_id": found.get("parent_session_id"),
+        "root_session_id": chain[0],
+        "chain": chain,
+        "title": found.get("title"),
+        "harness": found.get("harness"),
+        "succeeded_by": found.get("succeeded_by"),
+    }
+    if as_json:
+        click.echo(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    click.echo(f"session: {payload['session_id']}")
+    if logical_session_id != session_id:
+        click.echo(f"logical_session: {logical_session_id}")
+    for key in ("harness", "title", "succeeded_by"):
+        if payload[key]:
+            click.echo(f"{key}: {payload[key]}")
+    click.echo(f"chain: {' -> '.join(payload['chain'])}")
+
+
 @cli.group("system", invoke_without_command=True)
 @click.pass_context
 def system(ctx: click.Context) -> None:
