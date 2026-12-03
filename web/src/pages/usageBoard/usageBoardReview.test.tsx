@@ -28,7 +28,13 @@ import {
   CONNECT_SAMPLE_RESET_SECONDS,
   connectCommandPayload,
 } from "../usageBoard/usageBoardConnect";
-import { boardBands, moveTile, seedBands } from "../usageBoard/usageBoardLayout";
+import {
+  boardBands,
+  moveTile,
+  placePool,
+  removePoolGroup,
+  seedBands,
+} from "../usageBoard/usageBoardLayout";
 
 const mocks = vi.hoisted(() => ({
   extensions: { current: [] as unknown[] },
@@ -68,6 +74,10 @@ vi.mock("@/lib/usageContextPreferences", async (importOriginal) => {
   const actual = await importOriginal<typeof PrefsModule>();
   return {
     ...actual,
+    readUsageContextPreferences: () => ({
+      ...actual.readUsageContextPreferences(),
+      board: mocks.board.current,
+    }),
     patchUsageBoardPreferences: (patch: Record<string, unknown>) => {
       mocks.patched.current.push(patch);
     },
@@ -121,6 +131,7 @@ function renderBoard(path = "/usage/board") {
 
 beforeEach(() => {
   mocks.extensions.current = [];
+  mocks.patched.current = [];
   mocks.info.current = SERVER_INFO;
   mocks.overview.current = { ...LOADED, data: usageBoardData() };
   mocks.board.current = {
@@ -287,6 +298,68 @@ describe("Connect command", () => {
 });
 
 describe("arrangement", () => {
+  it("creates a named group without changing the existing pool order", () => {
+    renderBoard();
+    fireEvent.click(screen.getByRole("button", { name: "Arrange pools" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add group" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Group name" }), {
+      target: { value: "Metered" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save group" }));
+    expect(mocks.patched.current.at(-1)?.bands).toEqual([
+      {
+        id: "all",
+        name: "Accounts",
+        accounts: usageBoardData().accounts.map(({ id }) => id),
+        open: true,
+      },
+      { id: expect.any(String), name: "Metered", accounts: [], open: true },
+    ]);
+  });
+
+  it("writes the same membership from pool settings and keeps hidden members", async () => {
+    const bands = [
+      { id: "sub", name: "Subscription", accounts: ["codex", "claude"], open: true },
+      { id: "all", name: "Metered", accounts: ["litellm"], open: true },
+    ];
+    mocks.board.current = { ...DEFAULT_USAGE_CONTEXT_PREFERENCES.board, bands, hidden: ["claude"] };
+    renderBoard("/usage/board?pool=codex&poolView=settings");
+    const drawer = await screen.findByRole("dialog");
+    const membership = within(drawer).getByRole("combobox", { name: "Pool group" });
+    expect(membership).toHaveValue("sub");
+    fireEvent.change(membership, { target: { value: "all" } });
+    expect(mocks.patched.current.at(-1)?.bands).toEqual([
+      { ...bands[0], accounts: ["claude"] },
+      { ...bands[1], accounts: expect.arrayContaining(["litellm", "codex"]) },
+    ]);
+  });
+
+  it("moves a pool across groups with the arrangement buttons", () => {
+    const first = { id: "all", name: "Accounts", accounts: ["codex"], open: true };
+    const second = { id: "other", name: "Other", accounts: ["claude"], open: false };
+    mocks.board.current = { ...DEFAULT_USAGE_CONTEXT_PREFERENCES.board, bands: [first, second] };
+    renderBoard();
+    fireEvent.click(screen.getByRole("button", { name: "Arrange pools" }));
+    fireEvent.click(screen.getByRole("button", { name: "Move Codex forward" }));
+    expect(mocks.patched.current.at(-1)?.bands).toEqual([
+      { ...first, accounts: [] },
+      { ...second, accounts: usageBoardData().accounts.map(({ id }) => id) },
+    ]);
+    expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board");
+  });
+
+  it("drops pools on a card or a group and preserves members when a group is removed", () => {
+    const first = { id: "all", name: "Accounts", accounts: ["codex", "claude"], open: false };
+    const second = { id: "metered", name: "Metered", accounts: [], open: true };
+    const reordered = placePool([first, second], "codex", first.id, "claude");
+    expect(reordered[0].accounts).toEqual(["claude", "codex"]);
+    const moved = placePool(reordered, "codex", second.id);
+    expect(moved.map((band) => band.accounts)).toEqual([["claude"], ["codex"]]);
+    expect(removePoolGroup(moved, second.id)).toEqual([
+      { ...first, accounts: ["claude", "codex"], open: true },
+    ]);
+  });
+
   it("materializes an account that arrived after the arrangement was made", () => {
     const board = {
       enabled: true,

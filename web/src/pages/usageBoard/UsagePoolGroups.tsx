@@ -1,0 +1,339 @@
+import {
+  DndContext,
+  PointerSensor,
+  pointerWithin,
+  useSensor,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import { arrayMove } from "@dnd-kit/sortable";
+import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, GripVerticalIcon } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { randomUUID } from "@/lib/randomUUID";
+import {
+  patchUsageBoardPreferences,
+  readUsageContextPreferences,
+  type UsageBoardBand,
+  type UsageBoardPreferences,
+} from "@/lib/usageContextPreferences";
+import { UsageTile } from "./UsageTile";
+import type { UsageAmount } from "./usageActivityData";
+import type { UsageAccountView } from "./usageBoardData";
+import {
+  boardBands,
+  moveTile,
+  placePool,
+  removePoolGroup,
+  seedBands,
+  type RenderedBand,
+} from "./usageBoardLayout";
+import { renewalOf } from "./usageBoardSelect";
+import { t } from "./usageText";
+import { usePoolArrangementDrag, type PoolDropTarget } from "./usePoolArrangementDrag";
+
+function GroupNameForm({
+  initial = "",
+  onSubmit,
+  onCancel,
+}: {
+  initial?: string;
+  onSubmit: (name: string) => void;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState(initial);
+  return (
+    <form
+      className="flex min-w-0 flex-wrap items-center gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (name.trim()) onSubmit(name.trim());
+      }}
+    >
+      <label className="flex min-w-0 items-center gap-2 text-sm">
+        {t("poolGroupName")}
+        <Input
+          className="h-8 min-w-0"
+          value={name}
+          maxLength={40}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </label>
+      <Button size="sm" type="submit" disabled={!name.trim()}>
+        {t("poolGroupSave")}
+      </Button>
+      <Button size="sm" variant="ghost" type="button" onClick={onCancel}>
+        {t("poolGroupCancel")}
+      </Button>
+    </form>
+  );
+}
+
+function GroupHeader({
+  band,
+  arranging,
+  onToggle,
+  children,
+}: {
+  band: RenderedBand;
+  arranging: boolean;
+  onToggle: () => void;
+  children?: ReactNode;
+}) {
+  const drag = usePoolArrangementDrag({ bandId: band.id }, arranging);
+  return (
+    <div
+      ref={drag.ref}
+      style={drag.style}
+      className="usage-band-head flex-wrap"
+      data-drag-over={drag.over || undefined}
+    >
+      {arranging ? (
+        <>
+          <button
+            type="button"
+            {...drag.handle}
+            tabIndex={-1}
+            className="usage-pool-grip"
+            aria-label={t("poolDrag", { name: band.name })}
+          >
+            <GripVerticalIcon className="size-4" />
+          </button>
+          <span className="usage-band-title">
+            {band.name}
+            <span className="usage-band-count">{band.accounts.length}</span>
+          </span>
+          {children}
+        </>
+      ) : (
+        <button
+          type="button"
+          aria-expanded={band.open}
+          className="usage-band-title"
+          onClick={onToggle}
+        >
+          {band.open ? (
+            <ChevronDownIcon className="size-4" />
+          ) : (
+            <ChevronRightIcon className="size-4" />
+          )}
+          {band.name}
+          <span className="usage-band-count">{band.accounts.length}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function UsagePoolGroups({
+  accounts,
+  board,
+  amounts,
+  selected,
+  onOpen,
+}: {
+  accounts: UsageAccountView[];
+  board: UsageBoardPreferences;
+  amounts: Map<string, UsageAmount>;
+  selected: string | null;
+  onOpen: (account: string, group?: string) => void;
+}) {
+  const [arranging, setArranging] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const bands = boardBands(board, accounts);
+  const sensor = useSensor(PointerSensor, { activationConstraint: { distance: 5 } });
+
+  function update(
+    change: (bands: UsageBoardBand[], current: UsageBoardPreferences) => UsageBoardBand[],
+  ) {
+    const current = readUsageContextPreferences().board;
+    const seeded = seedBands(current, accounts);
+    const next = change(seeded, current);
+    if (next !== seeded) patchUsageBoardPreferences({ bands: next });
+  }
+
+  function moveGroup(id: string, target: string | number) {
+    update((stored) => {
+      const from = stored.findIndex((band) => band.id === id);
+      const to =
+        typeof target === "number" ? from + target : stored.findIndex((band) => band.id === target);
+      return from < 0 || to < 0 || to >= stored.length || from === to
+        ? stored
+        : arrayMove(stored, from, to);
+    });
+  }
+
+  function drop({ active, over }: DragEndEvent) {
+    if (!over || active.id === over.id) return;
+    const source = active.data.current as PoolDropTarget | undefined;
+    const target = over.data.current as PoolDropTarget | undefined;
+    if (!source || !target) return;
+    const account = source.accountId;
+    if (account !== undefined) {
+      update((stored) => placePool(stored, account, target.bandId, target.accountId));
+    } else {
+      moveGroup(source.bandId, target.bandId);
+    }
+  }
+
+  return (
+    <DndContext
+      sensors={[sensor]}
+      onDragEnd={drop}
+      collisionDetection={(args) =>
+        pointerWithin({
+          ...args,
+          droppableContainers:
+            args.active.data.current?.accountId === undefined
+              ? args.droppableContainers.filter(
+                  (container) => container.data.current?.accountId === undefined,
+                )
+              : args.droppableContainers,
+        })
+      }
+    >
+      <div className="usage-bands" data-testid="usage-overview">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            aria-pressed={arranging}
+            onClick={() => {
+              setArranging(!arranging);
+              setCreating(false);
+              setRenaming(null);
+            }}
+          >
+            {t(arranging ? "poolArrangeDone" : "poolArrange")}
+          </Button>
+          {arranging && !creating && bands.length < 24 ? (
+            <Button type="button" size="sm" variant="ghost" onClick={() => setCreating(true)}>
+              {t("poolGroupAdd")}
+            </Button>
+          ) : null}
+          {arranging && creating ? (
+            <GroupNameForm
+              onCancel={() => setCreating(false)}
+              onSubmit={(name) => {
+                update((stored) =>
+                  stored.length >= 24
+                    ? stored
+                    : [
+                        ...stored,
+                        { id: randomUUID().replaceAll("-", ""), name, accounts: [], open: true },
+                      ],
+                );
+                setCreating(false);
+              }}
+            />
+          ) : null}
+        </div>
+        {bands.map((band, index) => (
+          <section key={band.id} className="usage-band">
+            {arranging || board.bands.length > 0 ? (
+              <GroupHeader
+                band={band}
+                arranging={arranging}
+                onToggle={() => {
+                  update((stored) =>
+                    stored.map((item) =>
+                      item.id === band.id ? { ...item, open: !item.open } : item,
+                    ),
+                  );
+                }}
+              >
+                {renaming === band.id ? (
+                  <GroupNameForm
+                    initial={band.name}
+                    onCancel={() => setRenaming(null)}
+                    onSubmit={(name) => {
+                      update((stored) =>
+                        stored.map((item) => (item.id === band.id ? { ...item, name } : item)),
+                      );
+                      setRenaming(null);
+                    }}
+                  />
+                ) : (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      disabled={index === 0}
+                      aria-label={t("tileMoveBack", { name: band.name })}
+                      onClick={() => moveGroup(band.id, -1)}
+                    >
+                      <ChevronUpIcon />
+                    </Button>
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      disabled={index === bands.length - 1}
+                      aria-label={t("tileMoveForward", { name: band.name })}
+                      onClick={() => moveGroup(band.id, 1)}
+                    >
+                      <ChevronDownIcon />
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setRenaming(band.id)}
+                    >
+                      {t("poolGroupRename")}
+                    </Button>
+                    {board.bands.length > 0 ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => update((stored) => removePoolGroup(stored, band.id))}
+                      >
+                        {t("poolGroupRemove")}
+                      </Button>
+                    ) : null}
+                  </div>
+                )}
+              </GroupHeader>
+            ) : null}
+            {arranging || band.open ? (
+              <div className="usage-tiles">
+                {band.accounts.map((account, position) => (
+                  <UsageTile
+                    key={account.id}
+                    account={account}
+                    density="std"
+                    pinnedWindowId={board.windows[account.id]}
+                    renewal={renewalOf(account, board.renewals[account.id])}
+                    amount={amounts.get(account.id)}
+                    selected={selected === account.id}
+                    onOpen={() => onOpen(account.id)}
+                    onOpenGroup={(group) => onOpen(account.id, group)}
+                    arrangement={
+                      arranging
+                        ? {
+                            bandId: band.id,
+                            back: index > 0 || position > 0,
+                            forward:
+                              index < bands.length - 1 || position < band.accounts.length - 1,
+                          }
+                        : undefined
+                    }
+                    onMove={(direction) =>
+                      update((stored, current) =>
+                        moveTile(stored, accounts, current, account.id, direction),
+                      )
+                    }
+                  />
+                ))}
+              </div>
+            ) : null}
+          </section>
+        ))}
+      </div>
+    </DndContext>
+  );
+}

@@ -28,6 +28,7 @@ import { UsageSourceConnect } from "./UsageSourceConnect";
 import { QuotaFloorControl } from "@/pages/settings/sessionChoice/QuotaFloorControl";
 import { t, usageLocaleCode } from "./usageText";
 import { UsageName } from "./UsageName";
+import { placePool, seedBands } from "./usageBoardLayout";
 
 export function UsageAccountSettingsPage({
   accountId,
@@ -74,6 +75,10 @@ export function UsageAccountSettingsPage({
       </p>
     );
   }
+
+  const accounts = overview.data?.accounts ?? [];
+  const bands = seedBands(board, accounts);
+  const membership = bands.find((band) => band.accounts.includes(account.id)) ?? bands.at(-1);
 
   return (
     <section className="min-w-0 space-y-3" aria-label={t("accountSettings")}>
@@ -128,6 +133,27 @@ export function UsageAccountSettingsPage({
           >
             {t("modelsLink")} <span aria-hidden="true">›</span>
           </Link>
+          {bands.length > 1 && membership ? (
+            <label className="flex min-h-12 flex-wrap items-center justify-between gap-2 py-2 text-sm">
+              {t("poolGroupMembership")}
+              <select
+                className="min-h-9 min-w-0 max-w-full rounded-md border border-input bg-background px-2 focus-visible:outline-2 focus-visible:outline-ring"
+                value={membership.id}
+                onChange={(event) => {
+                  const current = readUsageContextPreferences().board;
+                  const before = seedBands(current, accounts);
+                  const after = placePool(before, account.id, event.target.value);
+                  if (after !== before) update({ bands: after });
+                }}
+              >
+                {bands.map((band) => (
+                  <option key={band.id} value={band.id}>
+                    {band.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <label className="flex min-h-12 flex-wrap items-center gap-2 py-2 text-sm">
             {t("shownModelLabel")}
             <Input

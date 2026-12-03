@@ -12,9 +12,8 @@ import { UsageDrawer } from "./UsageDrawer";
 import { UsageBoardFrame } from "./UsageBoardFrame";
 import { useUsageOverview } from "./usageBoardData";
 import { useUsageActivity } from "./usageActivityData";
-import { UsageTile } from "./UsageTile";
-import { boardBands } from "./usageBoardLayout";
-import { renewalOf } from "./usageBoardSelect";
+import { UsagePoolGroups } from "./UsagePoolGroups";
+import { onBoardAccounts } from "./usageBoardLayout";
 import { t } from "./usageText";
 
 export function UsageBoardPage() {
@@ -22,8 +21,7 @@ export function UsageBoardPage() {
   const overview = useUsageOverview(true);
   const [search, setSearch] = useSearchParams();
   const rawAccounts = overview.data?.accounts ?? [];
-  const bands = boardBands(board, rawAccounts);
-  const hasPools = bands.some((band) => band.accounts.length > 0);
+  const hasPools = onBoardAccounts(board, rawAccounts).length > 0;
   const location = useLocation();
   const navigate = useNavigate();
   const pool = search.get("settings") === "1" ? null : search.get("pool") || null;
@@ -72,40 +70,13 @@ export function UsageBoardPage() {
       error={overview.error}
     >
       {hasPools ? (
-        <div className="usage-bands" data-testid="usage-overview">
-          {bands.map((band) => {
-            const tiles = (
-              <div className="usage-tiles">
-                {band.accounts.map((account) => (
-                  <UsageTile
-                    key={account.id}
-                    account={account}
-                    density="std"
-                    pinnedWindowId={board.windows[account.id]}
-                    renewal={renewalOf(account, board.renewals[account.id])}
-                    amount={amounts.get(account.id)}
-                    selected={pool === account.id}
-                    onOpen={() => openPool(account.id)}
-                    onOpenGroup={(group) => openPool(account.id, group)}
-                  />
-                ))}
-              </div>
-            );
-            return board.bands.length ? (
-              <details key={band.id} className="usage-band" open={band.open}>
-                <summary className="usage-band-head">
-                  <span className="usage-band-title">
-                    {band.name}
-                    <span className="usage-band-count">{band.accounts.length}</span>
-                  </span>
-                </summary>
-                {tiles}
-              </details>
-            ) : (
-              <div key={band.id}>{tiles}</div>
-            );
-          })}
-        </div>
+        <UsagePoolGroups
+          accounts={rawAccounts}
+          board={board}
+          amounts={amounts}
+          selected={pool}
+          onOpen={openPool}
+        />
       ) : rawAccounts.length === 0 && !overview.error ? (
         <section
           className="usage-card flex flex-col items-start gap-3"

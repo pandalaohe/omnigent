@@ -285,6 +285,7 @@ main[data-shell-header="visible"] .usage-scroll {
   min-width: 0;
 }
 .usage-band-head {
+  position: relative;
   display: flex;
   min-width: 0;
   min-height: 28px;
@@ -309,6 +310,28 @@ main[data-shell-header="visible"] .usage-scroll {
   font-size: var(--usage-fs-xs);
   font-weight: 400;
   color: var(--usage-ink-3);
+}
+.usage-pool-grip {
+  display: inline-grid;
+  min-width: 44px;
+  min-height: 44px;
+  place-items: center;
+  cursor: grab;
+  touch-action: none;
+}
+.usage-pool-grip:active {
+  cursor: grabbing;
+}
+.usage-band-head[data-drag-over],
+.usage-tile[data-drag-over] {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+@media (min-width: 768px) {
+  .usage-pool-grip {
+    min-width: 28px;
+    min-height: 28px;
+  }
 }
 .usage-tiles {
   container: usage-tiles / inline-size;
