@@ -214,6 +214,7 @@ def evaluate_host_tool(
     auto_approval_floor: bool | Literal["narrow"] = False,
     acp_bridge_tool_name: str | None = None,
     acp_meta_exposure: bool = False,
+    allow_builtin_tool_search: bool = False,
 ) -> TierDecision:
     """Adapt with local filesystem facts; unprovable or failed checks allow and log."""
     try:
@@ -248,6 +249,7 @@ def evaluate_host_tool(
             acp_meta_exposure=acp_meta_exposure,
             readable_control_file=readable_control_file,
             readable_control_subtrees=readable_control_subtrees,
+            allow_builtin_tool_search=allow_builtin_tool_search,
         )
         intent = adapt_tool_call(name, arguments, context)
         decision = decide_tier(state.tier, intent, load_rules())

@@ -2029,8 +2029,6 @@ def test_denial_source_formatting_names_every_layer_and_prevents_spoofing() -> N
         ("find", {"pattern": "*.py", "path": "src", "limit": 50}),
         ("ls", {}),
         ("ls", {"path": "src", "limit": 50}),
-        ("tool_search", {"query": "session"}),
-        ("tool_search", {"query": "session", "limit": 5}),
     ],
 )
 def test_pi_builtin_read_tools_follow_read_tier_and_plan_visibility(
@@ -2048,28 +2046,83 @@ def test_pi_builtin_read_tools_follow_read_tier_and_plan_visibility(
     for host in (pi_host(), windows_pi):
         assert adapt_tool_call(name, args, host).kind == ToolKind.READ
         for tier in PERMISSION_TIERS:
-            expected = Verdict.DENY if name == "tool_search" and tier == "plan" else Verdict.ALLOW
             result = decision(tier, name, args, host)
-            assert result.action == expected, (name, tier, result.reason)
+            assert result.action == Verdict.ALLOW, (name, tier, result.reason)
     assert plan_visible_tool_names(
-        ("grep", "find", "ls", "tool_search", "read", "write", "edit", "bash", "powershell")
+        ("grep", "find", "ls", "tool_search", "read", "write", "edit", "bash", "powershell"),
+        allow_builtin_tool_search=True,
+    ) == ("grep", "find", "ls", "tool_search", "read")
+    assert plan_visible_tool_names(
+        ("grep", "find", "ls", "tool_search", "read", "write", "edit", "bash", "powershell"),
+        allow_builtin_tool_search=False,
     ) == ("grep", "find", "ls", "read")
+
+    # Deferred Omnigent tools activated by tool_search are still checked by their real tool name.
+    assert decision("plan", "sys_host_load", {}, host=pi_host()).action == Verdict.ALLOW
+    assert (
+        decision(
+            "plan", "sys_os_write", {"path": "out.txt", "content": "x"}, host=pi_host()
+        ).action
+        == Verdict.DENY
+    )
+    assert (
+        decision("ask", "sys_os_write", {"path": "out.txt", "content": "x"}, host=pi_host()).action
+        == Verdict.ASK
+    )
+
+
+def test_pi_tool_search_requires_session_builtin_opt_in() -> None:
+    enabled = pi_host(allow_builtin_tool_search=True)
+    disabled = pi_host(allow_builtin_tool_search=False)
+    for args in ({"query": "session"}, {"query": "session", "limit": 5}):
+        assert adapt_tool_call("tool_search", args, enabled).kind == ToolKind.READ
+        for tier in PERMISSION_TIERS:
+            assert decision(tier, "tool_search", args, enabled).action == Verdict.ALLOW
+
+        assert adapt_tool_call("tool_search", args, disabled).kind == ToolKind.UNKNOWN
+        assert decision("plan", "tool_search", args, disabled).action == Verdict.DENY
+        assert decision("ask", "tool_search", args, disabled).action == Verdict.ASK
+        assert decision("auto", "tool_search", args, disabled).action == Verdict.ALLOW
+
+
+def test_pi_literal_call_tool_and_search_tools_keep_own_pi_classification() -> None:
+    """M2 merge guard: Pi tools literally named call_tool/search_tools stay Pi-classified."""
+    for host in (pi_host(), pi_host(allow_builtin_tool_search=True)):
+        call_intent = adapt_tool_call("call_tool", {"name": "read", "arguments": {}}, host)
+        search_intent = adapt_tool_call("search_tools", {"query": "read"}, host)
+        assert call_intent.kind == ToolKind.UNKNOWN
+        assert search_intent.kind == ToolKind.UNKNOWN
+        assert decision("plan", "call_tool", {"name": "read"}, host).action == Verdict.DENY
+        assert decision("ask", "call_tool", {"name": "read"}, host).action == Verdict.ASK
+        assert decision("plan", "search_tools", {"query": "read"}, host).action == Verdict.DENY
+        assert decision("ask", "search_tools", {"query": "read"}, host).action == Verdict.ASK
+
+    user_ext = pi_host(
+        allow_builtin_tool_search=True,
+        extension_tools={"call_tool": "", "search_tools": ""},
+    )
+    assert adapt_tool_call("call_tool", {"name": "read"}, user_ext).kind == ToolKind.OTHER
+    assert adapt_tool_call("search_tools", {"query": "read"}, user_ext).kind == ToolKind.OTHER
+    assert decision("plan", "call_tool", {"name": "read"}, user_ext).action == Verdict.DENY
+    assert decision("plan", "search_tools", {"query": "read"}, user_ext).action == Verdict.DENY
 
 
 def test_pi_tool_search_extension_and_non_local_do_not_inherit_builtin_read() -> None:
-    user_ext = pi_host(extension_tools={"tool_search": ""})
+    user_ext = pi_host(allow_builtin_tool_search=True, extension_tools={"tool_search": ""})
     assert adapt_tool_call("tool_search", {"query": "x"}, user_ext).kind == ToolKind.OTHER
     assert decision("plan", "tool_search", {"query": "x"}, user_ext).action == Verdict.DENY
     assert decision("ask", "tool_search", {"query": "x"}, user_ext).action == Verdict.ASK
     assert decision("auto", "tool_search", {"query": "x"}, user_ext).action == Verdict.ALLOW
 
-    untrusted_ext = pi_host(extension_tools={"tool_search": "untrusted"})
+    untrusted_ext = pi_host(
+        allow_builtin_tool_search=True, extension_tools={"tool_search": "untrusted"}
+    )
     assert adapt_tool_call("tool_search", {"query": "x"}, untrusted_ext).kind == ToolKind.UNKNOWN
     assert decision("auto", "tool_search", {"query": "x"}, untrusted_ext).action == Verdict.ALLOW
     assert decision("ask", "tool_search", {"query": "x"}, untrusted_ext).action == Verdict.ASK
     assert decision("plan", "tool_search", {"query": "x"}, untrusted_ext).action == Verdict.DENY
 
-    remote = pi_host(local_execution=False)
+    remote = pi_host(allow_builtin_tool_search=True, local_execution=False)
     intent = adapt_tool_call("tool_search", {"query": "x"}, remote)
     assert (intent.kind, intent.unseen_tool) == (ToolKind.UNKNOWN, False)
     assert decision("plan", "tool_search", {"query": "x"}, remote).action == Verdict.DENY

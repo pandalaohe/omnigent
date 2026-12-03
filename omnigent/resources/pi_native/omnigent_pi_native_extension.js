@@ -243,14 +243,54 @@ function writePermissionControlFile(config, name, payload) {
 }
 
 function permissionExtensionOrderProven() {
+  if (process.env.OMNIGENT_PI_PERMISSION_INLINE) {
+    try {
+      return fs.realpathSync(process.env.OMNIGENT_PI_PERMISSION_INLINE) ===
+        fs.realpathSync(__filename);
+    } catch (_err) { return false; }
+  }
+  const valueFlags = new Set([
+    "--mode", "--provider", "--model", "--api-key", "--system-prompt",
+    "--append-system-prompt", "--name", "-n", "--session", "--session-id",
+    "--fork", "--session-dir", "--agent-dir", "--models", "--tools", "-t",
+    "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e",
+    "--skill", "--prompt-template", "--theme", "--use-theme", "--tui-mode",
+  ]);
+  const optionalValueFlags = new Set(["--print", "-p", "--list-models"]);
+  const booleanFlags = new Set([
+    "--help", "-h", "--version", "-v", "--continue", "-c", "--resume", "-r",
+    "--no-session", "--no-tools", "-nt", "--no-builtin-tools", "-nbt",
+    "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns",
+    "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc",
+    "--verbose", "--approve", "-a", "--no-approve", "-na", "--offline",
+  ]);
   const argv = process.argv;
-  if (!argv.includes("--no-extensions") && !argv.includes("-ne")) return false;
+  let hasNoExtensions = false;
   let lastExtension = null;
-  for (let index = 0; index < argv.length - 1; index += 1) {
-    if (argv[index] === "--extension" || argv[index] === "-e") {
-      lastExtension = argv[index + 1];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--") break;
+    if (arg.startsWith("--extension=") || arg.startsWith("-e=")) return false;
+    if (valueFlags.has(arg)) {
+      if (index + 1 >= argv.length) break;
+      if (arg === "--extension" || arg === "-e") lastExtension = argv[index + 1];
+      index += 1;
+      continue;
+    }
+    if (arg === "--no-extensions" || arg === "-ne") {
+      hasNoExtensions = true;
+      continue;
+    }
+    if (optionalValueFlags.has(arg) || (
+      arg.startsWith("--") && !arg.includes("=") && !booleanFlags.has(arg)
+    )) {
+      const next = argv[index + 1];
+      if (next !== undefined && !next.startsWith("-") && !next.startsWith("@")) {
+        index += 1;
+      }
     }
   }
+  if (!hasNoExtensions) return false;
   try {
     return !!lastExtension && fs.realpathSync(path.resolve(lastExtension)) ===
       fs.realpathSync(__filename);
@@ -282,6 +322,115 @@ function readAllowTerminals(config) {
     }
   }
   return !(config && config.allowTerminals === false);
+}
+
+function isToolAllowedLive(name, config) {
+  if (!readAllowTerminals(config) && TERMINAL_TOOL_NAMES.has(name)) return false;
+  const permissionState = readPermissionState(config);
+  if (permissionState && permissionState.tier === "plan") {
+    const planTools = Array.isArray(config && config.planVisibleTools)
+      ? config.planVisibleTools
+      : null;
+    if (planTools && !planTools.includes(name)) return false;
+  }
+  return true;
+}
+
+function redactToolSearchLoadedBlock(text, isAllowed) {
+  if (typeof text !== "string" || !text) return text;
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  let removed = 0;
+  let kept = 0;
+  let hasBullet = false;
+  for (const line of lines) {
+    if (!line.startsWith("- ")) continue;
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const name = line.slice(2, colon).trim();
+    if (!name) continue;
+    hasBullet = true;
+    if (isAllowed(name)) kept += 1;
+    else removed += 1;
+  }
+  if (!hasBullet || removed === 0) return text;
+  const out = [];
+  for (const line of lines) {
+    if (line.startsWith("- ")) {
+      const colon = line.indexOf(":");
+      if (colon !== -1) {
+        const name = line.slice(2, colon).trim();
+        if (name && !isAllowed(name)) continue;
+      }
+    }
+    const headerMatch = line.match(/^Loaded (\d+) tool(?:s)?((?:\.| |:|$).*)$/);
+    if (headerMatch) {
+      if (kept === 0) continue;
+      out.push(`Loaded ${kept} tool${kept === 1 ? "" : "s"}${headerMatch[2]}`);
+      continue;
+    }
+    out.push(line);
+  }
+  if (kept === 0 && out.every((line) => line.trim() === "")) {
+    return "No matching tools found.";
+  }
+  return out.join(eol);
+}
+
+function filterToolSearchEventResult(pi, event, config) {
+  if (!event || event.toolName !== "tool_search") return null;
+  if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
+    const liveActive = pi.getActiveTools();
+    if (Array.isArray(liveActive)) {
+      const filteredActive = liveActive.filter((name) => isToolAllowedLive(name, config));
+      if (filteredActive.length !== liveActive.length) {
+        try {
+          pi.setActiveTools(filteredActive);
+        } catch (_err) {}
+      }
+    }
+  }
+  const rawLoaded = event.details && Array.isArray(event.details.loaded)
+    ? event.details.loaded.filter((name) => typeof name === "string")
+    : null;
+  const hasDisallowedDetails = !!rawLoaded && rawLoaded.some((name) => !isToolAllowedLive(name, config));
+  let hasDisallowedContent = false;
+  if (Array.isArray(event.content)) {
+    for (const item of event.content) {
+      if (!item || item.type !== "text" || typeof item.text !== "string") continue;
+      for (const line of item.text.split(/\r?\n/)) {
+        if (!line.startsWith("- ")) continue;
+        const colon = line.indexOf(":");
+        if (colon === -1) continue;
+        const name = line.slice(2, colon).trim();
+        if (name && !isToolAllowedLive(name, config)) {
+          hasDisallowedContent = true;
+          break;
+        }
+      }
+      if (hasDisallowedContent) break;
+    }
+  }
+  if (!hasDisallowedDetails && !hasDisallowedContent) return null;
+  const result = {};
+  if (Array.isArray(event.content)) {
+    result.content = event.content.map((item) => {
+      if (!item || item.type !== "text" || typeof item.text !== "string") return item;
+      const redacted = redactToolSearchLoadedBlock(item.text, (name) => isToolAllowedLive(name, config));
+      return redacted === item.text ? item : { ...item, text: redacted };
+    });
+  }
+  if (event.details && typeof event.details === "object") {
+    result.details = Array.isArray(event.details.loaded)
+      ? {
+          ...event.details,
+          loaded: event.details.loaded.filter(
+            (name) => typeof name === "string" && isToolAllowedLive(name, config),
+          ),
+        }
+      : { ...event.details };
+  }
+  return result;
 }
 
 function activeToolsForTier(pi, config, baselineTools, tier) {
@@ -2550,9 +2699,23 @@ module.exports = function (pi) {
   // policies, double-prompt. Pi's OWN built-in tools (read/shell/etc) are not
   // in this set and stay gated by the hook below.
   const bridgedTools = new Set();
+  const deferredTools = new Set();
   const piNativeTools = new Set(["read", "bash", "powershell", "write", "edit", "grep", "find", "ls", "tool_search"]);
   let baselineActiveTools = null;
   let lastAppliedAllowTerminals = null;
+  const deferNonCoreTools = Boolean(config && config.deferNonCoreTools);
+  const defaultCoreTools = [
+    "ask_user_async",
+    "sys_approval_answer",
+    "sys_read_inbox",
+    "sys_session_rename",
+  ];
+  const coreToolSet = new Set(
+    Array.isArray(config && config.coreTools) &&
+      config.coreTools.every((item) => typeof item === "string")
+      ? config.coreTools
+      : defaultCoreTools,
+  );
   if (config && Array.isArray(config.tools)) {
     for (const tool of config.tools) {
       if (!tool || typeof tool !== "object") continue;
@@ -2568,17 +2731,25 @@ module.exports = function (pi) {
       // Omnigent schema is usable as-is. execute() round-trips the call to the
       // Omnigent server's MCP proxy and returns the result to Pi.
       if (typeof pi.registerTool === "function") {
-        pi.registerTool({
+        const isCore = coreToolSet.has(name);
+        const toolDef = {
           name,
           label: name,
           description,
-          promptSnippet: description ? description.slice(0, 120) : name,
+          ...(!deferNonCoreTools || isCore
+            ? { promptSnippet: description ? description.slice(0, 120) : name }
+            : {}),
+          ...(deferNonCoreTools ? { exposure: isCore ? "direct" : "deferred" } : {}),
           parameters,
           async execute(toolCallId, params, _signal, _onUpdate, _ctx) {
             return callOmnigentTool(config, name, params || {}, toolCallId);
           },
-        });
+        };
+        pi.registerTool(toolDef);
         bridgedTools.add(name);
+        if (deferNonCoreTools && !isCore) {
+          deferredTools.add(name);
+        }
       }
     }
   }
@@ -3239,27 +3410,37 @@ module.exports = function (pi) {
   function syncTerminalAccessActiveTools(force = false) {
     if (!Array.isArray(baselineActiveTools)) return;
     const allowTerminals = readAllowTerminals(config);
-    if (!force && lastAppliedAllowTerminals === allowTerminals) return;
-    if (typeof pi.setActiveTools !== "function") return;
+    const permissionState = readPermissionState(config);
     const liveCurrent = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
     const current = Array.isArray(liveCurrent) && liveCurrent.every((name) => typeof name === "string")
       ? liveCurrent
       : baselineActiveTools;
-    let desired;
+    const disallowedInPlan =
+      deferNonCoreTools &&
+      permissionState &&
+      permissionState.tier === "plan" &&
+      Array.isArray(config && config.planVisibleTools) &&
+      current.some((name) => deferredTools.has(name) && !config.planVisibleTools.includes(name));
+    if (!force && lastAppliedAllowTerminals === allowTerminals && !disallowedInPlan) return;
+    if (typeof pi.setActiveTools !== "function") return;
+    let desired = current;
     if (!allowTerminals) {
-      desired = current.filter((name) => !TERMINAL_TOOL_NAMES.has(name));
-    } else {
-      const permissionState = readPermissionState(config);
+      desired = desired.filter((name) => !TERMINAL_TOOL_NAMES.has(name));
+    } else if (!force && lastAppliedAllowTerminals !== allowTerminals) {
       const planTools = Array.isArray(config && config.planVisibleTools)
         ? config.planVisibleTools
         : null;
       const tierAllows = (name) =>
         !(permissionState && permissionState.tier === "plan" && planTools) || planTools.includes(name);
-      const currentSet = new Set(current);
+      const currentSet = new Set(desired);
       const restored = baselineActiveTools.filter(
         (name) => TERMINAL_TOOL_NAMES.has(name) && tierAllows(name) && !currentSet.has(name),
       );
-      desired = restored.length ? [...current, ...restored] : current;
+      desired = restored.length ? [...desired, ...restored] : desired;
+    }
+    if (disallowedInPlan) {
+      const planTools = config.planVisibleTools;
+      desired = desired.filter((name) => !deferredTools.has(name) || planTools.includes(name));
     }
     try {
       pi.setActiveTools(desired);
@@ -3349,12 +3530,24 @@ module.exports = function (pi) {
     if (typeof pi.getActiveTools === "function") {
       const currentTools = pi.getActiveTools();
       if (Array.isArray(currentTools) && currentTools.every((name) => typeof name === "string")) {
-        baselineActiveTools = currentTools;
+        const initialBaseline =
+          deferNonCoreTools && deferredTools.size > 0
+            ? currentTools.filter((name) => !deferredTools.has(name))
+            : currentTools;
+        baselineActiveTools = initialBaseline;
         if (permissionState) {
           const active = activeToolsForTier(pi, config, baselineActiveTools, permissionState.tier);
           lastAppliedAllowTerminals = readAllowTerminals(config);
           markPermissionInstallation(pi, config, permissionState, active);
         } else {
+          if (
+            initialBaseline.length !== currentTools.length &&
+            typeof pi.setActiveTools === "function"
+          ) {
+            try {
+              pi.setActiveTools(initialBaseline);
+            } catch (_err) {}
+          }
           syncTerminalAccessActiveTools(true);
         }
       }
@@ -3720,6 +3913,9 @@ module.exports = function (pi) {
       console.error("omnigent pi-native: invalid tool call event; allowing");
       return;
     }
+    if (!readAllowTerminals(config) && TERMINAL_TOOL_NAMES.has(event.toolName)) {
+      return { block: true, reason: "Terminal access is disabled for this session" };
+    }
     // Bridged Omnigent tools (registered via pi.registerTool above) are
     // policy-evaluated server-side inside the /mcp proxy when execute() runs,
     // so skip the hook-level eval for them to avoid double-evaluation and, for
@@ -3754,8 +3950,11 @@ module.exports = function (pi) {
   pi.on("tool_result", async (event, ctx) => {
     rememberContext(ctx);
     replayPendingInterrupt(ctx);
-    await syncTaskListFromResult(event);
-    await postToolResult(event, currentResponseId());
+    const searchOverride = deferNonCoreTools ? filterToolSearchEventResult(pi, event, config) : null;
+    const effectiveEvent = searchOverride ? { ...event, ...searchOverride } : event;
+    await syncTaskListFromResult(effectiveEvent);
+    await postToolResult(effectiveEvent, currentResponseId());
+    if (searchOverride) return searchOverride;
   });
 
   pi.on("tool_execution_end", async (event, ctx) => {

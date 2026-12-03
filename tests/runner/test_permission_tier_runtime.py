@@ -1,6 +1,7 @@
 """Permission leases bind a reviewed call to one execution and revision."""
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -10,6 +11,11 @@ import pytest
 from omnigent.permission_tiers import Verdict
 from omnigent.permission_tiers.host import HostPermissionState, write_host_permission_state
 from omnigent.runner.permission_tiers import PermissionTierRuntime
+from omnigent.runner.session_init_protocol import (
+    RunnerSessionInitEnvelope,
+    RunnerSessionInitSnapshot,
+)
+from omnigent.server.permission_tiers import ConfirmedPermissionState
 
 
 def _runtime(
@@ -197,3 +203,154 @@ def test_ag_and_acp_are_not_regated_by_permission_runtime(tmp_path: Path) -> Non
                 {"call_id": "call-2", "name": "run_command", "arguments": {"CommandLine": "pwd"}},
             )
             assert acp_verdict.action == Verdict.ALLOW
+
+
+@pytest.mark.parametrize("deferred_exposure", [False, True])
+def test_pi_runtime_tool_search_plan_requires_session_launch_enablement(
+    tmp_path: Path, deferred_exposure: bool
+) -> None:
+    """Production path: tool_search is READ in plan iff this session's launch enabled it."""
+    from omnigent.harnesses.pi_native.bridge import write_extension_files
+
+    runtime = _runtime(tmp_path, "plan")
+    runtime._harnesses["session-a"] = "pi-native"
+    bridge = runtime.path("session-a").parent
+    write_extension_files(
+        bridge,
+        session_id="session-a",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/session-a",
+        tools=[
+            {
+                "name": "sys_read_inbox",
+                "description": "Read inbox",
+                "parameters": {"type": "object"},
+            },
+            {
+                "name": "sys_host_load",
+                "description": "Host load",
+                "parameters": {"type": "object"},
+            },
+        ],
+        deferred_exposure=deferred_exposure,
+    )
+
+    _, local_decision = runtime.inspect(
+        "session-a",
+        call_id="call-local",
+        name="tool_search",
+        arguments={"query": "host load"},
+        expected_revision=3,
+        local_execution=True,
+    )
+    assert local_decision.action == (Verdict.ALLOW if deferred_exposure else Verdict.DENY)
+
+    # Even when enabled on the session, non-local bridged calls never inherit builtin READ.
+    _, bridged_decision = runtime.inspect(
+        "session-a",
+        call_id="call-bridged",
+        name="tool_search",
+        arguments={"query": "host load"},
+        expected_revision=3,
+        local_execution=False,
+    )
+    assert bridged_decision.action == Verdict.DENY
+
+
+def test_pi_runtime_fence_start_clears_stale_tool_search_and_rejects_unbound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H3: fence_start clears stale allowance and bare booleans fail closed."""
+    from omnigent.harnesses.pi_native.bridge import (
+        PERMISSION_EXPECTED_FILE,
+        pi_builtin_tool_search_expected,
+        write_extension_files,
+    )
+
+    runtime = _runtime(tmp_path, "plan")
+    runtime._harnesses["session-a"] = "pi-native"
+    bridge = runtime.path("session-a").parent
+    write_extension_files(
+        bridge,
+        session_id="session-a",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/session-a",
+        tools=[
+            {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+            {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+        ],
+        deferred_exposure=True,
+    )
+    assert pi_builtin_tool_search_expected(bridge, session_id="session-a", harness="pi-native")
+
+    # A new launch's fence_start clears prior allow_builtin_tool_search before relaunch.
+    monkeypatch.setattr(
+        PermissionTierRuntime, "state_path", staticmethod(lambda *_: runtime.path("session-a"))
+    )
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=2,
+        server_version="test",
+        session_id="session-a",
+        agent_id="agent",
+        snapshot=RunnerSessionInitSnapshot(
+            created_at=1,
+            updated_at=1,
+            host_id="host-a",
+            workspace=str(tmp_path / "workspace"),
+            labels=ConfirmedPermissionState("plan", 4, "blocked").labels("pi-native"),
+        ),
+    )
+    runtime.fence_start(envelope, "pi-native")
+    assert pi_builtin_tool_search_expected(bridge) is False
+    _, after_fence = runtime.inspect(
+        "session-a",
+        call_id="c-after-fence",
+        name="tool_search",
+        arguments={"query": "host"},
+        expected_revision=4,
+        local_execution=True,
+    )
+    assert after_fence.action == Verdict.DENY
+
+    # Bare boolean without matching launch identity never grants plan READ.
+    (bridge / PERMISSION_EXPECTED_FILE).write_text(
+        json.dumps({"allow_builtin_tool_search": True}), encoding="utf-8"
+    )
+    _, bare_decision = runtime.inspect(
+        "session-a",
+        call_id="c-bare",
+        name="tool_search",
+        arguments={"query": "host"},
+        expected_revision=4,
+        local_execution=True,
+    )
+    assert bare_decision.action == Verdict.DENY
+
+    # Leaving managed permissions via fence_start also clears any bound allowance on disk.
+    write_extension_files(
+        bridge,
+        session_id="session-a",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/session-a",
+        tools=[
+            {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+            {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+        ],
+        deferred_exposure=True,
+    )
+    assert pi_builtin_tool_search_expected(bridge) is True
+    unmanaged = RunnerSessionInitEnvelope(
+        protocol_version=2,
+        server_version="test",
+        session_id="session-a",
+        agent_id="agent",
+        snapshot=RunnerSessionInitSnapshot(
+            created_at=2,
+            updated_at=2,
+            host_id="host-a",
+            workspace=str(tmp_path / "workspace"),
+            labels={},
+        ),
+    )
+    runtime.fence_start(unmanaged, "pi-native")
+    assert pi_builtin_tool_search_expected(bridge) is False

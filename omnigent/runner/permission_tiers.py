@@ -52,6 +52,14 @@ class PermissionTierRuntime:
 
     def _clear_session_authority(self, session_id: str) -> None:
         """Drop installed tier state when a session leaves managed permissions."""
+        bridge_path = self._paths.get(session_id)
+        harness = self._harnesses.get(session_id)
+        if bridge_path is not None and harness in ("pi", "pi-native"):
+            from omnigent.harnesses.pi_native.bridge import (
+                clear_pi_builtin_tool_search_allowance,
+            )
+
+            clear_pi_builtin_tool_search_allowance(bridge_path.parent)
         self._states.pop(session_id, None)
         self._paths.pop(session_id, None)
         self._harnesses.pop(session_id, None)
@@ -88,6 +96,13 @@ class PermissionTierRuntime:
         if not permission_tier_active(harness, envelope.snapshot.labels if envelope else {}):
             if envelope is not None:
                 self._clear_session_authority(envelope.session_id)
+                if harness in ("pi", "pi-native"):
+                    from omnigent.harnesses.pi_native.bridge import (
+                        clear_pi_builtin_tool_search_allowance,
+                    )
+
+                    path = self.state_path(envelope.session_id, harness, envelope.snapshot.labels)
+                    clear_pi_builtin_tool_search_allowance(path.parent)
             return False
         if envelope is None:
             return False
@@ -103,6 +118,12 @@ class PermissionTierRuntime:
         if confirmed.status == "switching" and envelope.session_id in self._states:
             return False
         path = self.state_path(envelope.session_id, harness, snapshot.labels)
+        if harness in ("pi", "pi-native"):
+            from omnigent.harnesses.pi_native.bridge import (
+                clear_pi_builtin_tool_search_allowance,
+            )
+
+            clear_pi_builtin_tool_search_allowance(path.parent)
         ready = HostPermissionState(
             session_id=envelope.session_id,
             host_id=host_id,
@@ -229,8 +250,20 @@ class PermissionTierRuntime:
             and not registry_tool
             and "__" not in name
             and name not in _PI_BUILTIN_TOOLS
+            and name != "tool_search"
         ):
             eval_local_execution = True
+        allow_builtin_tool_search = False
+        if name == "tool_search" and eval_local_execution:
+            from omnigent.harnesses.pi_native.bridge import pi_builtin_tool_search_expected
+
+            bridge_path = self._paths.get(session_id)
+            if bridge_path is not None:
+                allow_builtin_tool_search = pi_builtin_tool_search_expected(
+                    bridge_path.parent,
+                    session_id=session_id,
+                    harness=harness,
+                )
         return evaluate_host_tool(
             state,
             name,
@@ -239,6 +272,7 @@ class PermissionTierRuntime:
             local_execution=eval_local_execution,
             registry_tool_name=name if registry_tool else None,
             auto_approval_floor="narrow",
+            allow_builtin_tool_search=allow_builtin_tool_search,
         )
 
     def inspect(

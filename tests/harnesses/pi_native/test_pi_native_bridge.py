@@ -807,3 +807,342 @@ def test_write_agent_instructions_replaces_symlink_and_clears_stale_text(tmp_pat
     assert pi_native_bridge.write_agent_instructions(tmp_path, None) is None
     assert not path.exists()
     assert pi_native_bridge.write_agent_instructions(tmp_path, None) is None
+
+
+def test_pi_supports_deferred_exposure_version_gate() -> None:
+    """Deferred exposure activates only on Pi >= 1.0.0."""
+    from omnigent.harnesses.pi_native.main import (
+        PI_DEFERRED_EXPOSURE_MIN_VERSION,
+        pi_supports_deferred_exposure,
+    )
+
+    assert PI_DEFERRED_EXPOSURE_MIN_VERSION == (1, 0, 0)
+    assert pi_supports_deferred_exposure(None) is False
+    assert pi_supports_deferred_exposure((0, 84, 0)) is False
+    assert pi_supports_deferred_exposure((0, 99, 9)) is False
+    assert pi_supports_deferred_exposure((1, 0, 0)) is True
+    assert pi_supports_deferred_exposure((1, 7, 0)) is True
+
+
+def test_write_extension_files_deferred_exposure_and_plan_verification(tmp_path: Path) -> None:
+    """Deferred mode writes coreTools/deferNonCoreTools and verifies plan tier with tool_search."""
+    from omnigent.tools.exposure import CORE_TOOLS
+
+    bridge_dir = tmp_path / "bridge"
+    tools = [
+        {"name": "ask_user_async", "description": "Ask user", "parameters": {"type": "object"}},
+        {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Host metrics", "parameters": {"type": "object"}},
+        {"name": "sys_os_write", "description": "Write file", "parameters": {"type": "object"}},
+    ]
+
+    ext, cfg = pi_native_bridge.write_extension_files(
+        bridge_dir,
+        session_id="conv_defer",
+        server_url="http://omnigent.test/",
+        conversation_url="http://omnigent.test/c/conv_defer",
+        auth_headers={"Authorization": "Bearer t"},
+        tools=tools,
+        deferred_exposure=True,
+    )
+    payload = json.loads(cfg.read_text(encoding="utf-8"))
+    assert payload["deferNonCoreTools"] is True
+    assert payload["coreTools"] == sorted(CORE_TOOLS)
+    assert payload["planVisibleTools"] == [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "manage_todo_list",
+        "tool_search",
+        "ask_user_async",
+        "sys_read_inbox",
+        "sys_host_load",
+    ]
+
+    # Exact-set plan tier verification succeeds when active_tools includes tool_search.
+    import hashlib
+
+    install_id = payload["permissionInstallationId"]
+    write_host_permission_state(
+        bridge_dir / "permission_state.json",
+        HostPermissionState("conv_defer", "host", "/opt/work/project", "plan", 1, "ready"),
+    )
+    (bridge_dir / "permission_installation.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "installation_id": install_id,
+                "session_id": "conv_defer",
+                "harness": "pi-native",
+                "extension_sha256": hashlib.sha256(ext.read_bytes()).hexdigest(),
+                "tier": "plan",
+                "revision": 1,
+                "tools_verified": True,
+                "active_tools": [
+                    "read",
+                    "grep",
+                    "find",
+                    "ls",
+                    "manage_todo_list",
+                    "tool_search",
+                    "ask_user_async",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is True
+    assert pi_native_bridge.verify_pi_permission_installation(bridge_dir, "plan") is True
+    assert pi_native_bridge._pi_permission_ack_matches(
+        {
+            "id": "chg-1",
+            "ok": True,
+            "session_id": "conv_defer",
+            "target_tier": "plan",
+            "expected_revision": 1,
+            "revision": 2,
+            "installation_id": install_id,
+            "active_tools": ["read", "tool_search", "ask_user_async"],
+        },
+        change_id="chg-1",
+        session_id="conv_defer",
+        target_tier="plan",
+        revision=1,
+        result_revision=2,
+        installation_id=install_id,
+        allow_builtin_tool_search=True,
+    )
+    assert not pi_native_bridge._pi_permission_ack_matches(
+        {
+            "id": "chg-1",
+            "ok": True,
+            "session_id": "conv_defer",
+            "target_tier": "plan",
+            "expected_revision": 1,
+            "revision": 2,
+            "installation_id": install_id,
+            "active_tools": ["read", "tool_search", "ask_user_async"],
+        },
+        change_id="chg-1",
+        session_id="conv_defer",
+        target_tier="plan",
+        revision=1,
+        result_revision=2,
+        installation_id=install_id,
+        allow_builtin_tool_search=False,
+    )
+
+
+def test_write_extension_files_old_pi_and_core_only_omit_deferral_fields(tmp_path: Path) -> None:
+    """When deferred_exposure=False or only core tools exist, config omits deferral keys."""
+    mixed_tools = [
+        {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Host metrics", "parameters": {"type": "object"}},
+    ]
+    _, old_cfg = pi_native_bridge.write_extension_files(
+        tmp_path / "old",
+        session_id="conv_old",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/conv_old",
+        tools=mixed_tools,
+        deferred_exposure=False,
+    )
+    old_payload = json.loads(old_cfg.read_text(encoding="utf-8"))
+    assert "deferNonCoreTools" not in old_payload
+    assert "coreTools" not in old_payload
+    assert "tool_search" not in old_payload["planVisibleTools"]
+
+    core_only = [
+        {"name": "sys_read_inbox", "description": "Read inbox", "parameters": {"type": "object"}},
+    ]
+    _, core_cfg = pi_native_bridge.write_extension_files(
+        tmp_path / "core",
+        session_id="conv_core",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/conv_core",
+        tools=core_only,
+        deferred_exposure=True,
+    )
+    core_payload = json.loads(core_cfg.read_text(encoding="utf-8"))
+    assert "deferNonCoreTools" not in core_payload
+    assert "tool_search" not in core_payload["planVisibleTools"]
+    assert pi_native_bridge.pi_builtin_tool_search_expected(tmp_path / "old") is False
+    assert pi_native_bridge.pi_builtin_tool_search_expected(tmp_path / "core") is False
+
+
+def test_plan_pi_tool_search_launch_handles_exclusions_values_and_ext_dedup() -> None:
+    """Flag/value parsing disables deferral when search is off and dedups builtin."""
+    plan_fn = pi_native_bridge.plan_pi_tool_search_launch
+
+    # Explicitly excluding tool_search drops deferral and leaves argv untouched.
+    for argv in (
+        ["--tools", "+read,-tool_search"],
+        ["--no-tools"],
+        ["-nt"],
+        ["--exclude-tools", "tool_search"],
+        ["-xt", "bash,tool_search"],
+    ):
+        plan = plan_fn(argv, deferred_capable=True)
+        assert plan.defer_non_core is False
+        assert plan.add_tool_search_flag is False
+        assert plan.add_builtin_extension is False
+        assert plan.user_args == tuple(argv)
+
+    # Values after flags or after `--` are not misinterpreted as -ne / -e / --tools.
+    value_plan = plan_fn(
+        [
+            "--system-prompt",
+            "-ne --tools -tool_search",
+            "--",
+            "--no-tools",
+            "-e",
+            "builtin:tool-search",
+        ],
+        deferred_capable=True,
+    )
+    assert value_plan.defer_non_core is True
+    assert value_plan.add_tool_search_flag is True
+    assert value_plan.add_builtin_extension is True
+    assert value_plan.user_args == (
+        "--system-prompt",
+        "-ne --tools -tool_search",
+        "--",
+        "--no-tools",
+        "-e",
+        "builtin:tool-search",
+    )
+
+    # Even without --no-extensions, deferring always passes builtin:tool-search explicitly.
+    default_plan = plan_fn([], deferred_capable=True)
+    assert default_plan.defer_non_core is True
+    assert default_plan.add_tool_search_flag is True
+    assert default_plan.add_builtin_extension is True
+
+    # Duplicate/trailing `-e builtin:tool-search` + `-ne` moves once before guard ext.
+    dedup_plan = plan_fn(
+        ["-ne", "-e", "builtin:tool-search", "--extension", "builtin:tool-search"],
+        deferred_capable=True,
+    )
+    assert dedup_plan.defer_non_core is True
+    assert dedup_plan.add_builtin_extension is True
+    assert dedup_plan.user_args == ("-ne",)
+
+    # Old Pi (`deferred_capable=False`) adds no automatic builtin entry.
+    old_plan = plan_fn(["--no-extensions"], deferred_capable=False)
+    assert old_plan.defer_non_core is False
+    assert old_plan.add_builtin_extension is False
+    assert old_plan.user_args == ("--no-extensions",)
+
+
+def test_plan_pi_tool_search_launch_inline_and_repeated_flags_fallback_eager() -> None:
+    """H2/M1: inline `=` forms and repeated `--tools` fall back to eager."""
+    plan_fn = pi_native_bridge.plan_pi_tool_search_launch
+
+    for argv in (
+        ["--tools=read"],
+        ["-t=+read"],
+        ["--exclude-tools=bash"],
+        ["-xt=read"],
+        ["--extension=builtin:tool-search"],
+        ["-e=custom.js"],
+        ["--no-tools=1"],
+        ["--no-extensions=1"],
+        ["--tools", "read", "--tools", "grep"],
+        ["-t", "read", "--tools", "grep"],
+        ["--no-tools", "--no-tools"],
+        ["--tools"],
+    ):
+        plan = plan_fn(argv, deferred_capable=True)
+        assert plan.defer_non_core is False, argv
+        assert plan.add_tool_search_flag is False, argv
+        assert plan.add_builtin_extension is False, argv
+        assert plan.user_args == tuple(argv), argv
+
+    # With base --no-tools (PiExecutor), a second --tools in user/bundle args is repeated -> eager.
+    repeated_with_base = plan_fn(
+        ["--tools", "read"], deferred_capable=True, has_base_no_tools=True
+    )
+    assert repeated_with_base.defer_non_core is False
+    assert repeated_with_base.add_tool_search_flag is False
+    assert repeated_with_base.add_builtin_extension is False
+    assert repeated_with_base.user_args == ("--tools", "read")
+
+    # Inline text after `--` is positional, not a flag.
+    after_sep = plan_fn(["--", "--tools=read"], deferred_capable=True)
+    assert after_sep.defer_non_core is True
+    assert after_sep.add_builtin_extension is True
+
+
+def test_pi_builtin_tool_search_expected_identity_binding_and_clear(tmp_path: Path) -> None:
+    """H3: allowance requires matching launch identity and is cleared at launch start."""
+    bridge_dir = tmp_path / "bridge"
+    tools = [
+        {"name": "sys_read_inbox", "description": "Read", "parameters": {"type": "object"}},
+        {"name": "sys_host_load", "description": "Load", "parameters": {"type": "object"}},
+    ]
+    _, cfg_path = pi_native_bridge.write_extension_files(
+        bridge_dir,
+        session_id="conv_bind",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/conv_bind",
+        tools=tools,
+        deferred_exposure=True,
+    )
+    expected_path = bridge_dir / pi_native_bridge.PERMISSION_EXPECTED_FILE
+    expected = json.loads(expected_path.read_text(encoding="utf-8"))
+    install_id = expected["installation_id"]
+    assert expected["tool_search_installation_id"] == install_id
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            bridge_dir, session_id="conv_bind", harness="pi-native", installation_id=install_id
+        )
+        is True
+    )
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            bridge_dir, session_id="conv_other", harness="pi-native"
+        )
+        is False
+    )
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            bridge_dir, session_id="conv_bind", harness="pi"
+        )
+        is False
+    )
+    assert (
+        pi_native_bridge.pi_builtin_tool_search_expected(
+            bridge_dir, session_id="conv_bind", harness="pi-native", installation_id="wrong-id"
+        )
+        is False
+    )
+
+    # Config mismatch invalidates binding.
+    orig_cfg = cfg_path.read_text(encoding="utf-8")
+    cfg_data = json.loads(orig_cfg)
+    cfg_data["permissionInstallationId"] = "stale-id"
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+    cfg_path.write_text(orig_cfg, encoding="utf-8")
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is True
+
+    # Missing or mismatched tool_search_installation_id fails closed.
+    bad_ts = dict(expected, tool_search_installation_id="other-launch")
+    expected_path.write_text(json.dumps(bad_ts), encoding="utf-8")
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+
+    # Clear helper removes allowance while preserving base installation_id.
+    expected_path.write_text(json.dumps(expected), encoding="utf-8")
+    pi_native_bridge.clear_pi_builtin_tool_search_allowance(bridge_dir)
+    cleared = json.loads(expected_path.read_text(encoding="utf-8"))
+    assert cleared["installation_id"] == install_id
+    assert cleared["allow_builtin_tool_search"] is False
+    assert "tool_search_installation_id" not in cleared
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+
+    # Bare boolean without launch identity fails closed (and clear removes malformed file).
+    expected_path.write_text(json.dumps({"allow_builtin_tool_search": True}), encoding="utf-8")
+    assert pi_native_bridge.pi_builtin_tool_search_expected(bridge_dir) is False
+    pi_native_bridge.clear_pi_builtin_tool_search_allowance(bridge_dir)
+    assert not expected_path.exists()

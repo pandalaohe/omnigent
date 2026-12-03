@@ -50,7 +50,9 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
+import weakref
 from asyncio import Queue, Task
 from builtins import ExceptionGroup
 from collections import Counter
@@ -72,7 +74,10 @@ from omnigent.harnesses.pi_cli import pi_cli_argv, pi_cli_launch
 from omnigent.harnesses.pi_native.bridge import (
     bridge_dir_for_session_id,
     clear_inbox,
+    clear_pi_builtin_tool_search_allowance,
     permission_tool_registry_source,
+    pi_has_deferred_tools,
+    plan_pi_tool_search_launch,
     prepare_bridge_dir,
     prepare_permission_installation,
 )
@@ -81,6 +86,9 @@ from omnigent.harnesses.pi_native.credentials import (
     _is_databricks_ai_gateway_url,
     _split_pi_native_model_selection,
     global_pi_agent_dir,
+)
+from omnigent.harnesses.pi_native.main import (
+    pi_supports_tool_search as _DEFAULT_PI_SUPPORTS_TOOL_SEARCH,
 )
 from omnigent.inner.agent_env import clean_agent_env
 from omnigent.inner.native_attachments import parse_data_uri
@@ -126,6 +134,7 @@ from omnigent.startup_protocol import (
     unknown_context_evidence_v2,
 )
 from omnigent.telemetry.surface import harness_client_surface
+from omnigent.tools.exposure import CORE_TOOLS
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.json_types import JsonValue
 from omnigent.util.reasoning_effort import (
@@ -165,6 +174,11 @@ from .sandbox import harness_sandbox_preparation, validate_harness_sandbox
 
 logger = logging.getLogger(__name__)
 _DEFAULT_PI_CLI_ARGV = pi_cli_argv
+_TOOL_SEARCH_SUPPORT_CACHE_LOCK = threading.Lock()
+_TOOL_SEARCH_SUPPORT_CACHE: dict[
+    tuple[str, int, tuple[int, ...] | None, str | None, bool],
+    tuple[weakref.ref[object], weakref.ref[object], bool],
+] = {}
 
 _GATEWAY_AUTH_REFRESH_MS = 900_000
 # Leave time for the bridge round trip within Pi's 10-second command deadline.
@@ -974,14 +988,54 @@ function writePermissionInstallation(pi, confirmedState, confirmedTools) {
   } catch (_err) { return false; }
 }
 function permissionExtensionOrderProven() {
+  if (process.env.OMNIGENT_PI_PERMISSION_INLINE) {
+    try {
+      return fs.realpathSync(process.env.OMNIGENT_PI_PERMISSION_INLINE) ===
+        fs.realpathSync(__filename);
+    } catch (_err) { return false; }
+  }
+  const valueFlags = new Set([
+    "--mode", "--provider", "--model", "--api-key", "--system-prompt",
+    "--append-system-prompt", "--name", "-n", "--session", "--session-id",
+    "--fork", "--session-dir", "--agent-dir", "--models", "--tools", "-t",
+    "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e",
+    "--skill", "--prompt-template", "--theme", "--use-theme", "--tui-mode",
+  ]);
+  const optionalValueFlags = new Set(["--print", "-p", "--list-models"]);
+  const booleanFlags = new Set([
+    "--help", "-h", "--version", "-v", "--continue", "-c", "--resume", "-r",
+    "--no-session", "--no-tools", "-nt", "--no-builtin-tools", "-nbt",
+    "--no-extensions", "-ne", "--no-mcp", "--no-skills", "-ns",
+    "--no-prompt-templates", "-np", "--no-themes", "--no-context-files", "-nc",
+    "--verbose", "--approve", "-a", "--no-approve", "-na", "--offline",
+  ]);
   const argv = process.argv;
-  if (!argv.includes("--no-extensions") && !argv.includes("-ne")) return false;
+  let hasNoExtensions = false;
   let lastExtension = null;
-  for (let index = 0; index < argv.length - 1; index += 1) {
-    if (argv[index] === "--extension" || argv[index] === "-e") {
-      lastExtension = argv[index + 1];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--") break;
+    if (arg.startsWith("--extension=") || arg.startsWith("-e=")) return false;
+    if (valueFlags.has(arg)) {
+      if (index + 1 >= argv.length) break;
+      if (arg === "--extension" || arg === "-e") lastExtension = argv[index + 1];
+      index += 1;
+      continue;
+    }
+    if (arg === "--no-extensions" || arg === "-ne") {
+      hasNoExtensions = true;
+      continue;
+    }
+    if (optionalValueFlags.has(arg) || (
+      arg.startsWith("--") && !arg.includes("=") && !booleanFlags.has(arg)
+    )) {
+      const next = argv[index + 1];
+      if (next !== undefined && !next.startsWith("-") && !next.startsWith("@")) {
+        index += 1;
+      }
     }
   }
+  if (!hasNoExtensions) return false;
   try {
     return !!lastExtension && fs.realpathSync(path.resolve(lastExtension)) ===
       fs.realpathSync(__filename);
@@ -1292,6 +1346,7 @@ def _generate_extension_js(
     session_id: str | None = None,
     usage_session_id: str | None = None,
     usage_token: str | None = None,
+    deferred_exposure: bool = False,
 ) -> str:
     """Generate a JavaScript Pi extension that registers Omnigent tools.
 
@@ -1304,6 +1359,14 @@ def _generate_extension_js(
         (:attr:`_ToolServer.token`), embedded in the extension and sent
         on every request so the server can authenticate this Pi process.
     """
+    defer_non_core = bool(
+        deferred_exposure
+        and pi_has_deferred_tools(
+            s["name"]
+            for s in tool_schemas
+            if isinstance(s, dict) and isinstance(s.get("name"), str)
+        )
+    )
     # Build tool descriptors for the JS code. ``ToolSpec`` is the
     # same JSON-shaped ``dict[str, Any]`` we consume.
     descriptors: list[ToolSpec] = []
@@ -1317,27 +1380,45 @@ def _generate_extension_js(
         # Description is optional; Pi's JS bridge expects ``str`` on
         # both ``description`` and ``promptSnippet``.
         desc: str = raw_desc if isinstance(raw_desc, str) else ""
-        descriptors.append(
-            {
-                "name": raw_name,
-                "description": desc,
-                "promptSnippet": desc[:120],
-                "parameters": _sanitize_schema(
-                    s.get("parameters", {"type": "object", "properties": {}})
-                ),
-            }
-        )
+        parameters = _sanitize_schema(s.get("parameters", {"type": "object", "properties": {}}))
+        if not defer_non_core:
+            descriptors.append(
+                {
+                    "name": raw_name,
+                    "description": desc,
+                    "promptSnippet": desc[:120],
+                    "parameters": parameters,
+                }
+            )
+            continue
+        descriptor: ToolSpec = {
+            "name": raw_name,
+            "description": desc,
+            "parameters": parameters,
+        }
+        if raw_name in CORE_TOOLS:
+            descriptor["promptSnippet"] = desc[:120]
+            descriptor["exposure"] = "direct"
+        else:
+            descriptor["exposure"] = "deferred"
+        descriptors.append(descriptor)
     tools_json = json.dumps(descriptors, indent=2)
     # json.dumps so the secret is correctly JS-string-escaped.
     token_json = json.dumps(token)
+    plan_candidates = [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        *(["tool_search"] if defer_non_core else ()),
+        *(tool["name"] for tool in descriptors),
+    ]
     permission_setup = (
         _rpc_permission_extension_setup(
             permission_bridge_dir,
             session_id,
             list(
-                plan_visible_tool_names(
-                    ["read", "grep", "find", "ls", *(tool["name"] for tool in descriptors)]
-                )
+                plan_visible_tool_names(plan_candidates, allow_builtin_tool_search=defer_non_core)
             ),
         )
         if permission_bridge_dir is not None and session_id is not None
@@ -1358,6 +1439,127 @@ def _generate_extension_js(
         else ""
     )
     usage_hook = "installUsageHooks(pi);" if usage_setup else ""
+    defer_prelude = (
+        ""
+        if not defer_non_core
+        else """
+const DEFERRED_TOOLS = new Set(
+  TOOLS.filter((tool) => !PI_NATIVE_TOOLS.has(tool.name) && tool.exposure === "deferred")
+    .map((tool) => tool.name),
+);
+function redactToolSearchLoadedBlock(text, isAllowed) {
+  if (typeof text !== "string" || !text) return text;
+  const eol = text.includes("\\r\\n") ? "\\r\\n" : "\\n";
+  const lines = text.split(/\\r?\\n/);
+  let removed = 0;
+  let kept = 0;
+  let hasBullet = false;
+  for (const line of lines) {
+    if (!line.startsWith("- ")) continue;
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const name = line.slice(2, colon).trim();
+    if (!name) continue;
+    hasBullet = true;
+    if (isAllowed(name)) kept += 1;
+    else removed += 1;
+  }
+  if (!hasBullet || removed === 0) return text;
+  const out = [];
+  for (const line of lines) {
+    if (line.startsWith("- ")) {
+      const colon = line.indexOf(":");
+      if (colon !== -1) {
+        const name = line.slice(2, colon).trim();
+        if (name && !isAllowed(name)) continue;
+      }
+    }
+    const headerMatch = line.match(/^Loaded (\\d+) tool(?:s)?((?:\\.| |:|$).*)$/);
+    if (headerMatch) {
+      if (kept === 0) continue;
+      out.push(`Loaded ${kept} tool${kept === 1 ? "" : "s"}${headerMatch[2]}`);
+      continue;
+    }
+    out.push(line);
+  }
+  if (kept === 0 && out.every((line) => line.trim() === "")) {
+    return "No matching tools found.";
+  }
+  return out.join(eol);
+}
+function installDeferredToolFilter(pi) {
+  if (typeof pi.on !== "function") return;
+  if (DEFERRED_TOOLS.size > 0) {
+    pi.on("session_start", () => {
+      const active = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
+      if (!Array.isArray(active) || typeof pi.setActiveTools !== "function") return;
+      const filtered = active.filter((name) => !DEFERRED_TOOLS.has(name));
+      if (filtered.length !== active.length) pi.setActiveTools(filtered);
+    });
+  }
+  pi.on("tool_result", (event) => {
+    if (!event || event.toolName !== "tool_search") return;
+    const state = typeof permissionState === "function" ? permissionState() : null;
+    if (!state || state.tier !== "plan" || typeof PLAN_VISIBLE_TOOLS === "undefined") return;
+    const isPlanAllowed = (name) => PLAN_VISIBLE_TOOLS.has(name);
+    if (typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
+      const liveActive = pi.getActiveTools();
+      if (Array.isArray(liveActive)) {
+        const filteredActive = liveActive.filter(isPlanAllowed);
+        if (filteredActive.length !== liveActive.length) pi.setActiveTools(filteredActive);
+      }
+    }
+    const rawLoaded = event.details && Array.isArray(event.details.loaded)
+      ? event.details.loaded.filter((name) => typeof name === "string")
+      : null;
+    const hasDisallowedDetails = !!rawLoaded && rawLoaded.some((name) => !isPlanAllowed(name));
+    let hasDisallowedContent = false;
+    if (Array.isArray(event.content)) {
+      for (const item of event.content) {
+        if (!item || item.type !== "text" || typeof item.text !== "string") continue;
+        for (const line of item.text.split(/\\r?\\n/)) {
+          if (!line.startsWith("- ")) continue;
+          const colon = line.indexOf(":");
+          if (colon === -1) continue;
+          const name = line.slice(2, colon).trim();
+          if (name && !isPlanAllowed(name)) {
+            hasDisallowedContent = true;
+            break;
+          }
+        }
+        if (hasDisallowedContent) break;
+      }
+    }
+    if (!hasDisallowedDetails && !hasDisallowedContent) return;
+    const result = {};
+    if (Array.isArray(event.content)) {
+      result.content = event.content.map((item) => {
+        if (!item || item.type !== "text" || typeof item.text !== "string") return item;
+        const redacted = redactToolSearchLoadedBlock(item.text, isPlanAllowed);
+        return redacted === item.text ? item : { ...item, text: redacted };
+      });
+    }
+    if (event.details && typeof event.details === "object") {
+      result.details = Array.isArray(event.details.loaded)
+        ? {
+            ...event.details,
+            loaded: event.details.loaded.filter(
+              (name) => typeof name === "string" && isPlanAllowed(name),
+            ),
+          }
+        : { ...event.details };
+    }
+    return result;
+  });
+}"""
+    )
+    defer_hook = "installDeferredToolFilter(pi);\n  " if defer_non_core else ""
+    register_exposure_and_snippet = (
+        """      exposure: tool.exposure || "deferred",
+      ...(tool.promptSnippet ? { promptSnippet: tool.promptSnippet } : {}),"""
+        if defer_non_core
+        else "      promptSnippet: tool.promptSnippet || tool.description,"
+    )
 
     return f"""\
 // Auto-generated Omnigent tool bridge extension for Pi.
@@ -1372,7 +1574,7 @@ const PI_NATIVE_TOOLS = new Set([
 const PORT = {port};
 const TOKEN = {token_json};
 {permission_setup}
-{usage_setup}
+{usage_setup}{defer_prelude}
 
 /** Send a tool call request over TCP and return the result. */
 function callTool(toolName, args, callId) {{
@@ -1493,7 +1695,7 @@ function evalNativePolicy(toolName, args, callId) {{
 }}
 
 module.exports = function(pi) {{
-  {permission_hook}
+  {defer_hook}{permission_hook}
   {usage_hook}
   // Gate native (non-bridged) tool calls through Omnigent policy. Pi's
   // native tools (e.g. ``read``, enabled for skill loading) run in-process
@@ -1525,7 +1727,7 @@ module.exports = function(pi) {{
       name: tool.name,
       label: tool.name,
       description: tool.description,
-      promptSnippet: tool.promptSnippet || tool.description,
+{register_exposure_and_snippet}
       parameters: tool.parameters || {{ type: "object", properties: {{}} }},
       async execute(toolCallId, _params, _signal, _onUpdate, _ctx) {{
         return callTool(tool.name, _params, toolCallId);
@@ -2809,6 +3011,7 @@ class SandboxedPiCli:
     launch_path: str
     sandboxed: bool
     launcher_args: tuple[str, ...] = ()
+    scratch_dir: pathlib.Path | None = None
 
 
 def _try_sandbox_pi(
@@ -2876,7 +3079,10 @@ def _try_sandbox_pi(
         command = pi_cli_argv(str(executable))
         launcher = create_exec_launcher(command[0], sandbox, cwd=str(resolved_cwd))
         return SandboxedPiCli(
-            launch_path=launcher, sandboxed=True, launcher_args=tuple(command[1:])
+            launch_path=launcher,
+            sandboxed=True,
+            launcher_args=tuple(command[1:]),
+            scratch_dir=home_pi.resolve(strict=False),
         )
 
 
@@ -3412,6 +3618,7 @@ class PiExecutor(Executor):
         self._pi_launch_path = sandboxed.launch_path
         self._pi_launcher_args = sandboxed.launcher_args
         self._sandboxed = sandboxed.sandboxed
+        self._sandbox_scratch_dir = sandboxed.scratch_dir
         # ``--no-tools`` in pi 0.68.x disables BOTH built-ins AND extension
         # tools by default; we re-enable just the bridged tool names per
         # turn via ``--tools <comma-list>`` in :meth:`_build_env_and_dir`.
@@ -3422,12 +3629,24 @@ class PiExecutor(Executor):
         from omnigent.harnesses.pi_native.main import (
             PI_AGENT_SETTLED_MIN_VERSION,
             PI_APPROVE_MIN_VERSION,
+            pi_supports_deferred_exposure,
             pi_version,
         )
 
-        self._pi_version = pi_version(
-            self._pi_launch_path, *self._pi_launcher_args, env=self._env, cwd=self._cwd
-        )
+        if self._sandbox_scratch_dir is not None:
+            self._pi_version = pi_version(
+                self._pi_launch_path,
+                *self._pi_launcher_args,
+                env=self._env,
+                cwd=self._cwd,
+                scratch_dir=self._sandbox_scratch_dir,
+            )
+        else:
+            self._pi_version = pi_version(
+                self._pi_launch_path, *self._pi_launcher_args, env=self._env, cwd=self._cwd
+            )
+        self._supports_deferred_exposure = pi_supports_deferred_exposure(self._pi_version)
+        self._builtin_tool_search_available: bool | None = None
         # Pi >= 0.80.4 reports ``agent_settled`` once a prompt's run is fully
         # finished; older builds only emit ``agent_end`` per run.
         self._settled_turn_boundary = (
@@ -4200,6 +4419,75 @@ class PiExecutor(Executor):
             and acknowledgement.get("finished") is True
         )
 
+    def _tool_search_cache_key(
+        self,
+    ) -> tuple[str, int, tuple[int, ...] | None, str | None, bool] | None:
+        try:
+            resolved = str(pathlib.Path(self._pi_path).resolve(strict=True))
+            stat_result = os.stat(resolved)
+        except OSError:
+            return None
+        ver_parts = tuple(self._pi_version) if self._pi_version is not None else None
+        prerelease = getattr(self._pi_version, "prerelease", None)
+        return (
+            resolved,
+            stat_result.st_mtime_ns,
+            ver_parts,
+            prerelease if isinstance(prerelease, str) else None,
+            bool(self._sandboxed),
+        )
+
+    def _probe_tool_search_cached(self, *, timeout_s: float = 10.0) -> bool:
+        from omnigent.harnesses.pi_native import main as pi_native_main
+
+        probe_fn = pi_native_main.pi_supports_tool_search
+        raw_probe_fn = pi_native_main._probe_tool_search_result
+        cache_key = self._tool_search_cache_key()
+        if cache_key is not None:
+            with _TOOL_SEARCH_SUPPORT_CACHE_LOCK:
+                cached = _TOOL_SEARCH_SUPPORT_CACHE.get(cache_key)
+                if cached is not None:
+                    cached_probe_ref, cached_raw_ref, cached_value = cached
+                    if cached_probe_ref() is probe_fn and (
+                        probe_fn is not _DEFAULT_PI_SUPPORTS_TOOL_SEARCH
+                        or cached_raw_ref() is raw_probe_fn
+                    ):
+                        return cached_value
+
+        if probe_fn is _DEFAULT_PI_SUPPORTS_TOOL_SEARCH:
+            available, cacheable = raw_probe_fn(
+                self._pi_launch_path,
+                *self._pi_launcher_args,
+                env=self._env,
+                cwd=self._cwd,
+                scratch_dir=self._sandbox_scratch_dir,
+                timeout=timeout_s,
+            )
+        else:
+            available = bool(
+                probe_fn(
+                    self._pi_launch_path,
+                    *self._pi_launcher_args,
+                    env=self._env,
+                    cwd=self._cwd,
+                    scratch_dir=self._sandbox_scratch_dir,
+                    timeout=timeout_s,
+                )
+            )
+            cacheable = True
+
+        if cache_key is not None and cacheable:
+            try:
+                probe_ref = cast("weakref.ref[object]", weakref.ref(probe_fn))
+                raw_ref = cast("weakref.ref[object]", weakref.ref(raw_probe_fn))
+            except TypeError:
+                probe_ref = None
+                raw_ref = None
+            if probe_ref is not None and raw_ref is not None:
+                with _TOOL_SEARCH_SUPPORT_CACHE_LOCK:
+                    _TOOL_SEARCH_SUPPORT_CACHE[cache_key] = (probe_ref, raw_ref, available)
+        return available
+
     def _build_env_and_dir(
         self,
         tools: list[ToolSpec],
@@ -4310,6 +4598,29 @@ class PiExecutor(Executor):
             )
             if permission_bridge_dir is not None:
                 clear_inbox(permission_bridge_dir)
+                clear_pi_builtin_tool_search_allowance(permission_bridge_dir)
+            tool_names = [
+                name for name in (s.get("name") for s in tools) if isinstance(name, str) and name
+            ]
+            has_deferred_tools = pi_has_deferred_tools(tool_names)
+            preliminary_plan = plan_pi_tool_search_launch(
+                extra_args,
+                deferred_capable=self._supports_deferred_exposure and has_deferred_tools,
+                has_base_no_tools=True,
+            )
+            if preliminary_plan.defer_non_core:
+                if self._builtin_tool_search_available is None:
+                    self._builtin_tool_search_available = self._probe_tool_search_cached()
+                deferred_capable = bool(self._builtin_tool_search_available)
+            else:
+                deferred_capable = False
+            search_plan = plan_pi_tool_search_launch(
+                extra_args,
+                deferred_capable=deferred_capable,
+                has_base_no_tools=True,
+            )
+            deferred_exposure = search_plan.defer_non_core
+            extra_args = list(search_plan.user_args)
             with open(ext_path, "w") as f:
                 f.write(
                     _generate_extension_js(
@@ -4320,6 +4631,7 @@ class PiExecutor(Executor):
                         session_id=permission_session_id,
                         usage_session_id=usage_session_id,
                         usage_token=usage_token,
+                        deferred_exposure=deferred_exposure,
                     )
                 )
             if permission_bridge_dir is not None and permission_session_id is not None:
@@ -4328,7 +4640,10 @@ class PiExecutor(Executor):
                     session_id=permission_session_id,
                     harness="pi",
                     extension=pathlib.Path(ext_path),
+                    allow_builtin_tool_search=deferred_exposure,
                 )
+            if search_plan.add_builtin_extension:
+                extra_args.extend(["--extension", "builtin:tool-search"])
             extra_args.extend(["--extension", ext_path])
             # Allowlist the bridged tool names. ``--no-tools`` (set in
             # __init__) disables every tool by default in pi 0.68+;
@@ -4336,9 +4651,6 @@ class PiExecutor(Executor):
             # the bridge extension's tools register but pi never
             # exposes them to the LLM — symptom: model replies "I
             # don't have a calculate tool available."
-            tool_names = [
-                name for name in (s.get("name") for s in tools) if isinstance(name, str) and name
-            ]
             # Pi's ``formatSkillsForPrompt`` (system-prompt.js:33,112)
             # gates skill-index injection on ``selectedTools`` including
             # ``"read"``. Pi's native ``read`` is a local filesystem read
@@ -4352,6 +4664,8 @@ class PiExecutor(Executor):
             # :meth:`PiExecutor._gate_native_tool`.
             if self._skills_filter != "none":
                 tool_names.append("read")
+            if deferred_exposure and "tool_search" not in tool_names:
+                tool_names.append("tool_search")
             if tool_names:
                 extra_args.extend(["--tools", ",".join(tool_names)])
 
@@ -4864,6 +5178,29 @@ class PiExecutor(Executor):
             if self._usage_reporting and tool_server is not None
             else None
         )
+        if self._permission_controlled and session_key and session_key != "__default__":
+            clear_pi_builtin_tool_search_allowance(bridge_dir_for_session_id(session_key))
+        deadline = asyncio.get_running_loop().time() + COLD_START_TIMEOUT_S
+        has_deferred_tools = pi_has_deferred_tools(effective_tool_names)
+        preliminary_plan = plan_pi_tool_search_launch(
+            list(self._extra_args),
+            deferred_capable=self._supports_deferred_exposure and has_deferred_tools,
+            has_base_no_tools=True,
+        )
+        if preliminary_plan.defer_non_core and self._builtin_tool_search_available is None:
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            try:
+                async with asyncio.timeout_at(deadline):
+                    self._builtin_tool_search_available = bool(
+                        await run_sync_on_thread(
+                            self._probe_tool_search_cached,
+                            timeout_s=min(10.0, remaining),
+                        )
+                    )
+            except TimeoutError:
+                if tool_server is not None and usage_token is not None:
+                    tool_server.revoke_pi_usage_token(session_key, expected_token=usage_token)
+                raise
         try:
             subprocess_config = self._build_env_and_dir(
                 tools,
@@ -4917,7 +5254,6 @@ class PiExecutor(Executor):
                 )
 
         log_bootstrap("starting")
-        deadline = asyncio.get_running_loop().time() + COLD_START_TIMEOUT_S
         try:
             async with asyncio.timeout_at(deadline):
                 await rpc.start(
