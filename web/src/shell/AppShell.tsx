@@ -1456,6 +1456,7 @@ function AppShellImpl() {
   const legacyFitWidensWindowRef = useRef(legacyFitWidensWindow);
   legacyFitWidensWindowRef.current = legacyFitWidensWindow;
   const legacyFitListenersRef = useRef(new Set<(targetInnerWidthPx: number | null) => void>());
+  const legacyFitBaseWidthRef = useRef<number | null>(null);
   const legacyFitSettleRef = useRef<{
     timer: number | null;
     onResize: (() => void) | null;
@@ -1472,19 +1473,31 @@ function AppShellImpl() {
     }
   }, []);
   const emitLegacyFitTarget = useCallback(
-    (targetWidth: number | null) => {
+    (targetWidth: number | null, growthStartWidth: number | null = null) => {
       clearLegacyFitSettle();
       for (const listener of legacyFitListenersRef.current) {
         listener(targetWidth);
       }
-      if (targetWidth === null || typeof window === "undefined") return;
+      if (targetWidth === null || typeof window === "undefined") {
+        legacyFitBaseWidthRef.current = null;
+        return;
+      }
       const expire = () => {
         clearLegacyFitSettle();
+        if (
+          legacyFitBaseWidthRef.current !== null &&
+          targetWidth <= legacyFitBaseWidthRef.current
+        ) {
+          legacyFitBaseWidthRef.current = null;
+        }
         for (const listener of legacyFitListenersRef.current) {
           listener(null);
         }
       };
       const armTimer = () => {
+        if (growthStartWidth !== null && window.innerWidth > growthStartWidth) {
+          legacyFitBaseWidthRef.current ??= growthStartWidth;
+        }
         if (legacyFitSettleRef.current.timer !== null) {
           window.clearTimeout(legacyFitSettleRef.current.timer);
         }
@@ -3788,7 +3801,12 @@ function AppShellImpl() {
       lastWindowFitSentRef.current = { kind: "fit", need };
       if (legacyFitWidensWindowRef.current) {
         const currentInnerWidth = typeof window === "undefined" ? need : window.innerWidth;
-        if (prevSent?.kind === "fit" || need > currentInnerWidth) {
+        if (need > currentInnerWidth) {
+          emitLegacyFitTarget(need, currentInnerWidth);
+        } else if (
+          legacyFitBaseWidthRef.current !== null &&
+          currentInnerWidth > legacyFitBaseWidthRef.current
+        ) {
           emitLegacyFitTarget(need);
         }
       }

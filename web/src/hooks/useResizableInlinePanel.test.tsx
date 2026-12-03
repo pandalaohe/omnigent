@@ -1034,5 +1034,43 @@ describe("useResizableInlinePanel wide-content Cmin 875 and window resize lock",
     });
     items.rerender({ itemId: "item_a", fitWidth: 500 });
     expect(items.result.current.panelWidth).toBe(700);
+
+    // Dragging frozen item A after switching to item B + widening (600 -> 700) must not snap visible B back to 600.
+    setInnerWidth(1803);
+    const snap = renderHook(
+      ({ itemId, fitWidth }) =>
+        useResizableInlinePanel(
+          SESSION,
+          {
+            ownerId: SESSION,
+            kind: "html",
+            itemId,
+            openItemIds: ["snap_a", "snap_b"],
+            fitWidth,
+          },
+          undefined,
+          320,
+        ),
+      { initialProps: { itemId: "snap_a", fitWidth: 500 } },
+    );
+    expect(snap.result.current.panelWidth).toBe(500);
+    act(() =>
+      snap.result.current.handleProps.onMouseDown({
+        clientX: 1803 - 500,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    snap.rerender({ itemId: "snap_b", fitWidth: 700 });
+    expect(snap.result.current.panelWidth).toBe(600);
+    resizeWindow(1903);
+    expect(snap.result.current.panelWidth).toBe(700);
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1903 - 700 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 1903 - 700 }));
+    });
+    // Visible item B stays at 700 instead of snapping back to 600; item A keeps its saved 700.
+    expect(snap.result.current.panelWidth).toBe(700);
+    snap.rerender({ itemId: "snap_a", fitWidth: 500 });
+    expect(snap.result.current.panelWidth).toBe(700);
   });
 });

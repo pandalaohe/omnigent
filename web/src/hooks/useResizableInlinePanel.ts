@@ -697,21 +697,23 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (pending === null || !persistEnabledRef.current || !target) return;
       const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
-      const activeWidth =
-        activeContentKeyRef.current === target.contentKey
-          ? resolvedWidthRef.current
-          : target.lastPx;
+      const sameTarget = activeContentKeyRef.current === target.contentKey;
+      const activeWidth = sameTarget ? resolvedWidthRef.current : target.lastPx;
       const movedFromActive = next !== activeWidth;
       if (movedFromActive) {
-        fitTargetRef.current = null;
         target.moved = true;
         target.lastPx = next;
+        if (sameTarget) {
+          fitTargetRef.current = null;
+        }
         if (target.kind === null) {
           setStoredWidth(next);
         } else if (target.itemId !== null) {
           itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
-          actionVersionRef.current += 1;
-          bumpViewport();
+          if (sameTarget) {
+            actionVersionRef.current += 1;
+            bumpViewport();
+          }
         }
       }
       pending = null;

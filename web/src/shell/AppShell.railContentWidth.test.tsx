@@ -708,4 +708,58 @@ describe("Workspace rail content width", () => {
       w.omnigentDesktop = prevDesktop;
     }
   });
+
+  it("does not arm a shrinking legacy fit target when no prior fit widened the window", async () => {
+    setInnerWidth(2824);
+    writePanelSizePreference("chatPreferredWidthPx", 1200);
+    resetWidthStoreForTesting();
+    const fit = vi.fn();
+    const w = window as unknown as { omnigentDesktop?: Record<string, unknown> };
+    const prevDesktop = w.omnigentDesktop;
+    w.omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow: {
+        getWidensWindow: async () => true,
+        setWidensWindow: async () => true,
+        opened: vi.fn(),
+        closed: vi.fn(),
+        fit,
+        release: vi.fn(),
+      },
+    };
+    const flushFrame = () =>
+      act(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => resolve());
+          }),
+      );
+    try {
+      renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      // Initial HTML fit need (2624) <= 2824: native fit declines, no prior legacy growth recorded.
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      await flushFrame();
+      expect(fit).toHaveBeenLastCalledWith(2624);
+
+      // Switching to narrow HTML (need 2008 <= 2824) also leaves the window unchanged -> no shrink target.
+      fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
+      await flushFrame();
+      expect(fit).toHaveBeenLastCalledWith(2008);
+      expect(rail().style.width).toBe("480px");
+
+      // Immediate manual shrink (within 300ms) shrinks only the rail (480 -> 380) and locks middle.
+      act(() => {
+        setInnerWidth(2724);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("380px");
+    } finally {
+      w.omnigentDesktop = prevDesktop;
+    }
+  });
 });
