@@ -1,10 +1,7 @@
 import { t, usageLocaleCode } from "./usageText";
-import { useMemo } from "react";
 import {
-  analysisTotals,
   analysisValueText,
   type AnalysisPresentation,
-  type AnalysisRow,
   type AnalysisValue,
   type UsageAnalysis,
 } from "./usageAnalysisData";
@@ -44,7 +41,6 @@ export interface UsageChartPoint extends Pick<
   bucket: number;
 }
 
-const EMPTY_PAID_SERIES: AnalysisPresentation["paid_series"] = [];
 function AnalysisChartTooltip({
   active,
   payload,
@@ -52,7 +48,12 @@ function AnalysisChartTooltip({
 }: {
   active?: boolean;
   payload?: readonly {
-    payload?: { at: number; tokens?: number; previous?: number; payment?: AnalysisValue };
+    payload?: {
+      at: number;
+      tokens: number | null;
+      previous: number | null;
+      payment: AnalysisValue | null;
+    };
   }[];
   tokensUnknown: boolean;
 }) {
@@ -80,95 +81,29 @@ function AnalysisChartTooltip({
 }
 
 export function UsageAnalysisChart({
-  rows,
+  series,
   span,
-  unknown,
   previousUnavailable,
-  previousAccounts,
-  previous,
-  paidSeries = EMPTY_PAID_SERIES,
 }: {
-  rows: AnalysisRow[];
+  series: AnalysisPresentation["token_chart"];
   span?: UsageAnalysis["span"];
-  unknown: boolean;
   previousUnavailable: boolean;
-  previousAccounts?: UsageAccountActivity[];
-  previous?: AnalysisPresentation["previous"];
-  paidSeries?: AnalysisPresentation["paid_series"];
 }) {
-  const prior = useMemo(() => {
-    if (previous !== undefined) {
-      if (!previous || analysisTotals(previous.rows, previous.partial).tokens === null || !span)
-        return [];
-      const offset = span.counted_from - previous.span.counted_from,
-        buckets = new Map<number, number>();
-      for (const row of previous.rows)
-        if (row.contributes_usage && row.tokens !== null) {
-          const at = Math.min(span.until, Math.max(span.counted_from, row.hour + offset));
-          buckets.set(at, (buckets.get(at) ?? 0) + row.tokens);
-        }
-      let sum = 0;
-      return [...buckets]
-        .sort(([a], [b]) => a - b)
-        .map(([at, tokens]) => ({ at, previous: (sum += tokens) }));
-    }
-    const current = new Map<string, number>();
-    for (const row of rows) {
-      if (!row.contributes_usage) continue;
-      if (row.account_id !== row.parent_account_id || row.tokens === null) return [];
-      current.set(row.parent_account_id, (current.get(row.parent_account_id) ?? 0) + row.tokens);
-    }
-    return previousAccounts?.length &&
-      previousAccounts.length === current.size &&
-      previousAccounts.every(
-        (account) =>
-          current.get(account.account) === account.totals.tokens &&
-          account.totals.tokens_complete &&
-          account.previous?.totals.tokens_complete &&
-          account.previous.series.every((point) => point.tokens_complete),
-      )
-      ? usageChartPoints(previousAccounts, true, false, false, span?.until ?? 0)
-      : [];
-  }, [previous, previousAccounts, rows, span]);
-  const points = useMemo(() => {
-    const buckets = new Map<number, number>();
-    for (const row of rows)
-      if (row.contributes_usage && row.tokens !== null)
-        buckets.set(row.hour, (buckets.get(row.hour) ?? 0) + row.tokens);
-    const times = [
-      ...new Set([
-        ...buckets.keys(),
-        ...prior.map((point) => point.at),
-        ...paidSeries.map((point) => point.at),
-        ...(span ? [span.counted_from, span.until] : []),
-      ]),
-    ].sort((a, b) => a - b);
-    let total = 0,
-      index = 0,
-      paidIndex = 0;
-    return times.map((at) => {
-      total += buckets.get(at) ?? 0;
-      while (index + 1 < prior.length && prior[index + 1].at <= at) index++;
-      while (paidIndex + 1 < paidSeries.length && paidSeries[paidIndex + 1].at <= at) paidIndex++;
-      const payment = paidSeries.length ? paidSeries[paidIndex]?.value : undefined;
-      return {
-        at,
-        tokens: unknown ? undefined : total,
-        previous: prior.length && prior[index].at <= at ? prior[index].previous : undefined,
-        paid: payment?.low == null ? undefined : Number(payment.low),
-        payment,
-      };
-    });
-  }, [rows, span, prior, paidSeries, unknown]);
-  const hasPaid = paidSeries.some((point) => point.value.low !== null);
-  if (!span || (unknown && !hasPaid) || (!rows.length && !hasPaid))
+  const points = (series ?? []).map((point) => ({
+    ...point,
+    paid: point.payment?.low == null ? undefined : Number(point.payment.low),
+  }));
+  const unknown = !points.some((point) => point.tokens !== null);
+  const hasPrevious = points.some((point) => point.previous !== null);
+  const hasPaid = points.some((point) => point.paid !== undefined);
+  if (!span || (unknown && !hasPaid))
     return (
       <div className="ua-unknown">
         <strong data-unknown="">{t("overviewUnknown")}</strong>
         <small>{t("noCompleteTokenSeries")}</small>
       </div>
     );
-  const currency = paidSeries.find((point) => point.value.currency)?.value.currency ?? "USD";
+  const currency = points.find((point) => point.payment?.currency)?.payment?.currency ?? "USD";
   return (
     <figure aria-label={t("cumSelectedTokensPaid")}>
       <div style={{ height: 190, width: "100%", minWidth: 0 }}>
@@ -225,7 +160,7 @@ export function UsageAnalysisChart({
                 isAnimationActive={false}
               />
             ) : null}
-            {prior.length ? (
+            {hasPrevious ? (
               <Line
                 yAxisId="tokens"
                 dataKey="previous"
@@ -257,7 +192,7 @@ export function UsageAnalysisChart({
         {t("overviewTokens")} · {hasPaid ? t("paidRightAxis") : ""}
         {t("atApiPrice")}: {t("notAvailableYet")}
       </figcaption>
-      {previousUnavailable && !prior.length ? (
+      {previousUnavailable && !hasPrevious ? (
         <figcaption className="text-xs text-muted-foreground">
           {t("previousSelectedSeriesUnavailable")}
         </figcaption>

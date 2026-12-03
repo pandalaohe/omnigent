@@ -2,9 +2,9 @@ import {
   type AnalysisAmounts,
   type AnalysisCounts,
   type UsageAnalysisV2,
-  type AnalysisRow,
+  type AnalysisDisplayMetrics,
+  type AnalysisPresentation,
   type AnalysisProjection,
-  analysisTotals,
   analysisValueText,
 } from "./usageAnalysisData";
 import { AnalysisPanel, AnalysisSection, AnalysisUnknown } from "./UsageAnalysisPanel";
@@ -21,7 +21,8 @@ import { getAnalysisSections } from "./UsageAnalysisRail";
 interface Item {
   key: string;
   name: string;
-  rows: AnalysisRow[];
+  metrics?: AnalysisDisplayMetrics;
+  trend?: AnalysisPresentation["items"][number]["trend"];
   projection?: AnalysisProjection;
 }
 type SortKey = "api" | "paid" | "tokens" | "payback" | "failure";
@@ -43,16 +44,14 @@ const colors = [
 ];
 export function UsageAnalysisTable({
   items,
-  incomplete,
   sort,
   onSort,
 }: {
   items: Item[];
-  incomplete: boolean;
   sort: { key: SortKey; direction: number };
   onSort: (key: SortKey) => void;
 }) {
-  const data = items.map((item) => ({ ...item, ...analysisTotals(item.rows, incomplete) }));
+  const data = [...items];
   const showMoney = items.some((item) => item.projection?.show_money !== false);
   const showPayback = items.some((item) => item.projection?.show_payback !== false);
   const paymentLabel = showPayback ? "Paid / spend" : "Spend";
@@ -71,8 +70,9 @@ export function UsageAnalysisTable({
           ? -1
           : compareAnalysisDecimals(av, bv) * sort.direction;
     }
-    const av = sort.key === "tokens" ? a.tokens : sort.key === "failure" ? a.failure : null;
-    const bv = sort.key === "tokens" ? b.tokens : sort.key === "failure" ? b.failure : null;
+    const metric = sort.key === "tokens" ? "tokens" : sort.key === "failure" ? "failure_pct" : null;
+    const av = metric ? (a.metrics?.[metric] ?? null) : null;
+    const bv = metric ? (b.metrics?.[metric] ?? null) : null;
     return av === null ? (bv === null ? 0 : 1) : bv === null ? -1 : (av - bv) * sort.direction;
   });
   return (
@@ -115,7 +115,7 @@ export function UsageAnalysisTable({
               <UsageName>{item.name}</UsageName>
             </span>
             <span role="cell">
-              <AnalysisTrend rows={item.rows} />
+              <AnalysisTrend points={item.trend} />
             </span>
             {[
               [
@@ -132,14 +132,14 @@ export function UsageAnalysisTable({
                         : item.projection?.paid,
                     )}`,
               ],
-              [t("overviewTokens"), number(item.tokens)],
+              [t("overviewTokens"), number(item.metrics?.tokens ?? null)],
               [
                 t("paybackLabel"),
                 item.projection?.show_payback === false
                   ? "—"
                   : analysisValueText(item.projection?.payback, "ratio"),
               ],
-              [t("failureRate"), percent(item.failure)],
+              [t("failureRate"), percent(item.metrics?.failure_pct ?? null)],
             ]
               .filter(
                 ([label]) =>
@@ -162,54 +162,32 @@ export function UsageAnalysisTable({
     </AnalysisPanel>
   );
 }
-function shareFamily(model: string): string {
-  const name = model.split("/").at(-1) ?? model;
-  if (/^claude(?:[- .]|$)/i.test(name)) return "Claude";
-  if (/^gpt(?:-|$)/i.test(name)) return "GPT";
-  if (/^deepseek(?:[- .]|$)/i.test(name)) return "DeepSeek";
-  if (/^kimi(?:[- .]|$)/i.test(name)) return "Kimi";
-  return "Other";
-}
-
 export function UsageAnalysisShares({
-  rows,
-  incomplete,
+  total,
+  groups,
 }: {
-  rows: AnalysisRow[];
-  incomplete: boolean;
+  total?: AnalysisDisplayMetrics;
+  groups?: AnalysisPresentation["model_groups"];
 }) {
-  const models = new Map<string, AnalysisRow[]>();
-  for (const row of rows.filter((entry) => entry.contributes_usage)) {
-    const family = shareFamily(row.model);
-    const group = models.get(family) ?? [];
-    group.push(row);
-    models.set(family, group);
-  }
-  const total = analysisTotals(rows, incomplete).tokens;
-  const shares = [...models].map(([model, group]) => ({
-    model,
-    tokens: analysisTotals(group, incomplete).tokens,
-  }));
+  const shares = groups ?? [];
   return (
     <AnalysisPanel title={t("tokenAndCostShares")} caption={t("selectedModelsCaption")}>
-      {total === null || !total ? (
+      {!total?.tokens_complete || !total.tokens ? (
         <AnalysisUnknown reason={t("noCompleteTokenPopulation")} />
       ) : (
         <>
           <div className="ua-share-row">
             <span>{t("overviewTokens")}</span>
             <div className="ua-stack">
-              {shares.map(({ model, tokens }, index) =>
-                tokens === null || tokens === 0 ? null : (
+              {shares.map(({ name: model, metrics: { tokens, token_share_pct: share } }, index) =>
+                !tokens || share === null ? null : (
                   <span key={model} style={{ flex: `${tokens} 0 0`, minWidth: 0 }}>
                     <UsageTip
                       key={model}
                       className="ua-share-piece"
                       model={{
                         title: model,
-                        rows: [
-                          { label: t("overviewTokens"), value: percent((tokens / total) * 100) },
-                        ],
+                        rows: [{ label: t("overviewTokens"), value: percent(share) }],
                       }}
                       tapOpens
                     >
@@ -217,7 +195,7 @@ export function UsageAnalysisShares({
                         type="button"
                         aria-label={t("tokenSharePieceAria", {
                           model,
-                          pct: percent((tokens / total) * 100),
+                          pct: percent(share),
                         })}
                         style={{ width: "100%", background: colors[index % colors.length] }}
                       />
@@ -232,11 +210,11 @@ export function UsageAnalysisShares({
             <small>{`${t("notAvailableYet")} · ${t("priceEvidenceLower")}`}</small>
           </div>
           <div className="ua-share-legend">
-            {shares.map(({ model, tokens }, index) => (
+            {shares.map(({ name: model, metrics }, index) => (
               <span key={model}>
                 <i style={{ background: colors[index % colors.length] }} />
                 <UsageName className="flex-1">{model || t("unknownModelLabel")}</UsageName>
-                <b>{percent(tokens === null ? null : (tokens / total) * 100)} / —</b>
+                <b>{percent(metrics.token_share_pct)} / —</b>
               </span>
             ))}
           </div>
@@ -245,24 +223,19 @@ export function UsageAnalysisShares({
     </AnalysisPanel>
   );
 }
-export function UsageAnalysisFailures({
-  items,
-  incomplete,
-}: {
-  items: Item[];
-  incomplete: boolean;
-}) {
-  const measured = items.map((item) => ({ ...item, ...analysisTotals(item.rows, incomplete) }));
-  const known = measured
-    .filter((item) => item.failure !== null)
-    .sort((a, b) => b.failure! - a.failure!)
-    .slice(0, 5);
-  const max = Math.max(1, ...known.map((item) => item.failure!));
+export function UsageAnalysisFailures({ items }: { items: Item[] }) {
+  const measured = items.flatMap((item) =>
+    item.metrics?.failure_pct == null
+      ? []
+      : [{ ...item, ...item.metrics, failure: item.metrics.failure_pct }],
+  );
+  const known = [...measured].sort((a, b) => b.failure - a.failure).slice(0, 5);
+  const max = Math.max(1, ...known.map((item) => item.failure));
   return (
     <AnalysisPanel
       title={t("failureRate")}
       caption={t("measuredItemsRatio", {
-        measured: measured.filter((item) => item.failure !== null).length,
+        measured: measured.length,
         total: items.length,
       })}
     >
@@ -291,7 +264,7 @@ export function UsageAnalysisFailures({
               >
                 <UsageName>{item.name}</UsageName>
                 <span className="ua-track">
-                  <i style={{ width: `${(item.failure! / max) * 100}%` }} />
+                  <i style={{ width: `${(item.failure / max) * 100}%` }} />
                 </span>
                 <b>{percent(item.failure)}</b>
               </button>
@@ -479,6 +452,7 @@ function V2Trend({ trend }: { trend: V2Row["trend"] }) {
 export function AnalysisV2Shares({ data }: { data: UsageAnalysisV2 }) {
   const shares = (data.model_shares ?? []).map((amounts, index) => ({
     ...amounts,
+    tokens: amounts.metrics ? amounts.metrics.token_share_pct : amounts.tokens,
     name: amounts.name ?? t("unlistedModels"),
     color: colors[index % colors.length],
   }));

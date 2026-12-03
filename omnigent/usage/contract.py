@@ -622,6 +622,23 @@ class UsageAnalysisHoursView(BaseModel):
     hours: list[AnalysisHourV2]
 
 
+class AnalysisDisplayMetrics(TypedDict):
+    tokens: int | None
+    requests: int | None
+    failed: int | None
+    complete: bool
+    tokens_complete: bool
+    failure_pct: float | None
+    token_share_pct: float | None
+
+
+class AnalysisModelShare(TypedDict):
+    name: str | None
+    tokens: float | None
+    cost: float | None
+    metrics: AnalysisDisplayMetrics
+
+
 class UsageAnalysisV2View(BaseModel):
     """Complete-window contract selected by the group query parameter."""
 
@@ -651,7 +668,7 @@ class UsageAnalysisV2View(BaseModel):
     cache_savings: dict[str, Any]
     comparison: dict[str, float | None] = Field(default_factory=dict)
     cumulative: list[dict[str, Any]] = Field(default_factory=list)
-    model_shares: list[dict[str, Any]] = Field(default_factory=list)
+    model_shares: list[AnalysisModelShare] = Field(default_factory=list)
     cache_read_pct: float | None = None
     previous: dict[str, Any] | None = None
     rows: list[AnalysisRowView] = Field(default_factory=list)

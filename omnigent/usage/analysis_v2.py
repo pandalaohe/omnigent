@@ -1,6 +1,5 @@
 """Complete-window analysis orchestration with an explicit shared scan budget."""
 
-import re
 import time
 from dataclasses import replace
 from datetime import date, datetime
@@ -12,6 +11,7 @@ from omnigent.stores.usage_agent_parts import MEASURES, split_row
 from omnigent.stores.usage_hours_store import UsageReadLimit
 from omnigent.usage.analysis_filters import AnalysisFilter
 from omnigent.usage.analysis_fold import AnalysisFold
+from omnigent.usage.analysis_presentation import model_family
 from omnigent.usage.pricing import PricingBaseline
 from omnigent.usage.pricing_projection import add_card_models
 
@@ -90,45 +90,59 @@ def _cumulative(payload, filters):
 
 
 def _model_shares(rows, filters, totals, *, complete):
-    families = {}
+    families: dict[str | None, dict[str, Any]] = {}
     api = totals["api_value"]
     for row in rows:
         key = row["key"]
         if filters.model and key not in filters.model:
             continue
-        name = None
-        if isinstance(key, str):
-            model = key.rsplit("/", 1)[-1].lower()
-            name = next(
-                (
-                    label
-                    for pattern, label in (
-                        (r"^claude(?:[- .]|$)", "Claude"),
-                        (r"^gpt(?:-|$)", "GPT"),
-                        (r"^deepseek(?:[- .]|$)", "DeepSeek"),
-                        (r"^kimi(?:[- .]|$)", "Kimi"),
-                    )
-                    if re.search(pattern, model)
-                ),
-                "Other",
-            )
-        values = (row["tokens"], _exact(row["api_value"], api.currency))
-        families[name] = tuple(
-            old + value if old is not None and value is not None else None
-            for old, value in zip(families.get(name, (0, 0)), values, strict=True)
+        name = model_family(key) if isinstance(key, str) else None
+        family = families.setdefault(
+            name, {"tokens": 0, "cost": Fraction(0), "requests": 0, "failed": 0, "complete": True}
         )
+        for field, value in (
+            ("tokens", row["tokens"]),
+            ("cost", _exact(row["api_value"], api.currency)),
+            ("requests", row.get("requests")),
+            ("failed", row.get("failed")),
+        ):
+            family[field] = (
+                family[field] + value if family[field] is not None and value is not None else None
+            )
+        family["complete"] &= row.get("coverage") == "complete"
     return [
         {
             "name": name,
-            "tokens": _percent(tokens, totals["tokens"]) if complete else None,
-            "cost": _percent(cost, _exact(api)) if complete else None,
+            "tokens": _percent(group["tokens"], totals["tokens"]) if complete else None,
+            "cost": _percent(group["cost"], _exact(api)) if complete else None,
+            "metrics": {
+                **{
+                    field: group[field] if complete else None
+                    for field in ("tokens", "requests", "failed")
+                },
+                "complete": complete and group["complete"],
+                "tokens_complete": complete and group["tokens"] is not None,
+                "failure_pct": _percent(group["failed"], group["requests"]) if complete else None,
+                "token_share_pct": _percent(group["tokens"], totals["tokens"])
+                if complete
+                else None,
+            },
         }
-        for name, (tokens, cost) in families.items()
+        for name, group in sorted(
+            families.items(), key=lambda item: (-(item[1]["cost"] or 0), item[0] or "")
+        )
     ]
 
 
-def _usage_figures(payload, filters, *, complete):
+def _usage_figures(payload, filters, model_share_rows, *, complete):
     totals = payload["totals"]
+    for group in payload.get("groups", []):
+        included = not getattr(filters, filters.group, ()) or group.get("selected", False)
+        group["complete"] = complete and group["coverage"] == "complete"
+        group["tokens_complete"] = complete and group["tokens"] is not None
+        group["token_share_pct"] = (
+            _percent(group["tokens"], totals["tokens"]) if complete and included else None
+        )
     previous = payload.get("previous")
     hosts = payload.get("facets", {}).get("host", [])
     for share_key, getter in (
@@ -150,9 +164,7 @@ def _usage_figures(payload, filters, *, complete):
     return {
         "comparison": _comparison(totals, previous["totals"]) if previous and complete else {},
         "cumulative": _cumulative(payload, filters) if complete else [],
-        "model_shares": _model_shares(
-            payload.get("facets", {}).get("model", []), filters, totals, complete=complete
-        ),
+        "model_shares": _model_shares(model_share_rows, filters, totals, complete=complete),
         "cache_read_pct": _percent(cache_read, totals["tokens"])
         if complete and classes.get("unsplit_tokens") == 0
         else None,
@@ -329,9 +341,14 @@ def read_analysis_v2(
             reason = reason or incomplete
         except UsageReadLimit as exc:
             reason = str(exc)
+    model_share_rows = payload.pop("model_share_rows", [])
     return {
         **payload,
-        **({} if hours_only else _usage_figures(payload, filters, complete=reason is None)),
+        **(
+            {}
+            if hours_only
+            else _usage_figures(payload, filters, model_share_rows, complete=reason is None)
+        ),
         "generated_at": now,
         "filter": filters.echo(),
         "tz": filters.tz,

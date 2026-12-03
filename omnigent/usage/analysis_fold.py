@@ -515,12 +515,13 @@ class AnalysisFold:
                     ],
                 }
             )
-        facets = {
-            dimension: bounded_items(
-                [{"key": key, **value.result(payment=False)} for key, value in entries.items()]
-            )
-            for dimension, entries in self.facets.items()
-        }
+        facets = {}
+        model_share_rows = []
+        for dimension, entries in self.facets.items():
+            items = [{"key": key, **value.result(payment=False)} for key, value in entries.items()]
+            if dimension == "model":
+                model_share_rows = items
+            facets[dimension] = bounded_items(items)
         days = []
         for key, value in sorted(self.days.items(), reverse=True):
             hours = []
@@ -575,6 +576,7 @@ class AnalysisFold:
             ],
             "groups": bounded_items(groups),
             "facets": facets,
+            "model_share_rows": model_share_rows,
             "heat": [{"slot": key, **value.result()} for key, value in self.heat.items()],
             "days": days,
             "classes": self.classes.result(),
@@ -633,5 +635,8 @@ def bounded_items(items):
             "api_value": value,
             **counts,
             "failure_pct": failed * 100 / requests if requests and failed is not None else None,
+            "coverage": "complete"
+            if all(item.get("coverage") == "complete" for item in remainder)
+            else "partial",
         },
     ]

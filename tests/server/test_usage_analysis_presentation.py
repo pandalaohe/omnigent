@@ -63,6 +63,42 @@ def test_multi_account_payment_and_per_item_are_the_selected_population():
     assert empty["rows"] == []
 
 
+def test_selected_display_metrics_use_server_totals_and_ignore_payment_rows():
+    source, baseline = sample()
+    row = source.rows[0]
+    source.rows = [
+        row.model_copy(update={"model": "anthropic/claude-sonnet", "tokens": 100}),
+        row.model_copy(
+            update={"model": "claude-opus", "tokens": 200, "requests": 30, "failed": 3}
+        ),
+        row.model_copy(update={"model": "unclassified", "tokens": 100}),
+        row.model_copy(update={"model": "gpt-other", "tokens": 900}),
+        row.model_copy(update={"model": "claude-opus", "tokens": 999, "contributes_usage": False}),
+    ]
+    result = present_analysis(
+        source,
+        None,
+        baseline,
+        dimension="account",
+        keys=["account-a"],
+        excluded=set(),
+        share_models={"anthropic/claude-sonnet", "claude-opus", "unclassified"},
+    )
+    metrics = result["items"][0]["metrics"]
+    assert metrics["tokens"] == 1300
+    assert metrics["failure_pct"] == 5
+    assert metrics["complete"] is True
+    assert {
+        item["name"]: item["metrics"]["token_share_pct"] for item in result["model_groups"]
+    } == {
+        "Claude": 75,
+        "Other": 25,
+    }
+    assert result["model_groups"][0]["metrics"]["failure_pct"] == 7.5
+    assert result["token_chart"][-1]["tokens"] == 1300
+    assert sum(result["heat_tokens"]) == 1300
+
+
 def test_two_card_selection_keeps_unsplittable_usage_unknown_and_uses_actual_resets():
     source, baseline = sample()
     result = present_analysis(

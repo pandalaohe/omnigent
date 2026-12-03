@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import { AnalysisPanel, AnalysisSection, AnalysisUnknown } from "./UsageAnalysisPanel";
 import { UsageTip } from "./UsageTip";
 import { UsageName } from "./UsageName";
@@ -24,34 +24,30 @@ import { t } from "./usageText";
 import type { PageFilter } from "./usageAnalysisFilters";
 import type { UsageHostView } from "./usageBoardData";
 import {
-  analysisTotals,
   analysisValueText,
   useAnalysisVisible,
   useUsageAnalysis,
   useUsageAnalysisV2,
   type AnalysisCard,
   type AnalysisPresentation,
-  type AnalysisRow,
   type AnalysisValue,
   type UsageAnalysisV2,
 } from "./usageAnalysisData";
 
-export function AnalysisTrend({ rows }: { rows: AnalysisRow[] }) {
-  const points = new Map<number, number>();
-  for (const row of rows)
-    if (row.contributes_usage && row.tokens !== null)
-      points.set(row.hour, (points.get(row.hour) ?? 0) + row.tokens);
-  const ordered = [...points].sort(([a], [b]) => a - b);
-  const max = Math.max(1, ...ordered.map(([, value]) => value));
-  if (!ordered.length || analysisTotals(rows).tokens === null)
-    return <span data-unknown="">{t("overviewUnknown")}</span>;
+export function AnalysisTrend({
+  points,
+}: {
+  points: AnalysisPresentation["items"][number]["trend"];
+}) {
+  if (!points?.length) return <span data-unknown="">{t("overviewUnknown")}</span>;
+  const max = Math.max(1, ...points.map(({ tokens }) => tokens));
   return (
     <svg className="ua-spark" viewBox="0 0 88 22" role="img" aria-label={t("tokenTrendAria")}>
       <path
-        d={ordered
+        d={points
           .map(
-            ([, value], index) =>
-              `${index ? "L" : "M"}${ordered.length > 1 ? 1 + (86 * index) / (ordered.length - 1) : 44} ${20 - (18 * value) / max}`,
+            ({ tokens }, index) =>
+              `${index ? "L" : "M"}${points.length > 1 ? 1 + (86 * index) / (points.length - 1) : 44} ${20 - (18 * tokens) / max}`,
           )
           .join(" ")}
       />
@@ -483,33 +479,12 @@ export function V2QuotaClosings({
   return <AnalysisClosings data={query.data?.presentation} names={names} model={false} embedded />;
 }
 export function AnalysisHeatmap({
-  rows,
-  partial,
+  cells,
   timezone,
 }: {
-  rows: AnalysisRow[];
-  partial: boolean;
+  cells: AnalysisPresentation["heat_tokens"];
   timezone: string;
 }) {
-  const cells = useMemo(() => {
-    const buckets = Array<number>(168).fill(0);
-    const format = new Intl.DateTimeFormat("en-US", {
-      weekday: "short",
-      hour: "numeric",
-      hourCycle: "h23",
-      timeZone: timezone,
-    });
-    for (const row of rows) {
-      if (!row.contributes_usage || row.tokens === null) continue;
-      const parts = format.formatToParts(new Date(row.hour * 1000));
-      const day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(
-        parts.find((part) => part.type === "weekday")?.value ?? "",
-      );
-      const hour = Number(parts.find((part) => part.type === "hour")?.value ?? 0);
-      if (day >= 0) buckets[day * 24 + hour] += row.tokens;
-    }
-    return buckets;
-  }, [rows, timezone]);
   const days = [
     t("weekdayMon"),
     t("weekdayTue"),
@@ -519,10 +494,10 @@ export function AnalysisHeatmap({
     t("weekdaySat"),
     t("weekdaySun"),
   ];
-  const max = Math.max(1, ...cells);
+  const max = Math.max(1, ...(cells ?? []));
   return (
     <AnalysisPanel title={t("whenUsageIsHighest")} caption={t("tzTokensCaption", { timezone })}>
-      {partial || analysisTotals(rows).tokens === null ? (
+      {!cells ? (
         <AnalysisUnknown reason={t("incompleteSelectedTokens")} />
       ) : (
         <div className="ua-heat" role="group" aria-label={t("selectedWeekdayHourTokensAria")}>

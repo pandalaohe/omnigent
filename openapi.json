@@ -1156,6 +1156,89 @@
         "title": "AnalysisAmountsV2",
         "type": "object"
       },
+      "AnalysisDisplayMetrics": {
+        "properties": {
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "failed": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed"
+          },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
+          },
+          "requests": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests"
+          },
+          "token_share_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token Share Pct"
+          },
+          "tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens"
+          },
+          "tokens_complete": {
+            "title": "Tokens Complete",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tokens",
+          "requests",
+          "failed",
+          "complete",
+          "tokens_complete",
+          "failure_pct",
+          "token_share_pct"
+        ],
+        "title": "AnalysisDisplayMetrics",
+        "type": "object"
+      },
       "AnalysisHourV2": {
         "properties": {
           "coverage": {
@@ -1286,6 +1369,56 @@
           "top_model"
         ],
         "title": "AnalysisHourV2",
+        "type": "object"
+      },
+      "AnalysisModelShare": {
+        "properties": {
+          "cost": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/AnalysisDisplayMetrics"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "tokens": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens"
+          }
+        },
+        "required": [
+          "name",
+          "tokens",
+          "cost",
+          "metrics"
+        ],
+        "title": "AnalysisModelShare",
         "type": "object"
       },
       "AnalysisParentTotal": {
@@ -24749,8 +24882,7 @@
           },
           "model_shares": {
             "items": {
-              "additionalProperties": true,
-              "type": "object"
+              "$ref": "#/components/schemas/AnalysisModelShare"
             },
             "title": "Model Shares",
             "type": "array"
@@ -37741,6 +37873,28 @@
                 }
               ],
               "title": "Selection"
+            }
+          },
+          {
+            "in": "query",
+            "name": "share_model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Share Model"
             }
           },
           {

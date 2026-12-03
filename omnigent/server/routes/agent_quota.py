@@ -773,6 +773,9 @@ def create_agent_quota_router(
         card: str | None = None,
         dimension: Literal["account", "pool", "model", "card"] | None = None,
         selection: Annotated[str | None, Query(max_length=131072)] = None,
+        share_model: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=512)]] | None, Query(max_length=64)
+        ] = None,
         exclude: Annotated[list[str] | None, Query(max_length=256)] = None,
         include_previous: bool = False,
         chart_pool: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
@@ -928,6 +931,7 @@ def create_agent_quota_router(
                         dimension=dimension,
                         keys=keys,
                         excluded=set(exclude or []),
+                        share_models=set(share_model) if share_model is not None else None,
                     )
                 )
         except (ValueError, ZoneInfoNotFoundError):

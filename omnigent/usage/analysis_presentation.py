@@ -3,17 +3,131 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from datetime import datetime
 from fractions import Fraction
 from typing import Any, Literal, cast
+from zoneinfo import ZoneInfo
 
-from omnigent.usage.contract import AnalysisRowView, UsageAnalysisView
+from omnigent.usage.contract import (
+    AnalysisDisplayMetrics,
+    AnalysisRowView,
+    AnalysisSpan,
+    UsageAnalysisView,
+)
 from omnigent.usage.pricing import PricingBaseline
 from omnigent.usage.pricing_projection import compare_periods, value_usage
 from omnigent.usage.value import Value, combine, divide, endpoint, exact, scale, subtract
 
 Dimension = Literal["account", "pool", "model", "card"]
+
+
+def model_family(model: str) -> str:
+    name = model.rsplit("/", 1)[-1].lower()
+    for pattern, label in (
+        (r"^claude(?:[- .]|$)", "Claude"),
+        (r"^gpt(?:-|$)", "GPT"),
+        (r"^deepseek(?:[- .]|$)", "DeepSeek"),
+        (r"^kimi(?:[- .]|$)", "Kimi"),
+    ):
+        if re.search(pattern, name):
+            return label
+    return "Other"
+
+
+def _display_counts(rows: Sequence[AnalysisRowView], *, partial: bool) -> AnalysisDisplayMetrics:
+    usage = [row for row in rows if row.contributes_usage]
+    known = (
+        not partial
+        and bool(usage)
+        and all(row.coverage != "partial" and not row.reason for row in usage)
+    )
+
+    def count(field: Literal["tokens", "requests", "failed"]) -> int | None:
+        values = [getattr(row, field) for row in usage]
+        return (
+            sum(value for value in values if value is not None)
+            if known and None not in values
+            else None
+        )
+
+    tokens, requests, failed = count("tokens"), count("requests"), count("failed")
+    return {
+        "tokens": tokens,
+        "requests": requests,
+        "failed": failed,
+        "complete": None not in (tokens, requests, failed),
+        "tokens_complete": tokens is not None,
+        "failure_pct": 100 * failed / requests if requests and failed is not None else None,
+        "token_share_pct": None,
+    }
+
+
+def _add_token_share(metrics: AnalysisDisplayMetrics, total: AnalysisDisplayMetrics) -> None:
+    if metrics["tokens"] is not None and total["tokens"]:
+        metrics["token_share_pct"] = 100 * metrics["tokens"] / total["tokens"]
+
+
+def _token_hours(
+    rows: Sequence[AnalysisRowView], metrics: AnalysisDisplayMetrics
+) -> dict[float, int]:
+    hours: dict[float, int] = defaultdict(int)
+    if metrics["tokens_complete"]:
+        for row in rows:
+            if row.contributes_usage and row.tokens is not None:
+                hours[row.hour] += row.tokens
+    return hours
+
+
+def _token_heat(hours: dict[float, int], tz: str) -> list[int] | None:
+    if not hours:
+        return None
+    zone = ZoneInfo(tz)
+    cells = [0] * 168
+    for at, tokens in hours.items():
+        local = datetime.fromtimestamp(at, zone)
+        cells[local.weekday() * 24 + local.hour] += tokens
+    return cells
+
+
+def _token_chart(
+    span: AnalysisSpan,
+    hours: dict[float, int],
+    previous: dict[str, Any] | None,
+    paid_series: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    aligned = defaultdict(int)
+    if previous is not None:
+        offset = span.counted_from - previous["span"].counted_from
+        for at, tokens in _token_hours(previous["rows"], previous["metrics"]).items():
+            aligned[min(span.until, max(span.counted_from, at + offset))] += tokens
+    times = sorted(
+        {*hours, *aligned, span.counted_from, span.until, *(point["at"] for point in paid_series)}
+    )
+    payments = iter(paid_series)
+    next_payment = next(payments, None)
+    payment = None
+    tokens = old_tokens = 0
+    seen_previous = False
+    points = []
+    for at in times:
+        tokens += hours.get(at, 0)
+        old_tokens += aligned.get(at, 0)
+        seen_previous |= at in aligned
+        while next_payment is not None and next_payment["at"] <= at:
+            payment = next_payment["value"]
+            next_payment = next(payments, None)
+        points.append(
+            {
+                "at": at,
+                "tokens": tokens if hours else None,
+                "previous": old_tokens if seen_previous else None,
+                "payment": payment,
+            }
+        )
+    return points
 
 
 def _evidence_key(row: AnalysisRowView) -> tuple[str, int, str]:
@@ -198,13 +312,54 @@ def present_analysis(
     dimension: Dimension,
     keys: list[str],
     excluded: set[str],
+    share_models: set[str] | None = None,
 ) -> dict[str, Any]:
     scope, rows, projection, options = selected_view(view, baseline, dimension, keys, excluded)
+    partial = scope.partial or scope.truncated or missing_usage(rows, dimension, keys, excluded)
+    metrics = _display_counts(rows, partial=partial or dimension == "card")
+    hours = _token_hours(rows, metrics)
     items: list[dict[str, Any]] = []
     for key in dict.fromkeys(keys):
-        _, _, item, _ = selected_view(view, baseline, dimension, [key], excluded)
-        items.append({"key": key, "projection": item})
-    partial = scope.partial or scope.truncated or missing_usage(rows, dimension, keys, excluded)
+        _, item_rows, item, _ = selected_view(view, baseline, dimension, [key], excluded)
+        item_metrics = _display_counts(
+            item_rows,
+            partial=scope.partial
+            or scope.truncated
+            or dimension == "card"
+            or missing_usage(item_rows, dimension, [key], excluded),
+        )
+        _add_token_share(item_metrics, metrics)
+        items.append(
+            {
+                "key": key,
+                "projection": item,
+                "metrics": item_metrics,
+                "trend": [
+                    {"at": at, "tokens": tokens}
+                    for at, tokens in sorted(_token_hours(item_rows, item_metrics).items())
+                ],
+            }
+        )
+    groups: dict[str, list[AnalysisRowView]] = defaultdict(list)
+    measured = [
+        row
+        for row in rows
+        if row.contributes_usage and (share_models is None or row.model in share_models)
+    ]
+    model_partial = (
+        scope.partial
+        or scope.truncated
+        or dimension == "card"
+        or (share_models is not None and not share_models.issubset(row.model for row in measured))
+    )
+    model_metrics = _display_counts(measured, partial=model_partial)
+    for row in measured:
+        groups[model_family(row.model)].append(row)
+    model_groups = []
+    for name, group in groups.items():
+        group_metrics = _display_counts(group, partial=model_partial)
+        _add_token_share(group_metrics, model_metrics)
+        model_groups.append({"name": name, "metrics": group_metrics})
     if partial:
         for name in ("tokens", "api_value", "payback"):
             projection[name] = projection[name].model_copy(
@@ -223,7 +378,7 @@ def present_analysis(
         projection["paid"] = projection["paid"].model_copy(
             update={"state": "partial", "high": None, "reason": "unknown_selected_payments"}
         )
-    prior = None
+    prior: dict[str, Any] | None = None
     comparison: dict[str, Any] = {
         "reason": "no_previous_period_for_d90"
         if view.range == "d90"
@@ -238,6 +393,9 @@ def present_analysis(
             or previous.truncated
             or missing_usage(previous_rows, dimension, keys, excluded),
         }
+        prior["metrics"] = _display_counts(
+            previous_rows, partial=prior["partial"] or dimension == "card"
+        )
         # An incomplete payment population cannot establish a period comparison.
         if (
             not partial
@@ -362,6 +520,11 @@ def present_analysis(
             "rows": rows,
             "projection": projection,
             "items": items,
+            "metrics": metrics,
+            "model_metrics": model_metrics,
+            "model_groups": model_groups,
+            "token_chart": _token_chart(scope.span, hours, prior, series),
+            "heat_tokens": _token_heat(hours, view.tz),
             "previous": prior,
             "comparison": comparison,
             "cards": card_rows,
