@@ -2093,7 +2093,9 @@ class ConversationStore(ABC):
         label_updates: dict[str, str] | None = None,
         expected_binding: Conversation | None = None,
         move_to_project: str | None = None,
-        expected_project_family_id: str | None = None,
+        expected_archive_family_id: str | None = None,
+        family_pin_value: str | None = None,
+        family_pin_user_id: str | None = None,
     ) -> ConversationUpdateResult | None:
         """Update a conversation and report requested model-setting changes.
 
@@ -2101,8 +2103,9 @@ class ConversationStore(ABC):
         settings; omitted labels remain unchanged.
         ``expected_binding`` requires the runner and host to still match.
         ``move_to_project`` files the session or its family during a conditional
-        archive. An empty string unfiles it. The current family must match
-        ``expected_project_family_id``.
+        archive. An empty string unfiles it. ``family_pin_value`` changes the
+        family pin for ``family_pin_user_id`` in that same archive, with an
+        empty string clearing it. The family must match ``expected_archive_family_id``.
 
         The returned change flags describe only the explicitly requested
         ``reasoning_effort`` and ``model_override`` updates. A request that
