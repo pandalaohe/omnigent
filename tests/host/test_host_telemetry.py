@@ -466,3 +466,79 @@ def test_memory_probe_failure_invalidates_stale_percentage(
     snap = sampler.snapshot(1002.0)
     assert snap.mem_pct is None
     assert snap.mem_total == 0
+
+
+def test_status_hook_truncates_overlong_fields_with_ellipsis_and_keeps_entry(
+    tmp_path: Path,
+) -> None:
+    """L2: over-long label/value (>64) or reason (>160) truncate with ellipsis and stay kept."""
+    from omnigent.host.host_telemetry import (
+        STATUS_HOOK_MAX_LABEL_LEN,
+        STATUS_HOOK_MAX_REASON_LEN,
+        STATUS_HOOK_MAX_VALUE_LEN,
+        LivePlayHookCache,
+    )
+
+    now = 1_800_000_000.0
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+
+    long_label = "Label-" + ("L" * 80)
+    long_value = "Value-" + ("V" * 80)
+    long_reason = "/opt/work/games/deep/nested/" + ("subpath/" * 25) + "game.exe"
+    assert len(long_label) > STATUS_HOOK_MAX_LABEL_LEN
+    assert len(long_value) > STATUS_HOOK_MAX_VALUE_LEN
+    assert len(long_reason) > STATUS_HOOK_MAX_REASON_LEN
+
+    (hook_dir / "custom.json").write_text(
+        json.dumps(
+            {
+                "label": long_label,
+                "value": long_value,
+                "reason": long_reason,
+                "expires_at": _utc_iso(now + 120),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hook_dir / "live-play.json").write_text(
+        json.dumps(
+            {
+                "label": "live_play",
+                "value": "on",
+                "reason": long_reason,
+                "expires_at": _utc_iso(now + 30),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    entries = read_status_hooks(tmp_path, now=now)
+    by_writer = {entry.writer: entry for entry in entries}
+    assert "custom" in by_writer
+    custom = by_writer["custom"]
+    assert custom.label == f"{long_label[: STATUS_HOOK_MAX_LABEL_LEN - 1]}…"
+    assert custom.value == f"{long_value[: STATUS_HOOK_MAX_VALUE_LEN - 1]}…"
+    assert custom.reason == f"{long_reason[: STATUS_HOOK_MAX_REASON_LEN - 1]}…"
+    assert len(custom.label) == STATUS_HOOK_MAX_LABEL_LEN
+    assert len(custom.value) == STATUS_HOOK_MAX_VALUE_LEN
+    assert custom.reason is not None and len(custom.reason) == STATUS_HOOK_MAX_REASON_LEN
+
+    active, lp_reason, _ = LivePlayHookCache().read(tmp_path, now=now)
+    assert active is True
+    assert lp_reason == f"{long_reason[: STATUS_HOOK_MAX_REASON_LEN - 1]}…"
+
+    # 4096-byte cap still drops oversized files even when individual fields truncate.
+    (hook_dir / "oversized.json").write_text(
+        json.dumps(
+            {
+                "label": "Oversized",
+                "value": "ok",
+                "reason": "r" * 4200,
+                "expires_at": _utc_iso(now + 120),
+            }
+        ),
+        encoding="utf-8",
+    )
+    entries_after = read_status_hooks(tmp_path, now=now)
+    assert "oversized" not in {entry.writer for entry in entries_after}

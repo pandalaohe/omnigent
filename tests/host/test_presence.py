@@ -451,7 +451,7 @@ def test_live_play_hook_reader_validates_caches_expires_and_never_creates_dir(
     # Cache hit still expires when wall clock passes expires_at.
     assert cache.read(tmp_path, now=now + 31.0) == (False, None, None)
 
-    # Excessive TTL (> 60 s) is rejected fail-open.
+    # Excessive TTL (> 60 s) is clamped to now + 60 s rather than ignored.
     hook_path.write_text(
         json.dumps(
             {
@@ -464,7 +464,8 @@ def test_live_play_hook_reader_validates_caches_expires_and_never_creates_dir(
         ),
         encoding="utf-8",
     )
-    assert cache.read(tmp_path, now=now) == (False, None, None)
+    assert cache.read(tmp_path, now=now) == (True, "wedged", _utc_iso(now))
+    assert cache.read(tmp_path, now=now + 60.0) == (False, None, None)
 
     # Wrong value ("off") -> inactive.
     hook_path.write_text(
@@ -915,3 +916,74 @@ def test_normalize_presence_dict_contains_signal_numeric_overflow() -> None:
         },
     }
     assert normalize_presence_dict(huge_payload, now=now)["state"] == "unknown"
+
+
+def test_live_play_far_future_expires_at_clamps_to_60s_logs_warning_and_sets_live_play(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """L1: far-future expires_at clamps to now+60s, logs one WARNING, and drives live_play."""
+    import logging
+
+    from omnigent.host.presence import LIVE_PLAY_MAX_TTL_S
+
+    now = 1_800_000_000.0
+    mono = 1000.0
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "live-play.json").write_text(
+        json.dumps(
+            {
+                "label": "live_play",
+                "value": "on",
+                "reason": "far-future-game.exe",
+                "since": _utc_iso(now),
+                "expires_at": _utc_iso(now + 86_400),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cache = host_telemetry.LivePlayHookCache()
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.host_telemetry"):
+        active, reason, since = cache.read(tmp_path, now=now, now_mono=mono)
+        # Cached hit on the next tick must not emit a second warning.
+        active_cached, reason_cached, _ = cache.read(
+            tmp_path, now=now + 10.0, now_mono=mono + 10.0
+        )
+
+    assert active is True
+    assert reason == "far-future-game.exe"
+    assert since == _utc_iso(now)
+    assert active_cached is True
+    assert reason_cached == "far-future-game.exe"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+    state = PresenceState()
+    snap, _ = state.step(
+        mono,
+        now,
+        PresenceSignals(
+            user_idle_s=600.0,
+            display_required=False,
+            session_locked=False,
+            live_play=active,
+            live_play_reason=reason,
+        ),
+    )
+    assert snap.state == "live_play"
+    assert snap.signals.live_play_reason == "far-future-game.exe"
+
+    # Still live just before the clamped 60 s deadline, then expires at now + LIVE_PLAY_MAX_TTL_S.
+    assert cache.read(
+        tmp_path, now=now + LIVE_PLAY_MAX_TTL_S - 1.0, now_mono=mono + LIVE_PLAY_MAX_TTL_S - 1.0
+    ) == (True, "far-future-game.exe", _utc_iso(now))
+    assert cache.read(
+        tmp_path, now=now + LIVE_PLAY_MAX_TTL_S, now_mono=mono + LIVE_PLAY_MAX_TTL_S
+    ) == (False, None, None)
+    # Expired latch stays closed on backward wall-clock step.
+    assert cache.read(tmp_path, now=now + 10.0, now_mono=mono + LIVE_PLAY_MAX_TTL_S + 1.0) == (
+        False,
+        None,
+        None,
+    )

@@ -664,7 +664,9 @@ def _clean_text(value: object, *, max_len: int, required: bool) -> tuple[str | N
     if not trimmed:
         return (None, not required)
     if len(trimmed) > max_len:
-        return (None, False)
+        if max_len <= 1:
+            return (trimmed[:max_len], True)
+        return (f"{trimmed[: max_len - 1]}…", True)
     return (trimmed, True)
 
 
@@ -905,14 +907,22 @@ class LivePlayHookCache:
             self._cached = None
             return False, None, None
         ttl_s = expires_ts - now
-        if not 0.0 < ttl_s <= LIVE_PLAY_MAX_TTL_S:
+        if not math.isfinite(ttl_s) or ttl_s <= 0.0:
             _logger.debug(
-                "ignoring live-play status hook with out-of-range TTL (%.1f s)",
+                "ignoring live-play status hook with non-positive TTL (%.1f s)",
                 ttl_s,
             )
             self._stat_key = key
             self._cached = None
             return False, None, None
+        if ttl_s > LIVE_PLAY_MAX_TTL_S:
+            _logger.warning(
+                "clamping live-play status hook TTL from %.1f s to %.1f s",
+                ttl_s,
+                LIVE_PLAY_MAX_TTL_S,
+            )
+            ttl_s = LIVE_PLAY_MAX_TTL_S
+            expires_ts = now + LIVE_PLAY_MAX_TTL_S
         self._stat_key = key
         self._cached = (mono + ttl_s, expires_ts, validated.reason, validated.since)
         return True, validated.reason, validated.since
