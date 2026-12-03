@@ -785,8 +785,16 @@ async def test_snapshot_patch_validates_and_forwards_the_mapped_pick(
 
 
 @pytest.mark.parametrize(
-    ("harness", "runner_status", "retarget"),
-    [("pi", 400, False), ("pi", 200, False), ("pi", 409, True), ("acp:custom", 409, False)],
+    ("harness", "runner_status", "error", "retarget"),
+    [
+        ("pi", 400, "model_rejected", False),
+        ("pi", 200, None, False),
+        ("pi", 409, "model_rejected", True),
+        ("acp:custom", 400, "model_rejected", False),
+        ("pi", 409, "session_busy", False),
+        ("acp:custom", 409, "session_busy", False),
+        ("pi", 400, None, False),
+    ],
 )
 async def test_explicit_runtime_patch_refusal_marks_mapping(
     env: _Env,
@@ -794,6 +802,7 @@ async def test_explicit_runtime_patch_refusal_marks_mapping(
     monkeypatch: pytest.MonkeyPatch,
     harness: str,
     runner_status: int,
+    error: str | None,
     retarget: bool,
 ):
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
@@ -837,6 +846,7 @@ async def test_explicit_runtime_patch_refusal_marks_mapping(
                 "requested_model": "gateway/main",
                 "effort": "high",
                 "detail": "Runner refused the model",
+                "error": error,
             },
         )
 
@@ -853,14 +863,18 @@ async def test_explicit_runtime_patch_refusal_marks_mapping(
 
     assert response.status_code == (runner_status if runner_status != 200 else 503), response.text
     assert post.await_args.kwargs["json"]["model"] == "gateway/fast"
-    assert "gateway/main → gateway/fast" in response.text
+    model_failure = runner_status == 200 or error == "model_rejected"
+    assert ("gateway/main → gateway/fast" in response.text) is model_failure
     saved_prefs, _ = prefs.read_agent_controls("local")
     failures = saved_prefs.get("failures", {}).get(harness, {})
-    assert ("model:gateway/main" in failures) is not retarget
+    assert ("model:gateway/main" in failures) is (model_failure and not retarget)
     assert env.store.get_conversation(session.id).model_override == "gateway/main"
 
 
-async def test_managed_fork_validates_the_target_sandbox_catalog(env: _Env, db_uri: str):
+async def test_managed_fork_validates_the_target_sandbox_catalog(
+    env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch
+):
+    from omnigent.server.routes._sessions import orchestration
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 
     agent_id = await _builtin(env, "codex")
@@ -872,6 +886,14 @@ async def test_managed_fork_validates_the_target_sandbox_catalog(env: _Env, db_u
         "agent_controls",
         {"version": 1, "agents": {"codex": {"model": {"map": {"saved/fast": "gateway/fast"}}}}},
     )
+    provisioning_started = asyncio.Event()
+
+    async def capture_provision(**kwargs) -> None:
+        provisioning_started.set()
+
+    provision = AsyncMock(side_effect=capture_provision)
+    monkeypatch.setattr(orchestration, "_provision_managed_sandbox", provision)
+    monkeypatch.setattr(routes_core, "_run_managed_launch", orchestration._run_managed_launch)
 
     result = await env.client.post(
         f"/v1/sessions/{source.id}/fork",
@@ -885,6 +907,12 @@ async def test_managed_fork_validates_the_target_sandbox_catalog(env: _Env, db_u
     assert result.status_code == 201, result.text
     assert result.json()["model_override"] == "gateway/fast"
     assert result.json()["requested"] == "saved/fast"
+    await asyncio.wait_for(provisioning_started.wait(), timeout=5)
+    saved = env.store.get_conversation(result.json()["id"])
+    assert saved is not None and saved.inference_snapshot is not None
+    assert saved.inference_snapshot["runtime_config"] == env.catalog.runtime_config
+    launched = provision.await_args.kwargs["sandbox_config"].for_provider("agent_sandbox")
+    assert launched.host_config == saved.inference_snapshot["runtime_config"]
 
 
 @pytest.mark.parametrize(

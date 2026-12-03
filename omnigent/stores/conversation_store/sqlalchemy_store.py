@@ -12194,6 +12194,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         copy_model_settings: bool = True,
         copy_terminal_launch_args: bool = True,
         copy_inference_snapshot: bool = True,
+        inference_snapshot: dict[str, Any] | None = None,
         override_model_override: str | None = None,
         override_model_override_set: bool = False,
         override_reasoning_effort: str | None = None,
@@ -12272,6 +12273,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             keeps the source's saved provider binding. When ``False``, it has
             none and resolves its provider like a new session: used when the
             fork binds another agent, whose provider may differ.
+        :param inference_snapshot: Explicit provider binding for the fork,
+            taking precedence over source inheritance.
         :param override_model_override: Explicit ``model_override`` for the
             fork, applied only when ``override_model_override_set`` is
             ``True`` — then it supersedes the ``copy_model_settings`` copy
@@ -12390,6 +12393,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             copy_model_settings=copy_model_settings,
             copy_terminal_launch_args=copy_terminal_launch_args,
             copy_inference_snapshot=copy_inference_snapshot,
+            inference_snapshot=inference_snapshot,
             override_model_override=override_model_override,
             override_model_override_set=override_model_override_set,
             override_reasoning_effort=override_reasoning_effort,
@@ -12426,6 +12430,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         copy_model_settings: bool = True,
         copy_terminal_launch_args: bool = True,
         copy_inference_snapshot: bool = True,
+        inference_snapshot: dict[str, Any] | None = None,
         override_model_override: str | None = None,
         override_model_override_set: bool = False,
         override_reasoning_effort: str | None = None,
@@ -12465,10 +12470,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationMetadata, (current_workspace_id(), source_conversation_id)
             )
 
-        if copy_inference_snapshot:
-            _validate_inference_snapshot(
-                source_meta_ref.inference_snapshot if source_meta_ref else None
-            )
+        encoded_snapshot = None
+        if inference_snapshot is not None:
+            encoded_snapshot = json.dumps(inference_snapshot)
+        elif source_meta_ref is not None and copy_inference_snapshot:
+            encoded_snapshot = source_meta_ref.inference_snapshot
+        _validate_inference_snapshot(encoded_snapshot)
 
         with self._conv_session("prepare_fork_conversation") as session:
             if session.get(SqlConversation, (current_workspace_id(), new_conv_id)) is not None:
@@ -13008,11 +13015,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 id=new_conv_id,
                 kind=encoded_default_kind,
                 terminal_launch_args=source_terminal_args,
-                inference_snapshot=(
-                    source_meta_ref.inference_snapshot
-                    if source_meta_ref and copy_inference_snapshot
-                    else None
-                ),
+                inference_snapshot=encoded_snapshot,
                 project_id=resolved_project_id,
                 side_chat_parent_id=side_chat_parent_id,
             )

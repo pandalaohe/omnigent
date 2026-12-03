@@ -544,12 +544,35 @@ async def resolve_sandbox_catalog(
     service: Any = None,
 ) -> dict[str, Any]:
     """Resolve the managed sandbox provider's model catalog for one harness/agent."""
+    catalog, _ = await resolve_sandbox_catalog_and_snapshot(
+        app_state,
+        provider=provider,
+        harness=harness,
+        user_id=user_id,
+        spec=spec,
+        auth=auth,
+        service=service,
+    )
+    return catalog
+
+
+async def resolve_sandbox_catalog_and_snapshot(
+    app_state: Any,
+    *,
+    provider: str | None,
+    harness: str,
+    user_id: str | None,
+    spec: Any = None,
+    auth: Any = None,
+    service: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Return the catalog and the exact inference snapshot that produced it."""
     if service is None:
         service = _inference_service_for_state(app_state)
     try:
         snapshot = await service.prepare(provider, harness, user_id, agent_auth=auth)
         if snapshot is not None:
-            return snapshot["catalog"]
+            return snapshot["catalog"], snapshot
     except (OmnigentError, ValueError) as exc:
         return {
             "configured": True,
@@ -561,7 +584,7 @@ async def resolve_sandbox_catalog(
             "error": exc.message
             if isinstance(exc, OmnigentError)
             else "Invalid inference configuration",
-        }
+        }, None
     result: dict[str, Any] = {
         "configured": False,
         "models": [],
@@ -574,12 +597,12 @@ async def resolve_sandbox_catalog(
     target = deployment.for_provider(provider) if deployment is not None else None
     # An agent's own provider takes precedence over the sandbox's default catalog.
     if target is None or not target.managed_launch_supported or auth is not None:
-        return result
+        return result, None
     if spec is not None and (spec.executor.config.get("profile") or spec.executor.profile):
-        return result
+        return result, None
     ambient = await service.ambient_catalog(provider, harness, user_id)
     if ambient is not None:
-        return ambient
+        return ambient, None
     if target.default_model_options is not None:
         result["provider_label"] = "AI Gateway"
         try:
@@ -614,7 +637,7 @@ async def resolve_sandbox_catalog(
                 status="unavailable",
                 error="Could not load AI Gateway models. You can use Default.",
             )
-    return result
+    return result, None
 
 
 async def validate_saved_selection(

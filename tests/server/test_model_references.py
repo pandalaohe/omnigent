@@ -3031,3 +3031,17 @@ async def test_managed_session_choice_empty_map_keeps_base_host_candidate_and_al
             assert mapped.notes[0]["outcome"] == "mapped"
         else:
             catalog.assert_not_awaited()
+
+    host.hello.configured_harnesses["codex"] = False
+    request = await context_request(
+        env.app, OWNER, HOST, settings, None, load_controls=True, managed=True
+    )
+    verified = choose(
+        settings, "work", replace(request, pin="mapped"), {}, {}, {}, {}, {}, now=100.0
+    )
+    assert verified.link is not None and verified.link.model == "sandbox/only"
+    unmapped = choose(
+        settings, "work", replace(request, pin="sandbox_only"), {}, {}, {}, {}, {}, now=100.0
+    )
+    assert unmapped.link is None
+    assert any(candidate.why == "unavailable" for candidate in unmapped.skipped)

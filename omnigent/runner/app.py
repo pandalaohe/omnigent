@@ -16134,7 +16134,8 @@ def create_runner_app(
                 )
             if conversation_id in _active_turns:
                 return JSONResponse(
-                    {"detail": f"{runtime} session is running a turn."}, status_code=409
+                    {"error": "session_busy", "detail": f"{runtime} session is running a turn."},
+                    status_code=409,
                 )
             fields = (
                 ("model", "effort", "preserve_effort")

@@ -1176,6 +1176,7 @@ def _context_request(
     default_models: dict[str, str | None] = {}
     default_agents = {link.agent_id for link in ordered_links(settings) if link.model is None}
     unavailable = set()
+    routing_host_unready = set()
     host_store = getattr(app.state, "host_store", None)
     host_row = host_store.get_host(host) if host_store is not None else None
     registry = getattr(app.state, "host_registry", None)
@@ -1204,10 +1205,11 @@ def _context_request(
             default_models[agent_id] = _resolve_llm_model(
                 probe, agent_store=agents, agent_cache=cache
             )
-        if (
-            managed_models is None or managed_models.get(agent_id) is None
-        ) and harness_launch_availability(harness, readiness)[0] is False:
-            unavailable.add(agent_id)
+        if harness_launch_availability(harness, readiness)[0] is False:
+            if managed_models and managed_models.get(agent_id):
+                routing_host_unready.add(agent_id)
+            else:
+                unavailable.add(agent_id)
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
     prefs_store = getattr(app.state, "user_preferences_store", None)
     controls_doc: Mapping[str, Any] | None = None
@@ -1351,6 +1353,7 @@ def _context_request(
         harnesses=catalog_harnesses,
         controls=controls_doc,
         managed_models=managed_models,
+        routing_host_unready=frozenset(routing_host_unready),
     )
     return replace(
         request, link_exclusions=external_link_exclusions(app, settings, request, time.time())

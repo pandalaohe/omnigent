@@ -8888,7 +8888,10 @@ def register_core_routes(
                     err_msg = (
                         detail if isinstance(detail, str) else f"{runtime} settings were rejected."
                     )
-                    if live_model_change:
+                    if (
+                        live_model_change
+                        and _runner_reply_field(data, "error") == "model_rejected"
+                    ):
                         err_msg = await _record_patch_model_failure(err_msg)
                     raise OmnigentError(
                         err_msg,
@@ -8904,12 +8907,17 @@ def register_core_routes(
                         if isinstance(detail, str)
                         else f"{runtime} settings could not be confirmed."
                     )
-                    if live_model_change:
-                        err_msg = await _record_patch_model_failure(err_msg)
                     raise OmnigentError(
                         err_msg,
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
+                model_unconfirmed = not concrete_reported_model(
+                    _runner_reply_field(data, "model")
+                ) or (
+                    changes.get("model") is not None
+                    and _runner_reply_field(data, "requested_model" if pi_rpc else "model")
+                    != changes["model"]
+                )
                 try:
                     if pi_rpc:
                         pi_settings = PiSessionSettingsReadback.model_validate_json(data)
@@ -8917,7 +8925,7 @@ def register_core_routes(
                         acp_settings = AcpSessionSettingsReadback.model_validate_json(data)
                 except ValidationError as exc:
                     err_msg = f"Invalid {runtime} settings readback."
-                    if live_model_change:
+                    if live_model_change and status == 200 and model_unconfirmed:
                         err_msg = await _record_patch_model_failure(err_msg)
                     raise OmnigentError(err_msg, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
                 if pi_settings is not None:
@@ -8938,20 +8946,15 @@ def register_core_routes(
                             clear_effort = True
                     else:
                         if (
-                            not concrete_reported_model(pi_settings.model)
+                            model_unconfirmed
                             or not pi_settings.effort
-                            or (
-                                changes.get("model") is not None
-                                and _runner_reply_field(data, "requested_model")
-                                != changes["model"]
-                            )
                             or (
                                 changes.get("effort") is not None
                                 and changes["effort"] != pi_settings.effort
                             )
                         ):
                             err_msg = "Pi did not confirm the requested setting."
-                            if live_model_change:
+                            if live_model_change and model_unconfirmed:
                                 err_msg = await _record_patch_model_failure(err_msg)
                             raise OmnigentError(
                                 err_msg,
@@ -9978,6 +9981,7 @@ def register_core_routes(
             configured_snapshot,
             model_destination_catalog,
             model_destination_record,
+            resolve_sandbox_catalog_and_snapshot,
             validate_saved_selection,
         )
 
@@ -10209,6 +10213,7 @@ def register_core_routes(
         # label group records the outcome, so the clone never inherits the
         # source's rule as if it had chosen that model itself.
         fork_resolution: Any | None = None
+        fork_inference_snapshot: dict[str, Any] | None = None
         fork_harness = await asyncio.to_thread(
             _resolve_harness,
             target_conversation,
@@ -10221,7 +10226,7 @@ def register_core_routes(
 
         async def _resolve_fork_model(selected: str | None) -> str | None:
             """Map one fork model pick once, refusing an unproven target."""
-            nonlocal fork_resolution
+            nonlocal fork_resolution, fork_inference_snapshot
             if selected is None or not fork_harness:
                 return selected
             prefs = getattr(request.app.state, "user_preferences_store", None)
@@ -10250,27 +10255,32 @@ def register_core_routes(
                 == selected
             ):
                 return selected
-            fork_spec = (
-                await asyncio.to_thread(
+            if fork_managed and not source_configured:
+                fork_spec = await asyncio.to_thread(
                     _load_agent_spec_for_session,
                     target_conversation,
                     agent_store,
                     base_agent,
                     agent_cache=agent_cache,
                 )
-                if fork_managed and not source_configured
-                else None
-            )
-            catalog = await model_destination_catalog(
-                request.app.state,
-                harness=fork_harness,
-                snapshot=source.inference_snapshot,
-                managed=fork_managed,
-                provider=body.sandbox_provider,
-                host=fork_host,
-                user_id=fork_owner,
-                spec=fork_spec,
-            )
+                catalog, fork_inference_snapshot = await resolve_sandbox_catalog_and_snapshot(
+                    request.app.state,
+                    harness=fork_harness,
+                    provider=body.sandbox_provider,
+                    user_id=fork_owner,
+                    spec=fork_spec,
+                    auth=fork_spec.executor.auth if fork_spec is not None else None,
+                )
+            else:
+                catalog = await model_destination_catalog(
+                    request.app.state,
+                    harness=fork_harness,
+                    snapshot=source.inference_snapshot,
+                    managed=fork_managed,
+                    provider=body.sandbox_provider,
+                    host=fork_host,
+                    user_id=fork_owner,
+                )
             if (record := model_destination_record(catalog)) is not None:
                 context.records = {fork_harness: record}
             fork_resolution = context.resolve_required(fork_harness, selected, "fork")
@@ -10835,9 +10845,14 @@ def register_core_routes(
             else dropped_label_keys
         )
 
+        fork_conversation = conversation_store.fork_conversation
+        if fork_inference_snapshot is not None:
+            fork_conversation = partial(
+                fork_conversation, inference_snapshot=fork_inference_snapshot
+            )
         try:
             new_conv = await asyncio.to_thread(
-                conversation_store.fork_conversation,
+                fork_conversation,
                 source_id,
                 project_admission="inherit",
                 title=body.title if kept_title is None else kept_title,
