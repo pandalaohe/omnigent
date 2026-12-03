@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { AnalysisSection } from "./UsageAnalysisPanel";
-import { analysisSections } from "./UsageAnalysisRail";
+import { getAnalysisSections } from "./UsageAnalysisRail";
+import { t, usageLocaleCode } from "./usageText";
 import {
   analysisValueText,
   fetchUsageRequests,
@@ -33,16 +34,17 @@ function formatDayWeekday(day: string, tz: string, nowSec: number): string {
   const parts = day.split("-").map(Number);
   if (parts.length !== 3 || parts.some((part) => !Number.isFinite(part))) return "";
   const probe = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 12, 0, 0));
-  const weekday = new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: "UTC" }).format(
-    probe,
-  );
+  const weekday = new Intl.DateTimeFormat(usageLocaleCode(), {
+    weekday: "short",
+    timeZone: "UTC",
+  }).format(probe);
   const today = new Intl.DateTimeFormat("sv-SE", {
     timeZone: tz,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
   }).format(new Date(nowSec * 1000));
-  return day === today ? `${weekday} · Today` : weekday;
+  return day === today ? `${weekday} · ${t("today")}` : weekday;
 }
 
 function formatRequestTime(at: string, tz: string): string {
@@ -194,32 +196,34 @@ export function V2Records({
     });
   }
 
+  const sections = getAnalysisSections();
   return (
-    <AnalysisSection id="records" title={analysisSections.records}>
+    <AnalysisSection id="records" title={sections.records}>
       {days.length === 0 ? (
         <p className="usage-caption">
-          {filter.range === "custom"
-            ? "Daily records are available for ranges up to 92 days."
-            : "No daily records in this range."}
+          {filter.range === "custom" ? t("dailyRecordsRangeLimit") : t("noDailyRecords")}
         </p>
       ) : (
         <>
           <p className="usage-caption">
-            {days.length} {days.length === 1 ? "day" : "days"} · Expand a day for hourly usage (
-            {data.tz})
+            {t("daysExpandHint", {
+              count: days.length,
+              unit: days.length === 1 ? t("dayUnitOne") : t("dayUnitMany"),
+              tz: data.tz,
+            })}
           </p>
           <div className="ua-rec-scroll">
-            <div className="ua-rec-table" role="table" aria-label={analysisSections.records}>
+            <div className="ua-rec-table" role="table" aria-label={sections.records}>
               <div className="ua-rec-head" role="row">
-                <span role="columnheader">Date</span>
-                <span role="columnheader">Hours</span>
-                <span role="columnheader">Requests</span>
-                <span role="columnheader">Token</span>
-                <span role="columnheader">At API price</span>
-                <span role="columnheader">Composition</span>
-                <span role="columnheader">Failed</span>
+                <span role="columnheader">{t("dateLabel")}</span>
+                <span role="columnheader">{t("hoursLabel")}</span>
+                <span role="columnheader">{t("requestsLabel")}</span>
+                <span role="columnheader">{t("overviewTokens")}</span>
+                <span role="columnheader">{t("atApiPrice")}</span>
+                <span role="columnheader">{t("compositionLabel")}</span>
+                <span role="columnheader">{t("eventsAlert")}</span>
                 <span role="columnheader" className="sr-only">
-                  Expand
+                  {t("expandLabel")}
                 </span>
               </div>
               {pageDays.map((day) => {
@@ -331,20 +335,24 @@ export function V2Records({
             </div>
           </div>
           {totalPages > 1 ? (
-            <div className="ua-rec-pager" aria-label="Daily records pagination">
+            <div className="ua-rec-pager" aria-label={t("dailyRecordsPagination")}>
               <span className="usage-caption">
-                Page {page + 1} / {totalPages} · {DAYS_PER_PAGE} days per page
+                {t("pageSlashTotalDays", {
+                  page: page + 1,
+                  total: totalPages,
+                  size: DAYS_PER_PAGE,
+                })}
               </span>
               <div className="ua-rec-pager-actions">
                 <button type="button" disabled={page === 0} onClick={() => goToPage(page - 1)}>
-                  Previous
+                  {t("previousShort")}
                 </button>
                 <button
                   type="button"
                   disabled={page >= totalPages - 1}
                   onClick={() => goToPage(page + 1)}
                 >
-                  Next
+                  {t("nextShort")}
                 </button>
               </div>
             </div>
@@ -395,23 +403,27 @@ function DayHoursPanel({
     <div className="ua-rec-hours" data-testid={`day-hours-${day}`}>
       {query.isPending ? (
         <p className="usage-caption" role="status">
-          Reading hourly records…
+          {t("readingHourlyRecords")}
         </p>
       ) : query.error ? (
         <p className="usage-caption" role="alert">
-          Hourly records could not be read. {query.error.message}
+          {t("hourlyUsageFailed", { message: query.error.message })}
         </p>
       ) : hours.length === 0 ? (
-        <p className="usage-caption">No hourly usage recorded for {day}.</p>
+        <p className="usage-caption">{t("noHourlyUsageForDay", { day })}</p>
       ) : (
-        <div className="ua-rec-hours-list" role="table" aria-label={`Hourly usage for ${day}`}>
+        <div
+          className="ua-rec-hours-list"
+          role="table"
+          aria-label={t("hourlyUsageForDayAria", { day })}
+        >
           <div className="ua-rec-hour-head" role="row">
-            <span role="columnheader">Hour</span>
-            <span role="columnheader">Requests</span>
-            <span role="columnheader">Token</span>
-            <span role="columnheader">At API price</span>
-            <span role="columnheader">Top Host · Agent · Model</span>
-            <span role="columnheader">Failed</span>
+            <span role="columnheader">{t("hourLabel")}</span>
+            <span role="columnheader">{t("requestsLabel")}</span>
+            <span role="columnheader">{t("overviewTokens")}</span>
+            <span role="columnheader">{t("atApiPrice")}</span>
+            <span role="columnheader">{t("topHostAgentModel")}</span>
+            <span role="columnheader">{t("failedLabel")}</span>
           </div>
           {hours.map((hour) => {
             const reqOpen = allowRequests && openRequestHour === hour.start;
@@ -443,7 +455,7 @@ function DayHoursPanel({
                         aria-expanded={reqOpen}
                         onClick={() => setOpenRequestHour(reqOpen ? null : hour.start)}
                       >
-                        逐条
+                        {t("perRequestTab")}
                         {reqOpen ? (
                           <ChevronDownIcon size={13} aria-hidden="true" />
                         ) : (
@@ -453,12 +465,12 @@ function DayHoursPanel({
                     ) : (
                       <UsageTip
                         model={{
-                          title: "逐条",
-                          rows: [{ label: "状态", value: "逐条读取没有配置" }],
+                          title: t("perRequestTab"),
+                          rows: [{ label: t("statusLabel"), value: t("perRequestNotConfigured") }],
                         }}
                         tapOpens
                       >
-                        <span className="ua-rec-req-disabled">逐条读取没有配置</span>
+                        <span className="ua-rec-req-disabled">{t("perRequestNotConfigured")}</span>
                       </UsageTip>
                     )}
                   </span>
@@ -484,9 +496,9 @@ function DayHoursPanel({
         </div>
       )}
       <div className="ua-rec-hours-foot">
-        <span className="usage-caption">Hour is the finest aggregated unit</span>
+        <span className="usage-caption">{t("hourFinestUnit")}</span>
         <button type="button" className="ua-rec-focus-day" onClick={() => onSelectDay(day)}>
-          Filter above to {day}
+          {t("filterAboveToDay", { day })}
         </button>
       </div>
     </div>
@@ -556,14 +568,14 @@ function HourRequestsPanel({
             return;
           }
           if (err.status === 504) {
-            setError({ kind: "other", message: "逐条读取超时" });
+            setError({ kind: "other", message: t("perRequestTimedOut") });
             setLoading(false);
             return;
           }
           if (err.status === 404 && err.detail === "no_gateway_binding") {
             setError({
               kind: "unbound",
-              message: "No gateway account is linked to this selection.",
+              message: t("noGatewayAccountLinked"),
             });
             setLoading(false);
             return;
@@ -574,7 +586,7 @@ function HourRequestsPanel({
         }
         setError({
           kind: "other",
-          message: err instanceof Error ? err.message : "Could not read requests",
+          message: err instanceof Error ? err.message : t("couldNotReadRequests"),
         });
         setLoading(false);
       });
@@ -605,12 +617,12 @@ function HourRequestsPanel({
     <div className="ua-rec-reqs" data-testid={`hour-requests-${hour}`}>
       {!loading && !error && pageData?.state === "partial" ? (
         <p className="usage-caption" role="status">
-          Gateway records for this hour are incomplete.
+          {t("gatewayRecordsIncomplete")}
         </p>
       ) : null}
       {loading ? (
         <p className="usage-caption" role="status">
-          Reading requests…
+          {t("readingRequests")}
         </p>
       ) : error?.kind === "unbound" ? (
         <p className="usage-caption" role="status">
@@ -620,27 +632,27 @@ function HourRequestsPanel({
         <div className="ua-rec-req-error" role="alert">
           <span>{error.message}</span>
           <button type="button" onClick={() => setAttempt((count) => count + 1)}>
-            重试
+            {t("retryButton")}
           </button>
         </div>
       ) : pageData?.state === "expired" ? (
         <p className="usage-caption" role="status">
-          Gateway records for this hour have expired.
+          {t("gatewayRecordsExpired")}
         </p>
       ) : !pageData || pageData.rows.length === 0 ? (
         pageData?.state === "partial" ? null : (
-          <p className="usage-caption">No gateway requests in this hour.</p>
+          <p className="usage-caption">{t("noGatewayRequestsHour")}</p>
         )
       ) : (
         <>
-          <div className="ua-rec-req-table" role="table" aria-label="Per-request usage">
+          <div className="ua-rec-req-table" role="table" aria-label={t("perRequestUsage")}>
             <div className="ua-rec-req-head" role="row">
-              <span role="columnheader">Time</span>
-              <span role="columnheader">Host · Agent · Model</span>
-              <span role="columnheader">Tokens</span>
-              <span role="columnheader">Cost</span>
-              <span role="columnheader">Latency</span>
-              <span role="columnheader">Status</span>
+              <span role="columnheader">{t("timeLabel")}</span>
+              <span role="columnheader">{t("hostAgentModel")}</span>
+              <span role="columnheader">{t("tokensLabel")}</span>
+              <span role="columnheader">{t("overviewCost")}</span>
+              <span role="columnheader">{t("latencyLabel")}</span>
+              <span role="columnheader">{t("statusLabel")}</span>
             </div>
             {pageData.rows.map((row) => {
               const hostName = row.host ? label("host", row.host) : "—";
@@ -650,7 +662,7 @@ function HourRequestsPanel({
               const split = tokenClassSummary(row);
               const statusText =
                 row.status === "ok"
-                  ? "OK"
+                  ? t("statusOk")
                   : [row.status, row.http_status, row.error_class].filter(Boolean).join(" · ");
               return (
                 <div key={row.id} className="ua-rec-req-row" role="row" data-request-id={row.id}>
@@ -675,16 +687,16 @@ function HourRequestsPanel({
               );
             })}
           </div>
-          <div className="ua-rec-pager" aria-label="Per-request pagination">
+          <div className="ua-rec-pager" aria-label={t("perRequestPagination")}>
             <span className="usage-caption">
-              Page {pageIndex + 1} · {REQUESTS_PER_PAGE} per page
+              {t("pagePerPage", { page: pageIndex + 1, size: REQUESTS_PER_PAGE })}
             </span>
             <div className="ua-rec-pager-actions">
               <button type="button" disabled={pageIndex === 0} onClick={prevPage}>
-                Previous
+                {t("previousShort")}
               </button>
               <button type="button" disabled={!pageData.next_cursor} onClick={nextPage}>
-                Next
+                {t("nextShort")}
               </button>
             </div>
           </div>

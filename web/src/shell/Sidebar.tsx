@@ -1,4 +1,5 @@
 import { AgentBadge } from "@/components/AgentBadge";
+import { t as usageText } from "@/pages/usageBoard/usageText";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
 import { copyText } from "@/lib/clipboard";
 import { AGENT_TEMPLATE_LABEL } from "@/lib/customAgentsApi";
@@ -1939,7 +1940,7 @@ function SidebarImpl({
                           : "text-muted-foreground",
                       )}
                     />
-                    Usage board
+                    {usageText("boardTitle")}
                   </Link>
                 </Button>
               )}

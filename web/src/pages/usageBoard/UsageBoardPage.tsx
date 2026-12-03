@@ -1,6 +1,5 @@
 import { Link, useSearchParams } from "@/lib/routing";
-import { boardExitProps, usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
-import { SettingsIcon } from "lucide-react";
+import { usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
 
 import { Button } from "@/components/ui/button";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
@@ -13,7 +12,6 @@ import {
 } from "./UsageAccountCost";
 import { UsageBoardFrame } from "./UsageBoardFrame";
 import { UsageEvents } from "./UsageEvents";
-import { UsageModelPoolsLink } from "./UsageModelPoolsLink";
 import { UsageName } from "./UsageName";
 import { UsagePricingSummary } from "./UsagePricingPanel";
 import { UsageRing } from "./UsageRing";
@@ -41,27 +39,31 @@ export function UsageBoardPage() {
 
   const board = useUsageContextPreferences().board;
   const overview = useUsageOverview(true);
-  const [search] = useSearchParams();
-  const accounts = boardBands(board, overview.data?.accounts ?? []).flatMap(
-    (band) => band.accounts,
-  );
+  const [search, setSearch] = useSearchParams();
+  const rawAccounts = overview.data?.accounts ?? [];
+  const accounts = boardBands(board, rawAccounts).flatMap((band) => band.accounts);
   const selected = search.get("account");
   const account = accounts.find((item) => item.id === selected);
-  const settings = account
-    ? boardPath(usageAccountSubpagePath(account.id, "settings"))
-    : "/settings/general#usage-settings";
   const reads = useOverviewCostReads(account?.id, accounts.length > 0);
   const shown = account ? [account] : accounts;
   const selectedRange = overviewRange(search.get("range"));
 
   function selectAccount(id?: string) {
     const next = new URLSearchParams(search);
+    next.delete("settings");
     if (id) next.set("account", id);
     else next.delete("account");
     return { search: next.toString() };
   }
 
+  function openSettings() {
+    const next = new URLSearchParams(search);
+    next.set("settings", "1");
+    setSearch(next);
+  }
+
   const details = new URLSearchParams(search);
+  details.delete("settings");
   details.set("view", "details");
 
   return (
@@ -70,13 +72,6 @@ export function UsageBoardPage() {
       generatedAt={overview.data?.generated_at}
       loading={overview.isPending}
       error={overview.error}
-      actions={
-        <Button variant="ghost" size="icon" asChild aria-label={t("overviewSettings")}>
-          <Link {...(account ? {} : boardExitProps())} to={settings}>
-            <SettingsIcon className="size-4" aria-hidden="true" />
-          </Link>
-        </Button>
-      }
     >
       <nav className="usage-overview-accounts" aria-label={t("overviewAccounts")}>
         <Link to={selectAccount()} aria-current={!account ? "true" : undefined}>
@@ -94,7 +89,7 @@ export function UsageBoardPage() {
         ))}
       </nav>
       {selected && !account && !overview.error ? (
-        <p className="usage-card usage-caption">This account is not on the board any more.</p>
+        <p className="usage-card usage-caption">{t("accountGone")}</p>
       ) : accounts.length ? (
         <div data-testid="usage-overview">
           <div className="usage-account-heading">
@@ -103,12 +98,20 @@ export function UsageBoardPage() {
             </h2>
             {account?.plan ? <p className="usage-caption usage-wrap">{account.plan}</p> : null}
             {account ? (
-              <Link
-                className="inline-flex min-h-11 items-center text-sm underline"
-                to={{ search: details.toString() }}
-              >
-                Account details
-              </Link>
+              <div className="flex flex-wrap items-center gap-3">
+                <Link
+                  className="inline-flex min-h-11 items-center text-sm underline"
+                  to={{ search: details.toString() }}
+                >
+                  {t("accountDetails")}
+                </Link>
+                <Link
+                  className="inline-flex min-h-11 items-center text-sm underline"
+                  to={boardPath(usageAccountSubpagePath(account.id, "settings"))}
+                >
+                  {t("accountSettings")}
+                </Link>
+              </div>
             ) : null}
           </div>
           <div className="usage-overview">
@@ -174,16 +177,28 @@ export function UsageBoardPage() {
               <UsageAccountCost account={account} accounts={shown} reads={reads} />
               <div className="usage-overview-meta">
                 <UsagePricingSummary accounts={shown} amounts={reads.period.data?.accounts} />
-                <section className="usage-card">
-                  <h2 className="usage-card-title">{t("overviewUsedIn")}</h2>
-                  <UsageModelPoolsLink />
-                </section>
               </div>
             </div>
           </div>
         </div>
+      ) : rawAccounts.length === 0 && !overview.error ? (
+        <section
+          className="usage-card flex flex-col items-start gap-3"
+          data-testid="usage-empty-state"
+        >
+          <h2 className="text-sm font-semibold text-foreground">{t("emptyNoSourceTitle")}</h2>
+          <p className="usage-caption">{t("emptyNoSourceBody")}</p>
+          <Button type="button" size="sm" onClick={openSettings}>
+            {t("emptyConnectAction")}
+          </Button>
+        </section>
       ) : (
-        <p className="usage-card usage-caption">{t("overviewEmpty")}</p>
+        <section className="usage-card flex flex-col items-start gap-3">
+          <p className="usage-caption">{t("overviewEmpty")}</p>
+          <Button type="button" size="sm" variant="outline" onClick={openSettings}>
+            {t("settingsOpenModule")}
+          </Button>
+        </section>
       )}
     </UsageBoardFrame>
   );

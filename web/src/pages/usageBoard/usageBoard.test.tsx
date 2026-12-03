@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -172,10 +172,8 @@ describe("board", () => {
     expect(screen.getByTestId("board-location")).toHaveTextContent(
       "/usage/board?theme=dark&account=codex#quota",
     );
-    expect(screen.getByTestId("usage-overview").closest("[data-usage-theme]")).toHaveAttribute(
-      "data-usage-theme",
-      "dark",
-    );
+    expect(screen.getByTestId("usage-overview").closest(".usage-scroll")).toHaveClass("dark");
+    expect(document.querySelector("[data-usage-theme]")).toBeNull();
     expect(screen.getByRole("link", { name: "Account details" })).toHaveAttribute(
       "href",
       "/usage/board?theme=dark&account=codex&view=details",
@@ -188,7 +186,10 @@ describe("board", () => {
     expect(screen.getByTestId("board-location")).toHaveTextContent(
       `/frame/usage/board/analysis${suffix}`,
     );
-    expect(screen.getByRole("heading", { level: 1 }).closest("[data-usage-theme]")).toBeNull();
+    const scroll = screen.getByRole("heading", { level: 1 }).closest(".usage-scroll");
+    expect(scroll).not.toHaveClass("dark");
+    expect(scroll).not.toHaveClass("light");
+    expect(document.querySelector("[data-usage-theme]")).toBeNull();
   });
 
   it("shows the stale reading and the value-only quota on their selected account", () => {
@@ -229,11 +230,11 @@ describe("board", () => {
     expect(await screen.findByText("This account is not on the board any more.")).toBeTruthy();
   });
 
-  it("tells the visitor where the switch is when the module is off for them", () => {
+  it("keeps the direct route open when the sidebar item is hidden", () => {
     mocks.board.current = { ...mocks.board.current, enabled: false };
     renderRoute();
-    expect(screen.getByText("Usage board is off")).toBeTruthy();
-    expect(screen.getByText("Turn it on in Settings")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1, name: "Usage" })).toBeTruthy();
+    expect(screen.queryByText("Usage board is off")).toBeNull();
   });
 
   it("keeps account and account settings sub-routes reachable when the board switch is off", async () => {
@@ -255,7 +256,66 @@ describe("board", () => {
   it("says the deployment turned the module off rather than showing an empty board", () => {
     mocks.info.current = { usage_board_enabled: false } as unknown as ServerInfo;
     renderRoute();
-    expect(screen.getByText("Usage board is off on this server")).toBeTruthy();
+    expect(screen.getByText("Usage is off on this server")).toBeTruthy();
+  });
+
+  it("shows the empty state CTA and opens the settings drawer via ?settings=1", () => {
+    mocks.info.current = {
+      usage_board_enabled: true,
+      single_user: true,
+      push_credentials_required: false,
+    } as unknown as ServerInfo;
+    renderRoute();
+    const empty = screen.getByTestId("usage-empty-state");
+    expect(within(empty).getByText("No usage source connected yet")).toBeTruthy();
+    fireEvent.click(within(empty).getByRole("button", { name: "Connect a source" }));
+    expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board?settings=1");
+    const drawer = screen.getByRole("dialog", { name: "Usage settings" });
+    expect(within(drawer).getByRole("heading", { name: "Connect" })).toBeTruthy();
+    expect(within(drawer).getByRole("heading", { name: "Pricing" })).toBeTruthy();
+    expect(within(drawer).getByRole("heading", { name: "Display" })).toBeTruthy();
+    expect(within(drawer).getByRole("heading", { name: "Quota rules" })).toBeTruthy();
+    expect(within(drawer).getByText("Server deployment only")).toBeTruthy();
+    expect(within(drawer).getByText(/No key needed on this machine/i)).toBeTruthy();
+    expect(within(drawer).queryByRole("link", { name: "Manage API keys in Settings" })).toBeNull();
+    fireEvent.change(within(drawer).getByRole("combobox", { name: "Source type" }), {
+      target: { value: "Custom report" },
+    });
+    fireEvent.click(screen.getByRole("option", { name: "Custom report" }));
+    expect(drawer.querySelector("pre")?.textContent ?? "").not.toContain("Authorization: Bearer");
+  });
+
+  it("gates the API keys link and bearer header in Connect on push_credentials_required and api_keys_available", () => {
+    mocks.info.current = {
+      usage_board_enabled: true,
+      single_user: false,
+      push_credentials_required: true,
+      api_keys_available: true,
+    } as unknown as ServerInfo;
+    const first = renderRoute("/usage/board?settings=1");
+    let drawer = screen.getByRole("dialog", { name: "Usage settings" });
+    expect(
+      within(drawer).getByRole("link", { name: "Manage API keys in Settings" }),
+    ).toHaveAttribute("href", "/settings/api-keys");
+    fireEvent.change(within(drawer).getByRole("combobox", { name: "Source type" }), {
+      target: { value: "Custom report" },
+    });
+    fireEvent.click(screen.getByRole("option", { name: "Custom report" }));
+    expect(drawer.querySelector("pre")?.textContent ?? "").toContain(
+      "Authorization: Bearer $USAGE_KEY",
+    );
+    first.unmount();
+
+    mocks.info.current = {
+      usage_board_enabled: true,
+      single_user: false,
+      push_credentials_required: true,
+      api_keys_available: false,
+    } as unknown as ServerInfo;
+    renderRoute("/usage/board?settings=1");
+    drawer = screen.getByRole("dialog", { name: "Usage settings" });
+    expect(within(drawer).queryByRole("link", { name: "Manage API keys in Settings" })).toBeNull();
+    expect(within(drawer).queryByText("Server deployment only")).toBeNull();
   });
 
   it("shows the loading state while the first read is in flight", () => {

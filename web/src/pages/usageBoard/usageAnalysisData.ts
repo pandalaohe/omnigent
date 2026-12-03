@@ -6,6 +6,7 @@ import { usageJson } from "./usagePriceSourceData";
 import { usageRangeQuery, type UsageRange } from "./UsageRangeControl";
 import { USAGE_BOARD_POLL_MS } from "./usageBoardData";
 import { formatRingPercent } from "./usageBoardFormat";
+import { t } from "./usageText";
 
 export type AnalysisDimension = "account" | "pool" | "model";
 export type AnalysisGroup = AnalysisDimension | "card" | "host" | "agent";
@@ -457,7 +458,7 @@ export function analysisValueText(
   value: AnalysisValue | null | undefined,
   unit: "money" | "ratio" | "percent" | "quota" | "number" = "money",
 ): string {
-  if (!value?.formatted?.low || value.state === "unknown") return "Unknown";
+  if (!value?.formatted?.low || value.state === "unknown") return t("overviewUnknown");
   const symbol =
     unit === "quota"
       ? "$"

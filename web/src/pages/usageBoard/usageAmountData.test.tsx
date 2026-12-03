@@ -344,7 +344,7 @@ it("opens Analysis from overview cost and reaches ranged Issues", async () => {
   const summary = await screen.findByRole("region", { name: "Cost" });
   await waitFor(() => expect(summary.textContent).toContain("$"));
   fireEvent.click(within(summary).getByRole("link", { name: "View in Analysis" }));
-  await screen.findByRole("heading", { name: "Usage board", level: 1 });
+  await screen.findByRole("heading", { name: "Usage", level: 1 });
   await screen.findByRole("table", { name: "Each item" });
   fireEvent.click(screen.getByText("Analysis tools"));
   fireEvent.click(screen.getByRole("link", { name: "Issues" }));
@@ -390,7 +390,7 @@ it("keeps missing usage, request counts and Previous absent instead of inventing
   expect(screen.getByRole("button", { name: "—" })).toBeTruthy();
 });
 
-it("reports a failed activity read and does not fetch while the user switch is off", async () => {
+it("keeps /usage/board reachable and fetching even when the sidebar switch is off", async () => {
   fetchMock.mockImplementation(async (path: string) =>
     path.includes("/analysis")
       ? new Response(JSON.stringify({ detail: "Hours unavailable" }), { status: 503 })
@@ -402,12 +402,13 @@ it("reports a failed activity read and does not fetch while the user switch is o
   fetchMock.mockClear();
   patchUsageBoardPreferences({ enabled: false });
   mount();
-  expect(screen.getByText("Usage board is off")).toBeTruthy();
-  expect(fetchMock).not.toHaveBeenCalled();
+  expect(await screen.findByRole("heading", { name: "Usage", level: 1 })).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalled();
   cleanup();
+  fetchMock.mockClear();
   mount("/usage/board");
-  expect(screen.getByText("Usage board is off")).toBeTruthy();
-  expect(fetchMock).not.toHaveBeenCalled();
+  expect(await screen.findByRole("heading", { name: "Usage", level: 1 })).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalled();
 });
 
 it("loads Issues, account activity and account models while the board switch is off", async () => {

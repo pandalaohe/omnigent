@@ -63,8 +63,9 @@ it.each(["", "?account=codex"])(
   async (query) => {
     const { container } = mountOverview(query);
     await screen.findByTestId("usage-overview");
-    for (const label of ["Quota", "Cost", "Card pricing", "Used in", "Hosts", "Event history"])
+    for (const label of ["Quota", "Cost", "Card pricing", "Hosts", "Event history"])
       expect(screen.getByRole("heading", { name: label })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Used in" })).toBeNull();
     expect(container.querySelector(".usage-tiles, .usage-strip")).toBeNull();
     const cells = screen.getByRole("group", { name: "Cost time range" });
     expect(within(cells).getAllByRole("button")).toHaveLength(4);

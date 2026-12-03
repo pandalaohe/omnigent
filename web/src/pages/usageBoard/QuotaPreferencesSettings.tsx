@@ -20,6 +20,7 @@ import { useQuery } from "@tanstack/react-query";
 import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { listCallingDefaultCatalogs } from "@/lib/callingDefaultsApi";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
+import { t } from "./usageText";
 
 interface Draft {
   quotaTightBelowPct: string;
@@ -100,7 +101,7 @@ export function QuotaPreferencesSettings() {
     const rejected = (event: Event) => {
       const namespace = (event as CustomEvent<{ namespace: string }>).detail?.namespace;
       if (namespace === "session_collab") {
-        setError("The server rejected these settings. Review the values and save again.");
+        setError(t("quotaServerRejected"));
         setSaved(false);
       }
     };
@@ -117,12 +118,14 @@ export function QuotaPreferencesSettings() {
   const renderPeriodEditor = useCallback(
     (row: { period: string }, patch: (next: Partial<{ period: string }>) => void, key: string) => (
       <label className="block text-sm font-medium">
-        {quotaItems.find((item) => item.key === key)?.label ?? key} period
+        {t("quotaItemPeriodLabel", {
+          item: quotaItems.find((item) => item.key === key)?.label ?? key,
+        })}
         <Input
           className="mt-1"
           type="text"
           maxLength={32}
-          placeholder="e.g. 5h"
+          placeholder={t("quotaPeriodPlaceholder")}
           value={row.period}
           onChange={(event) => patch({ period: event.target.value })}
         />
@@ -135,18 +138,18 @@ export function QuotaPreferencesSettings() {
     const tight = parsePercentage(draft.quotaTightBelowPct);
     const low = parsePercentage(draft.quotaLowBelowPct);
     if (low === null || tight === null || low <= 0 || low >= tight || tight > 100) {
-      setError("Use percentages where 0 < low < tight ≤ 100.");
+      setError(t("quotaPctOrderError"));
       return;
     }
     const floorText = draft.quotaFloorPct.trim();
     const floor = floorText === "" ? null : parsePercentage(floorText);
     if (floorText !== "" && (floor === null || floor < 0 || floor > 100)) {
-      setError("Remaining quota floor must be between 0 and 100, or blank.");
+      setError(t("quotaFloorRangeError"));
       return;
     }
     const defaultPeriod = draft.quotaPeriodDefault.trim();
     if (defaultPeriod && !QUOTA_PERIOD_PATTERN.test(defaultPeriod)) {
-      setError("Period names must use 1–32 letters, digits, underscores or hyphens.");
+      setError(t("quotaPeriodNameError"));
       return;
     }
     const periods: SessionCollabPreferences["quotaPeriods"] = {};
@@ -159,9 +162,7 @@ export function QuotaPreferencesSettings() {
         !QUOTA_PERIOD_PATTERN.test(row.period) ||
         scopes.has(scope)
       ) {
-        setError(
-          "Choose an agent and a valid period for every exception. Each Agent / Model combination can appear once.",
-        );
+        setError(t("quotaExceptionInvalidError"));
         return;
       }
       scopes.add(scope);
@@ -169,11 +170,11 @@ export function QuotaPreferencesSettings() {
     for (const [product, row] of Object.entries(draft.quotaPeriods)) {
       const period = row.period.trim();
       if (period === "") {
-        setError("Enter a period for each exception, or remove it.");
+        setError(t("quotaExceptionBlankError"));
         return;
       }
       if (!QUOTA_PERIOD_PATTERN.test(period)) {
-        setError("Period names must use 1–32 letters, digits, underscores or hyphens.");
+        setError(t("quotaPeriodNameError"));
         return;
       }
       periods[product] = period;
@@ -202,33 +203,28 @@ export function QuotaPreferencesSettings() {
     >
       <div className="flex items-center gap-1.5">
         <h2 id="quota-display-heading" className="text-base font-semibold">
-          Quota display
+          {t("quotaDisplayTitle")}
         </h2>
-        <HelpTip label="About quota display">
-          Pace compares remaining quota per time left with the plan's average rate. These thresholds
-          guide agent choices; they do not move running children.
-        </HelpTip>
+        <HelpTip label={t("quotaDisplayAbout")}>{t("quotaDisplayPaceHelp")}</HelpTip>
       </div>
-      <p className="mt-1 text-sm text-muted-foreground">
-        Set the colors and deciding windows used by quota readings.
-      </p>
-      <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <p className="mt-1 text-sm text-muted-foreground">{t("quotaDisplaySubtitle")}</p>
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
         <label className="block text-sm font-medium">
-          Remaining quota floor (%)
+          {t("quotaFloorLabel")}
           <Input
             className="mt-1"
             type="text"
             inputMode="decimal"
-            placeholder="No floor"
+            placeholder={t("quotaFloorPlaceholder")}
             value={draft.quotaFloorPct}
             onChange={(event) => update("quotaFloorPct", event.target.value)}
           />
           <span className="mt-1 block text-xs font-normal text-muted-foreground">
-            Optional absolute minimum remaining.
+            {t("quotaFloorHint")}
           </span>
         </label>
         <label className="block text-sm font-medium">
-          Tight below (%)
+          {t("tightBelowLabel")}
           <Input
             className="mt-1"
             type="text"
@@ -238,7 +234,7 @@ export function QuotaPreferencesSettings() {
           />
         </label>
         <label className="block text-sm font-medium">
-          Low below (%)
+          {t("lowBelowLabel")}
           <Input
             className="mt-1"
             type="text"
@@ -250,35 +246,31 @@ export function QuotaPreferencesSettings() {
       </div>
       <details className="mt-4 border-t border-border pt-3">
         <summary className="cursor-pointer text-sm font-medium">
-          Deciding period
+          {t("quotaDecidingPeriod")}
           <span className="ml-2 text-xs font-normal text-muted-foreground">
-            {draft.quotaPeriodDefault || "Automatic"}
+            {draft.quotaPeriodDefault || t("quotaAutomaticLabel")}
             {Object.keys(draft.quotaPeriods).length > 0 &&
               ` · ${Object.keys(draft.quotaPeriods).length} exceptions`}
           </span>
         </summary>
         <div className="mt-3 flex items-center gap-1.5 text-sm font-medium">
-          Quota window
-          <HelpTip label="About deciding periods">
-            Automatic uses the source-pinned window, or the tightest window when none is pinned.
-            Period names can be 5h, 7d or month. Agent + Model overrides Agent, then legacy product
-            and the default. Model IDs match exactly.
-          </HelpTip>
+          {t("quotaWindowHeading")}
+          <HelpTip label={t("quotaWindowAbout")}>{t("quotaWindowHelp")}</HelpTip>
         </div>
         <label className="mt-3 block max-w-sm text-sm font-medium">
-          All products
+          {t("quotaAllProducts")}
           <Input
             className="mt-1"
             type="text"
             maxLength={32}
-            placeholder="Automatic"
+            placeholder={t("quotaAutomaticLabel")}
             value={draft.quotaPeriodDefault}
             onChange={(event) => update("quotaPeriodDefault", event.target.value)}
           />
         </label>
         <div className="mt-4 border-t border-border pt-3">
           <div className="space-y-3">
-            <p className="text-sm font-medium">Agent exceptions</p>
+            <p className="text-sm font-medium">{t("agentExceptionsTitle")}</p>
             {draft.quotaPeriodRules.map((row, index) => {
               const agent = agents.data?.find((item) => item.id === row.agent);
               const models = [
@@ -306,13 +298,18 @@ export function QuotaPreferencesSettings() {
               return (
                 <div key={row.draftId} className="flex flex-wrap items-end gap-2">
                   <label className="grid gap-1 text-sm">
-                    Agent
+                    {t("quotaAgentLabel")}
                     {(agents.data?.length ?? 0) > COMBOBOX_OPTION_THRESHOLD ? (
                       <Combobox
                         mode="select"
                         options={[
                           ...(row.agent && !agent
-                            ? [{ key: row.agent, label: `${row.agent} (unavailable)` }]
+                            ? [
+                                {
+                                  key: row.agent,
+                                  label: t("quotaAgentUnavailable", { agent: row.agent }),
+                                },
+                              ]
                             : []),
                           ...(agents.data ?? []).map((item) => ({
                             key: item.id,
@@ -322,22 +319,24 @@ export function QuotaPreferencesSettings() {
                         ]}
                         value={row.agent}
                         onValueChange={(value) => patch({ agent: value, model: undefined })}
-                        placeholder="Choose an agent"
-                        aria-label={`Exception ${index + 1} agent`}
+                        placeholder={t("quotaChooseAgent")}
+                        aria-label={t("quotaExceptionAgentAria", { num: index + 1 })}
                         className="h-auto max-w-full rounded-none! bg-transparent p-0"
                       />
                     ) : (
                       <select
-                        aria-label={`Exception ${index + 1} agent`}
+                        aria-label={t("quotaExceptionAgentAria", { num: index + 1 })}
                         className="h-9 max-w-full rounded border border-input bg-background px-2"
                         value={row.agent}
                         onChange={(event) => patch({ agent: event.target.value, model: undefined })}
                       >
                         <option value="" disabled>
-                          Choose an agent
+                          {t("quotaChooseAgent")}
                         </option>
                         {row.agent && !agent && (
-                          <option value={row.agent}>{row.agent} (unavailable)</option>
+                          <option value={row.agent}>
+                            {t("quotaAgentUnavailable", { agent: row.agent })}
+                          </option>
                         )}
                         {agents.data?.map((item) => (
                           <option key={item.id} value={item.id}>
@@ -348,11 +347,11 @@ export function QuotaPreferencesSettings() {
                     )}
                   </label>
                   <label className="grid gap-1 text-sm">
-                    Model (optional)
+                    {t("quotaModelOptional")}
                     <Input
-                      aria-label={`Exception ${index + 1} model`}
+                      aria-label={t("quotaExceptionModelAria", { num: index + 1 })}
                       list={`quota-period-models-${index}`}
-                      placeholder="All models"
+                      placeholder={t("quotaAllModelsPlaceholder")}
                       value={row.model ?? ""}
                       onChange={(event) => patch({ model: event.target.value || undefined })}
                     />
@@ -363,11 +362,11 @@ export function QuotaPreferencesSettings() {
                     </datalist>
                   </label>
                   <label className="grid gap-1 text-sm">
-                    Period
+                    {t("quotaPeriodLabel")}
                     <Input
-                      aria-label={`Exception ${index + 1} period`}
+                      aria-label={t("quotaExceptionPeriodAria", { num: index + 1 })}
                       maxLength={32}
-                      placeholder="e.g. 5h"
+                      placeholder={t("quotaPeriodPlaceholder")}
                       value={row.period}
                       onChange={(event) => patch({ period: event.target.value })}
                     />
@@ -375,7 +374,7 @@ export function QuotaPreferencesSettings() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    aria-label={`Remove exception ${index + 1}`}
+                    aria-label={t("quotaRemoveExceptionAria", { num: index + 1 })}
                     onClick={() => {
                       setDraft((current) => ({
                         ...current,
@@ -386,7 +385,7 @@ export function QuotaPreferencesSettings() {
                       setSaved(false);
                     }}
                   >
-                    Remove
+                    {t("removeLabel")}
                   </Button>
                 </div>
               );
@@ -405,27 +404,27 @@ export function QuotaPreferencesSettings() {
                 setSaved(false);
               }}
             >
-              Add agent exception
+              {t("quotaAddAgentException")}
             </Button>
             {agents.isError && (
               <p role="alert">
-                Could not load agents.{" "}
+                {t("quotaLoadAgentsError")}{" "}
                 <button type="button" className="underline" onClick={() => void agents.refetch()}>
-                  Retry
+                  {t("retryEvents")}
                 </button>
               </p>
             )}
           </div>
           <details className="mt-3">
-            <summary className="cursor-pointer text-sm">Legacy product exceptions</summary>
+            <summary className="cursor-pointer text-sm">
+              {t("legacyProductExceptionsTitle")}
+            </summary>
             <ExceptionList
               rows={draft.quotaPeriods}
               items={quotaItems}
-              summary={(row) => row.period || "Choose a period"}
+              summary={(row) => row.period || t("chooseAPeriod")}
               editor={renderPeriodEditor}
-              supports={(item) =>
-                productKeys.has(item.key) ? null : "Quota periods apply only to native products"
-              }
+              supports={(item) => (productKeys.has(item.key) ? null : t("quotaNativeProductsOnly"))}
               onAdd={(key) => {
                 setDraft((current) => ({
                   ...current,
@@ -462,11 +461,11 @@ export function QuotaPreferencesSettings() {
       </details>
       <div className="mt-4 flex flex-wrap items-center gap-3">
         <Button type="button" onClick={save}>
-          Save quota display
+          {t("quotaSave")}
         </Button>
         {saved && (
           <span role="status" className="text-sm text-muted-foreground">
-            Saved preferences.
+            {t("savedPreferencesStatus")}
           </span>
         )}
       </div>

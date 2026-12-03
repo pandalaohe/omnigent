@@ -57,7 +57,7 @@ it("keeps the cost receipt time after ten refreshes and marks an expired source"
   expect(screen.getByRole("group", { name: "Event type" })).toBeTruthy();
   const label = await screen.findByText(/^Cost fetched/);
   const receipt = label.textContent;
-  await waitFor(() => expect(label.className).toContain("text-amber-600"));
+  await waitFor(() => expect(label.className).toContain("text-warning"));
   for (let i = 1; i <= 10; i++) {
     rendered.rerender(view(1000 + i));
     expect(screen.getByText(/^Cost fetched/).textContent).toBe(receipt);
@@ -100,4 +100,16 @@ it("renders a paired fault with raw details and filters before paging", async ()
   await waitFor(() => expect(usageJson).toHaveBeenCalledWith("events?limit=6&kind=warn"));
   expect(screen.getByText("第 1 页")).toBeTruthy();
   client.clear();
+});
+
+it("resolves S1a Simplified Chinese strings from usageBoard/locales/zh-CN.json", async () => {
+  locale.value = "zh-CN";
+  const { t } = await import("./usageText");
+  expect(t("boardTitle")).toBe("模型用量");
+  expect(t("analysisTab")).toBe("分析");
+  expect(t("perRequestTab")).toBe("逐条");
+  expect(t("retryEvents")).toBe("重试");
+  expect(t("emptyNoSourceTitle")).toBe("尚未接入任何用量来源");
+  expect(t("connectServerOnlyBadge")).toBe("仅限服务器部署");
+  expect(t("settingsPricingTitle")).toBe("计价");
 });

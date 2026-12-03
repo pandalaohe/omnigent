@@ -27,7 +27,7 @@ import { formatFullDate, isPercentWindow, windowName } from "./usageBoardFormat"
 import { AUTO_WINDOW, fromDateInput, pickWindow, renewalOf, toDateInput } from "./usageBoardSelect";
 import { UsageSourceConnect } from "./UsageSourceConnect";
 import { QuotaFloorControl } from "@/pages/settings/sessionChoice/QuotaFloorControl";
-import { t } from "./usageText";
+import { t, usageLocaleCode } from "./usageText";
 import { UsageName } from "./UsageName";
 
 export function UsageAccountSettingsPage() {
@@ -53,18 +53,21 @@ export function UsageAccountSettingsPage() {
 
   if (!overview.isPending && !overview.error && !account) {
     return (
-      <UsageBoardFrame title="Account settings" back={{ to: "/usage/board", label: "Usage board" }}>
-        <p className="text-sm text-muted-foreground">This account is not on the board any more.</p>
+      <UsageBoardFrame
+        title={t("accountSettings")}
+        back={{ to: "/usage/board", label: t("boardTitle") }}
+      >
+        <p className="text-sm text-muted-foreground">{t("accountGone")}</p>
       </UsageBoardFrame>
     );
   }
 
   return (
     <UsageBoardFrame
-      title="Account settings"
+      title={t("accountSettings")}
       back={{
         to: detailPath,
-        label: account?.display_name ?? "Account",
+        label: account?.display_name ?? t("accountLabel"),
       }}
       loading={overview.isPending}
       error={overview.error}
@@ -116,18 +119,18 @@ export function UsageAccountSettingsPage() {
               to={boardPath(usageAccountSubpagePath(account.id, "models", focus))}
               className="flex min-h-12 items-center justify-between border-b border-border py-2 text-sm"
             >
-              Models <span aria-hidden="true">›</span>
+              {t("modelsLink")} <span aria-hidden="true">›</span>
             </Link>
             <label className="flex min-h-12 flex-wrap items-center gap-2 py-2 text-sm">
-              Shown model
+              {t("shownModelLabel")}
               <Input
-                aria-label="Shown model"
+                aria-label={t("shownModelLabel")}
                 className="h-8 w-52"
                 maxLength={128}
                 value={preferences.shownModels?.[account.id] ?? ""}
                 title={preferences.shownModels?.[account.id] ?? ""}
                 list="shown-model-options"
-                placeholder="None"
+                placeholder={t("shownModelNone")}
                 onChange={(event) => {
                   const current = readUsageContextPreferences();
                   const shownModels = { ...current.shownModels };
@@ -153,7 +156,7 @@ export function UsageAccountSettingsPage() {
               className="flex min-h-11 items-center text-sm underline"
               to={boardPath(usageAccountSubpagePath(account.id, "issues", focus))}
             >
-              Issues
+              {t("issuesLink")}
             </Link>
             <WindowRow
               account={account}
@@ -174,16 +177,16 @@ export function UsageAccountSettingsPage() {
               }}
             />
             <label className="flex min-h-12 flex-wrap items-center gap-2 border-t border-border py-2 text-sm">
-              Monthly fee
+              {t("monthlyFeeLabel")}
               <span className="ml-auto text-xs text-muted-foreground">USD</span>
               <Input
                 type="number"
-                aria-label="Monthly fee"
+                aria-label={t("monthlyFeeLabel")}
                 className="h-8 w-24"
                 min={0}
                 max={1e9}
                 step="0.01"
-                placeholder="None"
+                placeholder={t("shownModelNone")}
                 value={board.fees?.[account.id] ?? ""}
                 onChange={(event) => {
                   const fees = { ...board.fees };
@@ -218,27 +221,24 @@ export function UsageAccountSettingsPage() {
                         navigate(boardPath("/usage/board"));
                       } catch (error) {
                         setRemoveError(
-                          error instanceof Error ? error.message : "Could not remove the account.",
+                          error instanceof Error ? error.message : t("removeAccountError"),
                         );
                         setRemoving(false);
                       }
                     }}
                   >
-                    {confirmingRemove ? "Confirm remove" : "Remove"}
+                    {confirmingRemove ? t("confirmRemove") : t("removeLabel")}
                   </Button>
                   {confirmingRemove && !removing ? (
                     <Button variant="ghost" size="sm" onClick={() => setConfirmingRemove(false)}>
-                      Keep
+                      {t("keepLabel")}
                     </Button>
                   ) : null}
                 </div>
               </div>
             ) : null}
             {confirmingRemove && account.kind === "account" ? (
-              <p className="pb-2 text-[11px] text-muted-foreground">
-                Removing deletes the stored reading. A source that is still sending brings it back
-                with its next report.
-              </p>
+              <p className="pb-2 text-[11px] text-muted-foreground">{t("removeAccountHint")}</p>
             ) : null}
             {removeError ? (
               <p role="alert" className="pb-2 text-[11px] text-destructive">
@@ -273,26 +273,26 @@ function WindowRow({
   const options: { id: string; label: string; detail: string }[] = [
     {
       id: AUTO_WINDOW,
-      label: "Auto",
-      detail: decided ? `Now: ${windowName(decided)}` : "Most urgent",
+      label: t("windowAuto"),
+      detail: decided ? t("nowWindow", { name: windowName(decided) }) : t("windowMostUrgent"),
     },
     ...timed.map((window) => ({
       id: window.id,
       label: windowName(window),
-      detail: window.percent_used !== null ? `${Math.round(window.percent_used)}% used` : "",
+      detail:
+        window.percent_used !== null
+          ? t("percentUsed", { percent: Math.round(window.percent_used) })
+          : "",
     })),
   ];
   return (
     <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2 border-t border-border py-2 first:border-t-0">
       <span className="flex items-center gap-1.5 text-sm font-normal">
-        Window
-        <HelpTip label="About the window">
-          Auto shows the window that runs out soonest. A window the provider stops reporting leaves
-          the board; your pick comes back with it.
-        </HelpTip>
+        {t("windowLabel")}
+        <HelpTip label={t("windowAbout")}>{t("windowAboutHelp")}</HelpTip>
       </span>
       <Segmented
-        label="Window"
+        label={t("windowLabel")}
         className="flex-wrap"
         value={current}
         onChange={onPick}
@@ -321,7 +321,7 @@ function RenewalRow({
     return (
       <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2 border-t border-border py-2">
         <label htmlFor="usage-renewal" className="text-sm font-normal">
-          Renews
+          {t("renewsLabel")}
         </label>
         <Input
           id="usage-renewal"
@@ -336,11 +336,11 @@ function RenewalRow({
   return (
     <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2 border-t border-border py-2">
       <label htmlFor={official ? undefined : "usage-renewal"} className="text-sm font-normal">
-        Renews
+        {t("renewsLabel")}
       </label>
       {official ? (
-        <span className="text-sm" title="From the provider.">
-          {new Date(epoch).toLocaleDateString("en-US", {
+        <span className="text-sm" title={t("fromProviderTitle")}>
+          {new Date(epoch).toLocaleDateString(usageLocaleCode(), {
             month: "short",
             day: "numeric",
             year: "numeric",

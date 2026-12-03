@@ -5,8 +5,10 @@ import { analysisValueText, useUsageAnalysis, type AnalysisValue } from "./usage
 import { decimalDisplay } from "./usagePricingData";
 import type { UsageRange } from "./UsageRangeControl";
 
+import { t } from "./usageText";
+
 export function moneyText(value?: AnalysisValue, ratio = false) {
-  if (!value || value.state === "unknown" || value.low === null) return "Unknown";
+  if (!value || value.state === "unknown" || value.low === null) return t("overviewUnknown");
   const low = value.formatted?.low ?? decimalDisplay(value.low, ratio ? 3 : 2, ratio);
   const high =
     value.high !== null
@@ -33,25 +35,25 @@ export function UsageAccountMoney({
   if (!money?.cost_class)
     return (
       <div className={title}>
-        Money · Unknown ·{" "}
+        {t("moneyLabel")} · {t("overviewUnknown")} ·{" "}
         <Link
           onClick={(event) => event.stopPropagation()}
           to={boardPath(`/usage/board/${encodeURIComponent(accountId)}/settings#usage-pricing`)}
         >
-          Set pricing
+          {t("setPricing")}
         </Link>
       </div>
     );
   const figures =
     money.cost_class === "metered"
-      ? [[money.estimated ? "Spend · estimated" : "Spend", moneyText(money.spend)]]
+      ? [[money.estimated ? t("spendEstimated") : t("spendLabel"), moneyText(money.spend)]]
       : [
-          ["At API price", moneyText(money.api_value)],
-          ["Paid", moneyText(money.paid)],
-          ["Payback", moneyText(money.payback, true)],
+          [t("atApiPrice"), moneyText(money.api_value)],
+          [t("paidLabel"), moneyText(money.paid)],
+          [t("paybackLabel"), moneyText(money.payback, true)],
         ];
   return (
-    <dl className={title} aria-label="Account money">
+    <dl className={title} aria-label={t("accountMoney")}>
       {figures.map(([label, value]) => (
         <div className="flex flex-wrap justify-between gap-x-2" key={label}>
           <dt>{label}</dt>

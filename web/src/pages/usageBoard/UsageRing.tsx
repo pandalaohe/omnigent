@@ -7,6 +7,7 @@
 import { cn } from "@/lib/utils";
 import type { CSSProperties } from "react";
 import { UsageName } from "./UsageName";
+import { t } from "./usageText";
 
 import type { UsageWindowView } from "./usageBoardData";
 import {
@@ -238,7 +239,7 @@ export function UsageRing({
                 </span>
               )
             ) : !window ? (
-              <span className="usage-ring-none" aria-label="No reading">
+              <span className="usage-ring-none" aria-label={t("noReading")}>
                 —
               </span>
             ) : null}

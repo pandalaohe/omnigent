@@ -209,7 +209,7 @@ export function UsageTile({
             <TriangleAlertIcon
               className="usage-tile-alert"
               data-tone={alert}
-              aria-label={alert === "crit" ? "Nearly empty" : "Faster than time"}
+              aria-label={alert === "crit" ? t("tileAlertCrit") : t("tileAlertWarn")}
             />
           ) : null}
           <ReadingButton account={account} />
@@ -339,7 +339,7 @@ export function UsageTile({
           <GripVerticalIcon className="size-3.5" />
           <button
             type="button"
-            aria-label={`Move ${name} back`}
+            aria-label={t("tileMoveBack", { name })}
             className="min-h-11 min-w-11 md:min-h-7"
             onClick={() => onMove?.(-1)}
           >
@@ -347,7 +347,7 @@ export function UsageTile({
           </button>
           <button
             type="button"
-            aria-label={`Move ${name} forward`}
+            aria-label={t("tileMoveForward", { name })}
             className="min-h-11 min-w-11 md:min-h-7"
             onClick={() => onMove?.(1)}
           >
@@ -391,10 +391,13 @@ function ReadingButton({ account }: { account: UsageAccountView }) {
   const rejection = quotaSourceRejectionLabel(account);
   if (rejection) return <span className="usage-caption min-w-0 break-words">{rejection}</span>;
   if (account.freshness === "fresh") return null;
-  const label = account.age_s === null ? "Not read" : `Last read ${formatAge(account.age_s)} ago`;
+  const label =
+    account.age_s === null
+      ? t("tileNotRead")
+      : t("tileLastReadAgo", { age: formatAge(account.age_s) });
   return (
     <UsageTipButton model={readingTip(account)} label={label} className="shrink-0">
-      {account.age_s === null ? "Not read" : formatAge(account.age_s)}
+      {account.age_s === null ? t("tileNotRead") : formatAge(account.age_s)}
     </UsageTipButton>
   );
 }
@@ -407,11 +410,17 @@ function tileLabel(
   const rejection = quotaSourceRejectionLabel(account);
   if (rejection) return `${account.display_name}. ${rejection}`;
   const parts = picks.map(({ window }) => {
-    if (!window) return "no reading";
+    if (!window) return t("tileNoReading");
     if (window.percent_used !== null) {
-      return `${windowName(window)} ${Math.round(window.percent_used)} percent used, ${formatTimeLeft(window.time_left_s)} left`;
+      return t("tileWindowUsedPercentLeft", {
+        window: windowName(window),
+        percent: Math.round(window.percent_used),
+        left: formatTimeLeft(window.time_left_s),
+      });
     }
     return `${windowName(window)} ${window.used_value ?? ""}`;
   });
-  return [account.display_name, ...parts, stale ? "reading is old" : ""].filter(Boolean).join(". ");
+  return [account.display_name, ...parts, stale ? t("tileReadingIsOld") : ""]
+    .filter(Boolean)
+    .join(". ");
 }

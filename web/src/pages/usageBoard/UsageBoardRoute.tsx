@@ -1,10 +1,5 @@
-import { boardExitProps } from "@/lib/boardFrame";
-// The route entry for every Usage board page: it decides whether the module may
-// render here before a page fetches anything. Deployment off is a statement;
-// the user's own switch off redirects to the switch in Settings.
-
 import { useEffect } from "react";
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/routing";
+import { useLocation, useNavigate, useParams, useSearchParams } from "@/lib/routing";
 
 import { Spinner } from "@/components/ui/spinner";
 import { usageBoardAvailable } from "@/lib/capabilities";
@@ -17,8 +12,9 @@ import { UsageBoardPage } from "./UsageBoardPage";
 import { UsageModelsPage } from "./UsageModelsPage";
 import { UsageCostPage } from "./UsageCostPage";
 import { UsageIssuesPage } from "./UsageIssuesPage";
+import { t } from "./usageText";
 
-export const USAGE_BOARD_SETTINGS_PATH = "/settings/general#usage-settings";
+export const USAGE_BOARD_SETTINGS_PATH = "/usage/board?settings=1";
 
 function UsageBoardLegacyRedirect({ accountId }: { accountId?: string }) {
   const { pathname, search, hash } = useLocation();
@@ -64,10 +60,9 @@ export function UsageBoardRoute({
   if (!usageBoardAvailable(info)) {
     return (
       <div className="mx-auto w-full max-w-[720px] px-4 py-10 text-sm">
-        <h1 className="mb-2 text-lg font-semibold">Usage board is off on this server</h1>
+        <h1 className="mb-2 text-lg font-semibold">{t("serverOffTitle")}</h1>
         <p className="text-muted-foreground">
-          The server config sets <code className="text-xs">usage.enabled: false</code>, so it
-          records nothing and serves no usage routes.
+          {t("serverOffHint", { flag: "usage.enabled: false" })}
         </p>
       </div>
     );
@@ -80,32 +75,9 @@ export function UsageBoardRoute({
   if (
     view === "board" &&
     selected &&
-    (search.has("focus") ||
-      search.get("view") === "details" ||
-      !board.enabled ||
-      board.hidden.includes(selected))
+    (search.has("focus") || search.get("view") === "details" || board.hidden.includes(selected))
   ) {
     return <UsageAccountPage accountId={selected} />;
-  }
-  if (!board.enabled && (view === "board" || view === "cost")) {
-    // Not a silent redirect: the visitor is told where the switch is, and a
-    // shared link still explains itself.
-    return (
-      <div className="mx-auto w-full max-w-[720px] px-4 py-10 text-sm">
-        <h1 className="mb-2 text-lg font-semibold">Usage board is off</h1>
-        <p className="mb-3 text-muted-foreground">
-          It is switched off for your account. Its readings keep arriving, so turning it on shows
-          them at once.
-        </p>
-        <Link
-          {...boardExitProps()}
-          className="underline underline-offset-2"
-          to={USAGE_BOARD_SETTINGS_PATH}
-        >
-          Turn it on in Settings
-        </Link>
-      </div>
-    );
   }
   if (view === "account_settings") return <UsageAccountSettingsPage />;
   if (view === "models") return <UsageModelsPage />;

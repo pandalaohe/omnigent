@@ -3664,18 +3664,25 @@ describe("SettingsPage", () => {
   });
 });
 
-describe("Usage board group", () => {
+describe("Usage module group", () => {
   it("is absent when the deployment turns the module off", () => {
     mocks.usageBoardEnabled = false;
     renderPage("/settings/general");
     expect(screen.queryByTestId("settings-group-usage-settings")).toBeNull();
   });
 
-  it("is present, with its switch, when the deployment allows it", () => {
+  it("is present with only the sidebar switch and settings link when the deployment allows it", async () => {
     mocks.usageBoardEnabled = true;
     renderPage("/settings/general");
     const group = screen.getByTestId("settings-group-usage-settings");
-    expect(within(group).getByRole("heading", { name: "Usage board" })).toBeTruthy();
+    expect(within(group).getByRole("heading", { name: "Usage" })).toBeTruthy();
+    expect(
+      await within(group).findByRole("switch", { name: "Show Usage in the sidebar" }),
+    ).toBeTruthy();
+    expect(within(group).getByRole("link", { name: "Open Usage settings" })).toHaveAttribute(
+      "href",
+      "/usage/board?settings=1",
+    );
   });
 });
 

@@ -1,17 +1,20 @@
-import { useBoardPath, boardExitProps, usageBoardTheme } from "@/lib/boardFrame";
-// Page chrome shared by every Usage board route: the title row, the actions on
-// its right, and the loading / failed / off states, so no route renders a
-// half-filled page while the reading is still arriving.
+import { useBoardPath, usageBoardTheme } from "@/lib/boardFrame";
+// Page chrome shared by every Usage route: the title row, the actions on
+// its right, the in-module Settings drawer (?settings=1), and the loading / failed / off states.
 
 import { SettingsIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { useLocation, Link, useSearchParams } from "@/lib/routing";
 
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { setThemeModePreview } from "@/store/themeModePreview";
+import { cn } from "@/lib/utils";
 import { t } from "./usageText";
 import { formatAge } from "./usageBoardFormat";
 import { analysisLink, analysisPath } from "./usageAnalysisFilters";
+import { UsageName } from "./UsageName";
+import { UsageSettingsDrawer } from "./UsageSettingsDrawer";
 import "./usageBoard.css";
 
 interface UsageBoardFrameProps {
@@ -25,8 +28,11 @@ interface UsageBoardFrameProps {
   children: ReactNode;
 }
 
-import { UsageModelPoolsLink } from "./UsageModelPoolsLink";
-import { UsageName } from "./UsageName";
+function stripSettingsParam(search: URLSearchParams): URLSearchParams {
+  const next = new URLSearchParams(search);
+  next.delete("settings");
+  return next;
+}
 
 export function UsageBoardFrame({
   title,
@@ -40,12 +46,29 @@ export function UsageBoardFrame({
   const boardPath = useBoardPath();
 
   const location = useLocation();
-  const [search] = useSearchParams();
+  const [search, setSearch] = useSearchParams();
   const analysis = location.pathname.endsWith(analysisPath);
   const theme = usageBoardTheme(search);
+  const settingsOpen = search.get("settings") === "1";
   const overview = boardPath("/usage/board");
+  const tabSearch = stripSettingsParam(search);
+  const overviewTarget = tabSearch.toString() ? `${overview}?${tabSearch.toString()}` : overview;
+
+  useEffect(() => {
+    if (!theme) return;
+    setThemeModePreview(theme);
+    return () => setThemeModePreview(null);
+  }, [theme]);
+
+  function setSettingsOpen(open: boolean) {
+    const next = new URLSearchParams(search);
+    if (open) next.set("settings", "1");
+    else next.delete("settings");
+    setSearch(next);
+  }
+
   return (
-    <div className="usage-scroll min-h-0 min-w-0 flex-1 overflow-y-auto" data-usage-theme={theme}>
+    <div className={cn("usage-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", theme)}>
       <div className="usage-surface @container">
         <header className="usage-top">
           <h1>
@@ -55,12 +78,12 @@ export function UsageBoardFrame({
               title
             )}
           </h1>
-          <nav className="usage-tabs" aria-label="Usage pages">
-            <Link to={overview} aria-current={!analysis ? "page" : undefined}>
+          <nav className="usage-tabs" aria-label={t("usagePages")}>
+            <Link to={overviewTarget} aria-current={!analysis ? "page" : undefined}>
               {t("usageTab")}
             </Link>
             <Link
-              to={analysis ? { search: location.search } : boardPath(analysisLink(search))}
+              to={analysis ? { search: tabSearch.toString() } : boardPath(analysisLink(tabSearch))}
               aria-current={analysis ? "page" : undefined}
             >
               {t("analysisTab")}
@@ -69,23 +92,23 @@ export function UsageBoardFrame({
           {generatedAt != null ? (
             <span className="usage-data-age text-xs text-muted-foreground">
               {Date.now() / 1000 - generatedAt < 60
-                ? "Data just now"
-                : `Data ${formatAge(Math.max(0, Date.now() / 1000 - generatedAt))} ago`}
+                ? t("dataJustNow")
+                : t("dataAgo", { age: formatAge(Math.max(0, Date.now() / 1000 - generatedAt)) })}
             </span>
           ) : null}
           <span className="usage-top-actions">
-            {analysis ? <UsageModelPoolsLink /> : null}
-            {analysis ? (
-              <Link
-                {...boardExitProps()}
-                className="inline-flex min-h-11 items-center px-2 text-xs underline"
-                to="/settings/general#usage-settings"
-                aria-label="Pricing settings"
-              >
-                <SettingsIcon className="mr-1 size-3.5" aria-hidden="true" /> Pricing
-              </Link>
-            ) : null}
             {actions}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t("overviewSettings")}
+              aria-expanded={settingsOpen}
+              data-testid="usage-settings-trigger"
+              onClick={() => setSettingsOpen(!settingsOpen)}
+            >
+              <SettingsIcon className="size-4" aria-hidden="true" />
+            </Button>
           </span>
         </header>
         {back ? (
@@ -102,21 +125,21 @@ export function UsageBoardFrame({
         {loading ? (
           <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground">
             <Spinner className="size-4" />
-            Reading your usage…
+            {t("readingUsage")}
           </div>
         ) : null}
         {!loading ? children : null}
       </div>
+      <UsageSettingsDrawer open={settingsOpen} onOpenChange={setSettingsOpen} theme={theme} />
     </div>
   );
 }
 
 function FailedReading({ error }: { error: unknown }) {
-  const message =
-    error instanceof Error ? error.message : "The reading could not be fetched from this server.";
+  const message = error instanceof Error ? error.message : t("readErrorFallback");
   return (
     <div className="mb-3 rounded-[11px] border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm">
-      <p className="font-medium text-destructive">Usage could not be read</p>
+      <p className="font-medium text-destructive">{t("readErrorTitle")}</p>
       <p className="text-xs text-muted-foreground">{message}</p>
     </div>
   );

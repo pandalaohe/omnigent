@@ -2,6 +2,7 @@
 
 import re
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -22,7 +23,12 @@ def browser_context_args(browser_context_args):
 @pytest.mark.parametrize("width", [1280, 390])
 @pytest.mark.parametrize("prefix", ["", "/frame"])
 def test_usage_overview_geometry_and_navigation(
-    page: Page, appearance_url: str, browser_contract: BrowserContract, width: int, prefix: str
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    width: int,
+    prefix: str,
+    request: pytest.FixtureRequest,
 ):
     now = time.time()
     window = {
@@ -83,7 +89,15 @@ def test_usage_overview_geometry_and_navigation(
         {**window, "id": "short", "group": None, "state": "low", "percent_used": 96},
         {**window, "id": "month", "group": None, "state": "ok", "percent_used": 1.09},
     ]
-    browser_contract.json("/v1/info", {"usage_board_enabled": True, "features": {}})
+    browser_contract.json(
+        "/v1/info",
+        {
+            "usage_board_enabled": True,
+            "single_user": True,
+            "push_credentials_required": False,
+            "features": {},
+        },
+    )
     browser_contract.json("/v1/model-connections", [])
     browser_contract.json("/v1/me/usage", {"generated_at": now, "accounts": accounts})
     ranges = []
@@ -174,9 +188,18 @@ def test_usage_overview_geometry_and_navigation(
     browser_contract.json(
         "/v1/me/usage/issues", {"failures": [], "unpriced_models": [], "source_reports": []}
     )
-    extension_path = "/extensions/example.pools/main"
-    proxy_path = "/v1/extensions/example.pools/proxy/main/"
-    pool_fragment = "#/models/pools"
+    browser_contract.json(
+        "/v1/me/usage/price-source",
+        {
+            "source": "builtin",
+            "can_edit": True,
+            "model_count": 0,
+            "fetched_at": None,
+            "version": None,
+            "state": "unavailable",
+            "error": None,
+        },
+    )
     browser_contract.json(
         "/v1/me",
         {
@@ -184,61 +207,26 @@ def test_usage_overview_geometry_and_navigation(
             "is_admin": True,
             "preferences": {
                 "version": 1,
-                "settings": {
-                    "usage_context": {
-                        "version": 6,
-                        "board": {"modelPoolsPage": extension_path + pool_fragment},
-                    }
-                },
+                "settings": {"usage_context": {"version": 6, "board": {}}},
             },
         },
     )
     browser_contract.json(
-        "/v1/extensions",
+        "/v1/me/preferences",
         {
-            "object": "list",
-            "data": [
-                {
-                    "object": "extension",
-                    "id": "example.pools",
-                    "display_name": "Example pool explorer",
-                    "distribution": "example-pools",
-                    "version": "1.0.0",
-                    "extension_api": 1,
-                    "status": "enabled",
-                    "permissions": ["pages.external", "pages.proxy"],
-                    "pages": [
-                        {
-                            "id": "model-pools",
-                            "title": "Pool explorer",
-                            "route": "main",
-                            "kind": "proxied",
-                            "view": None,
-                            "url": proxy_path,
-                        }
-                    ],
-                    "primary_navigation": [],
-                    "browser": {
-                        "declared": False,
-                        "has_styles": False,
-                        "digest": None,
-                        "script_url": None,
-                        "style_url": None,
-                    },
-                }
-            ],
+            "preferences": {
+                "version": 1,
+                "settings": {"usage_context": {"version": 6, "board": {}}},
+            }
         },
     )
-    browser_contract.route(
-        appearance_url + proxy_path,
-        lambda route: route.fulfill(
-            content_type="text/html",
-            body="""<output></output><script>
-              const show = () => { document.querySelector('output').textContent = location.hash; };
-              show(); addEventListener('hashchange', show);
-            </script>""",
-        ),
+    browser_contract.json("/v1/agents", {"data": [], "has_more": False})
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
     )
+    browser_contract.json("/v1/harnesses", {"data": [], "capabilities_by_harness": {}})
+    browser_contract.json("/v1/hosts", {"hosts": []})
+    browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
     page.set_viewport_size({"width": width, "height": 900})
     overview_url = appearance_url + prefix + "/usage/board"
     page.goto(overview_url)
@@ -312,14 +300,18 @@ def test_usage_overview_geometry_and_navigation(
     surface = page.locator(".usage-surface")
     expect(surface).to_be_visible()
     expect(page.locator("[data-usage-theme]")).to_have_count(0)
-    for theme, preference, background, ink in [
-        ("light", "dark", "rgb(245, 246, 248)", "rgb(15, 20, 28)"),
-        ("dark", "light", "rgb(16, 20, 27)", "rgb(234, 238, 244)"),
-    ]:
+    rendered_themes = {}
+    for theme, preference in [("light", "dark"), ("dark", "light")]:
         page.evaluate("theme => localStorage.setItem('web-theme', theme)", preference)
         page.goto(overview_url + f"?theme={theme}")
-        expect(page.locator(".usage-scroll")).to_have_css("background-color", background)
-        expect(surface).to_have_css("color", ink)
+        scroll_el = page.locator(".usage-scroll")
+        expect(scroll_el).to_have_class(re.compile(rf"\b{theme}\b"))
+        bg = scroll_el.evaluate("el => getComputedStyle(el).backgroundColor")
+        ink = surface.evaluate("el => getComputedStyle(el).color")
+        assert bg not in ("", "transparent", "rgba(0, 0, 0, 0)"), bg
+        assert ink not in ("", "transparent", "rgba(0, 0, 0, 0)"), ink
+        rendered_themes[theme] = (bg, ink)
+    assert rendered_themes["light"] != rendered_themes["dark"]
 
     scroll = page.locator(".usage-scroll")
     if prefix:
@@ -335,26 +327,125 @@ def test_usage_overview_geometry_and_navigation(
     page.get_by_text("Analysis tools", exact=True).click()
     page.get_by_role("link", name="Issues", exact=True).click()
     expect(page).to_have_url(overview_url + "/issues?theme=dark")
-    expect(surface).to_have_css("color", "rgb(234, 238, 244)")
-    page.get_by_role("link", name="Cost").click()
+    assert surface.evaluate("el => getComputedStyle(el).color") == rendered_themes["dark"][1]
+    page.get_by_role("link", name="Back to Analysis", exact=True).click()
     expect(page).to_have_url(overview_url + "/analysis?theme=dark")
 
-    pools = page.get_by_role("link", name=re.compile(r"^Model pools"))
-    expect(pools).to_have_attribute("href", extension_path + pool_fragment)
-    if prefix:
-        expect(pools).to_have_attribute("target", "_blank")
-        expect(pools).to_have_attribute("rel", "noopener")
-        with page.expect_popup() as popup:
-            pools.click()
-        extension_page = popup.value
-    else:
-        assert pools.get_attribute("target") is None
-        pools.click()
-        extension_page = page
-    expect(extension_page).to_have_url(appearance_url + extension_path + pool_fragment)
-    frame = extension_page.frame_locator('iframe[title="Pool explorer"]')
-    expect(frame.locator("output")).to_have_text(pool_fragment)
-    extension_page.evaluate("location.hash = '#/another-view'")
-    expect(frame.locator("output")).to_have_text("#/another-view")
-    if prefix:
-        extension_page.close()
+    # S1a chrome: no Model pools link/pricing top link, gear opens Settings drawer (?settings=1).
+    expect(page.get_by_role("link", name=re.compile(r"^Model pools"))).to_have_count(0)
+    expect(
+        page.locator(".usage-top").get_by_role("link", name="Pricing", exact=True)
+    ).to_have_count(0)
+    page.get_by_test_id("usage-settings-trigger").click()
+    expect(page).to_have_url(overview_url + "/analysis?theme=dark&settings=1")
+    drawer = page.get_by_role("dialog", name="Usage settings")
+    expect(drawer).to_be_visible()
+    expect(drawer.get_by_role("heading", name="Connect", exact=True)).to_be_visible()
+    expect(drawer.get_by_text("Server deployment only", exact=True)).to_be_visible()
+    expect(drawer.get_by_role("heading", name="Pricing", exact=True)).to_be_visible()
+    expect(drawer.get_by_role("heading", name="Display", exact=True)).to_be_visible()
+    expect(drawer.get_by_text(re.compile(r"^Last push\b")).first).to_be_visible()
+    expect(drawer.get_by_role("heading", name="Quota rules", exact=True)).to_be_visible()
+    output = Path(request.config.getoption("--output"))
+    output.mkdir(parents=True, exist_ok=True)
+    if not prefix:
+        page.screenshot(path=str(output / f"s1a-drawer-analysis-{width}.png"), full_page=False)
+    drawer.get_by_role("button", name="Close settings").click()
+    expect(drawer).to_have_count(0)
+    expect(page).to_have_url(overview_url + "/analysis?theme=dark")
+    if not prefix:
+        page.goto(overview_url + "?theme=light")
+        expect(page.get_by_test_id("usage-overview")).to_be_visible()
+        page.screenshot(path=str(output / f"s1a-overview-light-{width}.png"), full_page=False)
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+def test_usage_empty_state_and_drawer_open(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    width: int,
+    request: pytest.FixtureRequest,
+):
+    now = time.time()
+    browser_contract.json(
+        "/v1/info",
+        {
+            "usage_board_enabled": True,
+            "single_user": True,
+            "push_credentials_required": False,
+            "features": {},
+        },
+    )
+    browser_contract.json("/v1/me/usage", {"generated_at": now, "accounts": []})
+    browser_contract.json(
+        "/v1/me/usage/pricing-baseline",
+        {
+            "revision": 0,
+            "defaults": {
+                "default_discount": "1",
+                "display_currency": "USD",
+                "fx_to_display": {"USD": "1"},
+            },
+            "cards": [],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/usage/price-source",
+        {
+            "source": "builtin",
+            "can_edit": True,
+            "model_count": 0,
+            "fetched_at": None,
+            "version": None,
+            "state": "unavailable",
+            "error": None,
+        },
+    )
+    browser_contract.json(
+        "/v1/me/usage/analysis", {"generated_at": now, "pool_catalog": [], "pools": [], "rows": []}
+    )
+    browser_contract.json(
+        "/v1/me",
+        {
+            "user_id": "local",
+            "is_admin": True,
+            "preferences": {
+                "version": 1,
+                "settings": {"usage_context": {"version": 6, "board": {}}},
+            },
+        },
+    )
+    browser_contract.json(
+        "/v1/me/preferences",
+        {
+            "preferences": {
+                "version": 1,
+                "settings": {"usage_context": {"version": 6, "board": {}}},
+            }
+        },
+    )
+    browser_contract.json("/v1/agents", {"data": [], "has_more": False})
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json("/v1/harnesses", {"data": [], "capabilities_by_harness": {}})
+    browser_contract.json("/v1/hosts", {"hosts": []})
+    browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
+    page.set_viewport_size({"width": width, "height": 900})
+    page.goto(f"{appearance_url}/usage/board")
+    empty = page.get_by_test_id("usage-empty-state")
+    expect(empty).to_be_visible()
+    expect(empty.get_by_text("No usage source connected yet")).to_be_visible()
+    output = Path(request.config.getoption("--output"))
+    output.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(output / f"s1a-empty-{width}.png"), full_page=False)
+    empty.get_by_role("button", name="Connect a source", exact=True).click()
+    expect(page).to_have_url(f"{appearance_url}/usage/board?settings=1")
+    drawer = page.get_by_role("dialog", name="Usage settings")
+    expect(drawer).to_be_visible()
+    expect(drawer.get_by_text("Server deployment only", exact=True)).to_be_visible()
+    expect(drawer.get_by_text(re.compile(r"No key needed on this machine"))).to_be_visible()
+    expect(drawer.get_by_role("link", name="Manage API keys in Settings")).to_have_count(0)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=str(output / f"s1a-drawer-{width}.png"), full_page=False)

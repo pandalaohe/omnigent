@@ -2,15 +2,15 @@
 // pace and state (``omnigent/quota_pace.py``); nothing here recomputes them.
 
 import type { UsageAccountView, UsageWindowView } from "./usageBoardData";
-import { interfaceText } from "@/lib/interfaceText";
+import { isChineseUi, t } from "./usageText";
 
 export function quotaSourceRejectionLabel(account: UsageAccountView): string | null {
   const rejection = account.quota_source_rejection;
   if (!rejection) return null;
   const time = formatFullDate(rejection.last_valid_at);
   return [
-    interfaceText("quotaSourceRejected"),
-    time ? interfaceText("quotaLastValidReading", { time }) : interfaceText("quotaNoValidReading"),
+    t("quotaSourceRejected"),
+    time ? t("quotaLastValidReading", { time }) : t("quotaNoValidReading"),
     rejection.reason,
   ]
     .filter(Boolean)
@@ -58,15 +58,18 @@ export function formatTimeLeft(seconds: number | null | undefined): string {
     return "";
   }
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 1) return "under 1m";
-  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1) return t("underOneMinute");
+  if (minutes < 60) return isChineseUi() ? `${minutes}分钟` : `${minutes}m`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  if (hours < 24) {
+    return isChineseUi() ? `${hours}小时 ${minutes % 60}分钟` : `${hours}h ${minutes % 60}m`;
+  }
   const days = Math.floor(hours / 24);
-  return `${days}d ${hours % 24}h`;
+  return isChineseUi() ? `${days}天 ${hours % 24}小时` : `${days}d ${hours % 24}h`;
 }
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function clockOf(date: Date): string {
@@ -81,6 +84,11 @@ export function formatShortDate(epoch: number | null | undefined, now = Date.now
   const dayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
   const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
   const dayDiff = Math.round((dayStart - todayStart) / 86_400_000);
+  if (isChineseUi()) {
+    if (dayDiff === 0) return `${t("today")} ${clockOf(date)}`;
+    if (dayDiff === 1) return `明天 ${clockOf(date)}`;
+    return `${date.getMonth() + 1}月${date.getDate()}日 ${clockOf(date)}`;
+  }
   const tail = `${MONTHS[date.getMonth()]} ${date.getDate()}, ${clockOf(date)}`;
   if (dayDiff === 0) return `Today ${clockOf(date)}`;
   if (dayDiff === 1) return `Tomorrow ${clockOf(date)}`;
@@ -91,6 +99,9 @@ export function formatShortDate(epoch: number | null | undefined, now = Date.now
 export function formatFullDate(epoch: number | null | undefined): string {
   if (epoch === null || epoch === undefined || !Number.isFinite(epoch)) return "";
   const date = new Date(epoch * (epoch < 1e12 ? 1000 : 1));
+  if (isChineseUi()) {
+    return `${WEEKDAYS_ZH[date.getDay()]} ${date.getMonth() + 1}月${date.getDate()}日 ${clockOf(date)}`;
+  }
   return `${WEEKDAYS[date.getDay()]} ${MONTHS[date.getMonth()]} ${date.getDate()}, ${clockOf(date)}`;
 }
 
@@ -98,6 +109,7 @@ export function formatFullDate(epoch: number | null | undefined): string {
 export function formatDay(epochMs: number | null | undefined): string {
   if (epochMs === null || epochMs === undefined || !Number.isFinite(epochMs)) return "";
   const date = new Date(epochMs);
+  if (isChineseUi()) return `${date.getMonth() + 1}月${date.getDate()}日`;
   return `${MONTHS[date.getMonth()]} ${date.getDate()}`;
 }
 
@@ -106,12 +118,12 @@ export function formatAge(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
     return "";
   }
-  if (seconds < 90) return "just now";
+  if (seconds < 90) return t("ageJustNow");
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 60) return t("ageMinutes", { count: minutes });
   const hours = Math.round(minutes / 60);
-  if (hours < 48) return `${hours} h`;
-  return `${Math.round(hours / 24)} d`;
+  if (hours < 48) return t("ageHours", { count: hours });
+  return t("ageDays", { count: Math.round(hours / 24) });
 }
 
 /** Rounded percent; anything above 0 but under 1 reads `<1` rather than `0`. */
@@ -305,13 +317,13 @@ export function formatWindowLength(minutes: number | null | undefined): string {
   }
   if (minutes % 1440 === 0) {
     const days = minutes / 1440;
-    return days === 1 ? "1 day" : `${days} days`;
+    return days === 1 ? t("oneDayShort") : t("daysCountShort", { count: days });
   }
   if (minutes % 60 === 0) {
     const hours = minutes / 60;
-    return hours === 1 ? "1 hour" : `${hours} hours`;
+    return hours === 1 ? t("oneHourShort") : t("hoursCountShort", { count: hours });
   }
-  return `${minutes} min`;
+  return t("minutesCountShort", { count: minutes });
 }
 
 /** The status chip a reading earns, as the design's ring tip states it. */
@@ -322,10 +334,10 @@ export function paceChip(
   label: string;
   tone: UsageTone;
 } {
-  if (stale) return { label: "Not read", tone: "mute" };
-  if (window.state === "exhausted") return { label: "Used up", tone: "crit" };
-  if (window.state === "low") return { label: "Nearly empty", tone: "crit" };
-  if (window.state === "tight") return { label: "Faster than time", tone: "warn" };
-  if (window.state === "ok") return { label: "On track", tone: "ok" };
-  return { label: "Unknown", tone: "mute" };
+  if (stale) return { label: t("tileNotRead"), tone: "mute" };
+  if (window.state === "exhausted") return { label: t("paceUsedUp"), tone: "crit" };
+  if (window.state === "low") return { label: t("paceNearlyEmpty"), tone: "crit" };
+  if (window.state === "tight") return { label: t("paceFasterThanTime"), tone: "warn" };
+  if (window.state === "ok") return { label: t("paceOnTrack"), tone: "ok" };
+  return { label: t("paceUnknown"), tone: "mute" };
 }

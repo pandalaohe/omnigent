@@ -31,7 +31,8 @@ import {
 } from "./UsageAnalysisDetails";
 import { AnalysisSection, AnalysisSectionState, AnalysisUnknown } from "./UsageAnalysisPanel";
 import { V2Records } from "./UsageAnalysisRecords";
-import { analysisSections, UsageAnalysisRail } from "./UsageAnalysisRail";
+import { getAnalysisSections, UsageAnalysisRail } from "./UsageAnalysisRail";
+import { t } from "./usageText";
 import {
   analysisDimensions,
   filterFromQuery,
@@ -41,7 +42,6 @@ import {
   type PageFilter,
 } from "./usageAnalysisFilters";
 import { formatRingPercent, formatUsageValue } from "./usageBoardFormat";
-import { interfaceText } from "@/lib/interfaceText";
 import "./usageAnalysis.css";
 
 export function UsageCostPage() {
@@ -105,9 +105,9 @@ export function UsageCostPage() {
     ),
   );
   function name(dimension: FilterDimension, key: string) {
-    if (dimension === "account") return accounts.get(key) ?? (key || "No account");
-    if (dimension === "host") return hosts.get(key)?.name ?? (key || "No host");
-    return key || (dimension === "agent" ? "Untagged" : "No model");
+    if (dimension === "account") return accounts.get(key) ?? (key || t("noAccountLabel"));
+    if (dimension === "host") return hosts.get(key)?.name ?? (key || t("noHostLabel"));
+    return key || (dimension === "agent" ? t("untaggedAgent") : t("noModelLabel"));
   }
   function change(next: PageFilter) {
     const query = toQuery(next, search).toString();
@@ -117,17 +117,18 @@ export function UsageCostPage() {
     change(toggleAnalysisValue(filter, dimension, value));
   }
 
+  const sections = getAnalysisSections();
   return (
     <UsageBoardFrame
-      title="Cost"
+      title={t("boardTitle")}
       generatedAt={data?.generated_at}
       actions={
         <details>
-          <summary>Analysis tools</summary>
+          <summary>{t("analysisTools")}</summary>
           <div className="flex flex-wrap gap-3">
-            <Link to={boardPath("/usage/board/issues")}>Issues</Link>
+            <Link to={boardPath("/usage/board/issues")}>{t("issuesTitle")}</Link>
             <Link to="/usage" {...boardExitProps()}>
-              Sessions
+              {t("sessionsLabel")}
             </Link>
           </div>
         </details>
@@ -143,36 +144,34 @@ export function UsageCostPage() {
       />
       {outdated ? (
         <p className="ua-v2-status" role="alert">
-          {interfaceText("analysisFilterUnsupported")}
+          {t("analysisFilterUnsupported")}
         </p>
       ) : null}
       {reading.error && !outdated ? (
         <p className="ua-v2-status" role="alert">
-          Usage could not be read. {reading.error.message}
+          {t("readErrorTitle")}. {reading.error.message}
         </p>
       ) : null}
       {awaitScope && overview.error ? (
         <p className="ua-v2-status" role="alert">
-          The accounts on your board could not be read.
+          {t("accountsReadError")}
         </p>
       ) : null}
       {invalidScope ? (
         <p className="ua-v2-status" role="status">
-          {scopedAccounts.length
-            ? "Choose up to 64 accounts to analyse."
-            : "No selected accounts are on your board."}
+          {scopedAccounts.length ? t("selectUpToAccounts") : t("noSelectedAccountsOnBoard")}
         </p>
       ) : null}
       {(reading.isPending || placeholderMayIncludeHidden) &&
       !invalidScope &&
       !(awaitScope && overview.error) ? (
         <p className="ua-v2-status" role="status">
-          Reading your usage…
+          {t("readingUsage")}
         </p>
       ) : null}
       {updating ? (
         <p className="sr-only" role="status">
-          Updating usage. Showing previous results.
+          {t("updatingUsage")}
         </p>
       ) : null}
       <AnalysisSectionState>
@@ -180,12 +179,12 @@ export function UsageCostPage() {
           <div className="ua-v2-results" data-testid="analysis-results" aria-busy={updating}>
             {!data.complete ? (
               <p className="ua-v2-status" role="status">
-                Only part of this range was returned.
+                {t("overviewIncomplete")}
               </p>
             ) : null}
             {!updating && data.complete && filter.day && filter.slot && !data.totals.last_at ? (
               <p className="ua-v2-status" role="status">
-                {interfaceText("noUsageForTimeSlot")}
+                {t("noUsageForTimeSlot")}
               </p>
             ) : null}
             <AnalysisTotals data={data} filter={filter} />
@@ -206,12 +205,14 @@ export function UsageCostPage() {
             />
             <AnalysisV2Shares data={data} filter={filter} />
             <V2Composition data={data} />
-            <AnalysisSection id="failures" title={analysisSections.failures} folded>
+            <AnalysisSection id="failures" title={sections.failures} folded>
               <p>
                 {percent(v2Failure(data.totals))}{" "}
                 <span className="usage-caption">
-                  {v2Requests(data.totals.failed)} failed / {v2Requests(data.totals.requests)}{" "}
-                  requests
+                  {t("failedRequestsRatio", {
+                    failed: v2Requests(data.totals.failed),
+                    requests: v2Requests(data.totals.requests),
+                  })}
                 </span>
               </p>
               <FailureBreakdown data={data} filter={groupFilter} label={name} />
@@ -221,7 +222,7 @@ export function UsageCostPage() {
               selected={filter.slot}
               onSlot={(slot) => change({ ...filter, slot: filter.slot === slot ? null : slot })}
             />
-            <AnalysisSection id="payback" title={analysisSections.payback} folded>
+            <AnalysisSection id="payback" title={sections.payback} folded>
               {paymentRestricted(filter) ? (
                 <PaymentUnknown />
               ) : (
@@ -232,9 +233,9 @@ export function UsageCostPage() {
                 />
               )}
             </AnalysisSection>
-            <AnalysisSection id="remaining" title={analysisSections.remaining} folded>
+            <AnalysisSection id="remaining" title={sections.remaining} folded>
               {paymentRestricted(filter) ? (
-                <AnalysisUnknown reason="Closing observations are only available by account and date." />
+                <AnalysisUnknown reason={t("closingByAccountDateOnly")} />
               ) : (
                 <V2QuotaClosings filter={effectiveFilter} names={accounts} />
               )}
@@ -250,14 +251,14 @@ export function UsageCostPage() {
 function PaymentUnknown() {
   return (
     <div className="ua-unknown">
-      <strong>{interfaceText("paymentUnknown")}</strong>
-      <small>{interfaceText("paymentRestriction")}</small>
+      <strong>{t("paymentUnknown")}</strong>
+      <small>{t("paymentRestriction")}</small>
     </div>
   );
 }
 
 function percent(value: number | null) {
-  return value === null ? "Unknown" : `${formatRingPercent(value)}%`;
+  return value === null ? t("overviewUnknown") : `${formatRingPercent(value)}%`;
 }
 
 function FailureBreakdown({
@@ -296,9 +297,9 @@ function FailureBreakdown({
 }
 
 function delta(current: number | null, previous: number | null | undefined) {
-  if (current === null || previous == null || previous <= 0) return "Previous period · —";
+  if (current === null || previous == null || previous <= 0) return t("previousPeriodDash");
   const change = (current / previous - 1) * 100;
-  return `Previous period · ${change > 0 ? "+" : ""}${percent(change)}`;
+  return t("previousPeriodChange", { change: `${change > 0 ? "+" : ""}${percent(change)}` });
 }
 
 function comparable(value: AnalysisValue, previous: AnalysisValue | undefined) {
@@ -320,24 +321,25 @@ function AnalysisComparison({ data, restricted }: { data: UsageAnalysisV2; restr
     !restricted && oldPaid && newPaid && previous?.tokens && now.tokens !== null
       ? (now.tokens / newPaid / (previous.tokens / oldPaid) - 1) * 100
       : null;
+  const sections = getAnalysisSections();
   return (
-    <AnalysisSection id="compare" title={analysisSections.compare} folded>
+    <AnalysisSection id="compare" title={sections.compare} folded>
       <dl className="ua-v2-metrics">
         <div>
-          <dt>Same usage · at API price</dt>
+          <dt>{t("sameUsageAtApiPrice")}</dt>
           <dd>
             {sameUsage === null
-              ? "Unknown"
-              : `${sameUsage < 0 ? "Less" : sameUsage > 0 ? "More" : "Same"} · ${formatUsageValue(Math.abs(sameUsage), now.api_value.currency)}`}
+              ? t("overviewUnknown")
+              : `${sameUsage < 0 ? t("lessLabel") : sameUsage > 0 ? t("moreLabel") : t("sameLabel")} · ${formatUsageValue(Math.abs(sameUsage), now.api_value.currency)}`}
           </dd>
         </div>
         <div>
-          <dt>Same spend · tokens per amount paid</dt>
+          <dt>{t("sameSpendTokensPerPaid")}</dt>
           <dd>
             {restricted ? (
               <PaymentUnknown />
             ) : sameSpend === null ? (
-              "Unknown"
+              t("overviewUnknown")
             ) : (
               `${sameSpend > 0 ? "+" : ""}${percent(sameSpend)}`
             )}
@@ -349,21 +351,22 @@ function AnalysisComparison({ data, restricted }: { data: UsageAnalysisV2; restr
 }
 
 function AnalysisTotals({ data, filter }: { data: UsageAnalysisV2; filter: PageFilter }) {
+  const sections = getAnalysisSections();
   const totals = data.totals;
   const previous = data.complete ? data.previous?.totals : undefined;
   const restricted = paymentRestricted(filter);
   return (
-    <AnalysisSection id="totals" title={analysisSections.totals}>
+    <AnalysisSection id="totals" title={sections.totals}>
       <div className="ua-kpis">
         <div className="ua-kpi">
-          <span>At API price</span>
+          <span>{t("atApiPrice")}</span>
           <strong>{analysisValueText(totals.api_value)}</strong>
           <small>
             {delta(exactCost(totals.api_value), comparable(totals.api_value, previous?.api_value))}
           </small>
         </div>
         <div className="ua-kpi">
-          <span>Paid</span>
+          <span>{t("paidLabel")}</span>
           {restricted ? (
             <PaymentUnknown />
           ) : (
@@ -376,12 +379,12 @@ function AnalysisTotals({ data, filter }: { data: UsageAnalysisV2; filter: PageF
           )}
         </div>
         <div className="ua-kpi">
-          <span>Token · {v2Requests(totals.requests)} requests</span>
+          <span>{t("tokenRequests", { requests: v2Requests(totals.requests) })}</span>
           <strong>{v2Tokens(totals.tokens)}</strong>
           <small>{delta(totals.tokens, previous?.tokens)}</small>
         </div>
         <div className="ua-kpi">
-          <span>Payback</span>
+          <span>{t("paybackLabel")}</span>
           {restricted ? (
             <PaymentUnknown />
           ) : (

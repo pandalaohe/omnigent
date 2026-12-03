@@ -1685,20 +1685,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/settings/sessionChoice/QuotaPreferencesSettings.tsx › QuotaPreferencesSettings › Button":
-    { count: 3, reason: FORK_CONTROL_REASON },
-  "src/pages/settings/sessionChoice/QuotaPreferencesSettings.tsx › QuotaPreferencesSettings › Input":
-    { count: 7, reason: FORK_CONTROL_REASON },
-  "src/pages/settings/sessionChoice/QuotaPreferencesSettings.tsx › QuotaPreferencesSettings › button":
-    { count: 1, reason: FORK_CONTROL_REASON },
-  "src/pages/settings/sessionChoice/QuotaPreferencesSettings.tsx › QuotaPreferencesSettings › datalist":
-    { count: 1, reason: FORK_CONTROL_REASON },
-  "src/pages/settings/sessionChoice/QuotaPreferencesSettings.tsx › QuotaPreferencesSettings › option":
-    { count: 4, reason: FORK_CONTROL_REASON },
-  "src/pages/settings/sessionChoice/QuotaPreferencesSettings.tsx › QuotaPreferencesSettings › select":
-    { count: 1, reason: FORK_CONTROL_REASON },
-  "src/pages/settings/sessionChoice/QuotaPreferencesSettings.tsx › QuotaPreferencesSettings › summary":
-    { count: 2, reason: FORK_CONTROL_REASON },
   "src/pages/settings/sessionChoice/SessionChoiceCard.tsx › SessionChoiceCard › PopoverContent": {
     count: 1,
     reason: FORK_CONTROL_REASON,
@@ -1744,7 +1730,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/SessionChoiceSettings.tsx › SessionChoiceSettings › summary": {
-    count: 3,
+    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/taskBoard/TaskBoardSettings.tsx › TaskBoardSettings › Switch": {
@@ -1771,115 +1757,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/usageBoard/UsageBoardSettings.tsx › ColourLine › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsageBoardSettings.tsx › ColourLine › input": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsageBoardSettings.tsx › UsageBoardSettings › Button": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/usageBoard/UsageBoardSettings.tsx › UsageBoardSettings › Link": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/usageBoard/UsageBoardSettings.tsx › UsageBoardSettings › Switch": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsageModelPoolsLink.tsx › UsageModelPoolsLink › Link": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsageModelPoolsLink.tsx › UsageModelPoolsLink › option": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsageModelPoolsLink.tsx › UsageModelPoolsLink › select": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePriceSourceSettings.tsx › UsagePriceSourceSettings › Button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePriceSourceSettings.tsx › UsagePriceSourceSettings › DialogContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePriceSourceSettings.tsx › UsagePriceSourceSettings › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePriceSourceSettings.tsx › UsagePriceSourceSettings › option": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePriceSourceSettings.tsx › UsagePriceSourceSettings › select": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › AccountPriceTable › Button": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › AccountPriceTable › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › AccountPriceTable › option": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › AccountPriceTable › select": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › DecimalField › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › PricingEditor › Button": {
-    count: 7,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › PricingEditor › Input": {
-    count: 5,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › PricingEditor › input": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › PricingEditor › option": {
-    count: 10,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › PricingEditor › select": {
-    count: 6,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › PricingEditor › summary": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsagePricingPanel.tsx › UsagePricingPanel › summary": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsageSourceConnect.tsx › ConnectDialog › Button": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsageSourceConnect.tsx › ConnectDialog › DialogContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/usageBoard/UsageSourceConnect.tsx › UsageSourceConnect › Button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },

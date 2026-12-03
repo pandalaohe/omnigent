@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Info, Unplug, CircleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { interfaceText } from "@/lib/interfaceText";
+import { t } from "./usageText";
 import { usageJson } from "./usagePriceSourceData";
 import { USAGE_BOARD_POLL_MS, type UsageAccountView } from "./usageBoardData";
 import type { UsageActivity } from "./usageActivityData";
@@ -81,11 +81,11 @@ export function UsageEvents({
   return (
     <section
       className="rounded-[11px] border border-border bg-card p-4"
-      aria-label={interfaceText("eventHistory")}
+      aria-label={t("eventHistory")}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">{interfaceText("eventHistory")}</h2>
-        <div className="flex flex-wrap gap-1" role="group" aria-label={interfaceText("eventType")}>
+        <h2 className="text-sm font-semibold">{t("eventHistory")}</h2>
+        <div className="flex flex-wrap gap-1" role="group" aria-label={t("eventType")}>
           {kinds.map(([value, label]) => (
             <Button
               key={value}
@@ -97,28 +97,28 @@ export function UsageEvents({
                 setCursors([null]);
               }}
             >
-              {interfaceText(label)}
+              {t(label)}
             </Button>
           ))}
         </div>
       </div>
       <div className="my-3 flex gap-4 text-xs text-muted-foreground">
-        <span className={selected.some((item) => item.freshness === "old") ? "text-amber-600" : ""}>
-          {interfaceText("quotaRefreshed", { time: clock(quotaAt) })}
+        <span className={selected.some((item) => item.freshness === "old") ? "text-warning" : ""}>
+          {t("quotaRefreshed", { time: clock(quotaAt) })}
         </span>
-        <span className={stale ? "text-amber-600" : ""}>
-          {interfaceText("costFetched", { time: clock(costAt) })}
+        <span className={stale ? "text-warning" : ""}>
+          {t("costFetched", { time: clock(costAt) })}
         </span>
       </div>
       {events.isError ? (
         <p role="alert" className="text-sm text-destructive">
-          {interfaceText("eventsFailed")}{" "}
+          {t("eventsFailed")}{" "}
           <Button variant="ghost" size="sm" onClick={() => void events.refetch()}>
-            {interfaceText("retryEvents")}
+            {t("retryEvents")}
           </Button>
         </p>
       ) : events.isPending ? (
-        <p className="text-xs text-muted-foreground">{interfaceText("eventsLoading")}</p>
+        <p className="text-xs text-muted-foreground">{t("eventsLoading")}</p>
       ) : (
         <>
           <ol className="divide-y divide-border">
@@ -127,7 +127,7 @@ export function UsageEvents({
             ))}
           </ol>
           {!events.data.events.length && (
-            <p className="py-3 text-xs text-muted-foreground">{interfaceText("noEventsOnPage")}</p>
+            <p className="py-3 text-xs text-muted-foreground">{t("noEventsOnPage")}</p>
           )}
           <div className="mt-3 flex items-center justify-end gap-2 text-xs">
             <Button
@@ -136,16 +136,16 @@ export function UsageEvents({
               disabled={cursors.length === 1}
               onClick={() => setCursors(cursors.slice(0, -1))}
             >
-              {interfaceText("previousEventsPage")}
+              {t("previousEventsPage")}
             </Button>
-            <span>{interfaceText("eventsPageNumber", { page: cursors.length })}</span>
+            <span>{t("eventsPageNumber", { page: cursors.length })}</span>
             <Button
               size="sm"
               variant="ghost"
               disabled={!events.data.next_before}
               onClick={() => setCursors([...cursors, events.data.next_before])}
             >
-              {interfaceText("nextEventsPage")}
+              {t("nextEventsPage")}
             </Button>
           </div>
         </>
@@ -163,7 +163,7 @@ function EventRow({ event }: { event: UsageEvent }) {
       : event.severity === "warn"
         ? AlertTriangle
         : Info;
-  const label = interfaceText(
+  const label = t(
     disconnected
       ? "eventDisconnected"
       : event.severity === "error"
@@ -184,14 +184,14 @@ function EventRow({ event }: { event: UsageEvent }) {
       </time>
       <Icon
         aria-label={label}
-        className={`size-4 ${event.severity === "error" ? "text-destructive" : event.severity === "warn" ? "text-amber-600" : "text-muted-foreground"}`}
+        className={`size-4 ${event.severity === "error" ? "text-destructive" : event.severity === "warn" ? "text-warning" : "text-muted-foreground"}`}
       />
       <div className="min-w-0">
         <p>
           {String(event.data?.host ?? event.account ?? event.source)} · {label}
           {duration !== null ? (
             <span className="ml-2 text-muted-foreground">
-              {interfaceText("eventRecovered", {
+              {t("eventRecovered", {
                 minutes: Math.floor(duration / 60),
                 seconds: duration % 60,
               })}
@@ -200,7 +200,7 @@ function EventRow({ event }: { event: UsageEvent }) {
         </p>
         {event.data && (
           <details className="mt-1 text-muted-foreground">
-            <summary className="cursor-pointer">{interfaceText("eventRawDetails")}</summary>
+            <summary className="cursor-pointer">{t("eventRawDetails")}</summary>
             <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-words">
               {JSON.stringify(event.data, null, 2)}
             </pre>

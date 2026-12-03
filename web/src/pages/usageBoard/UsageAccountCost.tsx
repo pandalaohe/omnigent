@@ -48,21 +48,25 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
   if (pricing.data && accountCostClass(pricing.data, account.id) === "free") return null;
   return (
     <>
-      <section aria-label="Cost" className="usage-card usage-detail-cost">
+      <section aria-label={t("overviewCost")} className="usage-card usage-detail-cost">
         <div className="usage-card-head">
-          <h2 className="usage-card-title">Cost</h2>
-          <span className="usage-caption">Reported cost</span>
+          <h2 className="usage-card-title">{t("overviewCost")}</h2>
+          <span className="usage-caption">{t("reportedCostLabel")}</span>
         </div>
         {focus ? (
-          <UsageName className="usage-caption">{`${focus} · Pool usage only`}</UsageName>
+          <UsageName className="usage-caption">{t("poolUsageOnly", { focus })}</UsageName>
         ) : null}
-        <div className="usage-detail-cells" role="group" aria-label="Cost time range">
-          {["Today", "Last 7 days", "This period"].map((label, index) => {
+        <div className="usage-detail-cells" role="group" aria-label={t("overviewRange")}>
+          {[
+            { key: "today", label: t("overviewToday") },
+            { key: "d7", label: t("overviewWeek") },
+            { key: "period", label: t("overviewPeriod") },
+          ].map(({ key, label }, index) => {
             const read = reads[index];
             const amount = amounts[index];
             return (
               <button
-                key={label}
+                key={key}
                 type="button"
                 aria-label={
                   amount && !read.error
@@ -75,7 +79,7 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
                 <span>{label}</span>
                 <b>
                   {read.error ? (
-                    "Unavailable"
+                    t("unavailableLabel")
                   ) : amount ? (
                     <>
                       {amount.mark ? <span className="usage-approx">{amount.mark}</span> : null}
@@ -91,10 +95,10 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
         </div>
         {error ? (
           <p role="alert" className="usage-caption text-destructive">
-            Cost could not be read
+            {t("overviewReadError")}
           </p>
         ) : queryState.isPending ? (
-          <p className="usage-caption">Reading cost…</p>
+          <p className="usage-caption">{t("overviewReading")}</p>
         ) : own ? (
           <>
             <p className="usage-caption">
@@ -108,9 +112,7 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
             />
           </>
         ) : (
-          <p className="usage-caption">
-            {focus ? "Not reported · No proven usage for this pool." : "No usage in this range."}
-          </p>
+          <p className="usage-caption">{focus ? t("poolNoProvenUsage") : t("overviewNoUsage")}</p>
         )}
         {!focus ? (
           <UsageAccountMoney
@@ -121,7 +123,7 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
         ) : null}
       </section>
       <details className="usage-card usage-fold">
-        <summary>Cost breakdown</summary>
+        <summary>{t("costBreakdownLabel")}</summary>
         {own?.models?.length ? (
           own.models.map((model) => (
             <div key={model.model} className="usage-row">
@@ -130,7 +132,7 @@ export function LegacyUsageAccountCost({ account }: { account: UsageAccountView 
             </div>
           ))
         ) : (
-          <p className="usage-caption">No model usage in this range.</p>
+          <p className="usage-caption">{t("noModelUsageInRange")}</p>
         )}
       </details>
     </>

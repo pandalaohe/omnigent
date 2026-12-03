@@ -108,7 +108,7 @@ it("keeps navigation and the tools outside the matched tile composition", () => 
   const name = "Long account name with multiple segments and meaningful suffix";
   mount(
     <UsageBoardFrame
-      title="Usage board"
+      title="Usage"
       back={{ to: "/usage/board/plan", label: name }}
       actions={
         <details>

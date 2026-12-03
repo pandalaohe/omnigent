@@ -51,8 +51,8 @@ describe("source connection", () => {
     expect(screen.queryByText(/Authorization: Bearer \$USAGE_KEY/)).toBeNull();
 
     for (const auth of [
-      { accounts_enabled: true, login_url: "/login" },
-      { accounts_enabled: false, login_url: "/auth/login" },
+      { accounts_enabled: true, api_keys_available: true, login_url: "/login" },
+      { accounts_enabled: false, api_keys_available: false, login_url: "/auth/login" },
     ]) {
       const info = { ...local, ...auth, push_credentials_required: true };
       view.rerender(
@@ -65,7 +65,7 @@ describe("source connection", () => {
       );
       expect(
         screen.getByText(
-          auth.accounts_enabled ? /Settings → API keys/ : /a bearer token this server accepts/i,
+          auth.api_keys_available ? /Settings → API keys/ : /a bearer token this server accepts/i,
         ),
       ).toBeVisible();
     }

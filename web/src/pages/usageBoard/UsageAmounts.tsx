@@ -27,11 +27,11 @@ export function UsageUnitControl() {
   const tokens = useUsageContextPreferences().board.unit === "tokens";
   return (
     <Segmented
-      label="Usage measure"
+      label={t("usageMeasure")}
       value={tokens ? "tokens" : "money"}
       options={[
-        { value: "money", label: "Money" },
-        { value: "tokens", label: "Tokens" },
+        { value: "money", label: t("moneyLabel") },
+        { value: "tokens", label: t("tokensLabel") },
       ]}
       onChange={(unit) => patchUsageBoardPreferences({ unit })}
     />
@@ -49,18 +49,18 @@ export function UsageDates({
   return (
     <span className="inline-flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted-foreground">
       {range === "period" && !account
-        ? "Each account's own"
+        ? t("eachAccountsOwn")
         : amount
           ? `${formatFullDate(amount.span.requested_from)} – ${formatFullDate(amount.span.until)}`
-          : "No usage in this range"}
+          : t("noUsageReadingDate")}
       {range === "period" && account?.period?.moved_from != null ? (
         <UsageTipButton
-          label="Reset period moved"
+          label={t("resetPeriodMoved")}
           model={{
-            title: "Reset period moved",
+            title: t("resetPeriodMoved"),
             rows: [
-              { label: "Previous start", value: formatFullDate(account.period.moved_from) },
-              { label: "New start", value: formatFullDate(account.period.start) },
+              { label: t("previousStart"), value: formatFullDate(account.period.moved_from) },
+              { label: t("newStart"), value: formatFullDate(account.period.start) },
             ],
           }}
         >
@@ -114,7 +114,7 @@ export function UsageSummary({ accountIds }: { accountIds: string[] }) {
   const visible = new Set(accountIds);
   return (
     <>
-      <section className="usage-summary" aria-label="Usage summary">
+      <section className="usage-summary" aria-label={t("usageSummary")}>
         {[
           ["d30", t("reported30"), d30],
           ["today", t("today"), today],
@@ -136,7 +136,7 @@ export function UsageSummary({ accountIds }: { accountIds: string[] }) {
                   <Link
                     to={boardPath("/usage/board/cost")}
                     className="usage-summary-link"
-                    aria-label="Open usage analysis"
+                    aria-label={t("openUsageAnalysis")}
                   >
                     {String(label)}
                   </Link>
@@ -145,7 +145,7 @@ export function UsageSummary({ accountIds }: { accountIds: string[] }) {
                 )}
                 {amount ? (
                   <UsageTipButton
-                    label={`${String(label)} details`}
+                    label={t("detailsSuffix", { label: String(label) })}
                     model={amountTip(amount, true)}
                     className="usage-summary-tip"
                   >
@@ -155,7 +155,7 @@ export function UsageSummary({ accountIds }: { accountIds: string[] }) {
               </div>
               <div className={key === "d30" ? "usage-summary-big" : "usage-summary-value"}>
                 {reading.error ? (
-                  "Unavailable"
+                  t("unavailableLabel")
                 ) : amount && amount.totals.cost_usd !== null ? (
                   <span className="tabular-nums">
                     {amount.mark ? <span className="usage-approx">{amount.mark}</span> : null}
@@ -208,11 +208,11 @@ export function UsageCostCard({
   const oldPerMillion = previousEfficiency.per_million;
   return (
     <section
-      aria-label="Cost"
+      aria-label={t("overviewCost")}
       className="min-w-0 rounded-[11px] border border-border bg-card px-3.5 py-3"
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">{tokens ? "Tokens" : "Cost"}</h2>
+        <h2 className="text-sm font-semibold">{tokens ? t("tokensLabel") : t("overviewCost")}</h2>
         <UsageRangeControl />
         <UsageUnitControl />
       </div>
@@ -228,24 +228,24 @@ export function UsageCostCard({
         {previous &&
         (tokens ? previous.totals.tokens !== null : previous.totals.cost_usd !== null) ? (
           <span className="text-xs text-muted-foreground">
-            Previous {usageFigure(previous.totals, tokens)}
+            {t("previousValue", { value: usageFigure(previous.totals, tokens) })}
           </span>
         ) : null}
       </div>
       {perMillion != null && amount ? (
         <UsageTip
           model={{
-            title: "Per 1M tokens",
+            title: t("perMillionTokens"),
             rows: [
-              { label: "Now", value: formatMoney(perMillion) },
+              { label: t("nowLabel"), value: formatMoney(perMillion) },
               ...(oldPerMillion == null
                 ? []
-                : [{ label: "Previous", value: formatMoney(oldPerMillion) }]),
+                : [{ label: t("chartPrevious"), value: formatMoney(oldPerMillion) }]),
               ...(efficiency.cost_coverage_pct !== null && efficiency.cost_coverage_pct < 100
                 ? [
                     {
-                      label: "Covers",
-                      value: `${Math.round(efficiency.cost_coverage_pct)}% of cost`,
+                      label: t("coversLabel"),
+                      value: t("percentOfCost", { pct: Math.round(efficiency.cost_coverage_pct) }),
                     },
                   ]
                 : []),
@@ -257,17 +257,18 @@ export function UsageCostCard({
             type="button"
             className="mb-2 inline-flex min-h-11 items-center gap-1 text-xs text-muted-foreground md:min-h-6"
           >
-            Per 1M tokens <b className="font-medium text-foreground">{formatMoney(perMillion)}</b>
+            {t("perMillionTokens")}{" "}
+            <b className="font-medium text-foreground">{formatMoney(perMillion)}</b>
             {oldPerMillion != null && perMillion !== oldPerMillion ? (
               perMillion > oldPerMillion ? (
                 <ArrowUpRightIcon
                   className="size-3.5 text-warning"
-                  aria-label="Higher than previous"
+                  aria-label={t("higherThanPrevious")}
                 />
               ) : (
                 <ArrowDownRightIcon
                   className="size-3.5 text-success"
-                  aria-label="Lower than previous"
+                  aria-label={t("lowerThanPrevious")}
                 />
               )
             ) : null}
@@ -280,7 +281,7 @@ export function UsageCostCard({
       amount.totals.tokens &&
       board.range?.key === "d30" ? (
         <p className="mb-2 text-xs text-muted-foreground">
-          Your fee works out at {formatMoney((fee / amount.totals.tokens) * 1e6)} per 1M tokens
+          {t("feePerMillionNote", { amount: formatMoney((fee / amount.totals.tokens) * 1e6) })}
         </p>
       ) : null}
       <UsageCostChart
@@ -299,14 +300,19 @@ export function UsageCostCard({
           <TriangleAlertIcon className="size-3.5" aria-hidden="true" />
           {failures.requests !== null ? (
             <>
-              <span>{formatCount(failures.requests)} requests</span>
+              <span>{t("requestsCountLabel", { count: formatCount(failures.requests) })}</span>
               <span>
-                {failures.failed} failed · {(failures.failure_pct ?? 0).toFixed(1)}%
+                {t("failedPctLabel", {
+                  failed: failures.failed ?? 0,
+                  pct: (failures.failure_pct ?? 0).toFixed(1),
+                })}
               </span>
             </>
           ) : null}
-          {failures.unpriced > 0 ? <span>{failures.unpriced} unpriced</span> : null}
-          <span className="ml-auto">Issues ›</span>
+          {failures.unpriced > 0 ? (
+            <span>{t("unpricedCountLabel", { count: failures.unpriced })}</span>
+          ) : null}
+          <span className="ml-auto">{t("issuesNavLabel")}</span>
         </Link>
       ) : null}
     </section>
@@ -330,9 +336,9 @@ export function UsageByModel({
     }
   return (
     <details className="mt-3 rounded-[11px] border border-border bg-card px-3.5 text-sm">
-      <summary className="cursor-pointer py-3 font-semibold">By model</summary>
+      <summary className="cursor-pointer py-3 font-semibold">{t("byModelLabel")}</summary>
       {!models.size ? (
-        <p className="pb-3 text-xs text-muted-foreground">No model usage in this range.</p>
+        <p className="pb-3 text-xs text-muted-foreground">{t("noModelUsageInRange")}</p>
       ) : (
         [...models].map(([model, values]) => {
           const totals = sumUsage(
@@ -358,31 +364,32 @@ export function UsageErrorMark({ account }: { account: UsageAccountView }) {
   if (refusal && account.state === "stopped") {
     return (
       <UsageTipButton
-        label={`${account.display_name} provider stopped requests`}
+        label={t("providerStoppedTooltip", { name: account.display_name })}
         model={{
-          title: "Provider refused requests",
-          chip: { label: "Stopped", tone: "crit" },
+          title: t("providerRefusedRequests"),
+          chip: { label: t("stoppedLabel"), tone: "crit" },
           rows: [
             {
-              label: "Reason",
+              label: t("reasonLabel"),
               value:
-                account.reason === "billing_disabled" ? "Billing is disabled" : "Plan exhausted",
+                account.reason === "billing_disabled" ? t("billingDisabled") : t("planExhausted"),
             },
-            { label: "Source", value: refusal.source },
+            { label: t("sourceLabel"), value: refusal.source },
             {
-              label: "Observed",
+              label: t("observedLabel"),
               value: formatFullDate(refusal.observed_at),
             },
             {
-              label: "Reset",
-              value: refusal.resets_at == null ? "Not provided" : formatFullDate(refusal.resets_at),
+              label: t("resetLabel"),
+              value:
+                refusal.resets_at == null ? t("notProvided") : formatFullDate(refusal.resets_at),
             },
           ],
         }}
         className="shrink-0 text-destructive"
       >
         <TriangleAlertIcon className="size-4" aria-hidden="true" />
-        <span>Stopped</span>
+        <span>{t("stoppedLabel")}</span>
       </UsageTipButton>
     );
   }
@@ -390,15 +397,18 @@ export function UsageErrorMark({ account }: { account: UsageAccountView }) {
   if (!mark || account.freshness !== "fresh") return null;
   return (
     <UsageTipButton
-      label={`${account.display_name} errors in the last 24 hours`}
+      label={t("errorsLast24hTooltip", { name: account.display_name })}
       model={{
-        title: "Errors · last 24 hours",
-        chip: { label: mark.level ?? "notice", tone: mark.level === "notice" ? "warn" : "crit" },
+        title: t("errorsLast24h"),
+        chip: {
+          label: mark.level ?? t("noticeChip"),
+          tone: mark.level === "notice" ? "warn" : "crit",
+        },
         rows: [
-          { label: "Requests", value: String(mark.requests ?? "—") },
-          { label: "Failed", value: String(mark.failed ?? "—") },
+          { label: t("requestsLabel"), value: String(mark.requests ?? "—") },
+          { label: t("failedLabel"), value: String(mark.failed ?? "—") },
           {
-            label: "Failure rate",
+            label: t("failureRate"),
             value: mark.rate === undefined ? "—" : `${mark.rate.toFixed(1)}%`,
           },
         ],

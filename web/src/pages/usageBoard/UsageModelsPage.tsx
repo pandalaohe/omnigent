@@ -8,6 +8,7 @@ import { UsageRangeControl, usageRangeQuery } from "./UsageRangeControl";
 import { usageJson } from "./usagePriceSourceData";
 import { formatMoney, formatShortDate } from "./usageBoardFormat";
 import { UsageName } from "./UsageName";
+import { t } from "./usageText";
 
 interface ModelSource {
   kind: "host" | "report";
@@ -44,10 +45,10 @@ export function UsageModelsPage() {
   const tokens = board.unit === "tokens";
   return (
     <UsageBoardFrame
-      title={`${query.data?.display_name ?? "Account"} · Models`}
+      title={t("modelsPageTitle", { name: query.data?.display_name ?? t("accountLabel") })}
       back={{
         to: usageAccountSubpagePath(accountId, "settings", search.get("focus")),
-        label: "Account settings",
+        label: t("accountSettings"),
       }}
       loading={query.isPending}
       error={query.error}
@@ -57,33 +58,28 @@ export function UsageModelsPage() {
         <p className="text-xs text-muted-foreground">
           {query.data?.span
             ? `${formatShortDate(query.data.span.counted_from)} – ${formatShortDate(query.data.span.until)}`
-            : "No usage in this range"}
+            : t("noUsageReadingDate")}
         </p>
         <UsageUnitControl />
       </div>
       {query.data?.models.length === 0 ? (
-        <p className="py-8 text-sm text-muted-foreground">
-          No model has been reported or used for this account yet.
-        </p>
+        <p className="py-8 text-sm text-muted-foreground">{t("noModelsForAccountYet")}</p>
       ) : (
         <div className="overflow-x-auto rounded-[11px] border border-border bg-card">
           <table className="w-full table-fixed text-left text-sm">
-            <caption className="sr-only">
-              Available models, their sources, list prices per million tokens and use in the
-              selected range
-            </caption>
+            <caption className="sr-only">{t("modelsCaption")}</caption>
             <thead className="border-b border-border text-xs text-muted-foreground">
               <tr>
                 <th scope="col" className="p-3 font-medium">
-                  Model / source
+                  {t("modelSourceHeader")}
                 </th>
                 <th scope="col" className="p-3 text-right font-medium">
-                  List price / 1M
+                  {t("listPriceHeader")}
                   <br />
-                  <span className="font-normal">Input · Output</span>
+                  <span className="font-normal">{t("inputOutputHeader")}</span>
                 </th>
                 <th scope="col" className="p-3 text-right font-medium">
-                  Use in range
+                  {t("useInRangeHeader")}
                 </th>
               </tr>
             </thead>
@@ -98,7 +94,7 @@ export function UsageModelsPage() {
                           key={`${source.kind}:${source.host_id ?? source.label}:${source.harness ?? ""}`}
                           className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
                         >
-                          {`${source.label}${source.stale ? " · old" : ""}${source.configuration?.label ? ` · ${source.configuration.label}` : ""}${source.configuration?.name ? `: ${source.configuration.name}` : ""}`}
+                          {`${source.label}${source.stale ? ` · ${t("oldSuffix")}` : ""}${source.configuration?.label ? ` · ${source.configuration.label}` : ""}${source.configuration?.name ? `: ${source.configuration.name}` : ""}`}
                         </UsageName>
                       ))}
                     </div>
@@ -107,7 +103,7 @@ export function UsageModelsPage() {
                     {model.pricing ? (
                       `${formatMoney(model.pricing.input_per_token * 1e6)} · ${formatMoney(model.pricing.output_per_token * 1e6)}`
                     ) : (
-                      <span className="text-muted-foreground">Unpriced</span>
+                      <span className="text-muted-foreground">{t("unpricedHeader")}</span>
                     )}
                   </td>
                   <td className="whitespace-nowrap p-3 text-right tabular-nums">

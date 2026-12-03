@@ -1,4 +1,4 @@
-import { t } from "./usageText";
+import { t, usageLocaleCode } from "./usageText";
 import { useMemo } from "react";
 import {
   analysisTotals,
@@ -56,11 +56,15 @@ function AnalysisChartTooltip({
         model={{
           title: new Date(point.at * 1000).toLocaleString(),
           rows: [
-            ...(!tokensUnknown ? [{ label: "Token", value: String(point.tokens) }] : []),
+            ...(!tokensUnknown
+              ? [{ label: t("overviewTokens"), value: String(point.tokens) }]
+              : []),
             ...(point.previous === undefined
               ? []
-              : [{ label: "Previous", value: String(point.previous) }]),
-            ...(point.payment ? [{ label: "Paid", value: analysisValueText(point.payment) }] : []),
+              : [{ label: t("chartPrevious"), value: String(point.previous) }]),
+            ...(point.payment
+              ? [{ label: t("paidLabel"), value: analysisValueText(point.payment) }]
+              : []),
           ],
         }}
       />
@@ -153,13 +157,13 @@ export function UsageAnalysisChart({
   if (!span || (unknown && !hasPaid) || (!rows.length && !hasPaid))
     return (
       <div className="ua-unknown">
-        <strong data-unknown="">Unknown</strong>
-        <small>No complete selected token series</small>
+        <strong data-unknown="">{t("overviewUnknown")}</strong>
+        <small>{t("noCompleteTokenSeries")}</small>
       </div>
     );
   const currency = paidSeries.find((point) => point.value.currency)?.value.currency ?? "USD";
   return (
-    <figure aria-label="Cumulative selected tokens and paid">
+    <figure aria-label={t("cumSelectedTokensPaid")}>
       <div style={{ height: 190, width: "100%", minWidth: 0 }}>
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={points} margin={{ top: 8, right: 10, left: 0, bottom: 0 }}>
@@ -168,7 +172,10 @@ export function UsageAnalysisChart({
               type="number"
               domain={[span.counted_from, span.until]}
               tickFormatter={(at) =>
-                new Date(at * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric" })
+                new Date(at * 1000).toLocaleDateString(usageLocaleCode(), {
+                  month: "short",
+                  day: "numeric",
+                })
               }
               tick={{ fontSize: 11, fill: "var(--usage-ink-3)" }}
               tickLine={false}
@@ -178,7 +185,7 @@ export function UsageAnalysisChart({
               yAxisId="tokens"
               width={40}
               tickFormatter={(value) =>
-                new Intl.NumberFormat("en-US", {
+                new Intl.NumberFormat(usageLocaleCode(), {
                   notation: "compact",
                   maximumFractionDigits: 2,
                 }).format(value)
@@ -203,7 +210,7 @@ export function UsageAnalysisChart({
               <Line
                 yAxisId="tokens"
                 dataKey="tokens"
-                name="Token"
+                name={t("overviewTokens")}
                 type="linear"
                 dot={false}
                 stroke="var(--usage-time)"
@@ -215,7 +222,7 @@ export function UsageAnalysisChart({
               <Line
                 yAxisId="tokens"
                 dataKey="previous"
-                name="Previous"
+                name={t("chartPrevious")}
                 type="linear"
                 dot={false}
                 stroke="var(--usage-ink-3)"
@@ -228,7 +235,7 @@ export function UsageAnalysisChart({
               <Line
                 yAxisId="paid"
                 dataKey="paid"
-                name="Paid"
+                name={t("paidLabel")}
                 type="linear"
                 dot={false}
                 stroke="var(--usage-ok)"
@@ -240,11 +247,12 @@ export function UsageAnalysisChart({
         </ResponsiveContainer>
       </div>
       <figcaption className="text-xs text-muted-foreground">
-        Token · {hasPaid ? "Paid (right axis) · " : ""}At API price: Not available yet
+        {t("overviewTokens")} · {hasPaid ? t("paidRightAxis") : ""}
+        {t("atApiPrice")}: {t("notAvailableYet")}
       </figcaption>
       {previousUnavailable && !prior.length ? (
         <figcaption className="text-xs text-muted-foreground">
-          Previous selected hourly series not available yet
+          {t("previousSelectedSeriesUnavailable")}
         </figcaption>
       ) : null}
     </figure>
@@ -347,18 +355,18 @@ function ChartTip({
     <div className="rounded-lg border border-border bg-popover p-2.5 shadow-md">
       <UsageTipCard
         model={{
-          title: new Date(point.at * 1000).toLocaleString("en-US", {
+          title: new Date(point.at * 1000).toLocaleString(usageLocaleCode(), {
             month: "short",
             day: "numeric",
             hour: "2-digit",
             minute: "2-digit",
           }),
           rows: [
-            { label: "Now", value: figure(point.now) },
+            { label: t("nowLabel"), value: figure(point.now) },
             ...(point.previous === undefined
               ? []
-              : [{ label: "Previous", value: figure(point.previous) }]),
-            { label: "This bucket", value: figure(point.bucket) },
+              : [{ label: t("chartPrevious"), value: figure(point.previous) }]),
+            { label: t("thisBucket"), value: figure(point.bucket) },
           ],
           dividerBefore: 2,
         }}
@@ -414,10 +422,10 @@ export function UsageCostChart({
     : points.length > 1 && points[1].at - points[0].at <= 3600;
   const dateLabel = (at: number) =>
     new Date(at * 1000).toLocaleString(
-      "en-US",
+      usageLocaleCode(),
       hourly ? { hour: "numeric" } : { month: "short", day: "numeric" },
     );
-  if (!points.length) return <p className="usage-chart-empty">No usage recorded in this range.</p>;
+  if (!points.length) return <p className="usage-chart-empty">{t("noUsageRecordedInRange")}</p>;
   const showFee =
     !tokens && fee !== undefined && (bucketUnit !== undefined || fee <= 4 * (last?.now ?? 0));
   const top = Math.max(
@@ -428,7 +436,7 @@ export function UsageCostChart({
   const ticks = niceTicks(top, 4, tokens ? 1 : 0.01);
   const axisWidth = Math.max(44, Math.max(...ticks.map((tick) => tickText(tick).length)) * 7 + 18);
   return (
-    <figure aria-label="Cumulative usage and usage per bucket" className="usage-chart">
+    <figure aria-label={t("cumUsagePerBucket")} className="usage-chart">
       <figcaption className="usage-legend">
         <span data-testid="usage-chart-now">
           <LegendSwatch kind="now" />

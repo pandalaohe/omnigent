@@ -26,6 +26,7 @@ export function UsageSourceConnect({
   const [result, setResult] = useState<"copied" | "copyFailed" | null>(null);
   const info = useServerInfo();
   const requireCredentials = pushCredentialsRequired(info);
+  const apiKeysAvailable = info !== "loading" && info.api_keys_available === true;
   const usesOidc = info !== "loading" && info.login_url === "/auth/login";
   const command = buildConnectCommand(window.location.origin, source, {
     requireAuthHeader: requireCredentials,
@@ -34,7 +35,7 @@ export function UsageSourceConnect({
     !requireCredentials && source === "otel" ? t("otelHelpSingleUser") : t(`${source}Help`);
   const credentialHelp = !requireCredentials
     ? "credentialHelpSingleUser"
-    : usesOidc
+    : usesOidc || !apiKeysAvailable
       ? "credentialHelpOidc"
       : "credentialHelp";
   return (
@@ -86,7 +87,14 @@ export function UsageSourceConnect({
               {result ? t(result) : null}
             </span>
           </div>
-          <p className="text-xs leading-relaxed text-muted-foreground">{t(credentialHelp)}</p>
+          <div className="flex flex-wrap items-center gap-2 text-xs leading-relaxed text-muted-foreground">
+            {!requireCredentials ? (
+              <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-foreground">
+                {t("connectServerOnlyBadge")}
+              </span>
+            ) : null}
+            <span>{t(credentialHelp)}</span>
+          </div>
         </>
       ) : null}
       <p className="text-xs leading-relaxed text-muted-foreground">{t("storageHelp")}</p>

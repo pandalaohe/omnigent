@@ -1,6 +1,7 @@
 """Usage composition and navigation through the built SPA boundary."""
 
 import json
+import re
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -276,6 +277,17 @@ def test_account_detail_keyboard_ranges_and_return(
         },
     )
     browser_contract.json("/v1/me/preferences", {"preferences": {"version": 1, "settings": {}}})
+    browser_contract.json(
+        "/v1/me",
+        {"user_id": "local", "is_admin": True, "preferences": {"version": 1, "settings": {}}},
+    )
+    browser_contract.json("/v1/agents", {"data": [], "has_more": False})
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json("/v1/harnesses", {"data": [], "capabilities_by_harness": {}})
+    browser_contract.json("/v1/hosts", {"hosts": []})
+    browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
     browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": False})
     browser_contract.json("/v1/me/preferences/usage_context", {"ok": True}, method="PATCH")
     browser_contract.json(
@@ -566,20 +578,26 @@ def test_account_detail_keyboard_ranges_and_return(
     expect(page).to_have_url(
         appearance_url + "/frame/usage/board?account=plan-1&view=details&theme=dark"
     )
-    expect(page.locator(".usage-scroll")).to_have_attribute("data-usage-theme", "dark")
+    scroll = page.locator(".usage-scroll")
+    expect(scroll).to_have_class(re.compile(r"\bdark\b"))
+    expect(page.locator("[data-usage-theme]")).to_have_count(0)
     page.goto(appearance_url + "/settings/general#usage-settings")
     usage_settings = page.get_by_test_id("settings-group-usage-settings")
     expect(usage_settings).to_be_visible()
     expect(
-        usage_settings.get_by_role(
+        usage_settings.get_by_role("switch", name="Show Usage in the sidebar", exact=True)
+    ).to_be_visible()
+    settings_link = usage_settings.get_by_role("link", name="Open Usage settings", exact=True)
+    expect(settings_link).to_have_attribute("href", "/usage/board?settings=1")
+    expect(usage_settings.get_by_label("Model pools page", exact=True)).to_have_count(0)
+    assert_usage_geometry(page, {'[data-testid="settings-group-usage-settings"]': 1})
+    settings_link.click()
+    drawer = page.get_by_role("dialog", name="Usage settings")
+    expect(drawer).to_be_visible()
+    expect(
+        drawer.get_by_role(
             "switch", name="Show " + LONG_NAMES["account"] + " on the board", exact=True
         )
     ).to_be_visible()
-    pools_page = usage_settings.get_by_label("Model pools page", exact=True)
-    pools_page.select_option("/extensions/example.pools/main")
-    expect(pools_page).to_have_attribute(
-        "title", LONG_NAMES["source"] + " · " + LONG_NAMES["pool"]
-    )
     names_in_view("board-settings", [LONG_NAMES["account"]])
-    assert_usage_geometry(page, {'[data-testid="settings-group-usage-settings"]': 1})
     record_property("usage_name_views", json.dumps(name_views))

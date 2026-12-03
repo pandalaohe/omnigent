@@ -245,6 +245,71 @@ def test_quota_default_and_registry_product_exception_persist(
             "preferences": {"version": 1, "settings": {"session_collab": saved}},
         },
     )
+    browser_contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "push_credentials_required": False,
+            "usage_board_enabled": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "features": {},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    browser_contract.json("/v1/me/usage", {"generated_at": 1793000000, "accounts": []})
+    browser_contract.json(
+        "/v1/me/usage/pricing-baseline",
+        {
+            "revision": 0,
+            "defaults": {
+                "default_discount": "1",
+                "display_currency": "USD",
+                "fx_to_display": {"USD": "1"},
+            },
+            "cards": [],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/usage/price-source",
+        {
+            "source": "builtin",
+            "can_edit": True,
+            "model_count": 0,
+            "fetched_at": None,
+            "version": None,
+            "state": "unavailable",
+            "error": None,
+        },
+    )
+    browser_contract.json(
+        "/v1/me/usage/analysis",
+        {"generated_at": 1793000000, "pool_catalog": [], "pools": [], "rows": []},
+    )
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
     browser_contract.json("/v1/me/preferences/session_collab", save, method="PATCH")
     page.add_init_script(
         "if (!localStorage.getItem('omnigent:session-collab')) "
@@ -252,9 +317,19 @@ def test_quota_default_and_registry_product_exception_persist(
     )
     page.set_viewport_size({"width": width, "height": 900})
     page.goto(f"{appearance_url}/settings/general#session-choice")
-    page.locator("#session-choice").get_by_text("Quota display", exact=True).first.click()
-    section = page.locator('section[aria-labelledby="quota-display-heading"]')
-    section.locator("summary").click()
+    expect(page.locator("#session-choice").get_by_text("Quota display", exact=True)).to_have_count(
+        0
+    )
+    usage_link = page.locator("#session-choice").get_by_role(
+        "link", name="Open Usage settings", exact=True
+    )
+    expect(usage_link).to_have_attribute("href", "/usage/board?settings=1")
+    usage_link.click()
+    expect(page).to_have_url(f"{appearance_url}/usage/board?settings=1")
+    drawer = page.get_by_role("dialog", name="Usage settings")
+    expect(drawer).to_be_visible()
+    section = drawer.locator("#usage-settings-quota")
+    section.locator("summary", has_text="Quota window").click()
     expect(section.get_by_role("textbox", name="All products")).to_have_value("")
     expect(section.get_by_role("button", name="Edit Codex")).to_be_visible()
     section.get_by_role("textbox", name="All products").fill("5h")
@@ -276,8 +351,10 @@ def test_quota_default_and_registry_product_exception_persist(
     assert saved["quotaPeriodDefault"] == "5h"
     assert saved["quotaPeriods"] == {"codex": "7d", "kite": "month"}
     page.reload()
-    page.locator("#session-choice").get_by_text("Quota display", exact=True).first.click()
-    section.locator("summary").click()
+    drawer = page.get_by_role("dialog", name="Usage settings")
+    expect(drawer).to_be_visible()
+    section = drawer.locator("#usage-settings-quota")
+    section.locator("summary", has_text="Quota window").click()
     expect(section.get_by_role("textbox", name="All products")).to_have_value("5h")
     expect(section.get_by_role("button", name="Edit Kite")).to_be_visible()
     expect(section.get_by_role("button", name="Edit Codex")).to_be_visible()

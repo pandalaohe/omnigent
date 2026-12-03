@@ -14,8 +14,10 @@ import { DEFAULT_USAGE_CONTEXT_PREFERENCES } from "@/lib/usageContextPreferences
 import type * as PrefsModule from "@/lib/usageContextPreferences";
 import type * as UsageBoardDataModule from "@/pages/usageBoard/usageBoardData";
 
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { UsageBoardRoute } from "../usageBoard/UsageBoardRoute";
 import { UsageBoardSettings } from "../usageBoard/UsageBoardSettings";
+import { UsageSettingsDrawer } from "../usageBoard/UsageSettingsDrawer";
 import { sampleTotals } from "./usageActivityFixtures";
 import { usageBoardData } from "../usageBoard/usageBoardFixtures";
 import {
@@ -176,17 +178,22 @@ describe("Connect command", () => {
     expect(command).toContain("https://omnigent.example/v1/me/usage/accounts/my-gateway");
   });
 
-  it("shows exactly that command in the Connect sheet", async () => {
+  it("shows exactly that command in the Connect drawer section", async () => {
     render(
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
       >
-        <MemoryRouter>
-          <UsageBoardSettings />
-        </MemoryRouter>
+        <TooltipProvider>
+          <MemoryRouter>
+            <UsageSettingsDrawer open onOpenChange={() => {}} />
+          </MemoryRouter>
+        </TooltipProvider>
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /connect/i }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Source type" }), {
+      target: { value: "Custom report" },
+    });
+    fireEvent.click(screen.getByRole("option", { name: "Custom report" }));
     const shown = await screen.findByText(/\/v1\/me\/usage\/accounts\/my-gateway/);
     expect(shown.textContent).toBe(buildConnectCommand(window.location.origin));
   });
@@ -213,12 +220,17 @@ describe("Connect command", () => {
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
       >
-        <MemoryRouter>
-          <UsageBoardSettings />
-        </MemoryRouter>
+        <TooltipProvider>
+          <MemoryRouter>
+            <UsageSettingsDrawer open onOpenChange={() => {}} />
+          </MemoryRouter>
+        </TooltipProvider>
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /connect/i }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Source type" }), {
+      target: { value: "Custom report" },
+    });
+    fireEvent.click(screen.getByRole("option", { name: "Custom report" }));
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
 
     await waitFor(() => {
@@ -228,30 +240,46 @@ describe("Connect command", () => {
       );
     });
     expect(document.execCommand).toHaveBeenCalledWith("copy");
-    // The icon-only Copy button keeps its name; the confirmation is the status line.
-    await waitFor(() =>
-      expect(within(screen.getByRole("dialog")).getByRole("status")).toHaveTextContent(/^Copied$/),
-    );
+    expect(await screen.findByText(/^Copied$/)).toBeTruthy();
   });
 
-  it("keeps Connect, Price source and the Issues link in Settings when the board switch is off", async () => {
+  it("keeps UsageSettingsDrawer sections available when the sidebar switch is off", async () => {
     mocks.board.current = { ...(mocks.board.current as object), enabled: false };
+    const settingsView = render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <TooltipProvider>
+          <MemoryRouter>
+            <UsageBoardSettings />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByRole("switch", { name: "Show Usage in the sidebar" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Open Usage settings" })).toHaveAttribute(
+      "href",
+      "/usage/board?settings=1",
+    );
+    settingsView.unmount();
+
     render(
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
       >
-        <MemoryRouter>
-          <UsageBoardSettings />
-        </MemoryRouter>
+        <TooltipProvider>
+          <MemoryRouter>
+            <UsageSettingsDrawer open onOpenChange={() => {}} />
+          </MemoryRouter>
+        </TooltipProvider>
       </QueryClientProvider>,
     );
-    expect(screen.getByRole("link", { name: /Issues/ }).getAttribute("href")).toBe(
-      "/usage/board/issues",
-    );
-    expect(screen.getByText("Price source")).toBeTruthy();
-    expect(await screen.findByRole("button", { name: /connect/i })).toBeTruthy();
-    expect(screen.queryByText("Ring colors")).toBeNull();
-    expect(screen.queryByText("On board")).toBeNull();
+    const drawer = screen.getByRole("dialog", { name: "Usage settings" });
+    expect(within(drawer).getByText("Price source")).toBeTruthy();
+    expect(within(drawer).getByRole("combobox", { name: "Source type" })).toBeTruthy();
+    expect(within(drawer).getByRole("heading", { name: "Pricing" })).toBeTruthy();
+    expect(within(drawer).getByRole("heading", { name: "Display" })).toBeTruthy();
+    expect(within(drawer).getByRole("heading", { name: "Quota rules" })).toBeTruthy();
   });
 });
 
@@ -288,71 +316,65 @@ describe("detail tips on a phone", () => {
   });
 });
 
-describe("colour line", () => {
-  it("keeps both handles pointer-operable and independently labelled", async () => {
-    render(
-      <QueryClientProvider
-        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-      >
-        <MemoryRouter>
-          <UsageBoardSettings />
-        </MemoryRouter>
-      </QueryClientProvider>,
+describe("UsageSettingsDrawer sections and dismissal", () => {
+  it("lists hidden and visible accounts with last push time, mounts Quota rules, and closes on close button, Escape, and header swipe-right", async () => {
+    const data = usageBoardData();
+    data.accounts[0].source_at = 1_793_000_000;
+    mocks.overview.current = { ...LOADED, data };
+    mocks.board.current = {
+      ...(mocks.board.current as object),
+      hidden: [data.accounts[0].id],
+    };
+    renderBoard("/usage/board?settings=1");
+    const drawer = screen.getByRole("dialog", { name: "Usage settings" });
+    expect(within(drawer).getByText("Display")).toBeTruthy();
+    expect(within(drawer).getByText(/Last push:/)).toBeTruthy();
+    expect(
+      within(drawer).getByRole("switch", {
+        name: `Show ${data.accounts[0].display_name} on the board`,
+      }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(within(drawer).getByLabelText("Tight below (%)")).toBeTruthy();
+    expect(within(drawer).getByLabelText("Low below (%)")).toBeTruthy();
+    expect(within(drawer).getByRole("button", { name: "Save quota display" })).toBeTruthy();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close settings" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board"),
     );
-    const amber = await screen.findByLabelText(/Amber below/);
-    const red = screen.getByLabelText(/Red below a pace/);
-    expect(amber).not.toBe(red);
-    // Neither range is hidden under the other, so a pointer reaches each.
-    expect(amber.className).not.toContain("opacity-0");
-    expect(red.className).not.toContain("opacity-0");
-    fireEvent.change(amber, { target: { value: "70" } });
-    expect(readCollab().quotaTightBelowPct).toBe(70);
-    fireEvent.change(red, { target: { value: "30" } });
-    expect(readCollab().quotaLowBelowPct).toBe(30);
-    // The floor field shares the block and stays reachable by keyboard.
-    const floor = screen.getByLabelText(/Red below, percent left/);
-    fireEvent.change(floor, { target: { value: "10" } });
-    expect(readCollab().quotaFloorPct).toBe(10);
-    within(amber.closest("div") as HTMLElement).getByText(/Amber/);
+
+    fireEvent.click(screen.getByTestId("usage-settings-trigger"));
+    expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board?settings=1");
+    const reopened = screen.getByRole("dialog", { name: "Usage settings" });
+    fireEvent.keyDown(reopened, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board"),
+    );
+
+    fireEvent.click(screen.getByTestId("usage-settings-trigger"));
+    const header = screen
+      .getByRole("dialog", { name: "Usage settings" })
+      .querySelector(".usage-drawer-header") as HTMLElement;
+    fireEvent.pointerDown(header, { clientX: 20 });
+    fireEvent.pointerUp(header, { clientX: 110 });
+    await waitFor(() =>
+      expect(screen.getByTestId("board-location")).toHaveTextContent("/usage/board"),
+    );
   });
 
-  it.each([
-    { handle: "amber", value: "15", tight: 15, low: 10 },
-    { handle: "red", value: "60", tight: 65, low: 60 },
-  ])(
-    "keeps a valid pair when the $handle handle crosses the other",
-    async ({ handle, value, tight, low }) => {
-      render(
-        <QueryClientProvider
-          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-        >
-          <MemoryRouter>
-            <UsageBoardSettings />
-          </MemoryRouter>
-        </QueryClientProvider>,
-      );
-      const amber = await screen.findByLabelText(/Amber below/);
-      const red = screen.getByLabelText(/Red below a pace/);
-      fireEvent.change(handle === "amber" ? amber : red, { target: { value } });
-
-      const preferences = readSessionCollabPreferences();
-      expect(preferences).toMatchObject({
-        quotaTightBelowPct: tight,
-        quotaLowBelowPct: low,
-      });
-      expect(preferences.quotaLowBelowPct).toBeGreaterThan(0);
-      expect(preferences.quotaLowBelowPct).toBeLessThan(preferences.quotaTightBelowPct);
-    },
-  );
+  it("saves quota threshold changes from the drawer Quota rules section", () => {
+    renderBoard("/usage/board?settings=1");
+    const drawer = screen.getByRole("dialog", { name: "Usage settings" });
+    fireEvent.change(within(drawer).getByLabelText("Tight below (%)"), { target: { value: "70" } });
+    fireEvent.change(within(drawer).getByLabelText("Low below (%)"), { target: { value: "30" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save quota display" }));
+    const preferences = readSessionCollabPreferences();
+    expect(preferences).toMatchObject({
+      quotaTightBelowPct: 70,
+      quotaLowBelowPct: 30,
+    });
+  });
 });
-
-function readCollab() {
-  return JSON.parse(window.localStorage.getItem("omnigent:session-collab") ?? "{}") as {
-    quotaTightBelowPct?: number;
-    quotaLowBelowPct?: number;
-    quotaFloorPct?: number | null;
-  };
-}
 
 it.each([
   ["/frame", "dark"],
@@ -366,13 +388,14 @@ it.each([
     const codex = within(accounts).getByRole("link", { name: "Codex" });
     expect(codex).toHaveAttribute("href", `${path}?theme=${theme}&account=codex`);
     fireEvent.click(codex);
-    fireEvent.click(screen.getByRole("link", { name: "Usage settings" }));
+    fireEvent.click(screen.getByRole("link", { name: "Account settings" }));
     expect(screen.getByTestId("board-location")).toHaveTextContent(
       `${path}/codex/settings?theme=${theme}`,
     );
     expect(
-      screen.getByRole("heading", { name: "Account settings" }).closest("[data-usage-theme]"),
-    ).toHaveAttribute("data-usage-theme", theme);
+      screen.getByRole("heading", { name: "Account settings" }).closest(".usage-scroll"),
+    ).toHaveClass(theme);
+    expect(document.querySelector("[data-usage-theme]")).toBeNull();
     const back = screen
       .getAllByRole("link", { name: "Codex" })
       .find((link) => link.getAttribute("title") === "Codex");
@@ -401,7 +424,7 @@ it.each(["", "/frame"])("keeps the analysis theme on the issues round trip under
   fireEvent.click(screen.getByText("Analysis tools"));
   fireEvent.click(screen.getByRole("link", { name: "Issues" }));
   expect(screen.getByTestId("board-location")).toHaveTextContent(`${path}/issues?theme=light`);
-  fireEvent.click(screen.getByRole("link", { name: "Cost" }));
+  fireEvent.click(screen.getByRole("link", { name: "Back to Analysis" }));
   expect(screen.getByTestId("board-location")).toHaveTextContent(`${path}/analysis?theme=light`);
 });
 
@@ -457,7 +480,6 @@ describe("Account detail composition", () => {
     expect(screen.getByRole("group", { name: "Cost time range" })).toBeTruthy();
     expect(screen.getByText("Hosts", { exact: true }).closest("details")?.open).toBe(false);
     expect(screen.getByText("Records", { exact: true })).toBeTruthy();
-    expect(screen.getAllByText(/Model pools · Not available yet/).length).toBeGreaterThan(0);
     expect(screen.getByRole("link", { name: "Account settings" })).toHaveProperty(
       "href",
       expect.stringContaining("/settings"),
@@ -472,58 +494,21 @@ describe("Account detail composition", () => {
   });
 });
 
-describe("Mounted model pools page", () => {
-  it.each(["", "/frame"])("uses the configured extension deep link under %j", (prefix) => {
-    const path = `${prefix}/usage/board`;
-    window.history.replaceState({}, "", path);
-    try {
-      mocks.extensions.current = [
-        {
-          id: "example.pools",
-          pages: [{ id: "model-pools", title: "Example pool explorer", route: "main" }],
-        },
-      ];
-      const target = "/extensions/example.pools/main#/models/pools";
-      mocks.board.current = { ...(mocks.board.current as object), modelPoolsPage: target };
-      renderBoard(path);
-      const link = screen.getByRole("link", { name: /Model pools/ });
-      expect(link).toHaveAttribute("href", target);
-      if (prefix) {
-        expect(link).toHaveAttribute("target", "_blank");
-        expect(link).toHaveAttribute("rel", "noopener");
-      } else {
-        expect(link).not.toHaveAttribute("target");
-      }
-    } finally {
-      window.history.replaceState({}, "", "/");
-    }
-  });
-
-  it("uses the saved plain route and withdraws its link when that page is removed", () => {
+describe("Action-row cleanup and Model pools removal", () => {
+  it("omits any external Model pools links or settings from the Usage module", () => {
     mocks.extensions.current = [
       {
-        id: "example.dashboard",
-        pages: [{ id: "example-board", title: "Example board", route: "board" }],
-      },
-      {
         id: "example.pools",
-        display_name: "Pool manager",
-        pages: [{ id: "example.pools.main", title: "Model pools", route: "main" }],
+        pages: [{ id: "model-pools", title: "Example pool explorer", route: "main" }],
       },
     ];
     mocks.board.current = {
       ...(mocks.board.current as object),
       modelPoolsPage: "/extensions/example.pools/main",
     };
-    const view = renderBoard();
-    expect(screen.getByRole("link", { name: "Model pools ↗" }).getAttribute("href")).toBe(
-      "/extensions/example.pools/main",
-    );
-    view.unmount();
-    mocks.extensions.current = [];
-    renderBoard();
-    expect(screen.queryByRole("link", { name: "Model pools ↗" })).toBeNull();
-    expect(screen.getByText(/Model pools · Not available yet/)).toBeTruthy();
+    renderBoard("/usage/board?settings=1");
+    expect(screen.queryByRole("link", { name: /Model pools/ })).toBeNull();
+    expect(screen.queryByText(/Model pools/)).toBeNull();
   });
 });
 

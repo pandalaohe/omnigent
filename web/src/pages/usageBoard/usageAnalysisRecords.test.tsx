@@ -6,8 +6,16 @@ import { UsageCostPage } from "./UsageCostPage";
 import { usageAnalysisV2Fixture } from "./usageActivityFixtures";
 import type { AnalysisHour, UsageAnalysisV2, UsageRequestRow } from "./usageAnalysisData";
 
-const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn() }));
+const { fetchMock, locale } = vi.hoisted(() => ({
+  fetchMock: vi.fn(),
+  locale: { value: "en" },
+}));
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+vi.mock("@/lib/uiLanguage", () => ({
+  get uiLanguage() {
+    return locale.value;
+  },
+}));
 
 function makeHour(
   start: number,
@@ -198,7 +206,7 @@ it("paginates 90 days at 10 per page and closes the open day when paging", async
   expect(within(section).getByText("2026-10-26")).toBeVisible();
 });
 
-it("drills hours newest-first, preserves 23h/25h DST days and current-hour today, and paginates 逐条 at 8 per page", async () => {
+it("drills hours newest-first, preserves 23h/25h DST days and current-hour today, and paginates per-request at 8 per page", async () => {
   const springDay = makeDay(
     "2026-03-08",
     Array.from({ length: 23 }, (_, i) =>
@@ -287,8 +295,8 @@ it("drills hours newest-first, preserves 23h/25h DST days and current-hour today
   );
   expect(hourLabels).toEqual(["01:00 -0500", "01:00 -0400"]);
 
-  // Click 逐条 on the newest hour -> 8 rows on page 1, Next replaces list with page 2 (3 rows).
-  const reqButtons = within(hoursPanel).getAllByRole("button", { name: "逐条" });
+  // Click Per request on the newest hour -> 8 rows on page 1, Next replaces list with page 2 (3 rows).
+  const reqButtons = within(hoursPanel).getAllByRole("button", { name: "Per request" });
   fireEvent.click(reqButtons[0]);
   const reqPanel = await within(hoursPanel).findByTestId(`hour-requests-${1793505600 + 2 * 3600}`);
   await waitFor(() => expect(within(reqPanel).getAllByText(/^OK$/)).toHaveLength(8));
@@ -304,7 +312,7 @@ it("drills hours newest-first, preserves 23h/25h DST days and current-hour today
   await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("day=2026-11-01"));
 });
 
-it("aborts in-flight 逐条 read on collapse, shows 504 timeout with non-duplicating retry, and hides 逐条 when unconfigured", async () => {
+it("aborts in-flight per-request read on collapse, shows 504 timeout with non-duplicating retry, and hides Per request when unconfigured", async () => {
   const hourStart = 1793851200;
   const day = makeDay("2026-11-05", [makeHour(hourStart, "11:00 +0000", 500)]);
 
@@ -362,27 +370,31 @@ it("aborts in-flight 逐条 read on collapse, shows 504 timeout with non-duplica
   const hoursPanel = await within(section).findByTestId("day-hours-2026-11-05");
 
   // 1. Collapse aborts in-flight request.
-  const toggle = await within(hoursPanel).findByRole("button", { name: "逐条" });
+  const toggle = await within(hoursPanel).findByRole("button", { name: "Per request" });
   fireEvent.click(toggle);
   await waitFor(() => expect(signalRef.current?.aborted).toBe(false));
   fireEvent.click(toggle);
   expect(signalRef.current?.aborted).toBe(true);
 
-  // 2. 504 timeout -> shows 逐条读取超时 with 重试; retry succeeds and does not duplicate.
+  // 2. 504 timeout -> shows timeout message with Retry; retry succeeds and does not duplicate.
   mode = "timeout";
-  fireEvent.click(within(hoursPanel).getByRole("button", { name: "逐条" }));
+  fireEvent.click(within(hoursPanel).getByRole("button", { name: "Per request" }));
   const reqPanel = await within(hoursPanel).findByTestId(`hour-requests-${hourStart}`);
-  expect(await within(reqPanel).findByRole("alert")).toHaveTextContent("逐条读取超时");
+  expect(await within(reqPanel).findByRole("alert")).toHaveTextContent(
+    "Per-request reading timed out",
+  );
   mode = "ok";
-  fireEvent.click(within(reqPanel).getByRole("button", { name: "重试" }));
+  fireEvent.click(within(reqPanel).getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(within(reqPanel).getAllByText(/^OK$/)).toHaveLength(2));
 
-  // Collapse and reopen with 404 not_configured -> hides 逐条 and shows 逐条读取没有配置.
-  fireEvent.click(within(hoursPanel).getByRole("button", { name: "逐条" }));
+  // Collapse and reopen with 404 not_configured -> hides Per request and shows unconfigured message.
+  fireEvent.click(within(hoursPanel).getByRole("button", { name: "Per request" }));
   mode = "not_configured";
-  fireEvent.click(within(hoursPanel).getByRole("button", { name: "逐条" }));
-  expect(await within(hoursPanel).findByText("逐条读取没有配置")).toBeVisible();
-  expect(within(hoursPanel).queryByRole("button", { name: "逐条" })).toBeNull();
+  fireEvent.click(within(hoursPanel).getByRole("button", { name: "Per request" }));
+  expect(
+    await within(hoursPanel).findByText("Per-request reading is not configured"),
+  ).toBeVisible();
+  expect(within(hoursPanel).queryByRole("button", { name: "Per request" })).toBeNull();
 });
 
 it.each([
@@ -421,11 +433,58 @@ it.each([
   const section = await screen.findByRole("region", { name: "Usage records" });
   fireEvent.click(within(section).getByRole("button", { name: "Expand 2026-11-05" }));
   const hoursPanel = await within(section).findByTestId("day-hours-2026-11-05");
-  fireEvent.click(await within(hoursPanel).findByRole("button", { name: "逐条" }));
+  fireEvent.click(await within(hoursPanel).findByRole("button", { name: "Per request" }));
   const panel = await within(hoursPanel).findByTestId(`hour-requests-${hour}`);
   expect(await within(panel).findByText(text)).toBeVisible();
   expect(within(panel).queryAllByText("OK")).toHaveLength(count);
   expect(within(panel).queryByText("No gateway requests in this hour.") !== null).toBe(
     state === "ok",
   );
+});
+
+it("localizes per-request trigger and retry in zh-CN", async () => {
+  locale.value = "zh-CN";
+  const hour = 1793851200;
+  const day = makeDay("2026-11-05", [makeHour(hour, "11:00 +0000", 500)]);
+  fetchMock.mockImplementation((path: string) => {
+    const url = new URL(path, "https://app.example.test");
+    if (url.pathname.endsWith("/analysis")) {
+      return Promise.resolve(
+        Response.json({
+          ...usageAnalysisV2Fixture(url.searchParams),
+          days: [day],
+          requests_configured: true,
+        }),
+      );
+    }
+    if (url.pathname.endsWith("/analysis/hours")) {
+      return Promise.resolve(
+        Response.json({
+          filter: {},
+          span: { requested_from: hour, counted_from: hour, until: hour + 3600 },
+          complete: true,
+          incomplete_reason: null,
+          approx: false,
+          requests_configured: true,
+          hours: day.hours,
+        }),
+      );
+    }
+    if (url.pathname.endsWith("/requests")) {
+      return Promise.resolve(Response.json({ detail: "timeout" }, { status: 504 }));
+    }
+    return Promise.resolve(Response.json({ accounts: [] }));
+  });
+  mount("?range=d7");
+  try {
+    const section = await screen.findByRole("region", { name: "用量记录" });
+    fireEvent.click(within(section).getByRole("button", { name: "Expand 2026-11-05" }));
+    const hoursPanel = await within(section).findByTestId("day-hours-2026-11-05");
+    fireEvent.click(await within(hoursPanel).findByRole("button", { name: "逐条" }));
+    const panel = await within(hoursPanel).findByTestId(`hour-requests-${hour}`);
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("逐条读取超时");
+    expect(within(panel).getByRole("button", { name: "重试" })).toBeVisible();
+  } finally {
+    locale.value = "en";
+  }
 });

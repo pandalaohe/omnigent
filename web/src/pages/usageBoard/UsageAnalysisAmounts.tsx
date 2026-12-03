@@ -13,10 +13,10 @@ import { AnalysisTrend, compareAnalysisDecimals } from "./UsageAnalysisDetails";
 import { UsageName } from "./UsageName";
 import { moneyText } from "./UsageAccountMoney";
 import { formatOverviewTokens, formatRingPercent } from "./usageBoardFormat";
-import { interfaceText } from "@/lib/interfaceText";
+import { t, usageLocaleCode } from "./usageText";
 import { useState, type CSSProperties } from "react";
 import type { FilterDimension, PageFilter } from "./usageAnalysisFilters";
-import { analysisSections } from "./UsageAnalysisRail";
+import { getAnalysisSections } from "./UsageAnalysisRail";
 
 interface Item {
   key: string;
@@ -27,12 +27,13 @@ interface Item {
 type SortKey = "api" | "paid" | "tokens" | "payback" | "failure";
 const number = (value: number | null) =>
   value === null
-    ? "Unknown"
-    : new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 }).format(
-        value,
-      );
+    ? t("overviewUnknown")
+    : new Intl.NumberFormat(usageLocaleCode(), {
+        notation: "compact",
+        maximumFractionDigits: 2,
+      }).format(value);
 const percent = (value: number | null) =>
-  value === null ? "Unknown" : `${formatRingPercent(value)}%`;
+  value === null ? t("overviewUnknown") : `${formatRingPercent(value)}%`;
 const colors = [
   "var(--usage-series-1)",
   "var(--usage-series-2)",
@@ -75,18 +76,18 @@ export function UsageAnalysisTable({
     return av === null ? (bv === null ? 0 : 1) : bv === null ? -1 : (av - bv) * sort.direction;
   });
   return (
-    <AnalysisPanel title="Each item" caption={`${items.length} items`}>
-      <div className="ua-table" role="table" aria-label="Each item" style={columns}>
+    <AnalysisPanel title={t("eachItem")} caption={t("itemsCount", { count: items.length })}>
+      <div className="ua-table" role="table" aria-label={t("eachItem")} style={columns}>
         <div className="ua-table-head" role="row">
-          <span role="columnheader">Item</span>
-          <span role="columnheader">Trend</span>
+          <span role="columnheader">{t("itemLabel")}</span>
+          <span role="columnheader">{t("trendLabel")}</span>
           {(
             [
-              ["api", "At API price"],
+              ["api", t("atApiPrice")],
               ["paid", paymentLabel],
-              ["tokens", "Token"],
-              ["payback", "Payback"],
-              ["failure", "Failure rate"],
+              ["tokens", t("overviewTokens")],
+              ["payback", t("paybackLabel")],
+              ["failure", t("failureRate")],
             ] as const
           )
             .filter(
@@ -118,39 +119,39 @@ export function UsageAnalysisTable({
             </span>
             {[
               [
-                "At API price",
+                t("atApiPrice"),
                 item.projection?.show_money === false ? "—" : moneyText(item.projection?.api_value),
               ],
               [
                 paymentLabel,
                 item.projection?.show_money === false
                   ? "—"
-                  : `${item.projection?.spend_estimated ? "Estimated " : ""}${moneyText(
+                  : `${item.projection?.spend_estimated ? t("estimatedPrefix") : ""}${moneyText(
                       item.projection?.show_payback === false
                         ? item.projection?.spend
                         : item.projection?.paid,
                     )}`,
               ],
-              ["Token", number(item.tokens)],
+              [t("overviewTokens"), number(item.tokens)],
               [
-                "Payback",
+                t("paybackLabel"),
                 item.projection?.show_payback === false
                   ? "—"
                   : analysisValueText(item.projection?.payback, "ratio"),
               ],
-              ["Failure rate", percent(item.failure)],
+              [t("failureRate"), percent(item.failure)],
             ]
               .filter(
                 ([label]) =>
-                  (showMoney || !["At API price", paymentLabel].includes(label)) &&
-                  (showPayback || label !== "Payback"),
+                  (showMoney || ![t("atApiPrice"), paymentLabel].includes(label)) &&
+                  (showPayback || label !== t("paybackLabel")),
               )
               .map(([label, value]) => (
                 <span
                   key={label}
                   role="cell"
                   data-label={label}
-                  data-unknown={value === "Unknown" || undefined}
+                  data-unknown={value === t("overviewUnknown") || undefined}
                 >
                   {value}
                 </span>
@@ -190,13 +191,13 @@ export function UsageAnalysisShares({
     tokens: analysisTotals(group, incomplete).tokens,
   }));
   return (
-    <AnalysisPanel title="Token and cost shares" caption="Selected models">
+    <AnalysisPanel title={t("tokenAndCostShares")} caption={t("selectedModelsCaption")}>
       {total === null || !total ? (
-        <AnalysisUnknown reason="No complete token population" />
+        <AnalysisUnknown reason={t("noCompleteTokenPopulation")} />
       ) : (
         <>
           <div className="ua-share-row">
-            <span>Token</span>
+            <span>{t("overviewTokens")}</span>
             <div className="ua-stack">
               {shares.map(({ model, tokens }, index) =>
                 tokens === null || tokens === 0 ? null : (
@@ -206,13 +207,18 @@ export function UsageAnalysisShares({
                       className="ua-share-piece"
                       model={{
                         title: model,
-                        rows: [{ label: "Token", value: percent((tokens / total) * 100) }],
+                        rows: [
+                          { label: t("overviewTokens"), value: percent((tokens / total) * 100) },
+                        ],
                       }}
                       tapOpens
                     >
                       <button
                         type="button"
-                        aria-label={`${model} token share ${percent((tokens / total) * 100)}`}
+                        aria-label={t("tokenSharePieceAria", {
+                          model,
+                          pct: percent((tokens / total) * 100),
+                        })}
                         style={{ width: "100%", background: colors[index % colors.length] }}
                       />
                     </UsageTip>
@@ -222,14 +228,14 @@ export function UsageAnalysisShares({
             </div>
           </div>
           <div className="ua-share-row">
-            <span>Cost</span>
-            <small>Not available yet · price evidence</small>
+            <span>{t("overviewCost")}</span>
+            <small>{`${t("notAvailableYet")} · ${t("priceEvidenceLower")}`}</small>
           </div>
           <div className="ua-share-legend">
             {shares.map(({ model, tokens }, index) => (
               <span key={model}>
                 <i style={{ background: colors[index % colors.length] }} />
-                <UsageName className="flex-1">{model || "Unknown model"}</UsageName>
+                <UsageName className="flex-1">{model || t("unknownModelLabel")}</UsageName>
                 <b>{percent(tokens === null ? null : (tokens / total) * 100)} / —</b>
               </span>
             ))}
@@ -254,8 +260,11 @@ export function UsageAnalysisFailures({
   const max = Math.max(1, ...known.map((item) => item.failure!));
   return (
     <AnalysisPanel
-      title="Failure rate"
-      caption={`${measured.filter((item) => item.failure !== null).length}/${items.length} measured items`}
+      title={t("failureRate")}
+      caption={t("measuredItemsRatio", {
+        measured: measured.filter((item) => item.failure !== null).length,
+        total: items.length,
+      })}
     >
       {known.length ? (
         <div className="ua-bars" data-kind="failure">
@@ -265,9 +274,9 @@ export function UsageAnalysisFailures({
               model={{
                 title: item.name,
                 rows: [
-                  { label: "Requests", value: String(item.requests) },
-                  { label: "Failed", value: String(item.failed) },
-                  { label: "Failure rate", value: percent(item.failure) },
+                  { label: t("requestsLabel"), value: String(item.requests) },
+                  { label: t("failedLabel"), value: String(item.failed) },
+                  { label: t("failureRate"), value: percent(item.failure) },
                 ],
               }}
               tapOpens
@@ -275,7 +284,10 @@ export function UsageAnalysisFailures({
               <button
                 type="button"
                 className="ua-bar"
-                aria-label={`${item.name} failure rate ${percent(item.failure)}`}
+                aria-label={t("failureRatePieceAria", {
+                  name: item.name,
+                  pct: percent(item.failure),
+                })}
               >
                 <UsageName>{item.name}</UsageName>
                 <span className="ua-track">
@@ -287,7 +299,7 @@ export function UsageAnalysisFailures({
           ))}
         </div>
       ) : (
-        <AnalysisUnknown reason="No complete request and failure counts" />
+        <AnalysisUnknown reason={t("noCompleteReqFailCounts")} />
       )}
     </AnalysisPanel>
   );
@@ -296,9 +308,9 @@ export function UsageAnalysisFailures({
 export const paymentRestricted = (filter: PageFilter) =>
   !!(filter.host.length || filter.agent.length || filter.model.length || filter.slot);
 export const v2Tokens = (tokens: number | null | undefined) =>
-  tokens == null ? "Unknown" : formatOverviewTokens(tokens);
+  tokens == null ? t("overviewUnknown") : formatOverviewTokens(tokens);
 export const v2Requests = (requests: number | null | undefined) =>
-  requests == null ? "Unknown" : requests.toLocaleString();
+  requests == null ? t("overviewUnknown") : requests.toLocaleString();
 export const v2Failure = (counts: Partial<AnalysisCounts>) =>
   counts.requests && counts.failed != null ? (100 * counts.failed) / counts.requests : null;
 type V2Row = UsageAnalysisV2["groups"][number];
@@ -322,33 +334,32 @@ export function AnalysisV2Items({
   const restricted = paymentRestricted(filter) || filter.group !== "account";
   const metrics = [
     {
-      title: "At API price",
+      title: t("atApiPrice"),
       display: (row: V2Row) => analysisValueText(row.api_value),
       value: (row: V2Row) => amountSort(row.api_value),
     },
     {
-      title: "Paid",
-      display: (row: V2Row) =>
-        restricted ? interfaceText("paymentUnknown") : analysisValueText(row.paid),
+      title: t("paidLabel"),
+      display: (row: V2Row) => (restricted ? t("paymentUnknown") : analysisValueText(row.paid)),
       value: (row: V2Row) => (restricted ? null : amountSort(row.paid)),
     },
     {
-      title: "Token",
+      title: t("overviewTokens"),
       display: (row: V2Row) => v2Tokens(row.tokens),
       value: (row: V2Row) => row.tokens ?? null,
     },
     {
-      title: "Requests",
+      title: t("requestsLabel"),
       display: (row: V2Row) => v2Requests(row.requests),
       value: (row: V2Row) => row.requests ?? null,
     },
     {
-      title: "Payback",
+      title: t("paybackLabel"),
       display: (row: V2Row) =>
-        restricted ? interfaceText("paymentUnknown") : analysisValueText(row.payback, "ratio"),
+        restricted ? t("paymentUnknown") : analysisValueText(row.payback, "ratio"),
       value: (row: V2Row) => (restricted ? null : amountSort(row.payback)),
     },
-    { title: "Failure rate", display: (row: V2Row) => percent(v2Failure(row)), value: v2Failure },
+    { title: t("failureRate"), display: (row: V2Row) => percent(v2Failure(row)), value: v2Failure },
   ];
   const ordered = [...data.groups].sort((a, b) => {
     if (a.remainder !== b.remainder && (a.remainder || b.remainder)) return a.remainder ? 1 : -1;
@@ -364,16 +375,17 @@ export function AnalysisV2Items({
     );
   });
   const active = filter[filter.group];
+  const sections = getAnalysisSections();
   return (
-    <AnalysisSection id="items" title={analysisSections.items}>
-      {restricted ? <p className="usage-caption">{interfaceText("paymentRestriction")}</p> : null}
+    <AnalysisSection id="items" title={sections.items}>
+      {restricted ? <p className="usage-caption">{t("paymentRestriction")}</p> : null}
       {ordered.length ? (
         <div className="ua-v2-table-scroll">
-          <table className="ua-v2-table" aria-label={analysisSections.items}>
+          <table className="ua-v2-table" aria-label={sections.items}>
             <thead>
               <tr>
-                <th scope="col">Item</th>
-                <th scope="col">Trend</th>
+                <th scope="col">{t("itemLabel")}</th>
+                <th scope="col">{t("trendLabel")}</th>
                 {metrics.map(({ title }, index) => (
                   <th
                     scope="col"
@@ -405,7 +417,7 @@ export function AnalysisV2Items({
               {ordered.map((row) => {
                 const key = typeof row.key === "string" ? row.key : null;
                 const selected = key !== null && active.includes(key);
-                const name = key === null ? "Other items" : label(filter.group, key);
+                const name = key === null ? t("otherItems") : label(filter.group, key);
                 return (
                   <tr
                     key={key === null ? "remainder" : `item:${key}`}
@@ -439,7 +451,7 @@ export function AnalysisV2Items({
           </table>
         </div>
       ) : (
-        <p className="usage-caption">No items in this range.</p>
+        <p className="usage-caption">{t("noItemsInRange")}</p>
       )}
     </AnalysisSection>
   );
@@ -450,7 +462,7 @@ function V2Trend({ trend }: { trend: V2Row["trend"] }) {
   const values = trend.map((point) => point.tokens ?? 0);
   const max = Math.max(1, ...values);
   return (
-    <svg className="ua-spark" viewBox="0 0 75 20" role="img" aria-label="Token trend">
+    <svg className="ua-spark" viewBox="0 0 75 20" role="img" aria-label={t("tokenTrendAria")}>
       <path
         d={values
           .flatMap((value, index) => {
@@ -475,7 +487,7 @@ export function AnalysisV2Shares({ data, filter }: { data: UsageAnalysisV2; filt
   for (const row of data.facets.model) {
     if (filter.model.length && (typeof row.key !== "string" || !filter.model.includes(row.key)))
       continue;
-    const name = typeof row.key === "string" ? shareFamily(row.key) : "Unlisted models";
+    const name = typeof row.key === "string" ? shareFamily(row.key) : t("unlistedModels");
     const previous = families.get(name) ?? { tokens: 0, cost: 0 };
     const cost =
       row.api_value?.currency === data.totals.api_value.currency ? exactCost(row.api_value) : null;
@@ -490,14 +502,15 @@ export function AnalysisV2Shares({ data, filter }: { data: UsageAnalysisV2; filt
     tokens: data.complete ? v2Share(amounts.tokens, data.totals.tokens) : null,
     cost: data.complete ? v2Share(amounts.cost, exactCost(data.totals.api_value)) : null,
   }));
+  const sections = getAnalysisSections();
   return (
-    <AnalysisSection id="shares" title={analysisSections.shares} folded>
+    <AnalysisSection id="shares" title={sections.shares} folded>
       {shares.length ? (
         <>
           {(
             [
-              { key: "tokens", title: "Token" },
-              { key: "cost", title: "Cost · at API price" },
+              { key: "tokens", title: t("overviewTokens") },
+              { key: "cost", title: t("costAtApiPrice") },
             ] as const
           ).map(({ key, title }) => (
             <div className="ua-share-row" key={key}>
@@ -525,7 +538,7 @@ export function AnalysisV2Shares({ data, filter }: { data: UsageAnalysisV2; filt
                   )}
                 </div>
               ) : (
-                <small>Unknown for part of this range</small>
+                <small>{t("unknownPartRange")}</small>
               )}
             </div>
           ))}
@@ -542,7 +555,7 @@ export function AnalysisV2Shares({ data, filter }: { data: UsageAnalysisV2; filt
           </div>
         </>
       ) : (
-        <AnalysisUnknown reason="No matching models" />
+        <AnalysisUnknown reason={t("noMatchingModels")} />
       )}
     </AnalysisSection>
   );

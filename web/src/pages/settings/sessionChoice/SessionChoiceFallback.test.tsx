@@ -26,7 +26,6 @@ vi.mock("@/hooks/useAvailableAgents", () => ({
   }),
 }));
 vi.mock("@/lib/callingDefaultsApi", () => ({ listCallingDefaultCatalogs: async () => [] }));
-vi.mock("./QuotaPreferencesSettings", () => ({ QuotaPreferencesSettings: () => null }));
 
 afterEach(() => {
   cleanup();

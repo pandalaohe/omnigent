@@ -1,5 +1,9 @@
 import { writeAgentBadgePreferences } from "@/lib/agentBadgePreferences";
 import {
+  patchUsageBoardPreferences,
+  USAGE_CONTEXT_STORAGE_KEY,
+} from "@/lib/usageContextPreferences";
+import {
   addNestedSessionDraft,
   updateNestedSessionDraft,
   removeNestedSessionDraft,
@@ -1725,6 +1729,30 @@ describe("Sidebar session list", () => {
     const usage = screen.getByTestId("usage-nav");
     expect(usage).toHaveAttribute("href", "/usage");
     expect(usage).toHaveClass("bg-[var(--sidebar-active)]");
+  });
+
+  it("shows Usage navigation when the Usage module is enabled and hides it when user disables sidebar entry", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    const first = renderSidebar(true, "/usage/board", undefined, {
+      ...FALLBACK_SERVER_INFO,
+      usage_board_enabled: true,
+    });
+
+    const boardNav = screen.getByTestId("usage-settings-nav");
+    expect(boardNav).toHaveAttribute("href", "/usage/board");
+    expect(boardNav).toHaveTextContent("Usage");
+    first.unmount();
+
+    patchUsageBoardPreferences({ enabled: false });
+    try {
+      renderSidebar(true, "/usage/board", undefined, {
+        ...FALLBACK_SERVER_INFO,
+        usage_board_enabled: true,
+      });
+      expect(screen.queryByTestId("usage-settings-nav")).toBeNull();
+    } finally {
+      window.localStorage.removeItem(USAGE_CONTEXT_STORAGE_KEY);
+    }
   });
 
   it("renders the System status nav dot and finding count from the summary", () => {
