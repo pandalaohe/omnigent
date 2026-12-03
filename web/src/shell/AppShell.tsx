@@ -643,7 +643,7 @@ function AppShellImpl() {
     conversationId ? (readSessionWorkspaceState(conversationId).selectedFilePath ?? null) : null,
   );
   // Comments panel min width applies only while the inline FileViewer is shown.
-  const inlinePanelMinWidth = selectedFilePath !== null && fileViewerCommentsOpen ? 720 : undefined;
+  const fileMinimumWidth = fileViewerCommentsOpen ? 720 : undefined;
   // Explicit opens override the URL, including opens without a cited position.
   const [fileNavigation, setFileNavigation] = useState<{
     conversationId: string | undefined;
@@ -1423,6 +1423,7 @@ function AppShellImpl() {
         prev.kind === next.kind &&
         prev.itemId === next.itemId &&
         prev.fitWidth === next.fitWidth &&
+        prev.minimumWidth === next.minimumWidth &&
         prev.onRefit === next.onRefit &&
         prev.openItemIds.length === next.openItemIds.length &&
         prev.openItemIds.every((id, i) => id === next.openItemIds[i])
@@ -1436,6 +1437,10 @@ function AppShellImpl() {
     if (mobileViewport || !railContent) return null;
     return railContent;
   }, [mobileViewport, railContent]);
+  const inlinePanelMinWidth =
+    mobileViewport && selectedFilePath !== null
+      ? fileMinimumWidth
+      : inlinePanelContent?.minimumWidth;
   const wideEpisode = Boolean(
     !canvasMode &&
     conversationId &&
@@ -1493,6 +1498,7 @@ function AppShellImpl() {
     mobileViewport,
     rightPanelMaximized,
     collapseForWideContent,
+    sidebarOpen,
   });
   const initialRailReady =
     !pendingConversation &&
@@ -1518,10 +1524,13 @@ function AppShellImpl() {
       mobileViewport,
       rightPanelMaximized,
       collapseForWideContent,
+      sidebarOpen,
     };
     const wideLayoutChanged =
       previous.wideEpisode !== wideEpisode ||
-      (wideEpisode && previous.collapseForWideContent !== collapseForWideContent);
+      (wideEpisode &&
+        (previous.collapseForWideContent !== collapseForWideContent ||
+          previous.sidebarOpen !== sidebarOpen));
     if (
       !wideLayoutChanged ||
       mobileViewport ||
@@ -1540,6 +1549,7 @@ function AppShellImpl() {
     mobileViewport,
     rightPanelMaximized,
     collapseForWideContent,
+    sidebarOpen,
     wideLayoutCanAnimate,
   ]);
   const {
@@ -3733,15 +3743,12 @@ function AppShellImpl() {
   // panels, full screen, Settings, Canvas, and pending sessions hold the window as-is.
   const inlinePanelWindowNeedRef = useRef(inlinePanelWindowNeed);
   inlinePanelWindowNeedRef.current = inlinePanelWindowNeed;
-  const lastWindowFitSentRef = useRef<"fit" | "release" | null>(null);
   const [windowFitSettingVersion, setWindowFitSettingVersion] = useState(0);
   useEffect(() => {
     return subscribeWidenWindowForRightSidebarChange(() => {
-      lastWindowFitSentRef.current = null;
       setWindowFitSettingVersion((v) => v + 1);
     });
   }, []);
-  const windowFitFrameRef = useRef<number | null>(null);
   const canFitWindow = Boolean(
     workspacePanelVisible &&
     wideEpisode &&
@@ -3768,26 +3775,18 @@ function AppShellImpl() {
     ? `${windowFitSettingVersion}|${conversationId}|wide|${inlinePanelMinWidth}|${inlinePanelChatReserveWidthPx}|${collapseForWideContent}`
     : shouldReleaseWindow
       ? `release|${windowFitSettingVersion}|${conversationId ?? ""}`
-      : null;
-  useEffect(() => {
+      : "hidden";
+  useLayoutEffect(() => {
     const hasFit = supportsFitWindowToRightSidebar();
     if (!hasFit && !supportsWidenWindowForRightSidebar()) return;
-    if (windowFitTransitionKey === null) return;
-    if (windowFitFrameRef.current !== null) {
-      cancelAnimationFrame(windowFitFrameRef.current);
-      windowFitFrameRef.current = null;
+    if (windowFitTransitionKey === "hidden") {
+      if (hasFit) cancelPendingRightSidebarFit(true);
+      return;
     }
     const isRelease = windowFitTransitionKey.startsWith("release|");
-    windowFitFrameRef.current = requestAnimationFrame(() => {
-      windowFitFrameRef.current = null;
+    const frame = requestAnimationFrame(() => {
       const animate = wideLayoutCanAnimate();
       if (isRelease) {
-        if (
-          lastWindowFitSentRef.current === "release" ||
-          (!conversationId && lastWindowFitSentRef.current === null)
-        )
-          return;
-        lastWindowFitSentRef.current = "release";
         if (hasFit) releaseWindowFromRightSidebar(animate);
         else reportRightSidebarVisibility(false, 0, animate);
         return;
@@ -3798,17 +3797,11 @@ function AppShellImpl() {
         if (hasFit) cancelPendingRightSidebarFit();
         return;
       }
-      lastWindowFitSentRef.current = "fit";
       if (hasFit) fitWindowToRightSidebar(need, { growOnly: true, animate });
       else reportRightSidebarVisibility(true, shortfall, animate);
     });
-    return () => {
-      if (windowFitFrameRef.current !== null) {
-        cancelAnimationFrame(windowFitFrameRef.current);
-        windowFitFrameRef.current = null;
-      }
-    };
-  }, [windowFitTransitionKey, conversationId, wideLayoutCanAnimate]);
+    return () => cancelAnimationFrame(frame);
+  }, [windowFitTransitionKey, wideLayoutCanAnimate]);
   // WIP(session_overview): docks beside chat when a wide window leaves the right side
   // free; otherwise it opens as a popover from the header cost.
   const sessionOverviewEnabled =
@@ -4279,6 +4272,7 @@ function AppShellImpl() {
                     onCloseFile={closeFile}
                     onShowScopeView={closeFileViewerToScope}
                     onCommentsOpenChange={setFileViewerCommentsOpen}
+                    fileMinimumWidth={fileMinimumWidth}
                     onShareFile={shareFile}
                     shareDisabledReason={shareDisabledReason}
                     openTerminalTab={openTerminalTab}

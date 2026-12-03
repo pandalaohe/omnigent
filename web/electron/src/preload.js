@@ -316,8 +316,11 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     /** Return a grown window to its pre-growth base width when the right panel closes. */
     release: (animate) =>
       ipcRenderer.send("omnigent:right-sidebar-visibility", { release: true, animate }),
-    cancelPendingFit: () =>
-      ipcRenderer.send("omnigent:right-sidebar-visibility", { cancelPendingFit: true }),
+    cancelPendingFit: (growthOnly) =>
+      ipcRenderer.send("omnigent:right-sidebar-visibility", {
+        cancelPendingFit: true,
+        growthOnly: growthOnly === true,
+      }),
     /** Subscribe to changes of the window-fitting setting broadcast from main across windows. */
     onWidensWindowChanged: (callback) => {
       const listener = (_event, enabled) => callback(enabled === true);

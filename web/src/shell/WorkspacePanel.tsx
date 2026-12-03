@@ -816,6 +816,7 @@ interface WorkspacePanelProps {
   /** Surface the file viewer's comments-open state up to AppShell (it
    *  widens the rail to fit the comments column). */
   onCommentsOpenChange: (open: boolean) => void;
+  fileMinimumWidth?: number;
   onShareFile?: () => void;
   shareDisabledReason?: string;
   /** Open a shell as a rail tab (adds/activates its tab), surfacing its
@@ -1024,6 +1025,7 @@ function WorkspacePanelImpl({
   onCloseFile,
   onShowScopeView,
   onCommentsOpenChange,
+  fileMinimumWidth,
   onShareFile,
   shareDisabledReason,
   openTerminalTab,
@@ -1314,6 +1316,7 @@ function WorkspacePanelImpl({
       : activePanelKind === "browser" && activeBrowserViewId !== null
         ? (browserFitWidths[activeBrowserViewId] ?? null)
         : null;
+  const activeMinimumWidth = activeView.filePath !== null ? fileMinimumWidth : undefined;
   const reportedContent = useMemo<InlinePanelContent>(
     () => ({
       ownerId: conversationId,
@@ -1321,6 +1324,7 @@ function WorkspacePanelImpl({
       itemId: activeItemId,
       openItemIds,
       fitWidth: activeFitWidth,
+      minimumWidth: activeMinimumWidth,
       onRefit: activePanelKind === "browser" ? handleBrowserRefit : undefined,
     }),
     [
@@ -1329,6 +1333,7 @@ function WorkspacePanelImpl({
       activeItemId,
       openItemIds,
       activeFitWidth,
+      activeMinimumWidth,
       handleBrowserRefit,
     ],
   );

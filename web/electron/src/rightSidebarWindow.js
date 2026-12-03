@@ -91,9 +91,9 @@ function createRightSidebarWindow({
     pendingFits.delete(win);
   }
 
-  /** The visible layout changed and fits this window already. */
-  function cancelPendingFit(win) {
-    pendingFits.delete(win);
+  /** A hidden dock can cancel deferred growth while retaining a queued release. */
+  function cancelPendingFit(win, growthOnly = false) {
+    if (!growthOnly || pendingFits.get(win)?.kind === "fit") pendingFits.delete(win);
   }
 
   function clearAllFitStates() {

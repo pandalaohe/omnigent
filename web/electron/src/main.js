@@ -5957,7 +5957,8 @@ function registerIpc() {
     // Only the window's own page speaks for its sidebar, not a frame inside it.
     if (event.senderFrame !== event.sender.mainFrame) return;
     if (report?.reset === true) rightSidebarWindow.forget(win);
-    else if (report?.cancelPendingFit === true) rightSidebarWindow.cancelPendingFit(win);
+    else if (report?.cancelPendingFit === true)
+      rightSidebarWindow.cancelPendingFit(win, report.growthOnly === true);
     else if (report?.release === true) rightSidebarWindow.release(win, report.animate !== false);
     else if (typeof report?.fit === "number") {
       rightSidebarWindow.fit(win, report.fit, {

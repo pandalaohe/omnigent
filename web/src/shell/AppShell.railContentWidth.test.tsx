@@ -122,9 +122,14 @@ vi.mock("./FileViewer", () => ({
       onContentFitWidth?.(path.includes("narrow") ? 480 : isHtml ? 1096 : null);
     }, [path, onFilePresentationChange, onContentFitWidth]);
     return (
-      <button type="button" onClick={() => onCommentsOpenChange?.(true)}>
-        Show fixture comments
-      </button>
+      <>
+        <button type="button" onClick={() => onCommentsOpenChange?.(true)}>
+          Show fixture comments
+        </button>
+        <button type="button" onClick={() => onCommentsOpenChange?.(false)}>
+          Hide fixture comments
+        </button>
+      </>
     );
   },
 }));
@@ -337,12 +342,25 @@ describe("Workspace rail content width", () => {
     },
   );
 
-  it("keeps a remembered narrow width while it physically fits", () => {
-    writePanelKindWidth("subagents", 540);
+  it("applies a remembered narrow width only when it leaves room for the chat minimum", () => {
+    writePanelKindWidth("subagents", 960);
     renderShell();
     selectTab(/^Agents/);
     resizeWindow(1280);
-    expect(rail().style.width).toBe("540px");
+    expect(rail().style.width).toBe("240px");
+    resizeWindow(2400);
+    expect(rail().style.width).toBe("960px");
+  });
+
+  it("caps a recalled wide drag without replacing the stored choice", () => {
+    setInnerWidth(1500);
+    writePanelSizePreference("widePanelDragWidthPx", 1200);
+    writeWideLayoutSetting("rememberWidePanelDrag", true);
+    renderShell("/c/conv_ws?file=report.html");
+    expect(rail().style.width).toBe("297px");
+    resizeWindow(2600);
+    expect(rail().style.width).toBe("1200px");
+    expect(readPanelSizePreference("widePanelDragWidthPx")).toBe(1200);
   });
 
   it("preserves the width when moving from file comments to a browser tab", () => {
@@ -359,6 +377,15 @@ describe("Workspace rail content width", () => {
     expect(rail().style.width).toBe("720px");
   });
 
+  it("returns to automatic width when comments are closed on the same file", () => {
+    setInnerWidth(1600);
+    renderShell("/c/conv_ws?file=report.html");
+    fireEvent.click(screen.getByRole("button", { name: "Show fixture comments" }));
+    expect(rail().style.width).toBe("720px");
+    fireEvent.click(screen.getByRole("button", { name: "Hide fixture comments" }));
+    expect(rail().style.width).toBe("397px");
+  });
+
   it("skips fit once the window has room and rechecks changed layout preferences", async () => {
     setInnerWidth(1400);
     const { fit, cancelPendingFit } = mockWindowFit();
@@ -366,6 +393,7 @@ describe("Workspace rail content width", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
     await nextFrame();
     expect(fit.mock.calls.map(([need]) => need)).toEqual([1443]);
+    cancelPendingFit.mockClear();
     resizeWindow(2000);
     fireEvent.click(screen.getByRole("button", { name: "Show fixture comments" }));
     await nextFrame();
@@ -393,6 +421,8 @@ describe("Workspace rail content width", () => {
     });
     renderShell("/c/conv_ws?file=report.html");
     await nextFrame();
+    expect(rail().style.width).toBe("240px");
+    resizeWindow(window.innerWidth + 100);
     expect(rail().style.width).toBe("330px");
     resizeWindow(window.innerWidth + 100);
     expect(rail().style.width).toBe("430px");
@@ -408,6 +438,71 @@ describe("Workspace rail content width", () => {
     fireEvent.click(screen.getByRole("button", { name: "Leave session" }));
     await nextFrame();
     expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases native ownership after reloading a file in an already fitted window", async () => {
+    setInnerWidth(1443);
+    const { fit, release } = mockWindowFit();
+    renderShell("/c/conv_ws?file=report.html");
+    await nextFrame();
+    expect(fit).not.toHaveBeenCalled();
+    release.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Leave session" }));
+    await nextFrame();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases again when a reopened file had canceled a deferred native release", async () => {
+    setInnerWidth(1443);
+    const { fit, release, cancelPendingFit } = mockWindowFit();
+    renderShell("/c/conv_ws?file=report.html");
+    await nextFrame();
+    selectTab(/^Agents/);
+    await nextFrame();
+    expect(release).toHaveBeenCalledTimes(1);
+    cancelPendingFit.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+    await nextFrame();
+    expect(fit).not.toHaveBeenCalled();
+    expect(cancelPendingFit).toHaveBeenCalledTimes(1);
+    selectTab(/^Agents/);
+    await nextFrame();
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels deferred window growth on entering Workspace full screen", async () => {
+    setInnerWidth(1920);
+    const { fit, release, cancelPendingFit } = mockWindowFit();
+    renderShell("/c/conv_ws?file=report.html");
+    await nextFrame();
+    fireEvent.click(screen.getByRole("button", { name: "Show fixture comments" }));
+    await nextFrame();
+    expect(fit.mock.calls[0]?.[0]).toBe(1923);
+    cancelPendingFit.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    await nextFrame();
+    expect(cancelPendingFit).toHaveBeenCalledExactlyOnceWith(true);
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("reopens the left sidebar instantly with reduced motion after wide opening has settled", async () => {
+    writeWideLayoutSetting("collapseSidebarForWideContent", true);
+    const matchMedia = window.matchMedia;
+    window.matchMedia = (query) => ({
+      ...matchMedia(query),
+      matches: query === "(prefers-reduced-motion: reduce)" || matchMedia(query).matches,
+    });
+    renderShell("/c/conv_ws?file=report.html");
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 180);
+        }),
+    );
+    const shell = rail().closest(".app-shell");
+    expect(shell).not.toHaveAttribute("data-wide-panel-motion");
+    fireEvent.click(screen.getByRole("button", { name: "Reopen left sidebar" }));
+    expect(shell).toHaveAttribute("data-wide-panel-motion", "instant");
   });
 
   it("disables native fit animation at startup and marks live collapse changes", async () => {
@@ -552,7 +647,7 @@ describe("Workspace rail content width", () => {
 
         selectTab(/^Agents/);
         await flush();
-        expect(rail().style.width).toBe("530px");
+        expect(rail().style.width).toBe("240px");
         expect(restore).toHaveBeenCalledTimes(1);
       } finally {
         w.omnigentDesktop = prevDesktop;

@@ -500,7 +500,7 @@ export interface RightSidebarWindowBridge {
   fit?: (need: number, options?: { growOnly?: boolean; animate?: boolean }) => void;
   /** Return a grown window to its pre-growth width; absent on older shells. */
   release?: (animate?: boolean) => void;
-  cancelPendingFit?: () => void;
+  cancelPendingFit?: (growthOnly?: boolean) => void;
   /** Subscribe to changes of the window-fitting setting broadcast across windows. */
   onWidensWindowChanged?: (callback: (enabled: boolean) => void) => () => void;
   /** Subscribe to inner CSS width targets emitted before `fit` resizes the window. */
@@ -1494,10 +1494,10 @@ export function releaseWindowFromRightSidebar(animate?: boolean): void {
   }
 }
 
-/** Cancel deferred native sizing when the visible layout already fits. */
-export function cancelPendingRightSidebarFit(): void {
+/** Cancel deferred sizing, or only growth when the dock is temporarily hidden. */
+export function cancelPendingRightSidebarFit(growthOnly?: boolean): void {
   try {
-    electronApi()?.rightSidebarWindow?.cancelPendingFit?.();
+    electronApi()?.rightSidebarWindow?.cancelPendingFit?.(growthOnly);
   } catch (err) {
     console.warn("[nativeBridge] electron right sidebar fit cancellation failed:", err);
   }

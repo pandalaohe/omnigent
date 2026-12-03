@@ -125,6 +125,15 @@ function clampToRailSpace(width: number, minimum: number, available: number): nu
   return Math.max(0, Math.min(available, Math.max(minimum, width)));
 }
 
+function clampRememberedWidth(
+  width: number,
+  minimum: number,
+  available: number,
+  chatMinimum: number,
+): number {
+  return clampToRailSpace(Math.min(width, available - chatMinimum), minimum, available);
+}
+
 // ---------------------------------------------------------------------------
 // Module-level normal width store (no-kind fallback + legacy migration)
 // ---------------------------------------------------------------------------
@@ -210,6 +219,8 @@ export interface InlinePanelContent {
   openItemIds: readonly string[];
   /** Content-measured ideal width before clamping, or null when the content states none. */
   fitWidth?: number | null;
+  /** Minimum for the same displayed item, when its side controls need more room. */
+  minimumWidth?: number;
   /** Triggered on handle double-click so fitted sources (browser tabs) can re-measure. */
   onRefit?: () => void;
 }
@@ -239,7 +250,14 @@ interface WideEpisode {
   /** User's chosen middle width, kept even when the viewport constrains it. */
   manualChatWidth?: number;
   recalledPanelWidth?: number;
-  lastLayout?: { viewport: number; available: number; minimum: number; width: number };
+  recalledChatWidth?: number;
+  lastLayout?: {
+    itemId: string | null;
+    viewport: number;
+    available: number;
+    minimum: number;
+    width: number;
+  };
 }
 
 interface WideAnchorState {
@@ -371,22 +389,38 @@ export function useResizableInlinePanel(
     previousLayout !== undefined &&
     viewportWidth !== null &&
     previousLayout.viewport !== viewportWidth;
-  // Native targets arrive before setBounds. Keep the remembered rail width
-  // through frames moving toward that target, then anchor chat for user resizes.
+  // Native targets can arrive before or after the viewport reaches them.
+  // Keep the recall separate from a manual drag so a late target can correct it.
   const followingFit =
     resized &&
     fitTarget !== null &&
     viewportWidth > previousLayout.viewport &&
     viewportWidth >= fitTarget.startWidth &&
     viewportWidth <= fitTarget.targetWidth + 2;
-  const fitSettled = followingFit && Math.abs(viewportWidth - fitTarget.targetWidth) <= 2;
-  const recalledChatAnchor =
-    recalledWidth !== undefined && resized && !followingFit
-      ? previousLayout.available -
-        clampToRailSpace(recalledWidth, previousLayout.minimum, previousLayout.available)
+  const fitSettled =
+    viewportWidth !== null &&
+    fitTarget !== null &&
+    (followingFit || fitTarget.alreadyAtTarget) &&
+    Math.abs(viewportWidth - fitTarget.targetWidth) <= 2;
+  const recallAtTarget =
+    recalledWidth !== undefined &&
+    available !== null &&
+    fitSettled &&
+    available - chatAutoMin >= Math.max(recalledWidth, minWidthPx)
+      ? available - Math.max(recalledWidth, minWidthPx)
       : undefined;
+  const recalledChatAnchor = fitSettled
+    ? recallAtTarget
+    : (wideEpisode?.recalledChatWidth ??
+      (recalledWidth !== undefined &&
+      resized &&
+      !followingFit &&
+      previousLayout.available - chatAutoMin >= Math.max(recalledWidth, previousLayout.minimum)
+        ? previousLayout.available - Math.max(recalledWidth, previousLayout.minimum)
+        : undefined));
   const minimumDropAnchor =
     previousLayout !== undefined &&
+    previousLayout.itemId !== effectiveItemId &&
     minWidthPx < previousLayout.minimum &&
     previousLayout.width > previousLayout.available - (wideEpisode?.manualChatWidth ?? chatAutoMin)
       ? previousLayout.available - previousLayout.width
@@ -493,15 +527,25 @@ export function useResizableInlinePanel(
 
   let resolvedWidth = baselineWidth;
   if (wideEpisode !== null && available !== null) {
-    const wideDesired =
-      recalledWidth !== undefined &&
-      recalledChatAnchor === undefined &&
-      minimumDropAnchor === undefined
-        ? recalledWidth
-        : available - wideChatWidth;
-    resolvedWidth = clampToRailSpace(wideDesired, minWidthPx, available);
+    const wideDesired = available - wideChatWidth;
+    resolvedWidth =
+      recalledWidth !== undefined && minimumDropAnchor === undefined
+        ? clampRememberedWidth(
+            followingFit || fitSettled || recalledChatAnchor === undefined
+              ? recalledWidth
+              : wideDesired,
+            minWidthPx,
+            available,
+            chatAutoMin,
+          )
+        : clampToRailSpace(wideDesired, minWidthPx, available);
   } else if (smartLayout && family === "normal" && available !== null) {
-    resolvedWidth = clampToRailSpace(manualEntry?.px ?? desired, minWidthPx, available);
+    resolvedWidth =
+      manualEntry !== undefined
+        ? clampRememberedWidth(manualEntry.px, minWidthPx, available, chatMinWidthPx)
+        : rememberedKind !== undefined
+          ? clampRememberedWidth(desired, minWidthPx, available, chatAutoMin)
+          : clampToRailSpace(desired, minWidthPx, available);
   }
   let nextWideAnchor: WideAnchorState | null = null;
   if (isWideLockActive) {
@@ -549,12 +593,15 @@ export function useResizableInlinePanel(
   // while items belonging to other sessions remain intact across session switches.
   useLayoutEffect(() => {
     if (wideEpisode !== null && viewportWidth !== null && available !== null) {
-      wideEpisode.manualChatWidth =
-        (recalledWidth !== undefined && fitSettled ? available - resolvedWidth : undefined) ??
-        minimumDropAnchor ??
-        wideEpisode.manualChatWidth ??
-        recalledChatAnchor;
+      wideEpisode.manualChatWidth = minimumDropAnchor ?? wideEpisode.manualChatWidth;
+      if (recalledWidth !== undefined && minimumDropAnchor === undefined) {
+        const recalledWidthFits = available - chatAutoMin >= Math.max(recalledWidth, minWidthPx);
+        wideEpisode.recalledChatWidth =
+          recalledChatAnchor ??
+          (!followingFit && resized && recalledWidthFits ? available - resolvedWidth : undefined);
+      }
       wideEpisode.lastLayout = {
+        itemId: effectiveItemId,
         viewport: viewportWidth,
         available,
         minimum: minWidthPx,

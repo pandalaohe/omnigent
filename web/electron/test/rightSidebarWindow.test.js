@@ -99,6 +99,19 @@ it("keeps fit options through maximized deferral and cancels a pending fit on re
   assert.deepEqual(alreadyFits.state.setBounds, []);
 });
 
+it("cancels deferred growth without discarding an already queued release", () => {
+  const { controller } = harness();
+  const win = fakeWindow({ bounds: { x: 100, y: 50, width: 1400, height: 700 } });
+  controller.fit(win, 1443, { growOnly: true });
+  win.state.maximized = true;
+  controller.release(win);
+  controller.cancelPendingFit(win, true);
+  win.state.maximized = false;
+  assert.equal(controller.restored(win), true);
+  assert.equal(win.state.bounds.width, 1400);
+  assert.equal(controller.release(win), false);
+});
+
 describe("widenedBounds", () => {
   it("adds the width on the right when the screen has room", () => {
     assert.deepEqual(widenedBounds({ x: 100, y: 50, width: 800, height: 700 }, WORK_AREA, 500), {
