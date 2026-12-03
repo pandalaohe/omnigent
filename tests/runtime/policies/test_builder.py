@@ -166,6 +166,7 @@ def _required_policy_names(scheduled: str) -> list[str]:
         "__ask_on_instruction_layer_update",
         "__ask_on_project_settings_update",
         "__ask_on_session_choice_update",
+        "__ask_on_keep_warm_update",
     ]
 
 
