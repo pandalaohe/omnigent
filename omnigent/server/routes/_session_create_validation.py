@@ -247,6 +247,7 @@ async def resolve_create_calling(
     path_label: str,
     parent_session_id: str | None = None,
     warnings: list[str] | None = None,
+    apply_model_map: bool = True,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort from a request's stores.
 
@@ -285,6 +286,7 @@ async def resolve_create_calling(
         preferences_store=getattr(state, "user_preferences_store", None),
         catalog_store=getattr(state, "host_model_catalog_cache_store", None),
         warnings=warnings,
+        apply_model_map=apply_model_map,
     )
 
 
@@ -303,6 +305,7 @@ async def resolve_create_calling_stores(
     preferences_store: Any | None = None,
     catalog_store: HostModelCatalogCacheStore | None = None,
     warnings: list[str] | None = None,
+    apply_model_map: bool = True,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort through the shared chain.
 
@@ -366,9 +369,10 @@ async def resolve_create_calling_stores(
     master = await load_master(user_id, preferences_store, warnings=warnings)
     controls_doc: dict[str, Any] | None = None
     if preferences_store is not None:
-        controls_doc, _ = await asyncio.to_thread(
+        raw_controls_doc, controls_unreadable = await asyncio.to_thread(
             preferences_store.read_agent_controls, user_id or RESERVED_USER_LOCAL
         )
+        controls_doc = None if controls_unreadable else raw_controls_doc
     records = (
         await asyncio.to_thread(catalog_store.list, [host_id]) if host_id and catalog_store else []
     )
@@ -380,6 +384,7 @@ async def resolve_create_calling_stores(
         await asyncio.to_thread(
             read_provider_groups, preferences_store, user_id or RESERVED_USER_LOCAL
         ),
+        controls=controls_doc if apply_model_map else None,
     )
     resolution = await asyncio.to_thread(
         resolve_calling,
@@ -435,11 +440,31 @@ async def resolve_create_calling_stores(
             root_conversation_id="",
             agent_id=resolution.agent_id,
         )
-        saved_default = await asyncio.to_thread(
+        llm_default = await asyncio.to_thread(
             _resolve_llm_model, probe, agent_store=agent_store, agent_cache=agent_cache
         )
-        if saved_default:
-            resolution = model_context.apply_default(resolution, saved_default)
+        executor_default = llm_default or await asyncio.to_thread(
+            _resolve_llm_model,
+            probe,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            include_executor=True,
+        )
+        if executor_default:
+            if llm_default is not None:
+                resolution = model_context.apply_default(resolution, llm_default)
+            elif model_context.controls is not None:
+                from omnigent.agent_controls import effective_controls
+
+                if (
+                    effective_controls(
+                        resolution.harness or "",
+                        model_context.controls,
+                        provider_groups=model_context.groups,
+                    ).map_model(executor_default)
+                    != executor_default
+                ):
+                    resolution = model_context.apply_default(resolution, executor_default)
     if model_context.notes:
         resolution = replace(
             resolution, notes=tuple(note.payload() for note in model_context.notes)
@@ -499,6 +524,7 @@ async def resolve_project_session_create(
     calling_path_label: str = "POST /v1/sessions",
     warnings: list[str] | None = None,
     launchable_sandbox_providers: Collection[str] = (),
+    apply_model_map: bool = True,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -639,6 +665,7 @@ async def resolve_project_session_create(
             path_label=calling_path_label,
             parent_session_id=getattr(body, "parent_session_id", None),
             warnings=warnings,
+            apply_model_map=apply_model_map,
         )
         if "agent_id" not in fields_set and resolution.agent_id is not None:
             updates["agent_id"] = resolution.agent_id

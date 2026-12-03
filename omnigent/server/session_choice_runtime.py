@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC
@@ -957,6 +957,20 @@ def _read(app: Any, owner: str, name: str, operation: Any, default: Any):
         return default
 
 
+def _has_model_mappings(controls_doc: Mapping[str, Any] | None) -> bool:
+    if not isinstance(controls_doc, Mapping):
+        return False
+    agents = controls_doc.get("agents")
+    if not isinstance(agents, Mapping):
+        return False
+    return any(
+        isinstance(row, Mapping)
+        and isinstance(row.get("model"), Mapping)
+        and bool(row["model"].get("map"))
+        for row in agents.values()
+    )
+
+
 async def context_request(
     app: Any,
     owner: str,
@@ -966,6 +980,9 @@ async def context_request(
     *,
     user_id: str | None = None,
     project_config: dict | None = None,
+    load_controls: bool = False,
+    managed: bool = False,
+    sandbox_provider: str | None = None,
     **options: Any,
 ) -> ChoiceRequest:
     """Verify missing candidate models against the host when its cache is stale."""
@@ -976,12 +993,80 @@ async def context_request(
     from omnigent.server.routes.calling_defaults import _sync_pair
 
     options["project_config"] = project_config
+    options["load_controls"] = load_controls
     if settings.schema_version == 2:
         options["master"] = await load_master(owner, app.state.user_preferences_store)
 
     request = await asyncio.to_thread(
         _context_request, app, owner, host, settings, caller, **options
     )
+    managed_models: dict[str, frozenset[str] | None] | None = None
+    if managed and load_controls and _has_model_mappings(request.controls):
+        from omnigent.server.routes.sandbox_inference import (
+            actual_harness,
+            resolve_sandbox_catalog,
+        )
+
+        agents = getattr(app.state, "agent_store", None)
+        cache = getattr(app.state, "agent_cache", None)
+        override = options.get("catalog_harness_override")
+        override_agent = options.get("catalog_override_agent")
+        managed_user_id = user_id if user_id is not None else owner
+        managed_models = {}
+        catalog_by_key: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
+        for agent_id, harness in request.harnesses.items():
+            if agent_id in request.unavailable:
+                continue
+            agent = await asyncio.to_thread(agents.get, agent_id) if agents is not None else None
+            spec = None
+            if agent is not None and cache is not None:
+                try:
+                    spec = (
+                        await asyncio.to_thread(
+                            cache.load,
+                            agent.id,
+                            agent.bundle_location,
+                            expand_env=agent.operator_authored,
+                        )
+                    ).spec
+                except (KeyError, AttributeError, ValueError, ImportError, OSError):
+                    spec = None
+            agent_override = override if override_agent in (None, agent_id) else None
+            managed_harness = (
+                actual_harness(spec, agent_override)
+                if spec is not None
+                else (agent_override or harness or "")
+            )
+            auth = spec.executor.auth if spec is not None else None
+            profile = (
+                (spec.executor.config.get("profile") or spec.executor.profile)
+                if spec is not None
+                else None
+            )
+            key = (managed_harness, auth, profile)
+            if key not in catalog_by_key:
+                catalog_by_key[key] = await resolve_sandbox_catalog(
+                    app.state,
+                    provider=sandbox_provider,
+                    harness=managed_harness,
+                    user_id=managed_user_id,
+                    spec=spec,
+                    auth=auth,
+                )
+            cat = catalog_by_key[key]
+            record = (
+                {"models": cat.get("models", []), "error": None}
+                if cat.get("status") == "ready"
+                else {
+                    "models": [],
+                    "error": cat.get("error") or cat.get("status") or "unavailable",
+                }
+            )
+            managed_models[agent_id] = usable_catalog(record)
+        options["managed_models"] = managed_models
+        request = await asyncio.to_thread(
+            _context_request, app, owner, host, settings, caller, **options
+        )
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
     registry = getattr(app.state, "host_registry", None)
     connection = registry.get(host) if registry is not None else None
@@ -999,6 +1084,11 @@ async def context_request(
             or link.agent_id in request.unavailable
             or saved_model in request.models.get(link.agent_id, ())
             or link.model in request.models.get(link.agent_id, ())
+            or (
+                managed_models is not None
+                and link._model_resolution is not None
+                and link._model_resolution.target is not None
+            )
         ):
             continue
         probe = Conversation(
@@ -1056,6 +1146,8 @@ def _context_request(
     *,
     pin: str | None = None,
     preview: bool = False,
+    load_controls: bool = False,
+    managed_models: Mapping[str, frozenset[str] | None] | None = None,
     exclude: tuple[str, ...] = (),
     differ_from: str | None = None,
     named_agent: str | None = None,
@@ -1109,6 +1201,42 @@ def _context_request(
             )
         if harness_launch_availability(harness, readiness)[0] is False:
             unavailable.add(agent_id)
+    groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    prefs_store = getattr(app.state, "user_preferences_store", None)
+    controls_doc: Mapping[str, Any] | None = None
+    if load_controls and prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
+        raw_controls, unreadable = prefs_store.read_agent_controls(owner)
+        if not unreadable:
+            controls_doc = raw_controls
+    from omnigent.agent_controls import effective_controls
+
+    for agent_id in list(default_agents):
+        if agent_id in unavailable or default_models.get(agent_id) is not None:
+            continue
+        exec_default = _resolve_llm_model(
+            Conversation(
+                id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=agent_id
+            ),
+            agent_store=agents,
+            agent_cache=cache,
+            include_executor=True,
+        )
+        harness_name = harnesses.get(agent_id) or ""
+        if (
+            exec_default
+            and load_controls
+            and effective_controls(harness_name, controls_doc, provider_groups=groups).map_model(
+                exec_default
+            )
+            != exec_default
+        ):
+            default_models[agent_id] = exec_default
+    catalog_harnesses = {
+        agent: catalog_harness_override
+        if catalog_harness_override and catalog_override_agent in (None, agent)
+        else harness
+        for agent, harness in harnesses.items()
+    }
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
     records = {row["harness"]: row for row in catalogs.list([host])} if catalogs else {}
     catalog = {
@@ -1116,18 +1244,11 @@ def _context_request(
         for harness, row in records.items()
         if usable_catalog(row) is not None
     }
-    catalog_harnesses = {
-        agent: catalog_harness_override
-        if catalog_harness_override and catalog_override_agent in (None, agent)
-        else harness
-        for agent, harness in harnesses.items()
-    }
     models = {
         agent: ids
         for agent, harness in catalog_harnesses.items()
         if (ids := usable_catalog(records.get(harness or ""))) is not None
     }
-    groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
     effective_models = {}
     if settings.schema_version == 2:
         from omnigent.calling_defaults import resolve_calling
@@ -1149,9 +1270,22 @@ def _context_request(
                 for entry in catalog.get(catalog_harnesses[agent], ())
                 if entry.get("isDefault") is True and (entry.get("id") or entry.get("model"))
             ]
+            agent_llm_default = _resolve_llm_model(probe, agent_store=agents, agent_cache=cache)
+            if agent_llm_default is None and load_controls:
+                exec_candidate = _resolve_llm_model(
+                    probe, agent_store=agents, agent_cache=cache, include_executor=True
+                )
+                if (
+                    exec_candidate
+                    and effective_controls(
+                        harness or "", controls_doc, provider_groups=groups
+                    ).map_model(exec_candidate)
+                    != exec_candidate
+                ):
+                    agent_llm_default = exec_candidate
             effective_models[agent] = (
                 resolution.model
-                or _resolve_llm_model(probe, agent_store=agents, agent_cache=cache)
+                or agent_llm_default
                 or (defaults[0] if len(defaults) == 1 else None)
             )
     quota_tiers, quota_periods = _quota_candidate_periods(app, owner)
@@ -1207,6 +1341,9 @@ def _context_request(
         quota_periods=quota_periods,
         provider_groups=groups,
         blocked=blocked_agents(project_config, block_host if use_block_host else host),
+        harnesses=catalog_harnesses,
+        controls=controls_doc,
+        managed_models=managed_models,
     )
     return replace(
         request, link_exclusions=external_link_exclusions(app, settings, request, time.time())
@@ -1672,6 +1809,12 @@ def _project_choice_effort(
     )
     if agent_harness != harness:
         return None
+    prefs_store = getattr(app.state, "user_preferences_store", None)
+    controls_doc = None
+    if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
+        raw_controls, unreadable = prefs_store.read_agent_controls(owner)
+        if not unreadable:
+            controls_doc = raw_controls
     defaults = resolve_calling(
         explicit={"agent_id": link.agent_id},
         explicit_fields={"agent_id"},
@@ -1679,18 +1822,20 @@ def _project_choice_effort(
         master={},
         host_id=host,
         agent_harness=lambda _: harness,
+        agent_controls=controls_doc,
     )
     if defaults.effort is None:
         return None
-    groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
-    if (
-        link.model is not None
-        and not choice.model_was_omitted
-        and (
-            defaults.model is None
-            or canonical_model(link.model, groups) != canonical_model(defaults.model, groups)
-        )
-    ):
+    groups = read_provider_groups(prefs_store, owner)
+    if link.model is not None and not choice.model_was_omitted and defaults.model is not None:
+        from omnigent.agent_controls import effective_controls
+
+        mapped_default = effective_controls(
+            harness, controls_doc, provider_groups=groups
+        ).map_model(defaults.model)
+        if canonical_model(link.model, groups) != canonical_model(mapped_default, groups):
+            return None
+    elif link.model is not None and not choice.model_was_omitted:
         return None
 
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
@@ -1710,8 +1855,18 @@ def _project_choice_effort(
         if len(catalog_defaults) == 1:
             model = catalog_defaults[0]
     model_resolution = (
-        resolve_catalog_model(model, usable_catalog(catalog), groups, harness) if model else None
+        resolve_catalog_model(
+            model,
+            usable_catalog(catalog),
+            groups,
+            harness,
+            agent_controls=(controls_doc if choice.model_was_omitted else None),
+        )
+        if model
+        else None
     )
+    if model_resolution is not None:
+        model = model_resolution.model
     if check_offered(
         harness=harness,
         model=model,
@@ -1807,6 +1962,9 @@ async def admit_create(
             caller,
             user_id=user_id,
             project_config=project.config if project else None,
+            load_controls=True,
+            managed=body.host_type == "managed",
+            sandbox_provider=body.sandbox_provider,
             block_host=block_host,
             use_block_host=True,
             additional_agents=(body.agent_id,)
@@ -1943,6 +2101,24 @@ async def admit_create(
                 model_was_omitted = False
                 link, pool, request = _explicit_named_link(
                     app, body, settings, request, host=host, work_type=work.id
+                )
+            if (
+                link._model_resolution is not None
+                and link._model_resolution.target is not None
+                and link._model_resolution.outcome in {"missing", "unverified"}
+            ):
+                from omnigent.errors import ErrorCode, OmnigentError
+
+                target_label = (
+                    f"sandbox provider {body.sandbox_provider or 'default'!r}"
+                    if body.host_type == "managed"
+                    else f"host {host!r}"
+                )
+                raise OmnigentError(
+                    f"Model {link._model_resolution.target!r} (from mapping "
+                    f"{link._model_resolution.saved} \u2192 {link._model_resolution.target}) "
+                    f"is not offered by {target_label}.",
+                    code=ErrorCode.INVALID_INPUT,
                 )
             if failure is None:
                 failure = check_candidate_limits(

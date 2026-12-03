@@ -546,6 +546,7 @@ class CallingDefaultsResolveResponse(BaseModel):
     agent_id: str | None = None
     harness: str | None = None
     model: str | None = None
+    default_model: str | None = None
     effort: str | None = None
     speed: str | None = None
     permission: str | None = None

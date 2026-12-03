@@ -91,12 +91,32 @@ function ModelResolutionWarningButton({
               <li key={JSON.stringify(note)} className="space-y-1">
                 <p className="break-all font-mono text-xs">
                   {note.saved}
-                  {note.model !== note.saved && <> → {note.model}</>}
+                  {note.outcome === "mapped" ? (
+                    <>
+                      {(note.target ?? note.model) !== note.saved && (
+                        <> → {note.target ?? note.model}</>
+                      )}
+                      {note.target && note.target !== note.model && (
+                        <>
+                          {" "}
+                          (
+                          {modelState.launched === note.model
+                            ? `launched ${note.model}`
+                            : note.model}
+                          )
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    note.model !== note.saved && <> → {note.model}</>
+                  )}
                 </p>
                 <p className="text-muted-foreground">
                   {note.outcome === "missing"
                     ? "Not listed by this host; tried as unknown."
-                    : "Resolved automatically for this host."}
+                    : note.outcome === "mapped"
+                      ? "Mapped by agent model rules for this host."
+                      : "Resolved automatically for this host."}
                 </p>
               </li>
             ))}

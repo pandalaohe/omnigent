@@ -339,16 +339,21 @@ def resolve_calling(
     notes = ()
     if evidence is not None:
         model = evidence.model
-        if evidence.model != evidence.saved or evidence.outcome == "missing":
-            notes = (
-                {
-                    "setting": model_source,
-                    "saved": evidence.saved,
-                    "model": evidence.model,
-                    "outcome": evidence.outcome,
-                    "host": host_id or "",
-                },
-            )
+        if (
+            evidence.model != evidence.saved
+            or evidence.outcome == "missing"
+            or (evidence.target is not None and evidence.outcome == "unverified")
+        ):
+            note = {
+                "setting": model_source,
+                "saved": evidence.saved,
+                "model": evidence.model,
+                "outcome": evidence.outcome,
+                "host": host_id or "",
+            }
+            if evidence.target and evidence.target != evidence.model:
+                note["target"] = evidence.target
+            notes = (note,)
     return CallingResolution(
         agent_id=agent_id,
         harness=harness,
@@ -721,20 +726,35 @@ def check_calling_defaults(
         )
         if readiness is not None:
             problems.append(readiness)
+    ev = resolution.model_resolution
+    if ev is not None and ev.target and ev.outcome in {"missing", "unverified"}:
+        reason = (
+            f"could not be verified on host {host_id!r} ({resolution.harness or ''}) because "
+            "no model catalog is available"
+            if ev.outcome == "unverified"
+            else f"is not offered by host {host_id!r} ({resolution.harness or ''})"
+        )
+        problems.append(
+            {
+                "field": "model",
+                "setting": sources.get("model", "none"),
+                "message": (
+                    f"Model {ev.target!r} (from mapping {ev.saved} \u2192 {ev.target}) {reason}."
+                ),
+            }
+        )
     problems.extend(
         check_offered(
             harness=resolution.harness or "",
-            model=resolution.model
-            or (resolution.model_resolution.model if resolution.model_resolution else None),
+            model=resolution.model or (ev.model if ev else None),
             effort=resolution.effort,
             speed=resolution.speed,
             catalog=catalog,
             sources=sources,
             host_id=host_id,
             project_name=project_name,
-            row_id=resolution.model_resolution.row_id if resolution.model_resolution else None,
-            allow_unknown_model=resolution.model_resolution is not None
-            and resolution.model_resolution.outcome == "missing",
+            row_id=ev.row_id if ev else None,
+            allow_unknown_model=ev is not None and ev.outcome in {"missing", "unverified"},
         )
     )
     return problems

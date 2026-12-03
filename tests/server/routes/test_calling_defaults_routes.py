@@ -2392,3 +2392,50 @@ async def test_ag_acp_calling_default_permission_and_proxy_timeout(
             refresh=refresh,
         )
     assert seen_timeouts == [140.0, 140.0, 35.0]
+
+
+async def test_resolve_exposes_effective_default_model_and_agent_default_source(
+    client, app, stores
+):
+    """M4: /calling-defaults/resolve returns consistent default_model."""
+    from omnigent.db.utils import generate_agent_id
+
+    agent_id = generate_agent_id()
+    _seed_agent(stores, agent_id, "codex", name="mapped-exec-agent", model="agent/a")
+    stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
+    stores.host_store.update_harness_readiness(HOST_A, {"codex": True})
+    _register_host(app, HOST_A)
+    stores.cache.upsert(
+        HOST_A,
+        "codex",
+        [{"id": "project/m", "isDefault": True}, {"id": "mapped/b"}],
+        now_epoch(),
+    )
+    stores.prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"agent/a": "mapped/b"}}}}},
+    )
+
+    unpinned = await client.get(
+        "/v1/calling-defaults/resolve",
+        params={"host_id": HOST_A, "agent_id": agent_id},
+    )
+    assert unpinned.status_code == 200, unpinned.text
+    unpinned_body = unpinned.json()
+    assert unpinned_body["model"] == "mapped/b"
+    assert unpinned_body["default_model"] == "mapped/b"
+    assert unpinned_body["sources"]["model"] == "agent_default"
+
+    stores.prefs.patch_namespace(
+        "local", "calling_defaults", {HOST_A: {"codex": {"model": "project/m"}}}
+    )
+    pinned = await client.get(
+        "/v1/calling-defaults/resolve",
+        params={"host_id": HOST_A, "agent_id": agent_id},
+    )
+    assert pinned.status_code == 200, pinned.text
+    pinned_body = pinned.json()
+    assert pinned_body["model"] == "project/m"
+    assert pinned_body["default_model"] == "mapped/b"
+    assert pinned_body["sources"]["model"] == "master"

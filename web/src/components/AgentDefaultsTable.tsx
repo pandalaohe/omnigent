@@ -129,6 +129,7 @@ export interface AgentDefaultsTableProps {
   visibleHostId?: string;
   foldUnavailable?: boolean;
   onEditAgentPermissions?: (harness: string) => void;
+  onEditAgentModels?: (harness: string) => void;
   onChange: (table: CallingDefaultsTable) => void;
   onLoadCatalog?: (host: string, harness: string) => void;
 }
@@ -368,6 +369,7 @@ export function AgentDefaultsTable({
   visibleHostId,
   foldUnavailable,
   onEditAgentPermissions,
+  onEditAgentModels,
   onChange,
   onLoadCatalog,
 }: AgentDefaultsTableProps) {
@@ -694,6 +696,12 @@ export function AgentDefaultsTable({
           const agentControl = agentControls?.agents?.[row];
           const canEditPermissions =
             field === "permission" && Boolean(onEditAgentPermissions) && Boolean(agentControl);
+          const canEditModels =
+            field === "model" &&
+            Boolean(onEditAgentModels) &&
+            Boolean(agentControls) &&
+            callingDefaultHasModels(row, capabilities);
+          const canEditRow = canEditPermissions || canEditModels;
           return {
             id: row,
             label: label(row),
@@ -706,11 +714,16 @@ export function AgentDefaultsTable({
                   kindTag={kind}
                   className="max-w-full"
                 />
-                {field === "permission" && agentControl?.customized && (
+                {((field === "permission" && agentControl?.customized) ||
+                  (field === "model" && agentControl?.model_customized)) && (
                   <Badge
                     variant="secondary"
                     className="h-5 px-1.5 text-[10px]"
-                    data-testid={`agent-permissions-customised-${row}`}
+                    data-testid={
+                      field === "model"
+                        ? `agent-models-customised-${row}`
+                        : `agent-permissions-customised-${row}`
+                    }
                   >
                     {interfaceText("agentControlsCustomisedMark")}
                   </Badge>
@@ -718,7 +731,7 @@ export function AgentDefaultsTable({
               </span>
             ),
             action:
-              canEditPermissions || linkToDetails ? (
+              canEditRow || linkToDetails ? (
                 <div className="flex shrink-0 items-center">
                   {canEditPermissions && (
                     <button
@@ -734,6 +747,25 @@ export function AgentDefaultsTable({
                       onClick={(event) => {
                         event.stopPropagation();
                         onEditAgentPermissions?.(row);
+                      }}
+                    >
+                      <SlidersHorizontalIcon className="size-4" aria-hidden />
+                    </button>
+                  )}
+                  {canEditModels && (
+                    <button
+                      type="button"
+                      aria-label={interfaceText("agentControlsEditAgentModels", {
+                        agent: label(row),
+                      })}
+                      title={interfaceText("agentControlsEditAgentModels", {
+                        agent: label(row),
+                      })}
+                      data-testid={`edit-agent-models-${row}`}
+                      className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onEditAgentModels?.(row);
                       }}
                     >
                       <SlidersHorizontalIcon className="size-4" aria-hidden />

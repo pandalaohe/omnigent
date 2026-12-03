@@ -17,6 +17,12 @@ import {
   type CallingDefaultsProblem,
   type CallingDefaultsResolution,
 } from "./callingDefaultsApi";
+import {
+  effectiveCatalogModelFor,
+  isCatalogModelAvailable,
+  mappedModelForHarness,
+  type AgentControlsSnapshot,
+} from "./agentControlsApi";
 import { readCallingLast, type CallingLastHostEntry } from "./callingDefaults";
 import { effortLevelsFor, findPiModelRow } from "./modelEffortOptions";
 import { reconcileSpeed } from "./speedTiers";
@@ -47,6 +53,8 @@ export interface CallingSeed {
   permission?: string | null;
   problems: CallingDefaultsProblem[];
   notices: string[];
+  /** Server-resolved default when `sources.model === "agent_default"`. */
+  serverDefaultModel?: string | null;
 }
 
 export interface CallingSeedInput {
@@ -64,6 +72,8 @@ export interface CallingSeedInput {
   carryEnabled: boolean;
   /** Last-used entry for this project × host, when carry-over is on. */
   carry: CallingLastHostEntry | null;
+  /** Agent model mapping rules, so catalog/effort/speed checks inspect the target model. */
+  agentControls?: AgentControlsSnapshot | null;
   /** Whether an agent is selectable and ready on this host. */
   isAgentUsable: (agentId: string) => boolean;
   /** Display label for an agent id; `null` names the resolved default. */
@@ -102,6 +112,22 @@ function isEffortOffered(
   const ladder = effortLevelsFor(harness, catalog.models, model);
   if (ladder === null || ladder.length === 0) return true;
   return ladder.includes(effort);
+}
+
+/** Keep the requested default in the picker; create applies its rule once. */
+function requestedCallingModel(resolution: CallingDefaultsResolution): string | null {
+  const resolved = resolution.model;
+  if (resolved === null) return null;
+  for (const note of [...(resolution.notes ?? [])].reverse()) {
+    if (
+      (note.outcome === "mapped" || note.outcome === "unverified" || note.outcome === "missing") &&
+      note.model === resolved &&
+      note.saved
+    ) {
+      return note.saved;
+    }
+  }
+  return resolved;
 }
 
 function quoted(value: string | null): string {
@@ -204,29 +230,76 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
         : rows.find((row) => row.host_id === hostId && row.harness === resolution.harness);
   }
 
+  const effectiveModelFor = (candidate: string | null): string | null => {
+    if (!candidate) return candidate;
+    return effectiveCatalogModelFor(
+      catalog?.models ?? [],
+      input.agentControls,
+      resolution.harness,
+      candidate,
+    );
+  };
+
+  const isSelectableModelOffered = (candidate: string): boolean => {
+    if (!catalog || catalog.error || catalog.models.length === 0) return true;
+    const mapped = mappedModelForHarness(input.agentControls, resolution.harness, candidate);
+    if (mapped && mapped !== candidate) {
+      if (catalog.harness === "pi") {
+        const eff = effectiveModelFor(candidate) ?? mapped;
+        return isModelOffered(catalog, eff);
+      }
+      return isCatalogModelAvailable(
+        catalog.models,
+        input.agentControls,
+        resolution.harness,
+        candidate,
+      );
+    }
+    return isModelOffered(catalog, candidate);
+  };
+
   let model: string | null;
   let modelFromResolution = false;
   if (touched.model || (input.preserveAgent && current.model !== "")) {
-    if (current.model === "" || isModelOffered(catalog, current.model)) {
+    if (current.model === "" || isSelectableModelOffered(current.model)) {
       model = current.model === "" ? null : current.model;
     } else {
-      model = resolution.model;
+      model = requestedCallingModel(resolution);
       modelFromResolution = true;
       notices.push(modelNotice(current.model, model, hostLabel));
     }
-  } else if (carryModel !== null && isModelOffered(catalog, carryModel)) {
+  } else if (carryModel !== null && isSelectableModelOffered(carryModel)) {
     model = carryModel;
   } else {
-    model = resolution.model;
+    model = requestedCallingModel(resolution);
     modelFromResolution = true;
   }
+  // Effort and speed belong to the concrete catalog row; only map a Default
+  // when the server itself resolves a concrete default model on create.
+  const defaultCatalogModelId = catalog?.models.find((row) => row.isDefault)?.id ?? null;
+  const serverDefaultModel =
+    resolution.default_model ??
+    (resolution.sources.model === "agent_default" ? resolution.model : null);
+  const resolvedDefaultCatalogModel = serverDefaultModel
+    ? (catalog?.models.find(
+        (row) => row.id === serverDefaultModel || row.model === serverDefaultModel,
+      )?.id ?? serverDefaultModel)
+    : null;
+  const catalogSelectionModel =
+    model !== null
+      ? modelFromResolution
+        ? (resolution.model ?? effectiveModelFor(model))
+        : effectiveModelFor(model)
+      : ((modelFromResolution
+          ? (resolution.model ?? resolvedDefaultCatalogModel)
+          : resolvedDefaultCatalogModel) ?? defaultCatalogModelId);
 
   let effort: string | null;
   let effortFromResolution = false;
   if (touched.effort || (input.preserveAgent && current.effort !== "")) {
     if (
       current.effort === "" ||
-      isEffortOffered(catalog, resolution.harness, model, current.effort)
+      isEffortOffered(catalog, resolution.harness, catalogSelectionModel, current.effort)
     ) {
       effort = current.effort === "" ? null : current.effort;
     } else {
@@ -236,7 +309,7 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     }
   } else if (
     carryEffort !== null &&
-    isEffortOffered(catalog, resolution.harness, model, carryEffort)
+    isEffortOffered(catalog, resolution.harness, catalogSelectionModel, carryEffort)
   ) {
     effort = carryEffort;
   } else {
@@ -248,7 +321,7 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
   const offered = (candidate: string | null | undefined) =>
     candidate == null || speedRows.length === 0
       ? (candidate ?? null)
-      : reconcileSpeed(candidate, speedRows, model);
+      : reconcileSpeed(candidate, speedRows, catalogSelectionModel);
   const speed = touched.speed
     ? current.speed === ""
       ? null
@@ -286,5 +359,6 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     permission,
     problems,
     notices,
+    serverDefaultModel,
   };
 }

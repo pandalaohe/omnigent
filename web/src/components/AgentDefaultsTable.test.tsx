@@ -584,4 +584,71 @@ describe("agent layered defaults", () => {
       ),
     ).toBeVisible();
   });
+  it("shows model edit icon and customised mark on Model tab even before ACP rules exist", () => {
+    const onEditModels = vi.fn();
+    render(
+      <AgentDefaultsTable
+        hosts={[
+          {
+            host_id: "host-a",
+            name: "Alpha",
+            owner: "local",
+            status: "online",
+            platform: "darwin",
+            configured_harnesses: {
+              "antigravity-native": true,
+              "acp:hermes-fn": true,
+            },
+          },
+        ]}
+        master={{}}
+        field="model"
+        catalogs={[]}
+        capabilities={{
+          "antigravity-native": {
+            label: "AG",
+            integration_mode: "native-tui",
+            calling_defaults: { model_options: true, inherits_from: null },
+          },
+          "acp:hermes-fn": {
+            label: "ACP · hermes-fn",
+            integration_mode: "acp-subprocess",
+            calling_defaults: { model_options: true, inherits_from: null },
+          },
+        }}
+        harnesses={["antigravity-native", "acp:hermes-fn"]}
+        agentControls={{
+          version: 1,
+          unreadable: false,
+          warnings: [],
+          document: { version: 1 },
+          tiers: {},
+          agents: {
+            "antigravity-native": {
+              harness: "antigravity-native",
+              customized: false,
+              supports_composite: true,
+              composite_relabel_only: false,
+              known_modes: [],
+              entries: [],
+              model_map: { "claude-opus": "claude-opus-5-5-high" },
+              model_customized: true,
+            },
+          },
+        }}
+        onEditAgentModels={onEditModels}
+        onChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("agent-models-customised-antigravity-native")).toBeVisible();
+    expect(screen.queryByTestId("agent-permissions-customised-antigravity-native")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("edit-agent-models-antigravity-native"));
+    expect(onEditModels).toHaveBeenCalledWith("antigravity-native");
+
+    // ACP row without prior document entry still shows its edit button on Model tab.
+    fireEvent.click(screen.getByTestId("edit-agent-models-acp:hermes-fn"));
+    expect(onEditModels).toHaveBeenCalledWith("acp:hermes-fn");
+  });
 });

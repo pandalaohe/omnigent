@@ -131,7 +131,9 @@ def create_session_choice_router(
 
         owner = await owned_host(request, host_id)
         settings = await asyncio.to_thread(choice_settings, request.app, owner)
-        context = await context_request(request.app, owner, host_id, settings, None, preview=True)
+        context = await context_request(
+            request.app, owner, host_id, settings, None, preview=True, load_controls=True
+        )
         readings, running, floors = await asyncio.to_thread(
             inputs, request.app, settings, context, time.time()
         )
@@ -311,6 +313,7 @@ def create_session_choice_router(
             settings,
             caller,
             preview=True,
+            load_controls=True,
             pin=body.pin,
             exclude=tuple(body.exclude),
             differ_from=body.differ_from,
@@ -406,7 +409,9 @@ def create_session_choice_router(
             }
         if not active_on(settings, host_id):
             return {"notice": None}
-        context = await context_request(request.app, owner, host_id, settings, None, preview=True)
+        context = await context_request(
+            request.app, owner, host_id, settings, None, preview=True, load_controls=True
+        )
         session = Conversation(
             id="",
             created_at=0,

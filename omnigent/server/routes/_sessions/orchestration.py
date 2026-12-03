@@ -430,6 +430,7 @@ from omnigent.server.routes._sessions.helpers import (
     _record_native_hours,
     _record_usage_hours,
     _recorded_token_total,
+    _reject_model_resolution_label_seed,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _relay_persist,
@@ -17903,6 +17904,9 @@ async def _create_session_from_existing_agent_impl(
         and body.sub_agent_name is None
         and "agent_id" not in request_fields_set
     )
+    # Validate client-supplied model_resolution labels before project/model
+    # resolution writes server-owned notes; general reserved labels run after strip.
+    _reject_model_resolution_label_seed(body.labels)
     calling_warnings: list[str] = []
     project_resolution = await resolve_project_session_create(
         body=body,
@@ -17931,6 +17935,14 @@ async def _create_session_from_existing_agent_impl(
         calling_path_label=calling_path_label,
         warnings=calling_warnings,
         launchable_sandbox_providers=server_sandbox_providers(request),
+        apply_model_map=(
+            body.host_type != "managed"
+            and (
+                choice_admission is None
+                or choice_admission.choice.link is None
+                or choice_admission.choice.link.model is None
+            )
+        ),
     )
     body = project_resolution.body
     project_id = project_resolution.project_id
@@ -17957,7 +17969,7 @@ async def _create_session_from_existing_agent_impl(
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
     strip_creation_permission_labels(body.labels)
-    _reject_server_reserved_label_seed(body.labels, at_creation=True)
+    _reject_server_reserved_label_seed(body.labels, at_creation=True, allow_model_resolution=True)
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
 
     agent = await validate_session_agent(
@@ -18379,6 +18391,14 @@ async def _create_session_from_existing_agent_impl(
                     code=ErrorCode.INVALID_INPUT,
                 )
         if selection_spec is not None:
+            inference_labels = dict(body.labels or {})
+            if choice_admission is not None and choice_admission.choice.notes:
+                from omnigent.server.model_resolution import resolution_labels
+
+                inference_labels = {
+                    **resolution_labels(choice_admission.choice.notes),
+                    **inference_labels,
+                }
             inference_snapshot, model_override = await prepare_create_inference(
                 request,
                 body,
@@ -18387,7 +18407,11 @@ async def _create_session_from_existing_agent_impl(
                 conversation_store,
                 harness_override=harness_override,
                 model_override=model_override,
+                labels=inference_labels,
+                warnings=calling_warnings,
             )
+            if inference_labels != (body.labels or {}):
+                body = body.model_copy(update={"labels": inference_labels})
         if (
             selection_spec is not None
             and not configured_snapshot(inference_snapshot)
@@ -19935,6 +19959,7 @@ def _create_session_from_bundle(
         )
     assert spec.name is not None
 
+    from omnigent.server.model_resolution import notes_from_labels
     from omnigent.server.permission_tiers import (
         ConfirmedPermissionState,
         creation_permission_tier,
@@ -19943,7 +19968,11 @@ def _create_session_from_bundle(
     )
 
     harness = _spec_harness(spec)
-    if not is_acp_permission_harness(harness):
+    has_mapped_create_override = metadata.model_override is not None and any(
+        n.get("outcome") == "mapped" and n.get("model") == metadata.model_override
+        for n in notes_from_labels(metadata.labels)
+    )
+    if not is_acp_permission_harness(harness) and not has_mapped_create_override:
         metadata = metadata.model_copy(update={"model_override": None})
 
     from omnigent.server.routes.sandbox_inference import configured_snapshot

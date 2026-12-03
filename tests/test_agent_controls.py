@@ -714,3 +714,214 @@ def test_allow_terminals_validation_lenient_parse_and_snapshot() -> None:
 
     unreadable_snap = agent_controls_snapshot(off_doc, unreadable=True)
     assert unreadable_snap["agents"]["pi-native"]["allow_terminals"] is True
+
+
+def test_model_map_validation_lenient_parse_effective_and_snapshot() -> None:
+    from omnigent.agent_controls import (
+        agent_controls_snapshot,
+        effective_controls,
+        parse_agent_controls_lenient,
+        validate_agent_controls,
+    )
+
+    doc = validate_agent_controls(
+        {
+            "version": 1,
+            "agents": {
+                "antigravity-native": {
+                    "model": {
+                        "map": {
+                            "  claude-opus  ": "  claude-opus-5-5-high  ",
+                            "claude-sonnet": "gemini-4-neon-high",
+                            "same-model": "same-model",
+                        }
+                    }
+                },
+                "acp:custom-agent": {
+                    "model": {
+                        "map": {
+                            "smart": "vendor/model-x",
+                        }
+                    }
+                },
+                "codex-native": {
+                    "model": {
+                        "map": {
+                            "noop": "noop",
+                        }
+                    }
+                },
+            },
+        }
+    )
+    assert doc == {
+        "version": 1,
+        "agents": {
+            "antigravity-native": {
+                "model": {
+                    "map": {
+                        "claude-opus": "claude-opus-5-5-high",
+                        "claude-sonnet": "gemini-4-neon-high",
+                    }
+                }
+            },
+            "acp:custom-agent": {"model": {"map": {"smart": "vendor/model-x"}}},
+        },
+    }
+
+    # Exact-match, case-sensitive, single-pass (no chaining).
+    ag = effective_controls("antigravity-native", doc)
+    assert ag.map_model("claude-opus") == "claude-opus-5-5-high"
+    assert ag.map_model("Claude-Opus") == "Claude-Opus"
+    assert ag.map_model("unlisted") == "unlisted"
+    # Alias lookup finds canonical agent controls; ACP namespace stays isolated.
+    assert effective_controls("agy-native", doc).map_model("claude-opus") == "claude-opus-5-5-high"
+    assert effective_controls("acp:custom-agent", doc).map_model("smart") == "vendor/model-x"
+    assert effective_controls("acp:other-agent", doc).map_model("smart") == "smart"
+
+    # Refuse chained rules and cycles with clear messages.
+    with pytest.raises(ValueError, match="B is itself mapped; map A straight to the final model"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "C"}}}},
+            }
+        )
+    with pytest.raises(
+        ValueError,
+        match="B is itself mapped and forms a cycle with A; map A straight to the final model",
+    ):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "A"}}}},
+            }
+        )
+
+    # Reject bad model sections / keys / targets / duplicate keys after trim.
+    bad_docs = [
+        {"version": 1, "agents": {"pi-native": {"model": "not-an-object"}}},
+        {"version": 1, "agents": {"pi-native": {"model": {"extra": {}}}}},
+        {"version": 1, "agents": {"pi-native": {"model": {"map": []}}}},
+        {"version": 1, "agents": {"pi-native": {"model": {"map": {"bad id": "x"}}}}},
+        {"version": 1, "agents": {"pi-native": {"model": {"map": {"a": "-flag"}}}}},
+        {"version": 1, "agents": {"pi-native": {"model": {"map": {"a": "b; rm -rf /"}}}}},
+        {
+            "version": 1,
+            "agents": {"pi-native": {"model": {"map": {"dup": "one", " dup ": "two"}}}},
+        },
+    ]
+    for bad in bad_docs:
+        with pytest.raises(ValueError):
+            validate_agent_controls(bad)
+
+    # Lenient parse keeps good mappings while warning on bad ones and legacy chains.
+    parsed, warnings = parse_agent_controls_lenient(
+        {
+            "version": 1,
+            "agents": {
+                "pi-native": {
+                    "model": {
+                        "map": {
+                            "fast": "model-fast",
+                            "alias-a": "fast",
+                            "bad id": "model-x",
+                            "other": "--inject",
+                        }
+                    }
+                },
+                "codex-native": {"model": "broken"},
+            },
+        }
+    )
+    assert parsed["agents"] == {"pi-native": {"model": {"map": {"fast": "model-fast"}}}}
+    assert effective_controls("pi-native", parsed).map_model("alias-a") == "alias-a"
+    assert effective_controls("pi-native", parsed).map_model("fast") == "model-fast"
+    assert any("Ignored chained" in warning for warning in warnings)
+    assert len(warnings) >= 4
+
+    # Snapshot exposes model_map, model_customized, model_failures
+    # separately from permission customized.
+    doc_with_failure = {
+        **doc,
+        "failures": {
+            "antigravity-native": {
+                "model:claude-opus": {
+                    "host": "host-a",
+                    "date": "2026-12-02",
+                    "message": "Invalid model selection",
+                },
+                "model:stale": {
+                    "host": "host-a",
+                    "date": "2026-12-01",
+                    "message": "Should be hidden when stale",
+                },
+            }
+        },
+    }
+    snap = agent_controls_snapshot(doc_with_failure)
+    ag_snap = snap["agents"]["antigravity-native"]
+    assert ag_snap["customized"] is False
+    assert ag_snap["model_customized"] is True
+    assert ag_snap["model_map"] == {
+        "claude-opus": "claude-opus-5-5-high",
+        "claude-sonnet": "gemini-4-neon-high",
+    }
+    assert ag_snap["model_failures"] == {
+        "claude-opus": {
+            "host": "host-a",
+            "date": "2026-12-02",
+            "message": "Invalid model selection",
+        }
+    }
+    acp_snap = snap["agents"]["acp:custom-agent"]
+    assert acp_snap["model_customized"] is True
+    assert acp_snap["model_map"] == {"smart": "vendor/model-x"}
+
+    unreadable_model_snap = agent_controls_snapshot(doc_with_failure, unreadable=True)
+    assert unreadable_model_snap["agents"]["antigravity-native"]["model_customized"] is False
+    assert unreadable_model_snap["agents"]["antigravity-native"]["model_map"] == {}
+
+
+def test_model_map_refuses_alias_equivalent_chain_and_skips_lenient() -> None:
+    from omnigent.agent_controls import (
+        agent_controls_snapshot,
+        effective_controls,
+        parse_agent_controls_lenient,
+        validate_agent_controls,
+    )
+    from omnigent.models.model_reference import provider_groups
+
+    groups = provider_groups([("old", "new")])
+    with pytest.raises(
+        ValueError,
+        match=r"old/B \(alias of new/B\) is itself mapped; map A straight to the final",
+    ):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {"codex": {"model": {"map": {"A": "old/B", "new/B": "C"}}}},
+            },
+            provider_groups=groups,
+        )
+
+    with pytest.raises(ValueError, match="cycle"):
+        validate_agent_controls(
+            {
+                "version": 1,
+                "agents": {"codex": {"model": {"map": {"old/A": "new/B", "old/B": "new/A"}}}},
+            },
+            provider_groups=groups,
+        )
+
+    stale_doc = {
+        "version": 1,
+        "agents": {"codex": {"model": {"map": {"A": "old/B", "new/B": "C"}}}},
+    }
+    parsed, warnings = parse_agent_controls_lenient(stale_doc, provider_groups=groups)
+    assert parsed["agents"] == {"codex": {"model": {"map": {"new/B": "C"}}}}
+    assert any("Ignored chained" in warning for warning in warnings)
+    assert effective_controls("codex", stale_doc, provider_groups=groups).map_model("A") == "A"
+    assert effective_controls("codex", stale_doc, provider_groups=groups).map_model("new/B") == "C"
+    snap = agent_controls_snapshot(stale_doc, provider_groups=groups)
+    assert snap["agents"]["codex"]["model_map"] == {"new/B": "C"}

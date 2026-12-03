@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from omnigent.calling_defaults import CallingResolution, _catalog_model_ids
@@ -130,14 +130,27 @@ def resolve_catalog_model(
     harness: str | None,
     *,
     allow_substitution: bool = False,
+    agent_controls: Mapping[str, Any] | None = None,
 ) -> ModelResolution:
-    del harness
-    return resolve_saved_model(
-        saved,
+    mapped = saved
+    if harness:
+        from omnigent.agent_controls import effective_controls
+
+        mapped = effective_controls(harness, agent_controls, provider_groups=groups).map_model(
+            saved
+        )
+    is_mapped = mapped != saved
+    result = resolve_saved_model(
+        mapped,
         catalog,
         groups,
-        allow_substitution=allow_substitution,
+        allow_substitution=False if is_mapped else allow_substitution,
     )
+    if is_mapped:
+        if result.outcome in {"missing", "unverified"}:
+            return replace(result, saved=saved, target=mapped)
+        return replace(result, saved=saved, outcome="mapped", target=mapped)
+    return replace(result, saved=saved)
 
 
 @dataclass(frozen=True)
@@ -147,12 +160,32 @@ class ResolutionNote:
     model: str
     outcome: str
     host: str
+    target: str | None = None
 
     def payload(self) -> dict[str, str]:
-        return asdict(self)
+        data = {
+            "setting": self.setting,
+            "saved": self.saved,
+            "model": self.model,
+            "outcome": self.outcome,
+            "host": self.host,
+        }
+        if self.target and self.target != self.model:
+            data["target"] = self.target
+        return data
 
     def warning(self) -> str:
-        if self.outcome == "missing":
+        if self.outcome in {"missing", "unverified"}:
+            if self.target:
+                if self.outcome == "unverified":
+                    return (
+                        f"Model {self.target!r} (from mapping {self.saved} \u2192 {self.target}) "
+                        f"could not be verified because host {self.host!r} has no model catalog."
+                    )
+                return (
+                    f"Model {self.target!r} (from mapping {self.saved} \u2192 {self.target}) "
+                    f"is not offered by host {self.host!r}."
+                )
             return (
                 f"{self.saved} is not in this host's model catalog; "
                 "passing it to the host unchanged."
@@ -166,13 +199,29 @@ class ResolutionContext:
     records: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     groups: ProviderGroups = field(default_factory=dict)
     notes: list[ResolutionNote] = field(default_factory=list)
+    controls: Mapping[str, Any] | None = None
 
     def resolve(self, harness: str | None, saved: str, setting: str) -> ModelResolution:
         result = resolve_catalog_model(
-            saved, usable_catalog(self.records.get(harness or "")), self.groups, harness
+            saved,
+            usable_catalog(self.records.get(harness or "")),
+            self.groups,
+            harness,
+            agent_controls=self.controls,
         )
-        if result.model != saved or result.outcome == "missing":
-            note = ResolutionNote(setting, saved, result.model, result.outcome, self.host)
+        if (
+            result.model != saved
+            or result.outcome == "missing"
+            or (result.target is not None and result.outcome == "unverified")
+        ):
+            note = ResolutionNote(
+                setting,
+                saved,
+                result.model,
+                result.outcome,
+                self.host,
+                target=result.target,
+            )
             if note not in self.notes:
                 self.notes.append(note)
         return result
@@ -183,16 +232,23 @@ class ResolutionContext:
     def apply_default(self, resolution: CallingResolution, saved: str | None) -> CallingResolution:
         if resolution.model is None and saved:
             evidence = self.resolve(resolution.harness, saved, "agent_default")
-            resolution = replace(
-                resolution,
-                model=evidence.model if evidence.model != saved else None,
-                model_resolution=evidence,
-            )
+            if evidence.target is not None or evidence.model != saved:
+                resolution = replace(
+                    resolution,
+                    model=evidence.model,
+                    sources={**resolution.sources, "model": "agent_default"},
+                    model_resolution=evidence,
+                )
+            else:
+                resolution = replace(resolution, model_resolution=evidence)
         return replace(resolution, notes=tuple(note.payload() for note in self.notes))
 
     def warnings(self) -> list[str]:
         return [
-            note.warning() for note in self.notes if note.outcome in {"substituted", "missing"}
+            note.warning()
+            for note in self.notes
+            if note.outcome in {"substituted", "missing"}
+            or (note.target is not None and note.outcome == "unverified")
         ]
 
 

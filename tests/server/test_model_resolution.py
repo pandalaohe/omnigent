@@ -37,6 +37,36 @@ def test_launch_preserves_qualified_model_and_accepts_explicit_provider_rename()
     assert (reverse.model, reverse.row_id, reverse.outcome) == ("old/x", "old/x", "renamed")
 
 
+def test_missing_mapped_target_marks_missing_with_rule_and_does_not_substitute():
+    context = ResolutionContext(
+        "host-a",
+        {"codex": {"models": [{"id": "original-model"}]}},
+        controls={
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"original-model": "retired-model"}}}},
+        },
+    )
+    result = context.resolve("codex", "original-model", "explicit")
+    assert (result.model, result.outcome, result.target, result.saved) == (
+        "retired-model",
+        "missing",
+        "retired-model",
+        "original-model",
+    )
+    assert context.notes[0].saved == "original-model"
+    assert context.notes[0].target == "retired-model"
+    assert context.notes[0].model == "retired-model"
+    assert context.warnings() == [
+        "Model 'retired-model' (from mapping original-model → retired-model) "
+        "is not offered by host 'host-a'."
+    ]
+
+    # Without controls (base resume boundary), model.map does not run.
+    resumed = ResolutionContext("host-a", {"codex": {"models": [{"id": "original-model"}]}})
+    resumed_result = resumed.resolve("codex", "original-model", "session")
+    assert (resumed_result.model, resumed_result.outcome) == ("original-model", "exact")
+
+
 def test_missing_is_a_note_not_a_changed_launch_and_notes_fit_label_columns():
     context = ResolutionContext("host-a", {"pi-native": {"models": [{"id": "other/y"}]}})
     for index in range(4):
@@ -811,6 +841,21 @@ def test_launched_model_label_rejected_for_generic_clients():
     for key in ("omnigent.launched_model", "OMNIGENT.LAUNCHED_MODEL", "omnigent.launched_model "):
         with pytest.raises(OmnigentError):
             _reject_server_reserved_label_seed({key: "fake-model"})
+
+
+def test_model_resolution_label_rejected_for_generic_clients():
+    """H7: generic client label seeding rejects omnigent.model_resolution and chunks."""
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes._sessions.helpers import _reject_server_reserved_label_seed
+
+    for key in (
+        "omnigent.model_resolution",
+        "OMNIGENT.MODEL_RESOLUTION ",
+        "omnigent.model_resolution.0",
+        "OMNIGENT.MODEL_RESOLUTION.0 ",
+    ):
+        with pytest.raises(OmnigentError):
+            _reject_server_reserved_label_seed({key: "[]"})
 
 
 def test_mutate_session_resolution_notes_is_atomic_on_group():

@@ -179,6 +179,7 @@ async def validate_known_windows(app, owner, settings):
             settings,
             None,
             preview=True,
+            load_controls=True,
             additional_agents=agents,
         )
         for agent in agents:
@@ -273,6 +274,7 @@ async def candidate_preview(
         context_settings,
         caller,
         preview=True,
+        load_controls=True,
         additional_agents=(agent_id,),
     )
     resolved = model or context.effective_models.get(agent_id)

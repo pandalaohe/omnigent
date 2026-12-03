@@ -865,3 +865,194 @@ def test_agent_controls_allow_terminals_api_mcp_refusal_and_init_refresh(
         finally:
             set_runner_client(None)
             set_server_runner_router(None)
+
+
+def test_agent_controls_patch_refuses_chained_and_cyclic_model_maps(
+    tmp_path: Path, db_uri: str
+) -> None:
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        chain_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "C"}}}},
+                }
+            },
+        )
+        assert chain_resp.status_code == 422, chain_resp.text
+        assert "B is itself mapped; map A straight to the final model" in chain_resp.text
+
+        cycle_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "A"}}}},
+                }
+            },
+        )
+        assert cycle_resp.status_code == 422, cycle_resp.text
+        assert "cycle" in cycle_resp.text
+
+        # Legacy stored chains written directly to DB are skipped when reading controls.
+        seed_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {"version": 1, "agents": {}}},
+        )
+        assert seed_resp.status_code == 200
+        with prefs._write_session("legacy_chain_row") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.agent_controls",
+                )
+                .values(
+                    value=json.dumps(
+                        {
+                            "version": 1,
+                            "agents": {"codex-native": {"model": {"map": {"A": "B", "B": "C"}}}},
+                        }
+                    )
+                )
+            )
+
+        snapshot = client.get("/v1/agent-controls").json()
+        assert snapshot["agents"]["codex-native"]["model_map"] == {"B": "C"}
+        assert any("Ignored chained" in w for w in snapshot["warnings"])
+
+
+def test_agent_controls_patch_refuses_alias_chain_and_skips_in_snapshot(
+    tmp_path: Path, db_uri: str
+) -> None:
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        prefs.patch_namespace("local", "model_provider_aliases", {"pairs": [["old", "new"]]})
+        resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {"codex-native": {"model": {"map": {"A": "old/B", "new/B": "C"}}}},
+                }
+            },
+        )
+        assert resp.status_code == 422, resp.text
+        assert "old/B (alias of new/B) is itself mapped; map A straight to the final model" in (
+            resp.text
+        )
+
+        seed_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {"version": 1, "agents": {}}},
+        )
+        assert seed_resp.status_code == 200
+        with prefs._write_session("legacy_alias_chain_row") as session:
+            session.execute(
+                update(SqlPreference)
+                .where(
+                    SqlPreference.user_id == RESERVED_USER_LOCAL,
+                    SqlPreference.key == "settings.agent_controls",
+                )
+                .values(
+                    value=json.dumps(
+                        {
+                            "version": 1,
+                            "agents": {
+                                "codex-native": {"model": {"map": {"A": "old/B", "new/B": "C"}}}
+                            },
+                        }
+                    )
+                )
+            )
+        snapshot = client.get("/v1/agent-controls").json()
+        assert snapshot["agents"]["codex-native"]["model_map"] == {"new/B": "C"}
+        assert any("Ignored chained" in w for w in snapshot["warnings"])
+
+
+def test_round_trip_patch_and_initialize_drop_stale_model_failure_markers(
+    tmp_path: Path, db_uri: str
+) -> None:
+    """M6: round-tripping incoming failures drops stale model:<key> after delete or retarget."""
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        assert (
+            client.patch(
+                "/v1/me/preferences/agent_controls",
+                json={
+                    "value": {
+                        "version": 1,
+                        "agents": {"codex-native": {"model": {"map": {"A": "B"}}}},
+                    }
+                },
+            ).status_code
+            == 200
+        )
+        prefs.record_agent_control_failure(
+            RESERVED_USER_LOCAL,
+            harness="codex-native",
+            entry_id="model:A",
+            host="box",
+            message="B missing",
+            date_str="2026-12-01",
+        )
+        saved_with_failure = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0]
+        assert saved_with_failure is not None
+        stale_failures = saved_with_failure["failures"]
+
+        # Retargeting A -> C while round-tripping the old failures block clears model:A.
+        retarget_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={
+                "value": {
+                    "version": 1,
+                    "agents": {"codex-native": {"model": {"map": {"A": "C"}}}},
+                    "failures": stale_failures,
+                }
+            },
+        )
+        assert retarget_resp.status_code == 200, retarget_resp.text
+        assert "failures" not in (prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {})
+
+        # Deleting rule A while round-tripping old failures also clears model:A.
+        prefs.record_agent_control_failure(
+            RESERVED_USER_LOCAL,
+            harness="codex-native",
+            entry_id="model:A",
+            host="box",
+            message="C missing",
+            date_str="2026-12-01",
+        )
+        carried = (prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {})["failures"]
+        delete_resp = client.patch(
+            "/v1/me/preferences/agent_controls",
+            json={"value": {"version": 1, "agents": {}, "failures": carried}},
+        )
+        assert delete_resp.status_code == 200, delete_resp.text
+        assert "failures" not in (prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {})
+
+        # Initializer also strips orphaned model:<key> markers.
+        init_env = prefs.initialize(
+            "fresh-user",
+            {
+                "version": 1,
+                "settings": {
+                    "agent_controls": {
+                        "version": 1,
+                        "agents": {},
+                        "failures": {
+                            "codex-native": {
+                                "model:A": {
+                                    "host": "box",
+                                    "date": "2026-12-01",
+                                    "message": "stale",
+                                }
+                            }
+                        },
+                    }
+                },
+            },
+        )
+        assert "failures" not in init_env["settings"]["agent_controls"]

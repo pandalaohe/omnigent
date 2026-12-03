@@ -48,6 +48,7 @@ from omnigent.models.model_reference import (
     ProviderGroups,
     alias_pairs,
     canonical_model,
+    provider_groups,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.session_choice import (
@@ -2478,6 +2479,57 @@ def _read_choice_snapshot(session: Session, user_id: str) -> SessionChoiceSnapsh
     return SessionChoiceSnapshot(document, generation, active)
 
 
+def _provider_groups_from_aliases(raw_aliases: object) -> ProviderGroups:
+    if raw_aliases is None:
+        return {}
+    try:
+        return provider_groups(alias_pairs(raw_aliases))
+    except ValueError:
+        return {}
+
+
+def _prune_stale_model_failures(
+    doc: dict[str, Any],
+    *,
+    old_agents: Mapping[str, Any] | None = None,
+) -> None:
+    """Drop stale ``model:<key>`` failure marks whose rule was deleted or retargeted."""
+    raw_failures = doc.get("failures")
+    if not isinstance(raw_failures, dict):
+        return
+    new_agents = doc.get("agents") if isinstance(doc.get("agents"), Mapping) else {}
+    for harness in list(raw_failures):
+        entry_map = raw_failures.get(harness)
+        if not isinstance(entry_map, dict):
+            continue
+        new_agent = new_agents.get(harness)
+        new_model = new_agent.get("model") if isinstance(new_agent, Mapping) else None
+        new_map = new_model.get("map") if isinstance(new_model, Mapping) else None
+        active_map = new_map if isinstance(new_map, Mapping) else {}
+
+        prior_map: Mapping[str, Any] | None = None
+        if old_agents is not None:
+            old_agent = old_agents.get(harness)
+            old_model = old_agent.get("model") if isinstance(old_agent, Mapping) else None
+            raw_old_map = old_model.get("map") if isinstance(old_model, Mapping) else None
+            prior_map = raw_old_map if isinstance(raw_old_map, Mapping) else {}
+
+        for entry_id in list(entry_map):
+            if not isinstance(entry_id, str) or not entry_id.startswith("model:"):
+                continue
+            model_key = entry_id[len("model:") :]
+            if model_key not in active_map or (
+                prior_map is not None
+                and model_key in prior_map
+                and active_map.get(model_key) != prior_map.get(model_key)
+            ):
+                entry_map.pop(entry_id, None)
+        if not entry_map:
+            raw_failures.pop(harness, None)
+    if not raw_failures:
+        doc.pop("failures", None)
+
+
 class SqlAlchemyUserPreferencesStore:
     """SQLAlchemy repository for current-user preferences.
 
@@ -2730,12 +2782,16 @@ class SqlAlchemyUserPreferencesStore:
         if "agent_controls" in validated["settings"]:
             from omnigent.agent_controls import validate_agent_controls
 
+            groups = _provider_groups_from_aliases(validated["settings"].get(ALIASES_NAMESPACE))
             try:
-                validated["settings"]["agent_controls"] = validate_agent_controls(
-                    validated["settings"]["agent_controls"]
+                controls_value = validate_agent_controls(
+                    validated["settings"]["agent_controls"],
+                    provider_groups=groups,
                 )
             except ValueError as exc:
                 raise UserPreferencesValidationError(str(exc)) from exc
+            _prune_stale_model_failures(controls_value)
+            validated["settings"]["agent_controls"] = controls_value
 
         def write(session: Session) -> PreferencesEnvelope:
             _require_user_row(session, user_id, create_if_missing)
@@ -2826,6 +2882,18 @@ class SqlAlchemyUserPreferencesStore:
                 else frozenset()
             )
             settings, _initialized = _read_settings(session, user_id, skip_namespaces=skip)
+            validated_value = value
+            if namespace == "agent_controls" and validated_value is not None:
+                from omnigent.agent_controls import validate_agent_controls
+
+                groups = _provider_groups_from_aliases(settings.get(ALIASES_NAMESPACE))
+                try:
+                    validated_value = validate_agent_controls(
+                        validated_value,
+                        provider_groups=groups,
+                    )
+                except ValueError as exc:
+                    raise UserPreferencesValidationError(str(exc)) from exc
             existing = settings.get(namespace)
             if namespace == KEEP_WARM_NAMESPACE:
                 validate_keep_warm_patch(value, existing=existing)
@@ -2859,7 +2927,7 @@ class SqlAlchemyUserPreferencesStore:
                     else:
                         settings[namespace] = {**existing, **deepcopy(value)}
                 else:
-                    merged_value = deepcopy(value)
+                    merged_value = deepcopy(validated_value)
                     if (
                         namespace == "agent_controls"
                         and isinstance(existing, dict)
@@ -2886,21 +2954,53 @@ class SqlAlchemyUserPreferencesStore:
                         for f_harness, f_map in existing["failures"].items():
                             if not isinstance(f_map, dict):
                                 continue
+                            old_agent = existing_agents.get(f_harness, {})
+                            new_agent = new_agents.get(f_harness, {})
                             old_entries = (
-                                existing_agents.get(f_harness, {})
-                                .get("permission", {})
-                                .get("entries", {})
+                                old_agent.get("permission", {}).get("entries", {})
+                                if isinstance(old_agent, dict)
+                                and isinstance(old_agent.get("permission"), dict)
+                                else {}
                             )
                             new_entries = (
-                                new_agents.get(f_harness, {})
-                                .get("permission", {})
-                                .get("entries", {})
+                                new_agent.get("permission", {}).get("entries", {})
+                                if isinstance(new_agent, dict)
+                                and isinstance(new_agent.get("permission"), dict)
+                                else {}
+                            )
+                            old_model_map = (
+                                old_agent.get("model", {}).get("map", {})
+                                if isinstance(old_agent, dict)
+                                and isinstance(old_agent.get("model"), dict)
+                                else {}
+                            )
+                            new_model_map = (
+                                new_agent.get("model", {}).get("map", {})
+                                if isinstance(new_agent, dict)
+                                and isinstance(new_agent.get("model"), dict)
+                                else {}
                             )
                             for f_entry, f_info in f_map.items():
+                                if f_entry in explicit_failures.get(f_harness, {}):
+                                    continue
+                                if isinstance(f_entry, str) and f_entry.startswith("model:"):
+                                    model_key = f_entry[len("model:") :]
+                                    if (
+                                        isinstance(old_model_map, dict)
+                                        and isinstance(new_model_map, dict)
+                                        and model_key in old_model_map
+                                        and new_model_map.get(model_key)
+                                        == old_model_map.get(model_key)
+                                    ):
+                                        preserved_failures.setdefault(f_harness, {})[f_entry] = (
+                                            f_info
+                                        )
+                                    continue
                                 if (
-                                    f_entry in old_entries
+                                    isinstance(old_entries, dict)
+                                    and isinstance(new_entries, dict)
+                                    and f_entry in old_entries
                                     and new_entries.get(f_entry) == old_entries.get(f_entry)
-                                    and f_entry not in explicit_failures.get(f_harness, {})
                                 ):
                                     preserved_failures.setdefault(f_harness, {})[f_entry] = f_info
                         if preserved_failures:
@@ -2908,6 +3008,16 @@ class SqlAlchemyUserPreferencesStore:
                             for f_harness, f_map in preserved_failures.items():
                                 combined_failures.setdefault(f_harness, {}).update(f_map)
                             merged_value["failures"] = combined_failures
+                    if namespace == "agent_controls" and isinstance(merged_value, dict):
+                        _prune_stale_model_failures(
+                            merged_value,
+                            old_agents=(
+                                existing.get("agents")
+                                if isinstance(existing, dict)
+                                and isinstance(existing.get("agents"), dict)
+                                else None
+                            ),
+                        )
                     settings[namespace] = merged_value
                     if (
                         namespace == SESSION_COLLAB_NAMESPACE

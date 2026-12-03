@@ -1077,3 +1077,273 @@ async def test_same_harness_fork_validates_model_against_saved_policy(
         assert fork is not None and original is not None
         assert fork.model_override == expected
         assert fork.inference_snapshot == original.inference_snapshot
+
+
+async def test_configured_fork_keeps_base_behavior_when_map_is_set(env: _Env, db_uri):
+    from omnigent.models.model_reference import ALIASES_NAMESPACE
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace("local", ALIASES_NAMESPACE, {"pairs": [["legacy", "gateway"]]})
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"gateway/main": "gateway/fast"}}}},
+        },
+    )
+    created = await _json_create(env, model_override="gateway/fast")
+    assert created.status_code == 201, created.text
+    source_id = created.json()["id"]
+
+    # Fork keeps base behavior: model.map does not remap default or explicit selections.
+    fork_default = await env.client.post(
+        f"/v1/sessions/{source_id}/fork", json={"model_override": "default"}
+    )
+    assert fork_default.status_code == 201, fork_default.text
+    forked_default = env.store.get_conversation(fork_default.json()["id"])
+    assert forked_default is not None and forked_default.model_override == "gateway/main"
+    assert notes_from_labels(forked_default.labels) == []
+
+    fork_explicit = await env.client.post(
+        f"/v1/sessions/{source_id}/fork", json={"model_override": "gateway/main"}
+    )
+    assert fork_explicit.status_code == 201, fork_explicit.text
+    forked_explicit = env.store.get_conversation(fork_explicit.json()["id"])
+    assert forked_explicit is not None and forked_explicit.model_override == "gateway/main"
+    assert notes_from_labels(forked_explicit.labels) == []
+
+    fork_alias = await env.client.post(
+        f"/v1/sessions/{source_id}/fork", json={"model_override": "legacy/main"}
+    )
+    assert fork_alias.status_code == 400, fork_alias.text
+    assert "not available in this session's configured model list" in fork_alias.text
+
+
+async def test_managed_create_resolves_against_managed_catalog_and_refuses_missing_target(
+    env: _Env, db_uri
+):
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    # Missing target in managed catalog: refuse create with an error naming A -> B,
+    # never silently substituting the unmapped or default model.
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"gateway/main": "gateway/retired"}}}},
+        },
+    )
+    refused_explicit = await _json_create(env, model_override="gateway/main")
+    assert refused_explicit.status_code == 400, refused_explicit.text
+    assert "gateway/main → gateway/retired" in refused_explicit.text
+
+    refused_default = await _json_create(env)
+    assert refused_default.status_code == 400, refused_default.text
+    assert "gateway/main → gateway/retired" in refused_default.text
+
+    # Catalog offers mapped target gateway/fast -> resolve default gateway/main -> gateway/fast.
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"gateway/main": "gateway/fast"}}}},
+        },
+    )
+    mapped_resp = await _json_create(env)
+    assert mapped_resp.status_code == 201, mapped_resp.text
+    mapped_body = mapped_resp.json()
+    assert mapped_body["model_override"] == "gateway/fast"
+    assert mapped_body["requested"] == "gateway/main"
+    saved_mapped = env.store.get_conversation(mapped_body["id"])
+    assert saved_mapped is not None and saved_mapped.model_override == "gateway/fast"
+    assert any(
+        note["outcome"] == "mapped"
+        and note["saved"] == "gateway/main"
+        and note["model"] == "gateway/fast"
+        for note in notes_from_labels(saved_mapped.labels)
+    )
+
+
+async def test_managed_bundle_explicit_model_resolves_once_against_catalog(env: _Env, db_uri):
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"acp:custom": {"model": {"map": {"gateway/main": "gateway/fast"}}}},
+        },
+    )
+    bundle = build_agent_bundle(
+        "managed-acp-explicit",
+        include_llm=False,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "acp:custom"},
+            "model": "gateway/main",
+        },
+    )
+    response = await env.client.post(
+        "/v1/sessions",
+        data={
+            "metadata": json.dumps(
+                {
+                    "host_type": "managed",
+                    "sandbox_provider": "agent_sandbox",
+                    "inference_configuration_revision": "revision-1",
+                }
+            )
+        },
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert response.status_code == 201, response.text
+    saved = env.store.get_conversation(response.json()["session_id"])
+    assert saved is not None and saved.model_override == "gateway/fast"
+    assert any(
+        note["saved"] == "gateway/main"
+        and note["model"] == "gateway/fast"
+        and note["outcome"] == "mapped"
+        for note in notes_from_labels(saved.labels)
+    )
+
+
+async def test_managed_patch_keeps_base_behavior_and_empty_map_matches_base(env: _Env, db_uri):
+    from omnigent.models.model_reference import ALIASES_NAMESPACE
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    # Empty map must keep base managed catalog validation (no aliases, no mapping notes).
+    prefs.patch_namespace("local", ALIASES_NAMESPACE, {"pairs": [["legacy", "gateway"]]})
+    created = await _json_create(env)
+    assert created.status_code == 201, created.text
+    created_body = created.json()
+    assert created_body["model_override"] == "gateway/main"
+    assert created_body["requested"] == "gateway/main"
+    saved_empty = env.store.get_conversation(created_body["id"])
+    assert saved_empty is not None and notes_from_labels(saved_empty.labels) == []
+
+    # Now set a model.map rule and verify live PATCH stays at base behavior (does not map).
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"gateway/main": "gateway/fast"}}}},
+        },
+    )
+    alias_patch = await env.client.patch(
+        f"/v1/sessions/{created_body['id']}",
+        json={"model_override": "legacy/main"},
+    )
+    assert alias_patch.status_code == 400, alias_patch.text
+    assert "not available in this session's configured model list" in alias_patch.text
+
+    mapped_src = await _json_create(env, model_override="gateway/main")
+    assert mapped_src.status_code == 201, mapped_src.text
+    session_id = mapped_src.json()["id"]
+    assert mapped_src.json()["model_override"] == "gateway/fast"
+
+    raw_patch = await env.client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "gateway/main"},
+    )
+    assert raw_patch.status_code == 200, raw_patch.text
+    assert raw_patch.json()["model_override"] == "gateway/main"
+
+    clear_patch = await env.client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"model_override": "default"},
+    )
+    assert clear_patch.status_code == 200, clear_patch.text
+    assert clear_patch.json()["model_override"] == "gateway/main"
+    saved = env.store.get_conversation(session_id)
+    assert saved is not None
+    assert not any(note.get("setting") == "patch" for note in notes_from_labels(saved.labels))
+
+
+async def test_managed_named_child_and_unready_catalog_mapped_refusal(env: _Env, db_uri):
+    """M3 & H2: named children skip model.map in managed mode; unready catalogs refuse mapped."""
+    from omnigent.server.model_resolution import notes_from_labels
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {"codex": {"model": {"map": {"gateway/main": "gateway/fast"}}}},
+        },
+    )
+    agent = await create_test_agent(
+        env.client,
+        name="managed-parent-with-subagent",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+        sub_agents=[
+            {
+                "name": "worker",
+                "executor": {"type": "omnigent", "config": {"harness": "codex"}},
+                "prompt": "worker",
+            }
+        ],
+    )
+    parent = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_type": "managed",
+            "sandbox_provider": "agent_sandbox",
+            "inference_configuration_revision": "revision-1",
+            "model_override": "gateway/main",
+        },
+    )
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    assert parent.json()["model_override"] == "gateway/fast"
+
+    named_child = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent_id,
+            "host_type": "managed",
+            "sandbox_provider": "agent_sandbox",
+            "sub_agent_name": "worker",
+            "model_override": "gateway/main",
+        },
+    )
+    assert named_child.status_code == 201, named_child.text
+    child_row = env.store.get_conversation(named_child.json()["id"])
+    assert child_row is not None and child_row.model_override == "gateway/main"
+    assert notes_from_labels(child_row.labels) == []
+
+    # H2: when managed catalog fails/is unready, mapped selection refuses naming A -> B.
+    async def unavailable_catalog(snapshot: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **snapshot["catalog"],
+            "status": "unavailable",
+            "error": "gateway unreachable",
+            "models": [],
+        }
+
+    env.app.state.inference_catalog.catalog = unavailable_catalog  # type: ignore[method-assign]
+    failed = await _json_create(env, model_override="gateway/main")
+    assert failed.status_code == 400, failed.text
+    assert "gateway/main \u2192 gateway/fast" in failed.text, failed.text

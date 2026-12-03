@@ -25,6 +25,7 @@ export interface ModelResolutionNote {
   model: string;
   outcome: string;
   host: string;
+  target?: string;
 }
 
 export function modelResolutionNotes(labels: Record<string, string> = {}): ModelResolutionNote[] {
@@ -50,12 +51,19 @@ export function modelResolutionNotes(labels: Record<string, string> = {}): Model
             typeof note.model === "string" &&
             typeof note.outcome === "string" &&
             typeof note.host === "string" &&
-            typeof note.setting === "string",
+            typeof note.setting === "string" &&
+            (note.target === undefined || typeof note.target === "string"),
         )
       : [];
     const seen = new Set<string>();
     return notes.filter((note) => {
-      const dedupeKey = JSON.stringify([note.host, note.saved, note.model, note.outcome]);
+      const dedupeKey = JSON.stringify([
+        note.host,
+        note.saved,
+        note.model,
+        note.outcome,
+        note.target ?? "",
+      ]);
       if (seen.has(dedupeKey)) return false;
       seen.add(dedupeKey);
       return true;

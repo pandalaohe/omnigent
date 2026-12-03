@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CustomAgent } from "@/lib/customAgentsApi";
 import type { HarnessCapability } from "@/lib/agentLabels";
 import type * as AgentLabels from "@/lib/agentLabels";
+import type * as AgentControlsApi from "@/lib/agentControlsApi";
 import type * as CustomAgentsApi from "@/lib/customAgentsApi";
 import { Link, useLocation } from "@/lib/routing";
 import App from "@/App";
@@ -31,6 +32,9 @@ const mocks = vi.hoisted(() => ({
   registryItems: [] as Record<string, unknown>[],
   legacyProducts: {} as Record<string, Record<string, unknown>>,
   suppressedNames: new Set<string>(),
+  agentControls: null as AgentControlsApi.AgentControlsSnapshot | null,
+  saveAgentControls: vi.fn(),
+  resetAgentControls: vi.fn(),
   agents: [
     {
       id: "agent-claude",
@@ -61,6 +65,14 @@ vi.mock("@/hooks/useHosts", () => ({
 vi.mock("@/lib/callingDefaultsApi", () => ({
   listCallingDefaultCatalogs: () => mocks.listCatalogs(),
   syncCallingDefaults: (options: unknown) => mocks.sync(options),
+}));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof AgentControlsApi>()),
+  useAgentControls: () => ({ data: mocks.agentControls, error: null }),
+  useAgentControlsMutations: () => ({
+    save: (...args: unknown[]) => mocks.saveAgentControls(...args),
+    reset: (...args: unknown[]) => mocks.resetAgentControls(...args),
+  }),
 }));
 vi.mock("@/hooks/useInstructionLayers", () => ({
   useInstructionLayers: () => ({
@@ -206,6 +218,9 @@ beforeEach(() => {
   mocks.legacyProducts = {};
   mocks.suppressedNames = new Set();
   mocks.capabilities = {};
+  mocks.agentControls = null;
+  mocks.saveAgentControls.mockReset().mockResolvedValue(undefined);
+  mocks.resetAgentControls.mockReset().mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -812,4 +827,64 @@ it("folds bare acp, unconfigured SDK harnesses, and unconfigured installed agent
   expect(screen.getByRole("link", { name: "ACP · ag-hds details" })).toBeVisible();
   expect(screen.getByRole("link", { name: "OpenAI Agents SDK details" })).toBeVisible();
   expect(screen.getByRole("link", { name: "Ag-hds details" })).toBeVisible();
+});
+
+it("shows unreadable banner and opens model names sheet from the Model tab", async () => {
+  mocks.agentControls = {
+    version: 1,
+    unreadable: true,
+    warnings: ["corrupt"],
+    document: { version: 1 },
+    tiers: {},
+    agents: {
+      "codex-native": {
+        harness: "codex-native",
+        customized: false,
+        supports_composite: false,
+        composite_relabel_only: false,
+        known_modes: [],
+        entries: [],
+        model_map: {},
+        model_customized: false,
+      },
+    },
+  };
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrap = (node: ReactElement) => (
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>{node}</MemoryRouter>
+    </QueryClientProvider>
+  );
+  const { rerender } = renderComponent(wrap(<CallingDefaultsSection />));
+  await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
+
+  fireEvent.click(screen.getByRole("radio", { name: "Model" }));
+  expect(screen.getByTestId("agent-controls-unreadable-banner")).toHaveTextContent(
+    "Saved controls can't be read. Built-in defaults are active.",
+  );
+  fireEvent.click(screen.getByTestId("agent-controls-reset-unreadable"));
+  await waitFor(() => expect(mocks.resetAgentControls).toHaveBeenCalledTimes(1));
+
+  mocks.agentControls = {
+    ...mocks.agentControls,
+    unreadable: false,
+    warnings: [],
+    document: {
+      version: 1,
+      agents: { "codex-native": { model: { map: { "claude-opus": "gpt-6-astra" } } } },
+    },
+    agents: {
+      "codex-native": {
+        ...mocks.agentControls.agents["codex-native"]!,
+        model_map: { "claude-opus": "gpt-6-astra" },
+        model_customized: true,
+      },
+    },
+  };
+  rerender(wrap(<CallingDefaultsSection />));
+
+  expect(screen.getByTestId("agent-models-customised-codex-native")).toBeVisible();
+  fireEvent.click(screen.getByTestId("edit-agent-models-codex-native"));
+  expect(await screen.findByTestId("agent-model-editor-sheet")).toBeInTheDocument();
+  expect(screen.getByText("Codex · model names")).toBeInTheDocument();
 });

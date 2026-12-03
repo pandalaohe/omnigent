@@ -36,6 +36,7 @@ export interface CallingDefaultsResolution {
   agent_id: string | null;
   harness: string | null;
   model: string | null;
+  default_model?: string | null;
   effort: string | null;
   speed?: string | null;
   permission?: string | null;

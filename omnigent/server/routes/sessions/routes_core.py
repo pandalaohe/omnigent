@@ -286,6 +286,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_session_superseded,
     _publish_speed_tier,
     _publish_terminal_pending,
+    _reject_model_resolution_label_seed,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _remove_session_worktree_best_effort,
@@ -4322,6 +4323,7 @@ def register_core_routes(
             parsed_metadata = parsed_metadata.model_copy(
                 update={"labels": {**parsed_metadata.labels, SPEED_TIER_LABEL_KEY: spec_speed}}
             )
+        _reject_model_resolution_label_seed(parsed_metadata.labels)
         project_resolution = await resolve_project_session_create(
             body=parsed_metadata,
             user_id=user_id,
@@ -4345,7 +4347,9 @@ def register_core_routes(
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
         strip_creation_permission_labels(parsed_metadata.labels)
-        _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        _reject_server_reserved_label_seed(
+            parsed_metadata.labels, at_creation=True, allow_model_resolution=True
+        )
         apply_browser_agent_tools_creation_labels(parsed_metadata.labels, request.headers)
 
         inherited_runner_id: str | None = None
@@ -4569,6 +4573,9 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
+        bundle_host_id = parsed_metadata.host_id or (
+            effective_host_id(conversation_store, parent_conv) if parent_conv is not None else None
+        )
         bundle_calling_permission: str | None = None
         if is_acp_permission_harness(spec.executor.harness_kind):
             from omnigent.server.routes._session_create_validation import resolve_create_calling
@@ -4585,31 +4592,80 @@ def register_core_routes(
                 "agent_id": None,
                 "harness_override": spec.executor.harness_kind,
             }
-            explicit_fields = request_fields_set | {"agent_id", "harness_override"}
+            explicit_fields = set(request_fields_set) | {"agent_id", "harness_override"}
+            spec_model_mapped = False
+            if (
+                spec.executor.model is not None
+                and "model_override" not in explicit_fields
+                and parsed_metadata.host_type != "managed"
+            ):
+                prefs_store = getattr(request.app.state, "user_preferences_store", None)
+                if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
+                    from omnigent.agent_controls import effective_controls
+                    from omnigent.server.model_resolution import read_provider_groups
+
+                    raw_controls_doc, controls_unreadable = await asyncio.to_thread(
+                        prefs_store.read_agent_controls, user_id or RESERVED_USER_LOCAL
+                    )
+                    controls_doc = None if controls_unreadable else raw_controls_doc
+                    groups = await asyncio.to_thread(
+                        read_provider_groups, prefs_store, user_id or RESERVED_USER_LOCAL
+                    )
+                    spec_model_mapped = (
+                        effective_controls(
+                            spec.executor.harness_kind, controls_doc, provider_groups=groups
+                        ).map_model(spec.executor.model)
+                        != spec.executor.model
+                    )
             if spec.executor.model is not None:
+                if spec_model_mapped:
+                    explicit["model_override"] = spec.executor.model
                 explicit_fields.add("model_override")
             if spec.executor.reasoning_effort is not None:
+                if spec_model_mapped and "reasoning_effort" not in explicit_fields:
+                    explicit["reasoning_effort"] = spec.executor.reasoning_effort
                 explicit_fields.add("reasoning_effort")
             resolution = await resolve_create_calling(
                 request=request,
                 user_id=user_id,
                 project=project,
-                host_id=parsed_metadata.host_id or (parent_conv.host_id if parent_conv else None),
+                host_id=bundle_host_id,
                 explicit=explicit,
                 explicit_fields=explicit_fields,
                 path_label="POST /v1/sessions (bundle)",
                 parent_session_id=parsed_metadata.parent_session_id,
                 warnings=calling_warnings,
+                apply_model_map=parsed_metadata.host_type != "managed",
             )
             bundle_calling_permission = resolution.permission
-            updates = {}
-            if "model_override" not in explicit_fields and resolution.model is not None:
+            mapped_notes = [
+                note
+                for note in resolution.notes
+                if note.get("outcome") == "mapped" or "target" in note
+            ]
+            updates: dict[str, Any] = {}
+            if ("model_override" not in explicit_fields and resolution.model is not None) or (
+                mapped_notes
+                and resolution.model is not None
+                and resolution.model != parsed_metadata.model_override
+            ):
                 updates["model_override"] = resolution.model
             if "reasoning_effort" not in explicit_fields and resolution.effort is not None:
                 updates["reasoning_effort"] = resolution.effort
+            if mapped_notes:
+                from omnigent.server.model_resolution import resolution_labels
+
+                updates["labels"] = {
+                    **parsed_metadata.labels,
+                    **resolution_labels(mapped_notes),
+                }
             if updates:
                 parsed_metadata = parsed_metadata.model_copy(update=updates)
 
+        from omnigent.server.model_resolution import notes_from_labels
+        from omnigent.server.routes.sandbox_inference import configured_snapshot
+
+        bundle_labels = dict(parsed_metadata.labels or {})
         inference_snapshot, inference_model = await prepare_create_inference(
             request,
             parsed_metadata,
@@ -4617,7 +4673,114 @@ def register_core_routes(
             user_id,
             conversation_store,
             model_override=parsed_metadata.model_override,
+            labels=bundle_labels,
+            warnings=calling_warnings,
         )
+        if bundle_labels != parsed_metadata.labels:
+            parsed_metadata = parsed_metadata.model_copy(update={"labels": bundle_labels})
+        if (
+            configured_snapshot(inference_snapshot)
+            and inference_model is not None
+            and (
+                is_acp_permission_harness(spec.executor.harness_kind)
+                or any(
+                    note.get("outcome") == "mapped" for note in notes_from_labels(bundle_labels)
+                )
+            )
+        ):
+            parsed_metadata = parsed_metadata.model_copy(
+                update={"model_override": inference_model}
+            )
+        if (
+            not is_acp_permission_harness(spec.executor.harness_kind)
+            and not configured_snapshot(inference_snapshot)
+            and parsed_metadata.host_type != "managed"
+        ):
+            from omnigent.server.custom_agent_bundles import project_members
+
+            bundle_model = (
+                parsed_metadata.model_override
+                or spec.executor.model
+                or (spec.llm.model if spec.llm is not None else None)
+            )
+            prefs_store = getattr(request.app.state, "user_preferences_store", None)
+            catalog_store = getattr(request.app.state, "host_model_catalog_cache_store", None)
+            if bundle_model and len(project_members(spec)) < 2 and prefs_store is not None:
+                from omnigent.agent_controls import effective_controls
+                from omnigent.server.model_resolution import (
+                    ResolutionContext,
+                    read_provider_groups,
+                )
+
+                raw_controls_doc, controls_unreadable = await asyncio.to_thread(
+                    prefs_store.read_agent_controls, user_id or RESERVED_USER_LOCAL
+                )
+                controls_doc = None if controls_unreadable else raw_controls_doc
+                groups = await asyncio.to_thread(
+                    read_provider_groups, prefs_store, user_id or RESERVED_USER_LOCAL
+                )
+                mapped_target = effective_controls(
+                    spec.executor.harness_kind, controls_doc, provider_groups=groups
+                ).map_model(bundle_model)
+                if mapped_target != bundle_model:
+                    records = (
+                        await asyncio.to_thread(catalog_store.list, [bundle_host_id])
+                        if bundle_host_id is not None and catalog_store is not None
+                        else []
+                    )
+                    bundle_ctx = ResolutionContext(
+                        bundle_host_id or "",
+                        {row["harness"]: row for row in records},
+                        groups,
+                        controls=controls_doc,
+                    )
+                    bundle_setting = (
+                        "explicit"
+                        if parsed_metadata.model_override is not None
+                        else "agent_default"
+                    )
+                    bundle_ev = bundle_ctx.resolve(
+                        spec.executor.harness_kind, bundle_model, bundle_setting
+                    )
+                    if bundle_ev.target is not None and bundle_ev.outcome in {
+                        "missing",
+                        "unverified",
+                    }:
+                        location = (
+                            f"host {bundle_host_id!r}"
+                            if bundle_host_id is not None
+                            else "no host catalog"
+                        )
+                        raise OmnigentError(
+                            f"Model {bundle_ev.target!r} (from mapping {bundle_ev.saved} \u2192 "
+                            f"{bundle_ev.target}) could not be verified ({location}, "
+                            f"{spec.executor.harness_kind}).",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    bundle_updates: dict[str, Any] = {}
+                    if (
+                        bundle_ev.model != bundle_model
+                        and (
+                            parsed_metadata.model_override is not None
+                            or bundle_ev.target is not None
+                        )
+                    ) or (
+                        bundle_ev.target is not None
+                        and bundle_ev.outcome == "mapped"
+                        and parsed_metadata.model_override is None
+                    ):
+                        bundle_updates["model_override"] = bundle_ev.model
+                    bundle_note_labels = bundle_ctx.labels()
+                    if bundle_note_labels:
+                        bundle_updates["labels"] = {
+                            **(parsed_metadata.labels or {}),
+                            **bundle_note_labels,
+                        }
+                    if bundle_updates:
+                        parsed_metadata = parsed_metadata.model_copy(update=bundle_updates)
+                        if "model_override" in bundle_updates:
+                            inference_model = bundle_updates["model_override"]
+                    calling_warnings.extend(bundle_ctx.warnings())
         from omnigent.models.model_catalog import spec_harness
         from omnigent.server.routes._session_harness_readiness import (
             require_codex_plan_launch_support,

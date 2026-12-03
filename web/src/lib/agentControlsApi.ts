@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "@/lib/identity";
+import { splitModelId } from "@/lib/modelReference";
 import {
   AGY_NATIVE_PERMISSION_TIERS,
   PI_PERMISSION_TIERS,
@@ -40,6 +41,12 @@ export interface CompositeTierSpec {
   supported_agents: string[];
 }
 
+export interface AgentControlFailure {
+  host: string;
+  date: string;
+  message: string;
+}
+
 export interface AgentControlsAgent {
   harness: string;
   customized: boolean;
@@ -48,6 +55,9 @@ export interface AgentControlsAgent {
   composite_relabel_only: boolean;
   known_modes: { value: string; label: string }[];
   entries: EffectivePermissionEntry[];
+  model_map?: Record<string, string>;
+  model_customized?: boolean;
+  model_failures?: Record<string, AgentControlFailure>;
 }
 
 export interface AgentControlsDocument {
@@ -74,9 +84,12 @@ export interface AgentControlsDocument {
         >;
         hidden?: string[];
       };
+      model?: {
+        map?: Record<string, string>;
+      };
     }
   >;
-  failures?: Record<string, Record<string, { host: string; date: string; message: string }>>;
+  failures?: Record<string, Record<string, AgentControlFailure>>;
 }
 
 export interface AgentControlsSnapshot {
@@ -86,6 +99,7 @@ export interface AgentControlsSnapshot {
   document: AgentControlsDocument;
   tiers: Record<string, CompositeTierSpec>;
   agents: Record<string, AgentControlsAgent>;
+  provider_aliases?: Record<string, string[]>;
 }
 
 export interface EffectivePermissionOption {
@@ -199,6 +213,71 @@ export function useAgentControlsMutations() {
   };
 }
 
+export function mappedModelForHarness(
+  snapshot: AgentControlsSnapshot | null | undefined,
+  harness: string | null | undefined,
+  model: string | null | undefined,
+): string | null {
+  if (!model) return null;
+  if (!harness || !snapshot?.agents) return model;
+  const canonical = canonicalNativeHarness(harness);
+  const map = snapshot.agents[harness]?.model_map ?? snapshot.agents[canonical]?.model_map;
+  const mapped = map?.[model];
+  return typeof mapped === "string" && mapped.trim() ? mapped : model;
+}
+
+function equivalentIdsForModel(
+  model: string,
+  providerAliases?: Readonly<Record<string, readonly string[]>> | null,
+): string[] {
+  if (!providerAliases) return [model];
+  const { provider, model: name } = splitModelId(model);
+  if (!provider || !(provider in providerAliases)) return [model];
+  const others = providerAliases[provider].filter((entry) => entry !== provider).sort();
+  return [model, ...others.map((other) => `${other}/${name}`)];
+}
+
+function findCatalogRow<T extends { id?: string | null; model?: string | null }>(
+  rows: readonly T[],
+  candidate: string,
+  providerAliases?: Readonly<Record<string, readonly string[]>> | null,
+): T | undefined {
+  for (const id of equivalentIdsForModel(candidate, providerAliases)) {
+    const match = rows.find((row) => row.id === id || row.model === id);
+    if (match !== undefined) return match;
+  }
+  return undefined;
+}
+
+export function effectiveCatalogModelFor(
+  rows: readonly { id?: string | null; model?: string | null }[],
+  snapshot: AgentControlsSnapshot | null | undefined,
+  harness: string | null | undefined,
+  model: string | null | undefined,
+): string {
+  if (!model) return "";
+  const target = mappedModelForHarness(snapshot, harness, model) ?? model;
+  const matched = findCatalogRow(rows, target, snapshot?.provider_aliases);
+  if (matched !== undefined) {
+    return matched.id ?? matched.model ?? target;
+  }
+  return target;
+}
+
+export function isCatalogModelAvailable(
+  rows: readonly { id?: string | null; model?: string | null }[],
+  snapshot: AgentControlsSnapshot | null | undefined,
+  harness: string | null | undefined,
+  model: string | null | undefined,
+): boolean {
+  if (!model) return false;
+  const target = mappedModelForHarness(snapshot, harness, model) ?? model;
+  if (target === model) {
+    return rows.some((row) => row.id === model);
+  }
+  return findCatalogRow(rows, target, snapshot?.provider_aliases) !== undefined;
+}
+
 export function effectivePermissionOptions(
   harness: string | null | undefined,
   snapshot: AgentControlsSnapshot | null | undefined,
@@ -296,6 +375,23 @@ export function agentAllowTerminals(
   return docEntry?.allow_terminals !== false;
 }
 
+const MODEL_OVERRIDE_MAX_LEN = 256;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_MODEL_RE = /[\s\x00-\x1f\x7f;|&$`"'<>()\\!*?~#]/;
+
+export function validateModelIdValue(raw: string): { ok: true; value: string } | { ok: false } {
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MODEL_OVERRIDE_MAX_LEN ||
+    trimmed.startsWith("-") ||
+    UNSAFE_MODEL_RE.test(trimmed)
+  ) {
+    return { ok: false };
+  }
+  return { ok: true, value: trimmed };
+}
+
 export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentControlsDocument {
   const next: AgentControlsDocument = { version: 1 };
   if (doc.tiers && Object.keys(doc.tiers).length > 0) {
@@ -320,6 +416,20 @@ export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentCon
           };
         }
       }
+      const rawMap = cfg.model?.map;
+      if (rawMap) {
+        const cleanMap: Record<string, string> = {};
+        for (const [rawReq, rawTarget] of Object.entries(rawMap)) {
+          const req = validateModelIdValue(rawReq);
+          const target = validateModelIdValue(rawTarget);
+          if (req.ok && target.ok && req.value !== target.value) {
+            cleanMap[req.value] = target.value;
+          }
+        }
+        if (Object.keys(cleanMap).length > 0) {
+          cleanedAgent.model = { map: cleanMap };
+        }
+      }
       if (Object.keys(cleanedAgent).length > 0) {
         cleanedAgents[harness] = cleanedAgent;
       }
@@ -329,7 +439,21 @@ export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentCon
     }
   }
   if (doc.failures && Object.keys(doc.failures).length > 0) {
-    next.failures = { ...doc.failures };
+    const cleanedFailures: NonNullable<AgentControlsDocument["failures"]> = {};
+    for (const [harness, entryMap] of Object.entries(doc.failures)) {
+      const modelMap = next.agents?.[harness]?.model?.map ?? {};
+      const keptEntries = Object.fromEntries(
+        Object.entries(entryMap).filter(([entryId]) =>
+          entryId.startsWith("model:") ? entryId.slice("model:".length) in modelMap : true,
+        ),
+      );
+      if (Object.keys(keptEntries).length > 0) {
+        cleanedFailures[harness] = keptEntries;
+      }
+    }
+    if (Object.keys(cleanedFailures).length > 0) {
+      next.failures = cleanedFailures;
+    }
   }
   return next;
 }
