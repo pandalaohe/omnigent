@@ -852,6 +852,9 @@ _INPUT_LIFECYCLE_EVENT_TYPES = frozenset(
 # budget waiting. When it finally runs as its own turn it gets this fresh
 # consumption budget; retry/wake frames keep their own deadlines.
 _BUFFERED_INPUT_ADMISSION_TIMEOUT_S = 300.0
+_APPROVAL_NOTICE_CLAIM_TIMEOUT_S = 5.0
+_APPROVAL_NOTICE_CLAIM_RETRY_SLEEP_S = 0.5
+_APPROVAL_NOTICE_CLAIM_MAX_ATTEMPTS = 3
 
 
 def _input_identity(source: Mapping[str, object]) -> dict[str, str | int]:
@@ -3247,6 +3250,48 @@ def create_runner_app(
             except (httpx.HTTPError, ValueError, RuntimeError, ConnectionError):
                 pass
             await asyncio.sleep(min(1, max(0, deadline - time.time())))
+        return False
+
+    async def _claim_queued_approval_notice(session_id: str, body: _JsonObject) -> bool:
+        pending_id = body.get("pending_id")
+        if not isinstance(pending_id, str) or not pending_id:
+            return True
+        attempt_id = body.get("delivery_attempt_id")
+        claim_id = body.get("_approval_notice_claim_id")
+        if not isinstance(claim_id, str) or not claim_id:
+            claim_id = uuid.uuid4().hex
+            body["_approval_notice_claim_id"] = claim_id
+        params: dict[str, str] = {"claim_id": claim_id}
+        if isinstance(attempt_id, str) and attempt_id:
+            params["attempt_id"] = attempt_id
+        deadline = time.monotonic() + _APPROVAL_NOTICE_CLAIM_TIMEOUT_S
+        for attempt in range(_APPROVAL_NOTICE_CLAIM_MAX_ATTEMPTS):
+            if _shutting_down.is_set() or session_id in _interrupted_sessions:
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                response = await server_client.post(
+                    f"/v1/sessions/{session_id}/pending-inputs/{pending_id}/claim",
+                    params=params,
+                    timeout=min(5.0, max(0.001, remaining)),
+                )
+                if response.is_success:
+                    decision = response.json()
+                    return isinstance(decision, dict) and decision.get("claimed") is True
+                if response.status_code < 500:
+                    return False
+            except (httpx.HTTPError, ValueError, RuntimeError, ConnectionError):
+                pass
+            if attempt + 1 >= _APPROVAL_NOTICE_CLAIM_MAX_ATTEMPTS:
+                return False
+            sleep_s = min(
+                _APPROVAL_NOTICE_CLAIM_RETRY_SLEEP_S,
+                max(0.0, deadline - time.monotonic()),
+            )
+            if sleep_s > 0:
+                await asyncio.sleep(sleep_s)
         return False
 
     async def _relay_input_execution_claim_impl(
@@ -6973,7 +7018,7 @@ def create_runner_app(
         return None
 
     def _trailing_nonreplayable_item(items: list[_JsonObject], harness_name: str | None) -> bool:
-        """Persisted peer inputs and workflow controls cannot start a recovery turn."""
+        """Persisted peer inputs, notices, and workflow controls never start recovery."""
         for item in reversed(items):
             if item.get("type") not in _HISTORY_INPUT_ITEM_TYPES:
                 continue
@@ -6983,9 +7028,17 @@ def create_runner_app(
                 and (
                     bool(item.get("workflow_run_id"))
                     or (
-                        harness_name in {"claude-sdk", "codex", "pi"}
-                        and isinstance(item.get("peer_message_id"), str)
-                        and bool(item["peer_message_id"])
+                        (
+                            harness_name in {"claude-sdk", "codex", "pi"}
+                            or is_acp_harness(harness_name)
+                        )
+                        and (
+                            bool(item.get("runtime_notice"))
+                            or (
+                                isinstance(item.get("peer_message_id"), str)
+                                and bool(item["peer_message_id"])
+                            )
+                        )
                     )
                 )
             )
@@ -8470,6 +8523,7 @@ def create_runner_app(
         if history_entries is not None and (
             source.get("input_admission_required") is True
             or source.get("workflow_run_id") is not None
+            or source.get("_approval_notice") is True
             or _session_harness_name(conv_id) == "antigravity-native"
         ):
             _admission_history_entries[conv_id] = history_entries
@@ -9903,6 +9957,7 @@ def create_runner_app(
                 _is_native_harness(session_id)
                 or any(_is_sdk_compact_body(b) for b in buf)
                 or any(b.get("input_admission_required") is True for b in buf)
+                or any(b.get("_approval_notice") is True for b in buf)
                 or any(b.get("workflow_run_id") is not None for b in buf)
                 or buf[0].get("delivery_mode") == "queue"
                 or (_drain_is_acp and buf[0].get("runtime_notice") is True)
@@ -11487,6 +11542,29 @@ def create_runner_app(
                             _on_proxy_stream_end(conv, cancelled=True, admission_refused=True)
                         else:
                             _on_proxy_stream_end(conv, error={"message": start_error})
+                        return
+                    if (
+                        msg_body.get("_approval_notice") is True
+                        and not _is_native_harness(conv)
+                        and not await _claim_queued_approval_notice(conv, msg_body)
+                    ):
+                        failure = _input_only_failure(
+                            msg_body,
+                            {
+                                "code": "native_input_claim_refused",
+                                "message": "Queued approval notice could not be claimed.",
+                                "undelivered": True,
+                            },
+                            source="runner",
+                        )
+                        _undelivered_input_reports.setdefault(conv, []).append(failure)
+                        _wake_input_report_delivery()
+                        _on_proxy_stream_end(
+                            conv,
+                            cancelled=True,
+                            admission_refused=True,
+                            input_identity=_input_identity(msg_body),
+                        )
                         return
                     _turn_stamp[conv] = _record_input_stamp(conv, msg_body)
                     if _own_task is not None:

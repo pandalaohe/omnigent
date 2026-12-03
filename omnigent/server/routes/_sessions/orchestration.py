@@ -6518,6 +6518,10 @@ async def _persist_external_conversation_item_unlocked(
                 source_less_successors if persisted.id == drained.stable_id else frozenset()
             ),
         )
+        if delivery_confirmed and drained.runtime_notice and drained.stable_id is not None:
+            from omnigent.server.child_approvals import confirm_offer_notice
+
+            confirm_offer_notice(session_id, drained.stable_id)
     _restore_drained_inputs(session_id, held_older, None)
     internal_input = (
         isinstance(persisted.data, MessageData)
@@ -6930,6 +6934,14 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
     stable_id = identity.get("input_stable_id")
     pending_id = identity.get("pending_id")
     delivery_attempt_id = identity.get("delivery_attempt_id")
+    if (
+        event_type == "response.completed"
+        and event.get("input_execution_skipped") is not True
+        and isinstance(stable_id, str)
+    ):
+        from omnigent.server.child_approvals import confirm_offer_notice
+
+        confirm_offer_notice(session_id, stable_id, sdk=True)
     if stage is None:
         return
     raw_response = event.get("response")
@@ -6981,6 +6993,44 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
                 **({"stable_id": queued.stable_id} if queued.stable_id is not None else {}),
             },
         )
+
+
+async def _persist_confirmed_sdk_approval_notice(
+    conversation_store: ConversationStore | None,
+    session_id: str,
+    event: Mapping[str, Any],
+) -> None:
+    """Persist an SDK approval offer only after its turn completes execution."""
+    if conversation_store is None:
+        return
+    if event.get("type") != "response.completed" or event.get("input_execution_skipped") is True:
+        return
+    stable_id = input_attributes(event).get("input_stable_id")
+    if not isinstance(stable_id, str) or not stable_id:
+        return
+    from omnigent.server.child_approvals import take_sdk_offer_notice_text
+
+    text = take_sdk_offer_notice_text(session_id, stable_id)
+    if text is None:
+        return
+    raw_resp = event.get("response")
+    resp_id = raw_resp.get("id") if isinstance(raw_resp, dict) else None
+    response_id = resp_id if isinstance(resp_id, str) and resp_id else f"turn_{stable_id}"
+    item = NewConversationItem(
+        type="message",
+        response_id=response_id,
+        stable_id=stable_id,
+        data=parse_item_data(
+            "message",
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+                "runtime_notice": True,
+            },
+        ),
+    )
+    await asyncio.to_thread(conversation_store.append, session_id, [item])
 
 
 async def _settle_undelivered_native_input(
@@ -7256,9 +7306,13 @@ async def _settle_lost_runner_input(
                 return persisted is not None and persisted.type == "error"
             if remaining is None or (expired and remaining > 0):
                 return False
-            if claimed and not expired and claim_outcome is None:
+            sdk_notice_lost = (
+                code == "native_input_runner_lost"
+                and pending_inputs.is_sdk_runtime_notice(session_id, pending_id)
+            )
+            if claimed and not expired and claim_outcome is None and not sdk_notice_lost:
                 return False
-            uncertain = claimed if claim_outcome is None else claim_outcome
+            uncertain = (claimed and not expired) if claim_outcome is None else claim_outcome
             if not isinstance(attempt_id, str):
                 return False
             error_code = "native_input_delivery_uncertain" if uncertain else code
@@ -11655,6 +11709,7 @@ async def _forward_event_to_runner(
     before_forward: Callable[[], Awaitable[None]] | None = None,
     delivery_outcome_out: list[str] | None = None,
     allow_terminals: bool | None = None,
+    notice_input_delivery: Mapping[str, object] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11699,6 +11754,7 @@ async def _forward_event_to_runner(
     item = _build_new_item(body, turn_id, created_by=created_by, adopt_stable_id=True)
     item = item.model_copy(update={"replaces_pending_id": startup_input_id})
     sdk_peer = body.data.get("peer_delivery") is not None
+    approval_notice = body.data.get("_approval_notice") is True
     retry_guard = active_retry_dispatch()
     final_input = active_final_dispatch()
     annotation_lookup = getattr(conversation_store, "annotation_receipt_for_item", None)
@@ -11742,9 +11798,9 @@ async def _forward_event_to_runner(
             ):
                 raise HTTPException(409, "Startup input owner changed")
             persisted_items = [canonical]
-        elif sdk_peer or retry_guard is not None or final_input is not None:
-            # The peer store owns undelivered input. Only an SDK accepted receipt
-            # may put it in conversation history, where recovery could replay it.
+        elif sdk_peer or approval_notice or retry_guard is not None or final_input is not None:
+            # Undelivered peer/approval-notice inputs stay out of conversation history so
+            # SDK recovery never replays queued or retired notices.
             persisted_items = [
                 ConversationItem(
                     id=retry_guard.input_id
@@ -11752,7 +11808,11 @@ async def _forward_event_to_runner(
                     else (
                         final_input.input_id
                         if final_input
-                        else body.data["peer_delivery"]["attempt_id"]
+                        else (
+                            str(body.data.get("stable_id") or item.stable_id or turn_id)
+                            if approval_notice
+                            else body.data["peer_delivery"]["attempt_id"]
+                        )
                     ),
                     type=item.type,
                     response_id=turn_id,
@@ -11791,7 +11851,7 @@ async def _forward_event_to_runner(
     persisted_items = (
         await persist_input() if body.workflow_run_id is None and not strict_steer else None
     )
-    if not sdk_peer and persisted_items is not None:
+    if not sdk_peer and not approval_notice and persisted_items is not None:
         await _seed_missing_title_from_user_message(conv, item, conversation_store)
     # Don't publish status="running" or input.consumed here —
     # wait until after the forward to the runner succeeds.
@@ -11902,9 +11962,14 @@ async def _forward_event_to_runner(
     runner_body.pop("_input_admission_required", None)
     runner_body.pop("_runtime_notice", None)
     runner_body.pop("runtime_notice", None)
+    runner_body.pop("_approval_notice", None)
     runner_body.pop("_queue_own_turn", None)
     if body.data.get("_runtime_notice") is True and not body.data.get("peer_message_id"):
         runner_body["runtime_notice"] = True
+    if approval_notice:
+        runner_body["_approval_notice"] = True
+        if notice_input_delivery:
+            runner_body.update(input_attributes(notice_input_delivery))
     requires_pi_input = await _resolve_harness_async(conv) == "pi"
 
     async def apply_input_identity(input_id: str) -> None:
@@ -12298,11 +12363,11 @@ async def _forward_event_to_runner(
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
         persisted_items = await persist_input()
-        if not sdk_peer:
+        if not sdk_peer and not approval_notice:
             await _seed_missing_title_from_user_message(conv, item, conversation_store)
         await apply_input_identity(persisted_items[0].id)
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
-    if not sdk_peer and persisted_items is not None:
+    if not sdk_peer and not approval_notice and persisted_items is not None:
         runner_body["persisted_item_id"] = persisted_items[0].id
 
     # The runner's sessions-native POST returns 202 immediately
@@ -12450,6 +12515,7 @@ async def _forward_event_to_runner(
             )
         if (
             not sdk_peer
+            and not approval_notice
             and retry_guard is None
             and final_input is None
             and startup_attempt is None
@@ -12550,8 +12616,14 @@ async def _forward_event_to_runner(
                     attempted_override=_overridden,
                 )
     except (httpx.HTTPError, ConnectionError) as exc:
+        if approval_notice and not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            raise _NativeForwardReplyLost(
+                status_code=502,
+                detail="The runner's approval notice reply was lost.",
+            ) from exc
         if (
             sdk_peer
+            or approval_notice
             or startup_attempt is not None
             or (startup_context is not None and startup_context.recovery_id is not None)
         ):
@@ -13529,7 +13601,7 @@ async def _dispatch_session_event_to_runner_impl(
             forwarded = True
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
-                if claude_native and supports_claim:
+                if (claude_native and supports_claim) or body.data.get("_runtime_notice") is True:
                     pending_inputs.enable_runner_lease(session_id, pending_id)
                     # The runner answers before it claims or pastes, and a failure
                     # or mirror may remove the entry before the caller reads it.
@@ -13547,6 +13619,12 @@ async def _dispatch_session_event_to_runner_impl(
             claimed = pending_id is not None and pending_inputs.runner_input_is_claimed(
                 session_id, pending_id
             )
+            buffered_notice = (
+                isinstance(exc, _NativeForwardReplyLost)
+                and body.data.get("_runtime_notice") is True
+            )
+            if buffered_notice and pending_id is not None:
+                pending_inputs.enable_runner_lease(session_id, pending_id)
             lost_confirmation = isinstance(exc, _NativeForwardReplyLost) and (
                 body.data.get("confirm_delivery") is True and claude_native
             )
@@ -13554,6 +13632,7 @@ async def _dispatch_session_event_to_runner_impl(
             forwarded = (
                 forwarded
                 or claimed
+                or buffered_notice
                 or lost_confirmation
                 or isinstance(exc, (_NativeDeliveryUncertain, _NativePeerBuffered))
             )
@@ -13569,7 +13648,7 @@ async def _dispatch_session_event_to_runner_impl(
                 raise _NativeDeliveryUncertain("The runner's delivery reply was lost.") from exc
             if claimed and claude_native and isinstance(exc, _NativeForwardReplyLost):
                 native_receipt_pending = bool(body.data.get("peer_message_id"))
-            if not (claimed and isinstance(exc, _NativeForwardReplyLost)):
+            if not ((claimed or buffered_notice) and isinstance(exc, _NativeForwardReplyLost)):
                 raise
         finally:
             if pending_id is not None:
@@ -13649,6 +13728,38 @@ async def _dispatch_session_event_to_runner_impl(
             )
 
             resolved_allow_terminals = await resolve_server_session_allow_terminals(conv)
+        notice_pending_id: str | None = None
+        notice_input_delivery: dict[str, object] = {}
+        sdk_notice_forwarded = False
+        if body.type == "message" and body.data.get("_approval_notice") is True:
+            raw_stable_id = body.data.get("stable_id")
+            if isinstance(raw_stable_id, str) and re.fullmatch(r"[0-9a-f]{32}", raw_stable_id):
+                from omnigent.server.child_approvals import mark_sdk_offer_notice
+
+                notice_content = body.data.get("content")
+                notice_pending_id = pending_inputs.record(
+                    session_id,
+                    notice_content if isinstance(notice_content, list) else [],
+                    created_by=created_by,
+                    stable_id=raw_stable_id,
+                    native_harness=None,
+                    runtime_notice=True,
+                    notice_item=True,
+                    background_titles_enabled=background_titles_enabled,
+                    admission_id=usage_admission["admission_id"] if usage_admission else None,
+                )
+                pending_inputs.enable_runner_lease(session_id, notice_pending_id)
+                pending_inputs.mark_delivery_stage(
+                    session_id, notice_pending_id, "forward_requested"
+                )
+                notice_input_delivery = pending_inputs.delivery_attributes_for(
+                    session_id, notice_pending_id
+                )
+                mark_sdk_offer_notice(
+                    session_id,
+                    raw_stable_id,
+                    text=_extract_user_text_for_routing(body),
+                )
         try:
             item_id = await _forward_event_to_runner(
                 session_id,
@@ -13672,11 +13783,42 @@ async def _dispatch_session_event_to_runner_impl(
                 before_forward=before_forward,
                 delivery_outcome_out=sdk_delivery_outcomes,
                 allow_terminals=resolved_allow_terminals,
+                notice_input_delivery=notice_input_delivery or None,
+            )
+            sdk_notice_forwarded = True
+            if notice_pending_id is not None:
+                pending_inputs.mark_delivery_stage(
+                    session_id, notice_pending_id, "forward_accepted"
+                )
+        except _NativeForwardReplyLost:
+            if notice_pending_id is None:
+                raise
+            sdk_notice_forwarded = True
+            pending_inputs.mark_delivery_stage(session_id, notice_pending_id, "forward_accepted")
+            return _SessionEventDispatchResult(
+                item_id=None,
+                pending_id=notice_pending_id,
+                delivery_outcome="queued",
             )
         except _RunnerSubtreeCancelled as exc:
             return _SessionEventDispatchResult(
                 item_id=exc.item_id, pending_id=None, forwarded=False
             )
+        finally:
+            if notice_pending_id is not None:
+                if not sdk_notice_forwarded:
+                    pending_inputs.resolve(session_id, notice_pending_id)
+                elif (
+                    pending_inputs.runner_lease_remaining(session_id, notice_pending_id)
+                    is not None
+                ):
+                    watcher = asyncio.create_task(
+                        _watch_runner_input_lease(
+                            conversation_store, session_id, notice_pending_id
+                        )
+                    )
+                    _runner_input_lease_tasks.add(watcher)
+                    watcher.add_done_callback(_runner_input_lease_tasks.discard)
     return _SessionEventDispatchResult(
         item_id=item_id,
         pending_id=None,
@@ -15088,6 +15230,10 @@ async def _relay_runner_stream_once(
                     # continue precedes accumulation), so a post-Stop flush
                     # carries pre-stop narration only.
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                        if evt_type == "response.completed":
+                            await _persist_confirmed_sdk_approval_notice(
+                                conversation_store, session_id, event
+                            )
                         _resp_obj = event.get("response")
                         _resp_model = (
                             _resp_obj.get("model") if isinstance(_resp_obj, dict) else None
@@ -16391,6 +16537,7 @@ async def _post_system_message(
     image_ids: list[str] | None = None,
     card_answer_wake: _CardAnswerWake | None = None,
     wake_generation: int | None = None,
+    approval_notice_id: str | None = None,
 ) -> bool:
     """
     Deliver a synthetic ``[System: …]`` user message to a session's runner.
@@ -16532,6 +16679,10 @@ async def _post_system_message(
         body.data["confirm_delivery"] = True
     elif card_answer_wake is None:
         body.data["_runtime_notice"] = True
+    if approval_notice_id is not None:
+        body.data["stable_id"] = approval_notice_id
+        body.data["_runtime_notice"] = True
+        body.data["_approval_notice"] = True
     agent = (
         await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent_store is not None and conv.agent_id

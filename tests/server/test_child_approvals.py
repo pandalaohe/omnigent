@@ -19,7 +19,7 @@ from omnigent.pi_extension_ui import (
 )
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runner.tool_dispatch import execute_tool
-from omnigent.runtime import pending_elicitations
+from omnigent.runtime import pending_elicitations, pending_inputs
 from omnigent.server import child_approvals as approvals
 from omnigent.server.routes._antigravity_elicitation import (
     to_elicitation_params as agy_params,
@@ -31,7 +31,7 @@ from omnigent.server.routes._antigravity_elicitation import (
 from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
 from omnigent.server.routes._sessions import helpers, orchestration
 from omnigent.server.routes.sessions import routes_hooks as hooks
-from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult, SessionEventInput
 from omnigent.spec import AgentSpec
 from omnigent.stores.conversation_store import SUCCEEDED_BY_LABEL_KEY, SUCCEEDS_LABEL_KEY
 from tests._helpers.polling import poll_until_async
@@ -940,7 +940,10 @@ async def _offer_tasks():
     await asyncio.gather(*tasks, return_exceptions=True)
     approvals._deadlines.clear()
     approvals._deliveries.clear()
+    approvals._notices.clear()
+    approvals._sdk_offer_texts.clear()
     helpers._terminal_resolution_tasks.clear()
+    pending_inputs.reset_for_tests()
 
 
 class _StubWebSocket:
@@ -972,7 +975,19 @@ async def tree(app, client, monkeypatch):
     service.store.set_runner_id(root_id, runner_id)
     service.store.touch_runner_liveness([runner_id], int(time.time()))
     client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding
-    offer = AsyncMock(return_value=True)
+
+    async def queue_notice(session_id, text, *, approval_notice_id=None, **_):
+        if approval_notice_id is not None:
+            pending_inputs.record(
+                session_id,
+                [{"type": "input_text", "text": text}],
+                stable_id=approval_notice_id,
+                runtime_notice=True,
+            )
+        return True
+
+    post_system_message = orchestration._post_system_message
+    offer = AsyncMock(side_effect=queue_notice)
     monkeypatch.setattr(orchestration, "_post_system_message", offer)
     return SimpleNamespace(
         app=app,
@@ -983,6 +998,7 @@ async def tree(app, client, monkeypatch):
         service=service,
         client=client,
         offer=offer,
+        post_system_message=post_system_message,
     )
 
 
@@ -1466,7 +1482,7 @@ async def test_failed_runner_delivery_returns_card_to_user(tree, monkeypatch, fa
     assert codes == {"child_approval_answered", "child_approval_undelivered"}
 
 
-async def test_receipt_failure_keeps_wait_and_does_not_forward(tree, monkeypatch):
+async def test_receipt_failure_exposes_card_and_does_not_forward(tree, monkeypatch):
     await _publish(tree, to_elicitation_params(_pi_request()))
     append = tree.store.append
 
@@ -1479,8 +1495,36 @@ async def test_receipt_failure_keeps_wait_and_does_not_forward(tree, monkeypatch
     runner_lookup = AsyncMock()
     monkeypatch.setattr(helpers, "_get_runner_client", runner_lookup)
     assert await _answer(tree) == {"status": "refused", "code": "receipt_failed"}
-    assert _pending(tree)["triage"]["state"] == "offered"
+    assert _pending(tree)["triage"]["state"] == "unanswered"
+    assert await _answer(tree) == {"status": "already_resolved"}
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
     runner_lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_pass_to_user_persists_before_changing_the_live_card(tree, monkeypatch, fails):
+    await _publish(tree, _claude_params())
+    card = SimpleNamespace(elicitation_id="elicit_pi_dialog", session_id=tree.child_id, payload={})
+    monkeypatch.setattr(tree.store, "list_detached_cards", lambda: [card])
+    state_during_write = []
+
+    def persist(_elicitation_id, **fields):
+        assert fields["payload"]["triage"]["state"] == "passed"
+        state_during_write.append(_pending(tree)["triage"]["state"])
+        if fails:
+            raise RuntimeError("storage unavailable")
+
+    monkeypatch.setattr(tree.store, "update_detached_card", persist)
+    result = await _answer(tree, "pass_to_user", note="Please decide.", recommend="decline")
+    assert state_during_write == ["offered"]
+    if fails:
+        assert result == {"status": "refused", "code": "handoff_failed"}
+        assert _pending(tree)["triage"]["state"] == "unanswered"
+        assert await _answer(tree) == {"status": "already_resolved"}
+    else:
+        assert result == {"status": "passed"}
+        assert _pending(tree)["triage"]["state"] == "passed"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
 
 
 async def test_stalled_receipt_releases_lock_for_deadline_and_user(tree, monkeypatch):
@@ -1539,20 +1583,16 @@ async def test_stalled_receipt_releases_lock_for_deadline_and_user(tree, monkeyp
         await poll_until_async(finished.is_set, timeout_s=2)
 
 
-@pytest.mark.parametrize("raises", [False, True])
-async def test_offer_failure_drops_stamp(tree, raises):
-    tree.offer.side_effect = RuntimeError("parent offline") if raises else None
-    tree.offer.return_value = False
-    await _publish(tree, _claude_params())
-    await poll_until_async(lambda: "triage" not in (_pending(tree) or {}), timeout_s=5)
-    assert await _answer(tree) == {"status": "refused", "code": "not_offered"}
-
-
 async def test_deadline_is_independent_of_stalled_offer_delivery(tree, monkeypatch):
     gate = asyncio.Event()
+    cancelled = asyncio.Event()
 
     async def stall(*args, **kwargs):
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         return True
 
     tree.offer.side_effect = stall
@@ -1567,11 +1607,9 @@ async def test_deadline_is_independent_of_stalled_offer_delivery(tree, monkeypat
         tree.store,
     )
     await poll_until_async(lambda: _pending(tree)["triage"]["state"] == "unanswered", timeout_s=5)
-    assert not gate.is_set()
-    assert await _answer(
-        tree, "pass_to_user", note="父会话未及时答复，请检查这次调用。", recommend="approve"
-    ) == {"status": "passed"}
-    gate.set()
+    assert cancelled.is_set()
+    assert not approvals._deliveries
+    assert await _answer(tree) == {"status": "already_resolved"}
 
 
 async def test_offer_identity_and_live_revoke(tree):
@@ -1641,8 +1679,8 @@ async def test_repark_adopts_same_offer_but_changed_call_returns_to_user(tree):
         },
         tree.store,
     )
-    assert "triage" not in _pending(tree)
-    assert await _answer(tree) == {"status": "refused", "code": "not_offered"}
+    assert _pending(tree)["triage"]["state"] == "unanswered"
+    assert await _answer(tree) == {"status": "already_resolved"}
 
 
 async def test_successor_holds_one_hop_and_predecessor_loses_it(tree, monkeypatch):
@@ -2293,14 +2331,749 @@ class _VirtualClock:
                     return
 
 
-async def test_offer_waits_past_60s_while_parent_live_and_falls_back_at_backstop(
-    tree, monkeypatch
-):
+@pytest.fixture
+def offer_clock(monkeypatch):
     clock = _VirtualClock()
     monkeypatch.setattr(approvals, "time", SimpleNamespace(monotonic=clock.monotonic))
     monkeypatch.setattr(
         approvals, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": clock.sleep})
     )
+    return clock
+
+
+@pytest.mark.parametrize("failure", ["failed", "raises", "lost", "delivered"])
+async def test_offer_retries_twice_then_exposes_card(tree, offer_clock, failure):
+    async def send(session_id, text, *, approval_notice_id, **_):
+        if failure == "failed":
+            return False
+        if failure == "raises":
+            raise RuntimeError("parent offline")
+        if failure == "delivered":
+            approvals.mark_sdk_offer_notice(session_id, approval_notice_id, text=text)
+            identity = {"input_stable_id": approval_notice_id}
+            orchestration._record_native_input_lifecycle(
+                session_id, {"type": "response.in_progress", **identity}
+            )
+            assert approvals._notices[approval_notice_id].delivered_at is None
+            orchestration._record_native_input_lifecycle(
+                session_id, {"type": "response.completed", **identity}
+            )
+        return True
+
+    tree.offer.side_effect = send
+    await _publish(tree, _claude_params())
+    first_offer = _pending(tree)["triage"]["offer_id"]
+    task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+    interval = approvals.OFFER_DELIVERED_GRACE_S if failure == "delivered" else 5
+    for expected in (2, 3):
+        await offer_clock.advance(interval, task=task)
+        await poll_until_async(lambda count=expected: tree.offer.await_count == count, timeout_s=2)
+        assert _pending(tree)["triage"]["offer_id"] == first_offer
+        assert _pending(tree)["triage"]["state"] == "offered"
+    await offer_clock.advance(interval, task=task)
+    await asyncio.wait_for(task, 2)
+    assert tree.offer.await_count == 3
+    assert _pending(tree)["triage"]["state"] == "unanswered"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
+    assert await _answer(tree) == {"status": "already_resolved"}
+
+
+async def test_offer_ticket_does_not_send_without_pending_card(tree, offer_clock):
+    key = (tree.child_id, "elicit_pi_dialog")
+    async with approvals.card_lock(*key):
+        ticket = await approvals.prepare_offer(*key, _claude_params().model_dump(), tree.store)
+    assert ticket is not None
+    ticket.deliver()
+    await asyncio.wait_for(approvals._deadlines[key], 2)
+    tree.offer.assert_not_awaited()
+
+
+async def test_user_answer_first_ends_triage_and_retires_notice(tree, offer_clock):
+    future = asyncio.get_running_loop().create_future()
+    orchestration._harness_elicitation_registry["elicit_pi_dialog"] = future
+    orchestration._harness_elicitation_owners["elicit_pi_dialog"] = tree.child_id
+    await _publish(tree, _claude_params())
+    task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+    stable_id = next(iter(approvals._notices))
+    assert pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+
+    resolved = await orchestration._resolve_elicitation(
+        tree.child_id,
+        {"elicitation_id": "elicit_pi_dialog", "action": "accept"},
+        runner_router=None,
+        conversation_store=tree.store,
+    )
+    assert resolved is None
+    assert future.result().action == "accept"
+    await asyncio.wait_for(task, 2)
+    assert (tree.child_id, "elicit_pi_dialog") not in approvals._deadlines
+    assert not pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+    assert await _answer(tree) == {"status": "already_resolved"}
+    tree.offer.assert_awaited_once()
+
+
+async def test_parent_answer_ends_triage_and_retires_notice(tree, offer_clock):
+    future = asyncio.get_running_loop().create_future()
+    orchestration._harness_elicitation_registry["elicit_pi_dialog"] = future
+    orchestration._harness_elicitation_owners["elicit_pi_dialog"] = tree.child_id
+    await _publish(tree, _claude_params())
+    task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+    stable_id = next(iter(approvals._notices))
+    assert pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+
+    assert await _answer(tree) == {"status": "answered"}
+    assert future.result().action == "accept"
+    await asyncio.wait_for(task, 2)
+    assert (tree.child_id, "elicit_pi_dialog") not in approvals._deadlines
+    assert not pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+    assert await _answer(tree) == {"status": "already_resolved"}
+    tree.offer.assert_awaited_once()
+
+
+async def test_unanswered_detached_card_stays_user_owned_across_restart(tree, offer_clock):
+    params = _claude_params()
+    await hooks._open_detached_card(
+        tree.child_id,
+        params,
+        elicitation_id="elicit_detached_restart",
+        kind="approval",
+        payload={"aid": "a00001", "action": "Bash: echo ready"},
+        grant_key=None,
+        mirror=True,
+        conversation_store=tree.store,
+        runner_router=None,
+    )
+    await poll_until_async(lambda: tree.offer.await_count == 1, timeout_s=2)
+    key = (tree.child_id, "elicit_detached_restart")
+    task = approvals._deadlines[key]
+    await offer_clock.advance(approvals.OFFER_TIMEOUT_S, task=task, step=60.0)
+    await asyncio.wait_for(task, 2)
+    entry = pending_elicitations.lookup("elicit_detached_restart", conversation_id=tree.child_id)
+    assert entry is not None and entry[1]["params"]["triage"]["state"] == "unanswered"
+
+    # Simulate server restart: clear in-memory registries and restore from DetachedCard store.
+    tree.offer.reset_mock()
+    pending_elicitations.reset_for_tests()
+    orchestration._harness_elicitation_registry.clear()
+    orchestration._harness_elicitation_owners.clear()
+    orchestration._harness_parked_elicitations.clear()
+    await hooks.restore_detached_cards(tree.store, None)
+
+    restored = pending_elicitations.lookup(
+        "elicit_detached_restart", conversation_id=tree.child_id
+    )
+    assert restored is not None
+    assert restored[1]["params"]["triage"]["state"] == "unanswered"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
+    assert key not in approvals._deadlines
+    tree.offer.assert_not_awaited()
+    assert await _answer(tree, elicitation_id="elicit_detached_restart") == {
+        "status": "already_resolved"
+    }
+
+
+async def test_claude_foreground_tool_queues_offer_then_parent_settles_once(
+    tree, offer_clock, monkeypatch
+):
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner import app as runner_app
+    from tests.runner.conftest import _runner_client
+    from tests.runner.test_claude_pending_prompt_queue import _build_app
+
+    foreground = asyncio.Event()
+    foreground.set()
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        runner_app, "_claude_native_bridge_id_for_session", AsyncMock(return_value="test-bridge")
+    )
+    monkeypatch.setattr(bridge, "has_pending_user_prompt", lambda _: False)
+    monkeypatch.setattr(bridge, "has_running_turn", lambda *_, **__: foreground.is_set())
+    monkeypatch.setattr(bridge, "has_unrecognized_protected_draft", lambda _: False)
+    monkeypatch.setattr(bridge, "claude_pane_has_accepted_input", lambda _: False)
+    monkeypatch.setattr(bridge, "claude_pane_ready", lambda *_, **__: not foreground.is_set())
+    monkeypatch.setattr(bridge, "input_box_reads_clear", lambda *_, **__: True)
+    monkeypatch.setattr(runner_app, "_CLAUDE_PENDING_PROMPT_POLL_S", 0.01)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(
+        orchestration,
+        "_ensure_native_terminal_ready",
+        AsyncMock(return_value=orchestration._NativeTerminalEnsureOutcome(error=None)),
+    )
+    tree.store.set_labels(tree.root_id, {"omnigent.wrapper": "claude-native-ui"})
+    tree.store.update_conversation(tree.root_id, harness_override="claude-native")
+    root = tree.store.get_conversation(tree.root_id)
+    app, harness = _build_app()
+    async with _runner_client(app) as runner:
+        created = await runner.post(
+            "/v1/sessions", json={"session_id": tree.root_id, "agent_id": root.agent_id}
+        )
+        assert created.status_code == 201
+        monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=runner))
+        tree.offer.side_effect = tree.post_system_message
+        wait = asyncio.create_task(
+            orchestration._publish_and_wait_for_harness_elicitation(
+                None,
+                session_id=tree.child_id,
+                params=_claude_params(),
+                timeout_s=10,
+                conversation_store=tree.store,
+                elicitation_id="elicit_pi_dialog",
+            )
+        )
+        try:
+            await poll_until_async(
+                lambda: bool(app.state.session_message_buffers.get(tree.root_id)), timeout_s=3
+            )
+            task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+            queued = app.state.session_message_buffers[tree.root_id]
+            stable_id = queued[0]["stable_id"]
+            pending_id = queued[0]["pending_id"]
+            attempt_id = queued[0]["delivery_attempt_id"]
+            await offer_clock.advance(120, task=task)
+            assert len(queued) == 1
+            assert harness.posted_bodies == []
+            tree.offer.assert_awaited_once()
+
+            foreground.clear()
+            await poll_until_async(lambda: len(harness.posted_bodies) == 1, timeout_s=3)
+            content = harness.posted_bodies[0]["content"][-1]["content"]
+            assert "approval offered" in content[0]["text"]
+            claim = await tree.client.post(
+                f"/v1/sessions/{tree.root_id}/pending-inputs/{pending_id}/claim",
+                params={"claim_id": "test-claim", "attempt_id": attempt_id},
+            )
+            assert claim.json() == {"claimed": True}
+            await orchestration._persist_external_conversation_item(
+                tree.root_id,
+                root,
+                SessionEventInput(
+                    type="external_conversation_item",
+                    data={
+                        "item_type": "message",
+                        "item_data": {"role": "user", "content": content},
+                        "response_id": "resp_native",
+                        "source_id": "native:approval-notice:0",
+                    },
+                ),
+                tree.store,
+            )
+            assert approvals._notices[stable_id].delivered_at == offer_clock.monotonic()
+            assert await _answer(tree) == {"status": "answered"}
+            assert await _answer(tree) == {"status": "already_resolved"}
+            assert (await asyncio.wait_for(wait, 3)).action == "accept"
+            assert len(tree.store.list_items(tree.root_id, type="error").data) == 1
+            tree.offer.assert_awaited_once()
+        finally:
+            wait.cancel()
+            await asyncio.gather(wait, return_exceptions=True)
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+async def test_sdk_busy_queue_uses_one_attempt_across_lost_replies(
+    tree, offer_clock, monkeypatch, terminal
+):
+    from tests.runner.conftest import _runner_client, _ScriptedHarnessClient
+    from tests.runner.helpers import NullServerClient
+    from tests.runner.test_claude_pending_prompt_queue import _build_app
+
+    foreground_release = asyncio.Event()
+    claim_ids = []
+    original_stream = _ScriptedHarnessClient._StreamHandle.aiter_text
+    original_post = NullServerClient.post
+
+    async def hold_stream(self):
+        await foreground_release.wait()
+        async for frame in original_stream(self):
+            yield frame
+
+    async def server_post(self, url, **kwargs):
+        if "/pending-inputs/" in url and url.endswith("/claim"):
+            reply = await tree.client.post(url, params=kwargs["params"])
+            claim_ids.append(kwargs["params"]["claim_id"])
+            if not terminal and len(claim_ids) == 1:
+                assert reply.json()["claimed"] is True
+                raise httpx.ReadError("lost claim reply")
+            return reply
+        return await original_post(self, url, **kwargs)
+
+    monkeypatch.setattr(_ScriptedHarnessClient._StreamHandle, "aiter_text", hold_stream)
+    monkeypatch.setattr(NullServerClient, "post", server_post)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="claude-sdk")
+    root = tree.store.get_conversation(tree.root_id)
+    app, harness = _build_app("claude-sdk")
+    async with _runner_client(app) as runner:
+        assert (
+            await runner.post(
+                "/v1/sessions", json={"session_id": tree.root_id, "agent_id": root.agent_id}
+            )
+        ).status_code == 201
+        path = f"/v1/sessions/{tree.root_id}/events"
+        assert (
+            await runner.post(
+                path,
+                json={
+                    "type": "message",
+                    "content": [{"type": "input_text", "text": "Hold this turn."}],
+                },
+            )
+        ).status_code == 202
+        await poll_until_async(lambda: len(harness.posted_bodies) == 1, timeout_s=3)
+
+        real_post = runner.post
+        lost_reply = asyncio.Event()
+
+        async def lose_notice_reply(url, **kwargs):
+            response = await real_post(url, **kwargs)
+            if url == path and kwargs.get("json", {}).get("_approval_notice") is True:
+                assert response.json()["status"] in {"queued", "buffered"}
+                lost_reply.set()
+                raise httpx.ReadError("lost queued reply")
+            return response
+
+        monkeypatch.setattr(runner, "post", lose_notice_reply)
+        monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=runner))
+        tree.offer.side_effect = tree.post_system_message
+        try:
+            await _publish(tree, _claude_params())
+            await asyncio.wait_for(lost_reply.wait(), 3)
+            key = (tree.child_id, "elicit_pi_dialog")
+            task = approvals._deadlines[key]
+            stable_id = app.state.session_message_buffers[tree.root_id][0]["stable_id"]
+            await offer_clock.advance(65, task=task)
+            assert pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+            tree.offer.assert_awaited_once()
+
+            if terminal:
+                assert await _answer(
+                    tree, "pass_to_user", note="Please decide.", recommend="decline"
+                ) == {"status": "passed"}
+                await asyncio.gather(task, return_exceptions=True)
+                assert not pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+            foreground_release.set()
+            await poll_until_async(
+                lambda: bool(claim_ids) and tree.root_id not in app.state.active_turns,
+                timeout_s=3,
+            )
+            assert len(claim_ids) == (1 if terminal else 2)
+            assert len(set(claim_ids)) == 1
+            assert len(harness.posted_bodies) == (1 if terminal else 2)
+            if not terminal:
+                assert await _answer(
+                    tree, "pass_to_user", note="Please decide.", recommend="decline"
+                ) == {"status": "passed"}
+            tree.offer.assert_awaited_once()
+        finally:
+            foreground_release.set()
+
+
+async def test_sdk_claim_all_replies_lost_retires_and_reoffers(tree, offer_clock, monkeypatch):
+    from omnigent.runner import app as runner_app
+    from tests.runner.conftest import _runner_client
+    from tests.runner.helpers import NullServerClient
+    from tests.runner.test_claude_pending_prompt_queue import _build_app
+
+    claim_calls = []
+    original_post = NullServerClient.post
+
+    async def always_lose_claim_reply(self, url, **kwargs):
+        if "/pending-inputs/" in url and url.endswith("/claim"):
+            reply = await tree.client.post(url, params=kwargs["params"])
+            assert reply.json()["claimed"] is True
+            claim_calls.append(kwargs["params"])
+            raise httpx.ReadError("lost claim reply")
+        return await original_post(self, url, **kwargs)
+
+    monkeypatch.setattr(NullServerClient, "post", always_lose_claim_reply)
+    monkeypatch.setattr(runner_app, "_APPROVAL_NOTICE_CLAIM_RETRY_SLEEP_S", 0.0, raising=False)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="claude-sdk")
+    root = tree.store.get_conversation(tree.root_id)
+    app, harness = _build_app("claude-sdk")
+    async with _runner_client(app) as runner:
+        assert (
+            await runner.post(
+                "/v1/sessions", json={"session_id": tree.root_id, "agent_id": root.agent_id}
+            )
+        ).status_code == 201
+        monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=runner))
+        tree.offer.side_effect = tree.post_system_message
+
+        await _publish(tree, _claude_params())
+        await poll_until_async(
+            lambda: len(claim_calls) >= 2 and tree.root_id not in app.state.active_turns,
+            timeout_s=3,
+        )
+        assert len({c["claim_id"] for c in claim_calls}) == 1
+        assert len(harness.posted_bodies) == 0
+        # Unrun notice must not linger in the runner's in-memory turn history.
+        assert app.state.session_histories.get(tree.root_id, []) == []
+
+        # Open the runner stream (as the relay does) and verify the input-only failure retires
+        # the claimed pending_inputs entry without creating a user-facing error card.
+        runner_app._session_event_queues_ref[tree.root_id].put_nowait(None)
+        stream_resp = await runner.get(
+            f"/v1/sessions/{tree.root_id}/stream",
+            params={"accepts_input_only_failures": "true"},
+        )
+        assert stream_resp.status_code == 200
+        settled_events = []
+        for frame in stream_resp.text.split("\n\n"):
+            for line in frame.splitlines():
+                if line.startswith("data:"):
+                    payload = line[5:].strip()
+                    if payload != "[DONE]":
+                        evt = json.loads(payload)
+                        if evt.get("input_only") is True:
+                            settled_events.append(evt)
+                            await orchestration._settle_input_only_failure(
+                                tree.store,
+                                tree.root_id,
+                                evt,
+                                evt["response"]["id"],
+                            )
+        assert len(settled_events) == 1
+        assert settled_events[0]["delivery_attempt_id"] == claim_calls[0]["attempt_id"]
+        first_stable = settled_events[0]["input_stable_id"]
+        assert not pending_inputs.runtime_notice_is_queued(tree.root_id, first_stable)
+        assert tree.store.list_items(tree.root_id, type="error").data == []
+
+        # Next liveness tick re-offers notice 2 of 3.
+        task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+        await offer_clock.advance(5, task=task)
+        await poll_until_async(lambda: tree.offer.await_count == 2, timeout_s=2)
+
+
+async def test_sdk_retired_notice_not_in_history_and_not_replayed_on_reconnect(
+    tree, offer_clock, monkeypatch
+):
+    from omnigent.runner import create_runner_app
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+    from tests.runner.conftest import _FakeProcessManager, _runner_client
+    from tests.runner.helpers import NullServerClient
+    from tests.runner.test_claude_pending_prompt_queue import _build_app
+
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="claude-sdk")
+    root = tree.store.get_conversation(tree.root_id)
+    app, _ = _build_app("claude-sdk")
+    async with _runner_client(app) as runner:
+        assert (
+            await runner.post(
+                "/v1/sessions", json={"session_id": tree.root_id, "agent_id": root.agent_id}
+            )
+        ).status_code == 201
+        monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=runner))
+        tree.offer.side_effect = tree.post_system_message
+
+        # Simulate runner busy while notice is queued on server/runner.
+        app.state.active_turns[tree.root_id] = None
+        await _publish(tree, _claude_params())
+        await poll_until_async(
+            lambda: bool(app.state.session_message_buffers.get(tree.root_id)), timeout_s=2
+        )
+        # Before delivery confirmation, nothing was persisted to conversation_store!
+        assert tree.store.list_items(tree.root_id, type="message").data == []
+
+        # User takes over via pass_to_user; notice is retired.
+        assert await _answer(tree, "pass_to_user", note="Please decide.", recommend="decline") == {
+            "status": "passed"
+        }
+        assert tree.store.list_items(tree.root_id, type="message").data == []
+        app.state.active_turns.pop(tree.root_id, None)
+
+        # Reconnect loads conversation items from store: nothing to replay.
+        class _HistoryServer(NullServerClient):
+            async def get(self, url, **kwargs):
+                if url.endswith("/items"):
+                    items = [
+                        item.model_dump(mode="json")
+                        for item in tree.store.list_items(tree.root_id).data
+                    ]
+                    return httpx.Response(200, json={"data": items, "has_more": False})
+                return await super().get(url, **kwargs)
+
+        async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+            return AgentSpec(
+                spec_version=1,
+                name="t",
+                executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+            )
+
+        restarted_harness = _build_app("claude-sdk")[1]
+        restarted_app = create_runner_app(
+            process_manager=_FakeProcessManager(restarted_harness),
+            spec_resolver=_resolver,
+            server_client=_HistoryServer(),
+        )
+        async with _runner_client(restarted_app, permission_harness="claude-sdk") as restarted:
+            init_resp = await restarted.post(
+                "/v1/sessions",
+                json={"session_id": tree.root_id, "agent_id": root.agent_id},
+            )
+            assert init_resp.status_code == 201
+            assert tree.root_id not in restarted_app.state.active_turns
+            assert restarted_harness.posted_bodies == []
+
+
+async def test_sdk_confirmed_delivery_persists_notice_and_starts_grace(
+    tree, offer_clock, monkeypatch
+):
+    from omnigent.runner import app as runner_app
+    from tests.runner.conftest import _runner_client
+    from tests.runner.helpers import NullServerClient
+    from tests.runner.test_claude_pending_prompt_queue import _build_app
+
+    original_post = NullServerClient.post
+
+    async def server_post(self, url, **kwargs):
+        if "/pending-inputs/" in url and url.endswith("/claim"):
+            return await tree.client.post(url, params=kwargs["params"])
+        return await original_post(self, url, **kwargs)
+
+    monkeypatch.setattr(NullServerClient, "post", server_post)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="claude-sdk")
+    root = tree.store.get_conversation(tree.root_id)
+    app, harness = _build_app("claude-sdk")
+    async with _runner_client(app) as runner:
+        assert (
+            await runner.post(
+                "/v1/sessions", json={"session_id": tree.root_id, "agent_id": root.agent_id}
+            )
+        ).status_code == 201
+        monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=runner))
+        tree.offer.side_effect = tree.post_system_message
+
+        await _publish(tree, _claude_params())
+        await poll_until_async(lambda: len(harness.posted_bodies) == 1, timeout_s=3)
+        stable_id = next(iter(approvals._notices))
+        # Not in DB history until delivery is confirmed on the relay stream.
+        assert tree.store.list_items(tree.root_id, type="message").data == []
+
+        runner_app._session_event_queues_ref[tree.root_id].put_nowait(None)
+        stream_resp = await runner.get(
+            f"/v1/sessions/{tree.root_id}/stream",
+            params={"accepts_input_only_failures": "true"},
+        )
+        assert stream_resp.status_code == 200
+        completed_evt = None
+        for frame in stream_resp.text.split("\n\n"):
+            for line in frame.splitlines():
+                if line.startswith("data:"):
+                    payload = line[5:].strip()
+                    if payload != "[DONE]":
+                        evt = json.loads(payload)
+                        if evt.get("type") == "response.completed":
+                            completed_evt = evt
+        assert completed_evt is not None
+        assert completed_evt["input_stable_id"] == stable_id
+        await orchestration._persist_confirmed_sdk_approval_notice(
+            tree.store, tree.root_id, completed_evt
+        )
+        orchestration._record_native_input_lifecycle(tree.root_id, completed_evt)
+        assert approvals._notices[stable_id].delivered_at == offer_clock.monotonic()
+        persisted_msgs = tree.store.list_items(tree.root_id, type="message").data
+        assert len(persisted_msgs) == 1
+        assert persisted_msgs[0].id == stable_id
+        assert persisted_msgs[0].data.runtime_notice is True
+
+        # Does not resend at 5s; waits for the 60s delivered grace period.
+        task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+        await offer_clock.advance(55, task=task)
+        tree.offer.assert_awaited_once()
+        await offer_clock.advance(5, task=task)
+        await poll_until_async(lambda: tree.offer.await_count == 2, timeout_s=2)
+
+
+async def test_sdk_runner_restart_after_claim_reoffers_notice(tree, offer_clock, monkeypatch):
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="claude-sdk")
+    await _publish(tree, _claude_params())
+    # Record as SDK notice in pending_inputs and simulate runner claim before crash.
+    stable_id = next(iter(approvals._notices))
+    approvals.mark_sdk_offer_notice(tree.root_id, stable_id, text="offer")
+    pending_id = pending_inputs.make_pending_id(tree.root_id, stable_id)
+    pending_inputs.enable_runner_lease(tree.root_id, pending_id)
+    attempt_id = pending_inputs.delivery_attributes_for(tree.root_id, pending_id)[
+        "delivery_attempt_id"
+    ]
+    assert pending_inputs.claim_runner_input(
+        tree.root_id, pending_id, "claim-before-crash", expected_attempt_id=attempt_id
+    )
+    previous = pending_inputs.runner_accepted_ids(tree.root_id)
+    assert pending_id in previous
+
+    # Restarted runner reconnects SSE and emits empty heartbeat.
+    await orchestration._reconcile_runner_input_leases(
+        tree.store,
+        tree.root_id,
+        {"type": "session.heartbeat", "active_pending_ids": [], "queued_pending_ids": []},
+        previous,
+    )
+    assert not pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+    task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+    await offer_clock.advance(5, task=task)
+    await poll_until_async(lambda: tree.offer.await_count == 2, timeout_s=2)
+
+
+async def test_antigravity_busy_requeue_delivers_notice_without_claim_conflict(
+    tree, offer_clock, monkeypatch
+):
+    from typing import Any
+
+    from omnigent.harnesses.antigravity_native import bridge as agy_bridge
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import create_runner_app
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from tests.runner.conftest import (
+        _FakeProcessManager,
+        _runner_client,
+        _ScriptedHarnessClient,
+        _sse,
+    )
+    from tests.runner.helpers import NullServerClient
+    from tests.runner.test_app_sessions_native_workflow_messages import (
+        _harness_spec,
+        _spec_resolver_returning,
+    )
+
+    attempts = 0
+    busy_event = asyncio.Event()
+    pane_idle = False
+    resource_registry = SessionResourceRegistry()
+
+    # Override _sse_frames per call so attempt 1 fails busy and attempt 2 succeeds.
+    class _TwoShotAgyHarness(_ScriptedHarnessClient):
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                resource_registry.note_external_session_status(tree.root_id, "running")
+                self._sse_frames = [
+                    _sse({"type": "response.created", "response": {"id": "resp_agy_1"}}),
+                    _sse(
+                        {
+                            "type": "response.failed",
+                            "response": {
+                                "id": "resp_agy_1",
+                                "status": "failed",
+                                "error": {
+                                    "code": "agy_busy_control_deadline",
+                                    "message": "Antigravity busy",
+                                    "undelivered": True,
+                                },
+                            },
+                        }
+                    ),
+                ]
+                busy_event.set()
+            else:
+                self._sse_frames = [
+                    _sse({"type": "response.created", "response": {"id": "resp_agy_2"}}),
+                    _sse({"type": "response.completed", "response": {"id": "resp_agy_2"}}),
+                ]
+            return super().stream(method, url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(runner_app, "_CLAUDE_PENDING_PROMPT_POLL_S", 0.01)
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    monkeypatch.setattr(agy_bridge, "agy_idle_prompt_ready", lambda *_: pane_idle)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    monkeypatch.setattr(
+        orchestration,
+        "_ensure_native_terminal_ready",
+        AsyncMock(return_value=orchestration._NativeTerminalEnsureOutcome(error=None)),
+    )
+    tree.store.set_labels(tree.root_id, {"omnigent.wrapper": "antigravity-native-ui"})
+    tree.store.update_conversation(tree.root_id, harness_override="antigravity-native")
+    root = tree.store.get_conversation(tree.root_id)
+    harness = _TwoShotAgyHarness([])
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        spec_resolver=await _spec_resolver_returning(_harness_spec("antigravity-native")),
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        resource_registry=resource_registry,
+    )
+    async with _runner_client(app, permission_harness="antigravity-native") as runner:
+        created = await runner.post(
+            "/v1/sessions", json={"session_id": tree.root_id, "agent_id": root.agent_id}
+        )
+        assert created.status_code == 201
+        monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=runner))
+        tree.offer.side_effect = tree.post_system_message
+
+        await _publish(tree, _claude_params())
+        await asyncio.wait_for(busy_event.wait(), 3)
+        await poll_until_async(
+            lambda: bool(app.state.session_message_buffers.get(tree.root_id)), timeout_s=3
+        )
+        assert "_approval_notice" not in harness.posted_bodies[0]
+        assert "pending_input_claim_required" not in harness.posted_bodies[0]
+
+        # Pane becomes idle -> runner drains the requeued notice cleanly.
+        pane_idle = True
+        assert (
+            await runner.post(
+                f"/v1/sessions/{tree.root_id}/events",
+                json={"type": "external_session_status", "data": {"status": "idle"}},
+            )
+        ).status_code == 204
+        await poll_until_async(lambda: len(harness.posted_bodies) == 2, timeout_s=3)
+        content = harness.posted_bodies[1]["content"][-1]["content"]
+        stable_id = next(iter(approvals._notices))
+        # Native transcript mirror arrives -> drains pending_inputs and confirms notice delivery.
+        await orchestration._persist_external_conversation_item(
+            tree.root_id,
+            root,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {"role": "user", "content": content},
+                    "response_id": "resp_agy_native",
+                    "source_id": "native:agy-notice:0",
+                },
+            ),
+            tree.store,
+        )
+        assert approvals._notices[stable_id].delivered_at == offer_clock.monotonic()
+        assert not pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+
+
+async def test_stop_interrupts_queued_sdk_notice_and_reoffers_within_bound(
+    tree, offer_clock, monkeypatch
+):
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="claude-sdk")
+    await _publish(tree, _claude_params())
+    first_stable = next(iter(approvals._notices))
+    first_pending = pending_inputs.make_pending_id(tree.root_id, first_stable)
+    first_attempt = pending_inputs.delivery_attributes_for(tree.root_id, first_pending)[
+        "delivery_attempt_id"
+    ]
+    assert pending_inputs.runtime_notice_is_queued(tree.root_id, first_stable)
+
+    # Simulate Stop interrupting the queued notice.
+    pending_inputs.mark_interrupted(tree.root_id, [first_pending])
+    assert not pending_inputs.runtime_notice_is_queued(tree.root_id, first_stable)
+    # The interrupted buffered copy can no longer be claimed.
+    assert (
+        await tree.client.post(
+            f"/v1/sessions/{tree.root_id}/pending-inputs/{first_pending}/claim",
+            params={"claim_id": "late-claim", "attempt_id": first_attempt},
+        )
+    ).json() == {"claimed": False}
+
+    # Bounded re-offer fires notice 2 on the next poll.
+    task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+    await offer_clock.advance(5, task=task)
+    await poll_until_async(lambda: tree.offer.await_count == 2, timeout_s=2)
+
+
+async def test_offer_waits_past_60s_while_parent_live_and_falls_back_at_backstop(
+    tree, offer_clock
+):
+    clock = offer_clock
     assert approvals.OFFER_TIMEOUT_S == 1800.0
     await _publish(tree, _claude_params("echo ready"))
     deadline_task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
@@ -2323,16 +3096,13 @@ async def test_offer_waits_past_60s_while_parent_live_and_falls_back_at_backstop
     await clock.advance(5.0, task=deadline_task)
     await asyncio.wait_for(deadline_task, timeout=2)
     assert _pending(tree)["triage"]["state"] == "unanswered"
+    tree.offer.assert_awaited_once()
     assert pending_elicitations.display_count(tree.child_id, 1) == 1
     assert pending_elicitations.display_count(tree.root_id, 1) == 1
 
 
-async def test_offer_shown_on_pass_to_user_after_60s_and_stays_passed(tree, monkeypatch):
-    clock = _VirtualClock()
-    monkeypatch.setattr(approvals, "time", SimpleNamespace(monotonic=clock.monotonic))
-    monkeypatch.setattr(
-        approvals, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": clock.sleep})
-    )
+async def test_offer_shown_on_pass_to_user_after_60s_and_stays_passed(tree, offer_clock):
+    clock = offer_clock
     await _publish(tree, _claude_params("echo ready"))
     deadline_task = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
     await clock.advance(120.0, task=deadline_task)
@@ -2349,6 +3119,7 @@ async def test_offer_shown_on_pass_to_user_after_60s_and_stays_passed(tree, monk
     await clock.advance(2000.0, step=100.0)
     assert _pending(tree)["triage"]["state"] == "passed"
     assert _pending(tree)["triage"]["note"] == "需要你确认是否执行这条命令。"
+    tree.offer.assert_awaited_once()
 
 
 async def test_stalled_liveness_check_does_not_delay_backstop(tree, monkeypatch):
@@ -2589,7 +3360,7 @@ async def test_offer_falls_back_when_parent_is_succeeded(tree, monkeypatch):
             ),
             timeout_s=2,
         )
-        # The completed successor can still answer or pass the surfaced offer.
+        # The backstop made the card user-owned, including after succession.
         tree.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "test-successor-binding"
         assert await _answer(
             tree,
@@ -2597,7 +3368,7 @@ async def test_offer_falls_back_when_parent_is_succeeded(tree, monkeypatch):
             caller_id=successor.id,
             note="交接后请由你决定这次调用。",
             recommend="approve",
-        ) == {"status": "passed"}
+        ) == {"status": "already_resolved"}
     finally:
         tree.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "test-parent-binding"
         tree.app.state.tunnel_registry.deregister(successor_runner)
