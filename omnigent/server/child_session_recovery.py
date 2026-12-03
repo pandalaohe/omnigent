@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 from collections.abc import Callable
 from typing import ParamSpec, TypeVar
 from weakref import WeakValueDictionary
@@ -39,26 +40,42 @@ def schedule_child_restoration(
     client: httpx.AsyncClient,
     store: ConversationStore,
     initializer: RunnerSessionInitializer,
+    *,
+    generation: int | None = None,
+    store_slots: asyncio.Semaphore | None = None,
+    task_group: asyncio.TaskGroup | None = None,
 ) -> None:
     """Restore children after parent readiness without delaying its next message."""
     if parent.runner_id is None:
         return
-    generation = initializer.generation_for(parent.runner_id, client)
+    if generation is None:
+        generation = initializer.generation_for(parent.runner_id, client)
     key = (parent.id, parent.runner_id, generation)
     existing = _restoration_tasks.get(key)
     if existing is not None and not existing.done():
         return
-    task = asyncio.create_task(
-        restore_active_children(parent, client, store, initializer, generation=generation),
-        name=f"restore-children-{parent.id}",
-    )
+
+    async def restore_in_background() -> None:
+        try:
+            await restore_active_children(
+                parent,
+                client,
+                store,
+                initializer,
+                generation=generation,
+                store_slots=store_slots,
+                keep_retrying_busy_lease=True,
+            )
+        except Exception:
+            _logger.exception("Failed to restore children of %s", parent.id)
+
+    create_task = task_group.create_task if task_group is not None else asyncio.create_task
+    task = create_task(restore_in_background(), name=f"restore-children-{parent.id}")
     _restoration_tasks[key] = task
 
     def finished(done: asyncio.Task[None]) -> None:
         if _restoration_tasks.get(key) is done:
             _restoration_tasks.pop(key, None)
-        if not done.cancelled() and (error := done.exception()) is not None:
-            _logger.error("Failed to restore children of %s", parent.id, exc_info=error)
 
     task.add_done_callback(finished)
 
@@ -108,6 +125,7 @@ async def restore_active_children(
     *,
     generation: int | None = None,
     store_slots: asyncio.Semaphore | None = None,
+    keep_retrying_busy_lease: bool = False,
 ) -> None:
     """Rebind and initialize interrupted descendants on their recovered parent's runner."""
     from omnigent.runtime import get_runner_router
@@ -229,6 +247,18 @@ async def restore_active_children(
         else:
             _logger.log(level, "Failed to restore child session %s", session_id, exc_info=True)
 
+    def child_is_eligible(
+        child: Conversation, snapshot: Conversation, expected_runner_id: str | None
+    ) -> bool:
+        return (
+            child.runner_id == expected_runner_id
+            and child.parent_conversation_id == snapshot.parent_conversation_id
+            and child.host_id == snapshot.host_id
+            and not is_side_chat_child(child.labels)
+            and _restorable(child)
+            and (snapshot.id not in active or _interrupted(child))
+        )
+
     async def restore(snapshot: Conversation) -> bool:
         ancestor = restorations.get(snapshot.parent_conversation_id or "")
         if ancestor is not None and not await ancestor:
@@ -250,16 +280,11 @@ async def restore_active_children(
             if (
                 owner is None
                 or owner.runner_id != parent.runner_id
-                or (owner.host_id is not None and owner.host_id != parent_host_id)
+                or owner.host_id != tree[snapshot.parent_conversation_id].host_id
                 or not _restorable(owner)
                 or child is None
                 or child.runner_id is None
-                or child.runner_id != snapshot.runner_id
-                or child.parent_conversation_id != owner.id
-                or (child.host_id is not None and child.host_id != parent_host_id)
-                or is_side_chat_child(child.labels)
-                or not _restorable(child)
-                or (snapshot.id in active and not _interrupted(child))
+                or not child_is_eligible(child, snapshot, snapshot.runner_id)
                 or (mirror_only and not is_parent_owned_subagent(child))
             ):
                 return False
@@ -277,7 +302,7 @@ async def restore_active_children(
                         parent.runner_id,
                         expected_runner_id=previous_runner_id,
                     )
-                    if child.runner_id != parent.runner_id:
+                    if not child_is_eligible(child, snapshot, runner_id):
                         return False
                     await asyncio.gather(
                         *initializer.invalidate_session(child.id, runner_id=previous_runner_id),
@@ -309,14 +334,24 @@ async def restore_active_children(
 
     async def restore_safely(snapshot: Conversation) -> bool:
         retry_delays = iter(_HOST_ADMISSION_RETRY_DELAYS)
+        deferred = False
         try:
             while True:
                 try:
                     return await restore(snapshot)
                 except OmnigentError as error:
-                    delay = next(retry_delays, None)
-                    if delay is None or not _is_host_admission_lease_busy(error):
+                    if not _is_host_admission_lease_busy(error):
                         raise
+                    delay = next(retry_delays, None)
+                    if delay is None:
+                        if not keep_retrying_busy_lease:
+                            raise
+                        if not deferred:
+                            _logger.warning(
+                                "Deferred restoring child session %s: %s", snapshot.id, error
+                            )
+                            deferred = True
+                        delay = random.uniform(5.0, 10.0)
                     # The next attempt revalidates the tunnel and both sessions.
                     # Back off outside the child lock and the store semaphore.
                     await asyncio.sleep(delay)

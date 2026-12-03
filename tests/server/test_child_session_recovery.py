@@ -616,6 +616,34 @@ async def test_concurrent_rebind_is_preserved(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["archive", "close"])
+async def test_child_restore_rechecks_lifecycle_after_rebinding(
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    store, parent, child, relay, _, initializer = recovery_tree
+    row = child()
+    replace_runner = store.replace_runner_id
+
+    def change_before_rebinding(session_id: str, runner_id: str, **kwargs: Any) -> Conversation:
+        assert session_id == row.id
+        if change == "archive":
+            store.update_conversation(session_id, archived=True)
+        else:
+            store.set_labels(session_id, {"omnigent.closed": "true"})
+        return replace_runner(session_id, runner_id, **kwargs)
+
+    monkeypatch.setattr(store, "replace_runner_id", change_before_rebinding)
+    initialize = Mock(return_value=httpx.Response(201))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(initialize), base_url="http://runner"
+    ) as client:
+        await restore_active_children(parent, client, store, initializer)
+
+    initialize.assert_not_called()
+    relay.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_child_finishing_after_scan_is_not_restored(
     recovery_tree: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -769,7 +797,7 @@ async def test_scheduled_restoration_is_shared_only_within_one_generation(
     release = asyncio.Event()
     completed: list[int] = []
 
-    async def restore(*_: Any, generation: int) -> None:
+    async def restore(*_: Any, generation: int, **_kwargs: Any) -> None:
         started.put_nowait(generation)
         await release.wait()
         completed.append(generation)
