@@ -58,46 +58,11 @@ export function scrollViewportToShow(
   }
 }
 
-/**
- * Keep equal-width tabs when all tabs fit comfortably; otherwise collapse inactive
- * tabs into square icon chips and keep the active tab expanded at a compact cap.
- */
-export function workspaceTabLayout(
-  width: number,
+function computePriorityCollapse(
+  budgetWidth: number,
   count: number,
   activeIndex: number,
-  overflowReservePx = 0,
 ): WorkspaceTabLayoutResult {
-  if (count <= 0 || !Number.isFinite(width) || width <= 0) {
-    return { mode: "full", visible: [], widths: [], width: 0, overflowCount: 0 };
-  }
-  if (count === 1) {
-    const singleWidth = Math.floor(Math.min(MAX_FULL_TAB_WIDTH, width));
-    return {
-      mode: "full",
-      visible: [0],
-      widths: [singleWidth],
-      width: singleWidth,
-      overflowCount: 0,
-    };
-  }
-  const equalSplit = (width - TAB_GAP * (count - 1)) / count;
-  if (equalSplit >= COMFORTABLE_MIN_TAB_WIDTH) {
-    const sharedWidth = Math.floor(Math.min(MAX_FULL_TAB_WIDTH, equalSplit));
-    return {
-      mode: "full",
-      visible: Array.from({ length: count }, (_, index) => index),
-      widths: Array.from({ length: count }, () => sharedWidth),
-      width: sharedWidth,
-      overflowCount: 0,
-    };
-  }
-
-  // Reserve the overflow picker's unbadged->badged expansion within priority-collapse
-  // so crossing the overflow boundary does not shrink the strip and pin +N open.
-  const budgetWidth =
-    overflowReservePx > 0 ? width - Math.min(overflowReservePx, Math.max(0, width - 1)) : width;
-
   const hasActive = activeIndex >= 0 && activeIndex < count;
   if (!hasActive) {
     const capacity = Math.max(0, Math.floor((budgetWidth + TAB_GAP) / (CHIP_WIDTH + TAB_GAP)));
@@ -135,6 +100,51 @@ export function workspaceTabLayout(
     width: activeWidth,
     overflowCount: count - visible.length,
   };
+}
+
+/**
+ * Keep equal-width tabs when all tabs fit comfortably; otherwise collapse inactive
+ * tabs into square icon chips and keep the active tab expanded at a compact cap.
+ */
+export function workspaceTabLayout(
+  width: number,
+  count: number,
+  activeIndex: number,
+  overflowReservePx = 0,
+): WorkspaceTabLayoutResult {
+  if (count <= 0 || !Number.isFinite(width) || width <= 0) {
+    return { mode: "full", visible: [], widths: [], width: 0, overflowCount: 0 };
+  }
+  if (count === 1) {
+    const singleWidth = Math.floor(Math.min(MAX_FULL_TAB_WIDTH, width));
+    return {
+      mode: "full",
+      visible: [0],
+      widths: [singleWidth],
+      width: singleWidth,
+      overflowCount: 0,
+    };
+  }
+  const equalSplit = (width - TAB_GAP * (count - 1)) / count;
+  if (equalSplit >= COMFORTABLE_MIN_TAB_WIDTH) {
+    const sharedWidth = Math.floor(Math.min(MAX_FULL_TAB_WIDTH, equalSplit));
+    return {
+      mode: "full",
+      visible: Array.from({ length: count }, (_, index) => index),
+      widths: Array.from({ length: count }, () => sharedWidth),
+      width: sharedWidth,
+      overflowCount: 0,
+    };
+  }
+
+  // Reserve the overflow picker's badge expansion only when the unbadged layout overflows.
+  const unbadged = computePriorityCollapse(width, count, activeIndex);
+  if (unbadged.overflowCount === 0 || overflowReservePx <= 0) return unbadged;
+  return computePriorityCollapse(
+    width - Math.min(overflowReservePx, Math.max(0, width - 1)),
+    count,
+    activeIndex,
+  );
 }
 
 function focusTargetOfTab(tab: HTMLElement): HTMLElement {
@@ -202,9 +212,12 @@ export function WorkspaceTabsScroller({
       if (prevVisibleKeyRef.current !== null && prevVisibleKeyRef.current !== visibleKey) {
         if (reflowRafRef.current !== null) cancelAnimationFrame(reflowRafRef.current);
         viewport.setAttribute("data-instant-reflow", "true");
+        // Keep transitions off across the first painted frame so width/chip swaps do not clip.
         reflowRafRef.current = requestAnimationFrame(() => {
-          reflowRafRef.current = null;
-          viewport.removeAttribute("data-instant-reflow");
+          reflowRafRef.current = requestAnimationFrame(() => {
+            reflowRafRef.current = null;
+            viewport.removeAttribute("data-instant-reflow");
+          });
         });
       }
       prevVisibleKeyRef.current = visibleKey;

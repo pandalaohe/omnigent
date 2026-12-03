@@ -4511,6 +4511,35 @@ describe("WorkspacePanel priority collapse and icons", () => {
     expect(document.activeElement).toBe(updated[3]);
   });
 
+  it("closes a single tab via its right-click context menu Close item with fileGuard", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(280);
+    const guardFileNavigation = vi.fn((_path: string | null, _opt: unknown, commit: () => void) =>
+      commit(),
+    );
+    const { onCloseFile } = renderWorkspace({
+      openFiles: ["src/a.ts", "src/b.py"],
+      selectedFilePath: "src/b.py",
+      fileGuard: guardFileNavigation,
+    });
+
+    fireEvent.contextMenu(screen.getByTitle("src/b.py"));
+    const closeActiveItem = await screen.findByRole("menuitem", { name: "Close" });
+    expect(closeActiveItem).not.toHaveAttribute("aria-disabled", "true");
+    expect(closeActiveItem).not.toHaveAttribute("data-disabled");
+    fireEvent.click(closeActiveItem);
+    expect(guardFileNavigation).toHaveBeenCalledTimes(1);
+    expect(onCloseFile).toHaveBeenCalledWith("src/b.py");
+
+    onCloseFile.mockClear();
+    guardFileNavigation.mockClear();
+    fireEvent.contextMenu(screen.getByTitle("src/a.ts"));
+    const closeInactiveItem = await screen.findByRole("menuitem", { name: "Close" });
+    expect(closeInactiveItem).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(closeInactiveItem);
+    expect(guardFileNavigation).not.toHaveBeenCalled();
+    expect(onCloseFile).toHaveBeenCalledWith("src/a.ts");
+  });
+
   it("shows overflow count and accessible description on Select panel when chips exceed width", () => {
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(160);
     renderWorkspace({

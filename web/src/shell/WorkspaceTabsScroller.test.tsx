@@ -112,11 +112,27 @@ describe("workspaceTabLayout", () => {
     });
   });
 
-  it("avoids overflow-badge sticking or looping across threshold shrink-then-grow and disables transition on visible-set switches", async () => {
-    // 12 tabs fit as 11 chips + 104px active tab at 390px. With invariant rowSpace =
-    // viewport + picker (unbadged 24px, badged 46px with max budget 48px), crossing
-    // 438px -> 437px -> 438px toggles overflow cleanly without sticking or oscillating.
-    let rowSpace = 438;
+  it("reserves extra picker width only when the unbadged layout overflows", () => {
+    // 12 tabs fit cleanly as 104px active + 11x24px chips + 11x2px gaps = 390px unbadged.
+    const fitsUnbadged = workspaceTabLayout(390, 12, 0, 24);
+    expect(fitsUnbadged.mode).toBe("priority-collapse");
+    expect(fitsUnbadged.overflowCount).toBe(0);
+    expect(fitsUnbadged.visible).toHaveLength(12);
+
+    // 1px narrower overflows unbadged, so the 24px picker badge expansion is reserved.
+    const overflows = workspaceTabLayout(389, 12, 0, 24);
+    expect(overflows.mode).toBe("priority-collapse");
+    expect(overflows.overflowCount).toBe(1);
+    expect(overflows.visible).toHaveLength(11);
+    const badgedUsed =
+      overflows.widths.reduce((sum, w) => sum + w, 0) + (overflows.widths.length - 1) * 2;
+    expect(badgedUsed).toBeLessThanOrEqual(389 - 24);
+  });
+
+  it("avoids overflow-badge sticking or looping across threshold shrink-then-grow and keeps instant-reflow through first painted frame", async () => {
+    // 12 tabs fit unbadged at 390px (rowSpace = 390 + 24 unbadged picker = 414px).
+    // Shrinking 414 -> 413 reserves the 24px badge delta without sticking when widening back to 414.
+    let rowSpace = 414;
     let pickerWidth = 24;
     let resizeCb: ResizeObserverCallback | null = null;
     vi.stubGlobal(
@@ -129,6 +145,12 @@ describe("workspaceTabLayout", () => {
         disconnect() {}
       },
     );
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
     const pickerEl = document.createElement("span");
     pickerEl.getBoundingClientRect = () => rect(0, pickerWidth);
     const trailingPickerRef = { current: pickerEl };
@@ -164,22 +186,24 @@ describe("workspaceTabLayout", () => {
 
     // Shrink by 1px into overflow: even if badged picker only expands to 46px (leaving 2px less
     // delta than 24px), rowSpace invariant keeps overflowCount stable at 1 with no loop.
-    rowSpace = 437;
+    rowSpace = 413;
     act(() => resizeCb?.([], {} as ResizeObserver));
     expect(overflowCount).toBe(1);
     pickerWidth = 46;
     act(() => resizeCb?.([], {} as ResizeObserver));
     expect(overflowCount).toBe(1);
 
-    // Widen back +1px to 438px while badge is still mounted: overflow clears to 0 cleanly.
-    rowSpace = 438;
+    // Widen back +1px to 414px while badge is still mounted: overflow clears to 0 cleanly.
+    rowSpace = 414;
     act(() => resizeCb?.([], {} as ResizeObserver));
     expect(overflowCount).toBe(0);
 
-    // Switching to permanent panel (activeIndex -1) updates the visible set with data-instant-reflow.
-    const viewport = container.querySelector("[data-workspace-tabs-viewport]")!;
+    // Switching to permanent panel (activeIndex -1) applies new widths with data-instant-reflow
+    // held across the first frame callback and cleared only after the second frame.
+    const viewport = container.querySelector<HTMLElement>("[data-workspace-tabs-viewport]")!;
     rowSpace = 204;
     pickerWidth = 24;
+    rafQueue.length = 0;
     rerender(
       <WorkspaceTabsScroller
         overflowReservePx={24}
@@ -194,6 +218,16 @@ describe("workspaceTabLayout", () => {
     );
     await act(async () => {});
     expect(viewport).toHaveAttribute("data-instant-reflow", "true");
+    const firstTab = viewport.querySelector<HTMLElement>("[data-workspace-tab]")!;
+    expect(firstTab.style.width).toBe("24px");
+    expect(rafQueue.length).toBeGreaterThanOrEqual(1);
+    const frame1 = rafQueue.shift()!;
+    act(() => frame1(16));
+    expect(viewport).toHaveAttribute("data-instant-reflow", "true");
+    expect(rafQueue.length).toBeGreaterThanOrEqual(1);
+    const frame2 = rafQueue.shift()!;
+    act(() => frame2(32));
+    expect(viewport).not.toHaveAttribute("data-instant-reflow");
   });
 
   it("marks collapsed chips on inactive tabs, moves expanded state on switch, and reports layout", async () => {

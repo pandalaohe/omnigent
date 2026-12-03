@@ -1360,4 +1360,86 @@ describe("browser soft tabs", () => {
     });
     expect(result.current.faviconFor("docs")).toBeUndefined();
   });
+
+  it("preserves a saved same-URL favicon when live restore or url-changed omits faviconUrl, while explicit null clears", async () => {
+    const pngDataUrl = "data:image/png;base64,iVBORw==";
+    const svgDataUrl = "data:image/svg+xml,<svg/>";
+    const docsViewId = browserViewId("session-fav-omitted", "docs");
+    const earlyViewId = browserViewId("session-fav-omitted", "early");
+    const owner = getCurrentUserId() ?? "user-a";
+    writeSessionWorkspaceState("session-fav-omitted", {
+      openBrowsers: ["docs", "early"],
+      selectedBrowserId: "docs",
+      browserPages: {
+        docs: {
+          url: "https://docs.example/",
+          title: "Saved Docs",
+          faviconUrl: pngDataUrl,
+          owner,
+        },
+        early: {
+          url: "https://early.example/",
+          title: "Saved Early",
+          faviconUrl: svgDataUrl,
+          owner,
+        },
+      },
+    });
+    let listener:
+      | ((page: {
+          conversationId: string;
+          url?: string;
+          title?: string;
+          faviconUrl?: string | null;
+        }) => void)
+      | undefined;
+    Object.assign(window, {
+      omnigentDesktop: {
+        browserHasView: vi.fn(async (viewId: string) =>
+          viewId === docsViewId
+            ? {
+                exists: true,
+                url: "https://docs.example/",
+                title: "Live Docs",
+                // Omitted faviconUrl (older shell)
+              }
+            : { exists: false },
+        ),
+        onBrowserUrlChanged: (cb: typeof listener) => {
+          listener = cb;
+          return () => {};
+        },
+      },
+    });
+
+    const { result } = renderHook(() => useBrowserTabs("session-fav-omitted"));
+    await waitFor(() => {
+      expect(result.current.labelFor("docs", 0)).toBe("Live Docs");
+    });
+    // Restore omitted faviconUrl -> preserves saved same-URL icon in live faviconFor.
+    expect(result.current.faviconFor("docs")).toBe(pngDataUrl);
+
+    // Live onBrowserUrlChanged arriving before any snapshot (for `early`) omitting faviconUrl also preserves saved same-URL icon.
+    act(() => {
+      listener?.({
+        conversationId: earlyViewId,
+        url: "https://early.example/",
+        title: "Early Updated",
+      });
+    });
+    expect(result.current.faviconFor("early")).toBe(svgDataUrl);
+    expect(readSavedBrowserPage(earlyViewId)?.faviconUrl).toBe(svgDataUrl);
+
+    // Explicit null on same URL still clears both live and saved favicon.
+    act(() => {
+      listener?.({
+        conversationId: docsViewId,
+        url: "https://docs.example/",
+        title: "Live Docs Cleared",
+        faviconUrl: null,
+      });
+    });
+    expect(result.current.faviconFor("docs")).toBeUndefined();
+    expect(readSavedBrowserPage(docsViewId)?.faviconUrl).toBeUndefined();
+  });
 });

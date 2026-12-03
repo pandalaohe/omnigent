@@ -390,17 +390,26 @@ function parseFaviconCandidate(value) {
 }
 
 async function readBoundedImageResponse(response) {
-  if (!response?.ok) return null;
+  const cancelBody = () => {
+    void response?.body?.cancel?.().catch(() => {});
+  };
+  if (!response?.ok) {
+    cancelBody();
+    return null;
+  }
   const rawType =
     typeof response.headers?.get === "function" ? response.headers.get("content-type") : null;
   const mime = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
-  if (!/^image\/[a-z0-9.+-]+$/.test(mime)) return null;
+  if (!/^image\/[a-z0-9.+-]+$/.test(mime)) {
+    cancelBody();
+    return null;
+  }
   const contentLength =
     typeof response.headers?.get === "function"
       ? Number(response.headers.get("content-length"))
       : Number.NaN;
   if (Number.isFinite(contentLength) && contentLength > MAX_FAVICON_BYTES) {
-    void response.body?.cancel?.().catch(() => {});
+    cancelBody();
     return null;
   }
   let buf;
@@ -414,7 +423,7 @@ async function readBoundedImageResponse(response) {
       if (value) {
         total += value.byteLength;
         if (total > MAX_FAVICON_BYTES) {
-          void reader.cancel().catch(() => {});
+          void reader.cancel?.().catch(() => {});
           return null;
         }
         chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
@@ -425,13 +434,18 @@ async function readBoundedImageResponse(response) {
       buf = await readNextChunk();
       if (!buf) return null;
     } catch {
+      void reader.cancel?.().catch(() => {});
       return null;
     }
   } else if (typeof response.arrayBuffer === "function") {
     const ab = await response.arrayBuffer();
-    if (ab.byteLength > MAX_FAVICON_BYTES) return null;
+    if (!ab || ab.byteLength > MAX_FAVICON_BYTES) {
+      cancelBody();
+      return null;
+    }
     buf = Buffer.from(ab);
   } else {
+    cancelBody();
     return null;
   }
   const dataUrl = `data:${mime};base64,${buf.toString("base64")}`;
@@ -446,20 +460,25 @@ async function fetchGuardedFaviconDataUrl({ url, webContents, checkNavigation, s
   const sessionFetch = webContents.session?.fetch;
   if (typeof sessionFetch !== "function") return null;
   const fetchHop = async (hopUrl, remainingRedirects) => {
-    if (signal?.aborted) return null;
+    if (signal?.aborted || webContents.isDestroyed?.()) return null;
     const candidate = parseFaviconCandidate(hopUrl);
     if (!candidate || candidate.kind !== "remote") return null;
     if (checkNavigation) {
       const verdict = await checkNavigation(candidate.url);
-      if (!verdict?.ok) return null;
+      if (signal?.aborted || webContents.isDestroyed?.() || !verdict?.ok) return null;
     }
     let response;
     try {
       response = await sessionFetch.call(webContents.session, candidate.url, {
         redirect: "manual",
+        credentials: "omit",
         signal,
       });
     } catch {
+      return null;
+    }
+    if (signal?.aborted || webContents.isDestroyed?.()) {
+      void response?.body?.cancel?.().catch(() => {});
       return null;
     }
     if (response && response.status >= 300 && response.status < 400) {
@@ -529,6 +548,7 @@ function attachNavListeners({ conversationId, webContents, send, getEntry, check
   webContents.on("page-title-updated", (_e, title) => {
     emitPageMetadata(webContents.getURL(), title);
   });
+  webContents.on("destroyed", cancelFaviconFetch);
   webContents.on("page-favicon-updated", (_e, favicons) => {
     cancelFaviconFetch();
     const candidates = Array.isArray(favicons)
@@ -554,6 +574,7 @@ function attachNavListeners({ conversationId, webContents, send, getEntry, check
       if (
         index >= candidates.length ||
         controller.signal.aborted ||
+        webContents.isDestroyed?.() ||
         myGen !== navGeneration ||
         myFetchId !== faviconFetchSeq
       ) {
