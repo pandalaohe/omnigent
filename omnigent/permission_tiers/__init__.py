@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 from urllib.parse import urlsplit
 
+from omnigent.tools.exposure import CALL_TOOL, unwrap_meta_call
+
 PermissionTier: TypeAlias = Literal["ask", "plan", "accept-edits", "auto", "full"]
 DenialSource: TypeAlias = Literal["policy", "permission mode", "sandbox", "rule"]
 _logger = logging.getLogger(__name__)
@@ -127,6 +129,7 @@ class TrustedHostContext:
     local_execution: bool = True
     registry_tool_name: str | None = None
     acp_bridge_tool_name: str | None = None
+    acp_meta_exposure: bool = False
     readable_control_file: tuple[str, str] | None = None  # (owning control, resolved file)
     readable_control_subtrees: tuple[str, ...] = ()
 
@@ -973,6 +976,9 @@ def _adapt_unbound_call(
             detail="Malformed tool call",
         )
     try:
+        if name == CALL_TOOL and context.acp_meta_exposure:
+            name, unwrapped = unwrap_meta_call(name, arguments)
+            arguments = dict(unwrapped)
         digest = _digest(arguments)
         native = None
         try:
@@ -1021,6 +1027,11 @@ def _adapt_unbound_call(
         if name == "update_steps":
             # AG's native progress tool updates only the current turn's checklist.
             return ToolIntent(ToolKind.OTHER, name, digest, context, detail="framework-control")
+        if name == "search_tools" and context.acp_meta_exposure:
+            if not re.sub(r"[\s\ufeff]+", "", _required_text(arguments, "query")):
+                raise ValueError("Empty search_tools query")
+            _validate_optional_number(arguments, "limit", integer_only=True)
+            return ToolIntent(ToolKind.READ, name, digest, context, detail="acp-tool-search")
         if name == "call_mcp_tool":
             _validate_agy_argument_keys(name, arguments)
             server = _required_text(arguments, "ServerName")
@@ -4930,6 +4941,7 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
                 explanation = _explanation(intent.command, context.platform, rules.signatures)
                 return TierDecision(Verdict.ASK, f"{name}: {explanation or reason}", rule_id)
         # User-chosen plan tier: reads/delegates/framework questions allowed; mutations denied.
+        # Pi's builtin tool_search may activate deferred tools and stays plan-denied.
         if intent.detail == "tool-search" and tier == "plan":
             return TierDecision(Verdict.DENY, "Plan tier cannot activate deferred tools")
         if intent.kind in (ToolKind.READ, ToolKind.DELEGATE) or intent.detail in (

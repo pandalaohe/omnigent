@@ -119,6 +119,15 @@ from omnigent.native.failure_telemetry import FailureContext
 from omnigent.permission_tiers.pi_private import redact_pi_authority
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.shell_timeouts import shell_dispatch_timeout
+from omnigent.tools.exposure import (
+    CALL_TOOL,
+    CORE_TOOLS,
+    SEARCH_TOOL,
+    meta_tool_schemas,
+    search_catalog,
+    split_catalog,
+    unwrap_meta_call,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -1826,7 +1835,8 @@ class ClaudeNativeToolRelay:
         # Held in memory, not re-read from tool_relay.json: the bridge dir is
         # writable by the session user, so editing the file must not widen
         # what the relay runs.
-        self._advertised_tool_names = _relay_info_tool_names(relay_info)
+        self._allowed_tool_names = _relay_allowed_tool_names(relay_info)
+        self._meta_exposure = relay_info.get("meta_exposure") is True
         self._tool_executor = tool_executor
         self._policy_stop = policy_stop
         self._closed = closed
@@ -1835,20 +1845,36 @@ class ClaudeNativeToolRelay:
         self,
         tools: list[_JsonObject],
         tool_executor: ToolExecutor,
+        *,
+        meta_exposure: bool = False,
     ) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
 
         :param tools: Replacement tool schemas.
         :param tool_executor: Callback dispatching against the updated spec.
+        :param meta_exposure: Advertise core + meta while allowing the full catalog.
         """
-        relay_info = {
-            **self._relay_info,
-            "tools": _normalize_relay_tool_specs(tools),
-            "updated_at": time.time(),
-        }
-        _publish_tool_relay(self._bridge_dir, relay_info)
+        advertised, allowed = _relay_catalogs(tools, meta_exposure=meta_exposure)
+        if allowed is not None:
+            current = self._relay_info.get("tools")
+            advertised = (
+                [tool for tool in current if isinstance(tool, dict)]
+                if isinstance(current, list)
+                else []
+            )
+        relay_info = {**self._relay_info, "tools": advertised}
+        if allowed is None:
+            relay_info.pop("allowed_tools", None)
+            relay_info.pop("meta_exposure", None)
+        else:
+            relay_info["allowed_tools"] = allowed
+            relay_info["meta_exposure"] = True
+        # Catalog publication is the final fallible step. Connection metadata and
+        # its env file stay byte-stable across a catalog-only refresh.
+        _publish_tool_relay(self._bridge_dir, relay_info, write_connection=False)
         self._relay_info = relay_info
-        self._advertised_tool_names = _relay_info_tool_names(relay_info)
+        self._allowed_tool_names = _relay_allowed_tool_names(relay_info)
+        self._meta_exposure = allowed is not None
         self._tool_executor = tool_executor
 
     def close(self) -> None:
@@ -1902,6 +1928,25 @@ def _relay_info_tool_names(relay_info: _JsonObject) -> frozenset[str]:
     if "sys_standing_approval" in names:
         names.add("sys_standing_pass")
     return frozenset(names)
+
+
+def _relay_allowed_tool_names(relay_info: _JsonObject) -> frozenset[str]:
+    """Return the live dispatch allowlist, falling back to the advertised catalog."""
+    allowed = relay_info.get("allowed_tools")
+    if isinstance(allowed, list):
+        return _relay_info_tool_names({"tools": allowed})
+    return _relay_info_tool_names(relay_info)
+
+
+def _relay_catalogs(
+    tools: list[_JsonObject], *, meta_exposure: bool
+) -> tuple[list[_JsonObject], list[_JsonObject] | None]:
+    """Build advertised and allowed catalogs; ``None`` keeps the legacy single catalog."""
+    normalized = _normalize_relay_tool_specs(tools)
+    if not meta_exposure:
+        return normalized, None
+    core, deferred = split_catalog(normalized, CORE_TOOLS)
+    return [*core, *meta_tool_schemas(deferred)], normalized
 
 
 def _ensure_secure_dir(target: Path) -> None:
@@ -10826,15 +10871,20 @@ def _session_tool_relay_file(bridge_dir: Path, session_id: object) -> Path | Non
     return bridge_dir / f"tool_relay.{digest}.json"
 
 
-def _activate_tool_relay(bridge_dir: Path, relay_info: _JsonObject) -> None:
+def _activate_tool_relay(
+    bridge_dir: Path, relay_info: _JsonObject, *, write_connection: bool = True
+) -> None:
     _write_json_file(bridge_dir / _TOOL_RELAY_FILE, relay_info)
-    _write_private_file(
-        bridge_dir / _TOOL_RELAY_ENV_FILE,
-        f"OMNIGENT_RELAY_URL='{relay_info['url']}'\nOMNIGENT_RELAY_TOKEN='{relay_info['token']}'\n",
-    )
+    if write_connection:
+        _write_private_file(
+            bridge_dir / _TOOL_RELAY_ENV_FILE,
+            f"OMNIGENT_RELAY_URL='{relay_info['url']}'\nOMNIGENT_RELAY_TOKEN='{relay_info['token']}'\n",
+        )
 
 
-def _publish_tool_relay(bridge_dir: Path, relay_info: _JsonObject) -> None:
+def _publish_tool_relay(
+    bridge_dir: Path, relay_info: _JsonObject, *, write_connection: bool = True
+) -> None:
     with _bridge_metadata_write_lock(bridge_dir):
         config = _read_json_file(bridge_dir / _CONFIG_FILE)
         active = config.get("active_session_id") or config.get("conversation_id")
@@ -10845,7 +10895,7 @@ def _publish_tool_relay(bridge_dir: Path, relay_info: _JsonObject) -> None:
             _write_json_file(candidate, relay_info)
             if active != relay_info["session_id"]:
                 return
-        _activate_tool_relay(bridge_dir, relay_info)
+        _activate_tool_relay(bridge_dir, relay_info, write_connection=write_connection)
 
 
 def start_tool_relay(
@@ -10858,6 +10908,7 @@ def start_tool_relay(
     session_id: str | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
     permission_tier_control: Callable[[_JsonObject], Awaitable[_JsonObject]] | None = None,
+    meta_exposure: bool = False,
 ) -> ClaudeNativeToolRelay:
     """
     Start the shared relay for native-harness Omnigent tool calls.
@@ -10884,6 +10935,7 @@ def start_tool_relay(
         for each ``/hook/observe-tool`` payload; the runner uses it to
         record native file-mutating tool calls in the session's filesystem
         registry.
+    :param meta_exposure: Advertise core + meta while allowing the full catalog.
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
@@ -10894,7 +10946,7 @@ def start_tool_relay(
         # which any command the agent runs does. The MCP bridge forwards only
         # advertised names, so refuse the rest. Check and pick the executor in
         # one loop step: update_tools swaps both on this loop.
-        if name not in relay._advertised_tool_names:
+        if name not in relay._allowed_tool_names:
             _logger.warning(
                 "tool relay refused unadvertised tool %r for session=%s",
                 name,
@@ -10917,15 +10969,20 @@ def start_tool_relay(
         file_change_observer=file_change_observer,
         permission_tier_control=permission_tier_control,
         policy_stop=policy_stop,
+        meta_exposure=lambda: relay._meta_exposure,
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
+    advertised, allowed = _relay_catalogs(tools, meta_exposure=meta_exposure)
     relay_info: _JsonObject = {
         "url": advertised_url,
         "token": token,
-        "tools": _normalize_relay_tool_specs(tools),
+        "tools": advertised,
         "pid": os.getpid(),
         "updated_at": time.time(),
     }
+    if allowed is not None:
+        relay_info["allowed_tools"] = allowed
+        relay_info["meta_exposure"] = True
     if session_id is not None:
         relay_info["session_id"] = session_id
         if policy_client is not None:
@@ -11215,6 +11272,7 @@ def _tool_relay_handler_factory(
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
     permission_tier_control: Callable[[_JsonObject], Awaitable[_JsonObject]] | None = None,
     policy_stop: threading.Event,
+    meta_exposure: Callable[[], bool] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -11347,6 +11405,9 @@ def _tool_relay_handler_factory(
                 return
             if not isinstance(arguments, dict):
                 arguments = {}
+            if name == CALL_TOOL and meta_exposure is not None and meta_exposure():
+                self._send_json(_mcp_error("raw call_tool is not accepted by the tool relay"))
+                return
             request_id = payload.get("request_id")
 
             def register(future: Future[object]) -> None:
@@ -12145,15 +12206,13 @@ def _is_relay_tool_call(params: object, bridge_dir: Path) -> bool:
     :param bridge_dir: Bridge directory used to resolve the active relay.
     :returns: ``True`` when the named tool is served by the relay.
     """
-    if not isinstance(params, dict):
-        return False
-    name = params.get("name")
-    if not isinstance(name, str) or not name:
-        return False
     try:
-        return name in _read_relay_tool_names(bridge_dir)
+        resolved = _resolve_mcp_tool_call(params, bridge_dir)
     except Exception:  # noqa: BLE001 - relay lookup failure means "not relayed"
         return False
+    return isinstance(resolved, _ResolvedMcpCall) and not (
+        resolved.meta_exposure and resolved.name == SEARCH_TOOL
+    )
 
 
 class _McpProgressHeartbeat:
@@ -12252,24 +12311,31 @@ def _handle_and_write_mcp_request(
     :param request_slots: Concurrency slot released after the response.
     :returns: None after the response is written.
     """
-    # Heartbeat relay calls only: execution and approval waits are bounded.
-    progress_token = (
-        _extract_progress_token(params)
-        if method == "tools/call" and _is_relay_tool_call(params, bridge_dir)
-        else None
-    )
-    heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
     if state is None:
         state = _McpRequestState(release_slot=request_slots.release)
-    state.heartbeat = heartbeat
     if state.cancelled.is_set():
         state.finish()
         return
-    context_token = _MCP_REQUEST_STATE.set(state)
-    cancel_token = _MCP_CALL_CANCEL_EVENT.set(state.cancelled)
+    context_token = None
+    cancel_token = None
     try:
+        # Resolution is fallible metadata I/O. Keep it inside the request's
+        # error/cleanup boundary, but construct heartbeat only after it succeeds.
+        resolved_call = (
+            _resolve_mcp_tool_call(params, bridge_dir) if method == "tools/call" else None
+        )
+        progress_token = (
+            _extract_progress_token(params)
+            if isinstance(resolved_call, _ResolvedMcpCall)
+            and not (resolved_call.meta_exposure and resolved_call.name == SEARCH_TOOL)
+            else None
+        )
+        heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
+        state.heartbeat = heartbeat
+        context_token = _MCP_REQUEST_STATE.set(state)
+        cancel_token = _MCP_CALL_CANCEL_EVENT.set(state.cancelled)
         with heartbeat:
-            result = _handle_mcp_request(method, params, bridge_dir)
+            result = _handle_mcp_request(method, params, bridge_dir, resolved_call=resolved_call)
         response: _JsonObject = {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -12285,8 +12351,10 @@ def _handle_and_write_mcp_request(
         if not state.cancelled.is_set():
             _write_jsonrpc(response, stdout_lock, framed=framed)
     finally:
-        _MCP_CALL_CANCEL_EVENT.reset(cancel_token)
-        _MCP_REQUEST_STATE.reset(context_token)
+        if cancel_token is not None:
+            _MCP_CALL_CANCEL_EVENT.reset(cancel_token)
+        if context_token is not None:
+            _MCP_REQUEST_STATE.reset(context_token)
         state.finish()
 
 
@@ -12294,6 +12362,8 @@ def _handle_mcp_request(
     method: str,
     params: object,
     bridge_dir: Path,
+    *,
+    resolved_call: _ResolvedMcpCall | _JsonObject | None = None,
 ) -> _JsonObject:
     """
     Handle one MCP request.
@@ -12322,7 +12392,7 @@ def _handle_mcp_request(
     if method == "tools/list":
         return {"tools": _relay_mcp_tool_schemas(bridge_dir)}
     if method == "tools/call":
-        return _call_mcp_tool(params, bridge_dir)
+        return _call_mcp_tool(params, bridge_dir, resolved_call=resolved_call)
     if method == "ping":
         return {}
     return {}
@@ -12361,27 +12431,89 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     }
 
 
-def _call_mcp_tool(
-    params: object,
-    bridge_dir: Path,
-) -> _JsonObject:
-    """
-    Execute one MCP tool call through the active relay.
+class _ResolvedMcpCall(NamedTuple):
+    name: str
+    arguments: _JsonObject
+    meta_exposure: bool
 
-    :param params: MCP tool-call params, e.g.
-        ``{"name": "list_comments", "arguments": {}}``.
-    :param bridge_dir: Bridge directory path used to read the
-        active tool relay.
-    :returns: MCP tool-call result.
-    """
+
+def _resolve_mcp_tool_call(params: object, bridge_dir: Path) -> _ResolvedMcpCall | _JsonObject:
+    """Resolve and validate one call before heartbeat or dispatch."""
     if not isinstance(params, dict):
         return _mcp_error("tool call params must be an object")
     name = params.get("name")
-    arguments = params.get("arguments")
-    if not isinstance(name, str) or name not in _read_relay_tool_names(bridge_dir):
+    if not isinstance(name, str):
         return _mcp_error(f"unknown tool: {name!r}")
-    if not isinstance(arguments, dict):
+    arguments = params.get("arguments")
+    relay_info = _read_relay_info(bridge_dir)
+    meta_exposure = relay_info.get("meta_exposure") is True
+    advertised_names = {
+        tool_name
+        for spec in _read_relay_tool_specs(bridge_dir)
+        if isinstance((tool_name := spec.get("name")), str)
+    }
+
+    if meta_exposure and name == SEARCH_TOOL:
+        if name not in advertised_names:
+            return _mcp_error(f"unknown tool: {name!r}")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        if not isinstance(arguments.get("query"), str):
+            return _mcp_error("search_tools requires a string query")
+        limit = arguments.get("limit", 8)
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return _mcp_error("search_tools limit must be an integer")
+        return _ResolvedMcpCall(name, arguments, True)
+
+    if meta_exposure and name == CALL_TOOL:
+        if name not in advertised_names:
+            return _mcp_error(f"unknown tool: {name!r}")
+        if not isinstance(arguments, dict):
+            return _mcp_error("call_tool arguments must be an object")
+        try:
+            name, unwrapped_arguments = unwrap_meta_call(name, arguments)
+        except ValueError as exc:
+            return _mcp_error(str(exc))
+        arguments = dict(unwrapped_arguments)
+    elif not isinstance(arguments, dict):
         arguments = {}
+
+    if name not in _relay_allowed_tool_names(relay_info):
+        return _mcp_error(f"unknown tool: {name!r}")
+    return _ResolvedMcpCall(name, arguments, meta_exposure)
+
+
+def _call_mcp_tool(
+    params: object,
+    bridge_dir: Path,
+    *,
+    resolved_call: _ResolvedMcpCall | _JsonObject | None = None,
+) -> _JsonObject:
+    """Execute one pre-resolved MCP tool call through the active relay."""
+    resolved = (
+        resolved_call if resolved_call is not None else _resolve_mcp_tool_call(params, bridge_dir)
+    )
+    if isinstance(resolved, dict):
+        return resolved
+    name, arguments, meta_exposure = resolved
+    if meta_exposure and name == SEARCH_TOOL:
+        query = arguments["query"]
+        limit = arguments.get("limit", 8)
+        try:
+            advertised_names = {
+                tool_name
+                for spec in _read_relay_tool_specs(bridge_dir)
+                if isinstance((tool_name := spec.get("name")), str)
+            }
+            _, deferred = split_catalog(
+                _read_relay_allowed_tool_specs(bridge_dir), frozenset(advertised_names)
+            )
+            matches = search_catalog(deferred, cast(str, query), cast(int, limit))
+        except ValueError as exc:
+            return _mcp_error(str(exc))
+        return _mcp_response_from_tool_result(
+            {"tools": [_mcp_tool_schema_from_spec(match) for match in matches]}
+        )
     return _call_relay_tool(bridge_dir, name, arguments)
 
 
@@ -12394,26 +12526,43 @@ def _read_relay_tool_names(bridge_dir: Path) -> set[str]:
     :returns: Set of callable names for the per-turn relay,
         e.g. ``{"sys_terminal_launch"}``.
     """
-    return set(_relay_info_tool_names({"tools": _read_relay_tool_specs(bridge_dir)}))
+    relay_info = _read_relay_info(bridge_dir)
+    names = set(_relay_allowed_tool_names(relay_info))
+    names.update(_relay_info_tool_names(relay_info))
+    return names
 
 
-def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
-    """
-    Return active relay tool schemas.
-
-    :param bridge_dir: Bridge directory path used to read
-        ``tool_relay.json``.
-    :returns: Normalized tool schema dicts. Missing or malformed
-        relay files return an empty list.
-    """
+def _read_relay_info(bridge_dir: Path) -> _JsonObject:
+    """Read the active relay advertisement, including its optional allowed catalog."""
     relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
     active = read_active_session_id(bridge_dir)
     candidate = _session_tool_relay_file(bridge_dir, active)
     if candidate is not None and (current := _read_json_file(candidate)):
         relay = current
     if active and relay.get("session_id") not in (None, active):
+        return {}
+    return relay
+
+
+def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
+    """
+    Return active advertised relay tool schemas.
+
+    :param bridge_dir: Bridge directory path used to read
+        ``tool_relay.json``.
+    :returns: Normalized tool schema dicts. Missing or malformed
+        relay files return an empty list.
+    """
+    raw_tools = _read_relay_info(bridge_dir).get("tools")
+    if not isinstance(raw_tools, list):
         return []
-    raw_tools = relay.get("tools") if isinstance(relay, dict) else None
+    return [tool for tool in raw_tools if isinstance(tool, dict)]
+
+
+def _read_relay_allowed_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
+    """Return the full live dispatch catalog, falling back to advertised tools."""
+    relay = _read_relay_info(bridge_dir)
+    raw_tools = relay.get("allowed_tools", relay.get("tools"))
     if not isinstance(raw_tools, list):
         return []
     return [tool for tool in raw_tools if isinstance(tool, dict)]

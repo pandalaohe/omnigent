@@ -213,6 +213,7 @@ def evaluate_host_tool(
     readable_control_subtrees: tuple[str, ...] = (),
     auto_approval_floor: bool | Literal["narrow"] = False,
     acp_bridge_tool_name: str | None = None,
+    acp_meta_exposure: bool = False,
 ) -> TierDecision:
     """Adapt with local filesystem facts; unprovable or failed checks allow and log."""
     try:
@@ -244,6 +245,7 @@ def evaluate_host_tool(
             local_execution=local_execution,
             registry_tool_name=registry_tool_name,
             acp_bridge_tool_name=acp_bridge_tool_name,
+            acp_meta_exposure=acp_meta_exposure,
             readable_control_file=readable_control_file,
             readable_control_subtrees=readable_control_subtrees,
         )

@@ -38,11 +38,14 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay, ToolExecutor
 
+from omnigent.tools.exposure import CORE_TOOLS, meta_tool_schemas, split_catalog
+
 logger = logging.getLogger(__name__)
 
 # Global kill switch (any of "0"/"false"/"no" disables). Per-executor config may
 # also disable it (the generic ``acp`` harness exposes a per-agent knob).
 _ENV_KILL_SWITCH = "OMNIGENT_ACP_MCP"
+_ENV_TOOL_EXPOSURE = "OMNIGENT_TOOL_EXPOSURE"
 
 # agy 1.5.20 dropped a synthetic tool between 56,225 and 56,250 description
 # bytes. Leave room for agy's conversion and tool namespacing.
@@ -684,8 +687,22 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
 _TOOLS_CHANGED_AWAIT_TIMEOUT_S = 2.0
 
 
+def _meta_exposure_enabled(compact_for_agy: bool) -> bool:
+    return compact_for_agy and os.environ.get(_ENV_TOOL_EXPOSURE, "").strip().lower() != "legacy"
+
+
 def _prepare_tools(tools: list[_JsonObject], *, compact_for_agy: bool) -> list[_JsonObject]:
+    if _meta_exposure_enabled(compact_for_agy):
+        return list(tools)
     return _fit_agy_mcp_catalog(tools) if compact_for_agy else list(tools)
+
+
+def _advertised_tools(tools: list[_JsonObject], *, compact_for_agy: bool) -> list[_JsonObject]:
+    """Return the session's fixed advertisement from the prepared allowed catalog."""
+    if not _meta_exposure_enabled(compact_for_agy):
+        return tools
+    core, deferred = split_catalog(tools, CORE_TOOLS)
+    return [*core, *meta_tool_schemas(deferred)]
 
 
 def _tools_fingerprint(tools: list[_JsonObject]) -> str:
@@ -742,7 +759,10 @@ class OmnigentAcpMcp:
         # ``None`` = not yet resolved; a list (possibly empty) = resolved+cached.
         self._acp_servers: list[_JsonObject] | None = None
         self._published_tools_json: str | None = None
+        self._published_allowed_tools_json: str | None = None
         self._published_tool_names: frozenset[str] | None = None
+        self._published_allowed_tool_names: frozenset[str] | None = None
+        self._meta_exposure: bool = False
         self._notification_pending: bool = False
         self._notification_seq: int = 0
 
@@ -750,6 +770,16 @@ class OmnigentAcpMcp:
     def advertised_tool_names(self) -> frozenset[str] | None:
         """Tool names currently published in the live relay, or ``None`` if inactive."""
         return self._published_tool_names
+
+    @property
+    def allowed_tool_names(self) -> frozenset[str] | None:
+        """Full live dispatch catalog used to validate an inner call."""
+        return self._published_allowed_tool_names
+
+    @property
+    def meta_exposure_enabled(self) -> bool:
+        """Whether this relay was started with the meta pair, not a same-named real tool."""
+        return self._meta_exposure
 
     def session_new_servers(
         self,
@@ -806,6 +836,7 @@ class OmnigentAcpMcp:
             )
 
             prepared = _prepare_tools(tools, compact_for_agy=compact_for_agy)
+            advertised = _advertised_tools(prepared, compact_for_agy=compact_for_agy)
             # Secure per-relay bridge dir under the allow-listed ACP-MCP root,
             # carrying a token-only bridge.json → serve-mcp serves ONLY the relay
             # tools (no raw sys_os_* fs tools; the ACP agent owns those).
@@ -815,18 +846,24 @@ class OmnigentAcpMcp:
                 tools=prepared,
                 tool_executor=tool_executor,
                 loop=loop,
+                meta_exposure=_meta_exposure_enabled(compact_for_agy),
             )
-            self._published_tools_json = _tools_fingerprint(prepared)
+            self._published_tools_json = _tools_fingerprint(advertised)
+            self._published_allowed_tools_json = _tools_fingerprint(prepared)
             self._published_tool_names = frozenset(
+                name for spec in advertised if isinstance((name := spec.get("name")), str) and name
+            )
+            self._published_allowed_tool_names = frozenset(
                 name for spec in prepared if isinstance((name := spec.get("name")), str) and name
             )
+            self._meta_exposure = _meta_exposure_enabled(compact_for_agy)
             self._notification_pending = False
             self._notification_seq += 1
             self._acp_servers = _to_acp_mcp_servers(build_mcp_config(self._bridge_dir))
             logger.info(
                 "acp[%s] Omnigent MCP relay ready (%d builtin tools bridged)",
                 self._label,
-                len(prepared),
+                len(advertised),
             )
             return self._acp_servers
         except Exception as exc:  # noqa: BLE001 — MCP is additive; never break a turn
@@ -850,15 +887,34 @@ class OmnigentAcpMcp:
         if self._relay is None:
             return False
         prepared = _prepare_tools(tools, compact_for_agy=compact_for_agy)
-        fingerprint = _tools_fingerprint(prepared)
-        if fingerprint == self._published_tools_json:
+        allowed_fingerprint = _tools_fingerprint(prepared)
+        if allowed_fingerprint == self._published_allowed_tools_json:
             return False
-        self._relay.update_tools(prepared, tool_executor)
-        self._published_tools_json = fingerprint
-        self._published_tool_names = frozenset(
+        meta_exposure = _meta_exposure_enabled(compact_for_agy)
+        advertised: list[_JsonObject] = []
+        if meta_exposure:
+            advertised_fingerprint = self._published_tools_json
+            advertised_changed = False
+        else:
+            advertised = _advertised_tools(prepared, compact_for_agy=compact_for_agy)
+            advertised_fingerprint = _tools_fingerprint(advertised)
+            advertised_changed = advertised_fingerprint != self._published_tools_json
+        self._relay.update_tools(
+            prepared,
+            tool_executor,
+            meta_exposure=meta_exposure,
+        )
+        self._published_tools_json = advertised_fingerprint
+        self._published_allowed_tools_json = allowed_fingerprint
+        self._published_allowed_tool_names = frozenset(
             name for spec in prepared if isinstance((name := spec.get("name")), str) and name
         )
-        return True
+        if not meta_exposure:
+            self._published_tool_names = frozenset(
+                name for spec in advertised if isinstance((name := spec.get("name")), str) and name
+            )
+        self._meta_exposure = meta_exposure
+        return advertised_changed
 
     def _notify_tools_changed(self, bridge_dir: Path) -> bool:
         from omnigent.harnesses.claude_native.bridge import post_tools_changed
@@ -895,7 +951,7 @@ class OmnigentAcpMcp:
                 tool_executor=tool_executor,
                 compact_for_agy=compact_for_agy,
             )
-            if tools_changed:
+            if tools_changed and not _meta_exposure_enabled(compact_for_agy):
                 self._notification_pending = True
             if not self._notification_pending:
                 return
@@ -923,7 +979,7 @@ class OmnigentAcpMcp:
                     len(self._published_tool_names or ()),
                 )
         except Exception as exc:  # noqa: BLE001 — MCP refresh is additive; never break a turn
-            self._notification_pending = True
+            self._notification_pending = not _meta_exposure_enabled(compact_for_agy)
             self._notification_seq += 1
             logger.warning(
                 "acp[%s] Omnigent MCP relay refresh failed: %s",
@@ -945,6 +1001,9 @@ class OmnigentAcpMcp:
             shutil.rmtree(self._bridge_dir, ignore_errors=True)
             self._bridge_dir = None
         self._published_tools_json = None
+        self._published_allowed_tools_json = None
         self._published_tool_names = None
+        self._published_allowed_tool_names = None
+        self._meta_exposure = False
         self._notification_pending = False
         self._notification_seq += 1
