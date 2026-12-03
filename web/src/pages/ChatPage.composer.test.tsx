@@ -12525,25 +12525,54 @@ describe("Composer viewing marker", () => {
   function renderViewingComposer(conversationId = "conv_viewing") {
     const previous = useChatStore.getState();
     onTestFinished(() => useChatStore.setState(previous, true));
-    setComposerState({ conversationId, skills: [] });
+    setComposerState({ conversationId, sessionHarness: "claude-sdk", skills: [] });
     const onSend = vi.fn();
     const props = composerProps({ onSend });
-    render(
-      <CapabilitiesProvider
-        info={{
-          ...FALLBACK_SERVER_INFO,
-          features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
-        }}
-      >
-        <QueryClientProvider client={new QueryClient()}>
-          <TooltipProvider>
-            <Composer {...props} />
-          </TooltipProvider>
-        </QueryClientProvider>
-      </CapabilitiesProvider>,
-    );
-    return { onSend, props };
+    const mount = () =>
+      render(
+        <CapabilitiesProvider
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
+          }}
+        >
+          <QueryClientProvider client={new QueryClient()}>
+            <TooltipProvider>
+              <Composer {...props} />
+            </TooltipProvider>
+          </QueryClientProvider>
+        </CapabilitiesProvider>,
+      );
+    return { onSend, props, mount, ...mount() };
   }
+
+  it("keeps the recalled Viewing exclusion when the composer remounts", () => {
+    const id = "conv_viewing_recalled_remount";
+    const { onSend, unmount, mount } = renderViewingComposer(id);
+    act(() => {
+      publishActiveViewingTarget(id, { kind: "workspace", path: "src/live.ts" });
+      useChatStore.setState({
+        queuedMessages: [
+          {
+            conversationId: id,
+            queueId: "recalled",
+            text: "exclude the file",
+            viewingDismissed: true,
+          },
+        ],
+      });
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit queued message" }));
+    expect(textarea()).toHaveValue("exclude the file");
+    unmount();
+
+    mount();
+    expect(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" })).toBeChecked();
+    expect(textarea()).toHaveValue("exclude the file");
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend.mock.calls[0]?.[0]).toBe("exclude the file");
+  });
 
   it.each(["failed_viewing", undefined])(
     "keeps the submitted Viewing choice for an unchanged restored retry (id %s)",

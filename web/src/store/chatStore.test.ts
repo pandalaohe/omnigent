@@ -160,6 +160,7 @@ import {
   committedItemProvesDelivery,
   takeFailedSendDraft,
   restoredSendDraftUnchanged,
+  restoredViewingDismissal,
   consumePendingInitialPrompt,
   ensureConversationStreamed,
   handleSessionEvent,
@@ -31326,14 +31327,21 @@ describe("a send cut off by a reload", () => {
   });
 
   it("keeps different Viewing choices in separate, user-controlled entries after reload", async () => {
-    seedSession("conv_reload", []);
-    rememberUnsentSend("conv_reload", {
+    const id = "conv_reload";
+    seedSession(id, []);
+    rememberRestoredSend(id, {
+      stableId: "stable_composer",
+      text: "retry without the file",
+      authorId: "user_a",
+      viewingDismissed: true,
+    });
+    rememberUnsentSend(id, {
       stableId: "stable_first",
       text: "exclude the file",
       authorId: "user_a",
       viewingDismissed: true,
     });
-    rememberQueuedSends("conv_reload", [
+    rememberQueuedSends(id, [
       {
         stableId: "stable_second",
         text: "include the file",
@@ -31342,7 +31350,7 @@ describe("a send cut off by a reload", () => {
       },
     ]);
 
-    await useChatStore.getState().switchTo("conv_reload");
+    await useChatStore.getState().switchTo(id);
     expect(useChatStore.getState().failedSendDraft).toBeNull();
     expect(useChatStore.getState().queuedMessages).toMatchObject([
       {
@@ -31358,10 +31366,81 @@ describe("a send cut off by a reload", () => {
         requiresRetry: true,
       },
     ]);
-    expect(peekQueuedSends("conv_reload")).toMatchObject([
+    expect(peekQueuedSends(id)).toMatchObject([
       { stableId: "stable_first", viewingDismissed: true },
       { stableId: "stable_second", viewingDismissed: false },
     ]);
+
+    publishActiveViewingTarget(id, { kind: "workspace", path: "src/live.ts" });
+    setViewingIncluded(id, true);
+    onTestFinished(resetActiveViewingTargetsForTests);
+    const posted: string[] = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith(`/v1/sessions/${id}/events`) && init?.method === "POST") {
+        posted.push(JSON.parse(String(init.body)).data.content[0].text);
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const queueRow = useChatStore.getState().queuedMessages[1]!;
+    useChatStore.getState().steerMessage(queueRow.queueId);
+    await vi.waitFor(() => expect(posted).toEqual(["include the file\n\n[Viewing: src/live.ts]"]));
+
+    const chat = useChatStore.getState();
+    expect(chat.restoredSendDraft?.stableId).toBe("stable_composer");
+    expect(peekRestoredSend(id)?.stableId).toBe("stable_composer");
+    const text = "retry without the file";
+    const suppressed = restoredViewingDismissal(
+      chat.restoredSendDraft,
+      id,
+      text,
+      undefined,
+      undefined,
+    );
+    const delivery = prepareViewingDelivery({ text }, id, { suppressed });
+    await chat.send(delivery.text, "agent_xyz", undefined, { viewingDismissed: suppressed });
+    expect(posted).toEqual([
+      "include the file\n\n[Viewing: src/live.ts]",
+      "retry without the file",
+    ]);
+    expect(peekRestoredSend(id)).toBeNull();
+  });
+
+  it("retries a recovered grid queue row using its session's bound agent", async () => {
+    const id = "conv_reload";
+    seedSession(id, []);
+    rememberQueuedSends(id, [
+      {
+        stableId: "stable_grid_retry",
+        text: "retry in grid",
+        authorId: "user_a",
+        viewingDismissed: true,
+      },
+      {
+        stableId: "stable_other",
+        text: "keep queued",
+        authorId: "user_a",
+        viewingDismissed: false,
+      },
+    ]);
+    await useChatStore.getState().switchTo(id);
+    const [row, other] = useChatStore.getState().queuedMessages;
+    expect(row).toMatchObject({ stableId: "stable_grid_retry", requiresRetry: true });
+    expect(row?.agentId).toBeUndefined();
+
+    await useChatStore.getState().switchTo(null);
+    expect(useChatStore.getState().boundAgentId).toBeNull();
+    expect(conversationRegistry.peek(id)?.getState().boundAgentId).toBe("agent_xyz");
+    useChatStore.getState().steerMessage(row!.queueId);
+    await vi.waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        `/v1/sessions/${id}/events`,
+        expect.objectContaining({
+          method: "POST",
+          body: expect.stringContaining('"stable_id":"stable_grid_retry"'),
+        }),
+      ),
+    );
+    expect(useChatStore.getState().queuedMessages).toEqual([other]);
   });
 
   it("joins an unanswered send and the queue behind it into one new message, keeping reply cards", async () => {

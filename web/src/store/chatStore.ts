@@ -3000,14 +3000,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   steerMessage: (queueId) => {
     const s = get();
     const target = s.queuedMessages.find((m) => m.queueId === queueId);
-    const agentId = target?.agentId ?? s.boundAgentId;
-    if (target === undefined || agentId === null) return;
+    if (target === undefined) return;
+    const targetState = queueTarget(get, target.conversationId)?.state;
+    const agentId = target.agentId ?? targetState?.boundAgentId;
+    if (!agentId) return;
     if (sideChatSettingsPending(target.conversationId)) return;
     if (waitsForHost(s.queuedMessages, target.conversationId)) return;
     if (target.command === "compact" && rejectBusyCompact(target.conversationId)) return;
     // Nothing can be steered past a first message still held for startup; it stays queued.
-    const targetState = setterForState(target.conversationId);
-    if (targetState !== null && holdsInitialDraft(targetState)) return;
+    if (targetState !== undefined && holdsInitialDraft(targetState)) return;
     // Remove BEFORE the POST so a concurrent flush can't also send it.
     setActive({ queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId) });
     const delivery = prepareViewingDeliveryForQueued(target);
@@ -3393,10 +3394,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const pinnedId = opts?.pinnedConversationId ?? null;
     const pinnedSetter: typeof setActive = pinnedId === null ? setActive : setterFor(pinnedId);
     const pinnedState = pinnedId === null ? get() : setterForState(pinnedId);
-    const retryId =
-      opts?.retryingUpload || opts?.external ? null : (pinnedState?.pendingRetryStableId ?? null);
-    const restoredDraft =
-      opts?.retryingUpload || opts?.external ? null : (pinnedState?.restoredSendDraft ?? null);
+    // An explicit stable id identifies a message already submitted, including
+    // a queue row. Legacy background rows can still arrive without one.
+    const consumesComposer =
+      opts?.stableId === undefined &&
+      !opts?.backgroundQueue &&
+      !opts?.retryingUpload &&
+      !opts?.external;
+    const retryId = consumesComposer ? (pinnedState?.pendingRetryStableId ?? null) : null;
+    const restoredDraft = consumesComposer ? (pinnedState?.restoredSendDraft ?? null) : null;
     // Submitting consumes what the composer held, a restored failed send
     // included: drop its tracker too, or delivery evidence for that send could
     // later retract a NEW draft that merely repeats the same text.
@@ -3405,7 +3411,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
     const composerConversationId =
       restoredDraft?.conversationId ?? pinnedId ?? get().conversationId;
-    if (!opts?.retryingUpload && composerConversationId !== null)
+    if (consumesComposer && composerConversationId !== null)
       forgetRestoredSend(composerConversationId);
     const baseDraft = opts?.viewingBaseDraft;
     const viewingSource = toSentViewingSource(baseDraft);

@@ -3796,8 +3796,8 @@ function ComposerImpl(
         : undefined;
     const restored = promoted ?? (conversationId ? getSessionDraft(conversationId) : undefined);
     const restoredFiles = restored?.files ?? [];
-    queuedViewingDismissed.current = restored?.queuedViewingDismissed;
     loadDraft({ text: restored?.text ?? "", ...restored, files: restoredFiles });
+    queuedViewingDismissed.current = restored?.queuedViewingDismissed;
     attachmentsRef.current.restoreFiles(restoredFiles);
     restoreTaggedMentionsRef.current(restored?.mentions);
     dirtyRef.current = false;
@@ -4227,8 +4227,9 @@ function ComposerImpl(
     hasMentions ||
     localReviewComments.length > 0;
   useEffect(() => {
-    if (!hasDraft) queuedViewingDismissed.current = undefined;
-  }, [hasDraft]);
+    if (settledConversationId === conversationId && !hasDraft)
+      queuedViewingDismissed.current = undefined;
+  }, [conversationId, hasDraft, settledConversationId]);
   const showInterruptButton =
     isWorking &&
     (!hasDraft ||
