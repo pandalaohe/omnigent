@@ -4407,3 +4407,97 @@ describe("WorkspacePanel desktop menu commands", () => {
     expect(onReveal).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("WorkspacePanel priority collapse and icons", () => {
+  it("renders file-type icons on file tabs and site favicons with globe fallback on browser tabs", async () => {
+    const viewA = browserViewId("conv_icons", "a");
+    const viewB = browserViewId("conv_icons", "b");
+    writeSessionWorkspaceState("conv_icons", {
+      openBrowsers: ["a", "b"],
+      selectedBrowserId: "a",
+    });
+    Object.assign(window, {
+      omnigentDesktop: {
+        browserHasView: vi.fn(async (id: string) =>
+          id === viewA
+            ? {
+                exists: true,
+                url: "https://docs.example/",
+                title: "Docs",
+                faviconUrl: "https://docs.example/favicon.ico",
+              }
+            : id === viewB
+              ? { exists: true, url: "https://plain.example/", title: "Plain" }
+              : { exists: false },
+        ),
+      },
+    });
+    renderWorkspace({
+      conversationId: "conv_icons",
+      showBrowserTab: true,
+      openFiles: ["src/App.tsx", "notes.md"],
+      selectedFilePath: "src/App.tsx",
+    });
+
+    await screen.findByRole("tab", { name: "Docs" });
+    const viewport = screen
+      .getByRole("toolbar", { name: "Workspace tabs" })
+      .querySelector("[data-workspace-tabs-viewport]")!;
+    expect(viewport.querySelectorAll("[data-file-type-icon], [data-file-type]")).toHaveLength(2);
+    const favicon = viewport.querySelector<HTMLImageElement>(
+      'img[src="https://docs.example/favicon.ico"]',
+    );
+    expect(favicon).not.toBeNull();
+    // Broken favicon falls back cleanly to the globe icon.
+    fireEvent.error(favicon!);
+    expect(viewport.querySelector('img[src="https://docs.example/favicon.ico"]')).toBeNull();
+  });
+
+  it("collapses inactive tabs to 24px icon chips, caps the active tab, and switches on click or arrow keys", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(280);
+    const { openFileViewer, rerender } = renderWorkspace({
+      openFiles: ["src/a.ts", "src/b.py", "src/c.md", "src/d.json"],
+      selectedFilePath: "src/b.py",
+    });
+
+    const viewport = screen
+      .getByRole("toolbar", { name: "Workspace tabs" })
+      .querySelector<HTMLElement>("[data-workspace-tabs-viewport]")!;
+    const tabs = Array.from(viewport.querySelectorAll<HTMLElement>("[data-workspace-tab]"));
+    expect(tabs).toHaveLength(4);
+    expect(tabs[0]).toHaveAttribute("data-collapsed-chip", "true");
+    expect(tabs[0].style.width).toBe("24px");
+    expect(tabs[1]).not.toHaveAttribute("data-collapsed-chip");
+    expect(Number.parseFloat(tabs[1].style.width)).toBeLessThanOrEqual(180);
+    expect(tabs[2]).toHaveAttribute("data-collapsed-chip", "true");
+    expect(tabs[3]).toHaveAttribute("data-collapsed-chip", "true");
+
+    // Active tab exposes working More (...) menu + Close control; chips hide per-tab Close.
+    const moreBtn = screen.getByRole("button", { name: "More actions for b.py" });
+    fireEvent.pointerDown(moreBtn, { button: 0 });
+    expect(await screen.findByRole("menuitem", { name: "Close other tabs" })).toBeInTheDocument();
+
+    // Clicking a chip switches selection, and ArrowRight navigates across chips.
+    fireEvent.click(tabs[2]);
+    expect(openFileViewer).toHaveBeenCalledWith("src/c.md");
+    rerender({ selectedFilePath: "src/c.md" });
+    await act(async () => {});
+    const updated = Array.from(viewport.querySelectorAll<HTMLElement>("[data-workspace-tab]"));
+    expect(updated[1]).toHaveAttribute("data-collapsed-chip", "true");
+    expect(updated[2]).not.toHaveAttribute("data-collapsed-chip");
+
+    updated[2].focus();
+    fireEvent.keyDown(updated[2], { key: "ArrowRight" });
+    expect(document.activeElement).toBe(updated[3]);
+  });
+
+  it("shows overflow count on Select panel when even chips do not fit", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(160);
+    renderWorkspace({
+      openFiles: Array.from({ length: 10 }, (_, idx) => `src/file-${idx}.ts`),
+      selectedFilePath: "src/file-0.ts",
+    });
+    const picker = screen.getByRole("button", { name: "Select panel" });
+    expect(picker.textContent).toContain("+");
+  });
+});

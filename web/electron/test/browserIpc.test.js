@@ -2244,6 +2244,48 @@ describe("browserIpc — url live-tracking", () => {
     });
   });
 
+  it("tracks safe favicons from page-favicon-updated, exposes via browserHasView, and clears on navigate", async () => {
+    const { ipcMain, registry, sent, event } = setup({ conversationId: null });
+    await ipcMain.invoke("omnigent:browser-open-or-navigate", event, {
+      conversationId: "conv_fav",
+      url: "https://example.com",
+    });
+    const wc = registry.get("conv_fav").view.webContents;
+    wc.getURL = () => "https://example.com/page";
+    wc.getTitle = () => "Example";
+
+    wc.emit("page-favicon-updated", ["https://example.com/icon.png"]);
+    assert.deepEqual(sent.at(-1), {
+      channel: "browser-url-changed",
+      payload: {
+        conversationId: "conv_fav",
+        url: "https://example.com/page",
+        title: "Example",
+        faviconUrl: "https://example.com/icon.png",
+      },
+    });
+    const view = await ipcMain.invoke("omnigent:browser-has-view", event, {
+      conversationId: "conv_fav",
+    });
+    assert.equal(view.faviconUrl, "https://example.com/icon.png");
+
+    // Disallowed or oversized (>16KB) favicons are dropped.
+    wc.emit("page-favicon-updated", [
+      "javascript:alert(1)",
+      `data:image/png;base64,${"A".repeat(16 * 1024 + 1)}`,
+    ]);
+    const viewCleared = await ipcMain.invoke("omnigent:browser-has-view", event, {
+      conversationId: "conv_fav",
+    });
+    assert.equal(viewCleared.faviconUrl, undefined);
+
+    // Navigating to a new page clears any previous favicon until the new page declares one.
+    wc.emit("page-favicon-updated", ["https://example.com/icon2.png"]);
+    wc.getURL = () => "https://other.example/";
+    wc.emit("did-navigate", "https://other.example/");
+    assert.equal(sent.at(-1).payload.faviconUrl, undefined);
+  });
+
   it("did-navigate-in-page only emits for the main frame", async () => {
     const { ipcMain, registry, sent, event } = setup({ conversationId: null });
     await ipcMain.invoke("omnigent:browser-open-or-navigate", event, {

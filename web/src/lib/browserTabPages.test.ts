@@ -279,4 +279,43 @@ describe("saved browser pages", () => {
     Object.assign(window, { omnigentDesktop: {} });
     expect(() => startSavingBrowserPages()()).not.toThrow();
   });
+
+  it("persists safe http(s) and <=16KB data:image favicons while dropping unsafe or oversized ones", () => {
+    writeSessionWorkspaceState("conv_a", { openBrowsers: ["tab-1"] });
+    const smallDataIcon = "data:image/png;base64,AAAA";
+    const oversizedDataIcon = `data:image/png;base64,${"A".repeat(16 * 1024 + 1)}`;
+
+    saveBrowserPage(userTab, "https://docs.example/a", "Docs", "https://docs.example/favicon.ico");
+    expect(readSavedBrowserPage(userTab)).toEqual({
+      url: "https://docs.example/a",
+      title: "Docs",
+      faviconUrl: "https://docs.example/favicon.ico",
+    });
+
+    // Title-only update on the same URL keeps the existing favicon.
+    saveBrowserPage(userTab, "https://docs.example/a", "Docs Updated");
+    expect(readSavedBrowserPage(userTab)).toEqual({
+      url: "https://docs.example/a",
+      title: "Docs Updated",
+      faviconUrl: "https://docs.example/favicon.ico",
+    });
+
+    // Small data:image icon persists; oversized, javascript:, and data:text/html are dropped.
+    saveBrowserPage(userTab, "https://docs.example/b", "B", smallDataIcon);
+    expect(readSavedBrowserPage(userTab)?.faviconUrl).toBe(smallDataIcon);
+
+    for (const bad of [
+      oversizedDataIcon,
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "https://user:pass@docs.example/favicon.ico",
+      "https://docs.example/favicon.ico?token=secret",
+    ]) {
+      saveBrowserPage(userTab, "https://docs.example/c", "C", bad);
+      expect(readSavedBrowserPage(userTab)).toEqual({
+        url: "https://docs.example/c",
+        title: "C",
+      });
+    }
+  });
 });

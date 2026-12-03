@@ -1169,6 +1169,10 @@ select optgroup {
   transition: none;
 }
 
+.workspace-panel-motion[data-resizing] [data-workspace-tab] {
+  transition-duration: 0s;
+}
+
 [data-workspace-panel-animate] .chat-header {
   transition: right 200ms ease-in-out;
 }

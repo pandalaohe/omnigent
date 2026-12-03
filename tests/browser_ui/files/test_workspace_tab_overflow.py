@@ -75,20 +75,20 @@ def _open_file_tabs(
 def test_workspace_tabs_shrink_before_showing_icons(
     page: Page, seeded_session: BrowserSession
 ) -> None:
-    # Too wide together at full width, but they fit at the 64px floor.
-    files = {f"src/shrinking-workspace-tab-{index}.md": f"# Tab {index}" for index in range(6)}
+    # Full-width tabs that fit comfortably stay expanded without priority collapse.
+    files = {f"src/shrinking-workspace-tab-{index}.md": f"# Tab {index}" for index in range(4)}
     toolbar = _open_file_tabs(page, seeded_session, files, 900)
     viewport = toolbar.locator("[data-workspace-tabs-viewport]")
     tabs = viewport.locator('[role="button"][aria-current]')
     expect(tabs).to_have_count(len(files))
 
     # The tabs keep their labels, truncated to fit, and the strip doesn't scroll.
-    expect(viewport.locator("[data-compact]")).to_have_count(0)
+    expect(viewport.locator("[data-collapsed-chip]")).to_have_count(0)
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     assert tabs.evaluate_all("""tabs => tabs.every((tab) => {
         const label = tab.querySelector('span.truncate');
         const width = tab.getBoundingClientRect().width;
-        return label && label.scrollWidth > label.clientWidth && width >= 63.5;
+        return label && label.scrollWidth > label.clientWidth && width >= 120;
     })""")
 
 
@@ -102,15 +102,31 @@ def test_workspace_tab_overflow(
     toolbar = _open_file_tabs(page, seeded_session, files, width)
     viewport = toolbar.locator("[data-workspace-tabs-viewport]")
     expect(viewport).to_be_visible(timeout=30_000)
-    # Tabs fit the strip; the picker holds tabs beyond the minimum usable width.
+    # Inactive tabs collapse to 24px icon chips; active tab stays compact and never overflows.
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     visible_tabs = viewport.locator("[data-workspace-tab]:visible")
-    assert 0 < visible_tabs.count() < len(paths)
+    visible_count = visible_tabs.count()
+    assert 0 < visible_count <= len(paths)
+    if width < 900:
+        assert visible_count < len(paths)
     assert visible_tabs.evaluate_all("""tabs => tabs.every(tab => {
-        const close = tab.querySelector('button[aria-label^="Close "]');
         const box = tab.getBoundingClientRect();
-        const x = close.getBoundingClientRect();
-        return box.width >= 64 && x.left >= box.left && x.right <= box.right;
+        const active = tab.getAttribute('aria-current') === 'true';
+        if (!active) {
+            return (
+                tab.getAttribute('data-collapsed-chip') === 'true' &&
+                Math.abs(box.width - 24) < 1
+            );
+        }
+        const close = tab.querySelector('button[aria-label^="Close "]');
+        const x = close && close.getBoundingClientRect();
+        return (
+            box.width >= 103.5 &&
+            box.width <= 180.5 &&
+            x &&
+            x.left >= box.left &&
+            x.right <= box.right
+        );
     })""")
     assert (
         abs(page.get_by_role("complementary", name="Workspace").bounding_box()["width"] - width)
@@ -170,7 +186,7 @@ def test_workspace_tab_overflow(
     expect(viewport.locator("[data-workspace-tab]:visible")).to_have_count(2)
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=Path(output_path) / f"two-tabs-{width}.png")
-    viewport.locator(f'[data-workspace-tab][title="{paths[0]}"]').click()
+    viewport.locator(f'[data-workspace-tab][data-tab-title="{paths[0]}"]').click()
     page.get_by_role("button", name=f"Edit file path: {paths[0]}").click()
     address = page.get_by_role("textbox", name="File path", exact=True)
     expect(address).to_have_value(f"/workspace/{paths[0]}")
@@ -195,9 +211,9 @@ def test_workspace_tab_overflow(
     ).to_be_visible()
     first_close = f"Close {paths[0].split('/')[-1]}"
     expect(
-        viewport.locator(f'[data-workspace-tab][title="{paths[0]}"]').get_by_role(
-            "button", name=first_close, exact=True
-        )
+        viewport.locator(
+            f'[data-workspace-tab][data-tab-title="/workspace/{paths[0]}"]'
+        ).get_by_role("button", name=first_close, exact=True)
     ).to_be_in_viewport()
     if width == 472:
         # A lone tab fits the full slot but not the slot minus two arrows.

@@ -12,6 +12,7 @@ import { onInAppLinkOpen } from "@/lib/openLinkInApp";
 import {
   isPersistableBrowserUrl,
   readSessionWorkspaceState,
+  sanitizeBrowserFaviconUrl,
   writeSessionWorkspaceState,
 } from "@/lib/sessionWorkspaceState";
 import {
@@ -45,6 +46,7 @@ interface BrowserTabsState {
 interface BrowserPage {
   url?: string;
   title?: string;
+  faviconUrl?: string;
 }
 
 interface BrowserTabsBridge {
@@ -328,7 +330,7 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
     const syncSavedPage = (viewId: string) => {
       if (!active) return;
       const page = snapshots.get(viewId);
-      if (page) saveBrowserPage(viewId, page.url, page.title);
+      if (page) saveBrowserPage(viewId, page.url, page.title, page.faviconUrl);
       else if (!updated.has(viewId)) setPage(viewId, readSavedBrowserPage(viewId) ?? {}, true);
     };
     const unsubscribeIdentity = subscribeIdentity(() => {
@@ -337,14 +339,17 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
     const unsubscribe = bridge.onBrowserUrlChanged?.((page) => {
       if (!active || !viewIds.has(page.conversationId)) return;
       updated.add(page.conversationId);
+      const faviconUrl = sanitizeBrowserFaviconUrl(page.faviconUrl);
       if (isPersistableBrowserUrl(page.url)) {
         const previous = snapshots.get(page.conversationId);
+        const sameUrl = previous?.url === page.url;
         snapshots.set(page.conversationId, {
           url: page.url,
-          title: page.title || (previous?.url === page.url ? previous.title : undefined),
+          title: page.title || (sameUrl ? previous.title : undefined),
+          faviconUrl: faviconUrl || (sameUrl ? previous.faviconUrl : undefined),
         });
       }
-      setPage(page.conversationId, { url: page.url, title: page.title });
+      setPage(page.conversationId, { url: page.url, title: page.title, faviconUrl });
     });
     const unsubscribeClosed = bridge.onBrowserViewClosed?.(({ conversationId: viewId }) => {
       if (viewIds.has(viewId)) updated.add(viewId);
@@ -363,10 +368,11 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
           return;
         }
         const url = page.url && page.url !== "about:blank" ? page.url : page.pendingUrl;
+        const faviconUrl = sanitizeBrowserFaviconUrl(page.faviconUrl);
         // A tab added after its view's first navigation saves that page here.
-        snapshots.set(viewId, { url, title: page.title });
+        snapshots.set(viewId, { url, title: page.title, faviconUrl });
         syncSavedPage(viewId);
-        setPage(viewId, { url, title: page.title });
+        setPage(viewId, { url, title: page.title, faviconUrl });
         await resolveIdentity();
         syncSavedPage(viewId);
       } catch {
@@ -386,7 +392,17 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
     browserPageLabel(pages[browserViewId(conversationId, tabId)], `Browser ${index + 1}`);
   const pageFor = (tabId: string): (BrowserPage & { fromStorage: boolean }) | undefined =>
     pages[browserViewId(conversationId, tabId)];
-  return { labelFor, pageFor };
+  const faviconFor = (tabId: string): string | undefined => {
+    const viewId = browserViewId(conversationId, tabId);
+    const live = pages[viewId];
+    if (live) {
+      if (!live.url || live.url === "about:blank") return undefined;
+      return sanitizeBrowserFaviconUrl(live.faviconUrl);
+    }
+    const saved = readSavedBrowserPage(viewId);
+    return saved ? sanitizeBrowserFaviconUrl(saved.faviconUrl) : undefined;
+  };
+  return { labelFor, pageFor, faviconFor };
 }
 
 export function useBrowserTabs(conversationId: string) {
@@ -403,7 +419,7 @@ export function useBrowserTabs(conversationId: string) {
   // The session on screen, so a late async update for another one only persists.
   const shownConversationRef = useRef(conversationId);
   shownConversationRef.current = conversationId;
-  const { labelFor, pageFor } = useBrowserPageLabels(conversationId, visibleTabs);
+  const { labelFor, pageFor, faviconFor } = useBrowserPageLabels(conversationId, visibleTabs);
   useEffect(() => {
     setState({ ownerId: conversationId, ...readBrowserTabsState(conversationId) });
     // Showing the session again (or a remounted rail) counts as a selection, so a reopen
@@ -556,6 +572,7 @@ export function useBrowserTabs(conversationId: string) {
     selected: visibleSelected,
     labelFor,
     urlFor: (tabId: string) => pageFor(tabId)?.url,
+    faviconFor,
     pageUrl,
     add,
     reopen,

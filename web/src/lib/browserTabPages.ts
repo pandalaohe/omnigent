@@ -16,6 +16,7 @@ interface BrowserUrlChange {
   conversationId: string;
   url: string;
   title?: string;
+  faviconUrl?: string;
 }
 
 interface BrowserPagesBridge {
@@ -27,6 +28,7 @@ interface BrowserPagesBridge {
 export interface BrowserTabPage {
   url: string;
   title?: string;
+  faviconUrl?: string;
 }
 
 /** A view's saved page for `userId` (default: the signed-in user), or null if another account visited it. */
@@ -38,11 +40,20 @@ export function readSavedBrowserPage(
   const { conversationId, tabId } = parseBrowserViewId(viewId);
   const saved = readSessionWorkspaceState(conversationId).browserPages?.[tabId];
   if (saved?.owner !== userId) return null;
-  return saved.title === undefined ? { url: saved.url } : { url: saved.url, title: saved.title };
+  return {
+    url: saved.url,
+    ...(saved.title !== undefined ? { title: saved.title } : {}),
+    ...(saved.faviconUrl !== undefined ? { faviconUrl: saved.faviconUrl } : {}),
+  };
 }
 
 /** Save a view's page for the signed-in user while its tab is open; other pages are ignored. */
-export function saveBrowserPage(viewId: string, url: string | undefined, title?: string): void {
+export function saveBrowserPage(
+  viewId: string,
+  url: string | undefined,
+  title?: string,
+  faviconUrl?: string,
+): void {
   const owner = getCurrentUserId();
   if (!owner) return;
   const { conversationId, tabId } = parseBrowserViewId(viewId);
@@ -50,11 +61,25 @@ export function saveBrowserPage(viewId: string, url: string | undefined, title?:
   const openTabs = mainBrowserTabs(conversationId)?.tabs ?? state.openBrowsers ?? [];
   if (!openTabs.includes(tabId)) return;
   const saved = state.browserPages?.[tabId];
-  // An in-page navigation or redirect without a title keeps the page's known title.
-  const knownTitle = saved?.owner === owner && saved.url === url ? saved.title : undefined;
-  const page = sanitizeSavedBrowserPage({ url, title: title || knownTitle, owner });
+  // An in-page navigation or redirect without a title/favicon keeps what this URL already learned.
+  const sameUrl = saved?.owner === owner && saved.url === url;
+  const knownTitle = sameUrl ? saved.title : undefined;
+  const knownFavicon = sameUrl ? saved.faviconUrl : undefined;
+  const page = sanitizeSavedBrowserPage({
+    url,
+    title: title || knownTitle,
+    faviconUrl: faviconUrl || knownFavicon,
+    owner,
+  });
   if (!page) return;
-  if (saved?.owner === owner && saved.url === page.url && saved.title === page.title) return;
+  if (
+    saved?.owner === owner &&
+    saved.url === page.url &&
+    saved.title === page.title &&
+    saved.faviconUrl === page.faviconUrl
+  ) {
+    return;
+  }
   writeSessionWorkspaceState(conversationId, {
     browserPages: { ...state.browserPages, [tabId]: page },
   });
@@ -71,7 +96,7 @@ export function startSavingBrowserPages(): () => void {
   const savePending = () => {
     if (!active || !getCurrentUserId()) return;
     for (const change of pending.values()) {
-      saveBrowserPage(change.conversationId, change.url, change.title);
+      saveBrowserPage(change.conversationId, change.url, change.title, change.faviconUrl);
     }
     pending.clear();
   };
@@ -83,14 +108,16 @@ export function startSavingBrowserPages(): () => void {
     if (!active || !isPersistableBrowserUrl(change.url)) return;
     if (!getCurrentUserId()) {
       const previous = pending.get(change.conversationId);
+      const sameUrl = previous?.url === change.url;
       pending.set(change.conversationId, {
         ...change,
-        title: change.title || (previous?.url === change.url ? previous.title : undefined),
+        title: change.title || (sameUrl ? previous.title : undefined),
+        faviconUrl: change.faviconUrl || (sameUrl ? previous.faviconUrl : undefined),
       });
       return;
     }
     pending.delete(change.conversationId);
-    saveBrowserPage(change.conversationId, change.url, change.title);
+    saveBrowserPage(change.conversationId, change.url, change.title, change.faviconUrl);
   });
   const unsubscribeClosed = bridge.onBrowserViewClosed?.(({ conversationId }) => {
     pending.delete(conversationId);

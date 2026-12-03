@@ -1262,4 +1262,67 @@ describe("browser soft tabs", () => {
       selectedBrowserId: AGENT_BROWSER_TAB_ID,
     });
   });
+
+  it("tracks safe page favicons from live events, restore, and saved page state", async () => {
+    const viewId = browserViewId("session-fav", "docs");
+    let listener:
+      | ((page: {
+          conversationId: string;
+          url?: string;
+          title?: string;
+          faviconUrl?: string;
+        }) => void)
+      | null = null;
+    writeSessionWorkspaceState("session-fav", {
+      openBrowsers: ["docs"],
+      selectedBrowserId: "docs",
+      browserPages: {
+        docs: {
+          url: "https://docs.example/",
+          title: "Docs",
+          faviconUrl: "https://docs.example/saved.png",
+          owner: "user-a",
+        },
+      },
+    });
+    Object.assign(window, {
+      omnigentDesktop: {
+        browserHasView: vi.fn().mockResolvedValue({
+          exists: true,
+          url: "https://docs.example/",
+          title: "Docs",
+          faviconUrl: "https://docs.example/live.png",
+        }),
+        onBrowserUrlChanged: (cb: typeof listener) => {
+          listener = cb;
+          return () => {};
+        },
+      },
+    });
+
+    const { result } = renderHook(() => useBrowserTabs("session-fav"));
+    await waitFor(() => {
+      expect(result.current.faviconFor("docs")).toBe("https://docs.example/live.png");
+    });
+
+    act(() => {
+      listener?.({
+        conversationId: viewId,
+        url: "https://docs.example/next",
+        title: "Next",
+        faviconUrl: "data:image/svg+xml,<svg/>",
+      });
+    });
+    expect(result.current.faviconFor("docs")).toBe("data:image/svg+xml,<svg/>");
+
+    act(() => {
+      listener?.({
+        conversationId: viewId,
+        url: "https://docs.example/bad",
+        title: "Bad",
+        faviconUrl: "javascript:alert(1)",
+      });
+    });
+    expect(result.current.faviconFor("docs")).toBeUndefined();
+  });
 });

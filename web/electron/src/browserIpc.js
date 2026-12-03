@@ -323,6 +323,35 @@ async function measureWebContentsContentWidth(webContents) {
   }
 }
 
+const MAX_FAVICON_URL_LENGTH = 16 * 1024;
+const viewFavicons = new WeakMap();
+
+/**
+ * Keep only safe http(s) URLs and <=16KB data:image/ URIs declared by the page.
+ *
+ * @param {unknown} value
+ * @returns {string | undefined}
+ */
+function sanitizeFaviconUrl(value) {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_FAVICON_URL_LENGTH) return undefined;
+  if (/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      parsed.username === "" &&
+      parsed.password === ""
+    ) {
+      return trimmed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 /**
  * Track URL, title and history changes for the owning renderer, including
  * detached views. Attached once at create time.
@@ -335,7 +364,11 @@ async function measureWebContentsContentWidth(webContents) {
  */
 function attachNavListeners({ conversationId, webContents, send, getEntry }) {
   const emitPageMetadata = (url, title = webContents.getTitle()) => {
-    send("browser-url-changed", { conversationId, url, title });
+    const faviconUrl = viewFavicons.get(webContents);
+    send(
+      "browser-url-changed",
+      faviconUrl ? { conversationId, url, title, faviconUrl } : { conversationId, url, title },
+    );
   };
   const emitUrl = (url) => {
     emitPageMetadata(url);
@@ -345,6 +378,7 @@ function attachNavListeners({ conversationId, webContents, send, getEntry }) {
   // Full main-frame navigation (loadURL, redirects, back/forward, reload).
   webContents.on("did-navigate", (_e, url) => {
     if (!url || url === "about:blank") firstContentWidths.delete(webContents);
+    viewFavicons.delete(webContents);
     emitUrl(url);
   });
   // SPA route changes / hash links / history.pushState within the same doc.
@@ -353,6 +387,15 @@ function attachNavListeners({ conversationId, webContents, send, getEntry }) {
   });
   webContents.on("page-title-updated", (_e, title) => {
     emitPageMetadata(webContents.getURL(), title);
+  });
+  webContents.on("page-favicon-updated", (_e, favicons) => {
+    const next = Array.isArray(favicons)
+      ? favicons.map(sanitizeFaviconUrl).find(Boolean)
+      : undefined;
+    if (next) viewFavicons.set(webContents, next);
+    else viewFavicons.delete(webContents);
+    const url = webContents.getURL();
+    if (url && url !== "about:blank") emitPageMetadata(url);
   });
   webContents.on("did-finish-load", () => {
     const url = webContents.getURL();
@@ -1168,6 +1211,7 @@ function registerBrowserIpc({
       (webContents.isLoadingMainFrame?.() ?? webContents.isLoading?.() ?? false)
         ? entry.lastRequestedUrl
         : undefined;
+    const faviconUrl = viewFavicons.get(webContents);
     return {
       exists: true,
       hostIsThisMachine: entry.agentContext?.hostIsThisMachine === true,
@@ -1175,6 +1219,7 @@ function registerBrowserIpc({
       ...(entry.agentContext?.hostIsTrustedRemotePreview ? { trustedRemotePreviewHost: true } : {}),
       url,
       title: viewTitle(webContents), // "" once the page is gone
+      ...(faviconUrl ? { faviconUrl } : {}),
       ...(pendingUrl ? { pendingUrl } : {}),
       ...readNavState(webContents),
     };
