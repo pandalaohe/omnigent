@@ -1484,15 +1484,25 @@ async def test_requests_local_pool_expansion_and_header_mode(db_uri, service, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("peer", "code"), [("192.0.2.20", 401), ("::1", 200)])
-async def test_credentialless_usage_push_requires_local_peer(service, peer, code) -> None:
+@pytest.mark.parametrize(
+    ("peer", "headers", "code"),
+    [
+        pytest.param("192.0.2.20", {}, 401, id="remote"),
+        pytest.param("127.0.0.1", {}, 200, id="direct-ipv4"),
+        pytest.param("::1", {}, 200, id="direct-ipv6"),
+        pytest.param("127.0.0.1", {"Forwarded": "for=192.0.2.20"}, 401, id="forwarded"),
+        pytest.param("127.0.0.1", {"X-Forwarded-For": "127.0.0.1"}, 401, id="x-forwarded-for"),
+        pytest.param("127.0.0.1", {"X-Real-IP": "192.0.2.20"}, 401, id="x-real-ip"),
+    ],
+)
+async def test_credentialless_usage_push_requires_local_peer(service, peer, headers, code) -> None:
     provider = UnifiedAuthProvider(source="header", local_single_user=True)
     app = _make_intake_app(service, auth_provider=provider)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, client=(peer, 8000)),
         base_url="http://usage.example.test",
     ) as client:
-        response = await client.post("/v1/me/usage/requests", json={"rows": []})
+        response = await client.post("/v1/me/usage/requests", headers=headers, json={"rows": []})
     assert response.status_code == code
 
 

@@ -187,6 +187,8 @@ function createProxyConfig(target: string, useAuth: boolean): Record<string, Pro
       target: origin,
       headers,
       changeOrigin: true,
+      // Preserve the proxy hop even when Vite connects to the server over loopback.
+      xfwd: true,
       ws: true,
       configure,
     },
