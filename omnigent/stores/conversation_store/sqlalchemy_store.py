@@ -10324,6 +10324,95 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._conv_session_immediate, "delete_detached_grants", write)
 
+    def compare_and_set_model_resolution(
+        self,
+        conversation_id: str,
+        expected_model: str | None,
+        resolved_model: str | None,
+        expected_labels: dict[str, str],
+        replacements: dict[str, str],
+    ) -> bool:
+        """Commit a resume selection and its provenance against the same snapshot."""
+        from omnigent.member_snapshot import MEMBER_LABEL_PREFIX
+
+        prefix = "omnigent.model_resolution"
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            query = select(SqlConversation).where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                query = query.with_for_update()
+            row = session.scalar(query)
+            if row is None:
+                return False
+            original = row.session_overrides
+            overrides: dict[str, Any] = json.loads(original) if original else {}
+            if overrides.get("model_override") != expected_model:
+                return False
+            conditions = (
+                SqlConversationLabel.workspace_id == workspace_id,
+                SqlConversationLabel.conversation_id == conversation_id,
+            )
+            current = dict(
+                session.execute(
+                    select(SqlConversationLabel.key, SqlConversationLabel.value).where(*conditions)
+                )
+                .tuples()
+                .all()
+            )
+            relevant = {
+                key: value
+                for key, value in current.items()
+                if key.startswith((MEMBER_LABEL_PREFIX, prefix + ".")) or key == prefix
+            }
+            if relevant != expected_labels:
+                return False
+            if resolved_model is None:
+                overrides.pop("model_override", None)
+            else:
+                overrides["model_override"] = resolved_model
+            encoded = json.dumps(overrides, separators=(",", ":")) if overrides else None
+            unchanged = SqlConversation.session_overrides == original
+            if self._conv_engine.dialect.name == "mysql":
+                unchanged = SqlConversation.session_overrides.cast(LargeBinary) == (
+                    original.encode("utf-8") if original is not None else None
+                )
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlConversation)
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.id == conversation_id,
+                        unchanged,
+                    )
+                    .values(session_overrides=encoded, updated_at=now_epoch())
+                ),
+            )
+            if result.rowcount != 1:
+                return False
+            stale = {
+                key
+                for key in relevant
+                if (key == prefix or key.startswith(prefix + ".")) and key not in replacements
+            }
+            if stale:
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        *conditions, SqlConversationLabel.key.in_(stale)
+                    )
+                )
+            if replacements:
+                _upsert_prepared_labels(session, conversation_id, replacements, now_epoch())
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "compare_and_set_model_resolution", write
+        )
+
     def clear_model_override_if_matches(
         self,
         conversation_id: str,
@@ -12193,6 +12282,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         copy_model_settings: bool = True,
         copy_terminal_launch_args: bool = True,
         copy_inference_snapshot: bool = True,
+        inference_snapshot: dict[str, Any] | None = None,
         override_model_override: str | None = None,
         override_model_override_set: bool = False,
         override_reasoning_effort: str | None = None,
@@ -12271,6 +12361,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             keeps the source's saved provider binding. When ``False``, it has
             none and resolves its provider like a new session: used when the
             fork binds another agent, whose provider may differ.
+        :param inference_snapshot: Explicit provider binding for the fork,
+            taking precedence over source inheritance.
         :param override_model_override: Explicit ``model_override`` for the
             fork, applied only when ``override_model_override_set`` is
             ``True`` — then it supersedes the ``copy_model_settings`` copy
@@ -12389,6 +12481,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             copy_model_settings=copy_model_settings,
             copy_terminal_launch_args=copy_terminal_launch_args,
             copy_inference_snapshot=copy_inference_snapshot,
+            inference_snapshot=inference_snapshot,
             override_model_override=override_model_override,
             override_model_override_set=override_model_override_set,
             override_reasoning_effort=override_reasoning_effort,
@@ -12425,6 +12518,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         copy_model_settings: bool = True,
         copy_terminal_launch_args: bool = True,
         copy_inference_snapshot: bool = True,
+        inference_snapshot: dict[str, Any] | None = None,
         override_model_override: str | None = None,
         override_model_override_set: bool = False,
         override_reasoning_effort: str | None = None,
@@ -12464,10 +12558,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationMetadata, (current_workspace_id(), source_conversation_id)
             )
 
-        if copy_inference_snapshot:
-            _validate_inference_snapshot(
-                source_meta_ref.inference_snapshot if source_meta_ref else None
-            )
+        encoded_snapshot = None
+        if inference_snapshot is not None:
+            encoded_snapshot = json.dumps(inference_snapshot)
+        elif source_meta_ref is not None and copy_inference_snapshot:
+            encoded_snapshot = source_meta_ref.inference_snapshot
+        _validate_inference_snapshot(encoded_snapshot)
 
         with self._conv_session("prepare_fork_conversation") as session:
             if session.get(SqlConversation, (current_workspace_id(), new_conv_id)) is not None:
@@ -13007,11 +13103,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 id=new_conv_id,
                 kind=encoded_default_kind,
                 terminal_launch_args=source_terminal_args,
-                inference_snapshot=(
-                    source_meta_ref.inference_snapshot
-                    if source_meta_ref and copy_inference_snapshot
-                    else None
-                ),
+                inference_snapshot=encoded_snapshot,
                 project_id=resolved_project_id,
                 side_chat_parent_id=side_chat_parent_id,
             )

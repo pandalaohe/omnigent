@@ -18,9 +18,10 @@ than collapsed into a transport error.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable
-from typing import Any
+from typing import Any, Literal
 
 from cachetools import TTLCache
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -375,6 +376,7 @@ def create_calling_defaults_router(
         host_id: str | None = Query(default=None),
         agent_id: str | None = Query(default=None),
         harness: str | None = Query(default=None),
+        sandbox_provider: str | None = Query(default=None),
     ) -> CallingDefaultsResolveResponse:
         """Resolve one create's calling triple; a pure read.
 
@@ -384,6 +386,9 @@ def create_calling_defaults_router(
         :param host_id: Placement host, or ``None`` when unknown yet.
         :param agent_id: Explicit agent, or ``None`` to take the default.
         :param harness: Explicit harness override, or ``None``.
+        :param sandbox_provider: The managed provider a hostless create would
+            launch on. When given, a Default pick is resolved against that
+            provider's catalog — the model create would really launch.
         :returns: The resolved triple, its per-field sources, and any
             default values the cached catalog does not offer.
         :raises OmnigentError: 401 unauthenticated, 404 for an unknown /
@@ -493,6 +498,9 @@ def create_calling_defaults_router(
 
         agent_name: str | None = None
         effective_default_model: str | None = None
+        executor_default_model: str | None = None
+        agent = None
+        default_source: Literal["host", "sandbox"] | None = None
         if resolution.agent_id is not None:
             agent = await asyncio.to_thread(agent_row, resolution.agent_id)
             agent_name = getattr(agent, "name", None)
@@ -563,6 +571,59 @@ def create_calling_defaults_router(
                         "unverified",
                     }:
                         effective_default_model = default_ev.model
+        # A hostless managed create launches on the provider's catalog, so a
+        # Default pick must report the model it would really start, not the
+        # host-side one the picker has no catalog for.
+        if sandbox_provider is not None and resolved_host_id is None and resolution.harness:
+            from omnigent.server.routes.sandbox_inference import (
+                actual_harness,
+                managed_catalog_default,
+                model_destination_catalog,
+            )
+
+            spec = None
+            if agent is not None and agent_cache is not None:
+                with contextlib.suppress(
+                    KeyError, AttributeError, ValueError, ImportError, OSError
+                ):
+                    spec = (
+                        await asyncio.to_thread(
+                            agent_cache.load,
+                            agent.id,
+                            agent.bundle_location,
+                            expand_env=agent.operator_authored,
+                        )
+                    ).spec
+            sandbox_harness = (
+                actual_harness(spec, explicit.get("harness_override"))
+                if spec is not None
+                else resolution.harness
+            )
+            sandbox_catalog = await model_destination_catalog(
+                request.app.state,
+                managed=True,
+                provider=sandbox_provider,
+                harness=sandbox_harness,
+                user_id=user_id,
+                spec=spec,
+            )
+            if sandbox_catalog is not None:
+                sandbox_default = managed_catalog_default(
+                    sandbox_catalog,
+                    sandbox_harness,
+                    spec_model=(
+                        spec.executor.model or (spec.llm.model if spec.llm is not None else None)
+                        if spec is not None
+                        else executor_default_model
+                    ),
+                    controls_doc=controls_doc,
+                    groups=model_context.groups,
+                )
+                if sandbox_default is not None:
+                    effective_default_model = sandbox_default
+                    default_source = "sandbox"
+        if effective_default_model is not None and default_source is None:
+            default_source = "host"
         problems = check_calling_defaults(
             resolution=resolution,
             host_id=resolved_host_id or "",
@@ -581,6 +642,7 @@ def create_calling_defaults_router(
             harness=resolution.harness,
             model=resolution.model,
             default_model=effective_default_model,
+            default_source=default_source,
             effort=resolution.effort,
             speed=resolution.speed,
             permission=resolution.permission,

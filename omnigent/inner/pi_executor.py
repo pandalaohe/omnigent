@@ -201,6 +201,10 @@ _TOOL_REQUEST_LIMIT = 16 * 1024 * 1024
 _TOOL_REQUEST_DRAIN_TIMEOUT_S = 2
 
 
+class PiLiveModelRejected(ValueError):
+    """A Pi model selection that was refused or could not be confirmed."""
+
+
 class _GatewayAuthError(OSError):
     """Credential failure whose message is safe to show without redaction."""
 
@@ -4712,6 +4716,8 @@ class PiExecutor(Executor):
         if reply is None:
             raise RuntimeError(f"Pi did not report the result of {command}.")
         if reply.get("success") is not True:
+            if command == "set_model":
+                raise PiLiveModelRejected(f"Pi refused {command}.")
             raise ValueError(f"Pi refused {command}.")
         return reply.get("data")
 
@@ -4827,7 +4833,7 @@ class PiExecutor(Executor):
                 resolved_model = await self._resolve_model(ExecutorConfig(model=requested))
                 selection = requested or resolved_model or state.initial_model_selection
                 if selection is None:
-                    raise ValueError("Pi has no known default model to restore.")
+                    raise PiLiveModelRejected("Pi has no known default model to restore.")
                 models = await self._live_pi_models(rpc)
                 matches = [
                     (entry["provider"], entry["id"])
@@ -4845,7 +4851,9 @@ class PiExecutor(Executor):
                         if entry["id"] == (resolved_model or selection)
                     ]
                 if len(matches) != 1:
-                    raise ValueError("Pi did not advertise that model with a unique provider.")
+                    raise PiLiveModelRejected(
+                        "Pi did not advertise that model with a unique provider."
+                    )
                 target = matches[0]
             chosen_effort = changes.get("effort")
             thinking = to_pi_thinking_level(chosen_effort) if chosen_effort is not None else None
@@ -4885,6 +4893,8 @@ class PiExecutor(Executor):
                 if current[:2] != target or (
                     requested_level is not None and current[2] != requested_level
                 ):
+                    if "model" in changes and current[:2] != target:
+                        raise PiLiveModelRejected("Pi did not confirm the requested setting.")
                     raise ValueError("Pi did not confirm the requested setting.")
             except ValueError:
                 if mutated:

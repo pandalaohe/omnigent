@@ -295,6 +295,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_cost_control_label_authority,
     _require_permission_mode_forward,
     _resolve_harness,
+    _resolve_llm_model,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
     _same_provider_family,
@@ -505,6 +506,11 @@ async def _wake_runner_for_model_change(
         suppress_recovery_turn=True,
         require_success=True,
     )
+    # Initialization resolves the session's model and rewrites its resolution
+    # labels, so re-read the row before reporting or acting on the stored state.
+    refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+    if refreshed is not None:
+        conv = refreshed
     if not terminal_ready:
         outcome = await _ensure_native_terminal_ready(
             runner_client,
@@ -514,7 +520,17 @@ async def _wake_runner_for_model_change(
             runner_router=runner_router,
         )
         if outcome.error is not None:
-            raise OmnigentError(outcome.error.message, code=ErrorCode.RUNNER_UNAVAILABLE)
+            from omnigent.server.model_resolution import annotate_mapped_model_error
+
+            raise OmnigentError(
+                annotate_mapped_model_error(
+                    outcome.error.message,
+                    conv.labels,
+                    conv.model_override,
+                    code=outcome.error.code,
+                ),
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
     await _ensure_runner_relay_ready(
         conv.id, conv.runner_id, runner_client, conversation_store, conversation=conv
     )
@@ -525,6 +541,88 @@ _CODEX_SETTINGS_RESTORED_MESSAGE = (
     "The terminal did not apply the model and reasoning effort changes. "
     "The previous selections have been restored."
 )
+
+
+async def _resolve_patch_model_selection(
+    request: Request,
+    conversation: Conversation,
+    requested: str | None,
+    *,
+    agent_store: AgentStore | None,
+    agent_cache: AgentCache | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> tuple[Any | None, str | None, str | None, str | None]:
+    """Apply the owner's ``model.map`` once to a live model PATCH.
+
+    A mapped pick is resolved against the same destination create uses (the
+    session's saved inference snapshot, else the host catalog), with the same
+    positive-evidence rule: a target the destination cannot offer or verify is
+    refused naming ``A \u2192 B`` before any row changes, never silently
+    substituted. An unmapped pick is returned untouched, so a session with no
+    rules keeps the pre-mapping behaviour byte for byte.
+
+    :param request: The PATCH request, whose app carries the stores.
+    :param conversation: The session row being changed.
+    :param requested: The validated pick, or ``None`` for a clear/reset.
+    :param agent_store: Store resolving the session's harness.
+    :param agent_cache: Cache loading the agent's parsed spec.
+    :param conversation_store: Store read for the session's effective host.
+    :param permission_store: Store used to find a shared session's owner.
+    :returns: ``(resolution, harness, owner, host)``; the resolution is ``None``
+        when no rule applies, and the host is where the evidence came from.
+    :raises OmnigentError: ``INVALID_INPUT`` when a mapped target is missing
+        or unverified on the destination.
+    """
+    preferences = getattr(request.app.state, "user_preferences_store", None)
+    if requested is None or preferences is None:
+        return None, None, None, None
+    from omnigent.agent_controls import effective_controls
+    from omnigent.server.model_resolution import resolution_context
+    from omnigent.server.routes.sandbox_inference import (
+        model_destination_catalog,
+        model_destination_record,
+    )
+    from omnigent.server.session_collab import collab_owner_for
+
+    harness = await asyncio.to_thread(
+        _resolve_harness,
+        conversation,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        preserve_acp_namespace=True,
+    )
+    if not harness:
+        return None, None, None, None
+    # The same owner the resume boundary uses (``resolve_session_model``), so a
+    # rule that applied here applies there too and cannot disagree.
+    owner = await asyncio.to_thread(
+        collab_owner_for, conversation, conversation_store, permission_store
+    )
+    host = conversation.host_id or await asyncio.to_thread(
+        effective_host_id, conversation_store, conversation
+    )
+    context = await resolution_context(
+        host=host, owner=owner, preferences=preferences, catalogs=None
+    )
+    if (
+        effective_controls(harness, context.controls, provider_groups=context.groups).map_model(
+            requested
+        )
+        == requested
+    ):
+        return None, None, None, None
+
+    catalog = await model_destination_catalog(
+        request.app.state,
+        snapshot=conversation.inference_snapshot,
+        harness=harness,
+        user_id=owner,
+        host=host,
+    )
+    if (record := model_destination_record(catalog)) is not None:
+        context.records = {harness: record}
+    return context.resolve_required(harness, requested, "patch"), harness, owner, host
 
 
 async def _require_archive_teardown_replica(
@@ -4843,8 +4941,12 @@ def register_core_routes(
                     "create this session without a host-bound member",
                     code=ErrorCode.INVALID_INPUT,
                 )
-        from omnigent.server.model_resolution import read_provider_groups
+        from omnigent.server.model_resolution import (
+            agent_controls_document,
+            read_provider_groups,
+        )
 
+        member_prefs = getattr(request.app.state, "user_preferences_store", None)
         member_labels = await _member_snapshot_labels(
             spec,
             host_id=parsed_metadata.host_id,
@@ -4853,13 +4955,18 @@ def register_core_routes(
             member_hosts=member_hosts,
             model_groups=await asyncio.to_thread(
                 read_provider_groups,
-                getattr(request.app.state, "user_preferences_store", None),
+                member_prefs,
                 user_id or RESERVED_USER_LOCAL,
+            ),
+            # A member launches with the owner's rules applied at dispatch, so its
+            # frozen snapshot carries the same target instead of a stale source id.
+            model_controls=await asyncio.to_thread(
+                agent_controls_document, member_prefs, user_id or RESERVED_USER_LOCAL
             ),
             project_config=member_project_config,
             master=await load_master(
                 user_id,
-                getattr(request.app.state, "user_preferences_store", None),
+                member_prefs,
                 warnings=calling_warnings,
             ),
         )
@@ -5235,6 +5342,14 @@ def register_core_routes(
                 request.app, created_conversation
             )
             result.notes = notes_from_labels(created_conversation.labels)
+            for note in result.notes:
+                reason = note.get("reason")
+                if (
+                    str(note.get("setting", "")).startswith("member:")
+                    and isinstance(reason, str)
+                    and reason not in result.warnings
+                ):
+                    result.warnings.append(reason)
             result.labels.update(created_conversation.labels)
         from omnigent.server.startup_registration import STARTUP_CREATE_PREPARATION_LABEL_KEY
 
@@ -8141,6 +8256,10 @@ def register_core_routes(
             isinstance(model_override, str)
             and model_override.strip().lower() in EFFORT_CLEAR_VALUES
         )
+        patch_model_resolution = None
+        patch_model_harness: str | None = None
+        patch_model_owner: str | None = None
+        patch_model_host: str | None = None
         if model_override is not None and not clear_model:
             # Mirror the create path: the persisted value reaches a native
             # CLI as a ``--model`` argv element and the Codex provider
@@ -8161,6 +8280,7 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
         if model_override is not None:
+            requested_model = None if clear_model else model_override
             conv_for_model = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
             )
@@ -8171,18 +8291,81 @@ def register_core_routes(
                 validate_saved_selection,
             )
 
+            (
+                patch_model_resolution,
+                patch_model_harness,
+                patch_model_owner,
+                patch_model_host,
+            ) = await _resolve_patch_model_selection(
+                request,
+                conv_for_model,
+                requested_model,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+            selected_model = (
+                patch_model_resolution.model
+                if patch_model_resolution is not None
+                else requested_model
+            )
             if configured_snapshot(conv_for_model.inference_snapshot):
-                model_override = await validate_saved_selection(
-                    request, conv_for_model, None if clear_model else model_override
+                model_override = (
+                    selected_model
+                    if patch_model_resolution is not None
+                    else await validate_saved_selection(request, conv_for_model, selected_model)
                 )
                 clear_model = False
             else:
                 await asyncio.to_thread(
                     _validate_session_model_selection,
                     conv_for_model,
-                    None if clear_model else model_override,
+                    selected_model,
                     agent_store,
                 )
+            # A mapped pick is stored and forwarded as its target; the note and
+            # the user-facing `requested` field keep the rule's source.
+            if patch_model_resolution is not None:
+                model_override = patch_model_resolution.model
+                clear_model = False
+
+        def _patch_model_failure_message(message: str) -> str:
+            if patch_model_resolution is None or patch_model_resolution.outcome != "mapped":
+                return message
+            rule = f"{patch_model_resolution.saved} → {patch_model_resolution.target}"
+            return message if rule in message else f"{message} (model mapping: {rule})"
+
+        async def _record_patch_model_failure(message: str) -> str:
+            """Mark the mapped rule that just failed, as the permission path does.
+
+            Only a mapped pick writes a mark: an unmapped pick that a runner
+            refuses says nothing about a rule, and the same rule failing on many
+            hosts must not hide the newest failure (the store keeps one row per
+            ``model:<A>`` under the 16 KiB cap).
+            """
+            if (
+                patch_model_resolution is None
+                or patch_model_resolution.outcome != "mapped"
+                or not patch_model_owner
+                or not patch_model_harness
+            ):
+                return message
+            prefs = getattr(request.app.state, "user_preferences_store", None)
+            if prefs is None:
+                return _patch_model_failure_message(message)
+            from omnigent.agent_controls import _canonical_agent_lookup_key
+
+            await asyncio.to_thread(
+                prefs.record_agent_control_failure,
+                patch_model_owner,
+                harness=_canonical_agent_lookup_key(patch_model_harness),
+                entry_id=f"model:{patch_model_resolution.saved}",
+                host=patch_model_host or "host",
+                message=message,
+                expected_model_target=patch_model_resolution.target,
+            )
+            return _patch_model_failure_message(message)
 
         if model_override is not None or requested_speed is not None:
             tier_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -8850,10 +9033,16 @@ def register_core_routes(
                 if result is None and conv.runner_id is None:
                     status, state, data = 202, "deferred", '{"state":"deferred"}'
                 if status in (400, 409):
+                    err_msg = (
+                        detail if isinstance(detail, str) else f"{runtime} settings were rejected."
+                    )
+                    if (
+                        live_model_change
+                        and _runner_reply_field(data, "error") == "model_rejected"
+                    ):
+                        err_msg = await _record_patch_model_failure(err_msg)
                     raise OmnigentError(
-                        detail
-                        if isinstance(detail, str)
-                        else f"{runtime} settings were rejected.",
+                        err_msg,
                         code=ErrorCode.INVALID_INPUT if status == 400 else ErrorCode.CONFLICT,
                     )
                 if (status, state) not in (
@@ -8861,21 +9050,32 @@ def register_core_routes(
                     (200, "applied"),
                     (200, "unchanged"),
                 ):
-                    raise OmnigentError(
+                    err_msg = (
                         detail
                         if isinstance(detail, str)
-                        else f"{runtime} settings could not be confirmed.",
+                        else f"{runtime} settings could not be confirmed."
+                    )
+                    raise OmnigentError(
+                        err_msg,
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
+                model_unconfirmed = not concrete_reported_model(
+                    _runner_reply_field(data, "model")
+                ) or (
+                    changes.get("model") is not None
+                    and _runner_reply_field(data, "requested_model" if pi_rpc else "model")
+                    != changes["model"]
+                )
                 try:
                     if pi_rpc:
                         pi_settings = PiSessionSettingsReadback.model_validate_json(data)
                     else:
                         acp_settings = AcpSessionSettingsReadback.model_validate_json(data)
                 except ValidationError as exc:
-                    raise OmnigentError(
-                        f"Invalid {runtime} settings readback.", code=ErrorCode.RUNNER_UNAVAILABLE
-                    ) from exc
+                    err_msg = f"Invalid {runtime} settings readback."
+                    if live_model_change and status == 200 and model_unconfirmed:
+                        err_msg = await _record_patch_model_failure(err_msg)
+                    raise OmnigentError(err_msg, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
                 if pi_settings is not None:
                     settings_labels[PI_SETTINGS_DEFERRED_LABEL] = (
                         "true" if state == "deferred" else "false"
@@ -8894,20 +9094,18 @@ def register_core_routes(
                             clear_effort = True
                     else:
                         if (
-                            not concrete_reported_model(pi_settings.model)
+                            model_unconfirmed
                             or not pi_settings.effort
-                            or (
-                                changes.get("model") is not None
-                                and _runner_reply_field(data, "requested_model")
-                                != changes["model"]
-                            )
                             or (
                                 changes.get("effort") is not None
                                 and changes["effort"] != pi_settings.effort
                             )
                         ):
+                            err_msg = "Pi did not confirm the requested setting."
+                            if live_model_change and model_unconfirmed:
+                                err_msg = await _record_patch_model_failure(err_msg)
                             raise OmnigentError(
-                                "Pi did not confirm the requested setting.",
+                                err_msg,
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                         if "effort" not in changes and conv.reasoning_effort is not None:
@@ -8928,8 +9126,11 @@ def register_core_routes(
                             changes.get(key) is not None
                             and getattr(acp_settings, key) != changes[key]
                         ):
+                            err_msg = f"ACP did not confirm the requested {key}."
+                            if key == "model" and live_model_change:
+                                err_msg = await _record_patch_model_failure(err_msg)
                             raise OmnigentError(
-                                f"ACP did not confirm the requested {key}.",
+                                err_msg,
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                     with contextlib.suppress(ValueError):
@@ -9133,8 +9334,14 @@ def register_core_routes(
                     began=began,
                     saved=saved,
                 )
+                message = (
+                    "The terminal did not confirm the settings change. "
+                    "The previous selection has been restored."
+                )
+                if combined_model_forward:
+                    message = await _record_patch_model_failure(message)
                 raise OmnigentError(
-                    "The terminal did not confirm the settings change. The previous selection has been restored.",
+                    message,
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
             if codex_native and (
@@ -9168,10 +9375,13 @@ def register_core_routes(
                     began=began,
                     saved=saved,
                 )
+                message = (
+                    "The terminal did not apply the reasoning effort change. Please try again."
+                )
+                if restore_model:
+                    message = await _record_patch_model_failure(_CODEX_SETTINGS_RESTORED_MESSAGE)
                 raise OmnigentError(
-                    _CODEX_SETTINGS_RESTORED_MESSAGE
-                    if restore_model
-                    else "The terminal did not apply the reasoning effort change. Please try again.",
+                    message,
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
         native_model_applied = False
@@ -9205,8 +9415,12 @@ def register_core_routes(
                     began=began,
                     saved=saved,
                 )
+                message = await _record_patch_model_failure(
+                    "The terminal did not confirm the settings change. "
+                    "The previous selection has been restored."
+                )
                 raise OmnigentError(
-                    "The terminal did not confirm the settings change. The previous selection has been restored.",
+                    message,
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
             if agy_native and _model_forward is not None:
@@ -9298,9 +9512,10 @@ def register_core_routes(
                             began=began,
                             saved=saved,
                         )
-                        raise OmnigentError(
-                            _CODEX_SETTINGS_RESTORED_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE
+                        message = await _record_patch_model_failure(
+                            _CODEX_SETTINGS_RESTORED_MESSAGE
                         )
+                        raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE)
                     await _restore_refused_settings(
                         conversation_store,
                         session_id,
@@ -9313,12 +9528,15 @@ def register_core_routes(
                         saved=saved,
                     )
                     if unsupported is not None:
-                        raise OmnigentError(unsupported, code=ErrorCode.INVALID_INPUT)
-                    raise OmnigentError(
+                        raise OmnigentError(
+                            await _record_patch_model_failure(unsupported),
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    message = await _record_patch_model_failure(
                         "The terminal did not apply the model change. "
-                        "Please check the current selection and try again.",
-                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                        "Please check the current selection and try again."
                     )
+                    raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE)
                 if _native_model_change_confirmed(
                     _model_forward,
                     model_override=updated.model_override,
@@ -9618,16 +9836,40 @@ def register_core_routes(
                     latest_for_notes is not None
                     and latest_for_notes.model_override == updated.model_override
                 ):
-                    await asyncio.to_thread(
-                        mutate_session_resolution_notes,
-                        conversation_store,
-                        session_id,
-                        lambda notes: [
+                    from omnigent.server.model_resolution import ResolutionNote
+
+                    def _patch_notes(
+                        notes: list[dict[str, str]],
+                    ) -> list[dict[str, str]]:
+                        """Keep member notes, then this pick's own provenance."""
+                        kept = [
                             note
                             for note in notes
                             if isinstance(note.get("setting"), str)
                             and note["setting"].startswith("member:")
-                        ],
+                        ]
+                        if (
+                            patch_model_resolution is not None
+                            and patch_model_resolution.outcome == "mapped"
+                            and updated.model_override == patch_model_resolution.model
+                        ):
+                            kept.append(
+                                ResolutionNote(
+                                    setting="patch",
+                                    saved=patch_model_resolution.saved,
+                                    model=patch_model_resolution.model,
+                                    outcome=patch_model_resolution.outcome,
+                                    host=patch_model_host or updated.host_id or "",
+                                    target=patch_model_resolution.target,
+                                ).payload()
+                            )
+                        return kept
+
+                    await asyncio.to_thread(
+                        mutate_session_resolution_notes,
+                        conversation_store,
+                        session_id,
+                        _patch_notes,
                     )
         if launched_model_updated:
             from omnigent.runtime import session_stream
@@ -9898,13 +10140,16 @@ def register_core_routes(
         from omnigent.server.routes.sandbox_inference import (
             actual_harness,
             configured_snapshot,
+            model_destination_catalog,
+            model_destination_record,
+            resolve_sandbox_catalog_and_snapshot,
             validate_saved_selection,
         )
 
         source_configured = configured_snapshot(source.inference_snapshot)
-        if source.inference_snapshot is not None:
-            from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
 
+        if source.inference_snapshot is not None:
             assert source.inference_snapshot is not None
             if source.inference_snapshot["owner_id"] != (user_id or RESERVED_USER_LOCAL):
                 raise OmnigentError(
@@ -10049,6 +10294,8 @@ def register_core_routes(
 
         override_model: str | None = None
         clear_override_model = False
+        new_model_selection = model_override_set or switching_agent
+        keep_source_model = continue_source and not new_model_selection
         if model_override_set:
             raw_model = body.model_override
             if isinstance(raw_model, str) and raw_model.strip().lower() in EFFORT_CLEAR_VALUES:
@@ -10065,16 +10312,6 @@ def register_core_routes(
                 # Explicit JSON null clears the override (matches the clear
                 # aliases), so the fork falls back to the bound agent default.
                 clear_override_model = True
-
-        if source_configured:
-            selected_model = (
-                (None if clear_override_model else override_model)
-                if model_override_set
-                else source.model_override
-            )
-            override_model = await validate_saved_selection(request, source, selected_model)
-            clear_override_model = False
-            model_override_set = True
 
         override_effort: str | None = None
         clear_override_effort = False
@@ -10101,15 +10338,181 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
 
+        from dataclasses import replace
+
+        target_conversation = (
+            replace(source, agent_id=base_agent.id, harness_override=None, sub_agent_name=None)
+            if switching_agent
+            else source
+        )
+        target_native = await asyncio.to_thread(_native_coding_agent_for_agent, base_agent)
+        target_harness = (
+            target_native.harness
+            if target_native is not None
+            else await asyncio.to_thread(
+                _resolve_harness,
+                target_conversation,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+        )
+        from omnigent.server.permission_tiers import (
+            PERMISSION_LABEL_KEYS,
+            TIER_HARNESSES,
+            ConfirmedPermissionState,
+            creation_permission_tier,
+            is_acp_permission_harness,
+            permission_tier_active,
+            require_permission_protocol,
+            source_permission_tier,
+        )
+
+        source_harness = await asyncio.to_thread(
+            _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
+        )
+        # The mapping rule applies to the FORK's own harness, and its own
+        # label group records the outcome, so the clone never inherits the
+        # source's rule as if it had chosen that model itself.
+        fork_resolution: Any | None = None
+        fork_inference_snapshot: dict[str, Any] | None = None
+        fork_harness = await asyncio.to_thread(
+            _resolve_harness,
+            target_conversation,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            preserve_acp_namespace=True,
+        )
+        fork_host = (source.host_id if continue_source else body.host_id) or source.host_id
+        fork_managed = body.host_type == "managed"
+
+        async def _resolve_fork_model(selected: str | None) -> str | None:
+            """Map one fork model pick once, refusing an unproven target."""
+            nonlocal fork_resolution, fork_inference_snapshot
+            if selected is None or not fork_harness:
+                return selected
+            prefs = getattr(request.app.state, "user_preferences_store", None)
+            if prefs is None:
+                return selected
+            from omnigent.agent_controls import effective_controls
+            from omnigent.server.model_resolution import resolution_context
+
+            fork_owner = user_id or RESERVED_USER_LOCAL
+            if continue_source:
+                from omnigent.server.session_collab import collab_owner_for
+
+                fork_owner = await asyncio.to_thread(
+                    collab_owner_for, source, conversation_store, permission_store
+                )
+            context = await resolution_context(
+                host=None if fork_managed else fork_host,
+                owner=fork_owner,
+                preferences=prefs,
+                catalogs=None,
+            )
+            if (
+                effective_controls(
+                    fork_harness, context.controls, provider_groups=context.groups
+                ).map_model(selected)
+                == selected
+            ):
+                return selected
+            if fork_managed and not source_configured:
+                fork_spec = await asyncio.to_thread(
+                    _load_agent_spec_for_session,
+                    target_conversation,
+                    agent_store,
+                    base_agent,
+                    agent_cache=agent_cache,
+                )
+                catalog, fork_inference_snapshot = await resolve_sandbox_catalog_and_snapshot(
+                    request.app.state,
+                    harness=fork_harness,
+                    provider=body.sandbox_provider,
+                    user_id=fork_owner,
+                    spec=fork_spec,
+                    auth=fork_spec.executor.auth if fork_spec is not None else None,
+                )
+            else:
+                catalog = await model_destination_catalog(
+                    request.app.state,
+                    harness=fork_harness,
+                    snapshot=source.inference_snapshot,
+                    managed=fork_managed,
+                    provider=body.sandbox_provider,
+                    host=fork_host,
+                    user_id=fork_owner,
+                )
+            if (record := model_destination_record(catalog)) is not None:
+                context.records = {fork_harness: record}
+            fork_resolution = context.resolve_required(fork_harness, selected, "fork")
+            return fork_resolution.model
+
+        if source_configured:
+            selected_model = (
+                (None if clear_override_model else override_model)
+                if model_override_set
+                else source.model_override
+            )
+            override_model = (
+                selected_model if keep_source_model else await _resolve_fork_model(selected_model)
+            )
+            if fork_resolution is None:
+                override_model = await validate_saved_selection(request, source, override_model)
+            clear_override_model = False
+            model_override_set = True
+        elif model_override_set and not clear_override_model:
+            # An explicit pick maps once for the fork's own harness; a mapped
+            # target the destination cannot verify is refused by the resolver.
+            override_model = await _resolve_fork_model(override_model)
+            clear_override_model = False
+        elif not model_override_set and not keep_source_model:
+            candidate = (
+                source.model_override
+                if copy_model_settings
+                else await asyncio.to_thread(
+                    _resolve_llm_model,
+                    target_conversation,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    include_executor=True,
+                )
+            )
+            mapped_model = await _resolve_fork_model(candidate)
+            if fork_resolution is not None and fork_resolution.outcome == "mapped":
+                override_model = mapped_model
+                model_override_set = True
+
+        from omnigent.server.model_resolution import (
+            LAUNCHED_MODEL_LABEL,
+            _resolution_label_keys,
+            resolution_labels,
+        )
+
+        fork_label_updates: dict[str, str] = {}
+        drop_source_provenance = new_model_selection
+        if fork_resolution is not None and fork_resolution.outcome == "mapped":
+            drop_source_provenance = True
+            fork_label_updates = resolution_labels(
+                [
+                    {
+                        "setting": "fork",
+                        "saved": fork_resolution.saved,
+                        "model": fork_resolution.model,
+                        "outcome": "mapped",
+                        "host": "" if fork_managed else (fork_host or ""),
+                    }
+                ]
+            )
+
         # Permission mode lives BOTH in launch args (``--permission-mode``) and
         # as a copied label — and the label wins when both are present. So when
         # the dialog picks explicit launch args, drop the source's mode-derived
         # labels from the fork; otherwise the copied label would shadow the
         # freshly chosen mode. Only on an explicit pick: an untouched picker
         # sends no launch args and the label carries over as before.
-        from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
-
         dropped_label_keys_set: set[str] = {LAUNCHED_MODEL_LABEL, ACP_SESSION_ID_LABEL_KEY}
+        if drop_source_provenance:
+            dropped_label_keys_set.update(_resolution_label_keys(source.labels))
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
@@ -10159,7 +10562,8 @@ def register_core_routes(
         extra_labels: dict[str, str] = {
             CLIENT_SURFACE_LABEL_KEY: resolve_session_surface(
                 request.headers, source_labels=source.labels
-            )
+            ),
+            **fork_label_updates,
         }
         if switching_agent:
             from omnigent.server.session_mcp_selection import select_default_mcp_for_agent
@@ -10195,35 +10599,6 @@ def register_core_routes(
         ):
             extra_labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = override_launch_args[1]
 
-        from dataclasses import replace
-
-        target_native = await asyncio.to_thread(_native_coding_agent_for_agent, base_agent)
-        target_harness = (
-            target_native.harness
-            if target_native is not None
-            else await asyncio.to_thread(
-                _resolve_harness,
-                replace(source, agent_id=base_agent.id, harness_override=None, sub_agent_name=None)
-                if switching_agent
-                else source,
-                agent_store=agent_store,
-                agent_cache=agent_cache,
-            )
-        )
-        from omnigent.server.permission_tiers import (
-            PERMISSION_LABEL_KEYS,
-            TIER_HARNESSES,
-            ConfirmedPermissionState,
-            creation_permission_tier,
-            is_acp_permission_harness,
-            permission_tier_active,
-            require_permission_protocol,
-            source_permission_tier,
-        )
-
-        source_harness = await asyncio.to_thread(
-            _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
-        )
         source_managed = permission_tier_active(source_harness, source.labels)
         target_acp = is_acp_permission_harness(target_harness)
         target_managed = target_harness in TIER_HARNESSES or (
@@ -10243,8 +10618,6 @@ def register_core_routes(
         fork_controls_doc: dict[str, Any] | None = None
         prefs_for_fork = getattr(request.app.state, "user_preferences_store", None)
         if prefs_for_fork is not None:
-            from omnigent.server.auth import RESERVED_USER_LOCAL
-
             fork_controls_doc, _ = await asyncio.to_thread(
                 prefs_for_fork.read_agent_controls,
                 user_id or RESERVED_USER_LOCAL,
@@ -10633,9 +11006,14 @@ def register_core_routes(
             else dropped_label_keys
         )
 
+        fork_conversation = conversation_store.fork_conversation
+        if fork_inference_snapshot is not None:
+            fork_conversation = partial(
+                fork_conversation, inference_snapshot=fork_inference_snapshot
+            )
         try:
             new_conv = await asyncio.to_thread(
-                conversation_store.fork_conversation,
+                fork_conversation,
                 source_id,
                 project_admission="inherit",
                 title=body.title if kept_title is None else kept_title,

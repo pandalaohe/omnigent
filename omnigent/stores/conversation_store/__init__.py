@@ -3815,6 +3815,7 @@ class ConversationStore(ABC):
         copy_model_settings: bool = True,
         copy_terminal_launch_args: bool = True,
         copy_inference_snapshot: bool = True,
+        inference_snapshot: dict[str, Any] | None = None,
         override_model_override: str | None = None,
         override_model_override_set: bool = False,
         override_reasoning_effort: str | None = None,
@@ -3882,6 +3883,8 @@ class ConversationStore(ABC):
             keeps the source's saved provider binding. When ``False``, it has
             none and resolves its provider like a new session: used when the
             fork binds another agent, whose provider may differ.
+        :param inference_snapshot: Explicit provider binding for the fork,
+            taking precedence over source inheritance.
         :param copy_terminal_launch_args: When ``True`` (default), copy the
             source's ``terminal_launch_args``. When ``False``, the fork starts
             with none — used when the fork switches to a different CLI, where

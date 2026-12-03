@@ -2530,6 +2530,22 @@ def _prune_stale_model_failures(
         doc.pop("failures", None)
 
 
+def _strip_inbound_model_failures(doc: dict[str, Any]) -> None:
+    failures = doc.get("failures")
+    if not isinstance(failures, dict):
+        return
+    for harness, entries in list(failures.items()):
+        if not isinstance(entries, dict):
+            continue
+        for entry in list(entries):
+            if isinstance(entry, str) and entry.startswith("model:"):
+                entries.pop(entry)
+        if not entries:
+            failures.pop(harness)
+    if not failures:
+        doc.pop("failures", None)
+
+
 class SqlAlchemyUserPreferencesStore:
     """SQLAlchemy repository for current-user preferences.
 
@@ -2617,6 +2633,7 @@ class SqlAlchemyUserPreferencesStore:
         host: str,
         message: str,
         date_str: str | None = None,
+        expected_model_target: str | None = None,
     ) -> None:
         """Record a launch/switch failure mark for a customised agent-control row."""
         from datetime import UTC, datetime
@@ -2641,6 +2658,18 @@ class SqlAlchemyUserPreferencesStore:
             if AGENT_CONTROLS_NAMESPACE in unreadable:
                 return
             current, _ = parse_agent_controls_lenient(settings.get(AGENT_CONTROLS_NAMESPACE))
+            if entry_id.startswith("model:"):
+                raw = settings.get(AGENT_CONTROLS_NAMESPACE)
+                agents = raw.get("agents") if isinstance(raw, Mapping) else None
+                agent = agents.get(harness) if isinstance(agents, Mapping) else None
+                model = agent.get("model") if isinstance(agent, Mapping) else None
+                model_map = model.get("map") if isinstance(model, Mapping) else None
+                if (
+                    expected_model_target is None
+                    or not isinstance(model_map, Mapping)
+                    or model_map.get(entry_id[6:]) != expected_model_target
+                ):
+                    return
             failures = dict(current.get("failures", {}))
             harness_failures = dict(failures.get(harness, {}))
             harness_failures[entry_id] = {
@@ -2790,7 +2819,7 @@ class SqlAlchemyUserPreferencesStore:
                 )
             except ValueError as exc:
                 raise UserPreferencesValidationError(str(exc)) from exc
-            _prune_stale_model_failures(controls_value)
+            _strip_inbound_model_failures(controls_value)
             validated["settings"]["agent_controls"] = controls_value
 
         def write(session: Session) -> PreferencesEnvelope:
@@ -2928,11 +2957,12 @@ class SqlAlchemyUserPreferencesStore:
                         settings[namespace] = {**existing, **deepcopy(value)}
                 else:
                     merged_value = deepcopy(validated_value)
+                    if namespace == "agent_controls" and isinstance(merged_value, dict):
+                        _strip_inbound_model_failures(merged_value)
                     if (
                         namespace == "agent_controls"
                         and isinstance(existing, dict)
                         and isinstance(merged_value, dict)
-                        and isinstance(existing.get("failures"), dict)
                     ):
                         # Preserve server failures for entries whose config did not change.
                         preserved_failures: dict[str, dict[str, Any]] = {}
@@ -2951,7 +2981,12 @@ class SqlAlchemyUserPreferencesStore:
                             if isinstance(merged_value.get("failures"), dict)
                             else {}
                         )
-                        for f_harness, f_map in existing["failures"].items():
+                        locked_failures = (
+                            existing.get("failures")
+                            if isinstance(existing.get("failures"), dict)
+                            else {}
+                        )
+                        for f_harness, f_map in locked_failures.items():
                             if not isinstance(f_map, dict):
                                 continue
                             old_agent = existing_agents.get(f_harness, {})
@@ -2981,20 +3016,35 @@ class SqlAlchemyUserPreferencesStore:
                                 else {}
                             )
                             for f_entry, f_info in f_map.items():
-                                if f_entry in explicit_failures.get(f_harness, {}):
-                                    continue
                                 if isinstance(f_entry, str) and f_entry.startswith("model:"):
+                                    # A carried ``model:<A>`` marker survives only
+                                    # while A's rule is untouched. Comparing the
+                                    # incoming document to itself would restore a
+                                    # marker two stale clients each round-trip, so
+                                    # the LOCKED row's rule is the reference: a
+                                    # retargeted or deleted rule drops the marker
+                                    # even when a client carries it back.
+                                    #
+                                    # An unchanged rule keeps the LOCKED marker
+                                    # (its date, host and message), so a client
+                                    # carrying the entry cannot rewrite what the
+                                    # server observed.
                                     model_key = f_entry[len("model:") :]
-                                    if (
+                                    unchanged = (
                                         isinstance(old_model_map, dict)
-                                        and isinstance(new_model_map, dict)
                                         and model_key in old_model_map
-                                        and new_model_map.get(model_key)
-                                        == old_model_map.get(model_key)
-                                    ):
-                                        preserved_failures.setdefault(f_harness, {})[f_entry] = (
-                                            f_info
+                                        and (
+                                            not isinstance(new_model_map, dict)
+                                            or new_model_map.get(model_key)
+                                            == old_model_map.get(model_key)
                                         )
+                                    )
+                                    if unchanged:
+                                        preserved_failures.setdefault(f_harness, {})[f_entry] = (
+                                            deepcopy(f_info)
+                                        )
+                                    continue
+                                if f_entry in explicit_failures.get(f_harness, {}):
                                     continue
                                 if (
                                     isinstance(old_entries, dict)

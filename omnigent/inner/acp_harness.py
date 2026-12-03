@@ -72,7 +72,12 @@ from fastapi.responses import JSONResponse, Response
 from omnigent.acp_cli_harnesses import is_antigravity_acp_command
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner import _proc
-from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor, AcpLiveSettingsRejected
+from omnigent.inner.acp_executor import (
+    AcpAgentConfig,
+    AcpExecutor,
+    AcpLiveModelRejected,
+    AcpLiveSettingsRejected,
+)
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
@@ -596,11 +601,18 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
             return JSONResponse({"detail": "Invalid ACP settings."}, status_code=400)
         async with adapter._lock:
             if adapter._active_turn_ctx is not None:
-                return JSONResponse({"detail": "ACP session is running a turn."}, status_code=409)
+                return JSONResponse(
+                    {"error": "session_busy", "detail": "ACP session is running a turn."},
+                    status_code=409,
+                )
             if executor is None:
                 return JSONResponse({"state": "deferred"}, status_code=202)
             try:
                 applied = await executor.apply_live_settings(changes)
+            except AcpLiveModelRejected as exc:
+                return JSONResponse(
+                    {"error": "model_rejected", "detail": str(exc)}, status_code=400
+                )
             except AcpLiveSettingsRejected as exc:
                 return JSONResponse({"detail": str(exc)}, status_code=400)
             except TimeoutError:

@@ -2453,6 +2453,34 @@
             "description": "Effective agent id, or `None`.",
             "title": "Agent Id"
           },
+          "default_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The model a Default pick actually launches on, when the server can resolve one.",
+            "title": "Default Model"
+          },
+          "default_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "host",
+                  "sandbox"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where `default_model` came from: `\"host\"` for the host's own default, `\"sandbox\"` for the managed provider's, or `None` when nothing resolved. Older clients ignore it.",
+            "title": "Default Source"
+          },
           "effort": {
             "anyOf": [
               {
@@ -27159,6 +27187,23 @@
                 }
               ],
               "title": "Harness"
+            }
+          },
+          {
+            "description": "The managed provider a hostless create would launch on. When given, a Default pick is resolved against that provider's catalog \u2014 the model create would really launch.",
+            "in": "query",
+            "name": "sandbox_provider",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sandbox Provider"
             }
           }
         ],

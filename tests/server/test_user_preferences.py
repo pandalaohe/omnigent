@@ -353,8 +353,8 @@ def test_concurrent_patches_of_sibling_namespaces_serialize_per_user(
     release = threading.Event()
     read_settings = store_module._read_settings
 
-    def gated_read_settings(session: Session, user_id: str):
-        result = read_settings(session, user_id)
+    def gated_read_settings(session: Session, user_id: str, **kwargs: Any):
+        result = read_settings(session, user_id, **kwargs)
         writer = int(threading.current_thread().name.rsplit("_", 1)[1])
         entered[writer].set()
         assert writer != 0 or release.wait(10)

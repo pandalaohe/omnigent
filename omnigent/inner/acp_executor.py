@@ -614,6 +614,10 @@ class AcpLiveSettingsRejected(ValueError):
     """An ACP selection that the current session cannot apply."""
 
 
+class AcpLiveModelRejected(AcpLiveSettingsRejected):
+    """An ACP model selection that was refused or could not be confirmed."""
+
+
 class _AcpSettingsUnconfirmed(RuntimeError):
     """A setter acknowledged the request without reporting the resulting value."""
 
@@ -7750,7 +7754,7 @@ class AcpExecutor(Executor):
             and model_choices
             and model not in model_choices
         ):
-            raise AcpLiveSettingsRejected(f"ACP model {model!r} is unavailable.")
+            raise AcpLiveModelRejected(f"ACP model {model!r} is unavailable.")
         recovery = _AcpSettingsRecovery(
             before, self._effort_overridden, self._effort_override_value
         )
@@ -7801,6 +7805,8 @@ class AcpExecutor(Executor):
             if isinstance(exc, asyncio.CancelledError):
                 raise
             await self._recover_live_settings(session_id)
+            if isinstance(exc, _AcpModelSwitchError):
+                raise AcpLiveModelRejected(str(exc)) from exc
             if rejected:
                 raise AcpLiveSettingsRejected(str(exc)) from exc
             raise

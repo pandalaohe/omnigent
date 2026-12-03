@@ -539,6 +539,11 @@ class CallingDefaultsResolveResponse(BaseModel):
     :param sources: Per-field source tokens (``agent``, ``model``,
         ``effort``, ``speed``, ``permission``).
     :param level: Winning master level for each default-sourced field.
+    :param default_model: The model a Default pick actually launches on,
+        when the server can resolve one.
+    :param default_source: Where ``default_model`` came from: ``"host"`` for
+        the host's own default, ``"sandbox"`` for the managed provider's, or
+        ``None`` when nothing resolved. Older clients ignore it.
     :param problems: Default values the cached catalog does not offer;
         empty when the catalog is missing, empty, or stale.
     """
@@ -547,6 +552,7 @@ class CallingDefaultsResolveResponse(BaseModel):
     harness: str | None = None
     model: str | None = None
     default_model: str | None = None
+    default_source: Literal["host", "sandbox"] | None = None
     effort: str | None = None
     speed: str | None = None
     permission: str | None = None

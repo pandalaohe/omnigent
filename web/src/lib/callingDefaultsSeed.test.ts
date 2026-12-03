@@ -565,4 +565,46 @@ describe("calling-defaults model mapping seed", () => {
 
     expect(seeded.model).toBe("saved/a");
   });
+
+  it("asks for the managed provider's default on a hostless seed", async () => {
+    // S2-mid M4: a hostless (sandbox) target launches on the provider's
+    // catalog, so the seed must ask the server to resolve Default there.
+    listCatalogsMock.mockResolvedValue([]);
+    const seeded = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: null,
+      sandboxProvider: "modal",
+      hostLabel: "Modal",
+      current: { agentId: "ag_codex", model: "", effort: "" },
+      touched: { agent: false, model: false, effort: false },
+      carryEnabled: false,
+      carry: null,
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+    expect(resolveCallingDefaultsMock).toHaveBeenCalledWith(
+      expect.objectContaining({ hostId: null, sandboxProvider: "modal" }),
+    );
+    expect(seeded.model).toBe("requested/a");
+  });
+
+  it("never sends a sandbox provider for a host-bound seed", async () => {
+    const seeded = await resolveCallingSeed({
+      projectId: "proj-1",
+      hostId: "host-a",
+      sandboxProvider: "modal",
+      hostLabel: "box",
+      current: { agentId: "ag_codex", model: "", effort: "" },
+      touched: { agent: false, model: false, effort: false },
+      carryEnabled: false,
+      carry: null,
+      isAgentUsable: () => true,
+      agentLabel: () => "Codex",
+    });
+    expect(resolveCallingDefaultsMock).toHaveBeenCalledWith(
+      expect.objectContaining({ hostId: "host-a" }),
+    );
+    expect(resolveCallingDefaultsMock.mock.lastCall?.[0].sandboxProvider ?? null).toBeNull();
+    expect(seeded.model).toBe("requested/a");
+  });
 });

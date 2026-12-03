@@ -1280,6 +1280,8 @@ class ChoiceRequest:
     harnesses: Mapping[str, str | None] = field(default_factory=dict)
     controls: Mapping[str, Any] | None = None
     managed_models: Mapping[str, frozenset[str] | None] | None = None
+    # A managed catalog can override routing-host readiness for an individual mapping.
+    routing_host_unready: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1861,7 +1863,12 @@ def _catalog_for_model_lookup(
     saved: str,
     request: ChoiceRequest,
 ) -> frozenset[str] | None:
-    if request.managed_models is not None and harness and request.controls is not None:
+    if (
+        request.managed_models is not None
+        and agent_id in request.managed_models
+        and harness
+        and request.controls is not None
+    ):
         from omnigent.agent_controls import effective_controls
 
         if (
@@ -2176,6 +2183,16 @@ def _filter_link(
         return Skipped(link, "blocked_for_project")
     if link.agent_id in request.unavailable:
         return Skipped(link, "unavailable")
+    if link.agent_id in request.routing_host_unready:
+        catalog = (request.managed_models or {}).get(link.agent_id)
+        resolution = link._model_resolution
+        if not (
+            catalog
+            and resolution is not None
+            and resolution.outcome == "mapped"
+            and resolution.model in catalog
+        ):
+            return Skipped(link, "unavailable")
     required_model = request.required_model
     if required_model is not None:
         resolved = _resolve_required_model(link, required_model, request)

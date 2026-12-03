@@ -736,6 +736,185 @@ async def test_unlisted_patch_rejects_before_any_metadata_change(env: _Env):
     assert after.inference_snapshot == before.inference_snapshot
 
 
+@pytest.mark.parametrize("requested", ["saved/fast", "  saved/fast  "])
+async def test_snapshot_patch_validates_and_forwards_the_mapped_pick(
+    env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch, requested: str
+):
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    env.catalog.runtime_config["inference"]["harnesses"]["pi"] = copy.deepcopy(
+        env.catalog.runtime_config["inference"]["harnesses"]["codex"]
+    )
+    agent_id = await _builtin(env, "pi")
+    snapshot = await env.catalog.prepare("agent_sandbox", "pi", "local")
+    session = env.store.create_conversation(
+        agent_id=agent_id, inference_snapshot=snapshot, model_override="gateway/main"
+    )
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {"version": 1, "agents": {"pi": {"model": {"map": {"saved/fast": "gateway/fast"}}}}},
+    )
+    post = AsyncMock(
+        return_value=Response(
+            200,
+            json={
+                "state": "applied",
+                "model": "gateway/fast",
+                "requested_model": "gateway/fast",
+                "effort": "high",
+            },
+        )
+    )
+    monkeypatch.setattr(
+        sessions_module,
+        "_get_runner_client",
+        AsyncMock(return_value=SimpleNamespace(post=post)),
+    )
+
+    response = await env.client.patch(
+        f"/v1/sessions/{session.id}", json={"model_override": requested}
+    )
+
+    assert response.status_code == 200, response.text
+    assert post.await_args.kwargs["json"]["model"] == "gateway/fast"
+    assert response.json()["requested"] == "saved/fast"
+    assert env.store.get_conversation(session.id).model_override == "gateway/fast"
+
+
+@pytest.mark.parametrize(
+    ("harness", "runner_status", "error", "retarget"),
+    [
+        ("pi", 400, "model_rejected", False),
+        ("pi", 200, None, False),
+        ("pi", 409, "model_rejected", True),
+        ("acp:custom", 400, "model_rejected", False),
+        ("pi", 409, "session_busy", False),
+        ("acp:custom", 409, "session_busy", False),
+        ("pi", 400, None, False),
+    ],
+)
+async def test_explicit_runtime_patch_refusal_marks_mapping(
+    env: _Env,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    runner_status: int,
+    error: str | None,
+    retarget: bool,
+):
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    env.catalog.runtime_config["inference"]["harnesses"][harness] = copy.deepcopy(
+        env.catalog.runtime_config["inference"]["harnesses"]["codex"]
+    )
+    agent = await create_test_agent(
+        env.client,
+        name="target-runtime",
+        executor={"type": "omnigent", "config": {"harness": harness}},
+        include_llm=False,
+    )
+    snapshot = await env.catalog.prepare("agent_sandbox", harness, "local")
+    session = env.store.create_conversation(
+        agent_id=agent["id"], inference_snapshot=snapshot, model_override="gateway/main"
+    )
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {"version": 1, "agents": {harness: {"model": {"map": {"gateway/main": "gateway/fast"}}}}},
+    )
+
+    async def refuse(*args, **kwargs):
+        if retarget:
+            prefs.patch_namespace(
+                "local",
+                "agent_controls",
+                {
+                    "version": 1,
+                    "agents": {harness: {"model": {"map": {"gateway/main": "other/pick"}}}},
+                },
+            )
+        return Response(
+            runner_status,
+            json={
+                "state": "applied",
+                "model": "gateway/main",
+                "requested_model": "gateway/main",
+                "effort": "high",
+                "detail": "Runner refused the model",
+                "error": error,
+            },
+        )
+
+    post = AsyncMock(side_effect=refuse)
+    monkeypatch.setattr(
+        sessions_module,
+        "_get_runner_client",
+        AsyncMock(return_value=SimpleNamespace(post=post)),
+    )
+
+    response = await env.client.patch(
+        f"/v1/sessions/{session.id}", json={"model_override": "gateway/main"}
+    )
+
+    assert response.status_code == (runner_status if runner_status != 200 else 503), response.text
+    assert post.await_args.kwargs["json"]["model"] == "gateway/fast"
+    model_failure = runner_status == 200 or error == "model_rejected"
+    assert ("gateway/main → gateway/fast" in response.text) is model_failure
+    saved_prefs, _ = prefs.read_agent_controls("local")
+    failures = saved_prefs.get("failures", {}).get(harness, {})
+    assert ("model:gateway/main" in failures) is (model_failure and not retarget)
+    assert env.store.get_conversation(session.id).model_override == "gateway/main"
+
+
+async def test_managed_fork_validates_the_target_sandbox_catalog(
+    env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch
+):
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    agent_id = await _builtin(env, "codex")
+    source = env.store.create_conversation(agent_id=agent_id)
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    env.app.state.user_preferences_store = prefs
+    prefs.patch_namespace(
+        "local",
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"saved/fast": "gateway/fast"}}}}},
+    )
+    provisioning_started = asyncio.Event()
+
+    async def capture_provision(**kwargs) -> None:
+        provisioning_started.set()
+
+    provision = AsyncMock(side_effect=capture_provision)
+    monkeypatch.setattr(orchestration, "_provision_managed_sandbox", provision)
+    monkeypatch.setattr(routes_core, "_run_managed_launch", orchestration._run_managed_launch)
+
+    result = await env.client.post(
+        f"/v1/sessions/{source.id}/fork",
+        json={
+            "host_type": "managed",
+            "sandbox_provider": "agent_sandbox",
+            "model_override": "saved/fast",
+        },
+    )
+
+    assert result.status_code == 201, result.text
+    assert result.json()["model_override"] == "gateway/fast"
+    assert result.json()["requested"] == "saved/fast"
+    await asyncio.wait_for(provisioning_started.wait(), timeout=5)
+    saved = env.store.get_conversation(result.json()["id"])
+    assert saved is not None and saved.inference_snapshot is not None
+    assert saved.inference_snapshot["runtime_config"] == env.catalog.runtime_config
+    launched = provision.await_args.kwargs["sandbox_config"].for_provider("agent_sandbox")
+    assert launched.host_config == saved.inference_snapshot["runtime_config"]
+
+
 @pytest.mark.parametrize(
     "previous_model,selection,forwarded_model",
     [
@@ -1079,7 +1258,9 @@ async def test_same_harness_fork_validates_model_against_saved_policy(
         assert fork.inference_snapshot == original.inference_snapshot
 
 
-async def test_configured_fork_keeps_base_behavior_when_map_is_set(env: _Env, db_uri):
+async def test_configured_fork_maps_a_pick_but_validates_default_and_unmapped_picks(
+    env: _Env, db_uri
+):
     from omnigent.models.model_reference import ALIASES_NAMESPACE
     from omnigent.server.model_resolution import notes_from_labels
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
@@ -1099,7 +1280,7 @@ async def test_configured_fork_keeps_base_behavior_when_map_is_set(env: _Env, db
     assert created.status_code == 201, created.text
     source_id = created.json()["id"]
 
-    # Fork keeps base behavior: model.map does not remap default or explicit selections.
+    # Default still selects the saved binding's catalog default.
     fork_default = await env.client.post(
         f"/v1/sessions/{source_id}/fork", json={"model_override": "default"}
     )
@@ -1113,8 +1294,8 @@ async def test_configured_fork_keeps_base_behavior_when_map_is_set(env: _Env, db
     )
     assert fork_explicit.status_code == 201, fork_explicit.text
     forked_explicit = env.store.get_conversation(fork_explicit.json()["id"])
-    assert forked_explicit is not None and forked_explicit.model_override == "gateway/main"
-    assert notes_from_labels(forked_explicit.labels) == []
+    assert forked_explicit is not None and forked_explicit.model_override == "gateway/fast"
+    assert any(note["setting"] == "fork" for note in notes_from_labels(forked_explicit.labels))
 
     fork_alias = await env.client.post(
         f"/v1/sessions/{source_id}/fork", json={"model_override": "legacy/main"}
@@ -1220,7 +1401,7 @@ async def test_managed_bundle_explicit_model_resolves_once_against_catalog(env: 
     )
 
 
-async def test_managed_patch_keeps_base_behavior_and_empty_map_matches_base(env: _Env, db_uri):
+async def test_managed_patch_maps_a_pick_and_preserves_empty_map_behavior(env: _Env, db_uri):
     from omnigent.models.model_reference import ALIASES_NAMESPACE
     from omnigent.server.model_resolution import notes_from_labels
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
@@ -1237,7 +1418,7 @@ async def test_managed_patch_keeps_base_behavior_and_empty_map_matches_base(env:
     saved_empty = env.store.get_conversation(created_body["id"])
     assert saved_empty is not None and notes_from_labels(saved_empty.labels) == []
 
-    # Now set a model.map rule and verify live PATCH stays at base behavior (does not map).
+    # A nearby alias without an exact model.map rule still goes through saved validation.
     prefs.patch_namespace(
         "local",
         "agent_controls",
@@ -1263,7 +1444,7 @@ async def test_managed_patch_keeps_base_behavior_and_empty_map_matches_base(env:
         json={"model_override": "gateway/main"},
     )
     assert raw_patch.status_code == 200, raw_patch.text
-    assert raw_patch.json()["model_override"] == "gateway/main"
+    assert raw_patch.json()["model_override"] == "gateway/fast"
 
     clear_patch = await env.client.patch(
         f"/v1/sessions/{session_id}",
