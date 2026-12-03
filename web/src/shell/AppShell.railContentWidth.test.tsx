@@ -103,7 +103,7 @@ vi.mock("./FileViewer", () => ({
     useLayoutEffect(() => {
       const isHtml = path.endsWith(".html");
       onFilePresentationChange?.({ path, htmlPreview: isHtml, contentType: null });
-      onContentFitWidth?.(isHtml ? 1096 : null);
+      onContentFitWidth?.(path.includes("narrow") ? 480 : isHtml ? 1096 : null);
     }, [path, onFilePresentationChange, onContentFitWidth]);
     return <div data-testid="file-viewer" />;
   },
@@ -151,6 +151,12 @@ function FileOpenProbe() {
       </button>
       <button type="button" onClick={() => openFile?.("report.html")}>
         Open HTML
+      </button>
+      <button type="button" onClick={() => openFile?.("report-2.html")}>
+        Open HTML 2
+      </button>
+      <button type="button" onClick={() => openFile?.("narrow.html")}>
+        Open narrow HTML
       </button>
       <span data-testid="sidebar-width">{width}</span>
       <button type="button" onClick={() => navigate("/c/conv_other")}>
@@ -617,10 +623,11 @@ describe("Workspace rail content width", () => {
     expect(rail().style.width).toBe("1096px");
   });
 
-  it("preserves preferred auto sizing on older fit-capable shells without onFitTarget", async () => {
+  it("preserves preferred auto sizing on older fit-capable shells without onFitTarget and locks post-fit manual resizes", async () => {
     setInnerWidth(1400);
     writePanelSizePreference("chatPreferredWidthPx", 1200);
     resetWidthStoreForTesting();
+    const fit = vi.fn();
     const w = window as unknown as { omnigentDesktop?: Record<string, unknown> };
     const prevDesktop = w.omnigentDesktop;
     w.omnigentDesktop = {
@@ -632,16 +639,25 @@ describe("Workspace rail content width", () => {
         setWidensWindow: async () => true,
         opened: vi.fn(),
         closed: vi.fn(),
-        fit: vi.fn(),
+        fit,
         release: vi.fn(),
       },
     };
+    const flushFrame = () =>
+      act(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => resolve());
+          }),
+      );
     try {
       renderShell();
       await act(async () => {
         await Promise.resolve();
       });
       fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      await flushFrame();
+      expect(fit).toHaveBeenLastCalledWith(2624);
       act(() => {
         setInnerWidth(2624);
         window.dispatchEvent(new Event("resize"));
@@ -655,11 +671,39 @@ describe("Workspace rail content width", () => {
         window.dispatchEvent(new Event("resize"));
       });
       expect(rail().style.width).toBe("1296px");
+
+      // Switching to another same-width HTML item deduplicates native fit(2624) without renewing a target.
+      const callsBefore = fit.mock.calls.length;
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML 2" }));
+      await flushFrame();
+      expect(fit).toHaveBeenCalledTimes(callsBefore);
+      expect(rail().style.width).toBe("1096px");
       act(() => {
-        setInnerWidth(2400);
+        setInnerWidth(2724);
         window.dispatchEvent(new Event("resize"));
       });
-      expect(rail().style.width).toBe("872px");
+      expect(rail().style.width).toBe("996px");
+
+      // Legacy fit clamping at baseWidth (1708 requested, settled at 1800) expires after settling so manual shrink locks middle.
+      fireEvent.click(screen.getByRole("button", { name: "Open narrow HTML" }));
+      await flushFrame();
+      expect(fit).toHaveBeenLastCalledWith(2008);
+      act(() => {
+        setInnerWidth(2100);
+        window.dispatchEvent(new Event("resize"));
+      });
+      await act(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 350);
+          }),
+      );
+      act(() => {
+        setInnerWidth(2050);
+        window.dispatchEvent(new Event("resize"));
+      });
+      // Middle stays locked at its 2100-settled width (2100 - 320 - 8 - 480 = 1292), so 50px comes off rail (480 -> 430).
+      expect(rail().style.width).toBe("430px");
     } finally {
       w.omnigentDesktop = prevDesktop;
     }

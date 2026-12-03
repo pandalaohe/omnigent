@@ -1451,21 +1451,67 @@ function AppShellImpl() {
     railContent?.kind != null,
   );
   // Legacy fit-capable desktop shells without onFitTarget synthesize fit targets from windowNeed
-  // during the fit transition so subsequent user resizes still lock the middle column.
+  // during the deduplicated fit dispatch and expire once the resize settles.
   const [legacyFitWidensWindow, setLegacyFitWidensWindow] = useState(false);
-  const legacyFitListenersRef = useRef(new Set<(targetInnerWidthPx: number) => void>());
-  const subscribeFitTarget = useCallback((callback: (targetInnerWidthPx: number) => void) => {
-    if (supportsRightSidebarFitTarget()) {
-      return subscribeRightSidebarFitTarget(callback);
+  const legacyFitWidensWindowRef = useRef(legacyFitWidensWindow);
+  legacyFitWidensWindowRef.current = legacyFitWidensWindow;
+  const legacyFitListenersRef = useRef(new Set<(targetInnerWidthPx: number | null) => void>());
+  const legacyFitSettleRef = useRef<{
+    timer: number | null;
+    onResize: (() => void) | null;
+  }>({ timer: null, onResize: null });
+  const clearLegacyFitSettle = useCallback(() => {
+    const state = legacyFitSettleRef.current;
+    if (state.timer !== null) {
+      window.clearTimeout(state.timer);
+      state.timer = null;
     }
-    legacyFitListenersRef.current.add(callback);
-    return () => {
-      legacyFitListenersRef.current.delete(callback);
-    };
+    if (state.onResize !== null) {
+      window.removeEventListener("resize", state.onResize);
+      state.onResize = null;
+    }
   }, []);
+  const emitLegacyFitTarget = useCallback(
+    (targetWidth: number | null) => {
+      clearLegacyFitSettle();
+      for (const listener of legacyFitListenersRef.current) {
+        listener(targetWidth);
+      }
+      if (targetWidth === null || typeof window === "undefined") return;
+      const expire = () => {
+        clearLegacyFitSettle();
+        for (const listener of legacyFitListenersRef.current) {
+          listener(null);
+        }
+      };
+      const armTimer = () => {
+        if (legacyFitSettleRef.current.timer !== null) {
+          window.clearTimeout(legacyFitSettleRef.current.timer);
+        }
+        legacyFitSettleRef.current.timer = window.setTimeout(expire, 300);
+      };
+      legacyFitSettleRef.current.onResize = armTimer;
+      window.addEventListener("resize", armTimer);
+      armTimer();
+    },
+    [clearLegacyFitSettle],
+  );
+  const subscribeFitTarget = useCallback(
+    (callback: (targetInnerWidthPx: number | null) => void) => {
+      if (supportsRightSidebarFitTarget()) {
+        return subscribeRightSidebarFitTarget(callback);
+      }
+      legacyFitListenersRef.current.add(callback);
+      return () => {
+        legacyFitListenersRef.current.delete(callback);
+      };
+    },
+    [],
+  );
   useEffect(() => {
     if (!supportsFitWindowToRightSidebar() || supportsRightSidebarFitTarget()) {
       setLegacyFitWidensWindow(false);
+      clearLegacyFitSettle();
       return;
     }
     let cancelled = false;
@@ -1473,13 +1519,17 @@ function AppShellImpl() {
       if (!cancelled) setLegacyFitWidensWindow(enabled === true);
     });
     const unsubscribe = subscribeWidenWindowForRightSidebarChange((enabled) => {
-      if (!cancelled) setLegacyFitWidensWindow(enabled);
+      if (!cancelled) {
+        setLegacyFitWidensWindow(enabled);
+        if (!enabled) emitLegacyFitTarget(null);
+      }
     });
     return () => {
       cancelled = true;
       unsubscribe();
+      clearLegacyFitSettle();
     };
-  }, []);
+  }, [clearLegacyFitSettle, emitLegacyFitTarget]);
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
@@ -3713,24 +3763,6 @@ function AppShellImpl() {
     : shouldReleaseWindow
       ? `release|${windowFitSettingVersion}|${conversationId ?? ""}`
       : null;
-  const legacyFitNotifiedRef = useRef<{ key: string; need: number } | null>(null);
-  useEffect(() => {
-    if (!legacyFitWidensWindow || shouldReleaseWindow) {
-      legacyFitNotifiedRef.current = null;
-      return;
-    }
-    if (!canFitWindow || windowFitTransitionKey === null) return;
-    const need = inlinePanelWindowNeedRef.current;
-    const prev = legacyFitNotifiedRef.current;
-    if (prev && prev.key === windowFitTransitionKey && prev.need === need) return;
-    const currentInnerWidth = typeof window === "undefined" ? need : window.innerWidth;
-    if (prev !== null || need > currentInnerWidth) {
-      legacyFitNotifiedRef.current = { key: windowFitTransitionKey, need };
-      for (const listener of legacyFitListenersRef.current) {
-        listener(need);
-      }
-    }
-  }, [legacyFitWidensWindow, shouldReleaseWindow, canFitWindow, windowFitTransitionKey]);
   useEffect(() => {
     if (!supportsFitWindowToRightSidebar()) return;
     if (windowFitTransitionKey === null) return;
@@ -3744,17 +3776,22 @@ function AppShellImpl() {
       if (isRelease) {
         if (lastWindowFitSentRef.current?.kind === "release") return;
         lastWindowFitSentRef.current = { kind: "release" };
+        emitLegacyFitTarget(null);
         releaseWindowFromRightSidebar();
         return;
       }
       const need = inlinePanelWindowNeedRef.current;
-      if (
-        lastWindowFitSentRef.current?.kind === "fit" &&
-        lastWindowFitSentRef.current.need === need
-      ) {
+      const prevSent = lastWindowFitSentRef.current;
+      if (prevSent?.kind === "fit" && prevSent.need === need) {
         return;
       }
       lastWindowFitSentRef.current = { kind: "fit", need };
+      if (legacyFitWidensWindowRef.current) {
+        const currentInnerWidth = typeof window === "undefined" ? need : window.innerWidth;
+        if (prevSent?.kind === "fit" || need > currentInnerWidth) {
+          emitLegacyFitTarget(need);
+        }
+      }
       fitWindowToRightSidebar(need);
     });
     return () => {
@@ -3763,7 +3800,7 @@ function AppShellImpl() {
         windowFitFrameRef.current = null;
       }
     };
-  }, [windowFitTransitionKey]);
+  }, [emitLegacyFitTarget, windowFitTransitionKey]);
   // WIP(session_overview): docks beside chat when a wide window leaves the right side
   // free; otherwise it opens as a popover from the header cost.
   const sessionOverviewEnabled =

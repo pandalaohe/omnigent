@@ -218,9 +218,11 @@ interface ManualItemState {
 interface DragTarget {
   kind: PanelKind | null;
   itemId: string | null;
+  contentKey: string;
   ownerId: string | null;
   hasFit: boolean;
   startClientX: number;
+  startWindowWidth: number;
   startPx: number;
   moved: boolean;
   lastPx: number;
@@ -242,9 +244,9 @@ interface FitTargetState {
 }
 
 export interface UseResizableInlinePanelOptions {
-  /** Subscribe to inner CSS width targets emitted before programmatic desktop fit resizes. */
-  subscribeFitTarget?: (callback: (targetInnerWidthPx: number) => void) => () => void;
-  /** Disable wide-content middle locking (e.g. collapsed rail or legacy fit shells without targets). */
+  /** Subscribe to inner CSS width targets emitted before programmatic desktop fit resizes (`null` expires a pending synthetic target). */
+  subscribeFitTarget?: (callback: (targetInnerWidthPx: number | null) => void) => () => void;
+  /** Disable wide-content middle locking (e.g. collapsed rail). */
   wideResizeLockEnabled?: boolean;
 }
 
@@ -495,6 +497,10 @@ export function useResizableInlinePanel(
   useEffect(() => {
     if (!subscribeFitTarget) return;
     return subscribeFitTarget((targetInnerWidthPx) => {
+      if (targetInnerWidthPx === null) {
+        fitTargetRef.current = null;
+        return;
+      }
       const currentWidth = typeof window === "undefined" ? targetInnerWidthPx : window.innerWidth;
       const targetWidth = Math.round(targetInnerWidthPx);
       const alreadyAtTarget = Math.abs(currentWidth - targetWidth) <= 2;
@@ -510,6 +516,9 @@ export function useResizableInlinePanel(
   }, [subscribeFitTarget]);
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const activeContentKey = `${effectiveKind ?? ""}|${effectiveItemId ?? ""}`;
+  const activeContentKeyRef = useRef(activeContentKey);
+  activeContentKeyRef.current = activeContentKey;
   const resolvedWidthRef = useRef(resolvedWidth);
   resolvedWidthRef.current = resolvedWidth;
   const minWidthRef = useRef(minWidthPx);
@@ -589,9 +598,11 @@ export function useResizableInlinePanel(
       dragTargetRef.current = {
         kind: effectiveKind,
         itemId: effectiveItemId,
+        contentKey: activeContentKey,
         ownerId: content?.ownerId ?? null,
         hasFit,
         startClientX: e.clientX,
+        startWindowWidth: typeof window === "undefined" ? 0 : window.innerWidth,
         startPx: resolvedWidth,
         moved: false,
         lastPx: resolvedWidth,
@@ -609,6 +620,7 @@ export function useResizableInlinePanel(
       sessionId,
       effectiveKind,
       effectiveItemId,
+      activeContentKey,
       content?.ownerId,
       hasFit,
       resolvedWidth,
@@ -685,8 +697,12 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (pending === null || !persistEnabledRef.current || !target) return;
       const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
-      const movedFromDisplayed = next !== resolvedWidthRef.current;
-      if (movedFromDisplayed) {
+      const activeWidth =
+        activeContentKeyRef.current === target.contentKey
+          ? resolvedWidthRef.current
+          : target.lastPx;
+      const movedFromActive = next !== activeWidth;
+      if (movedFromActive) {
         fitTargetRef.current = null;
         target.moved = true;
         target.lastPx = next;
@@ -705,10 +721,12 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (!target) return;
       if (!target.moved && pending === null && e.clientX === target.startClientX) return;
+      const currentWindowWidth =
+        typeof window === "undefined" ? target.startWindowWidth : window.innerWidth;
       pending =
-        e.clientX === target.startClientX
-          ? resolvedWidthRef.current
-          : window.innerWidth - e.clientX;
+        e.clientX === target.startClientX && currentWindowWidth === target.startWindowWidth
+          ? target.startPx
+          : currentWindowWidth - e.clientX;
       if (frame === 0) frame = requestAnimationFrame(flush);
     }
 

@@ -976,4 +976,63 @@ describe("useResizableInlinePanel wide-content Cmin 875 and window resize lock",
     expect(result.current.panelWidth).toBe(1197);
     expect(middleWidth(2400, 320, result.current.panelWidth)).toBe(875);
   });
+
+  it("restores startPx across two animation frames when returning to startClientX and freezes mid-drag content target", async () => {
+    setInnerWidth(2000);
+    writePanelKindWidth("subagents", 600);
+    resetWidthStoreForTesting();
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION, makeContent("subagents")));
+    expect(result.current.panelWidth).toBe(600);
+
+    // Frame 1: drag 600 -> 700 and let rAF flush.
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        clientX: 1400,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1300 })));
+    await waitFor(() => expect(result.current.panelWidth).toBe(700));
+
+    // Frame 2: return to exact startClientX (1400) -> restores and persists 600.
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1400 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 1400 }));
+    });
+    expect(result.current.panelWidth).toBe(600);
+    expect(readPanelKindWidth("subagents")).toBe(600);
+
+    // Mid-drag content switch: drag started on 500px itemA, switched to 700px itemB, dragged to 700px -> saves 700px on itemA.
+    const items = renderHook(
+      ({ itemId, fitWidth }) =>
+        useResizableInlinePanel(
+          SESSION,
+          {
+            ownerId: SESSION,
+            kind: "html",
+            itemId,
+            openItemIds: ["item_a", "item_b"],
+            fitWidth,
+          },
+          undefined,
+          0,
+        ),
+      { initialProps: { itemId: "item_a", fitWidth: 500 } },
+    );
+    expect(items.result.current.panelWidth).toBe(500);
+    act(() =>
+      items.result.current.handleProps.onMouseDown({
+        clientX: 1500,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    items.rerender({ itemId: "item_b", fitWidth: 700 });
+    expect(items.result.current.panelWidth).toBe(700);
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1300 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 1300 }));
+    });
+    items.rerender({ itemId: "item_a", fitWidth: 500 });
+    expect(items.result.current.panelWidth).toBe(700);
+  });
 });
