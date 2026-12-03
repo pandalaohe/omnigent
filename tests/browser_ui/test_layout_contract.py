@@ -936,19 +936,20 @@ def test_right_panel_width_journey_desktop_and_phone(
     expect(rail).to_be_visible(timeout=15_000)
     expect(rail).to_have_css("width", "540px", timeout=10_000)
 
-    # Wide 2040px desktop (A - Cmin = 1112 > 1032): HTML reaches its exact uncapped fit (1032px).
+    # Wide desktop: the web preview fills all 1112px beyond the chat minimum,
+    # including the 80px beyond the content's own preferred width.
     page.set_viewport_size({"width": 2040, "height": 900})
     page.goto(f"{chat.url}?file={html_path}&preview=1")
     expect(rail).to_be_visible(timeout=15_000)
     expect(rail.locator('iframe[title="HTML preview"]')).to_be_visible(timeout=15_000)
-    expect(rail).to_have_css("width", "1032px", timeout=10_000)
+    expect(rail).to_have_css("width", "1112px", timeout=10_000)
 
-    # Narrow to 1600px (-440px): middle stays 688px (680 + 8px gap), rail shrinks 1032 -> 592px.
+    # Narrow to 1600px (-440px): middle stays 608px (600 + 8px gap).
     page.set_viewport_size({"width": 1600, "height": 900})
-    expect(rail).to_have_css("width", "592px", timeout=10_000)
+    expect(rail).to_have_css("width", "672px", timeout=10_000)
     chat_surface = page.locator("[data-chat-surface]")
     chat_box = chat_surface.bounding_box()
-    assert chat_box is not None and 686 <= chat_box["width"] <= 690
+    assert chat_box is not None and 606 <= chat_box["width"] <= 610
     page.screenshot(path=str(shot_dir / "right-panel-desktop-html-1600.png"))
 
     # Switch back to Agents -> rail returns to 540px and chat fills remaining 732px.
@@ -1039,7 +1040,7 @@ def test_right_panel_middle_min_875_and_wide_resize_desktop_and_phone(
 
     # Compact desktop 1280x800 and phone 390x844 remain clean with zero overflow.
     page.set_viewport_size({"width": 1280, "height": 800})
-    expect(rail).to_have_css("width", "240px", timeout=10_000)
+    expect(rail).to_have_css("width", "472px", timeout=10_000)
     assert_layout(page.locator("body"), "right-panel-lay005-desktop-1280", shot_dir)
     page.screenshot(path=str(shot_dir / "right-panel-lay005-desktop-1280.png"))
 
@@ -1049,3 +1050,39 @@ def test_right_panel_middle_min_875_and_wide_resize_desktop_and_phone(
     expect(rail).not_to_be_visible()
     assert_layout(page.locator("body"), "right-panel-lay005-phone-390", shot_dir)
     page.screenshot(path=str(shot_dir / "right-panel-lay005-phone-390.png"))
+
+
+def test_wide_panel_collapses_and_restores_the_left_sidebar(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    chat = chat_session_contract
+    sid, html_path = _seed_right_panel_html_contract(chat)
+    _install_right_panel_seed(
+        page,
+        sid,
+        "wide_panel_seeded",
+        {
+            "sidebarWidthPx": 320,
+            "inlinePanelKindWidthsPx": {"subagents": 540},
+            "collapseSidebarForWideContent": True,
+        },
+    )
+    page.emulate_media(reduced_motion="reduce")
+    open_live(page, chat, {"width": 1600, "height": 900})
+    rail = page.get_by_role("complementary", name="Workspace")
+    sidebar = page.locator('aside[aria-label="Conversations"]')
+    expect(sidebar).to_have_css("width", "320px")
+    expect(rail).to_have_css("width", "540px")
+
+    page.goto(f"{chat.url}?file={html_path}&preview=1")
+    expect(rail.locator('iframe[title="HTML preview"]')).to_be_visible(timeout=15_000)
+    expect(sidebar).to_have_css("width", "0px")
+    expect(rail).to_have_css("width", "717px")
+    page.screenshot(path=str(Path(output_path) / "wide-panel-sidebar-collapsed-1600.png"))
+
+    rail.get_by_role("tab", name="Agents").click()
+    expect(sidebar).to_have_css("width", "320px")
+    expect(rail).to_have_css("width", "540px")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")

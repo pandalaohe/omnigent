@@ -8,11 +8,7 @@ import {
   writePanelSharePreference,
   writePanelSizePreference,
 } from "@/lib/panelSizePreferences";
-import {
-  ChatPreferredWidthSetting,
-  ChatReserveWidthSetting,
-  RememberedPanelWidthsSetting,
-} from "./ChatReserveWidthSetting";
+import { ChatReserveWidthSetting, RememberedPanelWidthsSetting } from "./ChatReserveWidthSetting";
 
 afterEach(() => {
   cleanup();
@@ -33,22 +29,6 @@ describe("Workspace layout width settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
     expect(input).toHaveValue(875);
     expect(readPanelSizePreference("inlinePanelChatReserveWidthPx")).toBeNull();
-  });
-
-  it("saves chat preferred (480–2400), notes when minimum exceeds it, and resets to 900", () => {
-    writePanelSizePreference("inlinePanelChatReserveWidthPx", 1000);
-    render(<ChatPreferredWidthSetting />);
-    const input = screen.getByRole("spinbutton", { name: "Chat preferred width" });
-    expect(input).toHaveValue(900);
-    expect(screen.getByText(/Effective preferred width is 1000 px/)).toBeInTheDocument();
-
-    fireEvent.change(input, { target: { value: "1200" } });
-    expect(readPanelSizePreference("chatPreferredWidthPx")).toBe(1200);
-    expect(screen.queryByText(/Effective preferred width/)).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
-    expect(input).toHaveValue(900);
-    expect(readPanelSizePreference("chatPreferredWidthPx")).toBeNull();
   });
 
   it("lists remembered kind widths in a popover and resets only inline panel widths", () => {
@@ -74,5 +54,15 @@ describe("Workspace layout width settings", () => {
     expect(readPanelSizePreference("sidebarWidthPx")).toBe(300);
     expect(readPanelSharePreference("filesTreeShare")).toBe(0.3);
     expect(trigger).toHaveTextContent("0 kinds");
+  });
+
+  it("can reset a saved wide drag even with no remembered narrow widths", () => {
+    writePanelSizePreference("widePanelDragWidthPx", 730);
+    render(<RememberedPanelWidthsSetting />);
+    fireEvent.click(screen.getByTestId("remembered-panel-widths-trigger"));
+    expect(screen.getByText("Wide panel drag")).toBeInTheDocument();
+    expect(screen.getByText("730 px")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("reset-remembered-panel-widths"));
+    expect(readPanelSizePreference("widePanelDragWidthPx")).toBeNull();
   });
 });

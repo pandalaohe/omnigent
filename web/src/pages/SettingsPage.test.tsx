@@ -55,7 +55,7 @@ import {
   readTerminalClipboardPreference,
   writeTerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
-import { readWidenWorkspaceForContent } from "@/lib/workspacePanelPreferences";
+import { readPanelSizePreferences } from "@/lib/panelSizePreferences";
 import type { ElectronUpdateBridge, UpdateConfig, UpdateStatus } from "@/lib/nativeBridge";
 import { useChatStore } from "@/store/chatStore";
 import { expectSettingsPages } from "@/test/settingsPaging";
@@ -1451,17 +1451,23 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:default-workspace-tab")).toBe("subagents");
   });
 
-  it("widens the Workspace rail for content by default and persists a toggle off", () => {
+  it("keeps auto-collapse off and drags temporary by default, and persists both settings", () => {
     renderPage("/settings/appearance");
 
-    const toggle = screen.getByTestId("widen-workspace-for-content-toggle");
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    expect(readWidenWorkspaceForContent()).toBe(true);
-
-    fireEvent.click(toggle);
-
+    const toggle = screen.getByRole("switch", {
+      name: "Collapse the left sidebar when a file or web page opens",
+    });
     expect(toggle).toHaveAttribute("aria-checked", "false");
-    expect(readWidenWorkspaceForContent()).toBe(false);
+    const mode = screen.getByRole("combobox", { name: "When you resize a wide panel" });
+    expect(mode).toHaveValue("once");
+    fireEvent.click(toggle);
+    fireEvent.change(mode, { target: { value: "remember" } });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(mode).toHaveValue("remember");
+    expect(readPanelSizePreferences()).toMatchObject({
+      collapseSidebarForWideContent: true,
+      rememberWidePanelDrag: true,
+    });
   });
 
   it("seeds the preferred Workspace tab and restores it when repinned", () => {
@@ -1878,7 +1884,6 @@ describe("SettingsPage", () => {
     );
     renderPage("/settings/appearance");
     expect(screen.getByRole("spinbutton", { name: "Chat minimum width" })).toHaveValue(720);
-    expect(screen.getByRole("spinbutton", { name: "Chat preferred width" })).toHaveValue(1200);
     expect(screen.getByTestId("remembered-panel-widths-trigger")).toHaveTextContent("1 kind");
 
     // Tweak a representative set of appearance preferences.
@@ -1896,7 +1901,10 @@ describe("SettingsPage", () => {
         name: "Use last explicitly selected right rail tab for new sessions",
       }),
     );
-    fireEvent.click(screen.getByTestId("widen-workspace-for-content-toggle"));
+    const collapseSetting = screen.getByRole("switch", {
+      name: "Collapse the left sidebar when a file or web page opens",
+    });
+    fireEvent.click(collapseSetting);
     fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
     fireEvent.click(screen.getByTestId("fold-assistant-narration-toggle"));
     fireEvent.change(screen.getByTestId("project-folder-page-size-input"), {
@@ -1992,7 +2000,6 @@ describe("SettingsPage", () => {
       sidebarWidthPx: 300,
     });
     expect(screen.getByRole("spinbutton", { name: "Chat minimum width" })).toHaveValue(875);
-    expect(screen.getByRole("spinbutton", { name: "Chat preferred width" })).toHaveValue(900);
     expect(screen.getByTestId("remembered-panel-widths-trigger")).toHaveTextContent("0 kinds");
     expect(
       screen.getByRole("switch", {
@@ -2000,10 +2007,11 @@ describe("SettingsPage", () => {
       }),
     ).toBeChecked();
     expect(localStorage.getItem("omnigent:hide-unconfigured-harnesses")).toBe("true");
-    expect(screen.getByTestId("widen-workspace-for-content-toggle")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(
+      screen.getByRole("switch", {
+        name: "Collapse the left sidebar when a file or web page opens",
+      }),
+    ).toHaveAttribute("aria-checked", "false");
     expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
     expect(screen.getByRole("button", { name: "Pin Changes" })).toHaveAttribute(
       "aria-pressed",

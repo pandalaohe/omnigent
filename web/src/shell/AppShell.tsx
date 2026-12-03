@@ -25,6 +25,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -88,19 +89,16 @@ import {
   closeDesktopWindow,
   confirmDesktopQuit,
   fitWindowToRightSidebar,
-  getWidenWindowForRightSidebar,
   isAndroidShell,
   isIOSShell,
   isMacElectronShell,
   onNativeSidebarDrag,
   releaseWindowFromRightSidebar,
   reportRightSidebarVisibility,
-  resetRightSidebarWindowTracking,
-  subscribeRightSidebarFitTarget,
   subscribeWidenWindowForRightSidebarChange,
   supportsBrowser,
   supportsFitWindowToRightSidebar,
-  supportsRightSidebarFitTarget,
+  supportsWidenWindowForRightSidebar,
   updateBridge,
 } from "@/lib/nativeBridge";
 import { onBrowserActionClaimed } from "@/lib/browserActionBus";
@@ -185,6 +183,11 @@ import {
   useSessionLiveness,
 } from "@/hooks/useSessionLiveness";
 import { type InlinePanelContent, useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
+import { panelKindFamily } from "@/lib/panelKind";
+import {
+  getPanelSizePreferencesSnapshot,
+  subscribePanelSizePreferences,
+} from "@/lib/panelSizePreferences";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
 import type { ChildSessionLike } from "./subagentRailGroups";
@@ -362,33 +365,6 @@ function offWindowArchiveState(
   };
 }
 
-const LEGACY_FIT_BASE_WIDTH_KEY = "omnigent.legacyRightSidebarFitBaseWidthPx";
-
-function readLegacyFitBaseWidth(): number | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.sessionStorage.getItem(LEGACY_FIT_BASE_WIDTH_KEY);
-    if (!raw) return null;
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeLegacyFitBaseWidth(baseWidth: number | null): void {
-  if (typeof window === "undefined") return;
-  try {
-    if (baseWidth === null) {
-      window.sessionStorage.removeItem(LEGACY_FIT_BASE_WIDTH_KEY);
-    } else {
-      window.sessionStorage.setItem(LEGACY_FIT_BASE_WIDTH_KEY, String(Math.round(baseWidth)));
-    }
-  } catch {
-    // Ignore storage restrictions.
-  }
-}
-
 export function AppShell() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const setDraft = useCallback((key: string, command: string | null) => {
@@ -534,11 +510,11 @@ function AppShellImpl() {
   }, []);
   const [searchParams, setSearchParams] = useSearchParams();
   const agentsPanelRequested = searchParams.get("panel") === "agents";
-  const [sidebarOpen, setSidebarOpen] = useCanvasSidebar(canvasMode, initialSidebarOpen);
+  const [sidebarOpenPreference, setSidebarOpen] = useCanvasSidebar(canvasMode, initialSidebarOpen);
   // Extension pages own their top chrome. The shell header only carries the
   // collapsed-sidebar toggle there, so skip it while the sidebar is open and
   // let the page use the full height (ExtensionViewHost drops its inset).
-  const extensionOwnsHeader = extensionId !== undefined && sidebarOpen;
+  const extensionOwnsHeader = extensionId !== undefined && sidebarOpenPreference;
   const [sidebarPeek, setSidebarPeek] = useState(false);
   useEffect(() => {
     if (canvasMode) setSidebarPeek(false);
@@ -596,11 +572,11 @@ function AppShellImpl() {
   const atSettingsRoot =
     inSettings && location.pathname.replace(/\/$/, "") === rebasePath("/settings");
   const lastMobileViewportRef = useRef(mobileViewport);
-  const lastSidebarOpenRef = useRef(sidebarOpen);
+  const lastSidebarOpenRef = useRef(sidebarOpenPreference);
   const sidebarOpenBeforeNarrowRef = useRef(false);
   useLayoutEffect(() => {
-    const opened = sidebarOpen && !lastSidebarOpenRef.current;
-    lastSidebarOpenRef.current = sidebarOpen;
+    const opened = sidebarOpenPreference && !lastSidebarOpenRef.current;
+    lastSidebarOpenRef.current = sidebarOpenPreference;
     if (lastMobileViewportRef.current === mobileViewport) {
       // Opening the drawer while narrow replaces the remembered desktop state.
       if (mobileViewport && opened && !inSettings) sidebarOpenBeforeNarrowRef.current = false;
@@ -619,12 +595,12 @@ function AppShellImpl() {
       sidebarOpenBeforeNarrowRef.current = sidebarOpenBeforeSettingsRef.current ?? false;
       sidebarOpenBeforeSettingsRef.current = false;
     } else {
-      sidebarOpenBeforeNarrowRef.current = sidebarOpen;
+      sidebarOpenBeforeNarrowRef.current = sidebarOpenPreference;
     }
     if (atSettingsRoot) return;
     setSidebarOpen(false);
     setSidebarPeek(false);
-  }, [mobileViewport, sidebarOpen, inSettings, atSettingsRoot, setSidebarOpen]);
+  }, [mobileViewport, sidebarOpenPreference, inSettings, atSettingsRoot, setSidebarOpen]);
 
   // Reads the same module-level store Sidebar drives, so the rail's ceiling
   // tracks the live sidebar width (including a drag) rather than a guess.
@@ -793,19 +769,9 @@ function AppShellImpl() {
     },
     [cancelRightPanelVisibilityMotion],
   );
-  // Whether the rail can show here and how far it widens the window, for legacy desktop shells.
-  const rightSidebarWindowRef = useRef({ canShow: false, width: (): number => 0 });
-  useEffect(() => {
-    if (!supportsFitWindowToRightSidebar()) resetRightSidebarWindowTracking();
-  }, [conversationId]);
   const setRightPanelOpenAnimated = useCallback((open: boolean) => {
     if (rightPanelOpenRef.current === open) return;
     rightPanelOpenRef.current = open;
-    // Legacy desktop shells only track open/close; newer shells use the fit/release effect below.
-    const rail = rightSidebarWindowRef.current;
-    if (rail.canShow && !supportsFitWindowToRightSidebar()) {
-      reportRightSidebarVisibility(open, open ? rail.width() : 0);
-    }
     if (rightPanelMotionTimerRef.current !== null) {
       window.clearTimeout(rightPanelMotionTimerRef.current);
     }
@@ -1059,7 +1025,11 @@ function AppShellImpl() {
     extensionId === undefined && projectKanban ? projectNameFromHomePath(location.pathname) : null;
   // Beside a docked tablet sidebar the header is empty on plain pages, so they skip its clearance.
   const headerClearanceHidden =
-    sideBySideSidebar && sidebarOpen && !conversationId && projectHomeName === null && !canvasMode;
+    sideBySideSidebar &&
+    sidebarOpenPreference &&
+    !conversationId &&
+    projectHomeName === null &&
+    !canvasMode;
   // Positive "this is a top-level session" signal for the top-level-only
   // actions (Share/Clone). Gating those on ``!isChildSession`` flickered:
   // while the snapshot loads ``activeSession`` is null, so ``isChildSession``
@@ -1241,7 +1211,7 @@ function AppShellImpl() {
     sideChatsPanelOpen,
     rightPanelOpen,
     rightPanelMaximized,
-    sidebarOpen,
+    sidebarOpen: sidebarOpenPreference,
   };
   const railSelectionRef = useRef(railSelection);
   railSelectionRef.current = railSelection;
@@ -1461,12 +1431,18 @@ function AppShellImpl() {
     });
   }, []);
   const inlinePanelContent = useMemo<InlinePanelContent | null>(() => {
-    if (mobileViewport || tabsSidebar || !railContent) return null;
+    if (mobileViewport || !railContent) return null;
     return railContent;
-  }, [mobileViewport, tabsSidebar, railContent]);
+  }, [mobileViewport, railContent]);
+  const wideEpisode = Boolean(
+    !canvasMode &&
+    conversationId &&
+    rightPanelOpen &&
+    railContent?.kind &&
+    panelKindFamily(railContent.kind) !== "normal",
+  );
   const inlinePanelVisible = Boolean(
     !mobileViewport &&
-    !tabsSidebar &&
     !inSettings &&
     !rightPanelMaximized &&
     conversationId &&
@@ -1477,135 +1453,66 @@ function AppShellImpl() {
     !archivePanelOpen &&
     railContent?.kind != null,
   );
-  // Legacy fit-capable desktop shells without onFitTarget synthesize fit targets from windowNeed
-  // during the deduplicated fit dispatch and expire once the resize settles.
-  const [legacyFitWidensWindow, setLegacyFitWidensWindow] = useState(false);
-  const legacyFitWidensWindowRef = useRef(legacyFitWidensWindow);
-  legacyFitWidensWindowRef.current = legacyFitWidensWindow;
-  const legacyFitListenersRef = useRef(new Set<(targetInnerWidthPx: number | null) => void>());
-  const legacyFitBaseWidthRef = useRef<number | null>(readLegacyFitBaseWidth());
-  const setLegacyFitBaseWidth = useCallback((baseWidth: number | null) => {
-    legacyFitBaseWidthRef.current = baseWidth;
-    writeLegacyFitBaseWidth(baseWidth);
-  }, []);
-  const legacyFitSettleRef = useRef<{
-    timer: number | null;
-    onResize: (() => void) | null;
-  }>({ timer: null, onResize: null });
-  const clearLegacyFitSettle = useCallback(() => {
-    const state = legacyFitSettleRef.current;
-    if (state.timer !== null) {
-      window.clearTimeout(state.timer);
-      state.timer = null;
-    }
-    if (state.onResize !== null) {
-      window.removeEventListener("resize", state.onResize);
-      state.onResize = null;
-    }
-  }, []);
-  const emitLegacyFitTarget = useCallback(
-    (targetWidth: number | null, growthStartWidth: number | null = null) => {
-      clearLegacyFitSettle();
-      for (const listener of legacyFitListenersRef.current) {
-        listener(targetWidth);
-      }
-      if (targetWidth === null || typeof window === "undefined") {
-        setLegacyFitBaseWidth(null);
-        return;
-      }
-      if (
-        growthStartWidth === null &&
-        legacyFitBaseWidthRef.current !== null &&
-        targetWidth <= legacyFitBaseWidthRef.current
-      ) {
-        // Electron clears fitStates synchronously when shrinking back to/below baseWidth;
-        // mirror that clear immediately so a reload mid-resize cannot restore stale growth.
-        setLegacyFitBaseWidth(null);
-      }
-      const expire = () => {
-        clearLegacyFitSettle();
-        if (
-          legacyFitBaseWidthRef.current !== null &&
-          (targetWidth <= legacyFitBaseWidthRef.current ||
-            window.innerWidth <= legacyFitBaseWidthRef.current)
-        ) {
-          setLegacyFitBaseWidth(null);
-        }
-        for (const listener of legacyFitListenersRef.current) {
-          listener(null);
-        }
-      };
-      const armTimer = () => {
-        if (growthStartWidth !== null && window.innerWidth > growthStartWidth) {
-          if (legacyFitBaseWidthRef.current === null) {
-            setLegacyFitBaseWidth(growthStartWidth);
-          }
-        } else if (
-          growthStartWidth === null &&
-          legacyFitBaseWidthRef.current !== null &&
-          window.innerWidth <= legacyFitBaseWidthRef.current
-        ) {
-          setLegacyFitBaseWidth(null);
-        }
-        if (legacyFitSettleRef.current.timer !== null) {
-          window.clearTimeout(legacyFitSettleRef.current.timer);
-        }
-        legacyFitSettleRef.current.timer = window.setTimeout(expire, 300);
-      };
-      legacyFitSettleRef.current.onResize = armTimer;
-      window.addEventListener("resize", armTimer);
-      armTimer();
-    },
-    [clearLegacyFitSettle, setLegacyFitBaseWidth],
+  const collapseForWideContent = useSyncExternalStore(
+    subscribePanelSizePreferences,
+    () => getPanelSizePreferencesSnapshot().collapseSidebarForWideContent === true,
+    () => false,
   );
-  const subscribeFitTarget = useCallback(
-    (callback: (targetInnerWidthPx: number | null) => void) => {
-      if (supportsRightSidebarFitTarget()) {
-        return subscribeRightSidebarFitTarget(callback);
-      }
-      legacyFitListenersRef.current.add(callback);
-      return () => {
-        legacyFitListenersRef.current.delete(callback);
-      };
+  const [leftReopened, setLeftReopened] = useState(false);
+  const [previousWideEpisode, setPreviousWideEpisode] = useState(wideEpisode);
+  if (wideEpisode !== previousWideEpisode) {
+    setPreviousWideEpisode(wideEpisode);
+    if (!wideEpisode) setLeftReopened(false);
+  }
+  const sidebarOpen =
+    sidebarOpenPreference &&
+    !(wideEpisode && inlinePanelVisible && collapseForWideContent && !leftReopened);
+  const setSidebarOpenFromControl = useCallback(
+    (open: boolean) => {
+      if (open && wideEpisode && inlinePanelVisible) setLeftReopened(true);
+      setSidebarOpen(open);
     },
-    [],
+    [wideEpisode, inlinePanelVisible, setSidebarOpen],
   );
+  const [wideMotion, setWideMotion] = useState<"animate" | "instant">();
+  const wideMotionReady = useRef(false);
+  const previousWideLayout = useRef({ wideEpisode, mobileViewport, rightPanelMaximized });
+  const initialRailReady =
+    !pendingConversation &&
+    (!rightPanelOpen || railContent?.ownerId === conversationId) &&
+    (!citationPath || wideEpisode);
   useEffect(() => {
-    if (!supportsFitWindowToRightSidebar() || supportsRightSidebarFitTarget()) {
-      setLegacyFitWidensWindow(false);
-      setLegacyFitBaseWidth(null);
-      clearLegacyFitSettle();
-      return;
-    }
-    if (
-      legacyFitBaseWidthRef.current !== null &&
-      typeof window !== "undefined" &&
-      window.innerWidth <= legacyFitBaseWidthRef.current
-    ) {
-      setLegacyFitBaseWidth(null);
-    }
-    let cancelled = false;
-    void getWidenWindowForRightSidebar().then((enabled) => {
-      if (!cancelled) {
-        setLegacyFitWidensWindow(enabled === true);
-        if (enabled === false) setLegacyFitBaseWidth(null);
-      }
-    });
-    const unsubscribe = subscribeWidenWindowForRightSidebarChange((enabled) => {
-      if (!cancelled) {
-        setLegacyFitWidensWindow(enabled);
-        if (!enabled) emitLegacyFitTarget(null);
-      }
+    if (!initialRailReady || wideMotionReady.current) return;
+    let secondFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => {
+        wideMotionReady.current = true;
+      });
     });
     return () => {
-      cancelled = true;
-      unsubscribe();
-      clearLegacyFitSettle();
+      cancelAnimationFrame(firstFrame);
+      cancelAnimationFrame(secondFrame);
     };
-  }, [clearLegacyFitSettle, emitLegacyFitTarget, setLegacyFitBaseWidth]);
+  }, [initialRailReady]);
+  useLayoutEffect(() => {
+    const previous = previousWideLayout.current;
+    previousWideLayout.current = { wideEpisode, mobileViewport, rightPanelMaximized };
+    if (
+      previous.wideEpisode === wideEpisode ||
+      mobileViewport ||
+      previous.mobileViewport ||
+      rightPanelMaximized ||
+      previous.rightPanelMaximized
+    ) {
+      setWideMotion(undefined);
+      return;
+    }
+    setWideMotion(wideMotionReady.current ? "animate" : "instant");
+    const timer = window.setTimeout(() => setWideMotion(undefined), 160);
+    return () => window.clearTimeout(timer);
+  }, [wideEpisode, mobileViewport, rightPanelMaximized]);
   const {
     panelWidth: inlinePanelWidth,
-    widthInWiderWindow: inlinePanelWidthInWiderWindow,
     windowNeed: inlinePanelWindowNeed,
     preferredContentWidth: preferredConversationWidth,
     handleProps: inlinePanelHandleProps,
@@ -1620,8 +1527,8 @@ function AppShellImpl() {
     canvasMode,
     conversationId ?? null,
     {
-      subscribeFitTarget,
       wideResizeLockEnabled: inlinePanelVisible,
+      smartWideEpisode: canvasMode || mobileViewport ? undefined : wideEpisode,
     },
   );
   // How many children are actively working — surfaced in the tab badge so
@@ -1676,10 +1583,6 @@ function AppShellImpl() {
   // no-filesystem agent with no terminals/sub-agents would otherwise
   // render an empty white card with no way to dismiss it.
   const hasRailContent = Object.values(railTabsAvailable).some(Boolean);
-  rightSidebarWindowRef.current = {
-    canShow: Boolean(conversationId) && hasRailContent,
-    width: inlinePanelWidthInWiderWindow,
-  };
   const initialWorkspaceTab = readInitialWorkspaceTab();
   const fallbackWorkspaceTab =
     initialWorkspaceTab !== null && railTabsAvailable[initialWorkspaceTab]
@@ -2415,7 +2318,7 @@ function AppShellImpl() {
       if (urlFileFullscreen && !rightPanelMaximized) {
         const leftFullScreen =
           tabsLinkRestoreRef.current !== restoredWorkspace && !!restoredWorkspace?.exitedMaximized;
-        if (!leftFullScreen) sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
+        if (!leftFullScreen) sidebarOpenBeforeMaximizeRef.current = sidebarOpenPreference;
         setSidebarOpen(false);
         setRightPanelMaximized(true);
       }
@@ -2554,7 +2457,7 @@ function AppShellImpl() {
       setSidebarPeek(false);
       return;
     }
-    setSidebarOpen(!(sidebarOpen || sidebarPeek));
+    if (!sidebarPeek || sidebarOpen) setSidebarOpenFromControl(!sidebarOpen);
     setSidebarPeek(false);
   };
 
@@ -2579,9 +2482,8 @@ function AppShellImpl() {
       titleBarPeekTimer.current = null;
       if (titleBarPeekRequest.current !== request) return;
       setSidebarPeek(true);
-      setSidebarOpen(false);
     }, 400);
-  }, [cancelTitleBarPeek, setSidebarOpen]);
+  }, [cancelTitleBarPeek]);
   useEffect(() => cancelTitleBarPeek, [cancelTitleBarPeek]);
 
   // Dismiss a peeking card when the pointer is clearly elsewhere.
@@ -2661,7 +2563,7 @@ function AppShellImpl() {
   }, [setSidebarOpen]);
   const toggleRightPanelMaximized = useCallback(() => {
     if (!rightPanelMaximized) {
-      sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
+      sidebarOpenBeforeMaximizeRef.current = sidebarOpenPreference;
       setSidebarOpen(false);
     } else {
       restoreSidebarAfterMaximize();
@@ -2670,7 +2572,7 @@ function AppShellImpl() {
     restoreSelectedFileUrl(!rightPanelMaximized);
   }, [
     rightPanelMaximized,
-    sidebarOpen,
+    sidebarOpenPreference,
     restoreSidebarAfterMaximize,
     setSidebarOpen,
     restoreSelectedFileUrl,
@@ -2699,15 +2601,15 @@ function AppShellImpl() {
   // frequent re-renders (chatStore status churn during a bind). Inline
   // callbacks would give it fresh props each time and defeat the memo.
   const handleSidebarClose = useCallback(() => {
-    setSidebarOpen(false);
+    if (!sidebarPeek) setSidebarOpenFromControl(false);
     setSidebarPeek(false);
-  }, [setSidebarOpen]);
+  }, [sidebarPeek, setSidebarOpenFromControl]);
   const handleSidebarOpen = useCallback(
     (peek = false) => {
-      setSidebarOpen(!peek);
+      if (!peek) setSidebarOpenFromControl(true);
       setSidebarPeek(peek);
     },
-    [setSidebarOpen],
+    [setSidebarOpenFromControl],
   );
   const handleOpenSearch = useCallback(() => {
     setSessionSearch(false);
@@ -3812,6 +3714,7 @@ function AppShellImpl() {
   const windowFitFrameRef = useRef<number | null>(null);
   const canFitWindow = Boolean(
     workspacePanelVisible &&
+    wideEpisode &&
     !mobileViewport &&
     !rightPanelMaximized &&
     !canvasMode &&
@@ -3820,7 +3723,7 @@ function AppShellImpl() {
   );
   const shouldReleaseWindow = Boolean(
     conversationId &&
-    !rightPanelOpen &&
+    (!rightPanelOpen || (workspacePanelVisible && railContent !== null && !wideEpisode)) &&
     !mobileViewport &&
     !rightPanelMaximized &&
     !canvasMode &&
@@ -3832,12 +3735,13 @@ function AppShellImpl() {
     !archivePanelOpen,
   );
   const windowFitTransitionKey = canFitWindow
-    ? `${windowFitSettingVersion}|${conversationId ?? ""}|${inlinePanelContent?.kind ?? ""}|${inlinePanelContent?.itemId ?? ""}|${inlinePanelContent?.fitWidth ?? ""}|${inlinePanelMinWidth ?? ""}`
+    ? `${windowFitSettingVersion}|${conversationId ?? ""}|wide|${inlinePanelMinWidth}`
     : shouldReleaseWindow
       ? `release|${windowFitSettingVersion}|${conversationId ?? ""}`
       : null;
   useEffect(() => {
-    if (!supportsFitWindowToRightSidebar()) return;
+    const hasFit = supportsFitWindowToRightSidebar();
+    if (!hasFit && !supportsWidenWindowForRightSidebar()) return;
     if (windowFitTransitionKey === null) return;
     if (windowFitFrameRef.current !== null) {
       cancelAnimationFrame(windowFitFrameRef.current);
@@ -3849,8 +3753,8 @@ function AppShellImpl() {
       if (isRelease) {
         if (lastWindowFitSentRef.current?.kind === "release") return;
         lastWindowFitSentRef.current = { kind: "release" };
-        emitLegacyFitTarget(null);
-        releaseWindowFromRightSidebar();
+        if (hasFit) releaseWindowFromRightSidebar();
+        else reportRightSidebarVisibility(false, 0);
         return;
       }
       const need = inlinePanelWindowNeedRef.current;
@@ -3859,18 +3763,9 @@ function AppShellImpl() {
         return;
       }
       lastWindowFitSentRef.current = { kind: "fit", need };
-      if (legacyFitWidensWindowRef.current) {
-        const currentInnerWidth = typeof window === "undefined" ? need : window.innerWidth;
-        if (need > currentInnerWidth) {
-          emitLegacyFitTarget(need, currentInnerWidth);
-        } else if (
-          legacyFitBaseWidthRef.current !== null &&
-          currentInnerWidth > legacyFitBaseWidthRef.current
-        ) {
-          emitLegacyFitTarget(need);
-        }
-      }
-      fitWindowToRightSidebar(need);
+      if (hasFit) fitWindowToRightSidebar(need);
+      else if (need > window.innerWidth)
+        reportRightSidebarVisibility(true, need - window.innerWidth);
     });
     return () => {
       if (windowFitFrameRef.current !== null) {
@@ -3878,7 +3773,7 @@ function AppShellImpl() {
         windowFitFrameRef.current = null;
       }
     };
-  }, [emitLegacyFitTarget, windowFitTransitionKey]);
+  }, [windowFitTransitionKey]);
   // WIP(session_overview): docks beside chat when a wide window leaves the right side
   // free; otherwise it opens as a popover from the header cost.
   const sessionOverviewEnabled =
@@ -3965,6 +3860,7 @@ function AppShellImpl() {
             // maximized workspace rail's tab strip in index.css): with the
             // sidebar open over the window corner there are no lights to clear.
             data-sidebar-open={sidebarOpen ? "true" : undefined}
+            data-wide-panel-motion={wideMotion}
             data-floating-panes={floatingPanes ? "" : undefined}
             data-ios-native={isIOSShell() ? "true" : undefined}
             data-android-native={isAndroidShell() ? "true" : undefined}
@@ -4005,9 +3901,9 @@ function AppShellImpl() {
                     // Mirrors the ⌘⌥[ hotkey: a peeking sidebar counts as open,
                     // so toggling from peek pins it open rather than collapsing.
                     if (sidebarOpen) {
-                      setSidebarOpen(false);
+                      setSidebarOpenFromControl(false);
                     } else {
-                      setSidebarOpen(true);
+                      setSidebarOpenFromControl(true);
                     }
                     setSidebarPeek(false);
                   }}
@@ -4266,6 +4162,7 @@ function AppShellImpl() {
                         }
                         open={tabsInDrawer ? tabsDrawerOpen : workspacePanelVisible}
                         resizing={inlinePanelResizing}
+                        onContentChange={handleRailContentChange}
                         animateVisibility={rightPanelVisibilityAnimating}
                         handleProps={inlinePanelHandleProps}
                         tabListRef={workspaceTabListRef}

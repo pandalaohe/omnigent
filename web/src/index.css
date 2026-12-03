@@ -1189,6 +1189,40 @@ select optgroup {
   transition: none;
 }
 
+@variant md {
+  .app-shell[data-wide-panel-motion="animate"] {
+    & .conversations-sidebar[data-sidebar-motion],
+    & .workspace-panel-motion:not([data-maximized], [data-resizing]) {
+      transition:
+        width 150ms ease-in-out,
+        opacity 150ms ease-in-out,
+        transform 150ms ease-in-out;
+    }
+
+    & :not([data-workspace-panel-resizing]) > .chat-header {
+      transition: right 150ms ease-in-out;
+    }
+  }
+
+  .app-shell[data-wide-panel-motion="instant"] {
+    & .conversations-sidebar,
+    & .workspace-panel-motion,
+    & .chat-header {
+      transition: none !important;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .app-shell[data-wide-panel-motion] {
+      & .conversations-sidebar,
+      & .workspace-panel-motion,
+      & .chat-header {
+        transition: none !important;
+      }
+    }
+  }
+}
+
 .session-header-glass {
   isolation: isolate;
 }
