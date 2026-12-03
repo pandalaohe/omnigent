@@ -234,6 +234,21 @@ def test_invalid_pre_launch_timeout_warns_and_falls_back(
     assert record.read_text() == f"cwd={workspace}\n"
 
 
+def test_malformed_yaml_redacts_raw_input_from_warning(
+    tmp_path: Path,
+    workspace: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("host:\n  pre_launch_timeout_s: *secret-canary-value\n")
+
+    with caplog.at_level(logging.WARNING, logger=pre_launch_command.__name__):
+        run_pre_launch_command(config, workspace)
+
+    assert "could not read host.pre_launch_command" in caplog.text
+    assert "secret-canary-value" not in caplog.text
+
+
 def test_pre_launch_timeout_max_leaves_launch_headroom() -> None:
     from omnigent.onboarding.harness_install import READINESS_CLI_PROBE_TIMEOUT_S
     from omnigent.server.routes._host_launch import _DEFAULT_LAUNCH_TIMEOUT_S

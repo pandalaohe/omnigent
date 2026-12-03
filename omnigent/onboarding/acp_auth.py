@@ -88,6 +88,11 @@ class AcpAgentEntry:
     permission_concepts: Mapping[str, str] = field(default_factory=dict)
     permission_tier: str | None = None
 
+    @property
+    def has_custom_init_timeout(self) -> bool:
+        """Whether init_timeout_s was explicitly authored or differs from the default."""
+        return self.init_timeout_explicit or self.init_timeout_s != DEFAULT_ACP_INIT_TIMEOUT_S
+
 
 def parse_permission_concepts(raw: object) -> dict[str, str]:
     """Read owner-declared meanings; agent mode ids carry no implicit meaning."""
@@ -310,7 +315,7 @@ def acp_agents_settings(entries: list[AcpAgentEntry]) -> dict[str, object]:
             item["inject_system_prompt"] = False
         if e.env_passthrough:
             item["env_passthrough"] = list(e.env_passthrough)
-        if e.init_timeout_explicit or e.init_timeout_s != DEFAULT_ACP_INIT_TIMEOUT_S:
+        if e.has_custom_init_timeout:
             item["init_timeout_s"] = e.init_timeout_s
         if e.permission_concepts:
             item["permission_concepts"] = dict(e.permission_concepts)

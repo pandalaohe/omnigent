@@ -202,10 +202,9 @@ def _resolve_probe_timeout_s(entry: AcpAgentEntry, timeout_s: float | None) -> f
     """Resolve the model-probe budget, keeping un-overridden defaults inside 60 s."""
     if timeout_s is not None:
         return parse_init_timeout_s(timeout_s)
-    has_custom_timeout = (
-        entry.init_timeout_explicit or entry.init_timeout_s != DEFAULT_ACP_INIT_TIMEOUT_S
+    return parse_init_timeout_s(
+        max(60.0, entry.init_timeout_s) if entry.has_custom_init_timeout else 60.0
     )
-    return parse_init_timeout_s(max(60.0, entry.init_timeout_s) if has_custom_timeout else 60.0)
 
 
 async def probe_acp_model_options(

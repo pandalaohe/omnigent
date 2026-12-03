@@ -73,7 +73,9 @@ def _load_pre_launch_config(config_path: Path) -> tuple[list[str] | None, float]
         with open(config_path) as fh:
             cfg = yaml.safe_load(fh)
     except (OSError, yaml.YAMLError) as exc:
-        raise _CommandConfigError(f"could not read host.pre_launch_command: {exc}") from exc
+        raise _CommandConfigError(
+            f"could not read host.pre_launch_command ({type(exc).__name__})"
+        ) from exc
     if not isinstance(cfg, dict):
         return None, PRE_LAUNCH_TIMEOUT_S
     host_section = cfg.get("host")
