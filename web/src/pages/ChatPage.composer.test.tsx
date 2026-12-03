@@ -12545,6 +12545,57 @@ describe("Composer viewing marker", () => {
     return { onSend, props };
   }
 
+  it.each(["failed_viewing", undefined])(
+    "keeps the submitted Viewing choice for an unchanged restored retry (id %s)",
+    (stableId) => {
+      const id = "conv_viewing_main_retry";
+      const { onSend } = renderViewingComposer(id);
+      act(() => publishActiveViewingTarget(id, { kind: "workspace", path: "src/live.ts" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" }));
+      act(() => {
+        useChatStore.setState({
+          failedSendDraft: {
+            conversationId: id,
+            stableId,
+            text: "try again",
+            files: [],
+            viewingDismissed: true,
+          },
+        });
+      });
+      expect(textarea()).toHaveValue("try again");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(onSend.mock.calls[0]?.[0]).toBe("try again");
+
+      fireEvent.change(textarea(), { target: { value: "new message" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(onSend.mock.calls[1]?.[0]).toBe("new message\n\n[Viewing: src/live.ts]");
+    },
+  );
+
+  it.each(["ArrowUp", "Edit queued message"])(
+    "keeps a recalled queue row's Viewing choice through %s",
+    (method) => {
+      const id = "conv_viewing_main_queue";
+      const { onSend } = renderViewingComposer(id);
+      act(() => {
+        publishActiveViewingTarget(id, { kind: "workspace", path: "src/live.ts" });
+        useChatStore.setState({
+          queuedMessages: [
+            { conversationId: id, queueId: "queued", text: "queued draft", viewingDismissed: true },
+          ],
+        });
+      });
+      fireEvent.click(screen.getByRole("checkbox", { name: "Include Viewing: src/live.ts" }));
+      if (method === "ArrowUp") fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+      else fireEvent.click(screen.getByRole("button", { name: method }));
+      expect(textarea()).toHaveValue("queued draft");
+      fireEvent.change(textarea(), { target: { value: "edited queued draft" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(onSend.mock.calls[0]?.[0]).toBe("edited queued draft");
+    },
+  );
+
   it("starts unchecked and keeps the per-session Viewing choice across sends and file switches", async () => {
     const { store } = workspaceTabsSession("conv_viewing");
     const { onSend } = renderViewingComposer("conv_viewing");

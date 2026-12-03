@@ -3945,7 +3945,7 @@ describe("grid cell viewing marker regressions", () => {
     clearSessionDrafts();
   });
 
-  const renderViewingGridCell = () =>
+  const renderViewingSideChat = (props: Omit<Parameters<typeof SideChatPane>[0], "childId">) =>
     renderPane(
       <CapabilitiesProvider
         info={{
@@ -3954,10 +3954,72 @@ describe("grid cell viewing marker regressions", () => {
         }}
       >
         <TooltipProvider>
-          <SideChatPane childId={childId} fullSession gridComposer={{}} />
+          <SideChatPane childId={childId} {...props} />
         </TooltipProvider>
       </CapabilitiesProvider>,
     );
+  const renderViewingGridCell = () =>
+    renderViewingSideChat({ fullSession: true, gridComposer: {} });
+
+  it("uses a workspace side-chat tab's Viewing choice for idle and queued sends", () => {
+    publishActiveViewingTarget(childId, { kind: "workspace", path: "src/tab.ts" });
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({ sessionStatus: "idle", boundAgentId: "agent_side" });
+    renderViewingSideChat({ workspaceTab: true });
+
+    const toggle = screen.getByRole("checkbox", { name: "Include Viewing: src/tab.ts" });
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.click(toggle);
+    fireEvent.change(input, { target: { value: "idle" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send).toHaveBeenLastCalledWith(
+      "idle\n\n[Viewing: src/tab.ts]",
+      "agent_side",
+      undefined,
+      expect.objectContaining({ viewingEligible: true, viewingDismissed: false }),
+    );
+
+    act(() => entry.setState({ sessionStatus: "running" }));
+    fireEvent.click(toggle);
+    fireEvent.change(input, { target: { value: "queued" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      { text: "queued", viewingEligible: true, viewingDismissed: true },
+    ]);
+    fireEvent.click(toggle);
+    act(() => entry.setState({ sessionStatus: "idle" }));
+    expect(send.mock.calls.at(-1)?.[0]).toBe("queued");
+  });
+
+  it.each(["ArrowUp", "Edit queued message"])(
+    "keeps a side-chat queue row's Viewing choice through %s",
+    (method) => {
+      publishActiveViewingTarget(childId, { kind: "workspace", path: "src/app.ts" });
+      const entry = conversationRegistry.acquire(childId);
+      entry.setState({ sessionStatus: "running", boundAgentId: "agent_side" });
+      renderViewingGridCell();
+      act(() =>
+        useChatStore.setState({
+          queuedMessages: [
+            {
+              conversationId: childId,
+              queueId: "viewing",
+              text: "recall",
+              viewingDismissed: false,
+            },
+          ],
+        }),
+      );
+      const input = screen.getByTestId("side-chat-input");
+      if (method === "ArrowUp") fireEvent.keyDown(input, { key: "ArrowUp" });
+      else fireEvent.click(screen.getByRole("button", { name: method }));
+      expect(input).toHaveValue("recall");
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(useChatStore.getState().queuedMessages).toMatchObject([
+        { text: "recall", viewingDismissed: false },
+      ]);
+    },
+  );
 
   it("omits [Viewing: ...] from native slash commands (/side, /btw, /compact, /goal, skills) and queued sends", async () => {
     mockSession.snapshot = { hostId: "h1", workspace: "/opt/work/app" };
@@ -4239,5 +4301,8 @@ describe("grid cell viewing marker regressions", () => {
       "aria-checked",
       "true",
     );
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(send.mock.calls.at(-1)?.[0]).toBe(serializeReplyDraft(failedReply));
+    expect(send.mock.calls.at(-1)?.[3]).toMatchObject({ viewingDismissed: true });
   });
 });

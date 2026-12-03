@@ -31325,6 +31325,45 @@ describe("a send cut off by a reload", () => {
     });
   });
 
+  it("keeps different Viewing choices in separate, user-controlled entries after reload", async () => {
+    seedSession("conv_reload", []);
+    rememberUnsentSend("conv_reload", {
+      stableId: "stable_first",
+      text: "exclude the file",
+      authorId: "user_a",
+      viewingDismissed: true,
+    });
+    rememberQueuedSends("conv_reload", [
+      {
+        stableId: "stable_second",
+        text: "include the file",
+        authorId: "user_a",
+        viewingDismissed: false,
+      },
+    ]);
+
+    await useChatStore.getState().switchTo("conv_reload");
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      {
+        stableId: "stable_first",
+        text: "exclude the file",
+        viewingDismissed: true,
+        requiresRetry: true,
+      },
+      {
+        stableId: "stable_second",
+        text: "include the file",
+        viewingDismissed: false,
+        requiresRetry: true,
+      },
+    ]);
+    expect(peekQueuedSends("conv_reload")).toMatchObject([
+      { stableId: "stable_first", viewingDismissed: true },
+      { stableId: "stable_second", viewingDismissed: false },
+    ]);
+  });
+
   it("joins an unanswered send and the queue behind it into one new message, keeping reply cards", async () => {
     seedSession("conv_reload", []);
     rememberUnsentSend("conv_reload", {

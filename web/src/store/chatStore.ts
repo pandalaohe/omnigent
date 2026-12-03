@@ -1404,6 +1404,8 @@ export interface SideChatComposerDraft {
    *  consumed by the composer. */
   autoFocus?: boolean;
   quotes?: ReplyQuote[];
+  /** Submitted Viewing choice carried by a row recalled from the queue. */
+  queuedViewingDismissed?: boolean;
   text: string;
   files: File[];
 }
@@ -9904,6 +9906,29 @@ export function restoredSendDraftUnchanged(
   );
 }
 
+/** An unchanged restored draft keeps its submitted Viewing choice. */
+export function restoredViewingDismissal(
+  restored: ConversationState["restoredSendDraft"],
+  conversationId: string | null | undefined,
+  text: string,
+  files: File[] | undefined,
+  replyDraft: StoredReplyDraft | undefined,
+): boolean | undefined {
+  if (
+    !restored ||
+    restored.conversationId !== conversationId ||
+    restored.delivered ||
+    restored.senderUnconfirmed ||
+    restored.viewingDismissed === undefined
+  ) {
+    return undefined;
+  }
+  if (restoredSendDraftUnchanged(restored, restored.stableId, text, files, replyDraft)) {
+    return restored.viewingDismissed;
+  }
+  return undefined;
+}
+
 function restoredWireSendUnchanged(
   restored: ConversationState["restoredSendDraft"],
   stableId: string,
@@ -9937,6 +9962,18 @@ export function takeFailedSendDraft(
   const failed = state?.failedSendDraft;
   if (!state || !failed || failed.conversationId !== conversationId) return null;
   const delivered = committedItemProvesDelivery(state.blocks, failed);
+  if (
+    !delivered &&
+    hasDraft &&
+    failed.recovered &&
+    failed.viewingDismissed !== undefined &&
+    !failed.replaceComposer
+  ) {
+    // Keep a recovered message's explicit choice apart from any newer input.
+    setterFor(conversationId)({ failedSendDraft: null });
+    restoreRecoveredViewingQueue(conversationId, [failed]);
+    return null;
+  }
   // Added after newer input, the text goes out as a new message.
   const appended = hasDraft && appendsRecovered && failed.recovered === true;
   const forceReplace = failed.replaceComposer === true;
@@ -9945,10 +9982,15 @@ export function takeFailedSendDraft(
   const patch: Partial<ConversationState> = { failedSendDraft: null };
   if (!delivered) patch.pendingRetryStableId = tracked ? (failed.stableId ?? null) : null;
   // A discarded failure must not untrack an earlier draft still in the composer.
-  if (tracked && failed.stableId) {
+  // A draft rebuilt from multiple messages or an upload can carry a Viewing
+  // choice without a reusable send id. Track it under a fresh local id.
+  const stableId =
+    failed.stableId ??
+    (tracked && failed.viewingDismissed !== undefined ? randomUUID().replace(/-/g, "") : undefined);
+  if (tracked && stableId) {
     patch.restoredSendDraft = {
       conversationId,
-      stableId: failed.stableId,
+      stableId,
       text: failed.text,
       files: failed.files,
       ...(failed.composerParts ? { composerParts: failed.composerParts } : {}),
@@ -9968,7 +10010,7 @@ export function takeFailedSendDraft(
     const authorId = getCurrentUserId();
     if (textOnly && authorId !== null) {
       rememberRestoredSend(conversationId, {
-        stableId: failed.stableId,
+        stableId,
         text: failed.text,
         authorId,
         ...(failed.replyDraft ? { replyDraft: failed.replyDraft } : {}),
@@ -10109,6 +10151,15 @@ function unsentSendToRestore(
   );
   const [first] = sends;
   if (first === undefined) return null;
+  const restored = peekRestoredSend(conversationId);
+  const selected =
+    restored?.authorId === viewerId ? restored.viewingDismissed : first.viewingDismissed;
+  if (sends.some((send) => send.viewingDismissed !== selected)) {
+    // Incompatible choices can't share a composer draft. Hold each row for a
+    // deliberate retry or edit, including when the composer is already occupied.
+    restoreRecoveredViewingQueue(conversationId, sends);
+    return null;
+  }
   // Joined as drafts, not text, so each message keeps its reply cards.
   const joined = sends
     .map((send) => restoreReplyDraft(send.text, send.replyDraft))
@@ -10124,15 +10175,31 @@ function unsentSendToRestore(
           stableId: first.stableId,
           ...(first.sentText !== undefined ? { sentText: first.sentText } : {}),
           ...(first.sentReplyDraft ? { sentReplyDraft: first.sentReplyDraft } : {}),
-          ...(first.viewingDismissed !== undefined
-            ? { viewingDismissed: first.viewingDismissed }
-            : {}),
         }
       : {}),
+    ...(first.viewingDismissed !== undefined ? { viewingDismissed: first.viewingDismissed } : {}),
     ...(replyDraft ? { replyDraft } : {}),
     serverRefused: false,
     recovered: true,
   };
+}
+
+function restoreRecoveredViewingQueue(
+  conversationId: string,
+  sends: readonly Pick<QueuedMessage, "stableId" | "text" | "replyDraft" | "viewingDismissed">[],
+): void {
+  useChatStore.getState().restoreQueuedMessages(
+    sends.map((send) => ({
+      queueId: `q_${++queueSeq}`,
+      conversationId,
+      stableId: send.stableId ?? randomUUID().replace(/-/g, ""),
+      text: send.text,
+      replyDraft: send.replyDraft,
+      requiresRetry: true,
+      viewingEligible: send.viewingDismissed !== undefined,
+      viewingDismissed: send.viewingDismissed,
+    })),
+  );
 }
 
 /**

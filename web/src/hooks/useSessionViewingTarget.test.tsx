@@ -103,13 +103,16 @@ describe("useSessionViewingTarget", () => {
     });
     expect(result.current.included).toBe(true);
 
-    const { result: another } = renderHook(() => useSessionViewingTarget("conv_2"), {
+    const { result: another, rerender } = renderHook(({ id }) => useSessionViewingTarget(id), {
+      initialProps: { id: "conv_2" },
       wrapper: wrapWithTabs(info),
     });
     expect(another.current.included).toBe(false);
     act(() => {
       writeViewingMarkerMode("checked");
     });
+    expect(another.current.included).toBe(false);
+    rerender({ id: "conv_3" });
     expect(another.current.included).toBe(true);
   });
 

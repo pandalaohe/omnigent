@@ -153,6 +153,7 @@ import {
   returnPendingInitialPrompt,
   isTempConvId,
   retryConversationLoad,
+  restoredViewingDismissal,
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
@@ -3013,10 +3014,18 @@ function ComposerImpl(
     getDraftRevision,
     focusText,
     editText,
-    replaceText,
+    replaceText: replaceDraftText,
     appendQuote,
     removeQuote,
   } = useReplyDraft();
+  const queuedViewingDismissed = useRef<boolean | undefined>(undefined);
+  const replaceText = useCallback(
+    (text: string, replyDraft?: StoredReplyDraft) => {
+      queuedViewingDismissed.current = undefined;
+      replaceDraftText(text, replyDraft);
+    },
+    [replaceDraftText],
+  );
   const [submitWithModEnter] = useState(() => readSubmitWithModEnter());
   const [commandError, setCommandError] = useState<string | null>(null);
   useDismissOnEscape(commandError !== null, () => setCommandError(null));
@@ -3787,6 +3796,7 @@ function ComposerImpl(
         : undefined;
     const restored = promoted ?? (conversationId ? getSessionDraft(conversationId) : undefined);
     const restoredFiles = restored?.files ?? [];
+    queuedViewingDismissed.current = restored?.queuedViewingDismissed;
     loadDraft({ text: restored?.text ?? "", ...restored, files: restoredFiles });
     attachmentsRef.current.restoreFiles(restoredFiles);
     restoreTaggedMentionsRef.current(restored?.mentions);
@@ -3811,6 +3821,7 @@ function ComposerImpl(
         files: draftFilesRef.current,
         replyDraft: replyDraftRef.current,
         mentions: taggedMentionsRef.current,
+        queuedViewingDismissed: queuedViewingDismissed.current,
       });
     };
   }, [conversationId, replaceText, loadDraft]);
@@ -3855,6 +3866,7 @@ function ComposerImpl(
       replyDraft: storedReplyDraft,
       // Tagging always edits the text too, so fullText re-runs this effect.
       mentions: taggedMentionsRef.current,
+      queuedViewingDismissed: queuedViewingDismissed.current,
     });
   }, [conversationId, settledConversationId, fullText, files, storedReplyDraft]);
 
@@ -4214,6 +4226,9 @@ function ComposerImpl(
     attachedFiles.length > 0 ||
     hasMentions ||
     localReviewComments.length > 0;
+  useEffect(() => {
+    if (!hasDraft) queuedViewingDismissed.current = undefined;
+  }, [hasDraft]);
   const showInterruptButton =
     isWorking &&
     (!hasDraft ||
@@ -5209,7 +5224,7 @@ function ComposerImpl(
     setCommandError(null);
     // Gate `[Viewing: ...]` on the built base payload's routing class (native `!`,
     // `/side`, `/btw`, `/goal`, `/compact`, `/clear`/`/new`, or a known slash
-    // command/skill without context) and reserve any chip dismissal for this submit.
+    // command/skill without context) and keep any choice carried by this draft.
     const hasContext = carriesMessageContext(draft, attachedFiles, sendContext);
     const tagsSessions = sendContext.mentions.some((m) => m.marker.startsWith("[Session: "));
     const base = buildOutgoingMessage(
@@ -5248,7 +5263,17 @@ function ComposerImpl(
         opensSideChat,
         holdsInitialDraft(chat),
       );
-    const viewingDismissed = viewingEligible ? !viewing.included : undefined;
+    const viewingDismissed = viewingEligible
+      ? (queuedViewingDismissed.current ??
+        restoredViewingDismissal(
+          chat.restoredSendDraft,
+          conversationId,
+          base.text,
+          base.sendFiles,
+          base.replyDraft,
+        ) ??
+        !viewing.included)
+      : undefined;
     const immediate =
       !deferViewingMarker && viewingEligible && !viewingDismissed && viewing.target
         ? applyViewingMarkerToOutgoing(base, viewing.target, { tagsSessions }).outgoing
@@ -5528,6 +5553,7 @@ function ComposerImpl(
             restoreFiles(target.files ?? []);
             dequeueMessage(target.queueId);
             applyRecall(ta, target, target.composerParts ?? [], target.files ?? []);
+            queuedViewingDismissed.current = target.viewingDismissed;
             return;
           }
         }
@@ -5644,6 +5670,7 @@ function ComposerImpl(
             if (!target) return;
             dequeueMessage(queueId);
             loadIntoComposer(target.files ?? [], { source: target });
+            queuedViewingDismissed.current = target.viewingDismissed;
           }}
           onSteer={(queueId) => steerMessage(queueId)}
           onReorder={reorderQueuedMessage}

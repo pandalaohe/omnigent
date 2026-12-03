@@ -242,28 +242,34 @@ function viewingChoiceStorageKey(conversationId: string): string {
   return VIEWING_CHOICE_STORAGE_PREFIX + conversationId;
 }
 
-export function setViewingIncluded(conversationId: string, included: boolean): void {
+function storeViewingChoice(conversationId: string, included: boolean): void {
   try {
     window.localStorage.setItem(viewingChoiceStorageKey(conversationId), String(included));
     unsavedViewingChoices.delete(conversationId);
   } catch {
     unsavedViewingChoices.set(conversationId, included);
   }
+}
+
+export function setViewingIncluded(conversationId: string, included: boolean): void {
+  storeViewingChoice(conversationId, included);
   notifySessionListeners(conversationId);
 }
 
 export function isViewingIncluded(conversationId: string | undefined): boolean {
+  if (!conversationId || typeof window === "undefined") return false;
   const mode = readViewingMarkerMode();
-  if (!conversationId || mode === "hidden") return false;
   const unsaved = unsavedViewingChoices.get(conversationId);
-  if (unsaved !== undefined) return unsaved;
+  if (unsaved !== undefined) return mode !== "hidden" && unsaved;
   try {
     const stored = window.localStorage.getItem(viewingChoiceStorageKey(conversationId));
-    if (stored === "true" || stored === "false") return stored === "true";
+    if (stored === "true" || stored === "false") return mode !== "hidden" && stored === "true";
   } catch {
     // Use the configured default when storage is unavailable.
   }
-  return mode === "checked";
+  const included = mode === "checked";
+  storeViewingChoice(conversationId, included);
+  return included;
 }
 
 export function useIsViewingIncluded(conversationId: string | undefined): boolean {

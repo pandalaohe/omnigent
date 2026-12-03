@@ -1243,6 +1243,7 @@ function WorkspaceTabsPanelImpl({
           <SideChatPane
             key={childId}
             childId={childId}
+            workspaceTab
             selectionParentId={active ? conversationId : undefined}
             onStart={(text) =>
               startSideChat({
