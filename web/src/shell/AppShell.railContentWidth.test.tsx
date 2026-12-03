@@ -648,6 +648,18 @@ describe("Workspace rail content width", () => {
       });
       // Preserves LAY-001 preferred auto split (1096 rail / 1200 middle) without locking 832.
       expect(rail().style.width).toBe("1096px");
+
+      // Subsequent manual window resizes lock the middle column (1200) and move only the rail.
+      act(() => {
+        setInnerWidth(2824);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("1296px");
+      act(() => {
+        setInnerWidth(2400);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(rail().style.width).toBe("872px");
     } finally {
       w.omnigentDesktop = prevDesktop;
     }

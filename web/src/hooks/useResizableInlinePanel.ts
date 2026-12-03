@@ -372,10 +372,13 @@ export function useResizableInlinePanel(
       } else if (viewportChanged && viewportWidth !== null) {
         const deltaFromStart = viewportWidth - activeFit.startWidth;
         const targetDelta = activeFit.targetWidth - activeFit.startWidth;
+        const stepDelta = viewportWidth - prevWideAnchor.lastWindowWidth;
+        const monotonicStep = targetDelta === 0 ? targetReached : stepDelta * targetDelta > 0;
         const sameDirection =
           targetDelta === 0
             ? targetReached
-            : deltaFromStart * targetDelta >= 0 &&
+            : monotonicStep &&
+              deltaFromStart * targetDelta >= 0 &&
               Math.abs(deltaFromStart) <= Math.abs(targetDelta) + 4;
         if (sameDirection) {
           isProgrammaticFit = true;
@@ -507,6 +510,8 @@ export function useResizableInlinePanel(
   }, [subscribeFitTarget]);
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
+  const resolvedWidthRef = useRef(resolvedWidth);
+  resolvedWidthRef.current = resolvedWidth;
   const minWidthRef = useRef(minWidthPx);
   minWidthRef.current = minWidthPx;
   const reservedRef = useRef(reservedPx);
@@ -612,6 +617,7 @@ export function useResizableInlinePanel(
 
   const onDoubleClick = useCallback(() => {
     if (!persistEnabled) return;
+    fitTargetRef.current = null;
     if (effectiveItemId !== null) {
       itemStates.current.delete(effectiveItemId);
     }
@@ -647,6 +653,7 @@ export function useResizableInlinePanel(
         chatMinRef.current,
       );
       if (next === resolvedWidth) return;
+      fitTargetRef.current = null;
       if (effectiveItemId !== null) {
         itemStates.current.set(effectiveItemId, { ownerId: content?.ownerId ?? null, px: next });
       }
@@ -678,8 +685,9 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (pending === null || !persistEnabledRef.current || !target) return;
       const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
-      const movedFromLast = next !== target.lastPx;
-      if (movedFromLast) {
+      const movedFromDisplayed = next !== resolvedWidthRef.current;
+      if (movedFromDisplayed) {
+        fitTargetRef.current = null;
         target.moved = true;
         target.lastPx = next;
         if (target.kind === null) {
@@ -697,7 +705,10 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (!target) return;
       if (!target.moved && pending === null && e.clientX === target.startClientX) return;
-      pending = e.clientX === target.startClientX ? target.startPx : window.innerWidth - e.clientX;
+      pending =
+        e.clientX === target.startClientX
+          ? resolvedWidthRef.current
+          : window.innerWidth - e.clientX;
       if (frame === 0) frame = requestAnimationFrame(flush);
     }
 

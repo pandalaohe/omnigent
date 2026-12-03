@@ -1450,8 +1450,19 @@ function AppShellImpl() {
     !archivePanelOpen &&
     railContent?.kind != null,
   );
-  // Legacy fit-capable desktop shells without onFitTarget preserve computeAutoWidth preferred sizing.
+  // Legacy fit-capable desktop shells without onFitTarget synthesize fit targets from windowNeed
+  // during the fit transition so subsequent user resizes still lock the middle column.
   const [legacyFitWidensWindow, setLegacyFitWidensWindow] = useState(false);
+  const legacyFitListenersRef = useRef(new Set<(targetInnerWidthPx: number) => void>());
+  const subscribeFitTarget = useCallback((callback: (targetInnerWidthPx: number) => void) => {
+    if (supportsRightSidebarFitTarget()) {
+      return subscribeRightSidebarFitTarget(callback);
+    }
+    legacyFitListenersRef.current.add(callback);
+    return () => {
+      legacyFitListenersRef.current.delete(callback);
+    };
+  }, []);
   useEffect(() => {
     if (!supportsFitWindowToRightSidebar() || supportsRightSidebarFitTarget()) {
       setLegacyFitWidensWindow(false);
@@ -1486,8 +1497,8 @@ function AppShellImpl() {
     canvasMode,
     conversationId ?? null,
     {
-      subscribeFitTarget: subscribeRightSidebarFitTarget,
-      wideResizeLockEnabled: inlinePanelVisible && !legacyFitWidensWindow,
+      subscribeFitTarget,
+      wideResizeLockEnabled: inlinePanelVisible,
     },
   );
   // How many children are actively working — surfaced in the tab badge so
@@ -3702,6 +3713,24 @@ function AppShellImpl() {
     : shouldReleaseWindow
       ? `release|${windowFitSettingVersion}|${conversationId ?? ""}`
       : null;
+  const legacyFitNotifiedRef = useRef<{ key: string; need: number } | null>(null);
+  useEffect(() => {
+    if (!legacyFitWidensWindow || shouldReleaseWindow) {
+      legacyFitNotifiedRef.current = null;
+      return;
+    }
+    if (!canFitWindow || windowFitTransitionKey === null) return;
+    const need = inlinePanelWindowNeedRef.current;
+    const prev = legacyFitNotifiedRef.current;
+    if (prev && prev.key === windowFitTransitionKey && prev.need === need) return;
+    const currentInnerWidth = typeof window === "undefined" ? need : window.innerWidth;
+    if (prev !== null || need > currentInnerWidth) {
+      legacyFitNotifiedRef.current = { key: windowFitTransitionKey, need };
+      for (const listener of legacyFitListenersRef.current) {
+        listener(need);
+      }
+    }
+  }, [legacyFitWidensWindow, shouldReleaseWindow, canFitWindow, windowFitTransitionKey]);
   useEffect(() => {
     if (!supportsFitWindowToRightSidebar()) return;
     if (windowFitTransitionKey === null) return;

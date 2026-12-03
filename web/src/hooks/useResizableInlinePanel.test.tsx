@@ -877,4 +877,103 @@ describe("useResizableInlinePanel wide-content Cmin 875 and window resize lock",
       middleWidth(3000, result.current.sidebar.width, result.current.inlinePanel.panelWidth),
     ).toBe(892);
   });
+
+  it("ignores blocked drags when viewport shrinks mid-drag to Pmin on both fitted and non-fit wide content", () => {
+    setInnerWidth(2250);
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(SESSION, makeContent("html", { fitWidth: 1040 }), undefined, 320),
+    );
+    expect(result.current.panelWidth).toBe(1040);
+    expect(middleWidth(2250, 320, result.current.panelWidth)).toBe(882);
+
+    // Start dragging from 1040, then shrink viewport to 1400 mid-drag so displayed width becomes 240.
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        clientX: 2250 - 1040,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    resizeWindow(1400);
+    expect(result.current.panelWidth).toBe(240);
+
+    // Blocked rightward move at 240 (1400 - 1200 = 200 -> clamped to displayed 240) must not save 240.
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 1200 }));
+    });
+    expect(result.current.panelWidth).toBe(240);
+
+    // Widening back must restore 1040 (not 1090 from an overwritten item anchor).
+    resizeWindow(2250);
+    expect(result.current.panelWidth).toBe(1040);
+    expect(middleWidth(2250, 320, result.current.panelWidth)).toBe(882);
+
+    // Repeat with non-fit wide file: blocked mid-drag shrink move must not write panelKindWidthsPx.
+    setInnerWidth(2250);
+    const nonFit = renderHook(() =>
+      useResizableInlinePanel("conv_file", makeContent("file"), undefined, 320),
+    );
+    const initialFileWidth = nonFit.result.current.panelWidth;
+    act(() =>
+      nonFit.result.current.handleProps.onMouseDown({
+        clientX: 2250 - initialFileWidth,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    resizeWindow(1400);
+    expect(nonFit.result.current.panelWidth).toBe(240);
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 1200 }));
+    });
+    expect(readPanelKindWidth("file")).toBeNull();
+    resizeWindow(2250);
+    expect(nonFit.result.current.panelWidth).toBe(initialFileWidth);
+  });
+
+  it("clears programmatic fit target if a user reverses resize direction mid-flight", () => {
+    setInnerWidth(1400);
+    writePanelSizePreference("chatPreferredWidthPx", 1200);
+    resetWidthStoreForTesting();
+    let emitFitTarget: ((targetInnerWidth: number) => void) | null = null;
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(
+        SESSION,
+        makeContent("html", { fitWidth: 1096 }),
+        undefined,
+        320,
+        true,
+        undefined,
+        false,
+        SESSION,
+        {
+          subscribeFitTarget: (cb) => {
+            emitFitTarget = cb;
+            return () => {
+              emitFitTarget = null;
+            };
+          },
+        },
+      ),
+    );
+    expect(result.current.panelWidth).toBe(240);
+
+    act(() => {
+      emitFitTarget?.(2624);
+    });
+    // Mid-flight step toward 2624 treats resize as programmatic fit (auto split: P=797, M=875).
+    resizeWindow(2000);
+    expect(result.current.panelWidth).toBe(797);
+    expect(middleWidth(2000, 320, result.current.panelWidth)).toBe(875);
+
+    // User reverses direction back down (2000 -> 1700): cancels programmatic target and locks M=875.
+    resizeWindow(1700);
+    expect(result.current.panelWidth).toBe(497);
+    expect(middleWidth(1700, 320, result.current.panelWidth)).toBe(875);
+
+    // Even widening back past 2000 must now keep M=875 locked instead of re-entering canceled fit.
+    resizeWindow(2400);
+    expect(result.current.panelWidth).toBe(1197);
+    expect(middleWidth(2400, 320, result.current.panelWidth)).toBe(875);
+  });
 });
