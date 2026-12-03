@@ -789,6 +789,8 @@ async def test_archive_tears_down_host_spawned_runner(
     mock_teardown = AsyncMock(return_value="acked")
     requests: list[httpx.Request] = []
     canceled = asyncio.Event()
+    archive_state_path = f"/v1/sessions/{session_id}/cli-retention/archive-state"
+    release_path = f"/v1/sessions/{session_id}/cli-retention/release"
 
     async def stall() -> None:
         try:
@@ -803,6 +805,9 @@ async def test_archive_tears_down_host_spawned_runner(
 
     async def handle_cleanup(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.url.path == archive_state_path:
+            return httpx.Response(204)
+        assert request.url.path == release_path
         if cleanup_status == "stalled-headers":
             await stall()
         if cleanup_status == "stalled-body":
@@ -832,8 +837,9 @@ async def test_archive_tears_down_host_spawned_runner(
             await asyncio.wait_for(_drain_detached_stops(), timeout=5.0)
         assert resp.status_code == 200
         assert resp.json()["archived"] is True
-        assert [(request.method, request.url.path) for request in requests] == [
-            ("POST", f"/v1/sessions/{session_id}/cli-retention/release")
+        assert sorted((request.method, request.url.path) for request in requests) == [
+            ("POST", archive_state_path),
+            ("POST", release_path),
         ]
         failures = [
             record

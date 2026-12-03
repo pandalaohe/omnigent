@@ -1087,6 +1087,8 @@ async def apply_session_archive_transition(
     remove_labels: list[str] | None = None,
     project_archive_batch: str | None = None,
     expected_binding: Conversation | None = None,
+    move_to_project: str | None = None,
+    expected_project_family_id: str | None = None,
     **update_fields: Any,
 ) -> ConversationUpdateResult:
     """Apply an archive write and its runner lifecycle for session and project callers."""
@@ -1106,6 +1108,10 @@ async def apply_session_archive_transition(
         condition_kwargs["project_archive_batch"] = project_archive_batch
     if expected_binding is not None:
         condition_kwargs["expected_binding"] = expected_binding
+    if move_to_project is not None:
+        condition_kwargs.update(
+            move_to_project=move_to_project, expected_project_family_id=expected_project_family_id
+        )
     close_on_archive = False
     archive_stop_when_idle = False
     interrupt_archive_turn = False
@@ -8492,9 +8498,7 @@ def register_core_routes(
         )
         defer_archive = body.archived is not None and settings_write
         if body.archived is False and set_project and not defer_archive:
-            # Unfiling first can be required to restore a session from an
-            # archived project. An archive/move writes membership only after
-            # the archive revision check succeeds.
+            # Unfiling first can be required to restore a session from an archived project.
             target_project_id = body.project_id or None
             if target_project_id is not None:
                 owned = (
@@ -8510,6 +8514,7 @@ def register_core_routes(
                 raise _session_not_found()
             set_project = False
 
+        archive_moves_project = body.archived is True and set_project
         write_body = body
         if defer_archive:
             # A terminal can reject the settings after they are saved. Keep the
@@ -8678,6 +8683,10 @@ def register_core_routes(
                 ),
                 terminal_launch_args=terminal_launch_args,
                 label_updates=settings_labels or None,
+                move_to_project=body.project_id
+                if archive_moves_project and not defer_archive
+                else None,
+                expected_project_family_id=conv.family_id,
             )
             updated = update_result.conversation
             runtime_settings = acp_settings or pi_settings
@@ -9243,8 +9252,12 @@ def register_core_routes(
                 runner_router,
                 expect_archived=bool(conv.archived),
                 expect_revision=conv.archive_revision,
+                move_to_project=body.project_id if archive_moves_project else None,
+                expected_project_family_id=conv.family_id,
             )
-            if archive_result.archive_outcome == "conflict":
+            if archive_result.archive_outcome == "conflict" or (
+                archive_result.archive_outcome == "already" and archive_moves_project
+            ):
                 raise OmnigentError(
                     "The archive state changed while applying settings. Reload and try again.",
                     code=ErrorCode.CONFLICT,
@@ -9253,7 +9266,7 @@ def register_core_routes(
             await asyncio.to_thread(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id
             )
-        if set_project:
+        if set_project and not archive_moves_project:
             filed = await asyncio.to_thread(
                 conversation_store.set_conversation_project, session_id, body.project_id or None
             )

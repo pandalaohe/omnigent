@@ -4767,6 +4767,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 code=ErrorCode.CONFLICT,
             )
 
+    @staticmethod
+    def _clear_family_project_labels(session: Session, ids: list[str]) -> None:
+        session.execute(
+            delete(SqlConversationLabel).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id.in_(ids),
+                SqlConversationLabel.key == PROJECT_LABEL_KEY,
+            )
+        )
+
     def set_conversation_project(
         self,
         conversation_id: str,
@@ -4823,15 +4833,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
             return self._family_member_ids(session, family_id)
 
-        def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
-            labels_session.execute(
-                delete(SqlConversationLabel).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(ids),
-                    SqlConversationLabel.key == PROJECT_LABEL_KEY,
-                )
-            )
-
         def write(session: Session) -> bool:
             assert_project_admits(session, project_id)
             self._lock_session_family(session, family_id)
@@ -4842,7 +4843,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         labels_session, ids, conversation_id, family_id
                     )
                     if self._conv_engine is self._engine:
-                        clear_legacy_labels(labels_session, ids)
+                        self._clear_family_project_labels(labels_session, ids)
                 else:
                     ids = [conversation_id]
             result = session.execute(
@@ -4863,7 +4864,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ids = family_members(session)
                 if ids:
                     with self._profile_label_session(session) as labels_session:
-                        clear_legacy_labels(labels_session, ids)
+                        self._clear_family_project_labels(labels_session, ids)
 
             run_write_transaction(
                 self._session_immediate, "clear_family_project_labels", clear_labels
@@ -9072,6 +9073,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         archive_op_id: str | None = None,
         label_updates: dict[str, str] | None = None,
         expected_binding: Conversation | None = None,
+        move_to_project: str | None = None,
+        expected_project_family_id: str | None = None,
     ) -> ConversationUpdateResult | None:
         """
         Update mutable fields on a conversation.
@@ -9136,6 +9139,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param label_updates: Labels to merge in the same transaction as model
             and effort settings. Omitted labels remain unchanged.
         :param expected_binding: Apply only while this runner and host still own the session.
+        :param move_to_project: File the session or its family as part of a
+            conditional archive. An empty string unfiles it.
+        :param expected_project_family_id: The family whose project is being moved.
         :returns: The updated conversation and requested model-setting change
             flags, or ``None`` if the conversation does not exist.
         """
@@ -9143,6 +9149,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_terminal_launch_args = (
             json.dumps(terminal_launch_args) if terminal_launch_args is not None else None
         )
+        if move_to_project is not None and (
+            archived is not True or expect_archived is None or expect_revision is None
+        ):
+            raise ValueError("Moving a project during archive requires an archive revision check")
 
         # Two transactions: AP (the conversation row, which carries the agent
         # binding + per-session override blob) and Omnigent (metadata).
@@ -9160,8 +9170,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             ]
             | None
         ):
+            guard_session = archive_admission_session or ap_sess
+            move_ids: list[str] = []
+            if move_to_project is not None:
+                # Match family/project writes: lock project and membership before AP rows.
+                assert_project_admits(guard_session, move_to_project or None)
+                if expected_project_family_id is not None:
+                    self._lock_session_family(guard_session, expected_project_family_id)
+                meta = guard_session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=self._meta_supports_for_update,
+                )
+                if meta is None:
+                    raise ConversationNotFoundError(conversation_id)
+                if meta.family_id != expected_project_family_id:
+                    raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                move_ids = (
+                    self._family_member_ids(guard_session, expected_project_family_id)
+                    if expected_project_family_id is not None
+                    else [conversation_id]
+                )
             if expected_binding is not None:
-                guard_session = archive_admission_session or ap_sess
                 metadata = guard_session.get(
                     SqlConversationMetadata,
                     (current_workspace_id(), conversation_id),
@@ -9214,7 +9244,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             if archive_project_id is not None or archive_op_id is not None:
                 if archive_project_id is None or archive_op_id is None:
                     raise ValueError("project archive guard needs project and operation ids")
-                guard_session = archive_admission_session or ap_sess
                 if not project_archive_op_is_current(
                     guard_session,
                     archive_project_id,
@@ -9237,6 +9266,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                     return row, _fetch_labels(ap_sess, conversation_id), False, False, outcome
                 if expect_revision is not None and row.archive_revision != expect_revision:
                     return row, _fetch_labels(ap_sess, conversation_id), False, False, "conflict"
+            if move_to_project is not None:
+                if expected_project_family_id is not None:
+                    self._require_family_representative(
+                        ap_sess, move_ids, conversation_id, expected_project_family_id
+                    )
+                    if guard_session is ap_sess:
+                        self._clear_family_project_labels(ap_sess, move_ids)
+                guard_session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(move_ids),
+                    )
+                    .values(project_id=move_to_project or None)
+                )
             ap_changed = False
             if title is not None:
                 row.title = title or ""
@@ -9588,14 +9632,21 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         if (
-            archived is False or archive_project_id is not None or expected_binding is not None
+            archived is False
+            or archive_project_id is not None
+            or expected_binding is not None
+            or move_to_project is not None
         ) and self._conv_engine is not self._engine:
 
             def update_with_metadata_lock(meta_sess: Session):
                 nonlocal archive_admission_session
                 archive_admission_session = meta_sess
                 return run_write_transaction(
-                    self._conv_session_immediate, "update_conversation", update_ap
+                    self._conv_session_immediate,
+                    "update_conversation",
+                    update_ap,
+                    # A failed project move must retry with a fresh metadata transaction too.
+                    max_retries=0 if move_to_project is not None else 3,
                 )
 
             ap_result = run_write_transaction(
@@ -9620,6 +9671,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                 reasoning_effort_changed=False,
                 model_override_changed=False,
                 archive_outcome=archive_outcome,
+            )
+        if (
+            move_to_project is not None
+            and expected_project_family_id is not None
+            and self._conv_engine is not self._engine
+        ):
+            family_id = expected_project_family_id
+
+            def clear_labels(session: Session) -> None:
+                self._lock_session_family(session, family_id)
+                ids = self._family_member_ids(session, family_id)
+                if conversation_id in ids:
+                    # Keep the legacy labels until the split metadata write commits.
+                    with self._profile_label_session(session) as labels_session:
+                        self._clear_family_project_labels(labels_session, ids)
+                    labels.pop(PROJECT_LABEL_KEY, None)
+
+            run_write_transaction(
+                self._session_immediate, "clear_family_project_labels", clear_labels
             )
         if terminal_launch_args is not None:
             recreated_metadata_kind = encode_conversation_kind(

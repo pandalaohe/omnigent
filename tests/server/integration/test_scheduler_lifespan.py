@@ -590,12 +590,14 @@ async def test_persistent_startup_uses_configured_retry(
     monkeypatch.setenv("OMNIGENT_FEATURES", "automations_v2")
     start = PersistentTaskScheduler.start
     attempts = 0
+    finish_retry = asyncio.Event()
 
     async def unavailable_once(self):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise RuntimeError("temporary database outage")
+        await finish_retry.wait()
         await start(self)
 
     monkeypatch.setattr(PersistentTaskScheduler, "start", unavailable_once)
@@ -608,6 +610,7 @@ async def test_persistent_startup_uses_configured_retry(
     )
     async with app.router.lifespan_context(app):
         assert app.state.scheduled_task_scheduler is None
+        finish_retry.set()
         await poll_until_async(
             lambda: (
                 app.state.scheduled_task_scheduler is not None

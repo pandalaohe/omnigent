@@ -16524,11 +16524,10 @@ class _ContractSnapshotClient(NullServerClient):
 _CONTRACT_CALLER_INSTRUCTIONS = "Caller-supplied instructions."
 
 
-def _contract_composed_instructions(*parts: str) -> str:
-    """Compose expected author/request text with framework guidance."""
-    return "\n\n".join(
-        (*parts, EMBEDDED_BROWSER_PRIORITY_INSTRUCTION, WORKSPACE_IMAGE_INSTRUCTION)
-    )
+def _contract_composed_instructions(*parts: str, advertises_tools: bool = False) -> str:
+    """The background adapter advertises browser and panel tools in this fixture."""
+    tool_guidance = (EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,) if advertises_tools else ()
+    return "\n\n".join((*parts, *tool_guidance, WORKSPACE_IMAGE_INSTRUCTION))
 
 
 async def _contract_run_no_harness(
@@ -16664,7 +16663,9 @@ def _contract_resolver_for(scenario: str, calls: list[str]) -> Any:
             "background",
             {
                 "terminal_status": "idle",
-                "instructions": _contract_composed_instructions("Worker instructions."),
+                "instructions": _contract_composed_instructions(
+                    "Worker instructions.", advertises_tools=True
+                ),
             },
             id="child_present-background",
         ),
@@ -16697,7 +16698,9 @@ def _contract_resolver_for(scenario: str, calls: list[str]) -> Any:
             {
                 "status": 202,
                 "terminal_status": "idle",
-                "instructions": _contract_composed_instructions("Root instructions."),
+                "instructions": _contract_composed_instructions(
+                    "Root instructions.", advertises_tools=True
+                ),
             },
             id="child_missing-background-parent",
         ),
@@ -16756,7 +16759,9 @@ def _contract_resolver_for(scenario: str, calls: list[str]) -> Any:
             "background",
             {
                 "terminal_status": "idle",
-                "instructions": _contract_composed_instructions("Worker instructions."),
+                "instructions": _contract_composed_instructions(
+                    "Worker instructions.", advertises_tools=True
+                ),
                 "resolver_calls": 1,
             },
             id="cache_holds_child-background-shortcut",

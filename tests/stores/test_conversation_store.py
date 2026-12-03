@@ -11622,6 +11622,57 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert [member.id for member in families[another.id]] == [another.id, another_sibling.id]
 
 
+@pytest.mark.parametrize("split_database", [False, True])
+def test_archive_and_unfile_checks_family_before_changing_rep(
+    conversation_store, tmp_path, split_database
+):
+    store = conversation_store
+    if split_database:
+        store = SqlAlchemyConversationStore(
+            f"sqlite:///{tmp_path / 'family-metadata.db'}",
+            f"sqlite:///{tmp_path / 'family-ap.db'}",
+        )
+    source = store.create_conversation()
+    sibling = store.create_conversation()
+    store.add_new_sibling(source.id, sibling.id, user_id="alice")
+    project_id = "a" * 32
+    store.set_conversation_project(source.id, project_id)
+    store.set_labels(source.id, {"omni_project": "Legacy project"})
+    store.set_labels(sibling.id, {"omni_project": "Legacy project"})
+    source = store.get_conversation(source.id)
+    assert source is not None and source.family_id is not None
+
+    stale = store.update_conversation_with_changes(
+        source.id,
+        archived=True,
+        expect_archived=False,
+        expect_revision=source.archive_revision + 1,
+        move_to_project="",
+        expected_project_family_id=source.family_id,
+    )
+    assert stale.archive_outcome == "conflict"
+    assert not stale.conversation.archived
+    members = store.get_session_family(source.id)
+    assert all(member.project_id == project_id for member in members)
+    assert all(member.labels.get("omni_project") == "Legacy project" for member in members)
+
+    applied = store.update_conversation_with_changes(
+        source.id,
+        archived=True,
+        expect_archived=False,
+        expect_revision=source.archive_revision,
+        move_to_project="",
+        expected_project_family_id=source.family_id,
+    )
+    assert applied.archive_outcome == "applied"
+    assert applied.conversation.archived
+    assert applied.conversation.project_id is None
+    members = store.get_session_family(source.id)
+    assert [member.id for member in members if not member.archived] == [sibling.id]
+    assert all(member.project_id is None for member in members)
+    assert all("omni_project" not in member.labels for member in members)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_failed", [False, True])
 async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creation(
