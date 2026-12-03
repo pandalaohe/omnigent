@@ -4715,33 +4715,37 @@ class SqlAlchemyConversationStore(ConversationStore):
         run_write_transaction(self._session_immediate, "move_session_nest", write)
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
-        value = _prepare_label_updates({PINNED_LABEL_KEY: value})[PINNED_LABEL_KEY]
         source = self.get_conversation(session_id)
         if source is None or source.family_id is None:
             raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
         family_id = source.family_id
-        key = family_pinned_label_key(user_id)
 
         def write(session: Session) -> None:
             self._lock_session_family(session, family_id)
             ids = self._family_member_ids(session, family_id)
             with self._profile_label_session(session) as labels_session:
                 self._require_family_representative(labels_session, ids, session_id, family_id)
-                if value:
-                    for member_id in ids:
-                        _upsert_prepared_labels(
-                            labels_session, member_id, {key: value}, now_epoch()
-                        )
-                else:
-                    labels_session.execute(
-                        delete(SqlConversationLabel).where(
-                            SqlConversationLabel.workspace_id == current_workspace_id(),
-                            SqlConversationLabel.conversation_id.in_(ids),
-                            SqlConversationLabel.key == key,
-                        )
-                    )
+                self._write_family_pin(labels_session, ids, value, user_id=user_id)
 
         run_write_transaction(self._session_immediate, "pin_session_family", write)
+
+    @staticmethod
+    def _write_family_pin(
+        session: Session, ids: list[str], value: str, *, user_id: str | None
+    ) -> None:
+        value = _prepare_label_updates({PINNED_LABEL_KEY: value})[PINNED_LABEL_KEY]
+        key = family_pinned_label_key(user_id)
+        if value:
+            for member_id in ids:
+                _upsert_prepared_labels(session, member_id, {key: value}, now_epoch())
+        else:
+            session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(ids),
+                    SqlConversationLabel.key == key,
+                )
+            )
 
     def _require_family_representative(
         self, session: Session, ids: list[str], source_id: str, family_id: str
@@ -9074,7 +9078,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         label_updates: dict[str, str] | None = None,
         expected_binding: Conversation | None = None,
         move_to_project: str | None = None,
-        expected_project_family_id: str | None = None,
+        expected_archive_family_id: str | None = None,
+        family_pin_value: str | None = None,
+        family_pin_user_id: str | None = None,
     ) -> ConversationUpdateResult | None:
         """
         Update mutable fields on a conversation.
@@ -9141,7 +9147,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param expected_binding: Apply only while this runner and host still own the session.
         :param move_to_project: File the session or its family as part of a
             conditional archive. An empty string unfiles it.
-        :param expected_project_family_id: The family whose project is being moved.
+        :param expected_archive_family_id: The family whose project or pin is being updated.
+        :param family_pin_value: Set the family pin during archive. An empty string clears it.
+        :param family_pin_user_id: The viewer whose family pin is being updated.
         :returns: The updated conversation and requested model-setting change
             flags, or ``None`` if the conversation does not exist.
         """
@@ -9149,10 +9157,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_terminal_launch_args = (
             json.dumps(terminal_launch_args) if terminal_launch_args is not None else None
         )
-        if move_to_project is not None and (
+        archive_updates_project_or_pin = (
+            move_to_project is not None or family_pin_value is not None
+        )
+        if archive_updates_project_or_pin and (
             archived is not True or expect_archived is None or expect_revision is None
         ):
-            raise ValueError("Moving a project during archive requires an archive revision check")
+            raise ValueError("Updating a project or pin during archive requires a revision check")
+        if family_pin_value is not None and expected_archive_family_id is None:
+            raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
 
         # Two transactions: AP (the conversation row, which carries the agent
         # binding + per-session override blob) and Omnigent (metadata).
@@ -9171,12 +9184,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             | None
         ):
             guard_session = archive_admission_session or ap_sess
-            move_ids: list[str] = []
-            if move_to_project is not None:
+            archive_update_ids: list[str] = []
+            if archive_updates_project_or_pin:
                 # Match family/project writes: lock project and membership before AP rows.
-                assert_project_admits(guard_session, move_to_project or None)
-                if expected_project_family_id is not None:
-                    self._lock_session_family(guard_session, expected_project_family_id)
+                if move_to_project is not None:
+                    assert_project_admits(guard_session, move_to_project or None)
+                if expected_archive_family_id is not None:
+                    self._lock_session_family(guard_session, expected_archive_family_id)
                 meta = guard_session.get(
                     SqlConversationMetadata,
                     (current_workspace_id(), conversation_id),
@@ -9184,11 +9198,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if meta is None:
                     raise ConversationNotFoundError(conversation_id)
-                if meta.family_id != expected_project_family_id:
+                if meta.family_id != expected_archive_family_id:
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-                move_ids = (
-                    self._family_member_ids(guard_session, expected_project_family_id)
-                    if expected_project_family_id is not None
+                archive_update_ids = (
+                    self._family_member_ids(guard_session, expected_archive_family_id)
+                    if expected_archive_family_id is not None
                     else [conversation_id]
                 )
             if expected_binding is not None:
@@ -9266,20 +9280,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     return row, _fetch_labels(ap_sess, conversation_id), False, False, outcome
                 if expect_revision is not None and row.archive_revision != expect_revision:
                     return row, _fetch_labels(ap_sess, conversation_id), False, False, "conflict"
+            if archive_updates_project_or_pin and expected_archive_family_id is not None:
+                self._require_family_representative(
+                    ap_sess, archive_update_ids, conversation_id, expected_archive_family_id
+                )
             if move_to_project is not None:
-                if expected_project_family_id is not None:
-                    self._require_family_representative(
-                        ap_sess, move_ids, conversation_id, expected_project_family_id
-                    )
-                    if guard_session is ap_sess:
-                        self._clear_family_project_labels(ap_sess, move_ids)
+                if expected_archive_family_id is not None and guard_session is ap_sess:
+                    self._clear_family_project_labels(ap_sess, archive_update_ids)
                 guard_session.execute(
                     update(SqlConversationMetadata)
                     .where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id.in_(move_ids),
+                        SqlConversationMetadata.id.in_(archive_update_ids),
                     )
                     .values(project_id=move_to_project or None)
+                )
+            if family_pin_value is not None:
+                self._write_family_pin(
+                    ap_sess, archive_update_ids, family_pin_value, user_id=family_pin_user_id
                 )
             ap_changed = False
             if title is not None:
@@ -9635,7 +9653,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             archived is False
             or archive_project_id is not None
             or expected_binding is not None
-            or move_to_project is not None
+            or archive_updates_project_or_pin
         ) and self._conv_engine is not self._engine:
 
             def update_with_metadata_lock(meta_sess: Session):
@@ -9674,10 +9692,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         if (
             move_to_project is not None
-            and expected_project_family_id is not None
+            and expected_archive_family_id is not None
             and self._conv_engine is not self._engine
         ):
-            family_id = expected_project_family_id
+            family_id = expected_archive_family_id
 
             def clear_labels(session: Session) -> None:
                 self._lock_session_family(session, family_id)
