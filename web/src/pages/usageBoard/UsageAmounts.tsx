@@ -19,7 +19,6 @@ import { formatCount, formatFullDate, formatMoney } from "./usageBoardFormat";
 import { amountTip, boardAmount, sumUsage, usageFigure } from "./usageAmountData";
 import { UsageTip, UsageTipButton } from "./UsageTip";
 import { UsageRangeControl } from "./UsageRangeControl";
-import { UsageCostChart } from "./UsageCostChart";
 import { UsageName } from "./UsageName";
 import { FigureText } from "./UsageFigure";
 
@@ -179,13 +178,11 @@ export function UsageSummary({ accountIds }: { accountIds: string[] }) {
 export function UsageCostCard({
   accounts,
   account,
-  now,
   fee,
   focus,
 }: {
   accounts: UsageAccountActivity[];
   account?: UsageAccountView;
-  now: number;
   fee?: number;
   focus?: string | null;
 }) {
@@ -284,14 +281,6 @@ export function UsageCostCard({
           {t("feePerMillionNote", { amount: formatMoney((fee / amount.totals.tokens) * 1e6) })}
         </p>
       ) : null}
-      <UsageCostChart
-        accounts={accounts}
-        tokens={tokens}
-        total={!account}
-        period={board.range?.key === "period"}
-        now={now}
-        fee={fee}
-      />
       {failures.requests !== null || failures.unpriced > 0 ? (
         <Link
           to={boardPath(issuesPath)}

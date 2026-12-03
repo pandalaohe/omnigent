@@ -144,7 +144,6 @@ describe("money projections", () => {
         <UsageCostCard
           accounts={[mixed]}
           account={surface === "account" ? usageBoardData().accounts[2] : undefined}
-          now={Date.now() / 1000}
         />
       </MemoryRouter>,
     );
@@ -388,11 +387,7 @@ it("keeps missing usage, request counts and Previous absent instead of inventing
   const noUsage = usageActivityFixture().accounts.find((item) => item.account === "grok")!;
   render(
     <MemoryRouter>
-      <UsageCostCard
-        accounts={[noUsage]}
-        account={usageBoardData().accounts[3]}
-        now={Date.now() / 1000}
-      />
+      <UsageCostCard accounts={[noUsage]} account={usageBoardData().accounts[3]} />
     </MemoryRouter>,
   );
   expect(screen.queryByText(/^Previous/)).toBeNull();

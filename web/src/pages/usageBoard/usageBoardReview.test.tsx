@@ -882,7 +882,7 @@ it("uses the server's token series even when money is unpriced", async () => {
           account: "codex",
           span: { requested_from: 3600, counted_from: 3600, until: 7200, approx: false },
           totals: sampleTotals(null, 9),
-          series: [],
+          series: [{ at: 3600, ...sampleTotals(null, 9) }],
           previous: null,
           chart: {
             bucket_unit: "day",
@@ -908,7 +908,9 @@ it("uses the server's token series even when money is unpriced", async () => {
         name: "Token",
       }),
     );
-    expect(screen.getByTestId("usage-chart-now")).toHaveTextContent("27");
+    const chartTotals = screen.getAllByTestId("usage-chart-now");
+    expect(chartTotals).toHaveLength(1);
+    expect(chartTotals[0]).toHaveTextContent("27");
     expect(fetch.mock.calls.map(([value]) => String(value))).toEqual(
       expect.arrayContaining([expect.stringMatching(/range=period.*chart=true/)]),
     );
