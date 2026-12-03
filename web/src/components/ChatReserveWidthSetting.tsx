@@ -3,17 +3,16 @@ import { NumericField, SettingRow } from "@/components/SettingsFields";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { PANEL_KIND_LABELS, PANEL_KINDS, type PanelKind } from "@/lib/panelKind";
+import { REMEMBERED_PANEL_WIDTHS_ENTRY } from "@/pages/settings/search/catalog/appearance";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
 import {
-  CHAT_PREFERRED_DEFAULT_PX,
-  CHAT_PREFERRED_MAX_PX,
-  CHAT_PREFERRED_MIN_PX,
   CHAT_RESERVE_DEFAULT_PX,
   CHAT_RESERVE_MAX_PX,
   CHAT_RESERVE_MIN_PX,
   getPanelSizePreferencesSnapshot,
   type PanelSizePreferences,
   readInlinePanelChatReserveWidth,
-  readStoredChatPreferredWidth,
   resetInlinePanelWidths,
   subscribePanelSizePreferences,
   writePanelSizePreference,
@@ -53,50 +52,6 @@ export function ChatReserveWidthSetting() {
   );
 }
 
-export function ChatPreferredWidthSetting() {
-  const value = useSyncExternalStore(
-    subscribePanelSizePreferences,
-    readStoredChatPreferredWidth,
-    () => CHAT_PREFERRED_DEFAULT_PX,
-  );
-  const minimum = useSyncExternalStore(
-    subscribePanelSizePreferences,
-    readInlinePanelChatReserveWidth,
-    () => CHAT_RESERVE_DEFAULT_PX,
-  );
-  return (
-    <div className="space-y-1.5">
-      <SettingRow
-        label="Chat preferred width"
-        hint="Width returned to chat when wide content closes, and kept when the desktop window grows."
-      >
-        <NumericField
-          value={value}
-          min={CHAT_PREFERRED_MIN_PX}
-          max={CHAT_PREFERRED_MAX_PX}
-          ariaLabel="Chat preferred width"
-          disabled={false}
-          onCommit={(width) => writePanelSizePreference("chatPreferredWidthPx", width)}
-        />
-        <span className="text-xs text-muted-foreground">px</span>
-        <Button
-          variant="ghost"
-          size="sm"
-          disabled={value === CHAT_PREFERRED_DEFAULT_PX}
-          onClick={() => writePanelSizePreference("chatPreferredWidthPx", null)}
-        >
-          Reset
-        </Button>
-      </SettingRow>
-      {value < minimum && (
-        <p className="text-xs text-muted-foreground">
-          Effective preferred width is {minimum} px until it is at least the chat minimum width.
-        </p>
-      )}
-    </div>
-  );
-}
-
 export function RememberedPanelWidthsSetting() {
   const prefs = useSyncExternalStore(
     subscribePanelSizePreferences,
@@ -112,27 +67,37 @@ export function RememberedPanelWidthsSetting() {
     prefs.inlinePanelWideWidthPx !== undefined ||
     prefs.inlinePanelBrowserWidthPx !== undefined;
   const count = entries.length;
-  const canReset = count > 0 || hasLegacyInline;
+  const wideDragWidth = prefs.widePanelDragWidthPx;
+  const canReset = count > 0 || hasLegacyInline || wideDragWidth !== undefined;
 
   return (
     <SettingRow
-      label="Remembered panel widths"
-      hint="Widths saved by dragging each right-panel content kind on this device."
+      label={REMEMBERED_PANEL_WIDTHS_ENTRY.label}
+      hint={REMEMBERED_PANEL_WIDTHS_ENTRY.description}
     >
       <Popover>
         <PopoverTrigger asChild>
           <Button
+            {...settingsControlProps(REMEMBERED_PANEL_WIDTHS_ENTRY, "view")}
             type="button"
             variant="outline"
             size="sm"
             data-testid="remembered-panel-widths-trigger"
           >
-            {count === 1 ? "1 kind" : `${count} kinds`}
+            {wideDragWidth !== undefined
+              ? "View widths"
+              : count === 1
+                ? "1 kind"
+                : `${count} kinds`}
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-64">
+        <PopoverContent
+          {...settingsOverlayProps(REMEMBERED_PANEL_WIDTHS_ENTRY, "view")}
+          align="end"
+          className="w-64"
+        >
           <div className="text-xs font-medium text-foreground">Remembered panel widths</div>
-          {entries.length === 0 ? (
+          {entries.length === 0 && wideDragWidth === undefined ? (
             <p className="text-xs text-muted-foreground">No per-kind widths saved yet.</p>
           ) : (
             <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-xs">
@@ -142,11 +107,20 @@ export function RememberedPanelWidthsSetting() {
                   <dd className="text-right font-mono tabular-nums text-foreground">{px} px</dd>
                 </div>
               ))}
+              {wideDragWidth !== undefined && (
+                <>
+                  <dt className="text-muted-foreground">Wide panel drag</dt>
+                  <dd className="text-right font-mono tabular-nums text-foreground">
+                    {wideDragWidth} px
+                  </dd>
+                </>
+              )}
             </dl>
           )}
         </PopoverContent>
       </Popover>
       <Button
+        {...settingsControlProps(REMEMBERED_PANEL_WIDTHS_ENTRY, "reset")}
         type="button"
         variant="ghost"
         size="sm"

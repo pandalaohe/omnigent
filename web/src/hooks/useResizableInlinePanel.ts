@@ -121,6 +121,19 @@ function computeAutoWidth(
   return Math.max(pminEff, Math.min(desired, autoCap));
 }
 
+function clampToRailSpace(width: number, minimum: number, available: number): number {
+  return Math.max(0, Math.min(available, Math.max(minimum, width)));
+}
+
+function clampRememberedWidth(
+  width: number,
+  minimum: number,
+  available: number,
+  chatMinimum: number,
+): number {
+  return clampToRailSpace(Math.min(width, available - chatMinimum), minimum, available);
+}
+
 // ---------------------------------------------------------------------------
 // Module-level normal width store (no-kind fallback + legacy migration)
 // ---------------------------------------------------------------------------
@@ -206,6 +219,8 @@ export interface InlinePanelContent {
   openItemIds: readonly string[];
   /** Content-measured ideal width before clamping, or null when the content states none. */
   fitWidth?: number | null;
+  /** Minimum for the same displayed item, when its side controls need more room. */
+  minimumWidth?: number;
   /** Triggered on handle double-click so fitted sources (browser tabs) can re-measure. */
   onRefit?: () => void;
 }
@@ -216,6 +231,8 @@ interface ManualItemState {
 }
 
 interface DragTarget {
+  wideEpisode: WideEpisode | null;
+  previousManualChatWidth?: number;
   kind: PanelKind | null;
   itemId: string | null;
   contentKey: string;
@@ -227,6 +244,20 @@ interface DragTarget {
   moved: boolean;
   lastPx: number;
   previousItemState: ManualItemState | undefined;
+}
+
+interface WideEpisode {
+  /** User's chosen middle width, kept even when the viewport constrains it. */
+  manualChatWidth?: number;
+  recalledPanelWidth?: number;
+  recalledChatWidth?: number;
+  lastLayout?: {
+    itemId: string | null;
+    viewport: number;
+    available: number;
+    minimum: number;
+    width: number;
+  };
 }
 
 interface WideAnchorState {
@@ -248,6 +279,8 @@ export interface UseResizableInlinePanelOptions {
   subscribeFitTarget?: (callback: (targetInnerWidthPx: number | null) => void) => () => void;
   /** Disable wide-content middle locking (e.g. collapsed rail). */
   wideResizeLockEnabled?: boolean;
+  /** Present for the desktop shell. True while the right rail is in a wide episode. */
+  smartWideEpisode?: boolean;
 }
 
 /**
@@ -287,6 +320,8 @@ export function useResizableInlinePanel(
   const itemStates = useRef(new Map<string, ManualItemState>());
   const lastResetVersionRef = useRef(resetVersion);
   const wideAnchorRef = useRef<WideAnchorState | null>(null);
+  const wideEpisodeRef = useRef<WideEpisode | null>(null);
+  const narrowDefaultRef = useRef<number | null>(null);
   const fitTargetRef = useRef<FitTargetState | null>(null);
   const actionVersionRef = useRef(0);
   let effectiveRaw = raw;
@@ -294,6 +329,7 @@ export function useResizableInlinePanel(
     lastResetVersionRef.current = resetVersion;
     itemStates.current.clear();
     wideAnchorRef.current = null;
+    wideEpisodeRef.current = null;
     preferredWidth = prefs.inlinePanelWidthPx ?? null;
     storedWidth = preferredWidth;
     effectiveRaw = storedWidth;
@@ -305,9 +341,11 @@ export function useResizableInlinePanel(
   if (preferredWidth === null && sessionId !== null && sessionId !== currentSessionId) {
     effectiveRaw = readSessionWorkspaceState(sessionId).widthPx ?? null;
   }
-  const normalWidth = effectiveRaw ?? defaultWidthPx();
-
-  const effectiveKind = widenEnabled ? (content?.kind ?? null) : null;
+  const smartLayout = options?.smartWideEpisode !== undefined;
+  const narrowLayout = smartLayout && !options?.smartWideEpisode && options?.wideResizeLockEnabled;
+  const narrowDefault = narrowLayout ? (narrowDefaultRef.current ?? defaultWidthPx()) : null;
+  const normalWidth = effectiveRaw ?? narrowDefault ?? defaultWidthPx();
+  const effectiveKind = smartLayout || widenEnabled ? (content?.kind ?? null) : null;
   const effectiveItemId =
     effectiveKind !== null ? (content?.itemId ?? `kind:${effectiveKind}`) : null;
   const fitPx = effectiveKind !== null ? clampFitWidth(content?.fitWidth) : null;
@@ -332,8 +370,63 @@ export function useResizableInlinePanel(
         ? prefs.inlinePanelWideWidthPx
         : undefined;
   const isWideLockActive =
-    wideResizeLockEnabled && !canvasMode && effectiveKind !== null && family !== "normal";
+    !smartLayout &&
+    wideResizeLockEnabled &&
+    !canvasMode &&
+    effectiveKind !== null &&
+    family !== "normal";
   const viewportWidth = typeof window === "undefined" ? null : window.innerWidth;
+  const available = viewportWidth === null ? null : viewportWidth - reservedPx - GAP_PX;
+  const savedWideWidth = prefs.rememberWidePanelDrag ? prefs.widePanelDragWidthPx : undefined;
+  const wideEpisode = options?.smartWideEpisode
+    ? (wideEpisodeRef.current ?? { recalledPanelWidth: savedWideWidth })
+    : null;
+  const previousLayout = wideEpisode?.lastLayout;
+  const recalledWidth =
+    wideEpisode?.manualChatWidth === undefined ? wideEpisode?.recalledPanelWidth : undefined;
+  const fitTarget = fitTargetRef.current;
+  const resized =
+    previousLayout !== undefined &&
+    viewportWidth !== null &&
+    previousLayout.viewport !== viewportWidth;
+  // Native targets can arrive before or after the viewport reaches them.
+  // Keep the recall separate from a manual drag so a late target can correct it.
+  const followingFit =
+    resized &&
+    fitTarget !== null &&
+    viewportWidth > previousLayout.viewport &&
+    viewportWidth >= fitTarget.startWidth &&
+    viewportWidth <= fitTarget.targetWidth + 2;
+  const fitSettled =
+    viewportWidth !== null &&
+    fitTarget !== null &&
+    (followingFit || fitTarget.alreadyAtTarget) &&
+    Math.abs(viewportWidth - fitTarget.targetWidth) <= 2;
+  const recallAtTarget =
+    recalledWidth !== undefined &&
+    available !== null &&
+    fitSettled &&
+    available - chatAutoMin >= Math.max(recalledWidth, minWidthPx)
+      ? available - Math.max(recalledWidth, minWidthPx)
+      : undefined;
+  const recalledChatAnchor = fitSettled
+    ? recallAtTarget
+    : (wideEpisode?.recalledChatWidth ??
+      (recalledWidth !== undefined &&
+      resized &&
+      !followingFit &&
+      previousLayout.available - chatAutoMin >= Math.max(recalledWidth, previousLayout.minimum)
+        ? previousLayout.available - Math.max(recalledWidth, previousLayout.minimum)
+        : undefined));
+  const minimumDropAnchor =
+    previousLayout !== undefined &&
+    previousLayout.itemId !== effectiveItemId &&
+    minWidthPx < previousLayout.minimum &&
+    previousLayout.width > previousLayout.available - (wideEpisode?.manualChatWidth ?? chatAutoMin)
+      ? previousLayout.available - previousLayout.width
+      : undefined;
+  const wideChatWidth =
+    minimumDropAnchor ?? wideEpisode?.manualChatWidth ?? recalledChatAnchor ?? chatAutoMin;
 
   const prevWideAnchor = wideAnchorRef.current;
   // Omit `reservedPx` from `wideAnchorKey` so viewport-driven sidebar clamps preserve the lock
@@ -433,6 +526,27 @@ export function useResizableInlinePanel(
     (!isProgrammaticFit || manualEntry !== undefined);
 
   let resolvedWidth = baselineWidth;
+  if (wideEpisode !== null && available !== null) {
+    const wideDesired = available - wideChatWidth;
+    resolvedWidth =
+      recalledWidth !== undefined && minimumDropAnchor === undefined
+        ? clampRememberedWidth(
+            followingFit || fitSettled || recalledChatAnchor === undefined
+              ? recalledWidth
+              : wideDesired,
+            minWidthPx,
+            available,
+            chatAutoMin,
+          )
+        : clampToRailSpace(wideDesired, minWidthPx, available);
+  } else if (smartLayout && family === "normal" && available !== null) {
+    resolvedWidth =
+      manualEntry !== undefined
+        ? clampRememberedWidth(manualEntry.px, minWidthPx, available, chatMinWidthPx)
+        : rememberedKind !== undefined
+          ? clampRememberedWidth(desired, minWidthPx, available, chatAutoMin)
+          : clampToRailSpace(desired, minWidthPx, available);
+  }
   let nextWideAnchor: WideAnchorState | null = null;
   if (isWideLockActive) {
     if (keepAnchoredChatWidth) {
@@ -453,7 +567,6 @@ export function useResizableInlinePanel(
         lastReservedPx: reservedPx,
       };
     } else {
-      const available = viewportWidth === null ? null : viewportWidth - reservedPx - GAP_PX;
       nextWideAnchor = {
         anchorKey: wideAnchorKey!,
         chatWidth: available === null ? chatAutoMin : available - resolvedWidth,
@@ -467,7 +580,11 @@ export function useResizableInlinePanel(
   const effectiveDesired =
     effectiveKind !== null ? (manualEntry !== undefined ? manualEntry.px : desired) : normalWidth;
   const preferredPanelWidth = Math.max(minWidthPx, effectiveDesired);
-  const windowNeed = Math.round(reservedPx + GAP_PX + chatPreferred + preferredPanelWidth);
+  const windowNeed = Math.round(
+    reservedPx +
+      GAP_PX +
+      (wideEpisode ? chatAutoMin + minWidthPx : chatPreferred + preferredPanelWidth),
+  );
 
   const [isDragging, setIsDragging] = useState(false);
   const [, bumpViewport] = useReducer((n: number) => n + 1, 0);
@@ -475,9 +592,29 @@ export function useResizableInlinePanel(
   // Prune closed items for this owner synchronously so a reopened item starts auto again,
   // while items belonging to other sessions remain intact across session switches.
   useLayoutEffect(() => {
+    if (wideEpisode !== null && viewportWidth !== null && available !== null) {
+      wideEpisode.manualChatWidth = minimumDropAnchor ?? wideEpisode.manualChatWidth;
+      if (recalledWidth !== undefined && minimumDropAnchor === undefined) {
+        const recalledWidthFits = available - chatAutoMin >= Math.max(recalledWidth, minWidthPx);
+        wideEpisode.recalledChatWidth =
+          recalledChatAnchor ??
+          (!followingFit && resized && recalledWidthFits ? available - resolvedWidth : undefined);
+      }
+      wideEpisode.lastLayout = {
+        itemId: effectiveItemId,
+        viewport: viewportWidth,
+        available,
+        minimum: minWidthPx,
+        width: resolvedWidth,
+      };
+    }
+    narrowDefaultRef.current = narrowDefault;
+    wideEpisodeRef.current = wideEpisode;
     if (!isWideLockActive) {
       wideAnchorRef.current = null;
-      fitTargetRef.current = null;
+      if (wideEpisode === null || fitSettled || (resized && !followingFit)) {
+        fitTargetRef.current = null;
+      }
     } else {
       wideAnchorRef.current = nextWideAnchor;
       if (clearFitTargetAfterCommit) {
@@ -526,9 +663,14 @@ export function useResizableInlinePanel(
   const reservedRef = useRef(reservedPx);
   reservedRef.current = reservedPx;
   const chatMinRef = useRef(chatMinWidthPx);
-  chatMinRef.current = chatMinWidthPx;
+  chatMinRef.current =
+    smartLayout && available !== null
+      ? Math.max(0, Math.min(chatMinWidthPx, available - Math.max(minWidthPx, resolvedWidth)))
+      : chatMinWidthPx;
   const persistEnabledRef = useRef(persistEnabled);
   persistEnabledRef.current = persistEnabled;
+  const smartLayoutRef = useRef(smartLayout);
+  smartLayoutRef.current = smartLayout;
   const onRefitRef = useRef(content?.onRefit);
   onRefitRef.current = content?.onRefit;
   // Frozen at mousedown so content switching mid-drag writes to the item/kind started on.
@@ -563,7 +705,12 @@ export function useResizableInlinePanel(
     removeDragOverlay();
     document.body.style.cursor = "";
     document.body.style.userSelect = "";
-    if (target?.kind === null) {
+    if (target?.wideEpisode) {
+      if (target.wideEpisode === wideEpisodeRef.current) {
+        target.wideEpisode.manualChatWidth = target.previousManualChatWidth;
+        bumpViewport();
+      }
+    } else if (target?.kind === null) {
       if (sessionId === currentSessionId) setStoredWidthRaw(preferredWidth);
     } else if (target?.itemId) {
       if (target.previousItemState !== undefined) {
@@ -580,9 +727,9 @@ export function useResizableInlinePanel(
   useEffect(() => {
     function onResize() {
       setStoredWidthRaw(
-        preferredWidth !== null
-          ? clamp(preferredWidth, minWidthRef.current, 0, chatMinRef.current)
-          : null,
+        smartLayoutRef.current || preferredWidth === null
+          ? preferredWidth
+          : clamp(preferredWidth, minWidthRef.current, 0, chatMinRef.current),
       );
       bumpViewport();
     }
@@ -596,6 +743,8 @@ export function useResizableInlinePanel(
       e.preventDefault();
       loadSession(sessionId);
       dragTargetRef.current = {
+        wideEpisode: wideEpisodeRef.current,
+        previousManualChatWidth: wideEpisodeRef.current?.manualChatWidth,
         kind: effectiveKind,
         itemId: effectiveItemId,
         contentKey: activeContentKey,
@@ -633,10 +782,27 @@ export function useResizableInlinePanel(
     if (effectiveItemId !== null) {
       itemStates.current.delete(effectiveItemId);
     }
+    const episode = wideEpisodeRef.current;
+    if (episode !== null) {
+      episode.recalledPanelWidth = undefined;
+      episode.manualChatWidth =
+        fitPx === null
+          ? undefined
+          : window.innerWidth -
+            reservedRef.current -
+            GAP_PX -
+            computeAutoWidth(
+              fitPx,
+              minWidthRef.current,
+              reservedRef.current,
+              chatMinRef.current,
+              chatAutoMin,
+            );
+    }
     actionVersionRef.current += 1;
     onRefitRef.current?.();
     bumpViewport();
-  }, [persistEnabled, effectiveItemId]);
+  }, [persistEnabled, effectiveItemId, fitPx, chatAutoMin]);
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -666,6 +832,15 @@ export function useResizableInlinePanel(
       );
       if (next === resolvedWidth) return;
       fitTargetRef.current = null;
+      const episode = wideEpisodeRef.current;
+      if (episode !== null) {
+        episode.manualChatWidth = window.innerWidth - reservedRef.current - GAP_PX - next;
+        if (getPanelSizePreferencesSnapshot().rememberWidePanelDrag) {
+          writePanelSizePreference("widePanelDragWidthPx", next);
+        }
+        bumpViewport();
+        return;
+      }
       if (effectiveItemId !== null) {
         itemStates.current.set(effectiveItemId, { ownerId: content?.ownerId ?? null, px: next });
       }
@@ -697,7 +872,9 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (pending === null || !persistEnabledRef.current || !target) return;
       const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
-      const sameTarget = activeContentKeyRef.current === target.contentKey;
+      const sameTarget = target.wideEpisode
+        ? target.wideEpisode === wideEpisodeRef.current
+        : activeContentKeyRef.current === target.contentKey;
       const activeWidth = sameTarget ? resolvedWidthRef.current : target.lastPx;
       const movedFromActive = next !== activeWidth;
       if (movedFromActive) {
@@ -706,7 +883,13 @@ export function useResizableInlinePanel(
         if (sameTarget) {
           fitTargetRef.current = null;
         }
-        if (target.kind === null) {
+        if (target.wideEpisode !== null) {
+          if (sameTarget) {
+            target.wideEpisode.manualChatWidth =
+              window.innerWidth - reservedRef.current - GAP_PX - next;
+            bumpViewport();
+          }
+        } else if (target.kind === null) {
           setStoredWidth(next);
         } else if (target.itemId !== null) {
           itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
@@ -740,7 +923,14 @@ export function useResizableInlinePanel(
       setIsDragging(false);
       removeDragOverlay();
       if (persistEnabledRef.current && target?.moved) {
-        if (target.kind === null) {
+        if (target.wideEpisode !== null) {
+          if (
+            target.wideEpisode === wideEpisodeRef.current &&
+            getPanelSizePreferencesSnapshot().rememberWidePanelDrag
+          ) {
+            writePanelSizePreference("widePanelDragWidthPx", target.lastPx);
+          }
+        } else if (target.kind === null) {
           persistStoredWidth();
         } else if (!target.hasFit) {
           writePanelKindWidth(target.kind, target.lastPx);

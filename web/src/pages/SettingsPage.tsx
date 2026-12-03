@@ -32,11 +32,16 @@ import { BrowserSection } from "./settings/browser/BrowserSection";
  */
 
 import {
-  ChatPreferredWidthSetting,
   ChatReserveWidthSetting,
   RememberedPanelWidthsSetting,
 } from "@/components/ChatReserveWidthSetting";
-import { resetInlinePanelWidths, writePanelSizePreference } from "@/lib/panelSizePreferences";
+import {
+  getPanelSizePreferencesSnapshot,
+  resetInlinePanelWidths,
+  subscribePanelSizePreferences,
+  writePanelSizePreference,
+  writeWideLayoutSetting,
+} from "@/lib/panelSizePreferences";
 import { interfaceText } from "@/lib/interfaceText";
 import { toast } from "sonner";
 import {
@@ -52,6 +57,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { PickerShell } from "@/components/PickerShell";
@@ -172,6 +178,9 @@ import {
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
   PANE_CORNERS_ENTRY,
+  COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY,
+  WIDE_PANEL_DRAG_ENTRY,
+  REMEMBERED_PANEL_WIDTHS_ENTRY,
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
@@ -368,7 +377,6 @@ import {
   type TerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import {
-  readWidenWorkspaceForContent,
   readWorkspacePanelDefault,
   WORKSPACE_PANEL_DEFAULT,
   writeWidenWorkspaceForContent,
@@ -1149,31 +1157,54 @@ function InheritLastRightRailTabSetting() {
   );
 }
 
-/** Toggle for using a separate rail width while Workspace shows browser/file content. */
-function WidenWorkspaceForContentControl() {
-  const [value, setValue] = useState(() => readWidenWorkspaceForContent());
-  const labelId = useId();
-  const toggle = useCallback((next: boolean) => {
-    setValue(next);
-    writeWidenWorkspaceForContent(next);
-  }, []);
+function WideWorkspaceLayoutSettings() {
+  const prefs = useSyncExternalStore(
+    subscribePanelSizePreferences,
+    getPanelSizePreferencesSnapshot,
+  );
   return (
-    <div className="flex items-start justify-between gap-6">
-      <SettingsLabel
-        label="Widen Workspace for browser and files"
-        note={null}
-        labelId={labelId}
-        description="Size the right panel per content kind and fit wide files or web pages automatically. Turn off to use one shared panel width."
-      />
-      <Switch
-        aria-labelledby={labelId}
-        checked={value}
-        onCheckedChange={toggle}
-        data-testid="widen-workspace-for-content-toggle"
-        className="mt-0.5 shrink-0"
-        componentId="settings.appearance.widen_workspace_for_content"
-      />
-    </div>
+    <>
+      <SettingsItem
+        entry={COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY}
+        className="flex items-start justify-between gap-3"
+      >
+        <SettingsEntryLabel entry={COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY} note={null} />
+        <Switch
+          {...settingsControlProps(COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY)}
+          checked={prefs.collapseSidebarForWideContent === true}
+          onCheckedChange={(value) =>
+            writeWideLayoutSetting("collapseSidebarForWideContent", value)
+          }
+          className="mt-0.5 shrink-0"
+        />
+      </SettingsItem>
+      <SettingsItem
+        entry={WIDE_PANEL_DRAG_ENTRY}
+        className="mt-4 flex items-start justify-between gap-3 border-t border-border pt-4"
+      >
+        <SettingsEntryLabel entry={WIDE_PANEL_DRAG_ENTRY} note={null} />
+        <SettingsOwner entry={WIDE_PANEL_DRAG_ENTRY}>
+          <Select
+            value={prefs.rememberWidePanelDrag ? "remember" : "once"}
+            onValueChange={(value) =>
+              writeWideLayoutSetting("rememberWidePanelDrag", value === "remember")
+            }
+          >
+            <SelectTrigger
+              {...settingsControlProps(WIDE_PANEL_DRAG_ENTRY)}
+              size="sm"
+              className="w-auto shrink-0"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent {...settingsOverlayProps(WIDE_PANEL_DRAG_ENTRY)}>
+              <SelectItem value="once">{WIDE_PANEL_DRAG_ENTRY.choices[0]}</SelectItem>
+              <SelectItem value="remember">{WIDE_PANEL_DRAG_ENTRY.choices[1]}</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingsOwner>
+      </SettingsItem>
+    </>
   );
 }
 
@@ -1548,6 +1579,8 @@ function AppearanceSection() {
     writePinnedWorkspaceTabs(defaultWorkspaceTabs);
 
     writeWidenWorkspaceForContent(true);
+    writeWideLayoutSetting("collapseSidebarForWideContent", false);
+    writeWideLayoutSetting("rememberWidePanelDrag", false);
 
     writeSessionNavigationPreferences({
       ...readSessionNavigationPreferences(),
@@ -1722,16 +1755,16 @@ function AppearanceSection() {
           </SettingsGroup>
 
           <SettingsGroup title="Workspace layout" testId="settings-group-workspace-layout">
-            <WidenWorkspaceForContentControl />
+            <ChatReserveWidthSetting />
             <div className="mt-4 border-t border-border pt-4">
-              <ChatReserveWidthSetting />
+              <WideWorkspaceLayoutSettings />
             </div>
-            <div className="mt-4 border-t border-border pt-4">
-              <ChatPreferredWidthSetting />
-            </div>
-            <div className="mt-4 border-t border-border pt-4">
+            <SettingsItem
+              entry={REMEMBERED_PANEL_WIDTHS_ENTRY}
+              className="mt-4 border-t border-border pt-4"
+            >
               <RememberedPanelWidthsSetting />
-            </div>
+            </SettingsItem>
             <div className="mt-4 border-t border-border pt-4">
               <InheritLastRightRailTabSetting />
             </div>

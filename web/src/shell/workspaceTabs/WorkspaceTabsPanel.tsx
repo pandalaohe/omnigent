@@ -1,6 +1,8 @@
 // The workspace sidebar's tab strip and the selected place's content.
 
 import { WorkspacePlaceView } from "./placeViews/WorkspacePlaceView";
+import type { InlinePanelContent } from "@/hooks/useResizableInlinePanel";
+import { classifyFilePanelKind, type PanelKind } from "@/lib/panelKind";
 import { TerminalTabStatus } from "./TerminalTabStatus";
 import { type TerminalTabConnection, terminalTabSpins } from "./terminalTabConnection";
 import { useTerminalTabConnections } from "./useTerminalTabConnection";
@@ -47,6 +49,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -180,6 +183,7 @@ export interface WorkspaceTabsPanelProps {
   open?: boolean;
   animateVisibility?: boolean;
   resizing?: boolean;
+  onContentChange?: (content: InlinePanelContent) => void;
   handleProps: React.HTMLAttributes<HTMLDivElement> & { tabIndex: number };
   tabListRef?: RefObject<HTMLDivElement | null>;
   showFilesPanel: boolean;
@@ -229,6 +233,32 @@ export interface WorkspaceTabsPanelProps {
 }
 
 const SPLIT_PIN_REASON = "A split can't be pinned.";
+
+function panelKindForPlace(place: WorkspacePlace | undefined): PanelKind | null {
+  switch (place?.kind) {
+    case "files":
+      return place.path ? classifyFilePanelKind(place.path) : "files";
+    case "changes":
+      return place.fileTab && place.path ? classifyFilePanelKind(place.path) : "changes";
+    case "pulls":
+    case "pull":
+      return "github";
+    case "agents":
+    case "agent":
+      return "subagents";
+    case "chat":
+      return "sidechat";
+    case "search":
+      return "content-search";
+    case "web":
+      return "browser";
+    case "tasks":
+    case "terminal":
+      return place.kind;
+    default:
+      return null;
+  }
+}
 
 type ShellGroupEntry = Extract<StripEntry<TabId>, { kind: "group" }>;
 
@@ -302,6 +332,7 @@ function WorkspaceTabsPanelImpl({
   open = true,
   animateVisibility = false,
   resizing = false,
+  onContentChange,
   handleProps,
   tabListRef,
   showFilesPanel,
@@ -340,6 +371,15 @@ function WorkspaceTabsPanelImpl({
   const { store } = session;
   const knownTabs = tabs.filter((tab): tab is WorkspaceTab => !isUnknownTab(tab));
   const selectedTab = knownTabs.find((tab) => tab.id === selectedTabId);
+  useLayoutEffect(() => {
+    if (pending || !onContentChange) return;
+    onContentChange({
+      ownerId: conversationId,
+      kind: panelKindForPlace(selectedTab?.place),
+      itemId: selectedTabId,
+      openItemIds: tabs.map((tab) => tab.id),
+    });
+  }, [conversationId, onContentChange, pending, selectedTab?.place, selectedTabId, tabs]);
   // The Pull requests list's own count; a tab showing one pull request has none.
   const pullRequestCount = usePullRequestListCount(conversationId);
   // A sidebar split's shells show as one strip entry, at its first member's place.

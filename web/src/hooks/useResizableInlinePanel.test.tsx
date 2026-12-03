@@ -8,6 +8,7 @@ import {
   resetInlinePanelWidths,
   writePanelKindWidth,
   writePanelSizePreference,
+  writeWideLayoutSetting,
 } from "@/lib/panelSizePreferences";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { writeWidenWorkspaceForContent } from "@/lib/workspacePanelPreferences";
@@ -70,6 +71,39 @@ function makeContent(
 
 beforeEach(() => {
   setInnerWidth(2000);
+});
+
+it("reconciles a late native fit target without discarding a recalled width or the subsequent chat lock", () => {
+  setInnerWidth(1600);
+  writeWideLayoutSetting("rememberWidePanelDrag", true);
+  writePanelSizePreference("widePanelDragWidthPx", 330);
+  const content = makeContent("file");
+  let onTarget: ((width: number | null) => void) | undefined;
+  const subscribeFitTarget = (listener: (width: number | null) => void) => {
+    onTarget = listener;
+    return () => {
+      onTarget = undefined;
+    };
+  };
+  const { result } = renderHook(() =>
+    useResizableInlinePanel(SESSION, content, 240, 320, true, undefined, false, SESSION, {
+      smartWideEpisode: true,
+      subscribeFitTarget,
+    }),
+  );
+  expect(result.current.panelWidth).toBe(330);
+  act(() => {
+    setInnerWidth(1700);
+    window.dispatchEvent(new Event("resize"));
+  });
+  expect(result.current.panelWidth).toBe(430);
+  act(() => onTarget?.(1700));
+  expect(result.current.panelWidth).toBe(330);
+  act(() => {
+    setInnerWidth(1800);
+    window.dispatchEvent(new Event("resize"));
+  });
+  expect(result.current.panelWidth).toBe(430);
 });
 
 afterEach(() => {

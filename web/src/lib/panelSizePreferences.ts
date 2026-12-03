@@ -19,6 +19,9 @@ export interface PanelSizePreferences {
   inlinePanelKindWidthsPx?: Partial<Record<PanelKind, number>>;
   /** Minimum width preserved for chat during automatic right-panel resizing. */
   inlinePanelChatReserveWidthPx?: number;
+  collapseSidebarForWideContent?: boolean;
+  rememberWidePanelDrag?: boolean;
+  widePanelDragWidthPx?: number;
   /** Preferred width restored to chat when wide content closes and kept when growing the window. */
   chatPreferredWidthPx?: number;
   /** Width for the always-visible desktop left sidebar (conversations). */
@@ -42,6 +45,7 @@ const WIDTH_KEYS = [
   "inlinePanelWidthPx",
   "inlinePanelWideWidthPx",
   "inlinePanelBrowserWidthPx",
+  "widePanelDragWidthPx",
   "sidebarWidthPx",
   "commentsPanelWidthPx",
   "projectSessionPanelWidthPx",
@@ -59,6 +63,7 @@ export type PanelSizePreferenceKey =
   (typeof WIDTH_KEYS)[number] | "inlinePanelChatReserveWidthPx" | "chatPreferredWidthPx";
 /** A panel remembered as its share of the container it's in. */
 export type PanelSharePreferenceKey = (typeof SHARE_KEYS)[number];
+type WideLayoutSetting = "collapseSidebarForWideContent" | "rememberWidePanelDrag";
 
 const STORAGE_KEY = "omnigent:panel-size-preferences";
 const CHANGED_EVENT = "omnigent:panel-size-preferences-changed";
@@ -163,6 +168,8 @@ export function readPanelSizePreferences(): PanelSizePreferences {
     if (isValidChatPreferred(record.chatPreferredWidthPx)) {
       prefs.chatPreferredWidthPx = record.chatPreferredWidthPx;
     }
+    if (record.collapseSidebarForWideContent === true) prefs.collapseSidebarForWideContent = true;
+    if (record.rememberWidePanelDrag === true) prefs.rememberWidePanelDrag = true;
     const kindWidths = parseKindWidths(record.inlinePanelKindWidthsPx);
     if (kindWidths) prefs.inlinePanelKindWidthsPx = kindWidths;
     return prefs;
@@ -189,6 +196,12 @@ function writePanelSizePreferences(prefs: PanelSizePreferences): void {
     // Storage quota/access errors should not break resize interactions.
   }
   window.dispatchEvent(new Event(CHANGED_EVENT));
+}
+
+export function writeWideLayoutSetting(key: WideLayoutSetting, enabled: boolean): void {
+  const prefs = readPanelSizePreferences();
+  prefs[key] = enabled || undefined;
+  writePanelSizePreferences(prefs);
 }
 
 export function readInlinePanelChatReserveWidth(): number {
@@ -255,6 +268,7 @@ export function resetInlinePanelWidths(): void {
     inlinePanelWidthPx: _normal,
     inlinePanelWideWidthPx: _wide,
     inlinePanelBrowserWidthPx: _browser,
+    widePanelDragWidthPx: _wideDrag,
     ...rest
   } = readPanelSizePreferences();
   writePanelSizePreferences(rest);

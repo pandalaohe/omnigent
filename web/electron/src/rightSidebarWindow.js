@@ -91,6 +91,11 @@ function createRightSidebarWindow({
     pendingFits.delete(win);
   }
 
+  /** A hidden dock can cancel deferred growth while retaining a queued release. */
+  function cancelPendingFit(win, growthOnly = false) {
+    if (!growthOnly || pendingFits.get(win)?.kind === "fit") pendingFits.delete(win);
+  }
+
   function clearAllFitStates() {
     fitStates = new WeakMap();
     pendingFits = new WeakMap();
@@ -117,7 +122,7 @@ function createRightSidebarWindow({
   }
 
   /** Legacy: the right sidebar opened, `sidebarWidth` CSS px wide. Returns whether the window grew. */
-  function opened(win, sidebarWidth) {
+  function opened(win, sidebarWidth, animateBounds = animate) {
     if (
       typeof sidebarWidth !== "number" ||
       !Number.isFinite(sidebarWidth) ||
@@ -134,24 +139,30 @@ function createRightSidebarWindow({
     const plan = widenedBounds(bounds, workAreaFor(bounds), extra);
     if (!plan) return false;
     growths.set(win, plan.growth);
-    win.setBounds(plan.bounds, animate);
+    win.setBounds(plan.bounds, animate && animateBounds);
     return true;
   }
 
   /** Legacy: the right sidebar closed. A maximized or full-screen window shrinks once restored. */
-  function closed(win) {
+  function closed(win, animateBounds = animate) {
     clearFit(win);
     const growth = growths.get(win);
     if (!growth) return false;
     const [minWidth = 0] = win.getMinimumSize();
     if (!canResize(win)) {
       const normal = win.getNormalBounds();
-      pendingCloses.set(win, narrowedBounds(normal, workAreaFor(normal), growth, minWidth));
+      pendingCloses.set(win, {
+        bounds: narrowedBounds(normal, workAreaFor(normal), growth, minWidth),
+        animate: animate && animateBounds,
+      });
       return false;
     }
     clearLegacy(win);
     const bounds = win.getBounds();
-    win.setBounds(narrowedBounds(bounds, workAreaFor(bounds), growth, minWidth), animate);
+    win.setBounds(
+      narrowedBounds(bounds, workAreaFor(bounds), growth, minWidth),
+      animate && animateBounds,
+    );
     return true;
   }
 
@@ -159,16 +170,16 @@ function createRightSidebarWindow({
    * Fit protocol: ensure the window can hold `needCssPx` of content width inside the
    * current display's work area, growing from `baseWidth` or shrinking back toward it.
    */
-  function applyFitBounds(win, nextBounds, chromeWidth, zoom) {
+  function applyFitBounds(win, nextBounds, chromeWidth, zoom, animateBounds) {
     if (typeof onFitTarget === "function") {
       const safeZoom = zoom > 0 ? zoom : 1;
       const targetInnerCssPx = Math.round(Math.max(0, nextBounds.width - chromeWidth) / safeZoom);
       onFitTarget(win, targetInnerCssPx);
     }
-    win.setBounds(nextBounds, animate);
+    win.setBounds(nextBounds, animate && animateBounds !== false);
   }
 
-  function fit(win, needCssPx) {
+  function fit(win, needCssPx, options = {}) {
     if (
       typeof needCssPx !== "number" ||
       !Number.isFinite(needCssPx) ||
@@ -187,7 +198,7 @@ function createRightSidebarWindow({
       return false;
     }
     if (!canResize(win)) {
-      pendingFits.set(win, { kind: "fit", need: needCssPx });
+      pendingFits.set(win, { kind: "fit", need: needCssPx, options });
       return false;
     }
     pendingFits.delete(win);
@@ -208,11 +219,12 @@ function createRightSidebarWindow({
       const plan = widenedBounds(bounds, workArea, targetWidth - bounds.width);
       if (!plan) return false;
       fitStates.set(win, { baseWidth: bounds.width, shiftX: plan.growth.shiftX });
-      applyFitBounds(win, plan.bounds, chromeWidth, zoom);
+      applyFitBounds(win, plan.bounds, chromeWidth, zoom, options.animate);
       return true;
     }
 
-    const desiredWidth = Math.max(minWidth, Math.max(state.baseWidth, targetWidth));
+    const desiredWidth =
+      options.growOnly === true ? targetWidth : Math.max(state.baseWidth, targetWidth);
     if (desiredWidth > bounds.width) {
       const plan = widenedBounds(bounds, workArea, desiredWidth - bounds.width);
       if (!plan) return false;
@@ -220,10 +232,11 @@ function createRightSidebarWindow({
         baseWidth: state.baseWidth,
         shiftX: state.shiftX + plan.growth.shiftX,
       });
-      applyFitBounds(win, plan.bounds, chromeWidth, zoom);
+      applyFitBounds(win, plan.bounds, chromeWidth, zoom, options.animate);
       return true;
     }
 
+    if (options.growOnly === true) return false;
     if (desiredWidth < bounds.width) {
       const right = workArea.x + workArea.width;
       if (desiredWidth <= state.baseWidth) {
@@ -232,7 +245,13 @@ function createRightSidebarWindow({
             ? bounds.x
             : Math.max(workArea.x, Math.min(bounds.x - state.shiftX, right - desiredWidth));
         clearFit(win);
-        applyFitBounds(win, { ...bounds, x: nextX, width: desiredWidth }, chromeWidth, zoom);
+        applyFitBounds(
+          win,
+          { ...bounds, x: nextX, width: desiredWidth },
+          chromeWidth,
+          zoom,
+          options.animate,
+        );
         return true;
       }
       let nextX = bounds.x;
@@ -243,7 +262,13 @@ function createRightSidebarWindow({
         nextShiftX = state.shiftX + (nextX - bounds.x);
       }
       fitStates.set(win, { baseWidth: state.baseWidth, shiftX: nextShiftX });
-      applyFitBounds(win, { ...bounds, x: nextX, width: desiredWidth }, chromeWidth, zoom);
+      applyFitBounds(
+        win,
+        { ...bounds, x: nextX, width: desiredWidth },
+        chromeWidth,
+        zoom,
+        options.animate,
+      );
       return true;
     }
 
@@ -252,7 +277,7 @@ function createRightSidebarWindow({
   }
 
   /** Fit protocol: return a grown window to its pre-growth `baseWidth` (or defer until restored). */
-  function release(win) {
+  function release(win, animateBounds = animate) {
     clearLegacy(win);
     if (win.isDestroyed()) {
       clearFit(win);
@@ -261,7 +286,7 @@ function createRightSidebarWindow({
     const state = fitStates.get(win);
     if (!canResize(win)) {
       if (state) {
-        pendingFits.set(win, { kind: "release" });
+        pendingFits.set(win, { kind: "release", animate: animateBounds });
       } else {
         clearFit(win);
       }
@@ -281,7 +306,7 @@ function createRightSidebarWindow({
         ? bounds.x
         : Math.max(workArea.x, Math.min(bounds.x - state.shiftX, right - width));
     clearFit(win);
-    win.setBounds({ ...bounds, x, width }, animate);
+    win.setBounds({ ...bounds, x, width }, animate && animateBounds);
     return true;
   }
 
@@ -291,14 +316,14 @@ function createRightSidebarWindow({
     if (legacyTarget) {
       if (!canResize(win)) return false;
       clearLegacy(win);
-      win.setBounds(legacyTarget, animate);
+      win.setBounds(legacyTarget.bounds, legacyTarget.animate);
       return true;
     }
     const pendingFit = pendingFits.get(win);
     if (!pendingFit || !canResize(win)) return false;
     pendingFits.delete(win);
-    if (pendingFit.kind === "release") return release(win);
-    return fit(win, pendingFit.need);
+    if (pendingFit.kind === "release") return release(win, pendingFit.animate);
+    return fit(win, pendingFit.need, pendingFit.options);
   }
 
   /** Bounds to persist on move/resize/quit: unwinds temporary fit growth to the user's base size. */
@@ -341,6 +366,7 @@ function createRightSidebarWindow({
     opened,
     closed,
     fit,
+    cancelPendingFit,
     release,
     restored,
     savedBoundsFor,
