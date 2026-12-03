@@ -706,6 +706,7 @@ export function RailTerminalView({
           terminalId={terminal.hostTerminalId ?? terminal.id}
           readOnly={readOnly}
           showKeyRows={false}
+          scrollPastEnd
           focusOnConnect={autoFocus}
           onPasteReady={onPasteReady}
           onPasteOutcome={onPasteOutcome}

@@ -59,6 +59,7 @@ import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
+import { attachTerminalScrollPastEnd } from "./terminalScrollPastEnd";
 import { attachImeHeuristic, type Detached } from "./imeAnchor";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
 import {
@@ -845,6 +846,7 @@ export class TerminalSession {
    * :param onClipboardRequest: Authorizes browser selections and validated tmux copies.
    * :param focusOnConnect: Whether to grab keyboard focus on WS-open.
    * :param onFileLink: Handles OSC 8 local-file links inside the app.
+   * :param scrollPastEnd: Allow the Shell wheel to raise the live prompt.
    */
   constructor(
     container: HTMLElement,
@@ -860,6 +862,7 @@ export class TerminalSession {
     onFileLink?: TerminalFileLinkListener,
     onClipboardAction?: TerminalClipboardAction,
     assumeLivenessSupport = false,
+    scrollPastEnd = false,
   ) {
     this.container = container;
     this.onState = onState;
@@ -919,6 +922,7 @@ export class TerminalSession {
     // closed" overlay on top of the freshly-connecting terminal.
     this.listenerCtl = new AbortController();
     const { signal } = this.listenerCtl;
+    if (scrollPastEnd) attachTerminalScrollPastEnd(container, this.term, signal);
 
     // Capture browser copy gestures before xterm's own listener can write.
     // Selections and program requests share consent; Ctrl+C stays SIGINT.

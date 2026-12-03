@@ -18,6 +18,7 @@ export interface TerminalPaneSurfaceProps {
   conversationId: string;
   terminal: Pick<TerminalInfo, "id" | "directAttachUrl">;
   readOnly: boolean;
+  scrollPastEnd?: boolean;
   /** Shown and the split's focused pane: becoming it gives the terminal the keyboard. */
   active: boolean;
   /** Asked as the terminal connects: whether it takes the keyboard then. */
@@ -36,6 +37,7 @@ export function TerminalPaneSurface({
   conversationId,
   terminal,
   readOnly,
+  scrollPastEnd,
   active,
   focusOnConnect,
   focusRequest,
@@ -97,6 +99,7 @@ export function TerminalPaneSurface({
           sessionId={conversationId}
           terminalId={terminal.id}
           readOnly={readOnly}
+          scrollPastEnd={scrollPastEnd}
           active={active}
           // Connect focus is decided here, when it connects, by the split's own rules.
           focusOnConnect={false}
