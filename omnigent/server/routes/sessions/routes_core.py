@@ -9985,8 +9985,6 @@ def register_core_routes(
         from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
 
         if source.inference_snapshot is not None:
-            from omnigent.server.auth import RESERVED_USER_LOCAL
-
             assert source.inference_snapshot is not None
             if source.inference_snapshot["owner_id"] != (user_id or RESERVED_USER_LOCAL):
                 raise OmnigentError(
@@ -10449,8 +10447,6 @@ def register_core_routes(
         fork_controls_doc: dict[str, Any] | None = None
         prefs_for_fork = getattr(request.app.state, "user_preferences_store", None)
         if prefs_for_fork is not None:
-            from omnigent.server.auth import RESERVED_USER_LOCAL
-
             fork_controls_doc, _ = await asyncio.to_thread(
                 prefs_for_fork.read_agent_controls,
                 user_id or RESERVED_USER_LOCAL,

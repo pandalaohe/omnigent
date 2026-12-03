@@ -441,6 +441,8 @@ async def resolve_session_model(
     session_host = conversation.host_id or await asyncio.to_thread(
         effective_host_id, conversations, conversation
     )
+    if not session_host and not has_members:
+        return conversation
     owner = await asyncio.to_thread(collab_owner_for, conversation, conversations, permissions)
     context = await resolution_context(
         host=session_host,
@@ -461,7 +463,7 @@ async def resolve_session_model(
     )
     session_resolved_model: str | None = None
     resolved_override = conversation.model_override
-    if saved and (session_host or conversation.model_override):
+    if saved and session_host:
         result = context.resolve(harness, saved, "session")
         session_resolved_model = result.model
         # Resume never rewrites to a target it cannot prove: a mapped pick whose
@@ -475,8 +477,6 @@ async def resolve_session_model(
             session_resolved_model = saved
 
     contexts: dict[str, ResolutionContext] = {session_host: context} if session_host else {}
-    if not session_host and context.notes:
-        contexts[""] = context
     labels = {}
     for key, raw in conversation.labels.items():
         if not key.startswith(MEMBER_LABEL_PREFIX):

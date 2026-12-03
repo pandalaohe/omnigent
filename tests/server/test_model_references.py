@@ -1899,8 +1899,8 @@ async def test_inherited_snapshot_is_the_destination_admission_judges(
     assert seen == [snapshot], "admission must judge against the INHERITED snapshot"
     assert request.managed_models == {"ag_one": frozenset({"new/x"})}
 
-    # A snapshot whose harness matches no agent contributes no managed catalog,
-    # so the request keeps the host-side candidates instead of an empty set.
+    # The inherited configuration can bind the child even when the parent
+    # used a different harness. Probe the child's binding in that case.
     seen.clear()
     other = await runtime.context_request(
         app,
@@ -1912,7 +1912,8 @@ async def test_inherited_snapshot_is_the_destination_admission_judges(
         managed=True,
         inherited_snapshot={**snapshot, "harness": "acp:other"},
     )
-    assert other.managed_models is None
+    assert seen == [snapshot]
+    assert other.managed_models == {"ag_one": frozenset({"new/x"})}
 
 
 async def test_resolve_reports_the_sandbox_default_a_managed_create_would_launch(
