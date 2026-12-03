@@ -229,6 +229,8 @@ type TerminalViewProps = (
    * unfocused split panes and the desktop workspace rail. Default true.
    */
   showKeyRows?: boolean;
+  /** Let the wheel raise the live prompt in a workspace Shell. */
+  scrollPastEnd?: boolean;
   keySurface?: KeySurface;
   /** Exposes the shared paste pipeline to an adjacent desktop toolbar button. */
   onPasteReady?: (controller: { paste: () => Promise<void> } | null) => void;
@@ -252,6 +254,7 @@ export function TerminalView({
   focusOnConnect = active,
   reservesBottomSafeArea = true,
   showKeyRows = true,
+  scrollPastEnd = false,
   keySurface,
   onPasteReady,
   onPasteOutcome,
@@ -923,6 +926,7 @@ export function TerminalView({
             if (!superseded()) onClipboardActionRef.current(...args);
           },
           isRelay,
+          scrollPastEnd,
         );
         sessionRef.current = terminalSession;
         reconnectSessionRef.current = () => {
@@ -973,6 +977,7 @@ export function TerminalView({
       notifyFileLink,
       disposeActiveSession,
       waitingForCreate,
+      scrollPastEnd,
     ],
   );
 
@@ -1275,7 +1280,11 @@ export function TerminalView({
         className="relative min-h-0 flex-1 overflow-hidden p-3"
         style={{ backgroundColor: terminalBackground }}
       >
-        <div key={connectAttempt} ref={attachSession} className="h-full w-full overflow-hidden" />
+        <div
+          key={connectAttempt}
+          ref={attachSession}
+          className={`h-full w-full ${scrollPastEnd ? "overflow-clip" : "overflow-hidden"}`}
+        />
         {canTouchSelect && selectionHandles && (
           <TerminalSelectionHandles
             positions={selectionHandles}

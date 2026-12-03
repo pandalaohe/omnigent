@@ -762,6 +762,7 @@ describe("TerminalSession", () => {
     focusOnConnect = true,
     adaptCodexPalette = false,
     onClipboardAction?: TerminalClipboardAction,
+    scrollPastEnd = false,
   ) {
     const states: ConnectionState[] = [];
     const container = document.createElement("div");
@@ -781,9 +782,134 @@ describe("TerminalSession", () => {
       adaptCodexPalette,
       undefined,
       onClipboardAction,
+      false,
+      scrollPastEnd,
     );
     return { session, states, container, socket: FakeWebSocket.instances.at(-1)! };
   }
+
+  function makeWheelSession(scrollPastEnd: boolean) {
+    const fixture = makeSession(
+      undefined,
+      undefined,
+      true,
+      undefined,
+      false,
+      false,
+      undefined,
+      scrollPastEnd,
+    );
+    const { session, container } = fixture;
+    const term = (session as unknown as { term: Terminal }).term;
+    term.resize(40, 8);
+    const screen = container.querySelector<HTMLElement>(".xterm-screen")!;
+    const measure = vi.spyOn(screen, "getBoundingClientRect");
+    const setScreenHeight = (height: number) => {
+      measure.mockReturnValue({ height, width: 400, left: 0, top: 0 } as DOMRect);
+    };
+    setScreenHeight(160);
+    const wheel = (target: Element, deltaY: number) =>
+      target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY }));
+    const write = (data: string) =>
+      new Promise<void>((resolve) => {
+        term.write(data, resolve);
+      });
+    return { ...fixture, term, screen, setScreenHeight, wheel, write };
+  }
+
+  it("raises the Shell cursor after live scrollback and reverses over the blank area without PTY traffic", async () => {
+    const { session, socket, term, screen, wheel, write } = makeWheelSession(true);
+    try {
+      socket.open();
+      await write("line\r\n".repeat(12));
+      expect(term.buffer.active.baseY).toBeGreaterThan(0);
+      // jsdom cannot lay out xterm's scrollbar. Report a viewport in history.
+      const viewportY = vi.spyOn(term.buffer.active, "viewportY", "get").mockReturnValue(0);
+      wheel(screen, 40);
+      expect(screen.style.translate).toBe("");
+      viewportY.mockRestore();
+      const sent = [...socket.sent];
+
+      expect(wheel(screen, 40)).toBe(false);
+      expect(screen.style.translate).toBe("0 -40px");
+      wheel(term.element!, 999);
+      expect(screen.style.translate).toBe("0 -120px");
+      expect(term.element?.style.translate).toBe("");
+      expect(term.buffer.active.viewportY).toBe(term.buffer.active.baseY);
+      expect([term.cols, term.rows]).toEqual([40, 8]);
+      expect(socket.sent).toEqual(sent);
+
+      wheel(term.element!, -20);
+      expect(screen.style.translate).toBe("0 -100px");
+      wheel(term.element!, -999);
+      expect(screen.style.translate).toBe("");
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("keeps typing at the lifted prompt and adjusts when incoming output moves the cursor up", async () => {
+    const { session, socket, term, screen, setScreenHeight, wheel, write } = makeWheelSession(true);
+    try {
+      socket.open();
+      await write("\x1b[8;1H$ ");
+      wheel(screen, 999);
+      term.element!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(term.textarea);
+      term.input("a", true);
+      expect(socket.sent.at(-1)).toEqual(new TextEncoder().encode("a"));
+      expect(screen.style.translate).toBe("0 -120px");
+
+      // Renderer cell height can change even while the terminal's grid size stays fixed.
+      setScreenHeight(128);
+      FakeResizeObserver.instances.find((observer) => observer.observed.includes(screen))!.cb();
+      expect(screen.style.translate).toBe("0 -96px");
+      expect([term.cols, term.rows]).toEqual([40, 8]);
+
+      const parsed = new Promise<void>((resolve) => {
+        const subscription = term.onWriteParsed(() => {
+          subscription.dispose();
+          resolve();
+        });
+      });
+      const bytes = new TextEncoder().encode("\x1b[3;1Hnew prompt ");
+      const data = new ArrayBuffer(bytes.length);
+      new Uint8Array(data).set(bytes);
+      socket.emit("message", { data });
+      await parsed;
+      expect(term.buffer.active.getLine(2)?.translateToString(true)).toBe("new prompt ");
+      expect(screen.style.translate).toBe("0 -16px");
+
+      await write("\x1b[?1049h");
+      wheel(screen, 40);
+      expect(screen.style.translate).toBe("");
+      await write("\x1b[?1049l\x1b[8;1H");
+      wheel(screen, 999);
+      expect(screen.style.translate).toBe("0 -96px");
+      await write("\x1b[?1000h\x1b[?1006h");
+      expect(screen.style.translate).toBe("");
+      expect(term.modes.mouseTrackingMode).toBe("vt200");
+      // xterm's mouse coordinates need real character layout. Check that the
+      // capture handler yields the event to xterm when tracking takes over.
+      const receiveWheel = vi.fn();
+      term.element!.addEventListener("wheel", receiveWheel);
+      wheel(screen, 16);
+      expect(receiveWheel).toHaveBeenCalledOnce();
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("keeps scroll past end opt-in for Shell surfaces", async () => {
+    const { session, screen, wheel, write } = makeWheelSession(false);
+    try {
+      await write("\x1b[8;1H");
+      wheel(screen, 40);
+      expect(screen.style.translate).toBe("");
+    } finally {
+      session.dispose();
+    }
+  });
 
   it("resumes at the last parsed byte and keeps the ConPTY screen and split escape", async () => {
     const { session, states, socket } = makeSession();

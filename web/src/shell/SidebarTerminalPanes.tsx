@@ -364,6 +364,7 @@ export function SidebarTerminalPanes({
               conversationId={conversationId}
               terminal={terminal}
               readOnly={readOnly}
+              scrollPastEnd
               active={takesFocus}
               focusOnConnect={() =>
                 takesFocus &&
