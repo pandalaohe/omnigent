@@ -1136,6 +1136,7 @@ def tile_line(
     window = next((w for w in reading.windows if reserve and w.id == reserve.window), None)
     if window is not None and window._read_at is not None:
         result = replace(result, read_at=window._read_at)
+    window_is_stale = window is not None and window._is_fresh is False
     usable = usable_window(window)
     retained = reading._retained_windows.get(reserve.window) if reserve is not None else None
     window_reset = window is not None and (
@@ -1155,7 +1156,8 @@ def tile_line(
     )
 
     effective_line: TileLine | None = None
-    if usable and not is_stale and window is not None and window._is_fresh is not False:
+    if usable and not is_stale and not window_is_stale:
+        assert window is not None
         effective_line = evaluate_reserve(window, result, released_flag=released)
     elif usable:
         assert window is not None
@@ -1201,6 +1203,8 @@ def tile_line(
                 (w._read_at for w in full if w._read_at is not None), default=base.read_at
             ),
         )
+    if window_is_stale:
+        return effective_line if effective_line is not None else result
     if not usable:
         if effective_line is not None:
             return effective_line

@@ -12,7 +12,7 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.server.agent_quota import AgentQuotaService, QuotaContext, UsageAccountLimitError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.agent_quota import create_agent_quota_router
-from omnigent.server.session_choice import state_for
+from omnigent.server.session_choice import Reserve, TileLimits, state_for, tile_line
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -1285,11 +1285,12 @@ def test_quota_retirement_replay_preserves_each_windows_expiry(db_uri):
     assert current.read_at == NOW - 90
     assert {window.id: window.state for window in current.windows} == {"7d": "stale", "5h": "ok"}
     assert service.quotas(context, now=NOW + 6)[1]["antigravity"].state == "unknown"
+    limit = TileLimits(reserve=Reserve(mode="total", window="7d", pct=5.0))
+    line = tile_line(limit, current, None, NOW + 6)
+    assert (line.state, line.read_at) == ("unknown", NOW - 90)
 
 
 def test_quota_retirement_does_not_expire_an_unrelated_exhausted_window(db_uri):
-    from omnigent.server.session_choice import TileLimits, tile_line
-
     service = service_with_store(db_uri)
     week = _retirement_window("7d", 100, minutes=10080)
     session = _retirement_window("5h", 100)
