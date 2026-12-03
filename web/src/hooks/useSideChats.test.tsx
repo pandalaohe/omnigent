@@ -124,6 +124,27 @@ describe("side-chat soft tabs", () => {
     expect(other.result.current.tabs).toEqual([]);
   });
 
+  it("persists a delayed close to its own session without replacing the mounted tabs", () => {
+    writeSessionWorkspaceState("session-a", {
+      openSideChats: ["conv_a"],
+      selectedSideChatId: "conv_a",
+    });
+    writeSessionWorkspaceState("session-b", {
+      openSideChats: ["conv_b"],
+      selectedSideChatId: "conv_b",
+    });
+    const { result, rerender } = renderHook(({ id }) => useSideChats(id), {
+      initialProps: { id: "session-a" },
+    });
+    const finishClose = result.current.close;
+    rerender({ id: "session-b" });
+    act(() => finishClose("conv_a"));
+
+    expect(readSessionWorkspaceState("session-a").openSideChats).toEqual([]);
+    expect(result.current.tabs).toEqual(["conv_b"]);
+    expect(result.current.selected).toBe("conv_b");
+  });
+
   it("closes the target tab and selects a neighbor, then clears", () => {
     const { result } = renderHook(() => useSideChats("session-a"));
     act(() => result.current.open("conv_1"));

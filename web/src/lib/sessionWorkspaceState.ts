@@ -37,6 +37,8 @@ export interface SessionWorkspaceState {
   widthPx?: number;
   /** Selected Workspace page, or null when no pinned or opened page is available. */
   rightRailTab?: RightRailTab | null;
+  /** Fixed page restored after closing tabs. It stays fixed even if unpinned. */
+  restoredFixedPage?: RightRailTab;
   /** Unpinned built-in pages explicitly opened from the Workspace menu. */
   openPanels?: DefaultWorkspaceTab[];
   /** Ordered list of open file tabs. */
@@ -226,6 +228,9 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (record.rightRailTab === null || isRailTab(record.rightRailTab)) {
     state.rightRailTab = record.rightRailTab;
   }
+  if (isRailTab(record.restoredFixedPage) && !SOFT_RAIL_TABS.includes(record.restoredFixedPage)) {
+    state.restoredFixedPage = record.restoredFixedPage;
+  }
   if (Array.isArray(record.openPanels)) {
     state.openPanels = [
       ...new Set(
@@ -380,6 +385,7 @@ export function resetSessionWorkspaceTabSelections(): void {
   const store = readStore();
   for (const { state } of store) {
     delete state.rightRailTab;
+    delete state.restoredFixedPage;
     delete state.selectedFilePath;
     delete state.selectedTerminalKey;
     delete state.selectedBrowserId;
@@ -394,6 +400,7 @@ export function unpinSessionWorkspaceTabs(tabs: readonly DefaultWorkspaceTab[]):
   const store = readStore();
   for (const { state } of store) {
     if (tabs.some((tab) => tab === state.rightRailTab)) delete state.rightRailTab;
+    if (tabs.some((tab) => tab === state.restoredFixedPage)) delete state.restoredFixedPage;
     if (state.openPanels) state.openPanels = state.openPanels.filter((tab) => !tabs.includes(tab));
   }
   writeStore(store);

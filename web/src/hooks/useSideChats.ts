@@ -47,6 +47,8 @@ export function useSideChats(conversationId: string) {
   // WorkspacePanel isn't keyed by conversationId, so reload tabs during render
   // on a switch; the previous session's tabs never reach the new first frame.
   const [stateConversationId, setStateConversationId] = useState(conversationId);
+  const mountedConversationId = useRef(conversationId);
+  mountedConversationId.current = conversationId;
   if (stateConversationId !== conversationId) {
     setStateConversationId(conversationId);
     setState(readSideChatTabsState(conversationId));
@@ -70,6 +72,9 @@ export function useSideChats(conversationId: string) {
         openSubagentTabs: next.subagentTabs.length > 0 ? next.subagentTabs : undefined,
         selectedSideChatId: next.selected,
       });
+      // A stop request can finish after navigation. Save to its owner, but
+      // leave the current session's state and storage retries alone.
+      if (mountedConversationId.current !== conversationId) return;
       // Past the cap, keep only the result so a long storage outage can't grow the replay.
       const kept = changes.length > MAX_UNSAVED_CHANGES ? [() => next] : changes;
       unsaved.current = saved ? null : { conversationId, changes: kept };

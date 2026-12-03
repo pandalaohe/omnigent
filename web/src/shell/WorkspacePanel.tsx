@@ -51,6 +51,7 @@ import {
 import {
   type DefaultWorkspaceTab,
   defaultWorkspaceTabs,
+  isDefaultWorkspaceTab,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
@@ -761,9 +762,13 @@ interface WorkspacePanelProps {
   /**
    * Switch rail tabs. AppShell owns the side effects (clearing any open
    * file + its comments + URL) so they can't drift from the tab state.
-   * ``explicit: false`` marks an automatic redirect (not a user pick).
+   * ``explicit: false`` marks an automatic redirect, and ``fixed`` restores
+   * a page without creating an unpinned strip tab for it.
    */
-  onRightRailTabChange: (next: RightRailTab | null, opts?: { explicit?: boolean }) => void;
+  onRightRailTabChange: (
+    next: RightRailTab | null,
+    opts?: { explicit?: boolean; fixed?: boolean },
+  ) => void;
   /** Unpinned built-in pages opened as closable tabs for this session. */
   openPanels: DefaultWorkspaceTab[];
   onClosePanel: (tab: DefaultWorkspaceTab) => void;
@@ -783,8 +788,6 @@ interface WorkspacePanelProps {
   onTabShortcut?: (tab: RightRailTab) => void;
   /** Reveal the workspace when a global shortcut opens a tab. */
   onReveal?: () => void;
-  /** Hide the rail; desktop Close uses it when no tab on screen can close. */
-  onHide?: () => void;
   /** Count of changed files, shown as the Changes tab badge. */
   changedCount: number;
   /** How many child agents are actively working (Agents tab badge). */
@@ -912,18 +915,17 @@ function rememberClosedTab(
 }
 
 /**
- * Where a just-opened browser tab returns when it closes before the user
- * switches away, as in a browser: the rail tab that was on screen, whether the
- * rail was open, and where keyboard focus was.
+ * The tab and focus that preceded a new browser, for restoring focus if the
+ * same tab is selected when the browser closes.
  */
 interface ReturnPoint {
   tabId: string;
   railTab: string | null;
-  railOpen: boolean;
   /** An element outside the rail (such as the chat box), that tab's page or address bar, or the rail. */
   focus: { element: HTMLElement } | { browser: "address" | "page" } | { rail: true } | null;
   /** Set once the new tab is on screen; switching away after that forgets the point. */
   shown: boolean;
+  closing: boolean;
 }
 
 function DeferredWorkspaceContent({
@@ -1010,7 +1012,6 @@ function WorkspacePanelImpl({
   onBrowserTabOpened,
   onTabShortcut,
   onReveal,
-  onHide,
   changedCount,
   subagentsWorking,
   agentCount,
@@ -1084,11 +1085,9 @@ function WorkspacePanelImpl({
   const { browserSelected, sideChatSelected } = activeView;
   const terminalShown = activeView.terminalKey !== null;
   const returnPointRef = useRef<ReturnPoint | null>(null);
-  // Tabs the user is closing, by strip key, mapped to whether the rail hides if their
-  // departure leaves no open tabs. Entries go once their tab leaves or its close fails.
-  const closeIntentsRef = useRef(new Map<string, boolean>());
-  // The latest returnFrom, so a close that finishes later uses the tabs open by then.
-  const returnFromRef = useRef<(point: ReturnPoint) => void>(() => {});
+  // Shells the user confirmed closing, by strip key, so a slow kill isn't requested again.
+  // Entries go once their tab leaves or the kill fails.
+  const closeIntentsRef = useRef(new Set<string>());
   // Bumped when the session changes or this rail unmounts, so late work can tell it left.
   const sessionVisitRef = useRef(0);
   // A return point belongs to its session: leaving the session, or this rail unmounting,
@@ -1106,17 +1105,13 @@ function WorkspacePanelImpl({
     target: "address" | "page";
   } | null>(null);
   const clearBrowserFocus = useCallback(() => setBrowserFocus(null), []);
-  const closeBrowserTab = async (tabId: string, hideWhenLast = true) => {
+  const closeBrowserTab = async (tabId: string) => {
     const viewId = browserViewId(conversationId, tabId);
-    const intentKey = `browser:${tabId}`;
-    if (closingBrowserViews.has(viewId)) {
-      if (!hideWhenLast) closeIntentsRef.current.set(intentKey, false);
-      return;
-    }
-    closeIntentsRef.current.set(intentKey, hideWhenLast);
+    if (closingBrowserViews.has(viewId)) return;
     closingBrowserViews.add(viewId);
     const order = nextCloseOrder();
     const returnPoint = returnPointRef.current?.tabId === tabId ? returnPointRef.current : null;
+    if (returnPoint) returnPoint.closing = true;
     try {
       // Just after returning to a session the strip may not have the page yet; the view does.
       let url: string | undefined;
@@ -1125,19 +1120,14 @@ function WorkspacePanelImpl({
           url = await browsers.pageUrl(tabId);
         },
       });
+      if (result !== "closed" && returnPoint) returnPoint.closing = false;
       if (result === "failed") {
-        closeIntentsRef.current.delete(intentKey);
         toast.error("Couldn't close browser tab. Try again.");
         return;
       }
       // "kept": an agent navigation reused the tab, so nothing closed.
-      if (result === "kept") {
-        closeIntentsRef.current.delete(intentKey);
-        return;
-      }
+      if (result === "kept") return;
       rememberClosedTab(conversationId, { kind: "browser", url }, order);
-      // Switching tabs while the close was pending forgot the point; don't undo that switch.
-      if (returnPoint && returnPointRef.current === returnPoint) returnFromRef.current(returnPoint);
     } finally {
       closingBrowserViews.delete(viewId);
     }
@@ -1413,10 +1403,10 @@ function WorkspacePanelImpl({
       const tabId = browsers.add();
       returnPointRef.current = {
         tabId,
-        railTab: panelOptions.find((option) => option.active)?.key ?? null,
-        railOpen: open,
+        railTab: open ? (panelOptions.find((option) => option.active)?.key ?? null) : null,
         focus,
         shown: false,
+        closing: false,
       };
       setBrowserFocus({ viewId: browserViewId(conversationId, tabId), target: "address" });
       onRightRailTabChange("browser");
@@ -1621,11 +1611,7 @@ function WorkspacePanelImpl({
     );
   };
   const selectedSideChatPane = renderSelectedSideChatPane();
-  const closeSideChat = (childId: string, hideWhenLast = true) =>
-    stopSideChat(childId, () => {
-      closeIntentsRef.current.set(`sidechat:${childId}`, hideWhenLast);
-      sideChats.close(childId);
-    });
+  const closeSideChat = (childId: string) => stopSideChat(childId, () => sideChats.close(childId));
 
   // Closing the file on screen asks its viewer first, which confirms before
   // dropping edits it hasn't saved. Other file tabs have no mounted editor.
@@ -1655,8 +1641,7 @@ function WorkspacePanelImpl({
   const handleCloseTab = useCallback(() => {
     if (selectedFilePath !== null) closeFile(selectedFilePath);
   }, [closeFile, selectedFilePath]);
-  const closePanel = (tab: DefaultWorkspaceTab, hideWhenLast = true) => {
-    closeIntentsRef.current.set(tab, hideWhenLast);
+  const closePanel = (tab: DefaultWorkspaceTab) => {
     rememberClosedTab(conversationId, { kind: "panel", tab });
     onClosePanel(tab);
   };
@@ -1687,13 +1672,13 @@ function WorkspacePanelImpl({
   const unpinnedTabs = availablePanels.filter((tab) => !pinnedTabs.includes(tab));
   const visibleOpenPanels = openPanels.filter((tab) => unpinnedTabs.includes(tab));
   // Shells close only once the user confirms and their kill succeeds.
-  const shellCloseCallbacks = (keys: string[], hideWhenLast: boolean): ShellCloseCallbacks => ({
+  const shellCloseCallbacks = (keys: string[]): ShellCloseCallbacks => ({
     onConfirmed: () => {
-      for (const key of keys) closeIntentsRef.current.set(key, hideWhenLast);
+      for (const key of keys) closeIntentsRef.current.add(key);
     },
     onFailed: (key) => closeIntentsRef.current.delete(key),
   });
-  const closeTerminal = (key: string) => onCloseTerminal(key, shellCloseCallbacks([key], true));
+  const closeTerminal = (key: string) => onCloseTerminal(key, shellCloseCallbacks([key]));
   const activePanelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     revealWorkspaceTab(activePanelRef.current);
@@ -1706,40 +1691,20 @@ function WorkspacePanelImpl({
     ...sideChats.tabs.map((childId) => `sidechat:${childId}`),
   ];
   const openTabsSignature = JSON.stringify(openTabKeys);
-  // Closing the last open tab hides the rail rather than falling back to a fixed page, but
-  // only when every tab that just left was closed by the user with hiding allowed. Tabs
-  // leaving any other way (a session switch, an agent closing its shell) keep the rail.
+  // Forget confirmed shell closes once their tab leaves or the session changes.
   const previousTabsRef = useRef({ conversationId, signature: openTabsSignature });
-  // Shells whose close hid the rail. A shell closed while still launching leaves the strip
-  // before its kill is sent; if that kill fails the shell is listed again, still running,
-  // and the rail comes back to show it. Any other tab opening ends the wait.
-  const hiddenForShellsRef = useRef<string[]>([]);
   useEffect(() => {
     const previous = previousTabsRef.current;
     previousTabsRef.current = { conversationId, signature: openTabsSignature };
-    const intents = closeIntentsRef.current;
     if (previous.conversationId !== conversationId) {
-      intents.clear();
-      hiddenForShellsRef.current = [];
+      closeIntentsRef.current.clear();
       return;
     }
     const current: string[] = JSON.parse(openTabsSignature);
-    const before: string[] = JSON.parse(previous.signature);
-    const added = current.filter((key) => !before.includes(key));
-    if (added.length > 0) {
-      const shellReturned = added.some((key) => hiddenForShellsRef.current.includes(key));
-      hiddenForShellsRef.current = [];
-      if (shellReturned) onReveal?.();
+    for (const key of JSON.parse(previous.signature) as string[]) {
+      if (!current.includes(key)) closeIntentsRef.current.delete(key);
     }
-    const removed = before.filter((key) => !current.includes(key));
-    if (removed.length === 0) return;
-    const hide = current.length === 0 && removed.every((key) => intents.get(key) === true);
-    for (const key of removed) intents.delete(key);
-    if (hide && onHide) {
-      hiddenForShellsRef.current = removed.filter((key) => key.startsWith("terminal:"));
-      onHide();
-    }
-  }, [conversationId, openTabsSignature, onHide, onReveal]);
+  }, [conversationId, openTabsSignature]);
   const showOpenTabs =
     !pending &&
     (visibleOpenPanels.length > 0 ||
@@ -1810,8 +1775,54 @@ function WorkspacePanelImpl({
     event.stopPropagation();
     selectPermanentTab(tab);
   };
-  const browserFallbackTab = visibleOpenPanels.at(-1) ?? visiblePermanentTabs[0] ?? null;
+  const fixedPage =
+    selectedFilePath === null &&
+    selectedTerminalKey === null &&
+    rightRailTab !== null &&
+    (rightRailTab === "archive" ||
+      visiblePermanentTabs.some((tab) => tab === rightRailTab) ||
+      ((rightRailTab === "files" || rightRailTab === "subagents") &&
+        !visibleOpenPanels.includes(rightRailTab)))
+      ? rightRailTab
+      : null;
+  const fixedPageBeforeTabsRef = useRef<RightRailTab | null>(null);
+  const hasNonFileTabs = openTabKeys.some((key) => !key.startsWith("file:"));
+  const openTabCount = openTabKeys.length;
+  const previousPageTabsRef = useRef({ conversationId, hasNonFileTabs });
   useEffect(() => {
+    const previous = previousPageTabsRef.current;
+    previousPageTabsRef.current = { conversationId, hasNonFileTabs };
+    if (!open || previous.conversationId !== conversationId) fixedPageBeforeTabsRef.current = null;
+
+    const point = returnPointRef.current;
+    const closedPoint = point?.shown && !browsers.tabs.includes(point.tabId) ? point : null;
+    if (closedPoint) returnPointRef.current = null;
+    const restoreBrowserFocus = (key: string) => {
+      if (!open || !closedPoint?.closing || closedPoint.railTab !== key) return;
+      const focus = closedPoint.focus;
+      if (focus && "element" in focus && focus.element.isConnected) {
+        focus.element.focus();
+      } else if (focus && "browser" in focus && key.startsWith("browser:")) {
+        setBrowserFocus({
+          viewId: browserViewId(conversationId, key.slice("browser:".length)),
+          target: focus.browser,
+        });
+      }
+    };
+    // A soft tab can replace the scope selection (browser, side chat or
+    // an unpinned page). Remember the fixed page while that selection is away.
+    // AppShell already restores file-only closes, including their mobile drawer.
+    const before = fixedPageBeforeTabsRef.current;
+    const lastTabLeft =
+      previous.conversationId === conversationId && openTabCount === 0 && previous.hasNonFileTabs;
+    const returnPage = before ?? (showFilesPanel ? "files" : "subagents");
+    if (open && lastTabLeft && rightRailTab !== returnPage) {
+      onRightRailTabChange(returnPage, { explicit: false, fixed: true });
+      restoreBrowserFocus(returnPage);
+      return;
+    }
+    if (open && fixedPage !== null) fixedPageBeforeTabsRef.current = fixedPage;
+
     if (
       ((rightRailTab === "browser" && browsers.selected === null) ||
         (rightRailTab === "sidechat" &&
@@ -1820,17 +1831,59 @@ function WorkspacePanelImpl({
       selectedFilePath === null &&
       selectedTerminalKey === null
     ) {
-      onRightRailTabChange(browserFallbackTab, { explicit: false });
+      if (open && !isMobile) {
+        const keys = JSON.parse(openTabsSignature) as string[];
+        const remaining = panelOptionsRef.current.filter(
+          (option) => keys.includes(option.key) && !option.disabled,
+        );
+        // Browser tabs sit before side chats. Prefer the closest tab to the
+        // left, then the first one to the right.
+        const neighbour =
+          rightRailTab === "browser"
+            ? (remaining.findLast((option) => !option.key.startsWith("sidechat:")) ?? remaining[0])
+            : remaining.at(-1);
+        if (neighbour !== undefined) {
+          if (isDefaultWorkspaceTab(neighbour.key)) {
+            onRightRailTabChange(neighbour.key, { explicit: false });
+          } else if (
+            closedPoint?.closing &&
+            closedPoint.railTab === neighbour.key &&
+            openTerminals.includes(neighbour.key)
+          ) {
+            openTerminalTab(neighbour.key, {
+              focus: closedPoint.focus !== null && "rail" in closedPoint.focus,
+            });
+          } else {
+            neighbour.select();
+          }
+          restoreBrowserFocus(neighbour.key);
+          return;
+        }
+      }
+      onRightRailTabChange(returnPage, { explicit: false, fixed: true });
+      restoreBrowserFocus(returnPage);
+    } else if (browserSelected && browsers.selected !== null) {
+      restoreBrowserFocus(`browser:${browsers.selected}`);
     }
   }, [
     rightRailTab,
+    browserSelected,
     browsers.selected,
+    browsers.tabs,
     sideChats.selected,
     sideChatToOpen,
     conversationId,
     selectedFilePath,
     selectedTerminalKey,
-    browserFallbackTab,
+    open,
+    isMobile,
+    openTerminalTab,
+    openTerminals,
+    openTabsSignature,
+    openTabCount,
+    hasNonFileTabs,
+    fixedPage,
+    showFilesPanel,
     onRightRailTabChange,
   ]);
   // Whether the picker's current interaction came from the pointer or the
@@ -1934,7 +1987,8 @@ function WorkspacePanelImpl({
   const filesPanelMounted = showFilesPanel && !pending && scopeView === "files";
   const filesPanelActive = filesPanelMounted && !terminalShown && selectedFilePath === null;
   // Desktop Close (⌘W / Ctrl+W) while the rail, or its embedded browser view,
-  // has focus: close the tab on screen, or hide the rail on a fixed page.
+  // has focus: close the tab on screen. A fixed page consumes Close so
+  // only the workspace collapse control and shortcut can hide the rail.
   // Otherwise AppShell's handler leaves the session.
   useDesktopCommand(
     "close",
@@ -1961,11 +2015,8 @@ function WorkspacePanelImpl({
         void closeBrowserTab(browsers.selected);
       } else if (openPanel !== undefined) {
         closePanel(openPanel);
-      } else if (onHide) {
-        onHide();
-        return true;
       } else {
-        return false;
+        return true;
       }
       // Keep focus in the rail, so the next Close closes the tab shown next.
       railContentRef.current?.focus({ preventScroll: true });
@@ -1973,24 +2024,6 @@ function WorkspacePanelImpl({
     },
     { priority: 10 },
   );
-  // Back to the tab, and the focus, that a just-opened browser tab came from.
-  const returnFrom = ({ railTab, railOpen, focus }: ReturnPoint) => {
-    returnPointRef.current = null;
-    if (railTab !== null && openTerminals.includes(railTab)) {
-      // A shell takes focus when shown; only let it if focus was in the rail.
-      openTerminalTab(railTab, { focus: focus !== null && "rail" in focus });
-    } else {
-      panelOptions.find((option) => option.key === railTab)?.select();
-    }
-    if (!railOpen) onHide?.();
-    if (focus && "element" in focus) {
-      if (focus.element.isConnected) focus.element.focus();
-    } else if (focus && "browser" in focus && railTab?.startsWith("browser:")) {
-      const tabId = railTab.slice("browser:".length);
-      setBrowserFocus({ viewId: browserViewId(conversationId, tabId), target: focus.browser });
-    }
-  };
-  returnFromRef.current = returnFrom;
   useEffect(() => {
     const point = returnPointRef.current;
     if (!point) return;
@@ -2028,15 +2061,14 @@ function WorkspacePanelImpl({
   // Tabs that "Close other tabs" and "Close all tabs" close, in strip order. Shells
   // kill their processes, so they close together after one confirmation.
   const canCloseShells = isEditorLevel(permissionLevel);
-  // `closeNow` takes whether the rail may hide once the batch leaves no open tabs.
   const bulkClosableTabs: {
     key: string;
-    closeNow: (hideWhenLast: boolean) => void;
+    closeNow: () => void;
     shell?: true;
   }[] = [
     ...visibleOpenPanels.map((tab) => ({
       key: tab,
-      closeNow: (hide: boolean) => closePanel(tab, hide),
+      closeNow: () => closePanel(tab),
     })),
     ...openFiles.map((path) => ({
       key: `file:${path}`,
@@ -2049,11 +2081,11 @@ function WorkspacePanelImpl({
       .map((key) => ({ key, closeNow: () => {}, shell: true as const })),
     ...(showBrowserTab ? browsers.tabs : []).map((tabId) => ({
       key: `browser:${tabId}`,
-      closeNow: (hide: boolean) => void closeBrowserTab(tabId, hide),
+      closeNow: () => void closeBrowserTab(tabId),
     })),
     ...sideChats.tabs.map((childId) => ({
       key: `sidechat:${childId}`,
-      closeNow: (hide: boolean) => void closeSideChat(childId, hide),
+      closeNow: () => void closeSideChat(childId),
     })),
   ];
   // The tab a bulk close keeps, selected once the closed tabs (and any file viewer among
@@ -2067,33 +2099,21 @@ function WorkspacePanelImpl({
     const option = panelOptionsRef.current.find((candidate) => candidate.key === pendingSelectKey);
     if (option && !option.active) option.select();
   }, [pendingSelectKey]);
-  // Closes every bulk-closable tab except `keepKey`, which is then shown. Only Close all
-  // without file tabs may hide the rail: closing a file tab never collapses the rail, and
-  // a kept pinned page stays shown.
+  // Closes every bulk-closable tab except `keepKey`, which is then shown.
   const closeTabsExcept = (keepKey: string | null) => {
     const closing = bulkClosableTabs.filter((tab) => tab.key !== keepKey);
     if (closing.length === 0) return;
-    const hideWhenLast = keepKey === null && !closing.some((tab) => tab.key.startsWith("file:"));
     const commit = () => {
-      if (!hideWhenLast) {
-        if (
-          returnPointRef.current !== null &&
-          closing.some((tab) => tab.key === `browser:${returnPointRef.current?.tabId}`)
-        ) {
-          returnPointRef.current = null;
-        }
-        for (const [key, allowed] of closeIntentsRef.current) {
-          if (allowed) closeIntentsRef.current.set(key, false);
-        }
+      const browserReturn = returnPointRef.current;
+      if (browserReturn && closing.some((tab) => tab.key === `browser:${browserReturn.tabId}`)) {
+        returnPointRef.current = null;
       }
       const shellKeys: string[] = [];
       for (const tab of closing) {
         if (tab.shell) shellKeys.push(tab.key);
-        else tab.closeNow(hideWhenLast);
+        else tab.closeNow();
       }
-      if (shellKeys.length > 0) {
-        onCloseTerminals(shellKeys, shellCloseCallbacks(shellKeys, hideWhenLast));
-      }
+      if (shellKeys.length > 0) onCloseTerminals(shellKeys, shellCloseCallbacks(shellKeys));
       setPendingSelectKey(keepKey);
     };
     // The file on screen confirms unsaved edits once for the whole batch.

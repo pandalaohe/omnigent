@@ -346,7 +346,7 @@ export function GridSessionPane({
   useUiOpenFile(sessionId, selected && canBrowse, openFile);
   useArtifactOpenRequest(sessionId, selected && canBrowse, openFile);
   const showTab = useCallback(
-    (rightRailTab: RightRailTab | null) => {
+    (rightRailTab: RightRailTab | null, fixed = false) => {
       if (tabsSidebar) {
         void routeToWorkspaceTabs(async (tabs) =>
           tabs.isWorkspacePage(rightRailTab)
@@ -361,7 +361,9 @@ export function GridSessionPane({
         selectedFilePath: null,
         selectedTerminalKey: null,
         openPanels:
-          isDefaultWorkspaceTab(rightRailTab) && !readPinnedWorkspaceTabs().includes(rightRailTab)
+          !fixed &&
+          isDefaultWorkspaceTab(rightRailTab) &&
+          !readPinnedWorkspaceTabs().includes(rightRailTab)
             ? [...new Set([...(previous.openPanels ?? []), rightRailTab])]
             : previous.openPanels,
       }));
@@ -369,8 +371,8 @@ export function GridSessionPane({
     [tabsSidebar, sessionId],
   );
   const selectTab = useCallback(
-    (rightRailTab: RightRailTab | null) => {
-      navigateWorkspace("", undefined, () => showTab(rightRailTab));
+    (rightRailTab: RightRailTab | null, opts?: { fixed?: boolean }) => {
+      navigateWorkspace("", undefined, () => showTab(rightRailTab, opts?.fixed));
     },
     [navigateWorkspace, showTab],
   );

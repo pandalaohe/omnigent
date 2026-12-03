@@ -150,7 +150,7 @@ import {
 } from "@/hooks/useChildSessions";
 import { useDebugMode } from "@/hooks/useDebugMode";
 import { useBrowserAgentRelay } from "@/hooks/useBrowserAgentRelay";
-import { browserViewOwnerId, openBrowserTab } from "@/hooks/useBrowserTabs";
+import { browserViewOwnerId, openBrowserTab, readBrowserTabsState } from "@/hooks/useBrowserTabs";
 import { useRevealBrowserOnAgentTabs } from "@/components/BrowserPane/agentTools/useRevealBrowserOnAgentTabs";
 import { resyncBrowserSuppression } from "@/hooks/useSuppressBrowserView";
 import { startSavingBrowserPages } from "@/lib/browserTabPages";
@@ -493,7 +493,16 @@ function AppShellImpl() {
   const [openPanels, setOpenPanels] = useState<DefaultWorkspaceTab[]>(() =>
     conversationId ? (readSessionWorkspaceState(conversationId).openPanels ?? []) : [],
   );
+  const [restoredFixedPage, setRestoredFixedPage] = useState<RightRailTab | undefined>(() =>
+    conversationId ? readSessionWorkspaceState(conversationId).restoredFixedPage : undefined,
+  );
+  const restoreFixedRailPage = useCallback((tab: RightRailTab) => {
+    // A restored page stays available without becoming a closable strip tab.
+    setRestoredFixedPage(tab);
+    setRightRailTab(tab);
+  }, []);
   const selectRightRailTab = useCallback((next: RightRailTab | null) => {
+    setRestoredFixedPage(undefined);
     // The tabs sidebar shows a page in its tab; the classic selection stays as it was saved.
     if (tabsModeRef.current) {
       const tabsSession = tabsSessionRef.current;
@@ -1227,7 +1236,7 @@ function AppShellImpl() {
   selectedFilePathRef.current = selectedFilePath;
   const openTerminalsRef = useRef(openTerminals);
   openTerminalsRef.current = openTerminals;
-  type MobileDrawerBeforeFile =
+  type MobileWorkspaceView =
     | "files"
     | "changes"
     | "content-search"
@@ -1244,14 +1253,11 @@ function AppShellImpl() {
   const viewBeforeFileRef = useRef<{
     conversationId: string | undefined;
     desktop: DesktopViewBeforeFile | null;
-    mobile: MobileDrawerBeforeFile | null;
+    mobile: MobileWorkspaceView | null;
   }>({ conversationId: undefined, desktop: null, mobile: null });
-  const captureViewBeforeFile = useCallback(() => {
-    // Use the synchronous ref so two opens in one React batch cannot overwrite
-    // the return target captured by the first open.
-    if (selectedFilePathRef.current !== null) return;
+  const getMobileWorkspaceView = useCallback((): MobileWorkspaceView | null => {
     const current = railSelectionRef.current;
-    const mobile: MobileDrawerBeforeFile | null = current.filesPanelOpen
+    return current.filesPanelOpen
       ? current.filesDrawerFlatView
         ? "changes"
         : "files"
@@ -1270,6 +1276,13 @@ function AppShellImpl() {
                   : current.sideChatsPanelOpen
                     ? "sidechat"
                     : null;
+  }, []);
+  const captureViewBeforeFile = useCallback(() => {
+    // Use the synchronous ref so two opens in one React batch cannot overwrite
+    // the return target captured by the first open.
+    if (selectedFilePathRef.current !== null) return;
+    const current = railSelectionRef.current;
+    const mobile = getMobileWorkspaceView();
     if (rightPanelOpenRef.current) {
       viewBeforeFileRef.current = {
         conversationId,
@@ -1281,17 +1294,7 @@ function AppShellImpl() {
       viewBeforeFileRef.current = { conversationId, desktop: null, mobile };
       setRightRailTab("files");
     }
-  }, [conversationId]);
-  const restoreDesktopViewAfterLastFile = useCallback(() => {
-    const saved = viewBeforeFileRef.current;
-    const before = saved.conversationId === conversationId ? saved.desktop : null;
-    if (before?.terminalKey && openTerminalsRef.current.includes(before.terminalKey)) {
-      setSelectedTerminalKey(before.terminalKey);
-      if (before.tab !== null) setRightRailTab(before.tab);
-      return;
-    }
-    setRightRailTab(before?.tab ?? "files");
-  }, [conversationId]);
+  }, [conversationId, getMobileWorkspaceView]);
   useEffect(() => {
     if (selectedFilePath === null) {
       viewBeforeFileRef.current = { conversationId, desktop: null, mobile: null };
@@ -1708,6 +1711,7 @@ function AppShellImpl() {
       setRestoredWorkspace({ conversationId, canvasMode, exitedMaximized: false });
       setRightPanelOpen(false);
       setRightRailTab(null);
+      setRestoredFixedPage(undefined);
       setOpenPanels([]);
       setSelectedFilePath(null);
       setOpenFiles([]);
@@ -1815,8 +1819,15 @@ function AppShellImpl() {
       }
       setRightRailTab(nextTab);
       const restoredPanels = persisted.openPanels ?? [];
+      const fixedPage = showAgents || showSideChat ? undefined : persisted.restoredFixedPage;
+      const nextRailOpen =
+        showSideChat || restoredRailOpen(conversationId, canvasMode, searchParams);
+      setRestoredFixedPage(fixedPage);
+      // A collapsed rail's remembered selection doesn't add a tab to its strip.
       setOpenPanels(
-        isDefaultWorkspaceTab(nextTab) &&
+        nextRailOpen &&
+          isDefaultWorkspaceTab(nextTab) &&
+          nextTab !== fixedPage &&
           !readPinnedWorkspaceTabs().includes(nextTab) &&
           !nextSelected &&
           !restoredPanels.includes(nextTab)
@@ -1826,7 +1837,7 @@ function AppShellImpl() {
 
       // ?file= / ?comment= deep links reveal the rail even if this session left
       // it closed, so the linked target isn't rendered into a collapsed panel.
-      setRightPanelOpen(showSideChat || restoredRailOpen(conversationId, canvasMode, searchParams));
+      setRightPanelOpen(nextRailOpen);
     }
   }
   if (previousRootSessionId !== rootSessionId) setPreviousRootSessionId(rootSessionId);
@@ -2020,6 +2031,7 @@ function AppShellImpl() {
       selectedFilePath === null &&
       selectedTerminalKey === null &&
       isDefaultWorkspaceTab(rightRailTab) &&
+      restoredFixedPage !== rightRailTab &&
       !readPinnedWorkspaceTabs().includes(rightRailTab) &&
       !openPanels.includes(rightRailTab)
     )
@@ -2027,6 +2039,7 @@ function AppShellImpl() {
         openPanels.filter((tab) => railTabsAvailable[tab]).at(-1) ?? fallbackWorkspaceTab,
       );
   }, [
+    restoredFixedPage,
     rightRailTab,
     openPanels,
     selectedFilePath,
@@ -2064,12 +2077,20 @@ function AppShellImpl() {
     if (!id) return;
     writeSessionWorkspaceState(id, {
       rightRailTab,
+      restoredFixedPage,
       openPanels,
       openFiles,
       selectedFilePath,
       selectedTerminalKey,
     });
-  }, [rightRailTab, openPanels, openFiles, selectedFilePath, selectedTerminalKey]);
+  }, [
+    rightRailTab,
+    restoredFixedPage,
+    openPanels,
+    openFiles,
+    selectedFilePath,
+    selectedTerminalKey,
+  ]);
 
   const handleFilesSortChange = useCallback((s: ChangedSort) => {
     setFilesPanelSort(s);
@@ -2584,6 +2605,19 @@ function AppShellImpl() {
     [setSearchParams],
   );
 
+  const showMobileWorkspaceView = useCallback((view: MobileWorkspaceView) => {
+    if (view === "files" || view === "changes") {
+      setFilesDrawerFlatView(view === "changes");
+      setFilesPanelOpen(true);
+    } else if (view === "content-search") setContentSearchPanelOpen(true);
+    else if (view === "github") setGithubPanelOpen(true);
+    else if (view === "subagents") setSubagentsPanelOpen(true);
+    else if (view === "shells") setShellsPanelOpen(true);
+    else if (view === "tasks") setTasksPanelOpen(true);
+    else if (view === "archive") setArchivePanelOpen(true);
+    else setSideChatsPanelOpen(true);
+  }, []);
+
   // Mobile back button: close the open file. When other files are open, switch
   // to the neighbour file; when closing the last file, return to the prior
   // mobile drawer or fall back to the Files tree.
@@ -2613,30 +2647,11 @@ function AppShellImpl() {
       setRightPanelMaximized(false);
       restoreSidebarAfterMaximize();
     }
-    if (
-      mobileBefore === "content-search" ||
+    showMobileWorkspaceView(
       contentSearchFileRef.current === `${conversationId}\n${activePath}`
-    ) {
-      setContentSearchPanelOpen(true);
-    } else if (mobileBefore === "changes") {
-      setFilesDrawerFlatView(true);
-      setFilesPanelOpen(true);
-    } else if (mobileBefore === "github") {
-      setGithubPanelOpen(true);
-    } else if (mobileBefore === "subagents") {
-      setSubagentsPanelOpen(true);
-    } else if (mobileBefore === "shells") {
-      setShellsPanelOpen(true);
-    } else if (mobileBefore === "tasks") {
-      setTasksPanelOpen(true);
-    } else if (mobileBefore === "archive") {
-      setArchivePanelOpen(true);
-    } else if (mobileBefore === "sidechat") {
-      setSideChatsPanelOpen(true);
-    } else {
-      setFilesDrawerFlatView(false);
-      setFilesPanelOpen(true);
-    }
+        ? "content-search"
+        : (mobileBefore ?? "files"),
+    );
     contentSearchFileRef.current = null;
   }
 
@@ -2666,6 +2681,48 @@ function AppShellImpl() {
       restoreSidebarAfterMaximize();
     }
   }, [showScopeView, rightPanelMaximized, restoreSidebarAfterMaximize]);
+
+  const restoreDesktopViewAfterLastFile = useCallback(() => {
+    const saved = viewBeforeFileRef.current;
+    const before = saved.conversationId === conversationId ? saved.desktop : null;
+    const openShells = openTerminalsRef.current;
+    if (before?.terminalKey && openShells.includes(before.terminalKey)) {
+      setSelectedTerminalKey(before.terminalKey);
+      if (before.tab !== null) setRightRailTab(before.tab);
+      return;
+    }
+
+    // File tabs sit after the unpinned pages and before shells and soft tabs.
+    const pinned = readPinnedWorkspaceTabs();
+    const page = railSelectionRef.current.openPanels.findLast(
+      (tab) => railTabsAvailable[tab] && !pinned.includes(tab),
+    );
+    if (page !== undefined) {
+      setRightRailTab(page);
+    } else if (openShells[0] !== undefined) {
+      setSelectedTerminalKey(openShells[0]);
+    } else if (
+      conversationId &&
+      railTabsAvailable.browser &&
+      readBrowserTabsState(conversationId).tabs.length
+    ) {
+      setRightRailTab("browser");
+    } else {
+      const persisted = conversationId ? readSessionWorkspaceState(conversationId) : null;
+      if (persisted?.openSideChats?.length || persisted?.openSubagentTabs?.length) {
+        setRightRailTab("sidechat");
+      } else if (
+        before?.tab &&
+        before.tab !== "sidechat" &&
+        before.tab !== "browser" &&
+        railTabsAvailable[before.tab]
+      ) {
+        setRightRailTab(before.tab);
+      } else {
+        restoreFixedRailPage(showFilesPanel ? "files" : "subagents");
+      }
+    }
+  }, [conversationId, railTabsAvailable, restoreFixedRailPage, showFilesPanel]);
 
   // Close a single file tab. Computes the next open-file selection purely once
   // before applying URL/layout/view side effects so React updater replays and
@@ -2710,8 +2767,12 @@ function AppShellImpl() {
   // per-tab file to stash and restore; switching tabs just closes any
   // open file to reveal the picked tab's scope list.
   const handleRightRailTabChange = useCallback(
-    (next: RightRailTab | null, opts?: { explicit?: boolean }) => {
-      selectRightRailTab(next);
+    (next: RightRailTab | null, opts?: { explicit?: boolean; fixed?: boolean }) => {
+      if (opts?.fixed && next !== null) {
+        restoreFixedRailPage(next);
+      } else {
+        selectRightRailTab(next);
+      }
       // Browser/side-chat are dynamic soft-tab modes, and WorkspacePanel's
       // fallback redirect is automatic — neither is the user's own pick, so
       // neither becomes the last explicit tab new sessions inherit.
@@ -2730,7 +2791,13 @@ function AppShellImpl() {
         setSelectedTerminalKey(null);
       }
     },
-    [selectedFilePath, selectedTerminalKey, clearFileViewerUrl, selectRightRailTab],
+    [
+      restoreFixedRailPage,
+      selectedFilePath,
+      selectedTerminalKey,
+      clearFileViewerUrl,
+      selectRightRailTab,
+    ],
   );
   const closeWorkspacePanel = useCallback(
     (tab: DefaultWorkspaceTab) => {
@@ -2789,10 +2856,21 @@ function AppShellImpl() {
     setRightPanelOpenAnimated(true);
   });
 
+  const mobileViewBeforeTabsRef = useRef<{
+    conversationId: string | undefined;
+    view: MobileWorkspaceView | null;
+  } | null>(null);
+  const captureMobileViewBeforeTabs = useCallback(() => {
+    const view = getMobileWorkspaceView();
+    if (view === "shells" || view === "sidechat") return;
+    mobileViewBeforeTabsRef.current = { conversationId, view };
+  }, [conversationId, getMobileWorkspaceView]);
+
   // Mobile FAB → "Side chats" opens the session's side chats as a full-screen
   // drawer (the desktop rail shows them as soft tabs). Also used when a side
   // chat the user just started resolves, so it is visible on a phone.
   const openSideChatsPanel = useCallback(() => {
+    captureMobileViewBeforeTabs();
     setSelectedFilePath(null); // close file viewer
     clearFileViewerUrl();
     setPanelInitialKey(null); // close terminals panel
@@ -2805,7 +2883,7 @@ function AppShellImpl() {
     setTasksPanelOpen(false); // close mobile tasks drawer
     setContentSearchPanelOpen(false); // close mobile content-search drawer
     setSideChatsPanelOpen(true);
-  }, [clearFileViewerUrl, setPanelInitialKey]);
+  }, [captureMobileViewBeforeTabs, clearFileViewerUrl, setPanelInitialKey]);
 
   // A side chat the user just opened must be visible: reveal the surface that
   // shows it — the Workspace rail, or the drawer on a phone. WorkspacePanel
@@ -2896,9 +2974,61 @@ function AppShellImpl() {
   // Side-chat and sub-agent tabs opened elsewhere must stay reachable from a
   // phone's drawer even where this viewer or harness can't start side chats.
   const [hasSideChatTabs, setHasSideChatTabs] = useState(false);
+  const restoreMobileWorkspaceAfterLastTab = useCallback(() => {
+    const saved = mobileViewBeforeTabsRef.current;
+    showMobileWorkspaceView(
+      (saved?.conversationId === conversationId ? saved?.view : null) ??
+        (showFilesPanel ? "files" : "subagents"),
+    );
+  }, [conversationId, showFilesPanel, showMobileWorkspaceView]);
+  const mobileTabDrawer =
+    panelOpen && !terminalFirst
+      ? "expanded-shell"
+      : shellsPanelOpen
+        ? "shells"
+        : sideChatsPanelOpen
+          ? "sidechat"
+          : null;
+  const mobileDrawerHasTabs =
+    mobileTabDrawer === "sidechat" ? hasSideChatTabs : openTerminals.length > 0;
+  const previousMobileTabsRef = useRef({
+    conversationId,
+    drawer: mobileTabDrawer,
+    hasTabs: mobileDrawerHasTabs,
+  });
+  useEffect(() => {
+    const previous = previousMobileTabsRef.current;
+    previousMobileTabsRef.current = {
+      conversationId,
+      drawer: mobileTabDrawer,
+      hasTabs: mobileDrawerHasTabs,
+    };
+    if (
+      !mobileViewport ||
+      mobileTabDrawer === null ||
+      mobileDrawerHasTabs ||
+      previous.conversationId !== conversationId ||
+      previous.drawer !== mobileTabDrawer ||
+      !previous.hasTabs
+    )
+      return;
+
+    if (mobileTabDrawer === "expanded-shell") setPanelInitialKey(null);
+    else if (mobileTabDrawer === "shells") setShellsPanelOpen(false);
+    else setSideChatsPanelOpen(false);
+    restoreMobileWorkspaceAfterLastTab();
+  }, [
+    conversationId,
+    mobileViewport,
+    mobileTabDrawer,
+    mobileDrawerHasTabs,
+    restoreMobileWorkspaceAfterLastTab,
+    setPanelInitialKey,
+  ]);
 
   const openTerminalsPanel = useCallback(
     (key: string) => {
+      if (mobileViewport) captureMobileViewBeforeTabs();
       setSelectedFilePath(null); // close file viewer
       clearFileViewerUrl();
       setExecutionLogsKey(null); // close execution-logs panel
@@ -2909,7 +3039,7 @@ function AppShellImpl() {
       setGithubPanelOpen(false); // close mobile github drawer
       setPanelInitialKey(key);
     },
-    [clearFileViewerUrl, setPanelInitialKey],
+    [captureMobileViewBeforeTabs, clearFileViewerUrl, mobileViewport, setPanelInitialKey],
   );
 
   // Open a shell as a tab in the desktop workspace rail (the mobile path
@@ -2934,6 +3064,7 @@ function AppShellImpl() {
       // pruned off the list), so a fresh create that's still landing stays
       // selected and its xterm surfaces the instant the terminal appears.
       // `focus: false` shows the shell but leaves keyboard focus where it is.
+      if (!rightPanelOpenRef.current) setRightRailTab("files");
       autoFocusTerminalRef.current = focus && conversationId ? { conversationId, key } : null;
       setSelectedTerminalKey(key);
       setSelectedFilePath(null);
@@ -3183,6 +3314,7 @@ function AppShellImpl() {
   // tabs). This preserves the "+ New shell" empty state on phones instead
   // of requiring an existing shell before the entry works.
   function openShellsPanel() {
+    captureMobileViewBeforeTabs();
     setSelectedFilePath(null); // close file viewer
     clearFileViewerUrl();
     setExecutionLogsKey(null); // close execution-logs panel
@@ -3556,30 +3688,45 @@ function AppShellImpl() {
   const shellViewTargetAvailable =
     isShellView && terminals.some((terminal) => terminalTabKey(terminal) === panelInitialKey);
 
-  // An explicit user shell has no useful empty state: if it disappears, return
-  // to chat. The agent-terminal view is different — it remains selectable when
+  // If an explicit user shell disappears, close its inline view. On phones
+  // the final user shell returns to the previous workspace drawer.
+  // The agent-terminal view is different — it remains selectable when
   // the runner is offline and owns the resume affordance shown in that state.
   // Edge-triggered + startingUp-guarded so a shell relaunch isn't yanked.
-  const hadShellTerminalRef = useRef(false);
+  const lastVisibleShellRef = useRef<{
+    conversationId: string | undefined;
+    key: string | null;
+  } | null>(null);
   useEffect(() => {
+    const previous = lastVisibleShellRef.current;
+    lastVisibleShellRef.current = shellViewTargetAvailable
+      ? { conversationId, key: panelInitialKey }
+      : null;
     if (
       terminalFirst &&
       panelOpen &&
       isShellView &&
-      hadShellTerminalRef.current &&
+      previous !== null &&
+      previous.conversationId === conversationId &&
+      previous.key === panelInitialKey &&
       !shellViewTargetAvailable &&
       !terminalStartingUp
     ) {
       setPanelInitialKey(null);
+      if (mobileViewport && openTerminals.length === 0) restoreMobileWorkspaceAfterLastTab();
     }
-    hadShellTerminalRef.current = shellViewTargetAvailable;
   }, [
+    conversationId,
+    panelInitialKey,
     terminalFirst,
     panelOpen,
     isShellView,
     shellViewTargetAvailable,
     terminalStartingUp,
     setPanelInitialKey,
+    mobileViewport,
+    openTerminals.length,
+    restoreMobileWorkspaceAfterLastTab,
   ]);
 
   const terminalFirstContextValue = useMemo<TerminalFirstContextValue>(
@@ -4175,7 +4322,6 @@ function AppShellImpl() {
                     onBrowserTabOpened={revealRightPanel}
                     onTabShortcut={handleWorkspaceTabShortcut}
                     onReveal={revealRightPanel}
-                    onHide={rightPanelOpen ? toggleRightPanel : undefined}
                     changedCount={changedCount}
                     subagentsWorking={subagentsWorking}
                     agentCount={agentCount}
