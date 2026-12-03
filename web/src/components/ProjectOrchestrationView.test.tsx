@@ -90,4 +90,41 @@ describe("ProjectOrchestrationView", () => {
       "Use account settings",
     );
   });
+
+  it("matches server limits for standing-approval exceptions (32 items, 240 chars)", () => {
+    const spy = vi.fn();
+    const initialFive = Array.from({ length: 5 }, (_, index) => `exception-${index + 1}`);
+    renderWithQuery({ standing_approval: { exceptions: initialFive } }, spy);
+
+    fireEvent.click(screen.getByTestId("project-orchestration-toggle"));
+    const input = screen.getByTestId("project-orchestration-exception-input") as HTMLInputElement;
+    const addButton = screen.getByTestId("project-orchestration-exception-add");
+
+    expect(input).not.toBeDisabled();
+    expect(input.maxLength).toBe(240);
+
+    // A 6th exception of 200 chars (above the old 5-item / 120-char limits) succeeds.
+    const longException = "x".repeat(200);
+    fireEvent.change(input, { target: { value: longException } });
+    fireEvent.click(addButton);
+    expect(spy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        standing_approval: { exceptions: [...initialFive, longException] },
+      }),
+    );
+
+    // Above 240 chars shows the length error with the server limit.
+    fireEvent.change(input, { target: { value: "y".repeat(241) } });
+    fireEvent.click(addButton);
+    expect(screen.getByRole("alert")).toHaveTextContent("1–240 characters");
+  });
+
+  it("caps standing-approval exceptions at 32 items", () => {
+    const thirtyTwo = Array.from({ length: 32 }, (_, index) => `exception-${index + 1}`);
+    renderWithQuery({ standing_approval: { exceptions: thirtyTwo } });
+
+    fireEvent.click(screen.getByTestId("project-orchestration-toggle"));
+    expect(screen.getByTestId("project-orchestration-exception-input")).toBeDisabled();
+    expect(screen.getByTestId("project-orchestration-exception-add")).toBeDisabled();
+  });
 });
