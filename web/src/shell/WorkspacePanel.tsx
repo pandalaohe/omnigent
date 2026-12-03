@@ -915,8 +915,8 @@ function rememberClosedTab(
 }
 
 /**
- * Where a just-opened browser tab returns when it closes before the user
- * switches away: the rail tab that was on screen and where keyboard focus was.
+ * The tab and focus that preceded a new browser, for restoring focus if the
+ * same tab is selected when the browser closes.
  */
 interface ReturnPoint {
   tabId: string;
@@ -925,6 +925,7 @@ interface ReturnPoint {
   focus: { element: HTMLElement } | { browser: "address" | "page" } | { rail: true } | null;
   /** Set once the new tab is on screen; switching away after that forgets the point. */
   shown: boolean;
+  closing: boolean;
 }
 
 function DeferredWorkspaceContent({
@@ -1087,8 +1088,6 @@ function WorkspacePanelImpl({
   // Shells the user confirmed closing, by strip key, so a slow kill isn't requested again.
   // Entries go once their tab leaves or the kill fails.
   const closeIntentsRef = useRef(new Set<string>());
-  // The latest returnFrom, so a close that finishes later uses the tabs open by then.
-  const returnFromRef = useRef<(point: ReturnPoint) => void>(() => {});
   // Bumped when the session changes or this rail unmounts, so late work can tell it left.
   const sessionVisitRef = useRef(0);
   // A return point belongs to its session: leaving the session, or this rail unmounting,
@@ -1112,6 +1111,7 @@ function WorkspacePanelImpl({
     closingBrowserViews.add(viewId);
     const order = nextCloseOrder();
     const returnPoint = returnPointRef.current?.tabId === tabId ? returnPointRef.current : null;
+    if (returnPoint) returnPoint.closing = true;
     try {
       // Just after returning to a session the strip may not have the page yet; the view does.
       let url: string | undefined;
@@ -1120,6 +1120,7 @@ function WorkspacePanelImpl({
           url = await browsers.pageUrl(tabId);
         },
       });
+      if (result !== "closed" && returnPoint) returnPoint.closing = false;
       if (result === "failed") {
         toast.error("Couldn't close browser tab. Try again.");
         return;
@@ -1127,8 +1128,6 @@ function WorkspacePanelImpl({
       // "kept": an agent navigation reused the tab, so nothing closed.
       if (result === "kept") return;
       rememberClosedTab(conversationId, { kind: "browser", url }, order);
-      // Switching tabs while the close was pending forgot the point; don't undo that switch.
-      if (returnPoint && returnPointRef.current === returnPoint) returnFromRef.current(returnPoint);
     } finally {
       closingBrowserViews.delete(viewId);
     }
@@ -1407,6 +1406,7 @@ function WorkspacePanelImpl({
         railTab: open ? (panelOptions.find((option) => option.active)?.key ?? null) : null,
         focus,
         shown: false,
+        closing: false,
       };
       setBrowserFocus({ viewId: browserViewId(conversationId, tabId), target: "address" });
       onRightRailTabChange("browser");
@@ -1794,6 +1794,21 @@ function WorkspacePanelImpl({
     previousPageTabsRef.current = { conversationId, hasNonFileTabs };
     if (!open || previous.conversationId !== conversationId) fixedPageBeforeTabsRef.current = null;
 
+    const point = returnPointRef.current;
+    const closedPoint = point?.shown && !browsers.tabs.includes(point.tabId) ? point : null;
+    if (closedPoint) returnPointRef.current = null;
+    const restoreBrowserFocus = (key: string) => {
+      if (!open || !closedPoint?.closing || closedPoint.railTab !== key) return;
+      const focus = closedPoint.focus;
+      if (focus && "element" in focus && focus.element.isConnected) {
+        focus.element.focus();
+      } else if (focus && "browser" in focus && key.startsWith("browser:")) {
+        setBrowserFocus({
+          viewId: browserViewId(conversationId, key.slice("browser:".length)),
+          target: focus.browser,
+        });
+      }
+    };
     // A soft tab can replace the scope selection (browser, side chat or
     // an unpinned page). Remember the fixed page while that selection is away.
     // AppShell already restores file-only closes, including their mobile drawer.
@@ -1803,6 +1818,7 @@ function WorkspacePanelImpl({
     const returnPage = before ?? (showFilesPanel ? "files" : "subagents");
     if (open && lastTabLeft && rightRailTab !== returnPage) {
       onRightRailTabChange(returnPage, { explicit: false, fixed: true });
+      restoreBrowserFocus(returnPage);
       return;
     }
     if (open && fixedPage !== null) fixedPageBeforeTabsRef.current = fixedPage;
@@ -1815,7 +1831,7 @@ function WorkspacePanelImpl({
       selectedFilePath === null &&
       selectedTerminalKey === null
     ) {
-      if (open) {
+      if (open && !isMobile) {
         const keys = JSON.parse(openTabsSignature) as string[];
         const remaining = panelOptionsRef.current.filter(
           (option) => keys.includes(option.key) && !option.disabled,
@@ -1829,23 +1845,40 @@ function WorkspacePanelImpl({
         if (neighbour !== undefined) {
           if (isDefaultWorkspaceTab(neighbour.key)) {
             onRightRailTabChange(neighbour.key, { explicit: false });
+          } else if (
+            closedPoint?.closing &&
+            closedPoint.railTab === neighbour.key &&
+            openTerminals.includes(neighbour.key)
+          ) {
+            openTerminalTab(neighbour.key, {
+              focus: closedPoint.focus !== null && "rail" in closedPoint.focus,
+            });
           } else {
             neighbour.select();
           }
+          restoreBrowserFocus(neighbour.key);
           return;
         }
       }
       onRightRailTabChange(returnPage, { explicit: false, fixed: true });
+      restoreBrowserFocus(returnPage);
+    } else if (browserSelected && browsers.selected !== null) {
+      restoreBrowserFocus(`browser:${browsers.selected}`);
     }
   }, [
     rightRailTab,
+    browserSelected,
     browsers.selected,
+    browsers.tabs,
     sideChats.selected,
     sideChatToOpen,
     conversationId,
     selectedFilePath,
     selectedTerminalKey,
     open,
+    isMobile,
+    openTerminalTab,
+    openTerminals,
     openTabsSignature,
     openTabCount,
     hasNonFileTabs,
@@ -1991,28 +2024,6 @@ function WorkspacePanelImpl({
     },
     { priority: 10 },
   );
-  // Back to the tab, and the focus, that a just-opened browser tab came from.
-  const returnFrom = ({ tabId, railTab, focus }: ReturnPoint) => {
-    returnPointRef.current = null;
-    const survivingTab =
-      open && railTab !== null && railTab !== `browser:${tabId}` && openTabKeys.includes(railTab);
-    if (survivingTab && openTerminals.includes(railTab)) {
-      // A shell takes focus when shown; only let it if focus was in the rail.
-      openTerminalTab(railTab, { focus: focus !== null && "rail" in focus });
-    } else if (survivingTab) {
-      panelOptions.find((option) => option.key === railTab)?.select();
-    }
-    if (focus && "element" in focus) {
-      if (focus.element.isConnected) focus.element.focus();
-    } else if (focus && "browser" in focus && railTab?.startsWith("browser:")) {
-      const returnTabId = railTab.slice("browser:".length);
-      setBrowserFocus({
-        viewId: browserViewId(conversationId, returnTabId),
-        target: focus.browser,
-      });
-    }
-  };
-  returnFromRef.current = returnFrom;
   useEffect(() => {
     const point = returnPointRef.current;
     if (!point) return;

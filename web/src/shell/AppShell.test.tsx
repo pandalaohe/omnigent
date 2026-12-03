@@ -7482,6 +7482,48 @@ describe("Terminal-first shells — opening a shell from the mobile drawer", () 
     return trigger;
   }
 
+  it("restores Files when the only expanded user shell exits in a terminal-first phone session", () => {
+    const matchMedia = window.matchMedia;
+    const mobile = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query.includes("max-width"),
+    }));
+    onTestFinished(() => mobile.mockRestore());
+    const agentTerminal = { id: "terminal_tui_main", name: "tui", session: "main", running: true };
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([
+      { id: "conv_native", permission_level: 4, labels: { "omnigent.ui": "terminal" } },
+    ]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [
+        agentTerminal,
+        { id: "terminal_main", name: "zsh", session: "main", running: true },
+      ],
+      isLoading: false,
+      error: null,
+    });
+    renderShell("/c/conv_native", undefined, { rerenderable: true });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Conversation actions" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Shells/i }));
+    const drawer = screen.getByTestId("shells-panel-drawer");
+    fireEvent.click(within(drawer).getByRole("button", { name: /rail: open terminal/i }));
+    expect(screen.getByTestId("view-probe")).toHaveAttribute(
+      "data-terminal-view-key",
+      "terminal:terminal_main",
+    );
+
+    useTerminalsMock.mockReturnValue({ terminals: [agentTerminal], isLoading: false, error: null });
+    fireEvent.click(screen.getByTestId("rerender-shell"));
+    expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "open");
+    expect(screen.getByTestId("view-probe")).toHaveAttribute("data-view", "chat");
+  });
+
   it("keeps the tapped shell as the terminal-view target", () => {
     // Terminal-first sessions render the terminal inline in main, and opening a
     // shell also writes `?view=terminal`. That param names only the surface, so
@@ -8358,6 +8400,55 @@ describe("Closing file tabs keeps the right panel open and restores the prior vi
       emitArtifactOpenRequest({ type: "artifact_open_request", path, base: "workspace" }, id),
     );
   }
+
+  it("selects a surviving unpinned Changes tab after closing a file opened into a collapsed rail", () => {
+    writePinnedWorkspaceTabs([]);
+    writeSessionWorkspaceState("conv_file", {
+      open: false,
+      rightRailTab: "changes",
+      openPanels: ["changes"],
+    });
+    setupDesktopFilesSession("conv_file");
+    renderShell("/c/conv_file");
+    openInPanel("conv_file", "README.md");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+
+    expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", "true");
+  });
+
+  it("remembers restored Files as a fixed page after switching away and back", () => {
+    writePinnedWorkspaceTabs([]);
+    writeSessionWorkspaceState("conv_file", { open: false });
+    setupDesktopFilesSession("conv_file");
+    mockConversations([
+      { id: "conv_file", permission_level: 4 },
+      { id: "conv_other", permission_level: 4 },
+    ]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      sessionShellTree(
+        client,
+        "/c/conv_file",
+        <>
+          <SessionNavButton to="/c/conv_other" />
+          <SessionNavButton to="/c/conv_file" />
+        </>,
+      ),
+    );
+    openInPanel("conv_file", "README.md");
+    fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
+    expect(screen.getByTestId("files-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close Files" })).toBeNull();
+
+    const [leave, returnToFile] = screen.getAllByTestId("nav-session");
+    fireEvent.click(leave!);
+    fireEvent.click(returnToFile!);
+
+    expect(screen.getByTestId("files-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close Files" })).toBeNull();
+  });
 
   it("keeps the panel open on Files when closing the last file tab opened from Files", () => {
     writeSessionWorkspaceState("conv_close_files", { open: true, rightRailTab: "files" });

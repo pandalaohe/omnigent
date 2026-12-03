@@ -2796,6 +2796,25 @@ describe("WorkspacePanel mobile side chats", () => {
       selectedSideChatId: "conv_side_b",
     });
 
+  it("leaves a background file unselected when the phone drawer closes its last side chat", async () => {
+    isMobileMock.mockReturnValue(true);
+    writeSessionWorkspaceState("conv_ws", {
+      openSideChats: ["conv_side_a"],
+      selectedSideChatId: "conv_side_a",
+    });
+    vi.spyOn(sessionsApi, "stopSession").mockResolvedValueOnce({ queued: false });
+    const { openFileViewer } = renderWorkspace({
+      rightRailTab: "sidechat",
+      mobileSideChatsOpen: true,
+      openFiles: ["README.md"],
+    });
+    const drawer = screen.getByTestId("side-chats-panel-drawer");
+    const close = within(drawer).getByRole("button", { name: "Close Side chat 1" });
+    await act(async () => fireEvent.click(close));
+    expect(close).not.toBeInTheDocument();
+    expect(openFileViewer).not.toHaveBeenCalled();
+  });
+
   it.each(["desktop button", "mobile button"])(
     "keeps a side chat, draft, and queue when close fails (%s)",
     async (entry) => {
@@ -3713,7 +3732,30 @@ describe("WorkspacePanel desktop menu commands", () => {
       expect(pane()).toHaveAttribute("data-focus", "page");
     });
 
+    it("keeps the surviving browser selected when the new browser was opened from Changes", async () => {
+      writePinnedWorkspaceTabs(["files", "subagents"]);
+      const { onRightRailTabChange, rerender } = renderWorkspace({
+        showBrowserTab: true,
+        rightRailTab: "changes",
+        openPanels: ["changes"],
+      });
+      chatBox.focus();
+      sendCommand({ command: "new-browser-tab", browserViewId: null });
+      rerender({ rightRailTab: "browser" });
+      expect(await screen.findByRole("tab", { name: "Browser 2" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      onRightRailTabChange.mockClear();
+
+      await act(async () => closeNewTab());
+      expect(pane()).toHaveTextContent(viewOf("browser-1"));
+      expect(onRightRailTabChange.mock.calls.map(([tab]) => tab)).not.toContain("changes");
+      expect(chatBox).not.toHaveFocus();
+    });
+
     it("returns to the shell it was opened from", async () => {
+      writeSessionWorkspaceState("conv_ws", { openBrowsers: [], selectedBrowserId: null });
       const { openTerminalTab, rerender } = renderWorkspace({
         showBrowserTab: true,
         openTerminals: ["terminal:zsh"],
@@ -3763,6 +3805,7 @@ describe("WorkspacePanel desktop menu commands", () => {
     );
 
     it("shows that shell again without taking focus from the chat box", async () => {
+      writeSessionWorkspaceState("conv_ws", { openBrowsers: [], selectedBrowserId: null });
       const { openTerminalTab, rerender } = renderWorkspace({
         showBrowserTab: true,
         openTerminals: ["terminal:zsh"],
