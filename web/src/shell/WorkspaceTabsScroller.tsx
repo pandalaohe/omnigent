@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode, useLayoutEffect, useRef } from "react";
+import { type KeyboardEvent, type ReactNode, type RefObject, useLayoutEffect, useRef } from "react";
 
 export const TAB_GAP = 2;
 export const CHIP_WIDTH = 24;
@@ -66,6 +66,7 @@ export function workspaceTabLayout(
   width: number,
   count: number,
   activeIndex: number,
+  overflowReservePx = 0,
 ): WorkspaceTabLayoutResult {
   if (count <= 0 || !Number.isFinite(width) || width <= 0) {
     return { mode: "full", visible: [], widths: [], width: 0, overflowCount: 0 };
@@ -92,9 +93,14 @@ export function workspaceTabLayout(
     };
   }
 
+  // Reserve the overflow picker's unbadged->badged expansion within priority-collapse
+  // so crossing the overflow boundary does not shrink the strip and pin +N open.
+  const budgetWidth =
+    overflowReservePx > 0 ? width - Math.min(overflowReservePx, Math.max(0, width - 1)) : width;
+
   const hasActive = activeIndex >= 0 && activeIndex < count;
   if (!hasActive) {
-    const capacity = Math.max(1, Math.floor((width + TAB_GAP) / (CHIP_WIDTH + TAB_GAP)));
+    const capacity = Math.max(0, Math.floor((budgetWidth + TAB_GAP) / (CHIP_WIDTH + TAB_GAP)));
     const visibleCount = Math.min(count, capacity);
     return {
       mode: "priority-collapse",
@@ -107,11 +113,11 @@ export function workspaceTabLayout(
 
   const inactiveCount = count - 1;
   const allChipsCost = inactiveCount * (CHIP_WIDTH + TAB_GAP);
-  const activeMin = Math.min(ACTIVE_MIN_WIDTH, width);
+  const activeMin = Math.min(ACTIVE_MIN_WIDTH, budgetWidth);
   const activeWidth = Math.floor(
-    Math.min(ACTIVE_MAX_WIDTH, Math.max(activeMin, width - allChipsCost)),
+    Math.min(ACTIVE_MAX_WIDTH, Math.max(activeMin, budgetWidth - allChipsCost)),
   );
-  const remainingForChips = Math.max(0, width - activeWidth - TAB_GAP);
+  const remainingForChips = Math.max(0, budgetWidth - activeWidth - TAB_GAP);
   const maxChips = Math.floor((remainingForChips + TAB_GAP) / (CHIP_WIDTH + TAB_GAP));
   const visibleChips = Math.min(inactiveCount, maxChips);
   const visibleTotal = 1 + visibleChips;
@@ -138,15 +144,35 @@ function focusTargetOfTab(tab: HTMLElement): HTMLElement {
 /** Fit tabs to the strip with priority collapse; excess tabs use the panel picker. */
 export function WorkspaceTabsScroller({
   children,
+  overflowReservePx = 0,
+  hasOverflowBadge = false,
+  trailingPickerRef,
+  unbadgedPickerWidthPx = 24,
+  badgedPickerWidthPx = 48,
   onLayoutChange,
 }: {
   children: ReactNode;
+  overflowReservePx?: number;
+  hasOverflowBadge?: boolean;
+  trailingPickerRef?: RefObject<HTMLElement | null>;
+  unbadgedPickerWidthPx?: number;
+  badgedPickerWidthPx?: number;
   onLayoutChange?: (info: WorkspaceTabStripLayoutInfo) => void;
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const onLayoutChangeRef = useRef(onLayoutChange);
   onLayoutChangeRef.current = onLayoutChange;
+  const overflowReservePxRef = useRef(overflowReservePx);
+  overflowReservePxRef.current = overflowReservePx;
+  const hasOverflowBadgeRef = useRef(hasOverflowBadge);
+  hasOverflowBadgeRef.current = hasOverflowBadge;
+  const trailingPickerRefLatest = useRef(trailingPickerRef);
+  trailingPickerRefLatest.current = trailingPickerRef;
+  const pickerWidthsRef = useRef({ unbadged: unbadgedPickerWidthPx, badged: badgedPickerWidthPx });
+  pickerWidthsRef.current = { unbadged: unbadgedPickerWidthPx, badged: badgedPickerWidthPx };
   const lastReportedRef = useRef<WorkspaceTabStripLayoutInfo | null>(null);
+  const prevVisibleKeyRef = useRef<string | null>(null);
+  const reflowRafRef = useRef<number | null>(null);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
@@ -159,7 +185,30 @@ export function WorkspaceTabsScroller({
         (tab) =>
           tab.matches('[aria-current="true"]') || !!tab.querySelector('[aria-selected="true"]'),
       );
-      const result = workspaceTabLayout(viewport.clientWidth, tabs.length, activeIndex);
+      const viewportRectWidth = viewport.getBoundingClientRect().width;
+      const pickerRectWidth =
+        trailingPickerRefLatest.current?.current?.getBoundingClientRect().width ?? 0;
+      const { unbadged, badged } = pickerWidthsRef.current;
+      let widthForLayout = viewport.clientWidth;
+      let reserve = hasOverflowBadgeRef.current ? 0 : overflowReservePxRef.current;
+      if (viewportRectWidth > 0 && pickerRectWidth > 0) {
+        // Use the invariant viewport + picker sum so toggling +N never shifts the threshold.
+        const rowSpace = viewportRectWidth + pickerRectWidth;
+        widthForLayout = Math.floor(Math.max(1, rowSpace - unbadged));
+        reserve = Math.max(0, badged - unbadged);
+      }
+      const result = workspaceTabLayout(widthForLayout, tabs.length, activeIndex, reserve);
+      const visibleKey = result.visible.join(",");
+      if (prevVisibleKeyRef.current !== null && prevVisibleKeyRef.current !== visibleKey) {
+        if (reflowRafRef.current !== null) cancelAnimationFrame(reflowRafRef.current);
+        viewport.setAttribute("data-instant-reflow", "true");
+        reflowRafRef.current = requestAnimationFrame(() => {
+          reflowRafRef.current = null;
+          viewport.removeAttribute("data-instant-reflow");
+        });
+      }
+      prevVisibleKeyRef.current = visibleKey;
+
       if (result.mode === "priority-collapse") {
         viewport.setAttribute("data-priority-collapsed", "true");
       } else {
@@ -219,6 +268,10 @@ export function WorkspaceTabsScroller({
     viewport.addEventListener("workspace-tab-reveal", layout);
     layout();
     return () => {
+      if (reflowRafRef.current !== null) {
+        cancelAnimationFrame(reflowRafRef.current);
+        reflowRafRef.current = null;
+      }
       observer.disconnect();
       mutation.disconnect();
       viewport.removeEventListener("workspace-tab-reveal", layout);

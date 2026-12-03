@@ -100,9 +100,100 @@ describe("workspaceTabLayout", () => {
     expect(layout.overflowCount).toBe(0);
   });
 
-  it("caps wide tabs and handles an empty strip", () => {
+  it("caps wide tabs, sends all to overflow below 24px when activeIndex=-1, and handles empty strips", () => {
     expect(workspaceTabLayout(900, 2, 0).width).toBe(240);
     expect(workspaceTabLayout(0, 0, -1)).toMatchObject({ width: 0, visible: [] });
+    expect(workspaceTabLayout(23, 5, -1)).toEqual({
+      mode: "priority-collapse",
+      visible: [],
+      widths: [],
+      width: 24,
+      overflowCount: 5,
+    });
+  });
+
+  it("avoids overflow-badge sticking or looping across threshold shrink-then-grow and disables transition on visible-set switches", async () => {
+    // 12 tabs fit as 11 chips + 104px active tab at 390px. With invariant rowSpace =
+    // viewport + picker (unbadged 24px, badged 46px with max budget 48px), crossing
+    // 438px -> 437px -> 438px toggles overflow cleanly without sticking or oscillating.
+    let rowSpace = 438;
+    let pickerWidth = 24;
+    let resizeCb: ResizeObserverCallback | null = null;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          resizeCb = cb;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const pickerEl = document.createElement("span");
+    pickerEl.getBoundingClientRect = () => rect(0, pickerWidth);
+    const trailingPickerRef = { current: pickerEl };
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(
+      () => rowSpace - pickerWidth,
+    );
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, rowSpace - pickerWidth),
+    );
+    const tabs = (selected: number) =>
+      Array.from({ length: 12 }, (_, index) => (
+        <div key={index} data-workspace-tab aria-current={index === selected}>
+          <button type="button">Close {index}</button>
+        </div>
+      ));
+    let overflowCount = 0;
+    const onLayoutChange = vi.fn((info: { overflowCount: number }) => {
+      overflowCount = info.overflowCount;
+    });
+    const { container, rerender } = render(
+      <WorkspaceTabsScroller
+        overflowReservePx={24}
+        hasOverflowBadge={false}
+        trailingPickerRef={trailingPickerRef}
+        unbadgedPickerWidthPx={24}
+        badgedPickerWidthPx={48}
+        onLayoutChange={onLayoutChange}
+      >
+        {tabs(0)}
+      </WorkspaceTabsScroller>,
+    );
+    expect(overflowCount).toBe(0);
+
+    // Shrink by 1px into overflow: even if badged picker only expands to 46px (leaving 2px less
+    // delta than 24px), rowSpace invariant keeps overflowCount stable at 1 with no loop.
+    rowSpace = 437;
+    act(() => resizeCb?.([], {} as ResizeObserver));
+    expect(overflowCount).toBe(1);
+    pickerWidth = 46;
+    act(() => resizeCb?.([], {} as ResizeObserver));
+    expect(overflowCount).toBe(1);
+
+    // Widen back +1px to 438px while badge is still mounted: overflow clears to 0 cleanly.
+    rowSpace = 438;
+    act(() => resizeCb?.([], {} as ResizeObserver));
+    expect(overflowCount).toBe(0);
+
+    // Switching to permanent panel (activeIndex -1) updates the visible set with data-instant-reflow.
+    const viewport = container.querySelector("[data-workspace-tabs-viewport]")!;
+    rowSpace = 204;
+    pickerWidth = 24;
+    rerender(
+      <WorkspaceTabsScroller
+        overflowReservePx={24}
+        hasOverflowBadge={false}
+        trailingPickerRef={trailingPickerRef}
+        unbadgedPickerWidthPx={24}
+        badgedPickerWidthPx={48}
+        onLayoutChange={onLayoutChange}
+      >
+        {tabs(-1)}
+      </WorkspaceTabsScroller>,
+    );
+    await act(async () => {});
+    expect(viewport).toHaveAttribute("data-instant-reflow", "true");
   });
 
   it("marks collapsed chips on inactive tabs, moves expanded state on switch, and reports layout", async () => {

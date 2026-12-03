@@ -16,7 +16,7 @@ interface BrowserUrlChange {
   conversationId: string;
   url: string;
   title?: string;
-  faviconUrl?: string;
+  faviconUrl?: string | null;
 }
 
 interface BrowserPagesBridge {
@@ -47,12 +47,16 @@ export function readSavedBrowserPage(
   };
 }
 
-/** Save a view's page for the signed-in user while its tab is open; other pages are ignored. */
+/**
+ * Save a view's page for the signed-in user while its tab is open; other pages are ignored.
+ * `faviconUrl === undefined` preserves an existing icon for the same URL (compatible with older
+ * shells), while `faviconUrl === null` clears it explicitly.
+ */
 export function saveBrowserPage(
   viewId: string,
   url: string | undefined,
   title?: string,
-  faviconUrl?: string,
+  faviconUrl?: string | null,
 ): void {
   const owner = getCurrentUserId();
   if (!owner) return;
@@ -61,14 +65,16 @@ export function saveBrowserPage(
   const openTabs = mainBrowserTabs(conversationId)?.tabs ?? state.openBrowsers ?? [];
   if (!openTabs.includes(tabId)) return;
   const saved = state.browserPages?.[tabId];
-  // An in-page navigation or redirect without a title/favicon keeps what this URL already learned.
+  // An in-page navigation or omitted field keeps what this URL already learned; null clears it.
   const sameUrl = saved?.owner === owner && saved.url === url;
   const knownTitle = sameUrl ? saved.title : undefined;
   const knownFavicon = sameUrl ? saved.faviconUrl : undefined;
+  const nextFavicon =
+    faviconUrl === null ? undefined : faviconUrl !== undefined ? faviconUrl : knownFavicon;
   const page = sanitizeSavedBrowserPage({
     url,
     title: title || knownTitle,
-    faviconUrl: faviconUrl || knownFavicon,
+    faviconUrl: nextFavicon,
     owner,
   });
   if (!page) return;
@@ -112,7 +118,12 @@ export function startSavingBrowserPages(): () => void {
       pending.set(change.conversationId, {
         ...change,
         title: change.title || (sameUrl ? previous.title : undefined),
-        faviconUrl: change.faviconUrl || (sameUrl ? previous.faviconUrl : undefined),
+        faviconUrl:
+          change.faviconUrl !== undefined
+            ? change.faviconUrl
+            : sameUrl
+              ? previous.faviconUrl
+              : undefined,
       });
       return;
     }

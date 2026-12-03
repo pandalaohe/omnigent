@@ -3,6 +3,7 @@ import { useLayoutEffect } from "react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitBrowserActionClaimed, emitBrowserActionRequest } from "@/lib/browserActionBus";
+import { readSavedBrowserPage } from "@/lib/browserTabPages";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { parseBrowserViewId } from "@/lib/browserTabs";
 import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
@@ -1263,14 +1264,15 @@ describe("browser soft tabs", () => {
     });
   });
 
-  it("tracks safe page favicons from live events, restore, and saved page state", async () => {
+  it("accepts only <=16KiB data:image favicons and clears stored favicons on explicit null", async () => {
     const viewId = browserViewId("session-fav", "docs");
+    const pngDataUrl = "data:image/png;base64,iVBORw==";
     let listener:
       | ((page: {
           conversationId: string;
           url?: string;
           title?: string;
-          faviconUrl?: string;
+          faviconUrl?: string | null;
         }) => void)
       | null = null;
     writeSessionWorkspaceState("session-fav", {
@@ -1280,7 +1282,7 @@ describe("browser soft tabs", () => {
         docs: {
           url: "https://docs.example/",
           title: "Docs",
-          faviconUrl: "https://docs.example/saved.png",
+          faviconUrl: "https://docs.example/saved-remote.png",
           owner: "user-a",
         },
       },
@@ -1291,7 +1293,7 @@ describe("browser soft tabs", () => {
           exists: true,
           url: "https://docs.example/",
           title: "Docs",
-          faviconUrl: "https://docs.example/live.png",
+          faviconUrl: pngDataUrl,
         }),
         onBrowserUrlChanged: (cb: typeof listener) => {
           listener = cb;
@@ -1302,8 +1304,41 @@ describe("browser soft tabs", () => {
 
     const { result } = renderHook(() => useBrowserTabs("session-fav"));
     await waitFor(() => {
-      expect(result.current.faviconFor("docs")).toBe("https://docs.example/live.png");
+      expect(result.current.faviconFor("docs")).toBe(pngDataUrl);
     });
+
+    // Omitting faviconUrl keeps what was stored for the same URL (compatible with older shells).
+    act(() => {
+      listener?.({
+        conversationId: viewId,
+        url: "https://docs.example/",
+        title: "Docs Renamed",
+      });
+    });
+    expect(readSavedBrowserPage(viewId)?.faviconUrl).toBe(pngDataUrl);
+
+    // Committed same-URL navigation with explicit null clears both live and persisted favicon.
+    act(() => {
+      listener?.({
+        conversationId: viewId,
+        url: "https://docs.example/",
+        title: "Docs Cleared",
+        faviconUrl: null,
+      });
+    });
+    expect(result.current.faviconFor("docs")).toBeUndefined();
+    expect(readSavedBrowserPage(viewId)?.faviconUrl).toBeUndefined();
+
+    // Remote http(s) or javascript: favicon values are never exposed.
+    act(() => {
+      listener?.({
+        conversationId: viewId,
+        url: "https://docs.example/remote",
+        title: "Remote",
+        faviconUrl: "https://docs.example/remote.png",
+      });
+    });
+    expect(result.current.faviconFor("docs")).toBeUndefined();
 
     act(() => {
       listener?.({

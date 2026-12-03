@@ -27,6 +27,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -116,6 +117,7 @@ import {
 import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
 import { ShellMenuEntry } from "./ShellMenuEntry";
 import { FileTypeIcon } from "./FileTypeIcon";
+import { sanitizeBrowserFaviconUrl } from "@/lib/sessionWorkspaceState";
 import {
   revealWorkspaceTab,
   WorkspaceTabsScroller,
@@ -233,7 +235,7 @@ function OpenTabMenu({
   children: ReactElement;
 }) {
   return (
-    <Tooltip open={tooltip ? undefined : false}>
+    <Tooltip>
       <ContextMenu>
         <TooltipTrigger asChild>
           <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
@@ -252,9 +254,11 @@ function OpenTabMenu({
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
-      <TooltipContent side="bottom">
-        <span>{tooltip ?? ""}</span>
-      </TooltipContent>
+      {tooltip ? (
+        <TooltipContent side="bottom">
+          <span>{tooltip}</span>
+        </TooltipContent>
+      ) : null}
     </Tooltip>
   );
 }
@@ -455,19 +459,20 @@ function NewTabMenu({
   );
 }
 
-/** Site favicon for a browser tab, falling back to the globe icon when absent or broken. */
+/** Site favicon for a browser tab, allowing only safe bounded data:image URIs with globe fallback. */
 function BrowserTabFavicon({ url }: { url?: string }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  if (!url || failedUrl === url) {
+  const safeDataUrl = sanitizeBrowserFaviconUrl(url);
+  if (!safeDataUrl || failedUrl === safeDataUrl) {
     return <GlobeIcon className="size-4 shrink-0" />;
   }
   return (
     <img
-      src={url}
+      src={safeDataUrl}
       alt=""
       aria-hidden
       className="size-4 shrink-0 rounded-xs object-contain"
-      onError={() => setFailedUrl(url)}
+      onError={() => setFailedUrl(safeDataUrl)}
     />
   );
 }
@@ -519,13 +524,13 @@ function WorkspaceStripTab({
               type="button"
               aria-label={`More actions for ${label}`}
               title="Tab actions"
-              className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-0 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
               onClick={(event) => event.stopPropagation()}
             >
               <EllipsisIcon className="size-3.5" />
             </button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" onCloseAutoFocus={(event) => event.preventDefault()}>
+          <DropdownMenuContent align="end">
             <SuppressBrowserView />
             <DropdownMenuItem disabled={!closeActions.close} onSelect={closeActions.close}>
               Close
@@ -547,7 +552,7 @@ function WorkspaceStripTab({
         <button
           type="button"
           aria-label={`Close ${label}`}
-          className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-0 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
           onClick={(event) => {
             event.stopPropagation();
             onClose();
@@ -599,7 +604,10 @@ function WorkspaceStripTab({
             onSelect();
           }
         }}
-        className={baseClass}
+        className={cn(
+          baseClass,
+          "focus-visible:outline-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        )}
       >
         {icon}
         <span className={cn("min-w-0 flex-1 truncate", collapsed && "sr-only")}>{label}</span>
@@ -620,7 +628,7 @@ function WorkspaceStripTab({
           aria-selected={active}
           title={useStyledChipTooltip ? undefined : tooltip}
           className={cn(
-            "flex min-w-0 flex-1 items-center",
+            "flex min-w-0 flex-1 items-center rounded-md focus-visible:outline-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
             collapsed ? "h-full justify-center gap-0" : "gap-1",
           )}
           onAuxClick={(event) => {
@@ -2265,12 +2273,29 @@ function WorkspacePanelImpl({
     if (closesShownFile) leaveFileRef.current(null, commit);
     else commit();
   };
+  const singleCloseFor = new Map<string, () => void>([
+    ...visibleOpenPanels.map((tab) => [tab, () => closePanel(tab)] as const),
+    ...openFiles.map((path) => [`file:${path}`, () => closeFile(path)] as const),
+    ...(canCloseShells ? openTerminals : [])
+      .filter((key) => !closingTerminalKeys.includes(key))
+      .map((key) => [key, () => closeTerminal(key)] as const),
+    ...(showBrowserTab ? browsers.tabs : []).map(
+      (tabId) => [`browser:${tabId}`, () => void closeBrowserTab(tabId)] as const,
+    ),
+    ...sideChats.tabs.map(
+      (childId) => [`sidechat:${childId}`, () => void closeSideChat(childId)] as const,
+    ),
+  ]);
   const closeActionsFor = (key: string): OpenTabCloseActions => ({
+    close: singleCloseFor.get(key),
     closeOthers: bulkClosableTabs.some((tab) => tab.key !== key)
       ? () => closeTabsExcept(key)
       : undefined,
     closeAll: bulkClosableTabs.length > 0 ? () => closeTabsExcept(null) : undefined,
   });
+  const pickerOverflowDescId = useId();
+  const pickerSlotRef = useRef<HTMLSpanElement>(null);
+  const hasPickerOverflowBadge = showOpenTabs && stripLayout.overflowCount > 0;
   const activeTabKey = panelOptions.find((option) => option.active)?.key ?? null;
   // The session and what its rail shows, apart from the browser tab a reopen selects itself.
   const railView = [
@@ -2469,7 +2494,14 @@ function WorkspacePanelImpl({
           {showOpenTabs && (
             <>
               {/* Open tabs fill the space before the pinned trailing controls. */}
-              <WorkspaceTabsScroller onLayoutChange={setStripLayout}>
+              <WorkspaceTabsScroller
+                overflowReservePx={24}
+                hasOverflowBadge={hasPickerOverflowBadge}
+                trailingPickerRef={pickerSlotRef}
+                unbadgedPickerWidthPx={24}
+                badgedPickerWidthPx={48}
+                onLayoutChange={setStripLayout}
+              >
                 {visibleOpenPanels.map((tab, index) => {
                   const { label, icon: Icon } = WORKSPACE_PANEL_TABS[tab];
                   const active =
@@ -2581,84 +2613,93 @@ function WorkspacePanelImpl({
           <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
             {showOpenTabs && newTabMenu("end")}
             {panelOptions.length > 0 && (
-              <DropdownMenu
-                onOpenChange={(isOpen) => {
-                  if (isOpen) markPickerKeyboard();
-                }}
-              >
-                <WorkspaceTabTooltip label="Select panel">
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      className={cn(
-                        "shrink-0",
-                        showOpenTabs && stripLayout.overflowCount > 0
-                          ? "h-6 w-auto gap-0.5 px-1.5 text-xs font-medium tabular-nums"
-                          : "size-6",
-                      )}
-                      aria-label="Select panel"
-                      disabled={pending}
-                    >
-                      {showOpenTabs && stripLayout.overflowCount > 0 && (
-                        <span aria-hidden>+{stripLayout.overflowCount}</span>
-                      )}
-                      <ChevronDownIcon className="size-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                </WorkspaceTabTooltip>
-                <DropdownMenuContent
-                  align="end"
-                  className="max-w-[min(32rem,calc(100vw-2rem))]"
-                  onPointerDown={markPickerPointer}
-                  // A press that began on the trigger selects on release, with no
-                  // pointerdown inside the menu.
-                  onPointerUp={markPickerPointer}
-                  onPointerDownOutside={markPickerPointer}
-                  onKeyDown={markPickerKeyboard}
-                  // Restoring focus after a mouse pick reopens the trigger's tooltip and
-                  // leaves it hanging; keyboard picks keep Radix's focus restore.
-                  onCloseAutoFocus={(event) => {
-                    if (pickerInputRef.current === "pointer") event.preventDefault();
+              <span ref={pickerSlotRef} className="inline-flex shrink-0">
+                <DropdownMenu
+                  onOpenChange={(isOpen) => {
+                    if (isOpen) markPickerKeyboard();
                   }}
                 >
-                  <SuppressBrowserView />
-                  <DropdownMenuLabel>Panels</DropdownMenuLabel>
-                  {panelOptions.map((option) => (
-                    <DropdownMenuItem
-                      key={option.key}
-                      onSelect={option.select}
-                      disabled={option.disabled}
-                      title={option.label}
-                      aria-current={option.active ? "true" : undefined}
-                    >
-                      <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                      {option.active && <CheckIcon className="size-4" aria-hidden />}
-                    </DropdownMenuItem>
-                  ))}
-                  {bulkClosableTabs.length > 0 && (
-                    <>
-                      <DropdownMenuSeparator />
-                      {/* With nothing shown there's no tab to keep, so "other" would mean all. */}
-                      <DropdownMenuItem
-                        disabled={
-                          activeTabKey === null ||
-                          !bulkClosableTabs.some((tab) => tab.key !== activeTabKey)
-                        }
-                        onSelect={() => {
-                          if (activeTabKey !== null) closeTabsExcept(activeTabKey);
-                        }}
+                  <WorkspaceTabTooltip label="Select panel">
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        className={cn(
+                          "shrink-0",
+                          hasPickerOverflowBadge
+                            ? "h-6 w-12 justify-center gap-0.5 px-1 text-xs font-medium tabular-nums"
+                            : "size-6",
+                        )}
+                        aria-label="Select panel"
+                        aria-describedby={hasPickerOverflowBadge ? pickerOverflowDescId : undefined}
+                        disabled={pending}
                       >
-                        Close other tabs
+                        {hasPickerOverflowBadge && (
+                          <>
+                            <span aria-hidden>+{stripLayout.overflowCount}</span>
+                            <span id={pickerOverflowDescId} className="sr-only">
+                              {stripLayout.overflowCount} hidden open{" "}
+                              {stripLayout.overflowCount === 1 ? "tab" : "tabs"}
+                            </span>
+                          </>
+                        )}
+                        <ChevronDownIcon className="size-3.5 shrink-0" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </WorkspaceTabTooltip>
+                  <DropdownMenuContent
+                    align="end"
+                    className="max-w-[min(32rem,calc(100vw-2rem))]"
+                    onPointerDown={markPickerPointer}
+                    // A press that began on the trigger selects on release, with no
+                    // pointerdown inside the menu.
+                    onPointerUp={markPickerPointer}
+                    onPointerDownOutside={markPickerPointer}
+                    onKeyDown={markPickerKeyboard}
+                    // Restoring focus after a mouse pick reopens the trigger's tooltip and
+                    // leaves it hanging; keyboard picks keep Radix's focus restore.
+                    onCloseAutoFocus={(event) => {
+                      if (pickerInputRef.current === "pointer") event.preventDefault();
+                    }}
+                  >
+                    <SuppressBrowserView />
+                    <DropdownMenuLabel>Panels</DropdownMenuLabel>
+                    {panelOptions.map((option) => (
+                      <DropdownMenuItem
+                        key={option.key}
+                        onSelect={option.select}
+                        disabled={option.disabled}
+                        title={option.label}
+                        aria-current={option.active ? "true" : undefined}
+                      >
+                        <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                        {option.active && <CheckIcon className="size-4" aria-hidden />}
                       </DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => closeTabsExcept(null)}>
-                        Close all tabs
-                      </DropdownMenuItem>
-                    </>
-                  )}
-                </DropdownMenuContent>
-              </DropdownMenu>
+                    ))}
+                    {bulkClosableTabs.length > 0 && (
+                      <>
+                        <DropdownMenuSeparator />
+                        {/* With nothing shown there's no tab to keep, so "other" would mean all. */}
+                        <DropdownMenuItem
+                          disabled={
+                            activeTabKey === null ||
+                            !bulkClosableTabs.some((tab) => tab.key !== activeTabKey)
+                          }
+                          onSelect={() => {
+                            if (activeTabKey !== null) closeTabsExcept(activeTabKey);
+                          }}
+                        >
+                          Close other tabs
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onSelect={() => closeTabsExcept(null)}>
+                          Close all tabs
+                        </DropdownMenuItem>
+                      </>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </span>
             )}
             <WorkspaceTabTooltip
               label={maximized ? "Exit full screen" : "Full screen"}

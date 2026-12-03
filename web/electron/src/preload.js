@@ -723,7 +723,7 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
    * Whether a view already exists for a conversation — lets a re-mounting pane
    * re-attach it without waiting for a fresh create event.
    * @param {string} conversationId
-   * @returns {Promise<{ exists: boolean, url?: string, pendingUrl?: string, title?: string, faviconUrl?: string, canGoBack?: boolean, canGoForward?: boolean }>}
+   * @returns {Promise<{ exists: boolean, url?: string, pendingUrl?: string, title?: string, faviconUrl?: string | null, canGoBack?: boolean, canGoForward?: boolean }>}
    */
   browserHasView: (conversationId) =>
     ipcRenderer.invoke("omnigent:browser-has-view", { conversationId }),
@@ -803,7 +803,7 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   /**
    * Subscribe to URL, title and favicon changes, including background views, so the
    * address bar and tab labels stay current. Returns an unsubscribe.
-   * @param {(payload: { conversationId: string, url: string, title?: string, faviconUrl?: string }) => void} callback
+   * @param {(payload: { conversationId: string, url: string, title?: string, faviconUrl?: string | null }) => void} callback
    * @returns {() => void}
    */
   onBrowserUrlChanged: (callback) => {

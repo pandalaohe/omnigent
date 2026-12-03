@@ -5,7 +5,7 @@ import { browserPageLabel } from "@/lib/browserPageLabel";
 import { readSavedBrowserPage, saveBrowserPage } from "@/lib/browserTabPages";
 import { AGENT_BROWSER_TAB_ID, browserViewId, browserViewOwnerId } from "@/lib/browserTabs";
 import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
-import { resolveIdentity, subscribeIdentity } from "@/lib/identity";
+import { getCurrentUserId, resolveIdentity, subscribeIdentity } from "@/lib/identity";
 import type { BrowserHostOptions } from "@/lib/nativeBridge";
 import { previewHostOptions, withPreviewHostRetry } from "@/lib/previewHostOptions";
 import { onInAppLinkOpen } from "@/lib/openLinkInApp";
@@ -13,6 +13,7 @@ import {
   isPersistableBrowserUrl,
   readSessionWorkspaceState,
   sanitizeBrowserFaviconUrl,
+  type SavedBrowserPage,
   writeSessionWorkspaceState,
 } from "@/lib/sessionWorkspaceState";
 import {
@@ -46,7 +47,7 @@ interface BrowserTabsState {
 interface BrowserPage {
   url?: string;
   title?: string;
-  faviconUrl?: string;
+  faviconUrl?: string | null;
 }
 
 interface BrowserTabsBridge {
@@ -339,17 +340,38 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
     const unsubscribe = bridge.onBrowserUrlChanged?.((page) => {
       if (!active || !viewIds.has(page.conversationId)) return;
       updated.add(page.conversationId);
-      const faviconUrl = sanitizeBrowserFaviconUrl(page.faviconUrl);
+      const nextFavicon =
+        page.faviconUrl === null ? null : sanitizeBrowserFaviconUrl(page.faviconUrl);
+      const previous = snapshots.get(page.conversationId);
+      const sameUrl = previous != null && page.url !== undefined && previous.url === page.url;
+      const effectiveFavicon =
+        page.faviconUrl === null
+          ? undefined
+          : nextFavicon !== undefined
+            ? nextFavicon
+            : sameUrl && previous.faviconUrl !== null
+              ? sanitizeBrowserFaviconUrl(previous.faviconUrl)
+              : undefined;
       if (isPersistableBrowserUrl(page.url)) {
-        const previous = snapshots.get(page.conversationId);
-        const sameUrl = previous?.url === page.url;
         snapshots.set(page.conversationId, {
           url: page.url,
-          title: page.title || (sameUrl ? previous.title : undefined),
-          faviconUrl: faviconUrl || (sameUrl ? previous.faviconUrl : undefined),
+          title: page.title || (sameUrl ? previous?.title : undefined),
+          faviconUrl:
+            nextFavicon === null
+              ? null
+              : nextFavicon !== undefined
+                ? nextFavicon
+                : sameUrl
+                  ? previous?.faviconUrl
+                  : undefined,
         });
+        syncSavedPage(page.conversationId);
       }
-      setPage(page.conversationId, { url: page.url, title: page.title, faviconUrl });
+      setPage(page.conversationId, {
+        url: page.url,
+        title: page.title,
+        faviconUrl: effectiveFavicon,
+      });
     });
     const unsubscribeClosed = bridge.onBrowserViewClosed?.(({ conversationId: viewId }) => {
       if (viewIds.has(viewId)) updated.add(viewId);
@@ -368,11 +390,16 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
           return;
         }
         const url = page.url && page.url !== "about:blank" ? page.url : page.pendingUrl;
-        const faviconUrl = sanitizeBrowserFaviconUrl(page.faviconUrl);
+        const nextFavicon =
+          page.faviconUrl === null ? null : sanitizeBrowserFaviconUrl(page.faviconUrl);
         // A tab added after its view's first navigation saves that page here.
-        snapshots.set(viewId, { url, title: page.title, faviconUrl });
+        snapshots.set(viewId, { url, title: page.title, faviconUrl: nextFavicon });
         syncSavedPage(viewId);
-        setPage(viewId, { url, title: page.title, faviconUrl });
+        setPage(viewId, {
+          url,
+          title: page.title,
+          faviconUrl: nextFavicon ?? undefined,
+        });
         await resolveIdentity();
         syncSavedPage(viewId);
       } catch {
@@ -388,6 +415,10 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
     };
   }, [viewIdsKey]);
 
+  // Lazy per-render cache so saved fallback favicons parse storage at most once per render.
+  let cachedStoredPages: Record<string, SavedBrowserPage> | null | undefined;
+  let cachedOwner: string | null | undefined;
+
   const labelFor = (tabId: string, index: number): string =>
     browserPageLabel(pages[browserViewId(conversationId, tabId)], `Browser ${index + 1}`);
   const pageFor = (tabId: string): (BrowserPage & { fromStorage: boolean }) | undefined =>
@@ -399,8 +430,13 @@ export function useBrowserPageLabels(conversationId: string, tabIds: readonly st
       if (!live.url || live.url === "about:blank") return undefined;
       return sanitizeBrowserFaviconUrl(live.faviconUrl);
     }
-    const saved = readSavedBrowserPage(viewId);
-    return saved ? sanitizeBrowserFaviconUrl(saved.faviconUrl) : undefined;
+    if (cachedOwner === undefined) cachedOwner = getCurrentUserId();
+    if (!cachedOwner) return undefined;
+    if (cachedStoredPages === undefined) {
+      cachedStoredPages = readSessionWorkspaceState(conversationId).browserPages ?? null;
+    }
+    const saved = cachedStoredPages?.[tabId];
+    return saved?.owner === cachedOwner ? sanitizeBrowserFaviconUrl(saved.faviconUrl) : undefined;
   };
   return { labelFor, pageFor, faviconFor };
 }

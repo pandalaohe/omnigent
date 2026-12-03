@@ -4409,9 +4409,10 @@ describe("WorkspacePanel desktop menu commands", () => {
 });
 
 describe("WorkspacePanel priority collapse and icons", () => {
-  it("renders file-type icons on file tabs and site favicons with globe fallback on browser tabs", async () => {
+  it("renders file-type icons on file tabs and data:image favicons (never remote URLs) on browser tabs", async () => {
     const viewA = browserViewId("conv_icons", "a");
     const viewB = browserViewId("conv_icons", "b");
+    const dataFavicon = "data:image/png;base64,iVBORw==";
     writeSessionWorkspaceState("conv_icons", {
       openBrowsers: ["a", "b"],
       selectedBrowserId: "a",
@@ -4424,10 +4425,15 @@ describe("WorkspacePanel priority collapse and icons", () => {
                 exists: true,
                 url: "https://docs.example/",
                 title: "Docs",
-                faviconUrl: "https://docs.example/favicon.ico",
+                faviconUrl: dataFavicon,
               }
             : id === viewB
-              ? { exists: true, url: "https://plain.example/", title: "Plain" }
+              ? {
+                  exists: true,
+                  url: "https://plain.example/",
+                  title: "Plain",
+                  faviconUrl: "https://plain.example/remote-unfetched.ico",
+                }
               : { exists: false },
         ),
       },
@@ -4444,20 +4450,24 @@ describe("WorkspacePanel priority collapse and icons", () => {
       .getByRole("toolbar", { name: "Workspace tabs" })
       .querySelector("[data-workspace-tabs-viewport]")!;
     expect(viewport.querySelectorAll("[data-file-type-icon], [data-file-type]")).toHaveLength(2);
-    const favicon = viewport.querySelector<HTMLImageElement>(
-      'img[src="https://docs.example/favicon.ico"]',
-    );
+    const favicon = viewport.querySelector<HTMLImageElement>(`img[src="${dataFavicon}"]`);
     expect(favicon).not.toBeNull();
+    // Remote http(s) URLs must never reach an eager <img> in the renderer.
+    expect(viewport.querySelector('img[src^="http"]')).toBeNull();
     // Broken favicon falls back cleanly to the globe icon.
     fireEvent.error(favicon!);
-    expect(viewport.querySelector('img[src="https://docs.example/favicon.ico"]')).toBeNull();
+    expect(viewport.querySelector(`img[src="${dataFavicon}"]`)).toBeNull();
   });
 
-  it("collapses inactive tabs to 24px icon chips, caps the active tab, and switches on click or arrow keys", async () => {
+  it("collapses inactive tabs to 24px inset-focus chips, enables Close in More menu with Escape focus restore, and exposes picker overflow description", async () => {
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(280);
-    const { openFileViewer, rerender } = renderWorkspace({
+    const guardFileNavigation = vi.fn((_path: string | null, _opt: unknown, commit: () => void) =>
+      commit(),
+    );
+    const { openFileViewer, onCloseFile, rerender } = renderWorkspace({
       openFiles: ["src/a.ts", "src/b.py", "src/c.md", "src/d.json"],
       selectedFilePath: "src/b.py",
+      fileGuard: guardFileNavigation,
     });
 
     const viewport = screen
@@ -4467,15 +4477,25 @@ describe("WorkspacePanel priority collapse and icons", () => {
     expect(tabs).toHaveLength(4);
     expect(tabs[0]).toHaveAttribute("data-collapsed-chip", "true");
     expect(tabs[0].style.width).toBe("24px");
+    // Chips use inset focus indicator rather than clipped outward outline.
+    expect(tabs[0].className).toContain("focus-visible:ring-inset");
     expect(tabs[1]).not.toHaveAttribute("data-collapsed-chip");
     expect(Number.parseFloat(tabs[1].style.width)).toBeLessThanOrEqual(180);
-    expect(tabs[2]).toHaveAttribute("data-collapsed-chip", "true");
-    expect(tabs[3]).toHaveAttribute("data-collapsed-chip", "true");
 
-    // Active tab exposes working More (...) menu + Close control; chips hide per-tab Close.
+    // Active tab's More (...) menu enables Close, runs guardFileNavigation on Escape/Cancel check, and restores focus on Escape.
     const moreBtn = screen.getByRole("button", { name: "More actions for b.py" });
     fireEvent.pointerDown(moreBtn, { button: 0 });
-    expect(await screen.findByRole("menuitem", { name: "Close other tabs" })).toBeInTheDocument();
+    const closeItem = await screen.findByRole("menuitem", { name: "Close" });
+    expect(closeItem).not.toHaveAttribute("aria-disabled", "true");
+    expect(closeItem).not.toHaveAttribute("data-disabled");
+    fireEvent.keyDown(closeItem, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(moreBtn));
+
+    fireEvent.pointerDown(moreBtn, { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Close" }));
+    expect(guardFileNavigation).toHaveBeenCalledTimes(1);
+    expect(onCloseFile).toHaveBeenCalledWith("src/b.py");
 
     // Clicking a chip switches selection, and ArrowRight navigates across chips.
     fireEvent.click(tabs[2]);
@@ -4491,7 +4511,7 @@ describe("WorkspacePanel priority collapse and icons", () => {
     expect(document.activeElement).toBe(updated[3]);
   });
 
-  it("shows overflow count on Select panel when even chips do not fit", () => {
+  it("shows overflow count and accessible description on Select panel when chips exceed width", () => {
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(160);
     renderWorkspace({
       openFiles: Array.from({ length: 10 }, (_, idx) => `src/file-${idx}.ts`),
@@ -4499,5 +4519,8 @@ describe("WorkspacePanel priority collapse and icons", () => {
     });
     const picker = screen.getByRole("button", { name: "Select panel" });
     expect(picker.textContent).toContain("+");
+    const descId = picker.getAttribute("aria-describedby");
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(descId!)?.textContent).toMatch(/\d+.*hidden/i);
   });
 });

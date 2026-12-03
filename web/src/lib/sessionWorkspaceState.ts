@@ -196,24 +196,20 @@ export function isPersistableBrowserUrl(url: unknown): url is string {
   }
 }
 
-/** Keep only safe http(s) URLs and <=16KB data:image/ URIs declared by the page. */
+const utf8Encoder = new TextEncoder();
+
+/** Keep only <=16KiB-byte data:image/ URIs already resolved by the shell; never remote URLs. */
 export function sanitizeBrowserFaviconUrl(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
-  if (trimmed === "" || trimmed.length > MAX_BROWSER_FAVICON_URL_LENGTH) return undefined;
-  if (/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(trimmed)) return trimmed;
-  try {
-    const parsed = new URL(trimmed);
-    if (
-      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
-      !carriesCredential(parsed)
-    ) {
-      return trimmed;
-    }
-  } catch {
+  if (
+    trimmed === "" ||
+    !/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(trimmed) ||
+    utf8Encoder.encode(trimmed).length > MAX_BROWSER_FAVICON_URL_LENGTH
+  ) {
     return undefined;
   }
-  return undefined;
+  return trimmed;
 }
 
 /** A saved page, or null without an owner or for an invalid URL or recognized credential. */

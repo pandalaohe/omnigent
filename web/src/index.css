@@ -1169,7 +1169,8 @@ select optgroup {
   transition: none;
 }
 
-.workspace-panel-motion[data-resizing] [data-workspace-tab] {
+.workspace-panel-motion[data-resizing] [data-workspace-tab],
+[data-workspace-tabs-viewport][data-instant-reflow] [data-workspace-tab] {
   transition-duration: 0s;
 }
 

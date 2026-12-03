@@ -19,6 +19,15 @@ from tests.browser_ui.files.test_file_line_navigation import (
 seeded_session = seeded_session_fixture
 
 
+def _wait_for_settled_tabs(page: Page) -> None:
+    """Wait for tab strip CSS width transitions to settle before sampling geometry."""
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('[data-workspace-tab]')].every((el) =>
+            el.getAnimations().every((anim) => anim.playState !== 'running')
+        )"""
+    )
+
+
 def _open_file_tabs(
     page: Page, seeded_session: BrowserSession, files: dict[str, str], width: int
 ) -> Locator:
@@ -84,6 +93,7 @@ def test_workspace_tabs_shrink_before_showing_icons(
 
     # The tabs keep their labels, truncated to fit, and the strip doesn't scroll.
     expect(viewport.locator("[data-collapsed-chip]")).to_have_count(0)
+    _wait_for_settled_tabs(page)
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     assert tabs.evaluate_all("""tabs => tabs.every((tab) => {
         const label = tab.querySelector('span.truncate');
@@ -103,6 +113,7 @@ def test_workspace_tab_overflow(
     viewport = toolbar.locator("[data-workspace-tabs-viewport]")
     expect(viewport).to_be_visible(timeout=30_000)
     # Inactive tabs collapse to 24px icon chips; active tab stays compact and never overflows.
+    _wait_for_settled_tabs(page)
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     visible_tabs = viewport.locator("[data-workspace-tab]:visible")
     visible_count = visible_tabs.count()
@@ -184,6 +195,7 @@ def test_workspace_tab_overflow(
         viewport.get_by_role("button", name=f"Close {path.split('/')[-1]}", exact=True).click()
     # With only two files left, both close controls fit without scrolling.
     expect(viewport.locator("[data-workspace-tab]:visible")).to_have_count(2)
+    _wait_for_settled_tabs(page)
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=Path(output_path) / f"two-tabs-{width}.png")
     viewport.locator(f'[data-workspace-tab][data-tab-title="{paths[0]}"]').click()
