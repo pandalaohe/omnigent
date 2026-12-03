@@ -4,7 +4,6 @@ import {
   classifyFilePanelKind,
   classifyWorkspacePanelKind,
   isPanelKind,
-  isWidePanelKind,
   PANEL_KINDS,
   panelKindFamily,
 } from "./panelKind";
@@ -72,16 +71,6 @@ describe("panelKind", () => {
 
     expect(panelKindFamily("browser")).toBe("browser");
     expect(panelKindFamily("gadget")).toBe("browser");
-
-    expect(isWidePanelKind("files")).toBe(false);
-    expect(isWidePanelKind("subagents")).toBe(false);
-    expect(isWidePanelKind("terminal")).toBe(false);
-    expect(isWidePanelKind("file")).toBe(true);
-    expect(isWidePanelKind("html")).toBe(true);
-    expect(isWidePanelKind("pdf")).toBe(true);
-    expect(isWidePanelKind("media")).toBe(true);
-    expect(isWidePanelKind("browser")).toBe(true);
-    expect(isWidePanelKind("gadget")).toBe(true);
   });
 
   it("classifies every right-rail tab including archive vs changes and empty", () => {

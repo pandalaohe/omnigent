@@ -1457,6 +1457,14 @@ export function supportsFitWindowToRightSidebar(): boolean {
   );
 }
 
+/** Whether the desktop shell emits `onFitTarget` alongside `fit` / `release`. */
+export function supportsRightSidebarFitTarget(): boolean {
+  return (
+    supportsFitWindowToRightSidebar() &&
+    typeof electronApi()?.rightSidebarWindow?.onFitTarget === "function"
+  );
+}
+
 /** Ask a supporting shell to fit the window to `need` CSS px of content width. */
 export function fitWindowToRightSidebar(need: number): void {
   if (!supportsFitWindowToRightSidebar()) return;

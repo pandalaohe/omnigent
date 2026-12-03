@@ -68,11 +68,6 @@ export function panelKindFamily(kind: PanelKind): PanelKindFamily {
   }
 }
 
-/** Whether `kind` displays wide content whose middle column stays locked on window resize. */
-export function isWidePanelKind(kind: PanelKind): boolean {
-  return panelKindFamily(kind) !== "normal";
-}
-
 /** Classify an opened file path and active surface into its document/media panel kind. */
 export function classifyFilePanelKind(
   path: string,

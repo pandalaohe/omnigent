@@ -25,6 +25,7 @@ import {
   reportRightSidebarVisibility,
   resetRightSidebarWindowTracking,
   subscribeRightSidebarFitTarget,
+  supportsRightSidebarFitTarget,
   onNativeNotificationActivated,
   onNativeSidebarDrag,
   PRE_MANIFEST_BASELINE,
@@ -1044,16 +1045,20 @@ describe("right sidebar window bridge", () => {
 
   it("subscribes to fit targets cleanly and tolerates missing or failing handlers", () => {
     const calls: number[] = [];
+    expect(supportsRightSidebarFitTarget()).toBe(false);
     expect(() => subscribeRightSidebarFitTarget((w) => calls.push(w))()).not.toThrow();
 
     const listeners: ((w: number) => void)[] = [];
     const unsubSpy = vi.fn();
     installRightSidebarWindow({
+      fit: vi.fn(),
+      release: vi.fn(),
       onFitTarget: (cb: (w: number) => void) => {
         listeners.push(cb);
         return unsubSpy;
       },
     });
+    expect(supportsRightSidebarFitTarget()).toBe(true);
     const unsubscribe = subscribeRightSidebarFitTarget((w) => calls.push(w));
     listeners[0]?.(1640);
     expect(calls).toEqual([1640]);

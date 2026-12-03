@@ -15,7 +15,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { isWidePanelKind, panelKindFamily, type PanelKind } from "@/lib/panelKind";
+import { panelKindFamily, type PanelKind } from "@/lib/panelKind";
 import {
   CHAT_RESERVE_DEFAULT_PX,
   effectiveChatPreferredWidth,
@@ -232,11 +232,20 @@ interface WideAnchorState {
   chatWidth: number;
   unrememberedWideDefault: number | null;
   lastWindowWidth: number;
+  lastReservedPx: number;
 }
 
 interface FitTargetState {
   startWidth: number;
   targetWidth: number;
+  alreadyAtTarget: boolean;
+}
+
+export interface UseResizableInlinePanelOptions {
+  /** Subscribe to inner CSS width targets emitted before programmatic desktop fit resizes. */
+  subscribeFitTarget?: (callback: (targetInnerWidthPx: number) => void) => () => void;
+  /** Disable wide-content middle locking (e.g. collapsed rail or legacy fit shells without targets). */
+  wideResizeLockEnabled?: boolean;
 }
 
 /**
@@ -253,7 +262,7 @@ export function useResizableInlinePanel(
   chatMinWidthPx = CHAT_MIN_WIDTH_PX,
   canvasMode = false,
   dragScopeKey: string | null = sessionId,
-  subscribeFitTarget?: (callback: (targetInnerWidthPx: number) => void) => () => void,
+  options?: UseResizableInlinePanelOptions,
 ) {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const prefs = useSyncExternalStore(
@@ -306,6 +315,9 @@ export function useResizableInlinePanel(
   const chatPreferred = effectiveChatPreferredWidth(prefs);
   const chatAutoMin = canvasMode ? chatMinWidthPx : Math.max(chatMinWidthPx, chatMinSetting);
 
+  const subscribeFitTarget = options?.subscribeFitTarget;
+  const wideResizeLockEnabled = options?.wideResizeLockEnabled ?? true;
+
   const manualEntry =
     effectiveItemId !== null ? itemStates.current.get(effectiveItemId) : undefined;
   const rememberedKind =
@@ -317,11 +329,14 @@ export function useResizableInlinePanel(
       : family === "wide"
         ? prefs.inlinePanelWideWidthPx
         : undefined;
-  const isWideContent = !canvasMode && effectiveKind !== null && isWidePanelKind(effectiveKind);
+  const isWideLockActive =
+    wideResizeLockEnabled && !canvasMode && effectiveKind !== null && family !== "normal";
   const viewportWidth = typeof window === "undefined" ? null : window.innerWidth;
 
   const prevWideAnchor = wideAnchorRef.current;
-  const wideAnchorKey = isWideContent
+  // Omit `reservedPx` from `wideAnchorKey` so viewport-driven sidebar clamps preserve the lock
+  // while stationary sidebar toggles/drags re-anchor below.
+  const wideAnchorKey = isWideLockActive
     ? [
         sessionId ?? "",
         effectiveKind,
@@ -329,7 +344,6 @@ export function useResizableInlinePanel(
         fitPx ?? "",
         rememberedKind ?? "",
         familyWidthPref ?? "",
-        reservedPx,
         chatAutoMin,
         chatMinWidthPx,
         resetVersion,
@@ -338,46 +352,52 @@ export function useResizableInlinePanel(
       ].join("|")
     : null;
 
-  const needsUnrememberedWideDefault =
-    isWideContent &&
-    !hasFit &&
-    rememberedKind === undefined &&
-    family === "wide" &&
-    familyWidthPref === undefined;
   const reusedWideAnchor =
-    isWideContent && prevWideAnchor !== null && prevWideAnchor.anchorKey === wideAnchorKey;
+    isWideLockActive && prevWideAnchor !== null && prevWideAnchor.anchorKey === wideAnchorKey;
+  const viewportChanged =
+    reusedWideAnchor && viewportWidth !== null && viewportWidth !== prevWideAnchor.lastWindowWidth;
+  const stationarySidebarChange =
+    reusedWideAnchor && !viewportChanged && reservedPx !== prevWideAnchor.lastReservedPx;
 
   let isProgrammaticFit = false;
   let clearFitTargetAfterCommit = false;
-  if (
-    reusedWideAnchor &&
-    viewportWidth !== null &&
-    viewportWidth !== prevWideAnchor.lastWindowWidth
-  ) {
+  if (reusedWideAnchor) {
     const activeFit = fitTargetRef.current;
     if (activeFit !== null) {
-      const deltaFromStart = viewportWidth - activeFit.startWidth;
-      const targetDelta = activeFit.targetWidth - activeFit.startWidth;
-      const reached = Math.abs(viewportWidth - activeFit.targetWidth) <= 2;
-      const sameDirection =
-        targetDelta === 0
-          ? reached
-          : deltaFromStart * targetDelta >= 0 &&
-            Math.abs(deltaFromStart) <= Math.abs(targetDelta) + 4;
-      if (reached || sameDirection) {
+      const targetReached =
+        viewportWidth !== null && Math.abs(viewportWidth - activeFit.targetWidth) <= 2;
+      if (targetReached && (activeFit.alreadyAtTarget || viewportChanged)) {
         isProgrammaticFit = true;
-        if (reached) clearFitTargetAfterCommit = true;
-      } else {
         clearFitTargetAfterCommit = true;
+      } else if (viewportChanged && viewportWidth !== null) {
+        const deltaFromStart = viewportWidth - activeFit.startWidth;
+        const targetDelta = activeFit.targetWidth - activeFit.startWidth;
+        const sameDirection =
+          targetDelta === 0
+            ? targetReached
+            : deltaFromStart * targetDelta >= 0 &&
+              Math.abs(deltaFromStart) <= Math.abs(targetDelta) + 4;
+        if (sameDirection) {
+          isProgrammaticFit = true;
+        } else {
+          clearFitTargetAfterCommit = true;
+        }
       }
     }
   }
 
-  const unrememberedWideDefault = needsUnrememberedWideDefault
-    ? reusedWideAnchor && prevWideAnchor.unrememberedWideDefault !== null
+  const needsUnrememberedWideDefault =
+    effectiveKind !== null &&
+    !hasFit &&
+    rememberedKind === undefined &&
+    family === "wide" &&
+    familyWidthPref === undefined;
+  const unrememberedWideDefault =
+    isWideLockActive && needsUnrememberedWideDefault && reusedWideAnchor && !stationarySidebarChange
       ? prevWideAnchor.unrememberedWideDefault
-      : wideDefaultWidthPx(normalWidth, reservedPx)
-    : null;
+      : needsUnrememberedWideDefault
+        ? wideDefaultWidthPx(normalWidth, reservedPx)
+        : null;
 
   let desired: number;
   if (effectiveKind === null) {
@@ -395,57 +415,48 @@ export function useResizableInlinePanel(
     desired = normalWidth;
   }
 
-  let resolvedWidth: number;
-  let nextWideAnchor: WideAnchorState | null = null;
-  if (!isWideContent) {
-    if (effectiveKind === null) {
-      resolvedWidth = clamp(normalWidth, minWidthPx, reservedPx, chatMinWidthPx);
-    } else if (manualEntry !== undefined) {
-      resolvedWidth = clamp(manualEntry.px, minWidthPx, reservedPx, chatMinWidthPx);
-    } else {
-      resolvedWidth = computeAutoWidth(
-        desired,
-        minWidthPx,
-        reservedPx,
-        chatMinWidthPx,
-        chatAutoMin,
-      );
-    }
-  } else if (reusedWideAnchor && (!isProgrammaticFit || manualEntry !== undefined)) {
-    // Keep the middle column locked on window resize until the right panel hits PminEff.
-    resolvedWidth =
-      viewportWidth === null
-        ? clamp(desired, minWidthPx, reservedPx, chatMinWidthPx)
-        : clamp(
-            viewportWidth - reservedPx - GAP_PX - prevWideAnchor.chatWidth,
-            minWidthPx,
-            reservedPx,
-            chatMinWidthPx,
-          );
-    nextWideAnchor = {
-      anchorKey: wideAnchorKey!,
-      chatWidth: prevWideAnchor.chatWidth,
-      unrememberedWideDefault,
-      lastWindowWidth: viewportWidth ?? prevWideAnchor.lastWindowWidth,
-    };
-  } else {
-    resolvedWidth =
-      manualEntry !== undefined
+  const baselineWidth =
+    effectiveKind === null
+      ? clamp(normalWidth, minWidthPx, reservedPx, chatMinWidthPx)
+      : manualEntry !== undefined
         ? clamp(manualEntry.px, minWidthPx, reservedPx, chatMinWidthPx)
         : computeAutoWidth(desired, minWidthPx, reservedPx, chatMinWidthPx, chatAutoMin);
-    const available = viewportWidth === null ? null : viewportWidth - reservedPx - GAP_PX;
-    const chatWidth =
-      available === null
-        ? chatAutoMin
-        : manualEntry !== undefined
-          ? available - resolvedWidth
-          : Math.max(chatAutoMin, available - resolvedWidth);
-    nextWideAnchor = {
-      anchorKey: wideAnchorKey!,
-      chatWidth,
-      unrememberedWideDefault,
-      lastWindowWidth: viewportWidth ?? 0,
-    };
+
+  const keepAnchoredChatWidth =
+    reusedWideAnchor &&
+    !stationarySidebarChange &&
+    (!isProgrammaticFit || manualEntry !== undefined);
+
+  let resolvedWidth = baselineWidth;
+  let nextWideAnchor: WideAnchorState | null = null;
+  if (isWideLockActive) {
+    if (keepAnchoredChatWidth) {
+      // Keep the middle column locked on window resize until the right panel hits PminEff.
+      if (viewportWidth !== null) {
+        resolvedWidth = clamp(
+          viewportWidth - reservedPx - GAP_PX - prevWideAnchor.chatWidth,
+          minWidthPx,
+          reservedPx,
+          chatMinWidthPx,
+        );
+      }
+      nextWideAnchor = {
+        anchorKey: wideAnchorKey!,
+        chatWidth: prevWideAnchor.chatWidth,
+        unrememberedWideDefault,
+        lastWindowWidth: viewportWidth ?? prevWideAnchor.lastWindowWidth,
+        lastReservedPx: reservedPx,
+      };
+    } else {
+      const available = viewportWidth === null ? null : viewportWidth - reservedPx - GAP_PX;
+      nextWideAnchor = {
+        anchorKey: wideAnchorKey!,
+        chatWidth: available === null ? chatAutoMin : available - resolvedWidth,
+        unrememberedWideDefault,
+        lastWindowWidth: viewportWidth ?? 0,
+        lastReservedPx: reservedPx,
+      };
+    }
   }
 
   const effectiveDesired =
@@ -459,7 +470,7 @@ export function useResizableInlinePanel(
   // Prune closed items for this owner synchronously so a reopened item starts auto again,
   // while items belonging to other sessions remain intact across session switches.
   useLayoutEffect(() => {
-    if (!isWideContent) {
+    if (!isWideLockActive) {
       wideAnchorRef.current = null;
       fitTargetRef.current = null;
     } else {
@@ -481,10 +492,17 @@ export function useResizableInlinePanel(
   useEffect(() => {
     if (!subscribeFitTarget) return;
     return subscribeFitTarget((targetInnerWidthPx) => {
+      const currentWidth = typeof window === "undefined" ? targetInnerWidthPx : window.innerWidth;
+      const targetWidth = Math.round(targetInnerWidthPx);
+      const alreadyAtTarget = Math.abs(currentWidth - targetWidth) <= 2;
       fitTargetRef.current = {
-        startWidth: typeof window === "undefined" ? targetInnerWidthPx : window.innerWidth,
-        targetWidth: Math.round(targetInnerWidthPx),
+        startWidth: currentWidth,
+        targetWidth,
+        alreadyAtTarget,
       };
+      if (alreadyAtTarget) {
+        bumpViewport();
+      }
     });
   }, [subscribeFitTarget]);
 
@@ -628,6 +646,7 @@ export function useResizableInlinePanel(
         reservedRef.current,
         chatMinRef.current,
       );
+      if (next === resolvedWidth) return;
       if (effectiveItemId !== null) {
         itemStates.current.set(effectiveItemId, { ownerId: content?.ownerId ?? null, px: next });
       }
@@ -659,14 +678,17 @@ export function useResizableInlinePanel(
       const target = dragTargetRef.current;
       if (pending === null || !persistEnabledRef.current || !target) return;
       const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
-      target.moved = true;
-      target.lastPx = next;
-      if (target.kind === null) {
-        setStoredWidth(next);
-      } else if (target.itemId !== null) {
-        itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
-        actionVersionRef.current += 1;
-        bumpViewport();
+      const movedFromLast = next !== target.lastPx;
+      if (movedFromLast) {
+        target.moved = true;
+        target.lastPx = next;
+        if (target.kind === null) {
+          setStoredWidth(next);
+        } else if (target.itemId !== null) {
+          itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
+          actionVersionRef.current += 1;
+          bumpViewport();
+        }
       }
       pending = null;
     }

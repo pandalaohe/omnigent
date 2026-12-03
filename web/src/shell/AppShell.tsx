@@ -88,6 +88,7 @@ import {
   closeDesktopWindow,
   confirmDesktopQuit,
   fitWindowToRightSidebar,
+  getWidenWindowForRightSidebar,
   isAndroidShell,
   isIOSShell,
   isMacElectronShell,
@@ -99,6 +100,7 @@ import {
   subscribeWidenWindowForRightSidebarChange,
   supportsBrowser,
   supportsFitWindowToRightSidebar,
+  supportsRightSidebarFitTarget,
   updateBridge,
 } from "@/lib/nativeBridge";
 import { onBrowserActionClaimed } from "@/lib/browserActionBus";
@@ -1435,6 +1437,38 @@ function AppShellImpl() {
     if (mobileViewport || tabsSidebar || !railContent) return null;
     return railContent;
   }, [mobileViewport, tabsSidebar, railContent]);
+  const inlinePanelVisible = Boolean(
+    !mobileViewport &&
+    !tabsSidebar &&
+    !inSettings &&
+    !rightPanelMaximized &&
+    conversationId &&
+    rightPanelOpen &&
+    (terminalFirst || !panelOpen) &&
+    !executionLogsOpen &&
+    !filesPanelOpen &&
+    !archivePanelOpen &&
+    railContent?.kind != null,
+  );
+  // Legacy fit-capable desktop shells without onFitTarget preserve computeAutoWidth preferred sizing.
+  const [legacyFitWidensWindow, setLegacyFitWidensWindow] = useState(false);
+  useEffect(() => {
+    if (!supportsFitWindowToRightSidebar() || supportsRightSidebarFitTarget()) {
+      setLegacyFitWidensWindow(false);
+      return;
+    }
+    let cancelled = false;
+    void getWidenWindowForRightSidebar().then((enabled) => {
+      if (!cancelled) setLegacyFitWidensWindow(enabled === true);
+    });
+    const unsubscribe = subscribeWidenWindowForRightSidebarChange((enabled) => {
+      if (!cancelled) setLegacyFitWidensWindow(enabled);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
@@ -1451,7 +1485,10 @@ function AppShellImpl() {
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
     canvasMode,
     conversationId ?? null,
-    subscribeRightSidebarFitTarget,
+    {
+      subscribeFitTarget: subscribeRightSidebarFitTarget,
+      wideResizeLockEnabled: inlinePanelVisible && !legacyFitWidensWindow,
+    },
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.

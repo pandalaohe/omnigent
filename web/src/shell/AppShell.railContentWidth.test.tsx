@@ -599,4 +599,57 @@ describe("Workspace rail content width", () => {
       w.omnigentDesktop = prevDesktop;
     }
   });
+
+  it("clears the wide-content resize lock when the workspace rail collapses", () => {
+    setInnerWidth(2000);
+    renderShell();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+    expect(rail().style.width).toBe("797px");
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+    act(() => {
+      setInnerWidth(2600);
+      window.dispatchEvent(new Event("resize"));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+    // Reopened rail starts from desired fitWidth (1096px) rather than a phantom 875-locked 1397px.
+    expect(rail().style.width).toBe("1096px");
+  });
+
+  it("preserves preferred auto sizing on older fit-capable shells without onFitTarget", async () => {
+    setInnerWidth(1400);
+    writePanelSizePreference("chatPreferredWidthPx", 1200);
+    resetWidthStoreForTesting();
+    const w = window as unknown as { omnigentDesktop?: Record<string, unknown> };
+    const prevDesktop = w.omnigentDesktop;
+    w.omnigentDesktop = {
+      kind: "electron",
+      setBadgeCount: vi.fn(),
+      notify: vi.fn(),
+      rightSidebarWindow: {
+        getWidensWindow: async () => true,
+        setWidensWindow: async () => true,
+        opened: vi.fn(),
+        closed: vi.fn(),
+        fit: vi.fn(),
+        release: vi.fn(),
+      },
+    };
+    try {
+      renderShell();
+      await act(async () => {
+        await Promise.resolve();
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Open HTML" }));
+      act(() => {
+        setInnerWidth(2624);
+        window.dispatchEvent(new Event("resize"));
+      });
+      // Preserves LAY-001 preferred auto split (1096 rail / 1200 middle) without locking 832.
+      expect(rail().style.width).toBe("1096px");
+    } finally {
+      w.omnigentDesktop = prevDesktop;
+    }
+  });
 });

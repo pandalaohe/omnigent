@@ -1,4 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PanelKind } from "@/lib/panelKind";
 import {
@@ -16,6 +17,7 @@ import {
   resetWidthStoreForTesting,
   useResizableInlinePanel,
 } from "./useResizableInlinePanel";
+import { resetSidebarWidthStoreForTesting, useResizableSidebar } from "./useResizableSidebar";
 
 const SESSION = "conv_test";
 const originalInnerWidth = window.innerWidth;
@@ -73,6 +75,7 @@ beforeEach(() => {
 afterEach(() => {
   localStorage.clear();
   resetWidthStoreForTesting();
+  resetSidebarWidthStoreForTesting();
   setInnerWidth(originalInnerWidth);
 });
 
@@ -722,25 +725,18 @@ describe("useResizableInlinePanel wide-content Cmin 875 and window resize lock",
     const onRefit = vi.fn();
     const { result } = renderHook(
       ({ content }) =>
-        useResizableInlinePanel(
-          SESSION,
-          content,
-          undefined,
-          320,
-          true,
-          undefined,
-          false,
-          SESSION,
+        useResizableInlinePanel(SESSION, content, undefined, 320, true, undefined, false, SESSION, {
           subscribeFitTarget,
-        ),
+        }),
       {
+        wrapper: StrictMode,
         initialProps: {
           content: makeContent("html", { fitWidth: 1096, onRefit }),
         },
       },
     );
 
-    // Initially at 1400px: A = 1072, P = 240, M = 832 (Cmin = 875 clamps auto, capped at Pmin 240).
+    // Initially at 1400px: A = 1072, P = 240, M = 832.
     expect(result.current.panelWidth).toBe(240);
 
     // Programmatic Electron fit to Cpref (900) + desired (1096): 320 + 8 + 900 + 1096 = 2324.
@@ -763,5 +759,122 @@ describe("useResizableInlinePanel wide-content Cmin 875 and window resize lock",
     });
     expect(onRefit).toHaveBeenCalledTimes(1);
     expect(result.current.panelWidth).toBe(1096);
+  });
+
+  it("reconciles a late fit target arriving after resize completes and anchors undersized openings accurately", () => {
+    setInnerWidth(1400);
+    let emitFitTarget: ((targetInnerWidth: number) => void) | null = null;
+    const subscribeFitTarget = (cb: (targetInnerWidth: number) => void) => {
+      emitFitTarget = cb;
+      return () => {
+        emitFitTarget = null;
+      };
+    };
+
+    const { result } = renderHook(
+      ({ content }) =>
+        useResizableInlinePanel(SESSION, content, undefined, 320, true, undefined, false, SESSION, {
+          subscribeFitTarget,
+        }),
+      {
+        wrapper: StrictMode,
+        initialProps: { content: makeContent("html", { fitWidth: 1096 }) },
+      },
+    );
+    // Undersized open at 1400px displays P=240, M=832: user resize must lock M=832 cleanly.
+    expect(result.current.panelWidth).toBe(240);
+    resizeWindow(1600);
+    expect(result.current.panelWidth).toBe(440);
+    expect(middleWidth(1600, 320, result.current.panelWidth)).toBe(832);
+
+    // Late fit target arriving AFTER resize to 2324 still restores Cpref=900 / P=1096 split.
+    resizeWindow(2324);
+    expect(result.current.panelWidth).toBe(1164);
+    act(() => {
+      emitFitTarget?.(2324);
+    });
+    expect(result.current.panelWidth).toBe(1096);
+    expect(middleWidth(2324, 320, result.current.panelWidth)).toBe(900);
+  });
+
+  it("preserves the middle lock when viewport resize clamps left sidebar, and ignores blocked inputs", () => {
+    setInnerWidth(3000);
+    const { result, rerender } = renderHook(
+      ({ reserved }) =>
+        useResizableInlinePanel(
+          SESSION,
+          makeContent("html", { fitWidth: 850 }),
+          undefined,
+          reserved,
+        ),
+      { initialProps: { reserved: 1200 } },
+    );
+    // 3000 - 1200 - 8 - 850 = 942 middle.
+    expect(result.current.panelWidth).toBe(850);
+    expect(middleWidth(3000, 1200, result.current.panelWidth)).toBe(942);
+
+    // Viewport shrink from 3000 -> 2380 clamps left sidebar 1200 -> 1190 in the same pass: middle keeps 942.
+    setInnerWidth(2380);
+    rerender({ reserved: 1190 });
+    expect(result.current.panelWidth).toBe(240);
+    expect(middleWidth(2380, 1190, result.current.panelWidth)).toBe(942);
+
+    // Blocked ArrowRight and rightward drag at Pmin (240) must NOT alter eventual layout on widen back.
+    expect(nudge(result, "ArrowRight")).toBe(240);
+    dragTo(result, 2380 - 200);
+    expect(result.current.panelWidth).toBe(240);
+    setInnerWidth(3000);
+    rerender({ reserved: 1200 });
+    expect(result.current.panelWidth).toBe(850);
+    expect(middleWidth(3000, 1200, result.current.panelWidth)).toBe(942);
+  });
+
+  it("batches real useResizableSidebar clamping with useResizableInlinePanel on window resize without losing middle lock", () => {
+    setInnerWidth(3000);
+    writePanelSizePreference("sidebarWidthPx", 1200);
+    resetSidebarWidthStoreForTesting();
+
+    const { result } = renderHook(() => {
+      const sidebar = useResizableSidebar();
+      const inlinePanel = useResizableInlinePanel(
+        SESSION,
+        makeContent("file"),
+        undefined,
+        sidebar.width,
+      );
+      return { sidebar, inlinePanel };
+    });
+
+    // At 3000px with 1200px left sidebar and wide default (900px), middle = 3000 - 1200 - 8 - 900 = 892.
+    expect(result.current.sidebar.width).toBe(1200);
+    expect(result.current.inlinePanel.panelWidth).toBe(900);
+    expect(
+      middleWidth(3000, result.current.sidebar.width, result.current.inlinePanel.panelWidth),
+    ).toBe(892);
+
+    // Dispatching window resize shrinks 3000 -> 2280 and clamps sidebar 1200 -> 1140 in one commit.
+    resizeWindow(2280);
+    expect(result.current.sidebar.width).toBe(1140);
+    expect(result.current.inlinePanel.panelWidth).toBe(240);
+    expect(
+      middleWidth(2280, result.current.sidebar.width, result.current.inlinePanel.panelWidth),
+    ).toBe(892);
+
+    // Blocked ArrowRight on non-fit wide file must not write a pinned kind width into preferences.
+    act(() => {
+      result.current.inlinePanel.handleProps.onKeyDown({
+        key: "ArrowRight",
+        preventDefault: () => {},
+      } as React.KeyboardEvent);
+    });
+    expect(readPanelKindWidth("file")).toBeNull();
+
+    // Widening back restores sidebar 1200 and wide panel 900 while keeping middle at 892.
+    resizeWindow(3000);
+    expect(result.current.sidebar.width).toBe(1200);
+    expect(result.current.inlinePanel.panelWidth).toBe(900);
+    expect(
+      middleWidth(3000, result.current.sidebar.width, result.current.inlinePanel.panelWidth),
+    ).toBe(892);
   });
 });
