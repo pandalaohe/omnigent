@@ -1349,6 +1349,78 @@ def test_quota_retirement_projects_recovery_beyond_the_request_window_limit(db_u
     assert service.quotas(context, now=NOW)[1]["antigravity"].deciding_window == "7d"
 
 
+def test_quota_retirement_ranks_product_sources_by_fresh_windows(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 40)
+    _write_retirement_reading(service, NOW - 60, [week, session])
+    _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 14}], published_at=NOW - 10
+    )
+    # This refresh keeps the fenced 7d measurement but its own 5h reading soon expires.
+    _write_retirement_reading(service, NOW - 10, [week, session], fresh_until=NOW + 5)
+    host_quota = UsageReportV2.model_validate(
+        {
+            "schema_version": 2,
+            "observed_at": NOW - 20,
+            "product": "antigravity",
+            "host_id": HOST,
+            "pinned_window": "7d",
+            "windows": [week],
+        }
+    )
+    service.report_account(OWNER, "host-account", host_quota, now=NOW)
+    context = QuotaContext(OWNER, HOST)
+    assert service.quotas(context, now=NOW)[1]["antigravity"].state == "ok"
+    assert service.quotas(context, now=NOW + 6)[1]["antigravity"].state == "exhausted"
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_quota_retirement_keeps_unwritten_windows_withdrawn(db_uri, version):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 100)
+    _write_retirement_reading(service, NOW - 60, [week, session])
+    model = UsageReport if version == 1 else UsageReportV2
+    unavailable = model.model_validate(
+        {
+            "schema_version": version,
+            "observed_at": NOW - 40,
+            "status": "unavailable",
+            "windows": [],
+        }
+    )
+    service.report_account(OWNER, "example", unavailable, now=NOW)
+    _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 14}], published_at=NOW - 30
+    )
+    service.flush(force=True)
+    service = service_with_store(db_uri)
+    context = QuotaContext(OWNER, None)
+    reading = service.pool_readings(context, now=NOW)["example"]
+    assert tile_line(TileLimits(), reading, None, NOW).state == "ok"
+    assert {window.id: window.state for window in reading.windows} == {"7d": "ok", "5h": "stale"}
+
+
+def test_quota_retirement_orders_delayed_v1_lockout_by_its_own_window(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 40)
+    _write_retirement_reading(service, NOW - 60, [week])
+    _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 14}], published_at=NOW - 30
+    )
+    _write_retirement_reading(service, NOW - 10, [session], pin="5h")
+    delayed = usage_report(observed_at=NOW - 20, windows=[week])
+    service.report_account(OWNER, "example", delayed, now=NOW)
+    service.flush(force=True)
+    service = service_with_store(db_uri)
+    context = QuotaContext(OWNER, None)
+    reading = service.pool_readings(context, now=NOW)["example"]
+    assert tile_line(TileLimits(), reading, None, NOW).state == "exhausted"
+    assert {window.id: window.percent_used for window in reading.windows} == {"7d": 100, "5h": 40}
+
+
 def test_linked_account_restart_restores_routing_projection(db_uri):
     store = UsageSnapshotStore(db_uri)
     first = service_with_store(db_uri, store)
