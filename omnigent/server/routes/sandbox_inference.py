@@ -31,12 +31,16 @@ _NO_REACHABLE_MODELS_REASON_MAX_CHARS = 300
 
 def inference_service(request: Request) -> Any:
     """Use the service owned by this server's application state."""
+    return _inference_service_for_state(request.app.state)
+
+
+def _inference_service_for_state(app_state: Any) -> Any:
     from omnigent.server.inference_catalog import SandboxInferenceService
 
-    service = getattr(request.app.state, "inference_catalog", None)
+    service = getattr(app_state, "inference_catalog", None)
     if service is None:
-        service = SandboxInferenceService(request.app.state)
-        request.app.state.inference_catalog = service
+        service = SandboxInferenceService(app_state)
+        app_state.inference_catalog = service
     return service
 
 
@@ -52,8 +56,56 @@ def configured_snapshot(snapshot: dict[str, Any] | None) -> bool:
     """Whether the session's own harness has an inference binding."""
     return (
         snapshot is not None
+        and bool(snapshot.get("harness") and snapshot.get("runtime_config"))
         and binding_for_harness(snapshot["runtime_config"], snapshot["harness"]) is not None
     )
+
+
+async def model_destination_catalog(
+    app_state: Any,
+    *,
+    harness: str,
+    user_id: str | None,
+    snapshot: dict[str, Any] | None = None,
+    managed: bool = False,
+    provider: str | None = None,
+    host: str | None = None,
+    spec: Any = None,
+) -> dict[str, Any] | None:
+    """Get catalog evidence from the saved binding or actual launch destination.
+
+    Inherited snapshots use the launching child's harness, not the parent's.
+    A managed launch uses its provider even when an admission host is set.
+    """
+    if snapshot is not None:
+        binding = {**snapshot, "harness": normalize_inference_harness(harness)}
+        if configured_snapshot(binding):
+            return await _inference_service_for_state(app_state).catalog(binding)
+    if managed:
+        if spec is None:
+            return await resolve_sandbox_catalog(
+                app_state, provider=provider, harness=harness, user_id=user_id
+            )
+        return await resolve_sandbox_catalog(
+            app_state,
+            provider=provider,
+            harness=harness,
+            user_id=user_id,
+            spec=spec,
+            auth=spec.executor.auth,
+        )
+    catalogs = getattr(app_state, "host_model_catalog_cache_store", None)
+    if catalogs is None or not host:
+        return None
+    rows = await asyncio.to_thread(catalogs.list, [host])
+    return next((row for row in rows if row["harness"] == harness), None)
+
+
+def model_destination_record(catalog: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Adapt a destination catalog to the resolver's host-record shape."""
+    if catalog is not None and catalog.get("status", "ready") == "ready":
+        return catalog
+    return None
 
 
 def managed_inference_configured(request: Request, provider: str | None) -> bool:
@@ -120,6 +172,39 @@ def _managed_model_candidate(
         "provider_default",
         None,
     )
+
+
+def managed_catalog_default(
+    catalog: dict[str, Any],
+    harness: str,
+    *,
+    spec_model: str | None,
+    controls_doc: dict[str, Any] | None,
+    groups: Mapping[str, frozenset[str]],
+) -> str | None:
+    """Preview the effective Default using the same candidates as managed create."""
+    from omnigent.server.model_resolution import resolve_catalog_model, usable_catalog
+
+    record = model_destination_record(catalog)
+    if record is None:
+        return None
+    candidate, _, _ = _managed_model_candidate(
+        model_override=None,
+        spec_model=spec_model,
+        default_model=catalog.get("default_model"),
+        labels=None,
+        controls_doc=controls_doc,
+        groups=groups,
+        harness=harness,
+    )
+    if candidate is None:
+        return None
+    evidence = resolve_catalog_model(
+        candidate, usable_catalog(record), groups, harness, agent_controls=controls_doc
+    )
+    if evidence.outcome in {"missing", "unverified"}:
+        return None
+    return evidence.model
 
 
 async def inherited_inference_snapshot(
@@ -214,15 +299,46 @@ async def prepare_create_inference(
                 "Automatic provider routing is unavailable for a bound inference profile",
                 code=ErrorCode.INVALID_INPUT,
             )
-        catalog = await inference_service(request).catalog(snapshot)
+        catalog = await model_destination_catalog(
+            request.app.state, snapshot=snapshot, harness=harness, user_id=user_id
+        )
+        assert catalog is not None
         snapshot["catalog"] = catalog
-        return snapshot, selected_catalog_model(catalog, model_override)
+        return snapshot, selected_catalog_model(catalog, admitted_model or model_override)
 
     prefs_store = getattr(request.app.state, "user_preferences_store", None)
     spec_model = spec.executor.model or (spec.llm.model if spec.llm is not None else None)
     if not configured_snapshot(snapshot):
         if body.host_type != "managed":
-            return snapshot, model_override
+            return snapshot, admitted_model or model_override
+        if admitted_model is not None:
+            # Admit used this same provider. Validate a mapped link in its
+            # destination again without reapplying preferences to either A or B.
+            _, _, note = _managed_model_candidate(
+                model_override=admitted_model, default_model=None, labels=labels
+            )
+            if note is None:
+                return snapshot, admitted_model
+            catalog = await model_destination_catalog(
+                request.app.state,
+                snapshot=snapshot,
+                managed=True,
+                provider=body.sandbox_provider,
+                harness=harness,
+                user_id=user_id,
+                spec=spec,
+            )
+            if (
+                catalog is None
+                or catalog.get("status") != "ready"
+                or admitted_model not in {row["id"] for row in catalog["models"]}
+            ):
+                raise OmnigentError(
+                    f"Model {admitted_model!r} (from mapping {note['saved']} → "
+                    f"{admitted_model}) is not in this session's configured model list",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            return snapshot, admitted_model
         from omnigent.agent_controls import effective_controls
         from omnigent.server.auth import RESERVED_USER_LOCAL
         from omnigent.server.model_resolution import (
@@ -258,15 +374,16 @@ async def prepare_create_inference(
         )
         if not candidate or (mapped_target == candidate and prior_note is None):
             return snapshot, model_override
-        sandbox_cat = await resolve_sandbox_catalog(
+        sandbox_cat = await model_destination_catalog(
             request.app.state,
+            snapshot=snapshot,
+            managed=True,
             provider=body.sandbox_provider,
             harness=harness,
             user_id=user_id,
             spec=spec,
-            auth=spec.executor.auth,
-            service=inference_service(request),
         )
+        assert sandbox_cat is not None
         if sandbox_cat.get("status") != "ready":
             reason = sandbox_cat.get("error") or "no configured model list is available."
             raise OmnigentError(
@@ -318,8 +435,13 @@ async def prepare_create_inference(
             "Automatic provider routing is unavailable for a bound inference profile",
             code=ErrorCode.INVALID_INPUT,
         )
-    catalog = await inference_service(request).catalog(snapshot)
+    catalog = await model_destination_catalog(
+        request.app.state, snapshot=snapshot, harness=harness, user_id=user_id
+    )
+    assert catalog is not None
     snapshot["catalog"] = catalog
+    if admitted_model is not None:
+        return snapshot, selected_catalog_model(catalog, admitted_model)
     effective_harness = snapshot.get("harness") or harness
     from omnigent.agent_controls import effective_controls
     from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -368,10 +490,6 @@ async def prepare_create_inference(
             )
         return snapshot, selected_catalog_model(catalog, model_override)
 
-    if admitted_model is not None:
-        # Admission already resolved and recorded this pick; honour it and keep
-        # the provenance it carries rather than re-applying a changed rule.
-        return snapshot, selected_catalog_model(catalog, admitted_model)
     resolved_model = candidate
     if candidate and (prefs_store is not None or prior_note is not None):
         context = ResolutionContext(
@@ -427,12 +545,7 @@ async def resolve_sandbox_catalog(
 ) -> dict[str, Any]:
     """Resolve the managed sandbox provider's model catalog for one harness/agent."""
     if service is None:
-        from omnigent.server.inference_catalog import SandboxInferenceService
-
-        service = getattr(app_state, "inference_catalog", None)
-        if service is None:
-            service = SandboxInferenceService(app_state)
-            app_state.inference_catalog = service
+        service = _inference_service_for_state(app_state)
     try:
         snapshot = await service.prepare(provider, harness, user_id, agent_auth=auth)
         if snapshot is not None:
@@ -511,7 +624,14 @@ async def validate_saved_selection(
     snapshot = conversation.inference_snapshot
     if not configured_snapshot(snapshot):
         return model
-    catalog = await inference_service(request).catalog(snapshot)
+    assert snapshot is not None
+    catalog = await model_destination_catalog(
+        request.app.state,
+        harness=snapshot["harness"],
+        user_id=snapshot.get("owner_id"),
+        snapshot=snapshot,
+    )
+    assert catalog is not None
     return selected_catalog_model(catalog, model)
 
 

@@ -199,6 +199,7 @@ async def launch_library_agent(
     )
     harness = library_agent_lead_harness(spec)
     from omnigent.server.model_resolution import (
+        agent_controls_document,
         notes_from_labels,
         resolution_context,
         resolution_labels,
@@ -270,7 +271,9 @@ async def launch_library_agent(
             # The library launch already resolves the launching account's rules
             # for the lead; members get the same layer so the snapshot agrees
             # with what dispatch will apply.
-            model_controls=model_context.controls,
+            model_controls=await asyncio.to_thread(
+                agent_controls_document, preferences_store, library_agent_owner_id(owner)
+            ),
         )
     )
     notes = notes_from_labels(labels)
@@ -314,4 +317,9 @@ async def launch_library_agent(
         )
     result.notes = notes
     result.warnings.extend(model_context.warnings())
+    result.warnings.extend(
+        str(note["reason"])
+        for note in notes
+        if note.get("setting", "").startswith("member:") and note.get("reason")
+    )
     return result

@@ -18,6 +18,7 @@ than collapsed into a transport error.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable
 from typing import Any, Literal
@@ -62,50 +63,6 @@ _AGY_REFRESH_BACKOFF_S = 60
 # Leave time for cache reads and HTTP overhead within sys_list_models' 30s GET.
 _AGY_FILTERED_READ_WAIT_S = 20
 _logger = logging.getLogger(__name__)
-
-
-async def _sandbox_effective_default(
-    *,
-    resolution: Any,
-    catalog: dict[str, Any],
-    controls_doc: dict[str, Any] | None,
-    groups: Any,
-    explicit_model: str | None,
-) -> str | None:
-    """The concrete model a Default pick launches on for a managed provider.
-
-    Mirrors the create path: an explicit pick is the request itself; otherwise
-    the agent's authored default goes through ``model.map`` and then the
-    provider's own default row. A mapped target the catalog cannot show is not
-    a Default this picker can offer, so the caller keeps what it had.
-
-    :param resolution: The resolved calling triple (harness, agent, model).
-    :param catalog: The managed provider's catalog for that harness.
-    :param controls_doc: The owner's agent-controls document, or ``None``.
-    :param groups: Provider-alias groups for the rule layer.
-    :returns: The model id a Default pick resolves to, or ``None``.
-    """
-    from omnigent.agent_controls import effective_controls
-    from omnigent.server.model_resolution import ResolutionContext
-
-    if explicit_model is not None:
-        return explicit_model
-    rows = catalog.get("models") or []
-    authored = resolution.model
-    if authored is None:
-        return catalog.get("default_model")
-    mapped = effective_controls(
-        resolution.harness or "", controls_doc, provider_groups=groups
-    ).map_model(authored)
-    if mapped == authored:
-        return authored
-    context = ResolutionContext(
-        "", {resolution.harness or "": {"models": rows}}, groups, controls=controls_doc
-    )
-    evidence = context.resolve(resolution.harness, authored, "agent_default")
-    if evidence.target is not None and evidence.outcome in {"missing", "unverified"}:
-        return None
-    return evidence.model
 
 
 def _owner(user_id: str | None) -> str:
@@ -541,6 +498,8 @@ def create_calling_defaults_router(
 
         agent_name: str | None = None
         effective_default_model: str | None = None
+        executor_default_model: str | None = None
+        agent = None
         default_source: Literal["host", "sandbox"] | None = None
         if resolution.agent_id is not None:
             agent = await asyncio.to_thread(agent_row, resolution.agent_id)
@@ -616,21 +575,49 @@ def create_calling_defaults_router(
         # Default pick must report the model it would really start, not the
         # host-side one the picker has no catalog for.
         if sandbox_provider is not None and resolved_host_id is None and resolution.harness:
-            from omnigent.server.routes.sandbox_inference import resolve_sandbox_catalog
-
-            sandbox_catalog = await resolve_sandbox_catalog(
-                request.app.state,
-                provider=sandbox_provider,
-                harness=resolution.harness,
-                user_id=user_id,
+            from omnigent.server.routes.sandbox_inference import (
+                actual_harness,
+                managed_catalog_default,
+                model_destination_catalog,
             )
-            if sandbox_catalog.get("status") == "ready" and sandbox_catalog.get("models"):
-                sandbox_default = await _sandbox_effective_default(
-                    resolution=resolution,
-                    catalog=sandbox_catalog,
+
+            spec = None
+            if agent is not None and agent_cache is not None:
+                with contextlib.suppress(
+                    KeyError, AttributeError, ValueError, ImportError, OSError
+                ):
+                    spec = (
+                        await asyncio.to_thread(
+                            agent_cache.load,
+                            agent.id,
+                            agent.bundle_location,
+                            expand_env=agent.operator_authored,
+                        )
+                    ).spec
+            sandbox_harness = (
+                actual_harness(spec, explicit.get("harness_override"))
+                if spec is not None
+                else resolution.harness
+            )
+            sandbox_catalog = await model_destination_catalog(
+                request.app.state,
+                managed=True,
+                provider=sandbox_provider,
+                harness=sandbox_harness,
+                user_id=user_id,
+                spec=spec,
+            )
+            if sandbox_catalog is not None:
+                sandbox_default = managed_catalog_default(
+                    sandbox_catalog,
+                    sandbox_harness,
+                    spec_model=(
+                        spec.executor.model or (spec.llm.model if spec.llm is not None else None)
+                        if spec is not None
+                        else executor_default_model
+                    ),
                     controls_doc=controls_doc,
                     groups=model_context.groups,
-                    explicit_model=explicit.get("model_override"),
                 )
                 if sandbox_default is not None:
                     effective_default_model = sandbox_default

@@ -10236,6 +10236,95 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._conv_session_immediate, "delete_detached_grants", write)
 
+    def compare_and_set_model_resolution(
+        self,
+        conversation_id: str,
+        expected_model: str | None,
+        resolved_model: str | None,
+        expected_labels: dict[str, str],
+        replacements: dict[str, str],
+    ) -> bool:
+        """Commit a resume selection and its provenance against the same snapshot."""
+        from omnigent.member_snapshot import MEMBER_LABEL_PREFIX
+
+        prefix = "omnigent.model_resolution"
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            query = select(SqlConversation).where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                query = query.with_for_update()
+            row = session.scalar(query)
+            if row is None:
+                return False
+            original = row.session_overrides
+            overrides: dict[str, Any] = json.loads(original) if original else {}
+            if overrides.get("model_override") != expected_model:
+                return False
+            conditions = (
+                SqlConversationLabel.workspace_id == workspace_id,
+                SqlConversationLabel.conversation_id == conversation_id,
+            )
+            current = dict(
+                session.execute(
+                    select(SqlConversationLabel.key, SqlConversationLabel.value).where(*conditions)
+                )
+                .tuples()
+                .all()
+            )
+            relevant = {
+                key: value
+                for key, value in current.items()
+                if key.startswith((MEMBER_LABEL_PREFIX, prefix + ".")) or key == prefix
+            }
+            if relevant != expected_labels:
+                return False
+            if resolved_model is None:
+                overrides.pop("model_override", None)
+            else:
+                overrides["model_override"] = resolved_model
+            encoded = json.dumps(overrides, separators=(",", ":")) if overrides else None
+            unchanged = SqlConversation.session_overrides == original
+            if self._conv_engine.dialect.name == "mysql":
+                unchanged = SqlConversation.session_overrides.cast(LargeBinary) == (
+                    original.encode("utf-8") if original is not None else None
+                )
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlConversation)
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.id == conversation_id,
+                        unchanged,
+                    )
+                    .values(session_overrides=encoded, updated_at=now_epoch())
+                ),
+            )
+            if result.rowcount != 1:
+                return False
+            stale = {
+                key
+                for key in relevant
+                if (key == prefix or key.startswith(prefix + ".")) and key not in replacements
+            }
+            if stale:
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        *conditions, SqlConversationLabel.key.in_(stale)
+                    )
+                )
+            if replacements:
+                _upsert_prepared_labels(session, conversation_id, replacements, now_epoch())
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "compare_and_set_model_resolution", write
+        )
+
     def clear_model_override_if_matches(
         self,
         conversation_id: str,

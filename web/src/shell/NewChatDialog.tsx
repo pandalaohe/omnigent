@@ -6901,8 +6901,10 @@ function NewChatLandingContent({
     if (seedHostId === null && !sandboxSelected) return;
     const seedProjectId = configProjectId ?? "";
     if (!seedProjectId && effectiveAgentId === null) return;
-    const seedKey = `${seedProjectId}|${seedHostId ?? "sandbox"}|${agentPickGenerationRef.current}|${projectBlockedKey}|${agentControlsSeedKey}`;
+    const seedProvider = seedHostId === null ? effectiveSandboxProvider : null;
+    const seedKey = `${seedProjectId}|${seedHostId ?? "sandbox"}|${seedProvider ?? ""}|${agentPickGenerationRef.current}|${projectBlockedKey}|${agentControlsSeedKey}`;
     if (callingSeedAppliedRef.current === seedKey) return;
+    let active = true;
     // Claim the key before the fetch: a failure leaves today's generic
     // defaults in place instead of retrying on every render.
     callingSeedAppliedRef.current = seedKey;
@@ -6932,11 +6934,11 @@ function NewChatLandingContent({
       hostId: seedHostId,
       // A hostless target launches on this provider, so Default is resolved
       // against its catalog rather than the host's.
-      sandboxProvider: seedHostId === null ? sandboxProvider : null,
+      sandboxProvider: seedProvider,
       hostLabel:
         seedHostId === null
-          ? sandboxProvider !== null
-            ? sandboxOptionLabel(sandboxProvider)
+          ? seedProvider !== null
+            ? sandboxOptionLabel(seedProvider)
             : sandboxLabel
           : (seedHost?.name ?? seedHostId),
       current: {
@@ -6973,7 +6975,7 @@ function NewChatLandingContent({
     }).then(
       (seed) => {
         // A newer seed (host switch or agent pick) claimed the key meanwhile.
-        if (callingSeedAppliedRef.current !== seedKey) return;
+        if (!active || callingSeedAppliedRef.current !== seedKey) return;
         setCallingAgentDefault({
           key: seedKey,
           agentId: seed.agentId,
@@ -7045,6 +7047,10 @@ function NewChatLandingContent({
         // Resolve failure keeps today's generic / remembered defaults.
       },
     );
+    return () => {
+      active = false;
+      if (callingSeedAppliedRef.current === seedKey) callingSeedAppliedRef.current = null;
+    };
     // Reads the live picks at resolve time; only host / project / agent picks
     // start a new seed (the applied key guards the rest).
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -7053,6 +7059,7 @@ function NewChatLandingContent({
     configProjectId,
     selectedHostId,
     sandboxSelected,
+    effectiveSandboxProvider,
     effectiveAgentId,
     projectBlockedKey,
     agentControlsSeedKey,

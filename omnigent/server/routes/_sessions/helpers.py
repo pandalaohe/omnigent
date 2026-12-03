@@ -15104,7 +15104,7 @@ async def _member_snapshot_labels(
         catalogs = dict(zip(needed, results, strict=True))
 
     labels: dict[str, str] = {}
-    from omnigent.server.model_resolution import ResolutionContext, ResolutionNote
+    from omnigent.server.model_resolution import ResolutionContext, member_size_fallback_note
 
     model_notes = []
     for role, entry, reason in prepared:
@@ -15140,18 +15140,7 @@ async def _member_snapshot_labels(
                         # the rule that could not fit.
                         entry["model"] = model
                         model_notes.append(
-                            ResolutionNote(
-                                setting,
-                                model,
-                                model,
-                                "unverified",
-                                host,
-                                target=mapped_model,
-                                reason=(
-                                    "the mapped member model does not fit the shared "
-                                    "member snapshot; the member keeps its saved model"
-                                ),
-                            ).payload()
+                            member_size_fallback_note(setting, model, mapped_model, host).payload()
                         )
                     else:
                         entry["model"] = evidence.model

@@ -1552,7 +1552,12 @@ def _catalog_for_model_lookup(
     saved: str,
     request: ChoiceRequest,
 ) -> frozenset[str] | None:
-    if request.managed_models is not None and harness and request.controls is not None:
+    if (
+        request.managed_models is not None
+        and agent_id in request.managed_models
+        and harness
+        and request.controls is not None
+    ):
         from omnigent.agent_controls import effective_controls
 
         if (

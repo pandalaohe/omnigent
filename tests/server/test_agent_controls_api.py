@@ -956,6 +956,77 @@ def test_agent_controls_patch_refuses_alias_chain_and_skips_in_snapshot(
         assert any("Ignored chained" in w for w in snapshot["warnings"])
 
 
+def test_reset_then_stale_document_cannot_restore_model_failure(
+    tmp_path: Path, db_uri: str
+) -> None:
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        url = "/v1/me/preferences/agent_controls"
+        document = {"version": 1, "agents": {"codex-native": {"model": {"map": {"A": "B"}}}}}
+        assert client.patch(url, json={"value": document}).status_code == 200
+        prefs.record_agent_control_failure(
+            RESERVED_USER_LOCAL,
+            harness="codex-native",
+            entry_id="model:A",
+            host="box",
+            message="B missing",
+            date_str="2026-12-01",
+            expected_model_target="B",
+        )
+        stale = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0]
+        assert stale is not None and stale["failures"]["codex-native"]["model:A"]
+        assert client.patch(url, json={"value": None}).status_code == 200
+        response = client.patch(url, json={"value": stale})
+        assert response.status_code == 200, response.text
+        restored = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {}
+        assert restored["agents"] == document["agents"]
+        assert "failures" not in restored
+
+
+def test_model_failure_requires_matching_raw_target(tmp_path: Path, db_uri: str) -> None:
+    app, prefs, _convs = _make_app(tmp_path, db_uri)
+    with TestClient(app) as client:
+        url = "/v1/me/preferences/agent_controls"
+
+        def save(target: str) -> None:
+            response = client.patch(
+                url,
+                json={
+                    "value": {
+                        "version": 1,
+                        "agents": {
+                            "codex-native": {"model": {"map": {"A": target}}},
+                        },
+                    }
+                },
+            )
+            assert response.status_code == 200, response.text
+
+        def failure(target: str) -> None:
+            prefs.record_agent_control_failure(
+                RESERVED_USER_LOCAL,
+                harness="codex-native",
+                entry_id="model:A",
+                host="box",
+                message="failed",
+                date_str="2026-12-01",
+                expected_model_target=target,
+            )
+
+        failure("alias/B")  # Missing namespace must not be recreated.
+        assert prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] is None
+        save("alias/B")
+        failure("canonical/B")  # A concrete catalog alias is not the configured target.
+        assert "failures" not in (prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {})
+        save("C")
+        failure("alias/B")  # Late failure for the old target.
+        assert "failures" not in (prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {})
+        failure("C")
+        assert (prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {})["failures"][
+            "codex-native"
+        ]["model:A"]
+
+
 def test_concurrent_patch_cannot_restore_a_retargeted_model_marker(
     tmp_path: Path, db_uri: str
 ) -> None:
@@ -981,6 +1052,7 @@ def test_concurrent_patch_cannot_restore_a_retargeted_model_marker(
             host="box",
             message="B missing",
             date_str="2026-12-01",
+            expected_model_target="B",
         )
         fetched = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0]
         assert fetched is not None
@@ -1018,6 +1090,7 @@ def test_concurrent_patch_cannot_restore_a_retargeted_model_marker(
             host="box",
             message="C missing",
             date_str="2026-12-01",
+            expected_model_target="C",
         )
         kept = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {}
         assert kept["failures"]["codex-native"]["model:A"]["message"] == "C missing"
@@ -1055,6 +1128,7 @@ def test_round_trip_patch_and_initialize_drop_stale_model_failure_markers(
             host="box",
             message="B missing",
             date_str="2026-12-01",
+            expected_model_target="B",
         )
         saved_with_failure = prefs.read_agent_controls(RESERVED_USER_LOCAL)[0]
         assert saved_with_failure is not None
@@ -1082,6 +1156,7 @@ def test_round_trip_patch_and_initialize_drop_stale_model_failure_markers(
             host="box",
             message="C missing",
             date_str="2026-12-01",
+            expected_model_target="C",
         )
         carried = (prefs.read_agent_controls(RESERVED_USER_LOCAL)[0] or {})["failures"]
         delete_resp = client.patch(

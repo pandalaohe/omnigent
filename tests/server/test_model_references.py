@@ -801,6 +801,7 @@ def test_user_preferences_preserves_model_failure_until_rule_changes(references_
         host="host-a",
         message="Invalid model selection",
         date_str="2026-12-02",
+        expected_model_target="custom-unlisted",
     )
 
     # Unrelated change keeps model:claude-opus failure intact.
@@ -1328,6 +1329,55 @@ async def test_fork_unmapped_repick_drops_source_model_provenance(references_env
     unchanged = env.app.state.conversation_store.get_conversation(source.id)
     assert unchanged is not None
     assert notes_from_labels(unchanged.labels) == notes_from_labels(source.labels)
+
+
+async def test_cross_account_fork_uses_destination_owner_rules(db_uri, tmp_path):
+    from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    guest = "guest@example.test"
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(HOST, "codex", [{"id": "owner/target"}, {"id": "guest/target"}], 3)
+    app = _preferences_app(
+        db_uri, tmp_path, permission_store=permissions, host_model_catalog_cache_store=catalogs
+    )
+    agent_id = uuid4().hex
+    bundle = build_agent_bundle(
+        name="shared-example",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+    )
+    location = bundle_location(agent_id, bundle)
+    app.state.artifact_store.put(location, bundle)
+    app.state.agent_store.create_user_agent(agent_id, "shared-example", location, OWNER)
+    source = app.state.conversation_store.create_conversation(
+        agent_id=agent_id, host_id=HOST, workspace="/opt/work/example"
+    )
+    for user_id, level, mapped_model in (
+        (OWNER, LEVEL_OWNER, "owner/target"),
+        (guest, LEVEL_READ, "guest/target"),
+    ):
+        permissions.ensure_user(user_id)
+        permissions.grant(user_id, source.id, level)
+        app.state.user_preferences_store.patch_namespace(
+            user_id,
+            "agent_controls",
+            {"version": 1, "agents": {"codex": {"model": {"map": {"saved/pick": mapped_model}}}}},
+        )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": guest},
+    ) as client:
+        response = await client.post(
+            f"/v1/sessions/{source.id}/fork",
+            json={"model_override": "saved/pick"},
+        )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["model_override"] == "guest/target"
+    assert "owner/target" not in response.text
 
 
 async def test_bundle_create_carries_calling_default_mapping_provenance(
@@ -1877,7 +1927,7 @@ async def test_resolve_reports_the_sandbox_default_a_managed_create_would_launch
     )
     calls: list[tuple[str | None, str]] = []
 
-    async def _catalog(_state, *, provider, harness, user_id):
+    async def _catalog(_state, *, provider, harness, user_id, **kwargs):
         calls.append((provider, harness))
         return {
             "status": "ready",
@@ -1919,6 +1969,43 @@ async def test_resolve_reports_the_sandbox_default_a_managed_create_would_launch
     assert calls == [], "a host-bound resolve must not touch the sandbox catalog"
     assert host_body["default_model"] == "new/x"
     assert host_body["default_source"] == "host"
+
+
+async def test_resolve_maps_the_catalog_default_without_authored_model(
+    references_env, monkeypatch
+):
+    from omnigent.server.routes import sandbox_inference as sandbox_module
+
+    env = references_env
+    agent_id = uuid4().hex
+    bundle = build_agent_bundle(
+        name="implicit-default",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+    )
+    location = bundle_location(agent_id, bundle)
+    env.app.state.artifact_store.put(location, bundle)
+    env.app.state.agent_store.create_user_agent(agent_id, "implicit-default", location, OWNER)
+    env.prefs.patch_namespace(
+        OWNER,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"gateway/main": "gateway/fast"}}}}},
+    )
+
+    async def catalog(_state, **_kwargs):
+        return {
+            "status": "ready",
+            "default_model": "gateway/main",
+            "models": [{"id": "gateway/main"}, {"id": "gateway/fast"}],
+        }
+
+    monkeypatch.setattr(sandbox_module, "resolve_sandbox_catalog", catalog)
+    response = await env.client.get(
+        "/v1/calling-defaults/resolve", params={"agent_id": agent_id, "sandbox_provider": "modal"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["default_model"] == "gateway/fast"
+    assert response.json()["default_source"] == "sandbox"
 
 
 async def test_empty_model_map_create_paths_match_base_byte_for_byte(references_env, monkeypatch):
@@ -2116,8 +2203,9 @@ async def test_unverified_host_catalog_refuses_mapped_create_without_promotion(
         assert "claude-opus \u2192 new/x" in resp.text, (target_host, resp.text)
 
 
+@pytest.mark.parametrize("destination", ["configured", "ambient", "inherited"])
 async def test_managed_session_choice_uses_managed_provider_catalog(
-    references_env, db_uri, monkeypatch
+    references_env, db_uri, monkeypatch, destination
 ):
     """H2: managed Session Choice checks the managed provider list, not the routing host."""
     import time
@@ -2203,7 +2291,9 @@ async def test_managed_session_choice_uses_managed_provider_catalog(
             harness: str,
             user_id: str | None,
             agent_auth: object = None,
-        ) -> dict[str, Any]:
+        ) -> dict[str, Any] | None:
+            if destination == "ambient":
+                return None
             return {
                 "version": 1,
                 "target_id": "sandbox:agent_sandbox",
@@ -2244,7 +2334,16 @@ async def test_managed_session_choice_uses_managed_provider_catalog(
             }
 
         async def catalog(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+            if destination == "inherited" and snapshot["harness"] == "codex":
+                return {**snapshot["catalog"], "models": list(self.models)}
             return dict(snapshot["catalog"])
+
+        async def ambient_catalog(self, provider, harness, user_id):
+            return {
+                "status": "ready",
+                "default_model": self.default_model,
+                "models": list(self.models),
+            }
 
     env.app.state.sandbox_config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
@@ -2264,18 +2363,31 @@ async def test_managed_session_choice_uses_managed_provider_catalog(
         [{"id": "managed/only", "isDefault": True}], "managed/only"
     )
     headers = {CHOICE_PROTOCOL_HEADER: "1"}
-    refused = await env.client.post(
-        "/v1/sessions",
-        headers=headers,
-        json={
-            "parent_session_id": parent.id,
-            "host_type": "managed",
-            "sandbox_provider": "agent_sandbox",
-            "work_type": "work",
-        },
-    )
-    assert refused.status_code in {400, 409}, refused.text
-    assert "claude-opus \u2192 new/x" in refused.text, refused.text
+    if destination == "inherited":
+        snapshot = await env.app.state.inference_catalog.prepare("agent_sandbox", "codex", OWNER)
+        snapshot["harness"] = "claude"
+        bindings = snapshot["runtime_config"]["inference"]["harnesses"]
+        bindings["claude"] = dict(bindings["codex"])
+        parent = env.app.state.conversation_store.create_conversation(
+            agent_id=env.agent,
+            host_id=HOST,
+            workspace="/opt/work/example",
+            inference_snapshot=snapshot,
+        )
+        permissions.grant(OWNER, parent.id, LEVEL_OWNER)
+    else:
+        refused = await env.client.post(
+            "/v1/sessions",
+            headers=headers,
+            json={
+                "parent_session_id": parent.id,
+                "host_type": "managed",
+                "sandbox_provider": "agent_sandbox",
+                "work_type": "work",
+            },
+        )
+        assert refused.status_code in {400, 409}, refused.text
+        assert "claude-opus \u2192 new/x" in refused.text, refused.text
 
     # Managed sandbox offers managed/b (while routing HOST does not) -> must admit with managed/b.
     env.prefs.patch_namespace(
@@ -2284,8 +2396,34 @@ async def test_managed_session_choice_uses_managed_provider_catalog(
         {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "managed/b"}}}}},
     )
     env.app.state.inference_catalog = _FakeManagedCatalog(
-        [{"id": "managed/only", "isDefault": True}, {"id": "managed/b"}], "managed/only"
+        [{"id": "managed/only", "isDefault": True}, {"id": "managed/b"}, {"id": "managed/c"}],
+        "managed/only",
     )
+    if destination == "ambient":
+        from omnigent.server.routes import sandbox_inference
+
+        prepare_create = sandbox_inference.prepare_create_inference
+
+        async def retarget_after_admission(*args, **kwargs):
+            env.prefs.patch_namespace(
+                OWNER,
+                "agent_controls",
+                {
+                    "version": 1,
+                    "agents": {
+                        "codex": {
+                            "model": {
+                                "map": {"claude-opus": "managed/c", "managed/b": "managed/c"}
+                            }
+                        }
+                    },
+                },
+            )
+            return await prepare_create(*args, **kwargs)
+
+        monkeypatch.setattr(
+            sandbox_inference, "prepare_create_inference", retarget_after_admission
+        )
     admitted = await env.client.post(
         "/v1/sessions",
         headers=headers,

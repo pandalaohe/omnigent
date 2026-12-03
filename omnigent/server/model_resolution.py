@@ -200,6 +200,21 @@ class ResolutionNote:
         return f"{self.saved} resolved to {self.model} on this host."
 
 
+def member_size_fallback_note(setting: str, saved: str, target: str, host: str) -> ResolutionNote:
+    return ResolutionNote(
+        setting,
+        saved,
+        saved,
+        "unverified",
+        host,
+        target=target,
+        reason=(
+            "the mapped member model does not fit the shared member snapshot; "
+            "the member keeps its saved model"
+        ),
+    )
+
+
 @dataclass
 class ResolutionContext:
     host: str
@@ -234,7 +249,7 @@ class ResolutionContext:
                 str(prior.get("saved") or saved),
                 result.model,
                 "mapped",
-                self.host,
+                str(prior.get("host") or ""),
                 target=str(prior.get("target") or prior.get("model") or saved),
             )
             if note not in self.notes:
@@ -278,6 +293,9 @@ class ResolutionContext:
             hit = self.prior_mapped.get((normalized, self.host, candidate))
             if hit is not None:
                 return hit
+            for (prior_setting, _prior_host, prior_model), note in self.prior_mapped.items():
+                if prior_setting == normalized and prior_model == candidate:
+                    return note
             hit = self.prior_mapped.get(("session", self.host, candidate))
             if hit is not None and normalized == "session":
                 return hit
@@ -442,6 +460,7 @@ async def resolve_session_model(
         _resolve_llm_model, conversation, agent_store=agents, agent_cache=agent_cache
     )
     session_resolved_model: str | None = None
+    resolved_override = conversation.model_override
     if saved and (session_host or conversation.model_override):
         result = context.resolve(harness, saved, "session")
         session_resolved_model = result.model
@@ -451,10 +470,7 @@ async def resolve_session_model(
         if result.model != saved and not (
             result.target is not None and result.outcome in {"missing", "unverified"}
         ):
-            await asyncio.to_thread(
-                conversations.update_conversation, conversation.id, model_override=result.model
-            )
-            conversation.model_override = result.model
+            resolved_override = result.model
         if result.target is not None and result.outcome in {"missing", "unverified"}:
             session_resolved_model = saved
 
@@ -483,7 +499,9 @@ async def resolve_session_model(
                 catalogs=catalogs,
                 prior_labels=conversation.labels,
             )
-        evidence = contexts[host].resolve(
+        original_model = entry["model"]
+        member_context = contexts[host]
+        evidence = member_context.resolve(
             entry["harness"], entry["model"], f"member:{key[len(MEMBER_LABEL_PREFIX) :]}"
         )
         unproven_target = evidence.target is not None and evidence.outcome in {
@@ -498,10 +516,18 @@ async def resolve_session_model(
         if changed:
             encoded = encode_member_entry(entry)
             if len(encoded) > MEMBER_LABEL_VALUE_MAX_CHARS:
-                raise OmnigentError(
-                    "Resolved member model exceeds the saved size; shorten the provider name",
-                    code=ErrorCode.INVALID_INPUT,
+                if evidence.target is None:
+                    raise OmnigentError(
+                        "Resolved member model exceeds the saved size; shorten the provider name",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                setting = f"member:{key[len(MEMBER_LABEL_PREFIX) :]}"
+                member_context.notes = [n for n in member_context.notes if n.setting != setting]
+                member_context.notes.append(
+                    member_size_fallback_note(setting, original_model, evidence.model, host)
                 )
+                entry["model"] = original_model
+                encoded = encode_member_entry(entry)
             labels[key] = encoded
     new_session_notes = [
         note.payload() for note in context.notes if not note.setting.startswith("member:")
@@ -551,6 +577,35 @@ async def resolve_session_model(
                     session_notes.append(note_payload)
         return [*session_notes, *member_notes]
 
+    atomic = getattr(conversations, "compare_and_set_model_resolution", None)
+    if callable(atomic):
+        existing_notes = notes_from_labels(conversation.labels)
+        encoded_notes = resolution_labels(_merge_notes(existing_notes))
+        note_keys = _resolution_label_keys(conversation.labels)
+        expected_labels = {
+            key: value
+            for key, value in conversation.labels.items()
+            if key.startswith(MEMBER_LABEL_PREFIX) or key in note_keys
+        }
+        if (
+            resolved_override != conversation.model_override
+            or any(expected_labels.get(key) != value for key, value in labels.items())
+            or encoded_notes != {key: expected_labels[key] for key in note_keys}
+        ):
+            await asyncio.to_thread(
+                atomic,
+                conversation.id,
+                conversation.model_override,
+                resolved_override,
+                expected_labels,
+                {**labels, **encoded_notes},
+            )
+        return await asyncio.to_thread(conversations.get_conversation, conversation.id)
+    if resolved_override != conversation.model_override:
+        await asyncio.to_thread(
+            conversations.update_conversation, conversation.id, model_override=resolved_override
+        )
+        conversation.model_override = resolved_override
     if labels:
         await asyncio.to_thread(conversations.set_labels, conversation.id, labels)
         conversation.labels.update(labels)
