@@ -3,10 +3,10 @@
 The command comes from the host's startup config (``host.pre_launch_command``),
 so no server-side value can choose what runs. It runs once per launch in the
 launch workspace, shell-free, and is best-effort: a malformed key, a failure
-or a timeout is logged and the launch goes ahead. Hosts whose pre-launch
-command needs more headroom may set ``host.pre_launch_timeout_s`` (default
-10 s, capped at 15 s so readiness check, pre-launch hook, and runner spawn
-stay inside the server's 30 s UI launch wait).
+or a timeout is logged and the launch goes ahead. Hosts may configure
+``host.pre_launch_timeout_s`` (default 15 s, capped at 15 s so readiness
+check, pre-launch hook, and runner spawn stay inside the server's 30 s UI
+launch wait).
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ _logger = logging.getLogger(__name__)
 # lower them. The server waits 30 s for a UI launch's result, the readiness
 # check before this may take up to 10 s, and runner spawn + ack follow, so
 # 15 s reserves 5 s for spawn and acknowledgement.
-PRE_LAUNCH_TIMEOUT_S: float = 10.0
+PRE_LAUNCH_TIMEOUT_S: float = 15.0
 PRE_LAUNCH_TIMEOUT_MAX_S: float = 15.0
 
 

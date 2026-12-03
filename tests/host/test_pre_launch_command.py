@@ -249,11 +249,15 @@ def test_malformed_yaml_redacts_raw_input_from_warning(
     assert "secret-canary-value" not in caplog.text
 
 
-def test_pre_launch_timeout_max_leaves_launch_headroom() -> None:
+def test_pre_launch_timeout_default_and_max_leave_launch_headroom() -> None:
     from omnigent.onboarding.harness_install import READINESS_CLI_PROBE_TIMEOUT_S
     from omnigent.server.routes._host_launch import _DEFAULT_LAUNCH_TIMEOUT_S
 
-    # Readiness check + max pre-launch hook must leave time for spawn and ack.
+    # Default works without a host config entry and matches the 15 s cap so
+    # readiness check + pre-launch hook still leave 5 s for spawn and ack.
+    assert pre_launch_command.PRE_LAUNCH_TIMEOUT_S == 15.0
+    assert pre_launch_command.PRE_LAUNCH_TIMEOUT_S == pre_launch_command.PRE_LAUNCH_TIMEOUT_MAX_S
+    assert pre_launch_command._parse_pre_launch_timeout({}) == 15.0
     assert (
         READINESS_CLI_PROBE_TIMEOUT_S + pre_launch_command.PRE_LAUNCH_TIMEOUT_MAX_S
         <= _DEFAULT_LAUNCH_TIMEOUT_S - 5.0
