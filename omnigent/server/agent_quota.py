@@ -133,6 +133,7 @@ def _fresh(snapshot: dict[str, Any], now: float) -> bool:
 
 
 _MAX_RETAINED_WINDOWS = 16
+_MAX_PROJECTED_WINDOWS = 32
 
 
 def _bound_last_windows(retained: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -205,6 +206,9 @@ def _seed_last_windows_from_stored(
 
 
 def _lockout_publication(record: dict[str, Any], window_id: str, last_attempt: float) -> float:
+    active = (record.get("window_readings") or {}).get(window_id) or {}
+    if (active.get("window") or {}).get("percent_used") == 100:
+        return float(active.get("captured_at") or last_attempt)
     entry = (record.get("last_windows") or {}).get(window_id) or {}
     if (entry.get("window") or {}).get("percent_used") == 100:
         return float(entry.get("lockout_published_at") or last_attempt)
@@ -215,20 +219,147 @@ def _lockout_publication(record: dict[str, Any], window_id: str, last_attempt: f
 
 
 def _replays_retired_lockout(
-    window: UsageWindow, observed: float, retirements: dict[str, float]
+    window: UsageWindow, observed: float, retirements: dict[str, Any]
 ) -> bool:
-    return window.percent_used == 100 and observed <= retirements.get(window.id, 0)
+    published, _ = _retirement_order(retirements.get(window.id))
+    return window.percent_used == 100 and observed <= published
 
 
-def _preserve_held_windows(
-    incoming: list[dict[str, Any]], previous: dict[str, Any], held: set[str]
+def _retirement_order(entry: Any) -> tuple[float, float]:
+    if isinstance(entry, dict):
+        return float(entry["published_at"]), float(entry["read_at"])
+    # Early fences stored just the publication timestamp.
+    return float(entry or 0), 0
+
+
+def _record_fenced_observations(
+    record: dict[str, Any], windows: list[UsageWindow], observed: float
+) -> None:
+    retirements = record.get("quota_lockout_retirements") or {}
+    for window in windows:
+        if window.id in retirements:
+            published, _ = _retirement_order(retirements[window.id])
+            retirements[window.id] = {"published_at": published, "read_at": observed}
+
+
+def _active_window_readings(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    if "window_readings" in record:
+        return record["window_readings"]
+    return {
+        window["id"]: {
+            "window": window,
+            "captured_at": record.get("read_at"),
+            "fresh_until": record.get("fresh_until"),
+        }
+        for window in (record.get("report") or {}).get("windows", [])
+    }
+
+
+def _merge_window_readings(
+    record: dict[str, Any],
+    windows: list[UsageWindow],
+    written: list[UsageWindow],
+    observed: float,
+    fresh_until: float | None,
+    *,
+    preserve_previous: bool,
 ) -> list[dict[str, Any]]:
-    by_id = {window["id"]: window for window in previous.get("windows", [])}
-    return [
-        by_id[window["id"]] if window["id"] in held else window
-        for window in incoming
-        if window["id"] not in held or window["id"] in by_id
-    ]
+    """Retain independent timestamps only when readings from different reports are combined."""
+    previous = _active_window_readings(record)
+    incoming: dict[str, dict[str, Any]] = {
+        window.id: {
+            "window": window.model_dump(mode="json", exclude_none=True),
+            "captured_at": observed,
+            "fresh_until": fresh_until,
+        }
+        for window in written
+    }
+    if preserve_previous:
+        merged = previous | incoming
+        if len(merged) > _MAX_PROJECTED_WINDOWS:
+            # Admit the written windows even when the account already holds a full projection.
+            carried = sorted(
+                (window_id for window_id in previous if window_id not in incoming),
+                key=lambda window_id: previous[window_id]["captured_at"] or 0,
+                reverse=True,
+            )
+            keep = set(carried[: _MAX_PROJECTED_WINDOWS - len(incoming)]) | incoming.keys()
+            merged = {
+                window_id: reading for window_id, reading in merged.items() if window_id in keep
+            }
+    else:
+        merged = {}
+        for window in windows:
+            reading = incoming.get(window.id) or previous.get(window.id)
+            if reading is not None:
+                merged[window.id] = reading
+    if merged.keys() == incoming.keys():
+        record.pop("window_readings", None)
+    else:
+        record["window_readings"] = merged
+    return [entry["window"] for entry in merged.values()]
+
+
+def _account_windows(
+    record: dict[str, Any], report: UsageReport | UsageReportV2 | None
+) -> list[UsageWindow]:
+    if "window_readings" in record:
+        return [
+            UsageWindow.model_validate(reading["window"])
+            for reading in record["window_readings"].values()
+        ]
+    return report.windows if report is not None else []
+
+
+def _routing_snapshot_fresh(snapshot: dict[str, Any], now: float) -> bool:
+    if snapshot.get("per_window_timing"):
+        return any(_fresh(window, now) for window in snapshot["windows"])
+    return _fresh(snapshot, now)
+
+
+def _account_routing_snapshot(
+    record: dict[str, Any],
+    provider: str,
+    observed: float,
+    fresh_until: float | None,
+    windows: list[UsageWindow],
+) -> dict[str, Any]:
+    timings = record.get("window_readings")
+    return {
+        "provider": provider,
+        "captured_at": max(
+            (timings[window.id]["captured_at"] or 0 for window in windows),
+            default=observed,
+        )
+        if timings
+        else observed,
+        "fresh_until": fresh_until,
+        "pinned_period": record.get("pinned_window"),
+        **({"per_window_timing": True} if timings and windows else {}),
+        "windows": [
+            {
+                "id": window.id,
+                "kind": window.kind,
+                "label": window.id,
+                "aria_label": window.label or window.id,
+                "used_percent": window.percent_used,
+                "duration_mins": window.window_minutes,
+                "resets_at": window.resets_at,
+                "used_value": window.used_value,
+                "limit_value": window.limit_value,
+                "unit": window.unit,
+                **(
+                    {
+                        "captured_at": timings[window.id]["captured_at"],
+                        "fresh_until": timings[window.id]["fresh_until"],
+                    }
+                    if timings
+                    else {}
+                ),
+            }
+            for window in windows
+        ],
+    }
 
 
 def _is_weekly_window(window: UsageWindow) -> bool:
@@ -1123,33 +1254,49 @@ class AgentQuotaService:
                     window_id = retirement.window_id
                     lockout = _lockout_publication(record, window_id, last_attempt)
                     published = float(retirement.published_at)
-                    if published <= max(lockout, retirements.get(window_id, 0)):
+                    prior_publication, _ = _retirement_order(retirements.get(window_id))
+                    if published <= max(lockout, prior_publication):
                         held.add(window_id)
                     else:
-                        retirements[window_id] = published
+                        retirements[window_id] = {"published_at": published, "read_at": observed}
                         record["quota_lockout_retirements"] = retirements
                         if lockout:
                             retired_window = window_id
+                after_fence: set[str] = set()
+                if older:
+                    active = _active_window_readings(record)
+                    retained = record.get("last_windows") or {}
+                    for window in report.windows:
+                        if window.percent_used != 100 or window.id not in retirements:
+                            continue
+                        fence, measured = _retirement_order(retirements[window.id])
+                        last_read = max(
+                            measured,
+                            (active.get(window.id) or {}).get("captured_at") or 0,
+                            (retained.get(window.id) or {}).get("read_at") or 0,
+                        )
+                        if observed > fence and observed >= last_read:
+                            after_fence.add(window.id)
                 windows_written = [
                     window
                     for window in report.windows
-                    if window.id not in held and (not older or window.id == retired_window)
+                    if window.id not in held
+                    and (not older or window.id == retired_window or window.id in after_fence)
                 ]
                 if (held or older) and not windows_written:
                     outcome.older_sections.append(name)
                     continue
-                if older and retired_window is not None:
-                    # The retirement bypasses observation ordering for its own window only.
-                    previous_windows = {
-                        window["id"]: window for window in stored.get("windows", [])
-                    }
-                    if retired_window in previous_windows or len(previous_windows) < 16:
-                        previous_windows[retired_window] = next(
-                            window for window in section_data if window["id"] == retired_window
-                        )
-                    section_data = list(previous_windows.values())
-                elif held:
-                    section_data = _preserve_held_windows(section_data, stored, held)
+                if older or held:
+                    section_data = _merge_window_readings(
+                        record,
+                        report.windows,
+                        windows_written,
+                        observed,
+                        report.fresh_until,
+                        preserve_previous=older,
+                    )
+                elif section_data:
+                    record.pop("window_readings", None)
             elif older:
                 outcome.older_sections.append(name)
                 continue
@@ -1171,7 +1318,9 @@ class AgentQuotaService:
                         )
                         if retired_window is not None:
                             (record.get("last_windows") or {}).pop(retired_window, None)
-                    stored[name] = section_data
+                    # The stored report obeys the wire limit. Mixed projections can also
+                    # contain independently accepted windows from a previous report.
+                    stored[name] = section_data[:16] if name == "windows" else section_data
                     section.update(read_at=observed, fresh_until=report.fresh_until)
             else:
                 self._append_log(
@@ -1248,6 +1397,7 @@ class AgentQuotaService:
                 if span is not None:
                     marks[window.id] = next_mark(marks.get(window.id), *span)
             if windows_written:
+                _record_fenced_observations(record, windows_written, observed)
                 _record_last_windows(
                     record, windows_written, observed, now, lockout_publication=True
                 )
@@ -1257,29 +1407,14 @@ class AgentQuotaService:
             self._append_log(owner, record, "cloudevent", observed, session=session, **event)
         snapshot = None
         if windows_changed and record.get("product"):
-            snapshot = {
-                "provider": merged.display_name or account_id,
-                "captured_at": observed,
-                "fresh_until": report.fresh_until,
-                "pinned_period": record.get("pinned_window"),
-                "windows": [
-                    {
-                        "id": window.id,
-                        "kind": window.kind,
-                        "label": window.id,
-                        "aria_label": window.label or window.id,
-                        "used_percent": window.percent_used,
-                        "duration_mins": window.window_minutes,
-                        "resets_at": window.resets_at,
-                        "used_value": window.used_value,
-                        "limit_value": window.limit_value,
-                        "unit": window.unit,
-                    }
-                    for window in merged.windows
-                ]
+            windows = (
+                _account_windows(record, merged)
                 if report.status == "available" and not windows_retracted
-                else [],
-            }
+                else []
+            )
+            snapshot = _account_routing_snapshot(
+                record, merged.display_name or account_id, observed, report.fresh_until, windows
+            )
             record["routing_snapshot"] = deepcopy(snapshot)
         elif "pinned_window" in fields and isinstance(record.get("routing_snapshot"), dict):
             snapshot = deepcopy(record["routing_snapshot"])
@@ -1384,8 +1519,13 @@ class AgentQuotaService:
                     windows_retracted = True
                 elif not windows_held:
                     if held:
-                        effective_windows = _preserve_held_windows(
-                            report.stored()["windows"], {"windows": previous_windows}, held
+                        effective_windows = _merge_window_readings(
+                            record,
+                            report.windows,
+                            windows_written,
+                            observed,
+                            report.fresh_until,
+                            preserve_previous=False,
                         )
                         report = report.model_copy(
                             update={
@@ -1399,6 +1539,8 @@ class AgentQuotaService:
                                 ),
                             }
                         )
+                    else:
+                        record.pop("window_readings", None)
                     _seed_last_windows_from_stored(
                         record,
                         (previous or {}).get("report"),
@@ -1417,6 +1559,7 @@ class AgentQuotaService:
                             marks[window.id] = next_mark(marks.get(window.id), start, length)
                     record["reset_marks"] = marks
                     if windows_written:
+                        _record_fenced_observations(record, windows_written, observed)
                         _record_last_windows(record, windows_written, observed, now)
             else:
                 self._append_log(owner, record, "read_failed", observed)
@@ -1438,27 +1581,13 @@ class AgentQuotaService:
                 windows = (
                     [] if report.status == "unavailable" or windows_retracted else report.windows
                 )
-                snapshot = {
-                    "provider": report.display_name or account_id,
-                    "captured_at": observed,
-                    "fresh_until": (report.fresh_until if report.status == "available" else None),
-                    "pinned_period": record.get("pinned_window"),
-                    "windows": [
-                        {
-                            "id": window.id,
-                            "kind": window.kind,
-                            "label": window.id,
-                            "aria_label": window.label or window.id,
-                            "used_percent": window.percent_used,
-                            "duration_mins": window.window_minutes,
-                            "resets_at": window.resets_at,
-                            "used_value": window.used_value,
-                            "limit_value": window.limit_value,
-                            "unit": window.unit,
-                        }
-                        for window in windows
-                    ],
-                }
+                snapshot = _account_routing_snapshot(
+                    record,
+                    report.display_name or account_id,
+                    observed,
+                    report.fresh_until if report.status == "available" else None,
+                    windows,
+                )
                 record["routing_snapshot"] = deepcopy(snapshot)
         if product is not None and snapshot is not None:
             self._store_snapshot(owner, host_id, product, snapshot, now=now)
@@ -1604,16 +1733,21 @@ class AgentQuotaService:
         model_groups: Any,
         now: float,
     ) -> tuple[AgentQuota, float]:
-        fresh = [snapshot for snapshot in snapshots if _fresh(snapshot, now)]
+        fresh = [snapshot for snapshot in snapshots if _routing_snapshot_fresh(snapshot, now)]
         newest = max(fresh or snapshots, key=lambda snapshot: snapshot["captured_at"])
         captured_at = float(newest["captured_at"])
         if product == "pi" and newest.get("scope") == "API rate limits":
             return rate_limit_quota(newest, now=now), captured_at
+        evaluated = newest
+        if newest.get("per_window_timing"):
+            evaluated = newest | {
+                "windows": [window for window in newest["windows"] if _fresh(window, now)]
+            }
         windows = (
-            codex_windows(fresh_codex_rate_limits(newest, now=now), now=now)
+            codex_windows(fresh_codex_rate_limits(evaluated, now=now), now=now)
             if product == "codex" and "limits" in newest
             else claude_windows(
-                newest,
+                evaluated,
                 now=now,
                 normalize_claude_labels=str(newest.get("provider", "")).lower() == "claude",
             )
@@ -2085,7 +2219,7 @@ class AgentQuotaService:
             return raw_native_codex, True
         raw = record.get("report")
         report = parse_usage_report(raw) if raw is not None else None
-        windows = report.windows if report is not None else []
+        windows = _account_windows(record, report)
         freshness = self._freshness(record, now)
         fresh = freshness == "fresh"
         product = record.get("product") if isinstance(record.get("product"), str) else None
@@ -2099,7 +2233,9 @@ class AgentQuotaService:
             if product
             else None
         ) or record.get("pinned_window")
-        _, quota = self._window_views(windows, fresh, now, tiers, deciding)
+        _, quota = self._window_views(
+            windows, fresh, now, tiers, deciding, readings=record.get("window_readings")
+        )
         status = record.get("last_attempt_status")
         if record.get("read_at") is None and status is None:
             return AgentQuota("unknown", None, None, (), reason="no_report"), False
@@ -2203,13 +2339,16 @@ class AgentQuotaService:
             report = parse_usage_report(raw)
         except ValidationError:
             return None
-        if not report.windows:
-            return None
         windows: list[dict[str, Any]] = []
         used_labels: set[str] = set()
-        for window in report.windows:
+        readings = record.get("window_readings") or {}
+        included_reads: list[float] = []
+        for window in _account_windows(record, report):
             if len(windows) >= 8:
                 break
+            measured = readings.get(window.id)
+            if measured is not None and not _fresh(measured, now):
+                continue
             if window.resets_at is not None and float(window.resets_at) <= now:
                 continue
             if window.percent_used is not None:
@@ -2253,6 +2392,7 @@ class AgentQuotaService:
             ):
                 entry["resets_at"] = int(window.resets_at)
             windows.append(entry)
+            included_reads.append(measured["captured_at"] if measured is not None else read_at)
         if not windows:
             return None
         scope = ((report.display_name or account_id).strip() or account_id)[:64]
@@ -2260,7 +2400,7 @@ class AgentQuotaService:
             "provider": "Codex",
             "scope": scope,
             "pool": pool_id[:64],
-            "captured_at": int(read_at),
+            "captured_at": int(max(included_reads)),
             "windows": windows,
         }
 
@@ -3532,7 +3672,7 @@ class AgentQuotaService:
             latest_native is None
             or (record.get("read_at") or 0) >= (latest_native[2].get("read_at") or 0)
         ):
-            windows = report.windows
+            windows = _account_windows(record, report)
         elif latest_native is not None:
             base_record = latest_native[2]
             windows = _map_native_weekly_window(
@@ -3600,7 +3740,7 @@ class AgentQuotaService:
         if report is not None and isinstance(host_id, str):
             native_record = host_readings.get(host_id, ({}, []))[0]
             if (record.get("read_at") or 0) >= (native_record.get("read_at") or 0):
-                host_readings[host_id] = (record, report.windows)
+                host_readings[host_id] = (record, _account_windows(record, report))
         view.hosts = [
             UsageHostView(
                 host_id=native_host or "",
@@ -3612,6 +3752,7 @@ class AgentQuotaService:
                     now,
                     tiers,
                     None,
+                    readings=native_record.get("window_readings"),
                 )[0],
             )
             for native_host, (native_record, windows) in sorted(
@@ -3643,7 +3784,9 @@ class AgentQuotaService:
             if product
             else record.get("pinned_window")
         )
-        window_views, quota = self._window_views(windows, fresh, now, tiers, deciding)
+        window_views, quota = self._window_views(
+            windows, fresh, now, tiers, deciding, readings=record.get("window_readings")
+        )
         status = record.get("last_attempt_status")
         reason = None
         state = quota.state if fresh else "unknown"
@@ -3671,6 +3814,12 @@ class AgentQuotaService:
                     start = float(mark["start"])
             period_view = UsagePeriodView(start=start, days=period.days, moved_from=moved_from)
         read_at = record.get("read_at")
+        selected_view = next(
+            (window for window in window_views if window.id == (deciding or deciding_window)),
+            None,
+        )
+        if selected_view is not None and selected_view._read_at is not None:
+            read_at = selected_view._read_at
         view = UsageAccountView(
             id=account_id,
             kind=kind,
@@ -3734,6 +3883,9 @@ class AgentQuotaService:
             return "none"
         if record.get("last_attempt_status") != "available":
             return "old"
+        readings = record.get("window_readings")
+        if readings:
+            return "fresh" if any(_fresh(reading, now) for reading in readings.values()) else "old"
         return (
             "fresh"
             if _fresh({"captured_at": read_at, "fresh_until": record.get("fresh_until")}, now)
@@ -3747,17 +3899,25 @@ class AgentQuotaService:
         now: float,
         tiers: QuotaTiers,
         deciding: str | None,
+        *,
+        readings: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[list[UsageWindowView], AgentQuota]:
-        captured = now
+        readings = readings or {}
+        fresh_windows = {
+            window.id
+            for window in windows
+            if fresh and (window.id not in readings or _fresh(readings[window.id], now))
+        }
         quota_windows = [
             Window(
                 window.id,
                 window.percent_used,
                 float(window.window_minutes or 0) * 60,
                 window.resets_at,
-                captured,
+                readings.get(window.id, {}).get("captured_at") or now,
             )
             for window in windows
+            if window.id not in readings or window.id in fresh_windows
         ]
         quota = agent_quota(quota_windows, tiers, now, deciding_period=deciding)
         by_id = {window.label: window for window in quota.windows}
@@ -3765,7 +3925,8 @@ class AgentQuotaService:
         for window in windows:
             reset = float(window.resets_at) if window.resets_at is not None else None
             past_reset = reset is not None and reset <= now
-            pace = by_id.get(window.id) if fresh and not past_reset else None
+            window_fresh = window.id in fresh_windows
+            pace = by_id.get(window.id) if window_fresh and not past_reset else None
             percent = None if past_reset else window.percent_used
             remaining = 100 - percent if percent is not None else None
             if (
@@ -3786,7 +3947,7 @@ class AgentQuotaService:
                 else pace.state
                 if pace
                 else "stale"
-                if not fresh
+                if not window_fresh
                 else "unknown"
             )
             views.append(
@@ -3810,6 +3971,9 @@ class AgentQuotaService:
                     past_reset=past_reset,
                 )
             )
+            if window.id in readings:
+                views[-1]._read_at = readings[window.id]["captured_at"]
+                views[-1]._is_fresh = window_fresh
         return views, quota
 
     def _host_name(self, host_id: str | None) -> str:

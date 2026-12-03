@@ -1237,6 +1237,117 @@ def test_quota_lockout_retirement_orders_only_the_named_window_across_restart(db
     assert percentages() == {"7d": 100, "5h": 70}
 
 
+def _write_retirement_reading(
+    service, observed_at, windows, *, published_at=None, fresh_until=NOW + 120, pin="7d"
+):
+    body = {
+        "schema_version": 2,
+        "observed_at": observed_at,
+        "fresh_until": fresh_until,
+        "pinned_window": pin if any(window["id"] == pin for window in windows) else None,
+        "product": "antigravity",
+        "windows": windows,
+    }
+    if published_at is not None:
+        body["quota_lockout_retirement"] = {
+            "account_id": "example",
+            "window_id": "7d",
+            "published_at": published_at,
+        }
+    return service.report_account(OWNER, "example", UsageReportV2.model_validate(body), now=NOW)
+
+
+def _retirement_window(window_id, used, *, minutes=300):
+    return {
+        "id": window_id,
+        "percent_used": used,
+        "window_minutes": minutes,
+        "resets_at": NOW + minutes * 30,
+    }
+
+
+def test_quota_retirement_replay_preserves_each_windows_expiry(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 40)
+    _write_retirement_reading(service, NOW - 60, [week, session])
+    _write_retirement_reading(
+        service,
+        NOW - 90,
+        [week | {"percent_used": 14}],
+        published_at=NOW - 30,
+        fresh_until=NOW + 5,
+    )
+    _write_retirement_reading(service, NOW - 30, [week, session])
+    service = service_with_store(db_uri)
+    context = QuotaContext(OWNER, None)
+    current = service.pool_readings(context, now=NOW + 6)["example"]
+    assert current.read_at == NOW - 90
+    assert {window.id: window.state for window in current.windows} == {"7d": "stale", "5h": "ok"}
+    assert service.quotas(context, now=NOW + 6)[1]["antigravity"].state == "unknown"
+
+
+def test_quota_retirement_does_not_expire_an_unrelated_exhausted_window(db_uri):
+    from omnigent.server.session_choice import TileLimits, tile_line
+
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 100)
+    _write_retirement_reading(service, NOW - 60, [week, session], pin="5h")
+    _write_retirement_reading(
+        service,
+        NOW - 90,
+        [week | {"percent_used": 14}],
+        published_at=NOW - 30,
+        fresh_until=NOW + 5,
+    )
+    context = QuotaContext(OWNER, None)
+    current = service.pool_readings(context, now=NOW + 6)["example"]
+    line = tile_line(TileLimits(), current, None, NOW + 6)
+    assert line.state == "exhausted"
+    assert line.read_at == NOW - 60
+
+
+def test_quota_retirement_orders_later_lockout_by_its_own_window(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 40)
+    _write_retirement_reading(service, NOW - 60, [week])
+    _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 10}], published_at=NOW - 30
+    )
+    _write_retirement_reading(service, NOW - 10, [session], pin="5h")
+    outcome = _write_retirement_reading(service, NOW - 20, [week])
+    assert outcome is not None and outcome.older_sections == []
+    context = QuotaContext(OWNER, None)
+    reading = service.pool_readings(context, now=NOW)["example"]
+    assert {window.id: window.percent_used for window in reading.windows} == {"7d": 100, "5h": 40}
+    # A newer measurement of the same window still outranks a delayed block.
+    _write_retirement_reading(service, NOW - 5, [week | {"percent_used": 20}])
+    outcome = _write_retirement_reading(service, NOW - 15, [week])
+    assert outcome is not None and outcome.older_sections == ["windows"]
+
+
+def test_quota_retirement_projects_recovery_beyond_the_request_window_limit(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    _write_retirement_reading(service, NOW - 60, [week])
+    other_windows = [_retirement_window(f"other-{n}", 40) for n in range(16)]
+    # Keep all 16 in the current report, with room in reserve history for the older lockout.
+    other_windows[-1]["resets_at"] = NOW - 1
+    _write_retirement_reading(service, NOW - 45, other_windows)
+    outcome = _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 14}], published_at=NOW - 30
+    )
+    assert outcome is not None and outcome.older_sections == []
+    service = service_with_store(db_uri)
+    context = QuotaContext(OWNER, None)
+    reading = service.pool_readings(context, now=NOW)["example"]
+    assert len(reading.windows) == 17
+    assert next(window.percent_used for window in reading.windows if window.id == "7d") == 14
+    assert service.quotas(context, now=NOW)[1]["antigravity"].deciding_window == "7d"
+
+
 def test_linked_account_restart_restores_routing_projection(db_uri):
     store = UsageSnapshotStore(db_uri)
     first = service_with_store(db_uri, store)
