@@ -332,18 +332,24 @@ def test_account_detail_keyboard_ranges_and_return(
         + ")"
     )
     name_views = []
+    drawer = page.get_by_test_id("usage-pool-drawer")
+
+    def assert_drawer_geometry(expected):
+        assert_usage_geometry(
+            page,
+            {f'[data-testid="usage-pool-drawer"] {key}': count for key, count in expected.items()},
+        )
 
     def names_in_view(view, names):
         for name in names:
-            own = page.get_by_text(name, exact=False).filter(visible=True)
+            own = drawer.get_by_text(name, exact=False).filter(visible=True)
             expect(own.first).to_be_visible()
         name_views.append({"view": view, "width": width, "names": list(names)})
 
     page.goto(appearance_url + "/frame/usage/board/plan-0?focus=Pool%20B")
-    expect(page).to_have_url(appearance_url + "/frame/usage/board?focus=Pool+B&account=plan-0")
-    expect(page.locator("[data-pool]").first).to_have_attribute("data-pool", "Pool B")
-    assert_usage_geometry(
-        page,
+    expect(page).to_have_url(appearance_url + "/frame/usage/board?focus=Pool+B&pool=plan-0")
+    expect(drawer.locator("[data-pool]").first).to_have_attribute("data-pool", "Pool B")
+    assert_drawer_geometry(
         {
             '[data-testid="usage-ring"]': 4,
             '[data-testid="usage-figure"]': 2,
@@ -356,19 +362,18 @@ def test_account_detail_keyboard_ranges_and_return(
             "Not reported · No proven usage for this pool."
         )
     ).to_be_visible()
-    tools = page.get_by_text("Usage tools", exact=True).locator("..")
+    tools = drawer.get_by_text("Usage tools", exact=True).locator("..")
     tools.locator("summary").click()
     expect(tools.get_by_text("Not reported · No proven usage for this pool.")).to_be_visible()
     expect(tools).not_to_contain_text("$12.34")
     # The relation read is real, but this fixture proves no activity channel.
-    expect(page.get_by_role("group", name="Cost time range")).not_to_contain_text("$12.34")
+    expect(drawer.get_by_role("group", name="Cost time range")).not_to_contain_text("$12.34")
     visited = []
     for item in accounts:
         page.goto(appearance_url + f"/frame/usage/board/{item['id']}")
-        expect(page).to_have_url(appearance_url + f"/frame/usage/board?account={item['id']}")
-        page.get_by_role("link", name="Account details", exact=True).click()
+        expect(page).to_have_url(appearance_url + f"/frame/usage/board?pool={item['id']}")
         expect(page.get_by_role("heading", name=item["display_name"], exact=True)).to_be_visible()
-        cells = page.get_by_role("group", name="Cost time range")
+        cells = drawer.get_by_role("group", name="Cost time range")
         expect(cells.get_by_text("$12.34", exact=True)).to_have_count(3)
         for label in ["Today", "This period", "Last 7 days"]:
             button = cells.get_by_role("button", name=label + " $12.34")
@@ -383,20 +388,22 @@ def test_account_detail_keyboard_ranges_and_return(
             "[data-usage-amount]": balances + amount_windows,
             "[data-usage-label]": len(item["windows"]) + balances,
         }
-        expect(page.get_by_text("Hosts", exact=True)).to_be_visible()
-        assert_usage_geometry(page, expected)
+        expect(drawer.get_by_text("Hosts", exact=True)).to_be_visible()
+        assert_drawer_geometry(expected)
         visited.append({"account": item["id"], "view": "detail", "width": width})
         if item["id"] == "plan-0":
             names_in_view("detail-card", [LONG_NAMES["card"]])
         if item["id"] == "plan-1":
-            expect(page.locator("[data-usage-percent]").filter(has_text="100.00%")).to_be_visible()
             expect(
-                page.locator("[data-usage-amount]").filter(has_text="$1,234,567,890,123.45")
+                drawer.locator("[data-usage-percent]").filter(has_text="100.00%")
+            ).to_be_visible()
+            expect(
+                drawer.locator("[data-usage-amount]").filter(has_text="$1,234,567,890,123.45")
             ).to_have_count(balances)
-            page.get_by_text("Hosts", exact=True).click()
-            page.get_by_text("Usage tools", exact=True).click()
-            page.get_by_text("By model", exact=True).click()
-            page.get_by_text("Cost breakdown", exact=True).click()
+            drawer.get_by_text("Hosts", exact=True).click()
+            drawer.get_by_text("Usage tools", exact=True).click()
+            drawer.get_by_text("By model", exact=True).click()
+            drawer.get_by_text("Cost breakdown", exact=True).click()
             names_in_view(
                 "detail",
                 [
@@ -420,13 +427,13 @@ def test_account_detail_keyboard_ranges_and_return(
             window_tip.click()
             tip = page.get_by_test_id("usage-tip-card")
             expect(tip.get_by_title(long_window, exact=True)).to_be_visible()
-            assert_usage_geometry(page, expected)
+            assert_drawer_geometry(expected)
             names_in_view("window-tooltip", [long_window])
             page.keyboard.press("Escape")
             expect(tip).to_have_count(0)
-        page.get_by_role("link", name="Account settings").click()
-        expect(page.get_by_test_id("usage-tile")).to_have_count(1)
-        expect(page.get_by_test_id("usage-tile")).to_have_attribute("data-account", item["id"])
+        drawer.get_by_role("button", name="Account settings").click()
+        expect(drawer.get_by_test_id("usage-tile")).to_have_count(1)
+        expect(drawer.get_by_test_id("usage-tile")).to_have_attribute("data-account", item["id"])
         expected['[data-testid="usage-tile"]'] = 1
         expected["[data-usage-label]"] = (
             len({window["group"] for window in item["windows"]}) + balances
@@ -465,7 +472,7 @@ def test_account_detail_keyboard_ranges_and_return(
                     for windows in groups.values()
                 ),
             )
-            assert_usage_geometry(page, expected)
+            assert_drawer_geometry(expected)
             visited.append(
                 {
                     "account": item["id"],
@@ -489,19 +496,13 @@ def test_account_detail_keyboard_ranges_and_return(
                     ]
                     + (["Pinned " + long_window] if selected_id else []),
                 )
-        back = page.get_by_role("link", name=item["display_name"], exact=True).and_(
-            page.locator('[data-slot="button"]')
-        )
-        expect(back).to_have_attribute("title", item["display_name"])
-        back.click()
-        expect(page).to_have_url(
-            appearance_url + f"/frame/usage/board?account={item['id']}&view=details"
-        )
-        expect(page.get_by_text("Usage tools", exact=True)).to_be_visible()
+        drawer.get_by_role("button", name="Account details").click()
+        expect(page).to_have_url(appearance_url + f"/frame/usage/board?pool={item['id']}")
+        expect(drawer.get_by_text("Usage tools", exact=True)).to_be_visible()
     page.goto(appearance_url + "/frame/usage/board/plan-0/settings")
     expect(page.get_by_role("link", name="Models", exact=True)).to_be_visible()
     expect(page.get_by_role("link", name="Issues", exact=True)).to_be_visible()
-    expect(page.get_by_text("Connect a source", exact=True)).to_be_visible()
+    expect(drawer.get_by_text("Connect a source", exact=True)).to_be_visible()
     settings_geometry = {
         '[data-testid="usage-tile"]': 1,
         '[data-testid="usage-ring"]': 4,
@@ -509,11 +510,11 @@ def test_account_detail_keyboard_ranges_and_return(
         "[data-usage-amount]": 2,
         "[data-usage-label]": 4,
     }
-    assert_usage_geometry(page, settings_geometry)
+    assert_drawer_geometry(settings_geometry)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     record_property("usage_views", json.dumps(visited))
 
-    page.get_by_text("Pricing", exact=True).click()
+    drawer.get_by_text("Pricing", exact=True).click()
     expect(page.get_by_label("Purchased card", exact=True)).to_have_attribute(
         "title", LONG_NAMES["card"] + " · 2026-11-02"
     )
@@ -560,25 +561,21 @@ def test_account_detail_keyboard_ranges_and_return(
     assert (
         saved_request.value.post_data_json["cards"][0]["retail_amount"] == "100.000000000000000001"
     )
-    expect(page.get_by_text("Pricing saved. History recalculated.")).to_be_visible()
-    assert_usage_geometry(page, settings_geometry)
+    expect(drawer.get_by_text("Pricing saved. History recalculated.")).to_be_visible()
+    assert_drawer_geometry(settings_geometry)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.goto(appearance_url + "/frame/usage/board/plan-1/models")
     expect(page.get_by_role("table")).to_be_visible()
     names_in_view(
         "models", [LONG_NAMES[key] for key in ["account", "model", "host", "pool", "source"]]
     )
-    assert_usage_geometry(page, {"table": 1})
+    assert_drawer_geometry({"table": 1})
     page.goto(appearance_url + "/frame/usage/board/plan-1/issues?theme=dark")
     expect(page.get_by_role("region", name="Failures", exact=True)).to_be_visible()
     names_in_view("issues", [LONG_NAMES[key] for key in ["account", "model"]])
-    assert_usage_geometry(page, {".usage-surface section": 3})
-    page.get_by_role("link", name=LONG_NAMES["account"], exact=True).and_(
-        page.locator('[data-slot="button"]')
-    ).click()
-    expect(page).to_have_url(
-        appearance_url + "/frame/usage/board?account=plan-1&view=details&theme=dark"
-    )
+    assert_drawer_geometry({".grid > section": 3})
+    drawer.get_by_role("button", name="Account details").click()
+    expect(page).to_have_url(appearance_url + "/frame/usage/board?theme=dark&pool=plan-1")
     scroll = page.locator(".usage-scroll")
     expect(scroll).to_have_class(re.compile(r"\bdark\b"))
     expect(page.locator("[data-usage-theme]")).to_have_count(0)

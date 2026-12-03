@@ -4,9 +4,7 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "@/lib/rout
 import { Spinner } from "@/components/ui/spinner";
 import { usageBoardAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { UsageAccountSettingsPage } from "./UsageAccountSettingsPage";
 import { UsageBoardPage } from "./UsageBoardPage";
-import { UsageModelsPage } from "./UsageModelsPage";
 import { UsageCostPage } from "./UsageCostPage";
 import { UsageIssuesPage } from "./UsageIssuesPage";
 import { t } from "./usageText";
@@ -16,9 +14,11 @@ export const USAGE_BOARD_SETTINGS_PATH = "/usage/board?settings=1";
 function UsageBoardLegacyRedirect({
   accountId,
   fromSubpage,
+  poolView,
 }: {
   accountId?: string;
   fromSubpage?: boolean;
+  poolView?: "settings" | "models" | "issues";
 }) {
   const { pathname, search, hash } = useLocation();
   const navigate = useNavigate();
@@ -27,10 +27,16 @@ function UsageBoardLegacyRedirect({
       const query = new URLSearchParams(search);
       query.delete("account");
       query.delete("view");
+      query.delete("settings");
       query.set("pool", accountId);
+      if (poolView) query.set("poolView", poolView);
       navigate(
         {
-          pathname: fromSubpage ? pathname.replace(/\/[^/]+\/?$/, "") : pathname,
+          pathname: poolView
+            ? pathname.replace(/\/[^/]+\/[^/]+\/?$/, "")
+            : fromSubpage
+              ? pathname.replace(/\/[^/]+\/?$/, "")
+              : pathname,
           search: query.toString(),
           hash,
         },
@@ -45,7 +51,7 @@ function UsageBoardLegacyRedirect({
         },
       );
     }
-  }, [accountId, fromSubpage, hash, navigate, pathname, search]);
+  }, [accountId, fromSubpage, hash, navigate, pathname, poolView, search]);
   return null;
 }
 
@@ -83,8 +89,14 @@ export function UsageBoardRoute({
   if (view === "board" && selected && !search.has("pool")) {
     return <UsageBoardLegacyRedirect accountId={selected} />;
   }
-  if (view === "account_settings") return <UsageAccountSettingsPage />;
-  if (view === "models") return <UsageModelsPage />;
+  if (accountId && (view === "account_settings" || view === "models" || view === "issues")) {
+    return (
+      <UsageBoardLegacyRedirect
+        accountId={accountId}
+        poolView={view === "account_settings" ? "settings" : view}
+      />
+    );
+  }
   if (view === "cost") return <UsageCostPage />;
   if (view === "issues") return <UsageIssuesPage />;
   return <UsageBoardPage />;

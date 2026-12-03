@@ -231,68 +231,31 @@ def test_usage_overview_geometry_and_navigation(
     overview_url = appearance_url + prefix + "/usage/board"
     page.goto(overview_url)
     overview = page.get_by_test_id("usage-overview")
-    chooser = page.get_by_role("navigation", name="Usage accounts")
-    expect(chooser.get_by_role("link")).to_have_count(51)
-    expect(chooser.get_by_role("link", name="All", exact=True)).to_have_attribute(
-        "aria-current", "true"
-    )
-    expect(overview.get_by_text("$617.00", exact=True).first).to_be_visible()
-    assert sorted(ranges) == ["d30", "d7", "period", "today"]
+    expect(overview.get_by_test_id("usage-tile")).to_have_count(50)
+    expect(overview.get_by_text("$12.34", exact=True).first).to_be_visible()
+    assert ranges == ["period"]
     assert_usage_geometry(
         page,
-        {
-            ".usage-overview-accounts a": 51,
-            ".usage-overview-quota li": 50,
-            ".usage-overview-cells button": 4,
-            ".usage-chart-plot": 1,
-            ".usage-tiles": 0,
-        },
+        {".usage-tiles": 1, '[data-testid="usage-tile"]': 50},
     )
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    codex = chooser.get_by_role("link", name="Example plan 0", exact=True)
-    codex.focus()
-    page.keyboard.press("Enter")
-    expect(page).to_have_url(overview_url + "?account=plan-0")
-    expect(overview.get_by_role("heading", name="Example plan 0", exact=True)).to_be_visible()
-    expect(overview.get_by_text("$12.34", exact=True).first).to_be_visible()
-    expect(page.get_by_test_id("usage-chart-now").locator("b")).to_have_text("$12.34")
-    overview.get_by_text("Cost composition", exact=True).click()
-    expect(overview.get_by_text("Unpriced / Unsplit", exact=True)).to_be_visible()
-    assert_usage_geometry(
-        page,
-        {
-            "[data-usage-window]": 4,
-            ".usage-overview-cells button": 4,
-            ".usage-chart-plot": 1,
-            ".usage-overview-stack": 1,
-        },
-    )
-    cost = overview.get_by_role("region", name="Cost", exact=True)
-    cost.get_by_role("button", name="Token", exact=True).click()
-    expect(page.get_by_test_id("usage-chart-now").locator("b")).to_have_text("1.00M")
-    cost.get_by_role("button", name=re.compile("^Today")).click()
-    expect(cost.get_by_text("Per hour", exact=True)).to_be_visible()
-    analysis = cost.get_by_role("link", name=re.compile("^View in Analysis"))
-    analysis.press("Enter")
-    expect(page).to_have_url(
-        appearance_url + prefix + "/usage/board/analysis?range=today&account=plan-0"
-    )
+
+    codex = overview.get_by_role("button", name="Example plan 0", exact=True)
+    codex.press("Enter")
+    expect(page).to_have_url(overview_url + "?pool=plan-0")
+    drawer = page.get_by_role("dialog", name="Example plan 0")
+    expect(drawer).to_be_visible()
+    expect(drawer.get_by_role("group", name="Cost time range")).to_be_visible()
+    expect(drawer.get_by_test_id("usage-chart-now").locator("b")).to_have_text("$12.34")
+    drawer.get_by_role("button", name="Close pool details").click()
+    expect(drawer).to_have_count(0)
+    expect(page).to_have_url(overview_url)
+    expect(codex).to_be_focused()
+    page.get_by_role("link", name="Analysis", exact=True).click()
+    expect(page).to_have_url(overview_url + "/analysis")
     expect(page.get_by_role("link", name="Analysis", exact=True)).to_have_attribute(
         "aria-current", "page"
     )
-    page.go_back()
-    host = overview.get_by_role("region", name="Hosts").get_by_role(
-        "link", name=re.compile("^example-host")
-    )
-    host.press("Enter")
-    expect(page).to_have_url(
-        appearance_url
-        + prefix
-        + "/usage/board/analysis?range=today&account=plan-0&host=example-host"
-    )
-    expect(
-        page.get_by_role("button", name="Remove Host: example-host", exact=True)
-    ).to_be_visible()
 
     page.goto(overview_url + "/cost?range=d7&extra=keep#summary")
     expect(page).to_have_url(overview_url + "/analysis?range=d7&extra=keep#summary")

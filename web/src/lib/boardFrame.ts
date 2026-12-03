@@ -51,6 +51,7 @@ export function usageAccountSubpagePath(
   page: "settings" | "issues" | "models",
   focus?: string | null,
 ): string {
-  const path = `/usage/board/${encodeURIComponent(accountId)}/${page}`;
-  return focus ? `${path}?${new URLSearchParams({ focus })}` : path;
+  const search = new URLSearchParams({ pool: accountId, poolView: page });
+  if (focus) search.set("focus", focus);
+  return `/usage/board?${search}`;
 }

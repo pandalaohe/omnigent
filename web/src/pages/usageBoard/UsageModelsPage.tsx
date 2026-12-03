@@ -1,9 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { usageAccountSubpagePath } from "@/lib/boardFrame";
-import { useParams, useSearchParams } from "@/lib/routing";
+import { useParams } from "@/lib/routing";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageUnitControl } from "./UsageAmounts";
-import { UsageBoardFrame } from "./UsageBoardFrame";
 import { UsageRangeControl, usageRangeQuery } from "./UsageRangeControl";
 import { usageJson } from "./usagePriceSourceData";
 import { formatMoney, formatShortDate } from "./usageBoardFormat";
@@ -31,9 +29,9 @@ export interface UsageModelsResponse {
   }[];
 }
 
-export function UsageModelsPage() {
-  const { accountId = "" } = useParams();
-  const [search] = useSearchParams();
+export function UsageModelsPage({ accountId: selected }: { accountId?: string } = {}) {
+  const { accountId: routeAccountId } = useParams();
+  const accountId = selected ?? routeAccountId ?? "";
   const board = useUsageContextPreferences().board;
   const params = usageRangeQuery(board.range ?? { key: "d7" });
   params.set("account", accountId);
@@ -43,17 +41,18 @@ export function UsageModelsPage() {
     retry: false,
   });
   const tokens = board.unit === "tokens";
+  if (query.isPending || query.error) {
+    return (
+      <p className="usage-caption" role={query.error ? "alert" : "status"}>
+        {query.error ? query.error.message : t("readingUsage")}
+      </p>
+    );
+  }
+  const title = t("modelsPageTitle", { name: query.data?.display_name ?? t("accountLabel") });
   return (
-    <UsageBoardFrame
-      title={t("modelsPageTitle", { name: query.data?.display_name ?? t("accountLabel") })}
-      back={{
-        to: usageAccountSubpagePath(accountId, "settings", search.get("focus")),
-        label: t("accountSettings"),
-      }}
-      loading={query.isPending}
-      error={query.error}
-      actions={<UsageRangeControl />}
-    >
+    <section aria-label={title}>
+      <h3 className="mb-2 text-sm font-semibold">{title}</h3>
+      <UsageRangeControl />
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs text-muted-foreground">
           {query.data?.span
@@ -66,7 +65,7 @@ export function UsageModelsPage() {
         <p className="py-8 text-sm text-muted-foreground">{t("noModelsForAccountYet")}</p>
       ) : (
         <div className="overflow-x-auto rounded-[11px] border border-border bg-card">
-          <table className="w-full table-fixed text-left text-sm">
+          <table className="w-full min-w-[350px] table-fixed text-left text-sm">
             <caption className="sr-only">{t("modelsCaption")}</caption>
             <thead className="border-b border-border text-xs text-muted-foreground">
               <tr>
@@ -129,6 +128,6 @@ export function UsageModelsPage() {
           </table>
         </div>
       )}
-    </UsageBoardFrame>
+    </section>
   );
 }

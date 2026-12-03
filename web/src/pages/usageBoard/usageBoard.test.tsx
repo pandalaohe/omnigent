@@ -257,7 +257,13 @@ describe("board", () => {
     expect(screen.queryByText("Usage board is off")).toBeNull();
     cleanup();
     renderRoute("/usage/board/codex/settings");
-    expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("Account settings");
+    const drawer = await screen.findByRole("dialog", { name: "Codex" });
+    expect(
+      within(drawer).getByRole("heading", { level: 3, name: "Account settings" }),
+    ).toBeVisible();
+    expect(screen.getByTestId("board-location")).toHaveTextContent(
+      "/usage/board?pool=codex&poolView=settings",
+    );
     expect(screen.getByText("Window")).toBeTruthy();
     expect(screen.getByText("Renews")).toBeTruthy();
     expect(screen.queryByText("Usage board is off")).toBeNull();
@@ -351,7 +357,8 @@ describe("board", () => {
     };
     mocks.overview.current = { ...LOADED, data };
     renderRoute("/usage/board/codex/settings");
-    expect(await screen.findByRole("heading", { level: 1 })).toBeTruthy();
+    const drawer = within(await screen.findByRole("dialog", { name: "Codex" }));
+    expect(drawer.getByRole("heading", { name: "Account settings" })).toBeVisible();
     // The preview tile and the two rows that apply at once; no Save button.
     expect(screen.queryAllByRole("switch").length).toBe(0);
     expect(screen.queryByText("Save")).toBeNull();

@@ -1,15 +1,13 @@
-import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
-import { SettingsIcon } from "lucide-react";
-import {
-  clearUsagePool,
-  usageAccountSubpagePath,
-  usageBoardTheme,
-  useBoardPath,
-} from "@/lib/boardFrame";
+import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
+import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
+import { clearUsagePool, usageBoardTheme } from "@/lib/boardFrame";
 
 import { Button } from "@/components/ui/button";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageAccountPage } from "./UsageAccountPage";
+import { UsageAccountSettingsPage } from "./UsageAccountSettingsPage";
+import { UsageIssuesPage } from "./UsageIssuesPage";
+import { UsageModelsPage } from "./UsageModelsPage";
 import { UsageDrawer } from "./UsageDrawer";
 import { UsageBoardFrame } from "./UsageBoardFrame";
 import { useUsageOverview } from "./usageBoardData";
@@ -20,8 +18,6 @@ import { renewalOf } from "./usageBoardSelect";
 import { t } from "./usageText";
 
 export function UsageBoardPage() {
-  const boardPath = useBoardPath();
-
   const board = useUsageContextPreferences().board;
   const overview = useUsageOverview(true);
   const [search, setSearch] = useSearchParams();
@@ -30,8 +26,10 @@ export function UsageBoardPage() {
   const hasPools = bands.some((band) => band.accounts.length > 0);
   const location = useLocation();
   const navigate = useNavigate();
-  const pool = search.get("settings") === "1" ? null : search.get("pool");
+  const pool = search.get("settings") === "1" ? null : search.get("pool") || null;
   const focus = search.get("focus");
+  const view = search.get("poolView");
+  const poolView = view === "settings" || view === "models" || view === "issues" ? view : null;
   const selectedAccount = rawAccounts.find((item) => item.id === pool);
   const period = useUsageActivity(undefined, hasPools, { key: "period" });
   const amounts = new Map(period.data?.accounts.map((amount) => [amount.account, amount]));
@@ -140,15 +138,39 @@ export function UsageBoardPage() {
         fallbackFocus='[data-testid="usage-settings-trigger"]'
         actions={
           selectedAccount ? (
-            <Button variant="ghost" size="icon" asChild aria-label={t("accountSettings")}>
-              <Link to={boardPath(usageAccountSubpagePath(selectedAccount.id, "settings", focus))}>
-                <SettingsIcon className="size-4" aria-hidden="true" />
-              </Link>
+            <Button
+              variant="ghost"
+              size="icon"
+              type="button"
+              aria-label={t(poolView ? "accountDetails" : "accountSettings")}
+              onClick={() => {
+                const next = new URLSearchParams(search);
+                if (poolView) next.delete("poolView");
+                else next.set("poolView", "settings");
+                navigate(
+                  { search: next.toString(), hash: location.hash },
+                  { replace: true, state: location.state },
+                );
+              }}
+            >
+              {poolView ? (
+                <ArrowLeftIcon className="size-4" />
+              ) : (
+                <SettingsIcon className="size-4" />
+              )}
             </Button>
           ) : null
         }
       >
-        {pool ? <UsageAccountPage key={pool} accountId={pool} /> : null}
+        {pool && poolView === "settings" ? (
+          <UsageAccountSettingsPage key={pool} accountId={pool} onRemoved={closePool} />
+        ) : pool && poolView === "models" ? (
+          <UsageModelsPage key={pool} accountId={pool} />
+        ) : pool && poolView === "issues" ? (
+          <UsageIssuesPage key={pool} accountId={pool} />
+        ) : pool ? (
+          <UsageAccountPage key={pool} accountId={pool} />
+        ) : null}
       </UsageDrawer>
     </UsageBoardFrame>
   );

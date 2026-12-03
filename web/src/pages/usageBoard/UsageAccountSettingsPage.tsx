@@ -4,8 +4,8 @@ import { usageAccountDetailPath, usageAccountSubpagePath, useBoardPath } from "@
 // renewal countdown, and removing a reported source. Every change applies at
 // once — no save button — and the tile beside the rows is the preview.
 
-import { useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "@/lib/routing";
+import { useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 
 import { HelpTip } from "@/components/HelpTip";
 import { Button } from "@/components/ui/button";
@@ -19,7 +19,6 @@ import {
 } from "@/lib/usageContextPreferences";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 
-import { UsageBoardFrame } from "./UsageBoardFrame";
 import { UsagePricingPanel } from "./UsagePricingPanel";
 import { UsageTile } from "./UsageTile";
 import { deleteUsageAccount, useUsageOverview, type UsageAccountView } from "./usageBoardData";
@@ -30,10 +29,16 @@ import { QuotaFloorControl } from "@/pages/settings/sessionChoice/QuotaFloorCont
 import { t, usageLocaleCode } from "./usageText";
 import { UsageName } from "./UsageName";
 
-export function UsageAccountSettingsPage() {
+export function UsageAccountSettingsPage({
+  accountId,
+  onRemoved,
+}: {
+  accountId: string;
+  onRemoved: () => void;
+}) {
   const boardPath = useBoardPath();
 
-  const { accountId = "" } = useParams();
+  const { state } = useLocation();
   const [search] = useSearchParams();
   const focus = search.get("focus");
   const detailPath = usageAccountDetailPath(accountId, focus);
@@ -46,209 +51,212 @@ export function UsageAccountSettingsPage() {
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
+  const active = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
 
   function update(patch: Partial<UsageBoardPreferences>) {
     patchUsageBoardPreferences(patch);
   }
 
-  if (!overview.isPending && !overview.error && !account) {
+  if (!account) {
     return (
-      <UsageBoardFrame
-        title={t("accountSettings")}
-        back={{ to: "/usage/board", label: t("boardTitle") }}
-      >
-        <p className="text-sm text-muted-foreground">{t("accountGone")}</p>
-      </UsageBoardFrame>
+      <p className="usage-caption" role={overview.error ? "alert" : "status"}>
+        {overview.error
+          ? t("readErrorTitle")
+          : overview.isPending
+            ? t("readingUsage")
+            : t("accountGone")}
+      </p>
     );
   }
 
   return (
-    <UsageBoardFrame
-      title={t("accountSettings")}
-      back={{
-        to: detailPath,
-        label: account?.display_name ?? t("accountLabel"),
-      }}
-      loading={overview.isPending}
-      error={overview.error}
-    >
-      {account ? (
-        <div className="grid min-w-0 max-w-[760px] gap-3.5 sm:grid-cols-[172px_minmax(0,1fr)] sm:items-start">
-          <div className="min-w-0 sm:sticky sm:top-0">
-            <UsageTile
-              account={account}
-              pinnedWindowId={board.windows[account.id]}
-              renewal={renewalOf(account, board.renewals[account.id])}
-              density={board.density}
-              shownModel={preferences.shownModels?.[account.id]}
-              onOpen={() => navigate(boardPath(detailPath))}
-            />
-          </div>
-          <div className="min-w-0 rounded-[11px] border border-border bg-card px-3.5 py-1">
-            <div className="border-b border-border py-3 text-xs text-muted-foreground">
-              <p>{t("preferencesHelp")}</p>
-              {account.source_type ? (
-                <UsageName>{t("sourceKind", { type: account.source_type })}</UsageName>
-              ) : null}
-              {account.source ? (
-                <UsageName>{t("source", { source: account.source })}</UsageName>
-              ) : null}
-              {account.source_at != null ? (
-                <p>{t("sourceAt", { date: formatFullDate(account.source_at) })}</p>
-              ) : null}
-              <details className="mt-2">
-                <summary className="cursor-pointer text-sm text-foreground">
-                  {t("connectTitle")}
-                </summary>
-                <div className="mt-3">
-                  <UsageSourceConnect
-                    initialSource={
-                      account.kind === "native"
-                        ? "subscription"
-                        : account.source_type === "relay"
-                          ? "relay"
-                          : account.source_type === "manual"
-                            ? "manual"
-                            : "report"
-                    }
-                  />
-                </div>
-              </details>
-            </div>
-            <Link
-              to={boardPath(usageAccountSubpagePath(account.id, "models", focus))}
-              className="flex min-h-12 items-center justify-between border-b border-border py-2 text-sm"
-            >
-              {t("modelsLink")} <span aria-hidden="true">›</span>
-            </Link>
-            <label className="flex min-h-12 flex-wrap items-center gap-2 py-2 text-sm">
-              {t("shownModelLabel")}
-              <Input
-                aria-label={t("shownModelLabel")}
-                className="h-8 w-52"
-                maxLength={128}
-                value={preferences.shownModels?.[account.id] ?? ""}
-                title={preferences.shownModels?.[account.id] ?? ""}
-                list="shown-model-options"
-                placeholder={t("shownModelNone")}
-                onChange={(event) => {
-                  const current = readUsageContextPreferences();
-                  const shownModels = { ...current.shownModels };
-                  if (event.target.value) shownModels[account.id] = event.target.value;
-                  else Reflect.deleteProperty(shownModels, account.id);
-                  writeUsageContextPreferences({ ...current, shownModels });
-                }}
-              />
-              <datalist id="shown-model-options">
-                {account.models?.map((model) => (
-                  <option key={model.id} value={model.id} title={model.id} />
-                ))}
-              </datalist>
-            </label>
-            <UsagePricingPanel
-              accounts={overview.data?.accounts ?? []}
-              accountId={account.id}
-              focus={focus}
-              monthlyFee={board.fees?.[account.id]}
-            />
-            <QuotaFloorControl tile={account.id} label={account.display_name} account={account} />
-            <Link
-              className="flex min-h-11 items-center text-sm underline"
-              to={boardPath(usageAccountSubpagePath(account.id, "issues", focus))}
-            >
-              {t("issuesLink")}
-            </Link>
-            <WindowRow
-              account={account}
-              board={board}
-              onPick={(id) => {
-                update({ windows: { ...board.windows, [account.id]: id } });
-              }}
-            />
-            <RenewalRow
-              account={account}
-              stored={board.renewals[account.id]}
-              onChange={(epoch) => {
-                const renewals: Record<string, number> = Object.fromEntries(
-                  Object.entries(board.renewals).filter(([key]) => key !== account.id),
-                );
-                if (epoch !== null) renewals[account.id] = epoch;
-                update({ renewals });
-              }}
-            />
-            <label className="flex min-h-12 flex-wrap items-center gap-2 border-t border-border py-2 text-sm">
-              {t("monthlyFeeLabel")}
-              <span className="ml-auto text-xs text-muted-foreground">USD</span>
-              <Input
-                type="number"
-                aria-label={t("monthlyFeeLabel")}
-                className="h-8 w-24"
-                min={0}
-                max={1e9}
-                step="0.01"
-                placeholder={t("shownModelNone")}
-                value={board.fees?.[account.id] ?? ""}
-                onChange={(event) => {
-                  const fees = { ...board.fees };
-                  if (event.target.value === "") Reflect.deleteProperty(fees, account.id);
-                  else {
-                    const fee = Number(event.target.value);
-                    if (!Number.isFinite(fee) || fee < 0 || fee > 1e9) return;
-                    fees[account.id] = fee;
-                  }
-                  update({ fees });
-                }}
-              />
-            </label>
-            {account.kind === "account" ? (
-              <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2 border-t border-border py-2">
-                <span />
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    disabled={removing}
-                    onClick={async () => {
-                      if (!confirmingRemove) {
-                        setConfirmingRemove(true);
-                        return;
-                      }
-                      setRemoving(true);
-                      setRemoveError(null);
-                      try {
-                        await deleteUsageAccount(account.id);
-                        await overview.refetch();
-                        navigate(boardPath("/usage/board"));
-                      } catch (error) {
-                        setRemoveError(
-                          error instanceof Error ? error.message : t("removeAccountError"),
-                        );
-                        setRemoving(false);
-                      }
-                    }}
-                  >
-                    {confirmingRemove ? t("confirmRemove") : t("removeLabel")}
-                  </Button>
-                  {confirmingRemove && !removing ? (
-                    <Button variant="ghost" size="sm" onClick={() => setConfirmingRemove(false)}>
-                      {t("keepLabel")}
-                    </Button>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-            {confirmingRemove && account.kind === "account" ? (
-              <p className="pb-2 text-[11px] text-muted-foreground">{t("removeAccountHint")}</p>
-            ) : null}
-            {removeError ? (
-              <p role="alert" className="pb-2 text-[11px] text-destructive">
-                {removeError}
-              </p>
-            ) : null}
-          </div>
+    <section className="min-w-0 space-y-3" aria-label={t("accountSettings")}>
+      <h3 className="text-sm font-semibold">{t("accountSettings")}</h3>
+      <div className="grid min-w-0 gap-3.5">
+        <div className="min-w-0">
+          <UsageTile
+            account={account}
+            pinnedWindowId={board.windows[account.id]}
+            renewal={renewalOf(account, board.renewals[account.id])}
+            density={board.density}
+            shownModel={preferences.shownModels?.[account.id]}
+            onOpen={() => navigate(boardPath(detailPath), { replace: true, state })}
+          />
         </div>
-      ) : null}
-    </UsageBoardFrame>
+        <div className="min-w-0 rounded-[11px] border border-border bg-card px-3.5 py-1">
+          <div className="border-b border-border py-3 text-xs text-muted-foreground">
+            <p>{t("preferencesHelp")}</p>
+            {account.source_type ? (
+              <UsageName>{t("sourceKind", { type: account.source_type })}</UsageName>
+            ) : null}
+            {account.source ? (
+              <UsageName>{t("source", { source: account.source })}</UsageName>
+            ) : null}
+            {account.source_at != null ? (
+              <p>{t("sourceAt", { date: formatFullDate(account.source_at) })}</p>
+            ) : null}
+            <details className="mt-2">
+              <summary className="cursor-pointer text-sm text-foreground">
+                {t("connectTitle")}
+              </summary>
+              <div className="mt-3">
+                <UsageSourceConnect
+                  initialSource={
+                    account.kind === "native"
+                      ? "subscription"
+                      : account.source_type === "relay"
+                        ? "relay"
+                        : account.source_type === "manual"
+                          ? "manual"
+                          : "report"
+                  }
+                />
+              </div>
+            </details>
+          </div>
+          <Link
+            to={boardPath(usageAccountSubpagePath(account.id, "models", focus))}
+            replace
+            state={state}
+            className="flex min-h-12 items-center justify-between border-b border-border py-2 text-sm"
+          >
+            {t("modelsLink")} <span aria-hidden="true">›</span>
+          </Link>
+          <label className="flex min-h-12 flex-wrap items-center gap-2 py-2 text-sm">
+            {t("shownModelLabel")}
+            <Input
+              aria-label={t("shownModelLabel")}
+              className="h-8 w-52"
+              maxLength={128}
+              value={preferences.shownModels?.[account.id] ?? ""}
+              title={preferences.shownModels?.[account.id] ?? ""}
+              list="shown-model-options"
+              placeholder={t("shownModelNone")}
+              onChange={(event) => {
+                const current = readUsageContextPreferences();
+                const shownModels = { ...current.shownModels };
+                if (event.target.value) shownModels[account.id] = event.target.value;
+                else Reflect.deleteProperty(shownModels, account.id);
+                writeUsageContextPreferences({ ...current, shownModels });
+              }}
+            />
+            <datalist id="shown-model-options">
+              {account.models?.map((model) => (
+                <option key={model.id} value={model.id} title={model.id} />
+              ))}
+            </datalist>
+          </label>
+          <UsagePricingPanel
+            accounts={overview.data?.accounts ?? []}
+            accountId={account.id}
+            focus={focus}
+            monthlyFee={board.fees?.[account.id]}
+          />
+          <QuotaFloorControl tile={account.id} label={account.display_name} account={account} />
+          <Link
+            className="flex min-h-11 items-center text-sm underline"
+            to={boardPath(usageAccountSubpagePath(account.id, "issues", focus))}
+            replace
+            state={state}
+          >
+            {t("issuesLink")}
+          </Link>
+          <WindowRow
+            account={account}
+            board={board}
+            onPick={(id) => {
+              update({ windows: { ...board.windows, [account.id]: id } });
+            }}
+          />
+          <RenewalRow
+            account={account}
+            stored={board.renewals[account.id]}
+            onChange={(epoch) => {
+              const renewals: Record<string, number> = Object.fromEntries(
+                Object.entries(board.renewals).filter(([key]) => key !== account.id),
+              );
+              if (epoch !== null) renewals[account.id] = epoch;
+              update({ renewals });
+            }}
+          />
+          <label className="flex min-h-12 flex-wrap items-center gap-2 border-t border-border py-2 text-sm">
+            {t("monthlyFeeLabel")}
+            <span className="ml-auto text-xs text-muted-foreground">USD</span>
+            <Input
+              type="number"
+              aria-label={t("monthlyFeeLabel")}
+              className="h-8 w-24"
+              min={0}
+              max={1e9}
+              step="0.01"
+              placeholder={t("shownModelNone")}
+              value={board.fees?.[account.id] ?? ""}
+              onChange={(event) => {
+                const fees = { ...board.fees };
+                if (event.target.value === "") Reflect.deleteProperty(fees, account.id);
+                else {
+                  const fee = Number(event.target.value);
+                  if (!Number.isFinite(fee) || fee < 0 || fee > 1e9) return;
+                  fees[account.id] = fee;
+                }
+                update({ fees });
+              }}
+            />
+          </label>
+          {account.kind === "account" ? (
+            <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2 border-t border-border py-2">
+              <span />
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={removing}
+                  onClick={async () => {
+                    if (!confirmingRemove) {
+                      setConfirmingRemove(true);
+                      return;
+                    }
+                    setRemoving(true);
+                    setRemoveError(null);
+                    try {
+                      await deleteUsageAccount(account.id);
+                      await overview.refetch();
+                      if (active.current) onRemoved();
+                    } catch (error) {
+                      setRemoveError(
+                        error instanceof Error ? error.message : t("removeAccountError"),
+                      );
+                      setRemoving(false);
+                    }
+                  }}
+                >
+                  {confirmingRemove ? t("confirmRemove") : t("removeLabel")}
+                </Button>
+                {confirmingRemove && !removing ? (
+                  <Button variant="ghost" size="sm" onClick={() => setConfirmingRemove(false)}>
+                    {t("keepLabel")}
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+          {confirmingRemove && account.kind === "account" ? (
+            <p className="pb-2 text-[11px] text-muted-foreground">{t("removeAccountHint")}</p>
+          ) : null}
+          {removeError ? (
+            <p role="alert" className="pb-2 text-[11px] text-destructive">
+              {removeError}
+            </p>
+          ) : null}
+        </div>
+      </div>
+    </section>
   );
 }
 

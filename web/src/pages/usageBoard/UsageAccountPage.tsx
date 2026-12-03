@@ -1,9 +1,9 @@
-import { useBoardPath } from "@/lib/boardFrame";
+import { usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
 // One account in detail: every window the last read returned, in its group,
 // with the countdown and the reset written out, and the hosts that reported.
 
-import { Link, useSearchParams } from "@/lib/routing";
-import { useEffect, useRef } from "react";
+import { Link, useLocation, useSearchParams } from "@/lib/routing";
+import { useEffect, useRef, useState } from "react";
 import { LaptopIcon, PinIcon, PlugIcon, TriangleAlertIcon, ZapIcon } from "lucide-react";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -33,6 +33,7 @@ import { groupWindows, isStale, neverRead, pickWindow, renewalOf } from "./usage
 import { readingTip, windowTip } from "./usageBoardTips";
 import { useUsageAccountActivity } from "./usageActivityData";
 
+import { UsageEvents } from "./UsageEvents";
 import { UsageBalances } from "./UsageBalances";
 import { UsageName } from "./UsageName";
 import { analysisLink, filterFromQuery } from "./usageAnalysisFilters";
@@ -45,6 +46,8 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
   const overview = useUsageOverview(enabled);
   const [search] = useSearchParams();
   const focus = search.get("focus");
+  const { state } = useLocation();
+  const [eventsOpen, setEventsOpen] = useState(false);
   const activity = useUsageAccountActivity(accountId, focus, enabled);
   const account = overview.data?.accounts.find((item) => item.id === accountId);
   const error = overview.error ?? activity.error;
@@ -140,9 +143,30 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
             </>
           )}
         </details>
-        <details className="usage-card usage-fold mt-2">
+        <div className="my-2 flex gap-4 text-sm">
+          {(["models", "issues"] as const).map((page) => (
+            <Link
+              key={page}
+              className="underline underline-offset-2"
+              to={boardPath(usageAccountSubpagePath(accountId, page, focus))}
+              state={state}
+              replace
+            >
+              {t(page === "models" ? "modelsLink" : "issuesLink")}
+            </Link>
+          ))}
+        </div>
+        <details
+          className="usage-card usage-fold mt-2"
+          onToggle={(event) => setEventsOpen(event.currentTarget.open)}
+        >
           <summary>{t("recordsLabel")}</summary>
-          <p className="usage-caption">{t("notAvailableYet")}</p>
+          <UsageEvents
+            accounts={[account]}
+            account={accountId}
+            activity={activity.data}
+            enabled={eventsOpen}
+          />
         </details>
         <div className="mt-2 min-w-0">
           <details className="usage-card usage-fold min-w-0">

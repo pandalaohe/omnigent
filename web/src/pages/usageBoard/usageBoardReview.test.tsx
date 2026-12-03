@@ -595,21 +595,17 @@ it.each([
     expect(screen.getByTestId("board-location")).toHaveTextContent(
       `${path}?theme=${theme}&pool=codex`,
     );
-    fireEvent.click(screen.getByRole("link", { name: "Account settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Account settings" }));
     expect(screen.getByTestId("board-location")).toHaveTextContent(
-      `${path}/codex/settings?theme=${theme}`,
+      `${path}?theme=${theme}&pool=codex&poolView=settings`,
     );
     expect(
-      screen.getByRole("heading", { name: "Account settings" }).closest(".usage-scroll"),
+      screen.getByRole("heading", { name: "Account settings" }).closest(".usage-drawer"),
     ).toHaveClass(theme);
     expect(document.querySelector("[data-usage-theme]")).toBeNull();
-    const back = screen
-      .getAllByRole("link", { name: "Codex" })
-      .find((link) => link.getAttribute("title") === "Codex");
-    expect(back).toBeDefined();
-    fireEvent.click(back!);
+    fireEvent.click(screen.getByRole("button", { name: "Account details" }));
     expect(screen.getByTestId("board-location")).toHaveTextContent(
-      `${path}?pool=codex&theme=${theme}`,
+      `${path}?theme=${theme}&pool=codex`,
     );
     expect(screen.getByText("Usage tools")).toBeInTheDocument();
   },
@@ -618,11 +614,37 @@ it.each([
 it("returns from account issues to the original focused detail and keeps the frame theme", () => {
   const path = "/frame/usage/board";
   renderBoard(`${path}/codex/issues?focus=Pool+B&theme=dark`);
-  fireEvent.click(screen.getByRole("link", { name: "Codex" }));
+  const drawer = screen.getByRole("dialog", { name: "Codex" });
+  expect(within(drawer).getByRole("heading", { name: /issues/i })).toBeVisible();
+  fireEvent.click(within(drawer).getByRole("button", { name: "Account details" }));
   expect(screen.getByTestId("board-location")).toHaveTextContent(
-    `${path}?pool=codex&focus=Pool+B&theme=dark`,
+    `${path}?focus=Pool+B&theme=dark&pool=codex`,
   );
   expect(screen.getByText("Usage tools")).toBeInTheDocument();
+});
+
+it("loads event history for the open pool when Records is expanded", async () => {
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () => Response.json({ accounts: [], events: [], sources: [] }));
+  try {
+    renderBoard("/usage/board?pool=codex");
+    const drawer = within(screen.getByRole("dialog", { name: "Codex" }));
+    expect(fetch.mock.calls.map(([value]) => String(value))).not.toEqual(
+      expect.arrayContaining([expect.stringContaining("/usage/events?")]),
+    );
+    fireEvent.click(drawer.getByText("Records", { exact: true }));
+    await waitFor(() =>
+      expect(fetch.mock.calls.map(([value]) => String(value))).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("/usage/events?limit=6&account=codex"),
+          expect.stringContaining("/usage/sources?account=codex"),
+        ]),
+      ),
+    );
+  } finally {
+    fetch.mockRestore();
+  }
 });
 
 it.each(["", "/frame"])("keeps the analysis theme on the issues round trip under %j", (prefix) => {
@@ -692,9 +714,10 @@ describe("Account detail composition", () => {
         ?.open,
     ).toBe(false);
     expect(screen.getByText("Records", { exact: true })).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Account settings" })).toHaveProperty(
+    expect(screen.getByRole("button", { name: "Account settings" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Models" })).toHaveAttribute(
       "href",
-      expect.stringContaining("/settings"),
+      expect.stringContaining("poolView=models"),
     );
   });
 
