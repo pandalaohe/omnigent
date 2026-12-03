@@ -19,6 +19,7 @@ import { useUsageOverview, type UsageAccountView } from "./usageBoardData";
 import { t } from "./usageText";
 import {
   formatAge,
+  formatCount,
   formatFullDate,
   formatPercentReading,
   formatTimeLeft,
@@ -182,65 +183,70 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
               </p>
             ) : (
               <ul className="flex min-w-0 flex-col">
-                {account.hosts.map((host) => (
-                  <li
-                    key={host.host_id || host.name}
-                    ref={host.host_id === reportHost ? reportingHost : undefined}
-                    className="flex min-h-9 min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 py-1.5 first:border-t-0 text-xs"
-                  >
-                    {!focus && drill.range === (board.range?.key ?? "d7") ? (
-                      <Link
-                        className="min-w-0 underline underline-offset-2"
-                        title={host.name}
-                        to={boardPath(
-                          analysisLink(search, {
-                            ...drill,
-                            account: [account.id],
-                            host: [host.host_id],
-                          }),
-                        )}
-                      >
+                {account.hosts.map((host) => {
+                  const usage = activity.data?.accounts[0]?.hosts?.find(
+                    (item) => item.host_id === host.host_id,
+                  );
+                  return (
+                    <li
+                      key={host.host_id || host.name}
+                      ref={host.host_id === reportHost ? reportingHost : undefined}
+                      className="flex min-h-9 min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 py-1.5 first:border-t-0 text-xs"
+                    >
+                      {!focus && drill.range === (board.range?.key ?? "d7") ? (
+                        <Link
+                          className="min-w-0 underline underline-offset-2"
+                          title={host.name}
+                          to={boardPath(
+                            analysisLink(search, {
+                              ...drill,
+                              account: [account.id],
+                              host: [host.host_id],
+                            }),
+                          )}
+                        >
+                          <UsageName className="font-medium">{host.name}</UsageName>
+                        </Link>
+                      ) : (
                         <UsageName className="font-medium">{host.name}</UsageName>
-                      </Link>
-                    ) : (
-                      <UsageName className="font-medium">{host.name}</UsageName>
-                    )}
-                    {(() => {
-                      const percent = activity.data?.accounts[0]?.hosts?.find(
-                        (item) => item.host_id === host.host_id,
-                      )?.share_pct;
-                      return percent == null ? null : (
+                      )}
+                      {usage?.tokens != null ? (
+                        <span className="shrink-0 tabular-nums text-muted-foreground">
+                          {formatCount(usage.tokens)} {t("overviewTokens")}
+                        </span>
+                      ) : null}
+                      {usage?.share_pct != null ? (
                         <span className="ml-auto flex w-28 items-center gap-2 text-xs text-muted-foreground">
                           <span className="h-1 flex-1 overflow-hidden rounded bg-muted">
                             <span
                               className="block h-full bg-info/60"
-                              style={{ width: `${percent}%` }}
+                              style={{ width: `${usage.share_pct}%` }}
                             />
                           </span>
-                          {percent}%
+                          {usage.share_pct}%
                         </span>
-                      );
-                    })()}
-                    {host.observed_at != null ? (
-                      <span className="text-muted-foreground">
-                        <time dateTime={new Date(host.observed_at * 1000).toISOString()}>
-                          {formatFullDate(host.observed_at)}
-                        </time>
-                        {" · "}
-                        {hostReportFreshness(host)}
+                      ) : null}
+                      {host.observed_at != null ? (
+                        <span className="text-muted-foreground">
+                          <time dateTime={new Date(host.observed_at * 1000).toISOString()}>
+                            {formatFullDate(host.observed_at)}
+                          </time>
+                          {" · "}
+                          {hostReportFreshness(host)}
+                        </span>
+                      ) : null}
+                      <span className="shrink-0 text-muted-foreground">
+                        {host.read_at === null
+                          ? t("noReading")
+                          : host.windows.length === 0
+                            ? t("noWindow")
+                            : host.windows.length === 1
+                              ? t("windowCountOne")
+                              : t("windowCountMany", { count: host.windows.length })}
                       </span>
-                    ) : null}
-                    <span className="shrink-0 text-muted-foreground">
-                      {host.read_at === null
-                        ? t("noReading")
-                        : host.windows.length === 0
-                          ? t("noWindow")
-                          : host.windows.length === 1
-                            ? t("windowCountOne")
-                            : t("windowCountMany", { count: host.windows.length })}
-                    </span>
-                  </li>
-                ))}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </details>

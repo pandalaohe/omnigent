@@ -114,23 +114,12 @@ def usage_chart(
     mark: str | None,
     previous_mark: str | None,
 ) -> UsageChart:
-    last = current.slot(ceil(current.span.until) - 1)
     slots = current.money.keys() | current.tokens.keys() | current.token_gaps
     prior_money: dict[int, int | Fraction] = defaultdict(int)
     prior_tokens: dict[int, int | Fraction] = defaultdict(int)
     prior_gaps: set[int] = set()
-    if prior is not None and last >= 0:
-        clock_hours = sorted(current.hour_axis)
-        for slot in prior.money.keys() | prior.tokens.keys() | prior.token_gaps:
-            if current.unit == "hour":
-                # A spring-forward gap has no current bucket. Carry prior usage
-                # at that hour forward into the next real comparison point.
-                index = bisect_left(clock_hours, slot)
-                if index == len(clock_hours):
-                    continue
-                target = clock_hours[index]
-            else:
-                target = min(slot, last)
+    if prior is not None:
+        for slot, target in _aligned_slots(current, prior):
             if slot in prior.money:
                 prior_money[target] += prior.money[slot]
             if slot in prior.tokens:
@@ -149,6 +138,52 @@ def usage_chart(
             current, dict(current.tokens), prior_tokens, axis, current.token_gaps, prior_gaps
         ),
     }
+
+
+def _aligned_slots(current: ChartPeriod, prior: ChartPeriod):
+    last = current.slot(ceil(current.span.until) - 1)
+    if last < 0:
+        return
+    clock_hours = sorted(current.hour_axis)
+    for slot in prior.money.keys() | prior.tokens.keys() | prior.token_gaps:
+        if current.unit == "hour":
+            # A spring-forward gap carries forward into the next real hour.
+            index = bisect_left(clock_hours, slot)
+            if index < len(clock_hours):
+                yield slot, clock_hours[index]
+        else:
+            yield slot, min(slot, last)
+
+
+def combined_usage_chart(
+    span: Span,
+    periods: list[tuple[ChartPeriod, ChartPeriod | None]],
+    *,
+    mark: str | None,
+    previous_mark: str | None,
+) -> UsageChart | None:
+    if not periods:
+        return None
+    first, _ = periods[0]
+    current = ChartPeriod(span, first.zone, first.unit)
+    prior = ChartPeriod(span, first.zone, first.unit)
+
+    def merge(destination, source, slot, at):
+        target = destination.slot(at)
+        if slot in source.money:
+            destination.money[target] += source.money[slot]
+        if slot in source.tokens:
+            destination.tokens[target] += source.tokens[slot]
+        if slot in source.token_gaps:
+            destination.token_gaps.add(target)
+
+    for window, previous in periods:
+        for slot in window.money.keys() | window.tokens.keys() | window.token_gaps:
+            merge(current, window, slot, window.time_at(slot))
+        if previous is not None:
+            for slot, aligned in _aligned_slots(window, previous):
+                merge(prior, previous, slot, window.time_at(aligned))
+    return usage_chart(current, prior, mark=mark, previous_mark=previous_mark)
 
 
 def pool_usage_chart(

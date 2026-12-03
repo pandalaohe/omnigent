@@ -16,7 +16,7 @@ import { t } from "./usageText";
 import type { UsageAccountActivity, UsageAmount } from "./usageActivityData";
 import type { UsageAccountView } from "./usageBoardData";
 import { formatCount, formatFullDate, formatMoney } from "./usageBoardFormat";
-import { amountTip, boardAmount, usageFigure } from "./usageAmountData";
+import { amountTip, usageFigure } from "./usageAmountData";
 import { UsageTip, UsageTipButton } from "./UsageTip";
 import { UsageRangeControl } from "./UsageRangeControl";
 import { UsageName } from "./UsageName";
@@ -106,11 +106,10 @@ export function UsageAmountFigure({
 export function UsageSummary({ accountIds }: { accountIds: string[] }) {
   const boardPath = useBoardPath();
 
-  const d30 = useUsageActivity(undefined, true, { key: "d30" });
-  const today = useUsageActivity(undefined, true, { key: "today" });
-  const h24 = useUsageActivity(undefined, true, { key: "h24" });
-  const d7 = useUsageActivity(undefined, true, { key: "d7" });
-  const visible = new Set(accountIds);
+  const d30 = useUsageActivity(undefined, true, { key: "d30" }, false, accountIds);
+  const today = useUsageActivity(undefined, true, { key: "today" }, false, accountIds);
+  const h24 = useUsageActivity(undefined, true, { key: "h24" }, false, accountIds);
+  const d7 = useUsageActivity(undefined, true, { key: "d7" }, false, accountIds);
   return (
     <>
       <section className="usage-summary" aria-label={t("usageSummary")}>
@@ -121,13 +120,8 @@ export function UsageSummary({ accountIds }: { accountIds: string[] }) {
           ["d7", t("days7"), d7],
         ].map(([key, label, query]) => {
           const reading = query as typeof d30;
-          const amount = reading.data
-            ? boardAmount(
-                reading.data.accounts.filter((account) => visible.has(account.account)),
-                false,
-                false,
-              )
-            : null;
+          const board = reading.data?.board;
+          const amount = board?.totals.metered ? { ...board, totals: board.totals.metered } : null;
           return (
             <div key={String(key)} data-range={String(key)}>
               <div className="usage-summary-label">

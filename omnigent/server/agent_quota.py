@@ -2686,13 +2686,18 @@ class AgentQuotaService:
         account: str | None = None,
         include_models: bool = False,
         include_chart: bool = False,
+        board_accounts: set[str] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
         zone = ZoneInfo(tz)
         overview = self.overview(owner, now=now, include_marks=False)
         fees = None
-        if account is not None and range_key == "d30" and self.preferences is not None:
+        if (
+            account is not None
+            and (range_key == "d30" or include_chart)
+            and self.preferences is not None
+        ):
             preferences = self.preferences.get(owner) or {}
             context = preferences.get("settings", {}).get("usage_context")
             board = context.get("board") if isinstance(context, dict) else None
@@ -2736,15 +2741,28 @@ class AgentQuotaService:
             for key, view in views.items()
         }
         from omnigent.stores.usage_hours_store import UsageReadLimit
-        from omnigent.usage.activity_fold import ActivityFold, TotalsFold, host_usage_share
+        from omnigent.usage.activity_fold import (
+            ActivityFold,
+            TotalsFold,
+            activity_hosts,
+            activity_models,
+            board_activity,
+        )
         from omnigent.usage.usage_chart import usage_chart
 
         selected_views = {
-            key: view for key, view in views.items() if account is None or key == account
+            key: view
+            for key, view in views.items()
+            if (account is None or key == account)
+            and (board_accounts is None or key in board_accounts)
         }
+        details = account is not None or include_models or board_accounts is not None
         chart_unit = ("hour" if range_key == "today" else "day") if include_chart else None
         folds = {
-            key: tuple(ActivityFold(span, zone, chart_unit) for span in spans[key])
+            key: tuple(
+                ActivityFold(span, zone, chart_unit, metered_chart=board_accounts is not None)
+                for span in spans[key]
+            )
             for key in selected_views
         }
         model_folds = {key: {} for key in selected_views}
@@ -2765,7 +2783,14 @@ class AgentQuotaService:
             else:
                 merged.append((start, until))
         cohort, native_models = self._usage_cohort(
-            {account} if account is not None else None, records, meters, views
+            board_accounts
+            if board_accounts is not None
+            else {account}
+            if account is not None
+            else None,
+            records,
+            meters,
+            views,
         )
         scanned = 0
         for start, until in merged:
@@ -2806,7 +2831,7 @@ class AgentQuotaService:
                         for row in own
                     ):
                         recent_failed.add(key)
-                    if account is not None or include_models:
+                    if details:
                         for row in own:
                             if current.span.counted_from <= row.hour_utc < current.span.until:
                                 for values, value in (
@@ -2817,8 +2842,9 @@ class AgentQuotaService:
                                         values[value] = TotalsFold()
                                     values[value].add([row])
         result = []
+        overview_ids = {item.id for item in overview.accounts}
         for key, view in selected_views.items():
-            if key not in {item.id for item in overview.accounts} and key not in seen:
+            if key not in overview_ids and key not in seen:
                 continue
             current, previous = folds[key]
             before = previous.result()
@@ -2857,40 +2883,37 @@ class AgentQuotaService:
                 isinstance(monthly_fee, (int, float))
                 and not isinstance(monthly_fee, bool)
                 and 0 <= monthly_fee <= 1e9
-                and item["totals"]["tokens_complete"]
-                and tokens
             ):
-                item["fee_per_million"] = monthly_fee * 1_000_000 / tokens
-            if current.chart is not None:
+                if range_key == "d30" and item["totals"]["tokens_complete"] and tokens:
+                    item["fee_per_million"] = monthly_fee * 1_000_000 / tokens
+                if include_chart:
+                    elapsed = current.span.until - current.span.requested_from
+                    item["chart_fee"] = monthly_fee * elapsed / (30 * 86400)
+            if current.chart is not None and board_accounts is None:
                 item["chart"] = usage_chart(
                     current.chart,
                     previous.chart,
                     mark=item["mark"],
                     previous_mark=before["mark"],
                 )
-            if account is not None or include_models:
-                item["models"] = [
-                    {"model": value, **fold.result()}
-                    for value, fold in sorted(model_folds[key].items())
-                ]
-                hosts = []
-                for value, fold in sorted(host_folds[key].items()):
-                    totals = fold.result()
-                    hosts.append(
-                        {
-                            "host_id": value,
-                            **totals,
-                            "share_pct": host_usage_share(
-                                item["totals"]["tokens"],
-                                item["totals"]["cost_usd"],
-                                totals["tokens"],
-                                totals["cost_usd"],
-                            ),
-                        }
-                    )
-                item["hosts"] = hosts
+            if details:
+                item["models"] = activity_models(model_folds[key], item["totals"])
+                item["hosts"] = activity_hosts(host_folds[key], item["totals"])
             result.append(item)
-        return {"generated_at": now, "range": range_key, "tz": tz, "accounts": result}
+        payload: dict[str, Any] = {
+            "generated_at": now,
+            "range": range_key,
+            "tz": tz,
+            "accounts": result,
+        }
+        if board_accounts is not None:
+            keys = [item["account"] for item in result]
+            payload["board"] = board_activity(
+                [folds[key] for key in keys],
+                [model_folds[key] for key in keys],
+                [host_folds[key] for key in keys],
+            )
+        return payload
 
     @staticmethod
     def _usage_cohort(requested, records, meters, views, relations=None):

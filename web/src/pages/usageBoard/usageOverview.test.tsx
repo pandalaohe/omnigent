@@ -11,8 +11,7 @@ import {
   useOverviewCostReads,
 } from "./UsageAccountCost";
 import { usageBoardData } from "./usageBoardFixtures";
-import { usageActivityFixture } from "./usageActivityFixtures";
-import { sumUsage } from "./usageAmountData";
+import { sumFixtureUsage, usageActivityFixture } from "./usageActivityFixtures";
 import { formatMoney, formatOverviewTokens } from "./usageBoardFormat";
 
 const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn() }));
@@ -27,10 +26,12 @@ const classes = {
       cost_low_usd: "0.25",
       cost_high_usd: "0.50",
       unpriced_tokens: 500,
+      priced_tokens: 1500,
     },
   ],
   unpriced_tokens: { input: 500 },
   unsplit_tokens: 1000,
+  unknown_tokens: 1500,
   unsplit_cost: { low: "0.10", high: "0.10" },
 };
 
@@ -61,7 +62,11 @@ function OverviewCostFixture() {
   const visible = usageBoardData().accounts.filter((account) => !board.hidden.includes(account.id));
   const account = visible.find((item) => item.id === selected);
   const accounts = account ? [account] : visible;
-  const reads = useOverviewCostReads(account?.id, accounts.length > 0);
+  const reads = useOverviewCostReads(
+    account?.id,
+    accounts.length > 0,
+    accounts.map(({ id }) => id),
+  );
   const range = overviewRange(search.get("range"));
   return (
     <>
@@ -188,7 +193,7 @@ it.each(["today", "h24", "d7", "d30", "d90", "period", "custom"])(
         [account, hourly.accounts[i]],
         [account.previous, hourly.accounts[i].previous],
       ]) {
-        expect(sumUsage(rolled?.series ?? [])).toEqual(sumUsage(raw?.series ?? []));
+        expect(sumFixtureUsage(rolled?.series ?? [])).toEqual(sumFixtureUsage(raw?.series ?? []));
       }
     });
   },

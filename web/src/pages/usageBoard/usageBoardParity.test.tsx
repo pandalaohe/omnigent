@@ -43,12 +43,15 @@ it("reads all four fixed ranges once without changing the selected analysis rang
     vi.fn(async (path: string) => {
       const params = new URL(path, "https://example.test").searchParams;
       requests.push(params.get("range")!);
-      return new Response(JSON.stringify(usageActivityFixture(params)));
+      expect(params.getAll("board_account")).toEqual(["litellm"]);
+      const activity = usageActivityFixture(params);
+      activity.board!.totals.metered!.cost_usd = 123.45;
+      return new Response(JSON.stringify(activity));
     }),
   );
   mount(<UsageSummary accountIds={["litellm"]} />);
   await waitFor(() =>
-    expect(screen.getByRole("region", { name: "Usage summary" }).textContent).toContain("$"),
+    expect(screen.getByRole("region", { name: "Usage summary" }).textContent).toContain("$123.45"),
   );
   expect(requests.sort()).toEqual(["d30", "d7", "h24", "today"]);
   expect(screen.getAllByRole("link")).toHaveLength(1);

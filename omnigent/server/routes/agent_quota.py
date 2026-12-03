@@ -63,6 +63,7 @@ _Period = Annotated[
     str, Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 ]
 _ACCOUNT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_AccountKey = Annotated[str, Field(pattern=_ACCOUNT_ID.pattern)]
 _logger = logging.getLogger(__name__)
 _OTLP_CONTENT = {
     "application/x-protobuf": {"schema": {"type": "string", "format": "binary"}},
@@ -611,9 +612,18 @@ def create_agent_quota_router(
         account: str | None = None,
         include: Literal["models"] | None = None,
         chart: bool = False,
+        board_account: Annotated[list[_AccountKey] | None, Query(max_length=256)] = None,
     ) -> Response:
         return await activity_or_issues(
-            request, range_key, from_date, to_date, tz, account, include == "models", chart=chart
+            request,
+            range_key,
+            from_date,
+            to_date,
+            tz,
+            account,
+            include == "models",
+            chart=chart,
+            board_accounts=set(board_account) if board_account else None,
         )
 
     @router.get("/me/usage/issues", operation_id="read_activity_v1_me_usage_issues_get")
@@ -641,11 +651,14 @@ def create_agent_quota_router(
         *,
         chart: bool = False,
         issues: bool = False,
+        board_accounts: set[str] | None = None,
     ) -> Response:
         require_usage()
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        if chart and not account:
-            raise HTTPException(422, "Usage chart requires an account")
+        if account and board_accounts is not None:
+            raise HTTPException(422, "Use account or board_account")
+        if chart and not account and not board_accounts:
+            raise HTTPException(422, "Usage chart requires selected accounts")
         options: dict[str, Any] = {
             "range_key": range_key,
             "from_date": from_date,
@@ -659,7 +672,11 @@ def create_agent_quota_router(
                 payload = await asyncio.to_thread(service.issues, owner, **options)
             else:
                 payload = await asyncio.to_thread(
-                    service.activity, owner, include_chart=chart, **options
+                    service.activity,
+                    owner,
+                    include_chart=chart,
+                    board_accounts=board_accounts,
+                    **options,
                 )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range or timezone") from None

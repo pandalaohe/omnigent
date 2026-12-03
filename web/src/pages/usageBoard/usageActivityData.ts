@@ -57,14 +57,29 @@ export interface UsageAccountActivity extends UsageAmount {
   account: string;
   previous: UsageAmount | null;
   chart?: ProjectedUsageChart | null;
-  models?: ({ model: string } & UsageTotals)[];
-  hosts?: ({ host_id: string; share_pct?: number | null } & UsageTotals)[];
+  models?: UsageModelActivity[];
+  hosts?: UsageHostActivity[];
+  chart_fee?: number | null;
+}
+export interface UsageModelActivity extends UsageTotals {
+  model: string;
+  cost_share_pct?: number | null;
+}
+export interface UsageHostActivity extends UsageTotals {
+  host_id: string;
+  share_pct?: number | null;
+}
+export interface UsageBoardActivity extends Pick<UsageAmount, "span" | "mark" | "totals"> {
+  chart?: ProjectedUsageChart | null;
+  models: UsageModelActivity[];
+  hosts: UsageHostActivity[];
 }
 export interface UsageActivity {
   generated_at: number;
   range: string;
   tz: string;
   accounts: UsageAccountActivity[];
+  board?: UsageBoardActivity | null;
 }
 export interface UsageIssues {
   failures: ({ account: string } & UsageTotals)[];
@@ -78,8 +93,9 @@ export function useUsageActivity(
   enabled = true,
   range?: Parameters<typeof usageRangeQuery>[0],
   chart = false,
+  boardAccounts?: readonly string[],
 ) {
-  return useUsageRead<UsageActivity>("activity", account, enabled, range, chart);
+  return useUsageRead<UsageActivity>("activity", account, enabled, range, chart, boardAccounts);
 }
 
 /** Every detail consumer uses the same proven pool cohort, including its prior. */
@@ -127,16 +143,18 @@ function useUsageRead<T>(
   enabled: boolean,
   range?: Parameters<typeof usageRangeQuery>[0],
   chart = false,
+  boardAccounts?: readonly string[],
 ) {
   const board = useUsageContextPreferences().board;
   const params = usageRangeQuery(range ?? board.range ?? { key: "d7" });
   if (account) params.set("account", account);
+  for (const id of [...new Set(boardAccounts)].sort()) params.append("board_account", id);
   params.set("include", "models");
   if (chart) params.set("chart", "true");
   return useQuery({
     queryKey: ["usageBoard", path, params.toString()],
     queryFn: () => usageJson<T>(`${path}?${params}`),
-    enabled,
+    enabled: enabled && (boardAccounts === undefined || boardAccounts.length > 0),
     refetchInterval: () => (document.visibilityState === "visible" ? USAGE_BOARD_POLL_MS : false),
     refetchOnWindowFocus: true,
     retry: false,

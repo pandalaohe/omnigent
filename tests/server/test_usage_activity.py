@@ -1268,6 +1268,97 @@ async def test_activity_chart_is_optional_and_projects_both_units(service, monke
     )
 
 
+@pytest.mark.asyncio
+async def test_board_activity_returns_selected_totals_and_host_shares(service, monkeypatch):
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW)
+    east, west = "east", "west"
+    first = [
+        ActivityEntryV2(
+            hour=HOUR - 3600,
+            model="model-a",
+            host=east,
+            tokens=1_000_000,
+            cost_usd=4,
+            requests=10,
+            failed=1,
+        ),
+        ActivityEntryV2(hour=HOUR, host=east, tokens=0, cost_usd=6, coverage="partial"),
+        ActivityEntryV2(hour=HOUR - 86400, host=east, tokens=400, cost_usd=1),
+    ]
+    second = [
+        ActivityEntryV2(
+            hour=HOUR,
+            model="model-a",
+            host=east,
+            tokens=1_000_000,
+            cost_usd=0,
+            requests=30,
+            failed=3,
+        ),
+        ActivityEntryV2(
+            hour=HOUR,
+            model="model-b",
+            host=west,
+            tokens=1_000_000,
+            cost_usd=90,
+            cost_basis="list",
+            requests=10,
+            failed=0,
+        ),
+        ActivityEntryV2(hour=HOUR - 86400, host=west, tokens=300, cost_usd=2),
+    ]
+    excluded = [ActivityEntryV2(hour=HOUR, host=east, tokens=20_000_000, cost_usd=99)]
+    for owner, key, rows in [
+        ("local", "first", first),
+        ("local", "second", second),
+        ("local", "hidden", excluded),
+        ("another-owner", "foreign", excluded),
+    ]:
+        service.report_account(
+            owner, key, UsageReportV2(schema_version=2, observed_at=NOW, activity=rows), now=NOW
+        )
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        params = {"range": "today", "board_account": ["first", "second", "foreign"]}
+        response = await client.get("/v1/me/usage/activity", params={**params, "chart": "true"})
+        assert response.status_code == 200
+        conflict = await client.get("/v1/me/usage/activity", params={**params, "account": "first"})
+        assert conflict.status_code == 422
+        own = await client.get(
+            "/v1/me/usage/activity", params={"range": "today", "account": "first"}
+        )
+        assert own.status_code == 200
+    result = response.json()
+    assert {item["account"] for item in result["accounts"]} == {"first", "second"}
+    board = result["board"]
+    assert board["totals"]["tokens"] == 3_000_000
+    assert board["totals"]["cost_usd"] == 100
+    assert board["totals"]["failure_pct"] == 8
+    metered = board["totals"]["metered"]
+    assert metered["cost_usd"] == 10
+    assert metered["tokens"] == 2_000_000
+    assert metered["covered_cost_usd"] == 4
+    assert metered["per_million"] == 2
+    assert metered["cost_coverage_pct"] == 40
+    assert metered["partial_rows"] == 1
+    assert (metered["requests"], metered["failed"], metered["failure_pct"]) == (40, 4, 10)
+    assert {host["host_id"]: (host["tokens"], host["share_pct"]) for host in board["hosts"]} == {
+        east: (2_000_000, 67),
+        west: (1_000_000, 33),
+    }
+    assert board["chart"]["money"][-1]["now"] == 10
+    assert board["chart"]["money"][-1]["previous"] == 3
+    assert board["chart"]["tokens"][-1]["now"] == 3_000_000
+    assert board["chart"]["tokens"][-1]["previous"] == 700
+    host = own.json()["accounts"][0]["hosts"][0]
+    assert (host["tokens"], host["share_pct"]) == (1_000_000, 100)
+
+
 def test_activity_returns_fee_and_metered_efficiency_for_the_owner(service):
     service.preferences.patch_namespace(OWNER, "usage_context", {"board": {"fees": {"fee": 20}}})
     service.report_account(

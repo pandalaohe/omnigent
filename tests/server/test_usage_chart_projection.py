@@ -3,8 +3,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from omnigent.usage.ranges import range_spans
-from omnigent.usage.usage_chart import ChartPeriod, usage_chart
+from omnigent.usage.ranges import Span, range_spans
+from omnigent.usage.usage_chart import ChartPeriod, combined_usage_chart, usage_chart
 
 
 def test_token_chart_marks_bucket_and_running_minima_independently():
@@ -51,6 +51,31 @@ def test_today_combines_repeated_wall_hours_once():
         now.add(int(datetime(2026, 11, 1, 1, tzinfo=zone, fold=fold).timestamp()), None, 7)
     points = usage_chart(now, None, mark=None, previous_mark=None)["tokens"]
     assert [(datetime.fromtimestamp(p["at"], zone).hour, p["bucket"]) for p in points] == [(1, 14)]
+
+
+def test_board_chart_aligns_previous_to_each_account_start_before_summing():
+    zone = ZoneInfo("UTC")
+    start = int(datetime(2026, 6, 1, tzinfo=zone).timestamp())
+    day = 86400
+    board_span = Span.starting(start, start + 3 * day)
+    first = ChartPeriod(board_span, zone, "day")
+    first_prior = ChartPeriod(Span.starting(start - 3 * day, start), zone, "day")
+    second = ChartPeriod(Span.starting(start + day, start + 3 * day), zone, "day")
+    second_prior = ChartPeriod(Span.starting(start - day, start + day), zone, "day")
+    first.add(start, 1, 100)
+    first_prior.add(start - 3 * day, 2, 200)
+    second.add(start + day, 3, 300)
+    second_prior.add(start - day, 5, 500)
+    chart = combined_usage_chart(
+        board_span, [(first, first_prior), (second, second_prior)], mark=None, previous_mark=None
+    )
+    assert chart is not None
+    assert [(row["at"], row["now"], row["previous"]) for row in chart["money"]] == [
+        (start, 1, 2),
+        (start + day, 4, 7),
+    ]
+    assert chart["tokens"][-1]["now"] == 400
+    assert chart["tokens"][-1]["previous"] == 700
 
 
 @pytest.mark.parametrize(

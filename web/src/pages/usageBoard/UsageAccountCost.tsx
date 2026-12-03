@@ -7,7 +7,7 @@ import {
   useUsageAccountActivity,
   useUsageActivity,
   type UsageAccountActivity,
-  type UsageTotals,
+  type UsageModelActivity,
 } from "./usageActivityData";
 import type { AnalysisClasses, UsageAnalysisV2 } from "./usageAnalysisData";
 import { USAGE_BOARD_POLL_MS } from "./usageBoardData";
@@ -16,9 +16,10 @@ import { usageJson } from "./usagePriceSourceData";
 import { t } from "./usageText";
 import type { UsageAccountView } from "./usageBoardData";
 import { UsageCostChart } from "./UsageCostChart";
-import { boardTotals, sumUsage, usageFigure } from "./usageAmountData";
+import { usageFigure } from "./usageAmountData";
 import {
   formatFullDate,
+  formatCount,
   formatMoney,
   formatOverviewTokens,
   formatPercentReading,
@@ -139,12 +140,7 @@ export function UsagePoolCost({ account }: { account: UsageAccountView }) {
               {formatFullDate(own.span.counted_from)} – {formatFullDate(own.span.until)}
             </p>
             {own.chart ? (
-              <UsageCostChart
-                accounts={[]}
-                tokens={tokens}
-                projection={own.chart}
-                now={queryState.data?.generated_at ?? Date.now() / 1000}
-              />
+              <UsageCostChart tokens={tokens} projection={own.chart} />
             ) : (
               <p className="usage-caption">{t("usageChartUnavailable")}</p>
             )}
@@ -187,11 +183,16 @@ const overviewRanges = {
 } as const;
 type OverviewRange = keyof typeof overviewRanges;
 
-export function useOverviewCostReads(account: string | undefined, enabled: boolean) {
-  const today = useUsageActivity(account, enabled, { key: "today" });
-  const d7 = useUsageActivity(account, enabled, { key: "d7" });
-  const d30 = useUsageActivity(account, enabled, { key: "d30" });
-  const period = useUsageActivity(account, enabled, { key: "period" });
+export function useOverviewCostReads(
+  account: string | undefined,
+  enabled: boolean,
+  accountIds: readonly string[],
+) {
+  const board = account ? undefined : accountIds;
+  const today = useUsageActivity(account, enabled, { key: "today" }, true, board);
+  const d7 = useUsageActivity(account, enabled, { key: "d7" }, true, board);
+  const d30 = useUsageActivity(account, enabled, { key: "d30" }, true, board);
+  const period = useUsageActivity(account, enabled, { key: "period" }, true, board);
   return { today, d7, d30, period };
 }
 
@@ -248,25 +249,14 @@ export function UsageAccountCost({
   const tokens = unit === "tokens" || (unit !== "money" && board.unit === "tokens");
   const selected = overviewRange(search.get("range"));
   const [expanded, setExpanded] = useState(false);
-  const visibleIds = new Set(accounts.map(({ id }) => id));
-  const visibleAmounts = (read: typeof reads.d7) =>
-    read.data?.accounts.filter((item) => visibleIds.has(item.account)) ?? [];
-  const displayedTotals = (data: UsageAccountActivity[]) => {
-    const totals = data.map((amount) => amount.totals);
-    return account ? sumUsage(totals) : boardTotals(totals, tokens);
-  };
+  const own = (read: typeof reads.d7) =>
+    read.data?.accounts.find((item) => item.account === account?.id);
+  const displayedAmount = (read: typeof reads.d7) => (account ? own(read) : read.data?.board);
   const query = reads[selected];
-  const amounts = visibleAmounts(query);
-  const selectedTotals = displayedTotals(amounts);
+  const amount = displayedAmount(query);
   // Classes use calendar spans. Keep their model comparison in the same span.
   const compositionRange = selected === "period" ? "d30" : selected;
-  const own = account && amounts.find((amount) => amount.account === account.id);
-  const monthlyFee = account ? board.fees?.[account.id] : undefined;
-  const fee =
-    monthlyFee !== undefined && own
-      ? (monthlyFee * (own.span.until - own.span.requested_from)) / (30 * 86400)
-      : undefined;
-  const drill = overviewAnalysisRange(selected, amounts);
+  const drill = overviewAnalysisRange(selected, query.data?.accounts ?? []);
 
   function pick(key: string, value: string) {
     const next = new URLSearchParams(search);
@@ -299,8 +289,8 @@ export function UsageAccountCost({
         >
           {(Object.keys(overviewRanges) as OverviewRange[]).map((key) => {
             const read = reads[key];
-            const data = visibleAmounts(read);
-            const totals = displayedTotals(data);
+            const value = displayedAmount(read);
+            const totals = account || tokens ? value?.totals : value?.totals.metered;
             return (
               <button
                 key={key}
@@ -313,17 +303,18 @@ export function UsageAccountCost({
                 <b className="usage-overview-cell-value">
                   <FigureText
                     text={
-                      tokens && totals.tokens !== null
+                      totals && tokens && totals.tokens !== null
                         ? formatOverviewTokens(totals.tokens)
-                        : usageFigure(totals, tokens)
+                        : totals
+                          ? usageFigure(totals, tokens)
+                          : "—"
                     }
                   />
                 </b>
                 {!tokens &&
-                data.some((amount) => {
-                  const value = account ? amount.totals : (amount.totals.metered ?? amount.totals);
-                  return amount.mark && (value.cost_usd !== null || value.unpriced > 0);
-                }) ? (
+                value?.mark &&
+                totals &&
+                (totals.cost_usd !== null || totals.unpriced > 0) ? (
                   <small>{t("overviewEstimate")}</small>
                 ) : null}
               </button>
@@ -336,21 +327,14 @@ export function UsageAccountCost({
           </p>
         ) : query.isPending ? (
           <p className="usage-caption">{t("overviewReading")}</p>
-        ) : (
+        ) : amount?.chart ? (
           <UsageCostChart
-            accounts={amounts}
             tokens={tokens}
-            total={!account}
-            period={selected === "period"}
-            now={query.data?.generated_at ?? Date.now() / 1000}
-            fee={fee}
-            bucketUnit={selected === "today" ? "hour" : "day"}
-            showCurrent={
-              tokens
-                ? selectedTotals.tokens !== null
-                : selectedTotals.cost_usd !== null || selectedTotals.unpriced > 0
-            }
+            projection={amount.chart}
+            fee={own(query)?.chart_fee ?? undefined}
           />
+        ) : (
+          <p className="usage-caption">{t("noUsageRecordedInRange")}</p>
         )}
         <Link
           className="justify-self-end text-xs underline underline-offset-2"
@@ -371,7 +355,7 @@ export function UsageAccountCost({
           <UsageCostComposition
             accountIds={account ? [account.id] : accounts.map(({ id }) => id)}
             range={compositionRange}
-            amounts={visibleAmounts(reads[compositionRange])}
+            models={displayedAmount(reads[compositionRange])?.models ?? []}
           />
         ) : null}
       </details>
@@ -395,17 +379,10 @@ export function UsageOverviewHosts({
   const hostNames = new Map(
     accounts.flatMap((item) => item.hosts.map((host) => [host.host_id, host.name])),
   );
-  const visibleIds = new Set(accounts.map(({ id }) => id));
-  const amounts = query.data?.accounts.filter((item) => visibleIds.has(item.account)) ?? [];
+  const amounts = query.data?.accounts ?? [];
   const drill = overviewAnalysisRange(range, amounts);
-  const hosts = new Map<string, number>();
-  for (const amount of amounts) {
-    for (const host of amount.hosts ?? []) {
-      if (host.tokens !== null)
-        hosts.set(host.host_id, (hosts.get(host.host_id) ?? 0) + host.tokens);
-    }
-  }
-  const totalTokens = sumUsage(amounts.map((item) => item.totals)).tokens ?? 0;
+  const activity = account ? amounts.find((item) => item.account === account) : query.data?.board;
+  const hosts = activity?.hosts ?? [];
   return (
     <section className="usage-card" aria-label={t("overviewHosts")}>
       <h2 className="usage-card-title">{t("overviewHosts")}</h2>
@@ -413,7 +390,7 @@ export function UsageOverviewHosts({
         <p className="usage-caption">{t("overviewReading")}</p>
       ) : query.error ? (
         <p className="usage-caption">{t("overviewReadError")}</p>
-      ) : hosts.size ? (
+      ) : hosts.length ? (
         <>
           {range === "period" && drill.range !== "custom" ? (
             <p className="usage-caption">
@@ -422,9 +399,8 @@ export function UsageOverviewHosts({
           ) : null}
           <ul>
             {[...hosts]
-              .sort((a, b) => b[1] - a[1])
-              .map(([id, count]) => {
-                const percent = totalTokens ? (count / totalTokens) * 100 : 0;
+              .sort((a, b) => (b.tokens ?? 0) - (a.tokens ?? 0))
+              .map(({ host_id: id, tokens, share_pct: percent }) => {
                 return (
                   <li key={id}>
                     <Link
@@ -440,13 +416,22 @@ export function UsageOverviewHosts({
                       <UsageName className="flex-1">
                         {hostNames.get(id) ?? (id || t("overviewUnknown"))}
                       </UsageName>
-                      <span className="w-20 shrink-0" aria-hidden="true">
-                        <span
-                          className="usage-overview-share"
-                          style={{ width: `${Math.min(100, percent)}%` }}
-                        />
-                      </span>
-                      <span className="tabular-nums">{formatPercentReading(percent)}%</span>
+                      {tokens != null ? (
+                        <span className="tabular-nums">
+                          {formatCount(tokens)} {t("overviewTokens")}
+                        </span>
+                      ) : null}
+                      {percent != null ? (
+                        <>
+                          <span className="w-20 shrink-0" aria-hidden="true">
+                            <span
+                              className="usage-overview-share"
+                              style={{ width: `${percent}%` }}
+                            />
+                          </span>
+                          <span className="tabular-nums">{formatPercentReading(percent)}%</span>
+                        </>
+                      ) : null}
                     </Link>
                   </li>
                 );
@@ -476,11 +461,11 @@ const classColors = {
 function UsageCostComposition({
   accountIds,
   range,
-  amounts,
+  models,
 }: {
   accountIds: string[];
   range: Exclude<OverviewRange, "period">;
-  amounts: UsageAccountActivity[];
+  models: UsageModelActivity[];
 }) {
   const [tab, setTab] = useState<"class" | "model">("class");
   const params = usageRangeQuery({ key: range });
@@ -511,7 +496,7 @@ function UsageCostComposition({
         {t("overviewCompositionRange", { range: t(overviewRanges[range]) })}
       </p>
       {tab === "model" ? (
-        <OverviewModels amounts={amounts} />
+        <OverviewModels models={models} />
       ) : query.error ? (
         <p role="alert" className="usage-caption text-destructive">
           {t("overviewReadError")}
@@ -597,30 +582,22 @@ export function UsageClassComposition({
   );
 }
 
-function OverviewModels({ amounts }: { amounts: UsageAccountActivity[] }) {
-  const models = new Map<string, UsageTotals[]>();
-  for (const account of amounts) {
-    for (const model of account.models ?? []) {
-      const values = models.get(model.model) ?? [];
-      values.push(model);
-      models.set(model.model, values);
-    }
-  }
-  const rows = [...models].map(([name, values]) => ({ name, totals: sumUsage(values) }));
-  const costTotal = rows.reduce((sum, { totals }) => sum + (totals.cost_usd ?? 0), 0);
-  if (!rows.length) return <p className="usage-caption">{t("overviewNoUsage")}</p>;
+function OverviewModels({ models }: { models: UsageModelActivity[] }) {
+  if (!models.length) return <p className="usage-caption">{t("overviewNoUsage")}</p>;
   return (
     <ul>
-      {rows
-        .sort((a, b) => (b.totals.cost_usd ?? 0) - (a.totals.cost_usd ?? 0))
-        .map(({ name, totals }) => {
-          const percent = costTotal ? ((totals.cost_usd ?? 0) / costTotal) * 100 : 0;
+      {[...models]
+        .sort((a, b) => (b.cost_usd ?? 0) - (a.cost_usd ?? 0))
+        .map((totals) => {
+          const { model: name, cost_share_pct: percent } = totals;
           return (
             <li className="usage-row" key={name}>
               <UsageName className="flex-1">{name}</UsageName>
-              <span className="w-14 shrink-0" aria-label={`${formatPercentReading(percent)}%`}>
-                <span className="usage-overview-share" style={{ width: `${percent}%` }} />
-              </span>
+              {percent != null ? (
+                <span className="w-14 shrink-0" aria-label={`${formatPercentReading(percent)}%`}>
+                  <span className="usage-overview-share" style={{ width: `${percent}%` }} />
+                </span>
+              ) : null}
               <span>
                 {totals.per_million === null ? "—" : `${formatMoney(totals.per_million)}/M`}
               </span>

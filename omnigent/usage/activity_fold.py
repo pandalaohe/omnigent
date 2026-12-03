@@ -4,10 +4,11 @@ from collections import defaultdict
 from dataclasses import asdict
 from fractions import Fraction
 from math import floor
+from typing import Any
 
 from omnigent.stores.usage_hours_store import COUNTED_BASES
-from omnigent.usage.ranges import bucket_start
-from omnigent.usage.usage_chart import ChartPeriod
+from omnigent.usage.ranges import Span, bucket_start
+from omnigent.usage.usage_chart import ChartPeriod, combined_usage_chart
 
 
 def host_usage_share(
@@ -62,7 +63,32 @@ class TotalsFold:
             if self.metered is not None and row.basis in COUNTED_BASES:
                 self.metered.add([row])
 
-    def result(self):
+    def merge(self, other: "TotalsFold"):
+        for field in (
+            "cost",
+            "counted",
+            "covered_cost",
+            "covered_tokens",
+            "tokens",
+            "unpriced",
+            "partial",
+            "requests",
+            "failed",
+            "failures",
+            "rows",
+        ):
+            setattr(self, field, getattr(self, field) + getattr(other, field))
+        self.known_tokens &= other.known_tokens
+        self.positive_priced_tokens &= other.positive_priced_tokens
+        self.priced |= other.priced
+        if other.last is not None:
+            self.last = max(self.last or 0, other.last)
+        for reason, count in other.reasons.items():
+            self.reasons[reason] += count
+        if self.metered is not None and other.metered is not None:
+            self.metered.merge(other.metered)
+
+    def result(self) -> dict[str, Any]:
         result = {
             "cost_usd": float(self.cost) if self.priced else None,
             "counted_cost_usd": float(self.counted),
@@ -90,13 +116,14 @@ class TotalsFold:
 
 
 class ActivityFold:
-    def __init__(self, span, zone, chart_unit=None):
+    def __init__(self, span, zone, chart_unit=None, *, metered_chart=False):
         self.span, self.zone = span, zone
         self.total = TotalsFold()
         self.series = {}
         self.non_counted = False
         self.unpriced = False
         self.chart = ChartPeriod(span, zone, chart_unit) if chart_unit is not None else None
+        self.metered_chart = metered_chart
 
     def add(self, rows):
         selected = [
@@ -107,7 +134,9 @@ class ActivityFold:
             if self.chart is not None:
                 self.chart.add(
                     row.hour_utc,
-                    row.cost_usd if row.priced else None,
+                    row.cost_usd
+                    if row.priced and (not self.metered_chart or row.basis in COUNTED_BASES)
+                    else None,
                     row.total_tokens,
                     token_incomplete=row.total_tokens is None or row.coverage == "partial",
                 )
@@ -131,3 +160,88 @@ class ActivityFold:
             "totals": self.total.result(),
             "series": [{"at": at, **value.result()} for at, value in sorted(self.series.items())],
         }
+
+
+def activity_models(folds, total):
+    models = []
+    for model, fold in sorted(folds.items()):
+        figures = fold.result()
+        cost = figures["cost_usd"]
+        models.append(
+            {
+                "model": model,
+                **figures,
+                "cost_share_pct": cost * 100 / total["cost_usd"]
+                if cost is not None and total["cost_usd"]
+                else None,
+            }
+        )
+    return models
+
+
+def activity_hosts(folds, total):
+    hosts = []
+    for host, fold in sorted(folds.items()):
+        figures = fold.result()
+        hosts.append(
+            {
+                "host_id": host,
+                **figures,
+                "share_pct": host_usage_share(
+                    total["tokens"], total["cost_usd"], figures["tokens"], figures["cost_usd"]
+                ),
+            }
+        )
+    return hosts
+
+
+def board_activity(windows, models_by_account, hosts_by_account):
+    if not windows:
+        return None
+    current = [window for window, _ in windows]
+    span = Span(
+        requested_from=min(window.span.requested_from for window in current),
+        counted_from=min(window.span.counted_from for window in current),
+        until=max(window.span.until for window in current),
+        approx=any(window.span.approx for window in current),
+    )
+    combined = TotalsFold()
+    models, hosts = defaultdict(TotalsFold), defaultdict(TotalsFold)
+    for window in current:
+        combined.merge(window.total)
+    for account_models in models_by_account:
+        for name, fold in account_models.items():
+            models[name].merge(fold)
+    for account_hosts in hosts_by_account:
+        for name, fold in account_hosts.items():
+            hosts[name].merge(fold)
+    totals = combined.result()
+    if totals["cost_usd"] is not None and totals["metered"]["cost_usd"] is None:
+        totals["metered"]["cost_usd"] = 0.0
+
+    def mark(periods):
+        if any(period.non_counted for period in periods):
+            return "~"
+        if any(period.unpriced for period in periods):
+            return "≥"
+        return "≈" if any(period.total.rows and period.span.approx for period in periods) else None
+
+    current_mark = mark(current)
+    chart = combined_usage_chart(
+        span,
+        [
+            (window.chart, previous.chart)
+            for window, previous in windows
+            if window.chart is not None
+        ],
+        mark=current_mark,
+        previous_mark=mark([previous for _, previous in windows]),
+    )
+    return {
+        "span": asdict(span),
+        "mark": current_mark,
+        "totals": totals,
+        "models": activity_models(models, totals),
+        "hosts": activity_hosts(hosts, totals),
+        "chart": chart,
+    }

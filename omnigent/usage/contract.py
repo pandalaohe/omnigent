@@ -497,6 +497,7 @@ class UsageActivityBucket(AnalysisTotals):
 
 class UsageActivityModel(AnalysisTotals):
     model: str
+    cost_share_pct: float | None = None
 
 
 class UsageActivityHost(AnalysisTotals):
@@ -519,6 +520,16 @@ class UsageActivityAccount(UsageActivityAmount):
     models: list[UsageActivityModel] | None = None
     hosts: list[UsageActivityHost] | None = None
     error_mark: dict[str, Any] | None = None
+    chart_fee: float | None = None
+
+
+class UsageActivityBoard(BaseModel):
+    span: AnalysisSpan
+    mark: str | None
+    totals: AnalysisTotals
+    models: list[UsageActivityModel]
+    hosts: list[UsageActivityHost]
+    chart: UsageChart | None = None
 
 
 class UsageActivityView(BaseModel):
@@ -526,6 +537,7 @@ class UsageActivityView(BaseModel):
     range: str
     tz: str
     accounts: list[UsageActivityAccount]
+    board: UsageActivityBoard | None = None
 
 
 class PoolCatalogEntry(BaseModel):

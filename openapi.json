@@ -24027,6 +24027,18 @@
               }
             ]
           },
+          "chart_fee": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chart Fee"
+          },
           "error_mark": {
             "anyOf": [
               {
@@ -24170,6 +24182,60 @@
           "series"
         ],
         "title": "UsageActivityAmount",
+        "type": "object"
+      },
+      "UsageActivityBoard": {
+        "properties": {
+          "chart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageChart"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hosts": {
+            "items": {
+              "$ref": "#/components/schemas/UsageActivityHost"
+            },
+            "title": "Hosts",
+            "type": "array"
+          },
+          "mark": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mark"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/UsageActivityModel"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "span": {
+            "$ref": "#/components/schemas/AnalysisSpan"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AnalysisTotals"
+          }
+        },
+        "required": [
+          "span",
+          "mark",
+          "totals",
+          "models",
+          "hosts"
+        ],
+        "title": "UsageActivityBoard",
         "type": "object"
       },
       "UsageActivityBucket": {
@@ -24523,6 +24589,18 @@
             ],
             "title": "Cost Coverage Pct"
           },
+          "cost_share_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Share Pct"
+          },
           "cost_usd": {
             "anyOf": [
               {
@@ -24679,6 +24757,16 @@
             },
             "title": "Accounts",
             "type": "array"
+          },
+          "board": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageActivityBoard"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "generated_at": {
             "format": "double",
@@ -37668,6 +37756,27 @@
               "default": false,
               "title": "Chart",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "board_account",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                    "type": "string"
+                  },
+                  "maxItems": 256,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Board Account"
             }
           }
         ],

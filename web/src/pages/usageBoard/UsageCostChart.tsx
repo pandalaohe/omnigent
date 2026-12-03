@@ -11,17 +11,12 @@ import {
   ComposedChart,
   Line,
   LineChart,
-  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
-import type {
-  ProjectedUsageChart,
-  ProjectedUsagePoint,
-  UsageAccountActivity,
-} from "./usageActivityData";
+import type { ProjectedUsageChart, ProjectedUsagePoint } from "./usageActivityData";
 import {
   formatCount,
   formatMoney,
@@ -30,16 +25,6 @@ import {
   formatUsageValue,
 } from "./usageBoardFormat";
 import { UsageTipCard } from "./UsageTip";
-
-export interface UsageChartPoint extends Pick<
-  ProjectedUsagePoint,
-  "now_incomplete" | "previous_incomplete" | "bucket_incomplete"
-> {
-  at: number;
-  now: number;
-  previous?: number;
-  bucket: number;
-}
 
 function AnalysisChartTooltip({
   active,
@@ -201,83 +186,6 @@ export function UsageAnalysisChart({
   );
 }
 
-/** Rebucket after aligning each account's Previous to its own current start. */
-export function usageChartPoints(
-  accounts: UsageAccountActivity[],
-  tokens: boolean,
-  total: boolean,
-  period: boolean,
-  now: number,
-  bucketUnit?: "hour" | "day",
-): UsageChartPoint[] {
-  if (
-    !accounts.length ||
-    accounts.every((account) => !account.series.length && !account.previous?.series.length)
-  )
-    return [];
-  const from =
-    period && total
-      ? now - 30 * 86400
-      : Math.min(...accounts.map((account) => account.span.counted_from));
-  const until = Math.max(...accounts.map((account) => account.span.until));
-  const length = until - from;
-  const hourly = bucketUnit ? bucketUnit === "hour" : length <= 48 * 3600;
-  const weekly = bucketUnit === undefined && length > 45 * 86400;
-  function bucketAt(at: number) {
-    if (hourly) return Math.floor(at / 3600) * 3600;
-    const date = new Date(at * 1000);
-    date.setHours(0, 0, 0, 0);
-    if (weekly) date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
-    return date.getTime() / 1000;
-  }
-  const buckets = new Map<number, { now: number; previous: number }>();
-  for (let at = bucketAt(from); at < until;) {
-    buckets.set(at, { now: 0, previous: 0 });
-    if (hourly) at += 3600;
-    else {
-      const date = new Date(at * 1000);
-      date.setDate(date.getDate() + (weekly ? 7 : 1));
-      at = date.getTime() / 1000;
-    }
-  }
-  const firstBucket = buckets.keys().next().value;
-  const lastBucket = [...buckets.keys()].at(-1);
-  if (firstBucket === undefined || lastBucket === undefined) return [];
-  const opening = { now: 0, previous: 0 };
-  for (const account of accounts) {
-    for (const kind of ["now", "previous"] as const) {
-      const amount = kind === "now" ? account : account.previous;
-      if (!amount) continue;
-      const offset = kind === "previous" ? account.span.counted_from - amount.span.counted_from : 0;
-      for (const point of amount.series) {
-        // A partial day's server bucket names midnight, before its accounting
-        // cutoff. Align the counted part so Previous cannot lose that first day.
-        const at = Math.max(point.at, amount.span.counted_from) + offset;
-        const value = total && !tokens ? (point.metered ?? point) : point;
-        const figure = (tokens ? value.tokens : value.cost_usd) ?? 0;
-        const key = bucketAt(at);
-        if (key < firstBucket) {
-          // The axis is bounded; earlier in-window spend still opens the line.
-          opening[kind] += figure;
-        } else {
-          // A calendar Previous can be longer across DST. Keep its tail in
-          // the last comparison bucket instead of discarding counted usage.
-          const bucket = buckets.get(Math.min(key, lastBucket));
-          if (bucket) bucket[kind] += figure;
-        }
-      }
-    }
-  }
-  let current = opening.now,
-    previous = opening.previous;
-  const hasPrevious = accounts.some((account) => account.previous !== null);
-  return [...buckets].map(([at, value]) => {
-    current += value.now;
-    previous += value.previous;
-    return { at, now: current, previous: hasPrevious ? previous : undefined, bucket: value.now };
-  });
-}
-
 function ChartTip({
   active,
   payload,
@@ -286,7 +194,7 @@ function ChartTip({
   timeZone,
 }: {
   active?: boolean;
-  payload?: readonly { payload?: UsageChartPoint | ProjectedUsagePoint }[];
+  payload?: readonly { payload?: ProjectedUsagePoint }[];
   tokens: boolean;
   bucketUnit?: "hour" | "day";
   timeZone?: string;
@@ -312,7 +220,7 @@ function ChartTip({
           }),
           rows: [
             { label: t("nowLabel"), value: figure(point.now, point.now_incomplete) },
-            ...(point.previous === undefined
+            ...(point.previous === null
               ? []
               : [
                   {
@@ -346,55 +254,37 @@ function LegendSwatch({ kind }: { kind: "now" | "previous" | "bucket" | "fee" })
 }
 
 export function UsageCostChart({
-  accounts,
   tokens,
-  total = false,
-  period = false,
-  now,
   fee,
-  bucketUnit: legacyBucketUnit,
-  showCurrent = true,
   projection,
 }: {
-  accounts: UsageAccountActivity[];
   tokens: boolean;
-  total?: boolean;
-  period?: boolean;
-  now: number;
   fee?: number;
-  bucketUnit?: "hour" | "day";
-  showCurrent?: boolean;
-  projection?: ProjectedUsageChart;
+  projection: ProjectedUsageChart;
 }) {
-  const bucketUnit = projection?.bucket_unit ?? legacyBucketUnit;
-  const points = projection
-    ? tokens
-      ? projection.tokens
-      : projection.money
-    : usageChartPoints(accounts, tokens, total, period, now, bucketUnit);
+  const bucketUnit = projection.bucket_unit;
+  const points = tokens ? projection.tokens : projection.money;
   const last = points.at(-1);
-  const formatter = (value: number) =>
-    tokens ? (bucketUnit ? formatOverviewTokens(value) : formatCount(value)) : formatMoney(value);
+  const formatter = (value: number) => (tokens ? formatOverviewTokens(value) : formatMoney(value));
   // Axis ticks are scale labels: two-decimal steps never repeat, large ones shorten.
   const tickText = (value: number) =>
     tokens ? formatCount(value) : formatTileAmount(value, "USD");
-  const hourly = bucketUnit
-    ? bucketUnit === "hour"
-    : points.length > 1 && points[1].at - points[0].at <= 3600;
+  const hourly = bucketUnit === "hour";
   const dateLabel = (at: number) =>
     new Date(at * 1000).toLocaleString(
       usageLocaleCode(),
       hourly
-        ? { hour: "numeric", timeZone: projection?.tz }
-        : { month: "short", day: "numeric", timeZone: projection?.tz },
+        ? { hour: "numeric", timeZone: projection.tz }
+        : { month: "short", day: "numeric", timeZone: projection.tz },
     );
   if (!points.length) return <p className="usage-chart-empty">{t("noUsageRecordedInRange")}</p>;
-  if (projection && !tokens && !points.some((point) => point.now != null || point.previous != null))
-    return <p className="usage-chart-empty">{t("usageChartUnpriced")}</p>;
-  if (projection && tokens && !points.some((point) => point.now != null || point.previous != null))
-    return <p className="usage-chart-empty">{t("usageChartTokensUnavailable")}</p>;
-  const showFee =
-    !tokens && fee !== undefined && (bucketUnit !== undefined || fee <= 4 * (last?.now ?? 0));
+  if (!points.some((point) => point.now != null || point.previous != null))
+    return (
+      <p className="usage-chart-empty">
+        {t(tokens ? "usageChartTokensUnavailable" : "usageChartUnpriced")}
+      </p>
+    );
+  const showFee = !tokens && fee !== undefined;
   const top = Math.max(
     ...points.map((point) => Math.max(point.now ?? 0, point.previous ?? 0)),
     showFee ? (fee ?? 0) : 0,
@@ -402,15 +292,14 @@ export function UsageCostChart({
   // Bars and lines share this one axis, so a bar's height is its real amount.
   const ticks = niceTicks(top, 4, tokens ? 1 : 0.01);
   const axisWidth = Math.max(44, Math.max(...ticks.map((tick) => tickText(tick).length)) * 7 + 18);
-  const mark = tokens ? (last?.now_incomplete ? "≥" : "") : projection?.mark;
-  const previousMark = tokens ? (last?.previous_incomplete ? "≥" : "") : projection?.previous_mark;
+  const mark = tokens ? (last?.now_incomplete ? "≥" : "") : projection.mark;
+  const previousMark = tokens ? (last?.previous_incomplete ? "≥" : "") : projection.previous_mark;
   return (
     <figure aria-label={t("cumUsagePerBucket")} className="usage-chart">
       <figcaption className="usage-legend">
         <span data-testid="usage-chart-now">
           <LegendSwatch kind="now" />
-          {t("chartNow")}{" "}
-          <b>{showCurrent && last?.now != null ? `${mark ?? ""}${formatter(last.now)}` : "—"}</b>
+          {t("chartNow")} <b>{last?.now != null ? `${mark ?? ""}${formatter(last.now)}` : "—"}</b>
         </span>
         {last?.previous != null ? (
           <span>
@@ -435,9 +324,9 @@ export function UsageCostChart({
       </figcaption>
       <div className="usage-chart-plot">
         <ResponsiveContainer width="100%" height="100%">
-          <ComposedChart<UsageChartPoint | ProjectedUsagePoint>
+          <ComposedChart<ProjectedUsagePoint>
             data={
-              bucketUnit && showFee && fee !== undefined
+              showFee && fee !== undefined
                 ? points.map((point, index) => ({
                     ...point,
                     fee: (fee * (index + 1)) / points.length,
@@ -454,8 +343,8 @@ export function UsageCostChart({
             />
             <XAxis
               dataKey="at"
-              type={projection ? "number" : "category"}
-              domain={projection ? ["dataMin", "dataMax"] : undefined}
+              type="number"
+              domain={["dataMin", "dataMax"]}
               tickFormatter={dateLabel}
               tick={{ fontSize: 12, fill: "var(--usage-ink-3)" }}
               tickLine={false}
@@ -476,7 +365,7 @@ export function UsageCostChart({
             />
             <Tooltip
               content={
-                <ChartTip tokens={tokens} bucketUnit={bucketUnit} timeZone={projection?.tz} />
+                <ChartTip tokens={tokens} bucketUnit={bucketUnit} timeZone={projection.tz} />
               }
               cursor={{ fill: "var(--accent)" }}
             />
@@ -507,7 +396,7 @@ export function UsageCostChart({
               dot={false}
               isAnimationActive={false}
             />
-            {showFee && bucketUnit ? (
+            {showFee ? (
               <Line
                 yAxisId="total"
                 dataKey="fee"
@@ -515,13 +404,6 @@ export function UsageCostChart({
                 strokeWidth={1.6}
                 dot={false}
                 isAnimationActive={false}
-              />
-            ) : showFee ? (
-              <ReferenceLine
-                yAxisId="total"
-                y={fee}
-                stroke="var(--success)"
-                strokeDasharray="6 4"
               />
             ) : null}
           </ComposedChart>

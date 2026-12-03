@@ -9,8 +9,7 @@ import { UsageSourceConnect } from "./UsageSourceConnect";
 import { UsageTile } from "./UsageTile";
 import { usageBoardData } from "./usageBoardFixtures";
 import { CONNECT_SOURCES, buildConnectCommand, connectCommandPayload } from "./usageBoardConnect";
-import { sumUsage } from "./usageAmountData";
-import { sampleTotals, usageActivityFixture } from "./usageActivityFixtures";
+import { usageActivityFixture } from "./usageActivityFixtures";
 import { t } from "./usageText";
 
 afterEach(cleanup);
@@ -114,11 +113,4 @@ describe("source connection", () => {
     }
     expect(open).toHaveBeenCalledTimes(2);
   });
-});
-
-it("preserves incomplete coverage when totals are combined", () => {
-  expect(
-    sumUsage([sampleTotals(2, 20, { partial_rows: 2 }), sampleTotals(4, 40, { partial_rows: 1 })])
-      .partial_rows,
-  ).toBe(3);
 });
