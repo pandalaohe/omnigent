@@ -264,6 +264,12 @@ _SIGNER_CLOSE_TIMEOUT_SECONDS = 10.0
 _WORKER_PREPARE_CLEANUP_TIMEOUT_SECONDS = 12.0
 _WORKER_SPAWN_CLEANUP_TIMEOUT_SECONDS = 5.0
 _WORKER_LAUNCH_CLEANUP_TIMEOUT_SECONDS = 7.0
+# Worker descendant census cadence: base 0.1 s while active or during the initial
+# startup window, slowing to 1.0 s while idle so idle runners stay near 0% CPU.
+_WORKER_CENSUS_ACTIVE_INTERVAL_SECONDS = 0.1
+_WORKER_CENSUS_IDLE_INTERVAL_SECONDS = 1.0
+_WORKER_CENSUS_STARTUP_WINDOW_SECONDS = 2.0
+_UNSET_HELPER_TURN: object = object()
 _STDERR_CHUNK_LIMIT = 65536
 _STREAM_READ_CHUNK_SIZE = 65536
 # Match the native websocket budget without limiting unobserved SDK streams.
@@ -3752,6 +3758,8 @@ class _CodexAppServerSession:
         self._resident_thread_started_revision: int | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._worker_census_task: asyncio.Task[None] | None = None
+        self._worker_census_wake: asyncio.Event | None = None
+        self._worker_census_activity_seq = 0
         self._pending_requests: dict[int, asyncio.Future[CodexMessage]] = {}
         self._events: asyncio.Queue[CodexMessage | HarnessTransportClosedError] = asyncio.Queue()
         self._transport_error: HarnessTransportClosedError | None = None
@@ -4298,6 +4306,7 @@ class _CodexAppServerSession:
         self._reader_task = reader = asyncio.create_task(self._reader_loop())
         stdin = proc.stdin
         self._stderr_task = asyncio.create_task(self._stderr_loop())
+        self._worker_census_wake = asyncio.Event()
         self._worker_census_task = asyncio.create_task(self._refresh_worker_census())
         initialized = await self._request(
             "initialize",
@@ -4624,14 +4633,72 @@ class _CodexAppServerSession:
             self._signer_readiness = None
             self._signer_exited = False
 
+    def _worker_census_active(self) -> bool:
+        """Whether startup, a turn, keep-warm ping, or a helper may be spawning descendants."""
+        return bool(
+            not self._started
+            or self._parent_turn_open
+            or self.active_turn_id is not None
+            or self._helper_tasks
+            or self._helper_turns
+            or self.keep_warm_busy
+            or self._keep_warm_queues
+        )
+
+    def _wake_worker_census(self) -> None:
+        """Record an activity transition and wake any idle census sleep."""
+        self._worker_census_activity_seq += 1
+        wake = self._worker_census_wake
+        if wake is not None:
+            wake.set()
+
     async def _refresh_worker_census(self) -> None:
-        """Continuously pin descendants so a crashed wrapper cannot orphan them."""
+        """Pin descendants at 0.1 s while active and 1.0 s while idle until worker exit."""
         proc = self._proc
         if proc is None:
             return
+        wake = self._worker_census_wake
+        if wake is None:
+            wake = asyncio.Event()
+            self._worker_census_wake = wake
+        startup_until = time.monotonic() + _WORKER_CENSUS_STARTUP_WINDOW_SECONDS
         while self._proc is proc and proc.returncode is None:
+            observed_seq = self._worker_census_activity_seq
             _proc.refresh_process_tree(proc)
-            await asyncio.sleep(0.1)
+            if self._proc is not proc or proc.returncode is not None:
+                break
+            await asyncio.sleep(_WORKER_CENSUS_ACTIVE_INTERVAL_SECONDS)
+            if self._proc is not proc or proc.returncode is not None:
+                break
+            if (
+                self._worker_census_active()
+                or self._worker_census_activity_seq != observed_seq
+                or time.monotonic() < startup_until
+            ):
+                continue
+            idle_remaining = (
+                _WORKER_CENSUS_IDLE_INTERVAL_SECONDS - _WORKER_CENSUS_ACTIVE_INTERVAL_SECONDS
+            )
+            if idle_remaining <= 0.0:
+                continue
+            wake.clear()
+            wake_task = asyncio.create_task(wake.wait())
+            sleep_task = asyncio.create_task(asyncio.sleep(idle_remaining))
+            try:
+                _done, pending = await asyncio.wait(
+                    {wake_task, sleep_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            except BaseException:
+                for task in (wake_task, sleep_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(wake_task, sleep_task, return_exceptions=True)
+                raise
 
     async def _watch_signer(self) -> None:
         signer = self._signer
@@ -5329,6 +5396,7 @@ class _CodexAppServerSession:
         self._parent_callback_context = executor_turn_context.get()
         self._helper_stopping = False
         self._parent_turn_open = True
+        self._wake_worker_census()
         self._approval_mode = approval_mode or self._approval_mode or "default"
         try:
             start_response = await self._request("turn/start", turn_params)
@@ -5955,6 +6023,7 @@ class _CodexAppServerSession:
             self._helper_owner[thread_id] = -1
         status = params.get("status")
         status = status.get("type") if isinstance(status, dict) else None
+        previous_turn = self._helper_turns.get(thread_id, _UNSET_HELPER_TURN)
         if (
             method == "turn/completed"
             or (method == "turn/failed" and params.get("willRetry") is not True)
@@ -5970,6 +6039,8 @@ class _CodexAppServerSession:
                 self._helper_turns[thread_id] = turn_id
             elif status == "active":
                 self._helper_turns.setdefault(thread_id, None)
+        if self._helper_turns.get(thread_id, _UNSET_HELPER_TURN) != previous_turn:
+            self._wake_worker_census()
         self._helper_changed.set()
         if self._helper_end_pending:
             self._schedule_helper_interrupt(thread_id)
@@ -5978,7 +6049,13 @@ class _CodexAppServerSession:
         self._helper_requests[message["id"]] = message
         task = asyncio.create_task(self._serve_helper_request(message, thread_id))
         self._helper_tasks.add(task)
-        task.add_done_callback(self._helper_tasks.discard)
+        self._wake_worker_census()
+
+        def _on_helper_done(done_task: asyncio.Task[None]) -> None:
+            self._helper_tasks.discard(done_task)
+            self._wake_worker_census()
+
+        task.add_done_callback(_on_helper_done)
 
     async def _refuse_helper_request(self, message: CodexMessage) -> None:
         if message.get("method") == "item/tool/call":
@@ -6402,6 +6479,7 @@ class _CodexAppServerSession:
                 future.set_exception(error)
         # Buffered terminal/output events must be consumed before EOF.
         self._events.put_nowait(error)
+        self._wake_worker_census()
 
     def _mark_contexts(self, lifecycle: Literal["closing", "unknown"]) -> None:
         if self._context_inventory is not None:
@@ -6473,7 +6551,11 @@ class _CodexAppServerSession:
         :returns: The ping outcome and raw usage.
         """
         async with self._keep_warm_lock:
-            return await self._keep_warm_ping_locked()
+            self._wake_worker_census()
+            try:
+                return await self._keep_warm_ping_locked()
+            finally:
+                self._wake_worker_census()
 
     async def _keep_warm_ping_locked(self) -> KeepWarmPingResult:
         """
