@@ -559,6 +559,7 @@ export function SettingsPage() {
     const destination = settingsLegacyDestination(
       location.pathname,
       isFeatureEnabled(info, "session_peer_messaging"),
+      usageBoardAvailable(info),
     );
     if (destination) {
       const [path, anchor] = destination.split("#");

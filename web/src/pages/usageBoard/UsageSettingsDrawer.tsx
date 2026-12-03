@@ -8,7 +8,9 @@ import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { patchUsageBoardPreferences } from "@/lib/usageContextPreferences";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
+import { usePortalContainer } from "@/components/ui/portalContainer";
 import { Spinner } from "@/components/ui/spinner";
+import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
 import { useUsageOverview } from "./usageBoardData";
 import { formatFullDate } from "./usageBoardFormat";
@@ -47,6 +49,7 @@ function useIsDesktopDrawer(): boolean {
 
 export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettingsDrawerProps) {
   const isDesktop = useIsDesktopDrawer();
+  const portalContainer = usePortalContainer();
   const themeScope = useUsageThemeScope(theme);
   const info = useServerInfo();
   const board = useUsageContextPreferences().board;
@@ -56,11 +59,13 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
   const needsCredentials = pushCredentialsRequired(info);
   const apiKeysAvailable = info !== "loading" && info.api_keys_available === true;
   const swipeStartX = useRef<number | null>(null);
+  const isOpenRef = useRef(open);
+  isOpenRef.current = open;
   const wasOpenRef = useRef(false);
   const openerRef = useRef<HTMLElement | null>(null);
 
-  // Capture whichever element triggered the URL-driven drawer so closing can
-  // restore focus to it (falling back to the header gear on a direct link).
+  // Capture whichever element triggered the URL-driven drawer on open so close
+  // restores focus to it without losing the reference if `modal` swaps mid-open.
   if (open && !wasOpenRef.current && typeof document !== "undefined") {
     const active = document.activeElement;
     openerRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
@@ -76,7 +81,7 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange} modal={!isDesktop}>
-      <DialogPrimitive.Portal>
+      <DialogPrimitive.Portal container={portalContainer ?? getEmbedRoot() ?? undefined}>
         {!isDesktop && open ? <DialogPrimitive.Overlay className="usage-drawer-backdrop" /> : null}
         <DialogPrimitive.Content
           data-testid="usage-settings-drawer"
@@ -88,6 +93,9 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
           }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
+            // Crossing the desktop breakpoint swaps Radix `modal` and unmounts
+            // the previous Content while the drawer stays open — keep the opener.
+            if (isOpenRef.current) return;
             const target =
               openerRef.current && openerRef.current.isConnected
                 ? openerRef.current
@@ -208,11 +216,7 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs">
                   <div>
                     <p className="font-medium text-destructive">{t("readErrorTitle")}</p>
-                    <p className="text-muted-foreground">
-                      {overview.error instanceof Error
-                        ? overview.error.message
-                        : t("readErrorFallback")}
-                    </p>
+                    <p className="text-muted-foreground">{t("readErrorFallback")}</p>
                   </div>
                   <Button
                     type="button"

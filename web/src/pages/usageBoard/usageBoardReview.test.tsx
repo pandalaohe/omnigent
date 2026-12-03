@@ -3,7 +3,7 @@
 // must not lose arrangement, phone targets must reach 44 px, and the colour
 // line's two handles must be independently operable.
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -345,6 +345,7 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
     await waitFor(() => {
       expect(screen.getByTestId("board-location").textContent).toBe("/usage/board");
       expect(screen.queryByRole("dialog", { name: "Usage settings" })).toBeNull();
+      expect(screen.getByTestId("usage-settings-trigger")).toHaveFocus();
     });
 
     const trigger = screen.getByTestId("usage-settings-trigger");
@@ -373,6 +374,48 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
     });
   });
 
+  it("restores focus to the Connect CTA even after crossing 1024px while open", async () => {
+    let desktop = true;
+    const listeners = new Set<() => void>();
+    const originalMatchMedia = window.matchMedia;
+    vi.stubGlobal("matchMedia", () => ({
+      get matches() {
+        return desktop;
+      },
+      media: "(min-width: 1024px)",
+      addEventListener: (_: string, cb: () => void) => listeners.add(cb),
+      removeEventListener: (_: string, cb: () => void) => listeners.delete(cb),
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+      onchange: null,
+    }));
+    try {
+      mocks.overview.current = { ...LOADED, data: { accounts: [] } };
+      renderBoard("/usage/board");
+      const cta = screen.getByRole("button", { name: "Connect a source" });
+      cta.focus();
+      fireEvent.click(cta);
+      expect(screen.getByRole("dialog", { name: "Usage settings" })).toBeInTheDocument();
+
+      // Flip width across 1024px so Radix switches `modal` and remounts Content.
+      act(() => {
+        desktop = false;
+        for (const cb of listeners) cb();
+      });
+      await waitFor(() => expect(document.body).toHaveAttribute("data-scroll-locked"));
+
+      const remounted = screen.getByRole("dialog", { name: "Usage settings" });
+      fireEvent.keyDown(remounted, { key: "Escape" });
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "Usage settings" })).toBeNull();
+        expect(cta).toHaveFocus();
+      });
+    } finally {
+      vi.stubGlobal("matchMedia", originalMatchMedia);
+    }
+  });
+
   it("shows Display loading and retryable failure states instead of empty state", () => {
     mocks.overview.current = { isPending: true, error: null, refetch: vi.fn(), data: undefined };
     renderBoard("/usage/board?settings=1");
@@ -394,7 +437,10 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
       .getByRole("heading", { name: "Display" })
       .closest("section")!;
     expect(within(display).getByText("Usage could not be read")).toBeTruthy();
-    expect(within(display).getByText("timeout")).toBeTruthy();
+    expect(
+      within(display).getByText("The reading could not be fetched from this server."),
+    ).toBeTruthy();
+    expect(within(display).queryByText("timeout")).toBeNull();
     expect(within(display).queryByText("No accounts reported yet.")).toBeNull();
     fireEvent.click(within(display).getByRole("button", { name: "Retry" }));
     expect(refetch).toHaveBeenCalledTimes(1);
@@ -406,20 +452,57 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
     expect(within(emptyDrawer).getByText("No accounts reported yet.")).toBeTruthy();
   });
 
-  it("scopes ?theme= and active palette onto board and drawer without writing preview store", () => {
+  it("scopes ?theme=, palette, drawer and nested dialogs inside the board without writing preview store", async () => {
     const github = PALETTES.find((palette) => palette.id === "github")!;
+    const hadDark = document.documentElement.classList.contains("dark");
+    document.documentElement.classList.add("dark");
     useThemePaletteStore.setState({ selection: "github" });
     useThemeModePreviewStore.setState({ mode: null });
+    mocks.info.current = { ...SERVER_INFO, is_admin: true };
+    mocks.overview.current = LOADED;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const payload = url.includes("/events")
+        ? { events: [], next_before: null }
+        : url.includes("/sources")
+          ? { sources: [] }
+          : url.includes("/activity")
+            ? { accounts: [] }
+            : {
+                source: "builtin",
+                format: null,
+                url: null,
+                can_edit: true,
+                model_count: 1,
+                fetched_at: 1,
+                version: "1",
+                state: "fresh",
+                error: null,
+              };
+      return new Response(JSON.stringify(payload), {
+        headers: { "Content-Type": "application/json" },
+      });
+    });
     try {
       const { container } = renderBoard("/usage/board?theme=light&settings=1");
       expect(useThemeModePreviewStore.getState().mode).toBeNull();
       const scroll = container.querySelector(".usage-scroll") as HTMLElement;
+      expect(scroll).toHaveClass("light");
       expect(scroll).toHaveAttribute("data-theme", "github");
       expect(scroll.style.getPropertyValue("--background")).toBe(github.tokens.light.background);
       const drawer = screen.getByTestId("usage-settings-drawer");
+      expect(scroll.contains(drawer)).toBe(true);
+      expect(drawer).toHaveClass("light");
       expect(drawer).toHaveAttribute("data-theme", "github");
       expect(drawer.style.getPropertyValue("--background")).toBe(github.tokens.light.background);
+
+      const addPrice = await within(drawer).findByRole("button", { name: "Add price source URL" });
+      fireEvent.click(addPrice);
+      const priceDialog = await screen.findByRole("dialog", { name: "Add price source" });
+      expect(scroll.contains(priceDialog)).toBe(true);
     } finally {
+      fetchSpy.mockRestore();
+      if (!hadDark) document.documentElement.classList.remove("dark");
       useThemePaletteStore.setState({ selection: "omni" });
     }
   });

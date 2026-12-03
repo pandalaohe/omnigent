@@ -322,23 +322,10 @@ describe("Usage board routes", () => {
     },
   );
 
-  it("redirects /settings/quota to /usage/board?settings=1 through the app router", async () => {
-    function AppLocationProbe() {
-      const { pathname, search } = useRouterLocation();
-      return <output data-testid="app-location">{pathname + search}</output>;
-    }
-    render(
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, usage_board_enabled: true }}>
-        <MemoryRouter initialEntries={["/settings/quota?host=server"]}>
-          <AppLocationProbe />
-          <App />
-        </MemoryRouter>
-      </CapabilitiesProvider>,
-    );
-    expect(await screen.findByRole("heading", { name: "Usage" })).toBeInTheDocument();
-    expect(screen.getByTestId("app-location")).toHaveTextContent(
-      "/usage/board?host=server&settings=1",
-    );
+  it("routes /settings/quota to Settings when the deployment turns the module off", async () => {
+    renderRoute("/settings/quota", {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: false });
+    expect(await screen.findByTestId("settings-location")).toHaveTextContent("/settings/quota");
+    expect(screen.queryByText("not found")).toBeNull();
   });
 });
 

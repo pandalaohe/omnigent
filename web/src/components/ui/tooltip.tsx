@@ -6,6 +6,7 @@ import * as TooltipPrimitive from "radix-ui/tooltip";
 import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
 import { CompactKbd } from "@/components/ui/kbd";
+import { usePortalContainer } from "./portalContainer";
 
 type TooltipShortcut = readonly string[] | readonly (readonly string[])[];
 
@@ -63,8 +64,9 @@ const TooltipContent = React.forwardRef<
     shortcut?: TooltipShortcut;
   }
 >(function TooltipContent({ className, sideOffset = 8, children, shortcut, ...props }, ref) {
+  const scopedContainer = usePortalContainer();
   return (
-    <TooltipPrimitive.Portal container={getEmbedRoot() ?? undefined}>
+    <TooltipPrimitive.Portal container={scopedContainer ?? getEmbedRoot() ?? undefined}>
       <TooltipPrimitive.Content
         ref={ref}
         data-slot="tooltip-content"

@@ -3,6 +3,7 @@
    other categories use one five-colour series set. Type steps follow the app's
    UI size. Numbers use tabular figures. */
 :is(.usage-scroll, .usage-palette) {
+  --info: var(--keep-cold);
   --usage-background: var(--background);
   --usage-ink: var(--foreground);
   --usage-ink-2: color-mix(in srgb, var(--foreground) 78%, var(--background));

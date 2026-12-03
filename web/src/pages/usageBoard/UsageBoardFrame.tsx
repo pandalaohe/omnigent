@@ -3,10 +3,11 @@ import { useBoardPath, usageBoardTheme } from "@/lib/boardFrame";
 // its right, the in-module Settings drawer (?settings=1), and the loading / failed / off states.
 
 import { SettingsIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useLocation, Link, useSearchParams } from "@/lib/routing";
 
 import { Button } from "@/components/ui/button";
+import { PortalContainerContext } from "@/components/ui/portalContainer";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/utils";
 import { t } from "./usageText";
@@ -50,6 +51,7 @@ export function UsageBoardFrame({
   const analysis = location.pathname.endsWith(analysisPath);
   const theme = usageBoardTheme(search);
   const themeScope = useUsageThemeScope(theme);
+  const [portalContainer, setPortalContainer] = useState<HTMLDivElement | null>(null);
   const settingsOpen = search.get("settings") === "1";
   const overview = boardPath("/usage/board");
   const tabSearch = stripSettingsParam(search);
@@ -62,74 +64,79 @@ export function UsageBoardFrame({
   }
 
   return (
-    <div
-      className={cn("usage-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", theme)}
-      data-theme={themeScope.dataTheme}
-      style={themeScope.style}
-    >
-      <div className="usage-surface @container">
-        <header className="usage-top">
-          <h1>
-            {typeof title === "string" ? (
-              <UsageName>{title === "Cost" ? t("boardTitle") : title}</UsageName>
-            ) : (
-              title
-            )}
-          </h1>
-          <nav className="usage-tabs" aria-label={t("usagePages")}>
-            <Link to={overview} aria-current={!analysis ? "page" : undefined}>
-              {t("usageTab")}
-            </Link>
-            <Link
-              to={analysis ? { search: tabSearch.toString() } : boardPath(analysisLink(tabSearch))}
-              aria-current={analysis ? "page" : undefined}
-            >
-              {t("analysisTab")}
-            </Link>
-          </nav>
-          {generatedAt != null ? (
-            <span className="usage-data-age text-xs text-muted-foreground">
-              {Date.now() / 1000 - generatedAt < 60
-                ? t("dataJustNow")
-                : t("dataAgo", { age: formatAge(Math.max(0, Date.now() / 1000 - generatedAt)) })}
-            </span>
-          ) : null}
-          <span className="usage-top-actions">
-            {actions}
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label={t("overviewSettings")}
-              aria-expanded={settingsOpen}
-              data-testid="usage-settings-trigger"
-              onClick={() => setSettingsOpen(!settingsOpen)}
-            >
-              <SettingsIcon className="size-4" aria-hidden="true" />
-            </Button>
-          </span>
-        </header>
-        {back ? (
-          <Button variant="ghost" size="sm" className="max-w-full" asChild>
-            <Link to={boardPath(back.to)} title={back.label}>
-              <span aria-hidden="true" className="shrink-0">
-                ‹{" "}
+    <PortalContainerContext.Provider value={portalContainer}>
+      <div
+        className={cn("usage-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", theme)}
+        data-theme={themeScope.dataTheme}
+        style={themeScope.style}
+      >
+        <div className="usage-surface @container">
+          <header className="usage-top">
+            <h1>
+              {typeof title === "string" ? (
+                <UsageName>{title === "Cost" ? t("boardTitle") : title}</UsageName>
+              ) : (
+                title
+              )}
+            </h1>
+            <nav className="usage-tabs" aria-label={t("usagePages")}>
+              <Link to={overview} aria-current={!analysis ? "page" : undefined}>
+                {t("usageTab")}
+              </Link>
+              <Link
+                to={
+                  analysis ? { search: tabSearch.toString() } : boardPath(analysisLink(tabSearch))
+                }
+                aria-current={analysis ? "page" : undefined}
+              >
+                {t("analysisTab")}
+              </Link>
+            </nav>
+            {generatedAt != null ? (
+              <span className="usage-data-age text-xs text-muted-foreground">
+                {Date.now() / 1000 - generatedAt < 60
+                  ? t("dataJustNow")
+                  : t("dataAgo", { age: formatAge(Math.max(0, Date.now() / 1000 - generatedAt)) })}
               </span>
-              <UsageName>{back.label}</UsageName>
-            </Link>
-          </Button>
-        ) : null}
-        {error ? <FailedReading error={error} /> : null}
-        {loading ? (
-          <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground">
-            <Spinner className="size-4" />
-            {t("readingUsage")}
-          </div>
-        ) : null}
-        {!loading ? children : null}
+            ) : null}
+            <span className="usage-top-actions">
+              {actions}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t("overviewSettings")}
+                aria-expanded={settingsOpen}
+                data-testid="usage-settings-trigger"
+                onClick={() => setSettingsOpen(!settingsOpen)}
+              >
+                <SettingsIcon className="size-4" aria-hidden="true" />
+              </Button>
+            </span>
+          </header>
+          {back ? (
+            <Button variant="ghost" size="sm" className="max-w-full" asChild>
+              <Link to={boardPath(back.to)} title={back.label}>
+                <span aria-hidden="true" className="shrink-0">
+                  ‹{" "}
+                </span>
+                <UsageName>{back.label}</UsageName>
+              </Link>
+            </Button>
+          ) : null}
+          {error ? <FailedReading error={error} /> : null}
+          {loading ? (
+            <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground">
+              <Spinner className="size-4" />
+              {t("readingUsage")}
+            </div>
+          ) : null}
+          {!loading ? children : null}
+        </div>
+        <div ref={setPortalContainer} />
+        <UsageSettingsDrawer open={settingsOpen} onOpenChange={setSettingsOpen} theme={theme} />
       </div>
-      <UsageSettingsDrawer open={settingsOpen} onOpenChange={setSettingsOpen} theme={theme} />
-    </div>
+    </PortalContainerContext.Provider>
   );
 }
 

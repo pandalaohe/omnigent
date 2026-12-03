@@ -746,6 +746,17 @@ describe("SettingsPage", () => {
     await waitFor(() => expect(screen.getByTestId("full-location").textContent).toBe(destination));
   });
 
+  it("keeps /settings/quota in General without redirecting when the Usage module is off", async () => {
+    mocks.usageBoardEnabled = false;
+    try {
+      renderPage("/settings/quota?host=server", <FullLocationProbe />);
+      expect(await screen.findByRole("heading", { name: "General" })).toBeInTheDocument();
+      expect(screen.getByTestId("full-location").textContent).toBe("/settings/quota?host=server");
+    } finally {
+      mocks.usageBoardEnabled = true;
+    }
+  });
+
   it.each([
     { supported: false, enabled: true, bootFallback: false },
     { supported: false, enabled: false, bootFallback: false },
