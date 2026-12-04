@@ -947,6 +947,22 @@ async def test_observe_ignores_non_blocking_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["offered", "passed", "unanswered"])
+async def test_approval_triage_owns_delivery(conv_store: SqlAlchemyConversationStore, state: str):
+    parent = conv_store.create_conversation(title="parent")
+    child = conv_store.create_conversation(title="child", parent_conversation_id=parent.id)
+    dispatch = _RecordingDispatch()
+    notifier = SubagentBlockNotifier(conv_store, dispatch, asyncio.get_running_loop())
+    request = _request_event("elicit_approval", message="approve the parent's offer")
+    request["params"]["triage"] = {"mode": "answer", "state": state}
+
+    for _ in range(3):
+        notifier.observe(child.id, request)
+    assert not elicitation_armed(notifier, "elicit_approval")
+    assert dispatch.calls == []
+
+
+@pytest.mark.asyncio
 async def test_observe_wake_targets_only_recorded_parent_not_other_trees(
     conv_store: SqlAlchemyConversationStore,
 ) -> None:

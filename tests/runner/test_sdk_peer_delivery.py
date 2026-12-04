@@ -250,8 +250,11 @@ async def test_peer_with_active_slot_but_no_sdk_client_is_refused_without_buffer
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("harness_name", ["codex", "pi"])
-async def test_persisted_peer_envelope_does_not_start_sdk_recovery_turn(harness_name: str) -> None:
-    """A durable peer transcript item is context, not executable replay authority."""
+@pytest.mark.parametrize("notice", [False, True])
+async def test_persisted_internal_input_does_not_start_sdk_recovery_turn(
+    harness_name: str, notice: bool
+) -> None:
+    """Peer and approval-notice transcript items never open recovery turns."""
 
     class _HistoryServer(_RecordingServer):
         async def get(self, url: str, **kwargs: Any) -> Any:
@@ -267,8 +270,19 @@ async def test_persisted_peer_envelope_does_not_start_sdk_recovery_turn(harness_
                                     "id": "item_peer",
                                     "type": "message",
                                     "role": "user",
-                                    "content": [{"type": "input_text", "text": "peer envelope"}],
-                                    "peer_message_id": PEER,
+                                    "content": [
+                                        {
+                                            "type": "input_text",
+                                            "text": "[System: approval offered. Test]"
+                                            if notice
+                                            else "peer envelope",
+                                        }
+                                    ],
+                                    **(
+                                        {"runtime_notice": True}
+                                        if notice
+                                        else {"peer_message_id": PEER}
+                                    ),
                                     "stable_id": ATTEMPT,
                                 }
                             ],

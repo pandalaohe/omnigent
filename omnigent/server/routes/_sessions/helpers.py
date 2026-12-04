@@ -5163,10 +5163,12 @@ def _publish_elicitation_resolved(
         mutually exclusive on the wire.
     :param answered_by: Parent session attribution and rationale for a verdict.
     """
+    from omnigent.server.child_approvals import cancel_deadline
     from omnigent.server.terminal_agent_access import release_terminal_access_request
 
     if answered_by is None:
         answered_by = _elicitation_answer_actor(session_id, elicitation_id)
+    cancel_deadline(session_id, elicitation_id)
     release_terminal_access_request(session_id, elicitation_id)
     payload: dict[str, Any] = {
         "type": "response.elicitation_resolved",
