@@ -372,7 +372,7 @@ async def test_v2_route_rejections_and_filter_echo(service):
         for query in (
             "group=unknown&range=d30",
             "group=account",
-            "group=account&range=h24",
+            "group=account&range=period",
             "group=account&range=d30&dimension=account",
             "group=account&range=d30&pool=p",
             "group=account&range=d30&card=c",
