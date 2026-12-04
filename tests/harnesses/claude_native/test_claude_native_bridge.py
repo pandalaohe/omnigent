@@ -11936,9 +11936,11 @@ def test_serve_mcp_answers_while_relay_call_is_blocked(
         return {"content": [{"type": "text", "text": "fast-done"}]}
 
     monkeypatch.setattr(claude_native_bridge.sys, "stdin", _QueuedStdin())
+    relay_tools = [{"name": "sys_slow"}, {"name": "sys_fast"}]
     monkeypatch.setattr(
-        claude_native_bridge, "_read_relay_tool_names", lambda _path: {"sys_slow", "sys_fast"}
+        claude_native_bridge, "_read_relay_info", lambda _path: {"tools": relay_tools}
     )
+    monkeypatch.setattr(claude_native_bridge, "_read_relay_tool_specs", lambda _path: relay_tools)
     monkeypatch.setattr(claude_native_bridge, "_call_relay_tool", _call_relay_tool)
     monkeypatch.setattr(
         claude_native_bridge,
@@ -12026,8 +12028,10 @@ def test_serve_mcp_rejects_at_concurrency_cap_and_keeps_serving(
         method: str,
         params: object,
         request_bridge_dir: Path,
+        *,
+        resolved_call: object = None,
     ) -> dict[str, object]:
-        del method, params, request_bridge_dir
+        del method, params, request_bridge_dir, resolved_call
         if not blocked_call_started.is_set():
             blocked_call_started.set()
             release_blocked_call.wait(timeout=10.0)
