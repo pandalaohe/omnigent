@@ -177,6 +177,13 @@ def test_usage_overview_geometry_and_navigation(
         }
 
     browser_contract.json("/v1/me/usage/activity", activity)
+    browser_contract.json(
+        "/v1/me/usage/activity/spend",
+        {
+            period: {"state": "exact", "currency": "USD", "formatted": {"low": "0", "high": "0"}}
+            for period in ("today", "h24", "d7", "d30")
+        },
+    )
 
     def analysis_response(request):
         params = parse_qs(urlparse(request.url).query, keep_blank_values=True)

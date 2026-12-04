@@ -202,6 +202,13 @@ def test_account_detail_keyboard_ranges_and_return(
 
     browser_contract.json("/v1/me/usage/activity", activity)
     browser_contract.json(
+        "/v1/me/usage/activity/spend",
+        {
+            period: {"state": "exact", "currency": "USD", "formatted": {"low": "0", "high": "0"}}
+            for period in ("today", "h24", "d7", "d30")
+        },
+    )
+    browser_contract.json(
         "/v1/me/usage/analysis", {"generated_at": now, "pool_catalog": [], "pools": [], "rows": []}
     )
     pricing = {

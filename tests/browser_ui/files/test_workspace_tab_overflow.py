@@ -28,12 +28,22 @@ def _wait_for_settled_tabs(page: Page) -> None:
     )
 
 
+def _mock_file_probes(session: BrowserSession, files: dict[str, str]) -> None:
+    filesystem = f"/v1/sessions/{session.session_id}/resources/environments/default/filesystem"
+    for path in files:
+        session.contract.route(
+            f"{session.contract.base_url}{filesystem}/{path}?download=true&wake=false",
+            lambda route: route.fulfill(status=503),
+        )
+
+
 def _open_file_tabs(
     page: Page, seeded_session: BrowserSession, files: dict[str, str], width: int
 ) -> Locator:
     """Open every file as a tab in a rail *width* pixels wide; return the tab toolbar."""
     paths = list(files)
     _mock_markdown_files(page, seeded_session, files)
+    _mock_file_probes(seeded_session, files)
     environment_url = (
         f"{seeded_session.contract.base_url}/v1/sessions/{seeded_session.session_id}"
         "/resources/environments/default"
@@ -41,6 +51,10 @@ def _open_file_tabs(
     seeded_session.contract.route(
         f"{environment_url}/filesystem/missing.md",
         lambda route: route.fulfill(status=404, json={"error": "File not found"}),
+    )
+    seeded_session.contract.route(
+        f"{environment_url}/filesystem/workspace/{paths[0]}?download=true&wake=false&base=host",
+        lambda route: route.fulfill(status=503),
     )
     seeded_session.contract.route(
         f"{environment_url}/filesystem/workspace/{paths[0]}?base=host",
@@ -70,11 +84,11 @@ def _open_file_tabs(
     encoded_state = json.dumps(json.dumps(state))
     page.add_init_script(
         f"localStorage.setItem('omnigent:session-workspace-state', {encoded_state});"
-        "localStorage.setItem('omnigent:workspace-panel-widen-for-content', '0');"
         "localStorage.setItem('omnigent:panel-size-preferences', "
-        f"JSON.stringify({{inlinePanelWidthPx: {width}}}));"
+        "JSON.stringify({sidebarWidthPx: 320, rememberWidePanelDrag: true, "
+        f"widePanelDragWidthPx: {width}}}));"
     )
-    page.set_viewport_size({"width": 1800, "height": 1000})
+    page.set_viewport_size({"width": 2300, "height": 1000})
     page.goto(f"{seeded_session.contract.base_url}/c/{seeded_session.session_id}")
     toolbar = page.get_by_role("toolbar", name="Workspace tabs")
     expect(toolbar.locator("[data-workspace-tabs-viewport]")).to_be_visible(timeout=30_000)
@@ -238,12 +252,14 @@ def test_workspace_tab_overflow(
     expect(toolbar.get_by_role("button", name="Scroll tabs left")).to_have_count(0)
 
 
-@pytest.mark.parametrize("widen", [False, True], ids=["normal-width", "file-width"])
-def test_workspace_file_width_respects_content_preference(
-    page: Page, seeded_session: BrowserSession, widen: bool
+@pytest.mark.parametrize("expected", [360, 760], ids=["normal-width", "file-width"])
+def test_workspace_file_width_recalls_and_updates_the_saved_wide_width(
+    page: Page, seeded_session: BrowserSession, expected: int
 ) -> None:
     path = "src/panel.md"
-    _mock_markdown_files(page, seeded_session, {path: "# File width"})
+    files = {path: "# File width"}
+    _mock_markdown_files(page, seeded_session, files)
+    _mock_file_probes(seeded_session, files)
     state = [
         {
             "id": seeded_session.session_id,
@@ -258,21 +274,19 @@ def test_workspace_file_width_respects_content_preference(
     page.add_init_script(
         "localStorage.setItem('omnigent:session-workspace-state', "
         f"{json.dumps(json.dumps(state))});"
-        "localStorage.setItem('omnigent:workspace-panel-widen-for-content', "
-        f"{json.dumps('1' if widen else '0')});"
         "localStorage.setItem('omnigent:panel-size-preferences', "
-        "JSON.stringify({inlinePanelWidthPx: 360, inlinePanelWideWidthPx: 760}));"
+        "JSON.stringify({sidebarWidthPx: 320, inlinePanelWidthPx: 360, "
+        f"rememberWidePanelDrag: true, widePanelDragWidthPx: {expected}}}));"
     )
-    page.set_viewport_size({"width": 1800, "height": 1000})
+    page.set_viewport_size({"width": 2300, "height": 1000})
     page.goto(f"{seeded_session.contract.base_url}/c/{seeded_session.session_id}")
     expect(page.locator('[data-testid="file-viewer"]:visible')).to_contain_text("File width")
     panel = page.get_by_role("complementary", name="Workspace")
-    expected = 760 if widen else 360
     expect(panel).to_have_css("width", f"{expected}px")
     page.get_by_role("separator", name="Resize panel", exact=True).press("ArrowLeft")
     expect(panel).to_have_css("width", f"{expected + 20}px")
     preferences = page.evaluate(
         "JSON.parse(localStorage.getItem('omnigent:panel-size-preferences'))"
     )
-    assert preferences["inlinePanelWidthPx"] == (360 if widen else 380)
-    assert preferences["inlinePanelWideWidthPx"] == (780 if widen else 760)
+    assert preferences["inlinePanelWidthPx"] == 360
+    assert preferences["widePanelDragWidthPx"] == expected + 20
