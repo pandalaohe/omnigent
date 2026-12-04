@@ -4025,6 +4025,7 @@ async def test_old_offer_finally_does_not_revoke_replacement_offer(tree, offer_c
     # Replace the card with a second offer before offer1's finally runs.
     pending_elicitations.resolve(tree.child_id, "elicit_reused")
     await _publish(tree, _claude_params("echo second"), elicitation_id="elicit_reused")
+    await poll_until_async(lambda: tree.offer.await_count == 2, timeout_s=2)
     offer2_task = approvals._deadlines[key]
     offer2_entry = pending_elicitations.lookup("elicit_reused", conversation_id=tree.child_id)
     assert offer2_entry is not None
