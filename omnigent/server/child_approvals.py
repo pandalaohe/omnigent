@@ -60,6 +60,8 @@ OFFER_LIVENESS_POLL_S = 5.0
 OFFER_DELIVERED_GRACE_S = 60.0
 MAX_OFFER_NOTICES = 3
 RECEIPT_TIMEOUT_S = 60.0
+_DETACHED_WRITE_TIMEOUT_S = 10.0
+_MIRROR_TIMEOUT_S = 10.0
 _ACTION_DISPLAY_LIMIT = 16 * 1024
 USER_ONLY_TOOLS = frozenset(
     {
@@ -85,9 +87,10 @@ class _OfferNotice:
 
 
 _deadlines: WorkspaceScopedCache[tuple[str, str], asyncio.Task[None]] = WorkspaceScopedCache()
+_deadline_offer_ids: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
 _deliveries: WorkspaceScopedCache[str, asyncio.Task[Any]] = WorkspaceScopedCache()
 _active_offer_ids: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
-_active_offer_notices: WorkspaceScopedCache[tuple[str, str], tuple[str, list[str]]] = (
+_active_offer_notices: WorkspaceScopedCache[tuple[str, str], tuple[str, str, list[str]]] = (
     WorkspaceScopedCache()
 )
 _mirror_tasks: WorkspaceScopedCache[asyncio.Task[None], None] = WorkspaceScopedCache()
@@ -2146,31 +2149,41 @@ def _revoke_delivery_authority(
     session_id: str,
     elicitation_id: str,
     *,
+    offer_id: str | None = None,
     root_session_id: str | None = None,
     notice_ids: tuple[str, ...] = (),
 ) -> None:
-    """Synchronously retire every active notice and cancel in-flight send authority."""
-    tracked = _active_offer_notices.pop((session_id, elicitation_id), None)
+    """Retire delivery authority scoped strictly to ``offer_id`` when provided."""
+    key = (session_id, elicitation_id)
+    current_offer = _active_offer_ids.get(key)
     pairs: list[tuple[str, str]] = []
-    if tracked is not None:
-        tracked_root, tracked_ids = tracked
-        pairs.extend((tracked_root, nid) for nid in tracked_ids)
+    tracked = _active_offer_notices.get(key)
+    if tracked is not None and (offer_id is None or tracked[0] == offer_id):
+        _active_offer_notices.pop(key, None)
+        pairs.extend((tracked[1], nid) for nid in tracked[2])
     if root_session_id is not None:
         pairs.extend((root_session_id, nid) for nid in notice_ids)
     for rid, nid in pairs:
         with _notice_lock:
             _sdk_offer_texts.pop((rid, nid), None)
         pending_inputs.retire_runtime_notice(rid, nid)
-    offer_id = _active_offer_ids.pop((session_id, elicitation_id), None)
-    if offer_id is not None:
-        delivery = _deliveries.pop(offer_id, None)
+    if offer_id is None or current_offer == offer_id:
+        _active_offer_ids.pop(key, None)
+    delivery_key = offer_id if offer_id is not None else current_offer
+    if delivery_key is not None:
+        delivery = _deliveries.pop(delivery_key, None)
         if delivery is not None and not delivery.done():
             delivery.cancel()
 
 
-def cancel_deadline(session_id: str, elicitation_id: str) -> None:
-    _revoke_delivery_authority(session_id, elicitation_id)
-    task = _deadlines.pop((session_id, elicitation_id), None)
+def cancel_deadline(session_id: str, elicitation_id: str, *, offer_id: str | None = None) -> None:
+    key = (session_id, elicitation_id)
+    _revoke_delivery_authority(session_id, elicitation_id, offer_id=offer_id)
+    if offer_id is not None and _deadline_offer_ids.get(key) not in (None, offer_id):
+        # A newer replacement offer owns this card's deadline; do not cancel it.
+        return
+    _deadline_offer_ids.pop(key, None)
+    task = _deadlines.pop(key, None)
     if task is None:
         return
     try:
@@ -2198,29 +2211,30 @@ async def _mirror_to_ancestors(
 ) -> None:
     from omnigent.server.routes._sessions.helpers import _publish_elicitation_request_to_ancestors
 
-    await asyncio.to_thread(_publish_elicitation_request_to_ancestors, store, session_id, event)
+    await asyncio.wait_for(
+        asyncio.to_thread(_publish_elicitation_request_to_ancestors, store, session_id, event),
+        timeout=_MIRROR_TIMEOUT_S,
+    )
+
+
+async def _mirror_to_ancestors_best_effort(
+    store: ConversationStore, session_id: str, event: dict[str, Any]
+) -> None:
+    try:
+        await _mirror_to_ancestors(store, session_id, event)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Child approval ancestor mirror failed for %s", session_id, exc_info=True)
 
 
 def _schedule_mirror_to_ancestors(
     store: ConversationStore, session_id: str, event: dict[str, Any]
 ) -> asyncio.Task[None]:
-    async def _run() -> None:
-        try:
-            await _mirror_to_ancestors(store, session_id, event)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Child approval ancestor mirror failed for %s", session_id)
-
-    task = asyncio.create_task(_run())
+    task = asyncio.create_task(_mirror_to_ancestors_best_effort(store, session_id, event))
     _mirror_tasks[task] = None
     task.add_done_callback(lambda done: _mirror_tasks.pop(done, None))
     return task
-
-
-async def _republish(session_id: str, event: dict[str, Any], store: ConversationStore) -> None:
-    session_stream.publish(session_id, event)
-    await _mirror_to_ancestors(store, session_id, event)
 
 
 def _offered_entry(session_id: str, elicitation_id: str, offer_id: str) -> dict[str, Any] | None:
@@ -2242,13 +2256,16 @@ async def _write_triage_payload(
     elicitation_id: str,
     payload: dict[str, Any],
 ) -> None:
-    """Persist detached card triage payload with bounded retries on transient store errors."""
+    """Persist detached card triage payload with per-attempt timeout and bounded retries."""
     for attempt in range(_TRIAGE_WRITE_ATTEMPTS):
         try:
-            await asyncio.to_thread(
-                store.update_detached_card,
-                elicitation_id,
-                payload=payload,
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    store.update_detached_card,
+                    elicitation_id,
+                    payload=payload,
+                ),
+                timeout=_DETACHED_WRITE_TIMEOUT_S,
             )
             return
         except Exception:
@@ -2264,6 +2281,17 @@ async def _write_triage_payload(
             await asyncio.sleep(_TRIAGE_WRITE_RETRY_DELAY_S * (attempt + 1))
 
 
+async def _write_triage_payload_best_effort(
+    store: ConversationStore, elicitation_id: str, payload: dict[str, Any]
+) -> bool:
+    try:
+        await _write_triage_payload(store, elicitation_id, payload)
+        return True
+    except Exception:
+        logger.exception("Child approval card persistence failed for %s", elicitation_id)
+        return False
+
+
 async def _persist_triage_state(
     store: ConversationStore,
     session_id: str,
@@ -2271,7 +2299,9 @@ async def _persist_triage_state(
     triage: Mapping[str, Any],
 ) -> bool:
     try:
-        records = await asyncio.to_thread(store.list_detached_cards)
+        records = await asyncio.wait_for(
+            asyncio.to_thread(store.list_detached_cards), timeout=_DETACHED_WRITE_TIMEOUT_S
+        )
         card = next(
             (
                 c
@@ -2292,31 +2322,33 @@ async def _persist_triage_state(
         return False
 
 
-def _mark_unanswered_and_revoke_locked(
-    session_id: str, elicitation_id: str, offer_id: str, *, force_revoke: bool = False
+def _end_offer_and_publish_locked(
+    session_id: str,
+    elicitation_id: str,
+    offer_id: str,
+    *,
+    state: str,
+    note: str | None = None,
+    recommend: str | None = None,
+    force_revoke: bool = False,
 ) -> dict[str, Any] | None:
-    """Under card_lock, revoke delivery authority and republish card as user-owned."""
+    """Under card_lock, revoke delivery, republish user ownership, then disarm backstop."""
     event = _offered_entry(session_id, elicitation_id, offer_id)
-    if event is not None:
-        event["params"]["triage"]["state"] = "unanswered"
-        cancel_deadline(session_id, elicitation_id)
-        session_stream.publish(session_id, event)
-    elif force_revoke:
-        cancel_deadline(session_id, elicitation_id)
+    if event is None:
+        if force_revoke:
+            _revoke_delivery_authority(session_id, elicitation_id, offer_id=offer_id)
+            cancel_deadline(session_id, elicitation_id, offer_id=offer_id)
+        return None
+    triage = event["params"]["triage"]
+    triage["state"] = state
+    if note is not None:
+        triage["note"] = note
+    if recommend is not None:
+        triage["recommend"] = recommend
+    _revoke_delivery_authority(session_id, elicitation_id, offer_id=offer_id)
+    session_stream.publish(session_id, event)
+    cancel_deadline(session_id, elicitation_id, offer_id=offer_id)
     return event
-
-
-async def _publish_fallback_locked(
-    store: ConversationStore, session_id: str, elicitation_id: str, offer_id: str
-) -> None:
-    fallback = _mark_unanswered_and_revoke_locked(
-        session_id, elicitation_id, offer_id, force_revoke=True
-    )
-    if fallback is not None:
-        _schedule_mirror_to_ancestors(store, session_id, fallback)
-        await _persist_triage_state(
-            store, session_id, elicitation_id, fallback["params"]["triage"]
-        )
 
 
 async def _return_to_user(
@@ -2326,10 +2358,8 @@ async def _return_to_user(
     async with card_lock(session_id, elicitation_id):
         current = _offered_entry(session_id, elicitation_id, offer_id)
         if current is not None and current["params"]["triage"]["state"] == "offered":
-            # Revoke delivery and restore local visibility before releasing card_lock;
-            # storage and ancestor mirroring run outside the lock so stalls cannot hide the card.
-            restored_event = _mark_unanswered_and_revoke_locked(
-                session_id, elicitation_id, offer_id
+            restored_event = _end_offer_and_publish_locked(
+                session_id, elicitation_id, offer_id, state="unanswered"
             )
     if restored_event is not None:
         mirror_task = _schedule_mirror_to_ancestors(store, session_id, restored_event)
@@ -2402,13 +2432,16 @@ class OfferTicket:
         key = (self.session_id, self.elicitation_id)
         cancel_deadline(*key)
         _active_offer_ids[key] = self.offer_id
-        _active_offer_notices[key] = (self.root_session_id, [])
+        _active_offer_notices[key] = (self.offer_id, self.root_session_id, [])
         task = asyncio.create_task(self._run())
         _deadlines[key] = task
+        _deadline_offer_ids[key] = self.offer_id
 
         def finished(done: asyncio.Task[None]) -> None:
             if _deadlines.get(key) is done:
                 _deadlines.pop(key, None)
+                if _deadline_offer_ids.get(key) == self.offer_id:
+                    _deadline_offer_ids.pop(key, None)
             if not done.cancelled() and done.exception() is not None:
                 logger.error("Child approval offer loop failed", exc_info=done.exception())
 
@@ -2518,8 +2551,8 @@ class OfferTicket:
                             current_id = uuid4().hex
                             issued_ids.append(current_id)
                             tracked = _active_offer_notices.get(key)
-                            if tracked is not None:
-                                tracked[1].append(current_id)
+                            if tracked is not None and tracked[0] == self.offer_id:
+                                tracked[2].append(current_id)
                             sent_at = time.monotonic()
                             sending = asyncio.create_task(self._send_notice(count, current_id))
                             _deliveries[self.offer_id] = sending
@@ -2600,6 +2633,7 @@ class OfferTicket:
             _revoke_delivery_authority(
                 self.session_id,
                 self.elicitation_id,
+                offer_id=self.offer_id,
                 root_session_id=self.root_session_id,
                 notice_ids=tuple(issued_ids),
             )
@@ -2620,12 +2654,10 @@ async def prepare_offer(
         }:
             params["triage"] = old_triage
         else:
-            # A changed operation under a live id cannot inherit the parent's
-            # earlier offer. Revoke delivery first, mark it user-owned.
+            # A changed operation under a live id cannot inherit the parent's earlier offer.
+            # Mark user-owned under lock; publish happens before disarming and persisting.
             changed_triage = {**old_triage, "state": "unanswered"}
             params["triage"] = changed_triage
-            cancel_deadline(session_id, elicitation_id)
-            await _persist_triage_state(store, session_id, elicitation_id, changed_triage)
         return None
     if entry is not None:
         params.pop("triage", None)
@@ -2682,27 +2714,59 @@ async def prepare_offer(
 async def publish_request(
     session_id: str, event: dict[str, Any], store: ConversationStore
 ) -> None:
-    """Stamp, hide and arm deadline under lock, then mirror to ancestors outside it."""
+    """Stamp, hide and arm deadline under lock, then mirror and persist outside it."""
     elicitation_id = event["elicitation_id"]
     async with card_lock(session_id, elicitation_id):
         await publish_request_locked(session_id, event, store)
+    await persist_changed_triage_unlocked(store, session_id, event)
     await _mirror_to_ancestors(store, session_id, event)
+
+
+async def persist_changed_triage_unlocked(
+    store: ConversationStore, session_id: str, event: Mapping[str, Any]
+) -> None:
+    """Persist changed-card user fallback outside card_lock after publication."""
+    params = event.get("params")
+    triage = params.get("triage") if isinstance(params, Mapping) else None
+    if (
+        isinstance(triage, Mapping)
+        and triage.get("state") == "unanswered"
+        and "offer_id" in triage
+    ):
+        await _persist_triage_state(store, session_id, str(event["elicitation_id"]), triage)
 
 
 async def publish_request_locked(
     session_id: str, event: dict[str, Any], store: ConversationStore
 ) -> OfferTicket | None:
     """Also used when a parked wait registers its Future in the same critical section."""
+    elicitation_id = event["elicitation_id"]
+    prior = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    prior_triage = prior[1].get("params", {}).get("triage") if prior is not None else None
     params = event.get("params")
     ticket = (
-        await prepare_offer(session_id, event["elicitation_id"], params, store)
+        await prepare_offer(session_id, elicitation_id, params, store)
         if isinstance(params, dict)
         else None
     )
+    changed_offer_id = (
+        prior_triage.get("offer_id")
+        if isinstance(prior_triage, dict)
+        and prior_triage.get("state") == "offered"
+        and isinstance(params, dict)
+        and isinstance(params.get("triage"), dict)
+        and params["triage"].get("state") == "unanswered"
+        else None
+    )
+    if isinstance(changed_offer_id, str):
+        _revoke_delivery_authority(session_id, elicitation_id, offer_id=changed_offer_id)
     session_stream.publish(session_id, event)
     if ticket is not None:
         # Arm the deadline as soon as the card becomes hidden, before ancestor mirroring.
         ticket.deliver()
+    elif isinstance(changed_offer_id, str):
+        # Deadline stays armed until user ownership is republished above.
+        cancel_deadline(session_id, elicitation_id, offer_id=changed_offer_id)
     return ticket
 
 
@@ -2776,6 +2840,11 @@ async def answer(
     def refused(code: str) -> dict[str, str]:
         return {"status": "refused", "code": code}
 
+    post_lock_kind: str | None = None
+    post_lock_event: dict[str, Any] | None = None
+    post_lock_triage: dict[str, Any] | None = None
+    post_lock_undelivered_ctx: tuple[Conversation, Conversation, dict[str, Any]] | None = None
+
     async with card_lock(target_id, elicitation_id):
         entry = pending_elicitations.lookup(elicitation_id, conversation_id=target_id)
         if entry is None:
@@ -2831,124 +2900,143 @@ async def answer(
             or (parked is not None and parked.resolved_elsewhere.is_set())
         ):
             return {"status": "already_resolved"}
-        # This await can overlap a producer-side expiry, which does not take
-        # the server lock. Recheck the generation before writing a receipt.
-        records = await asyncio.to_thread(store.list_detached_cards)
-        card = next(
-            (
-                c
-                for c in records
-                if c.elicitation_id == elicitation_id and c.session_id == target_id
-            ),
-            None,
-        )
-        if _offered_entry(target_id, elicitation_id, triage["offer_id"]) is None:
+        offer_id = triage["offer_id"]
+        if _offered_entry(target_id, elicitation_id, offer_id) is None:
             return {"status": "already_resolved"}
         if not await _receipt(store, caller_now, target, elicitation_id, body, params):
-            await _publish_fallback_locked(store, target_id, elicitation_id, triage["offer_id"])
-            return refused("receipt_failed")
-        if _offered_entry(target_id, elicitation_id, triage["offer_id"]) is None:
-            return {"status": "already_resolved"}
-        if body.decision == "pass_to_user":
-            passed_triage = {
-                **triage,
-                "state": "passed",
-                "note": body.note,
-                "recommend": body.recommend,
-            }
-            try:
-                if card is not None:
-                    await _write_triage_payload(
-                        store,
-                        elicitation_id,
-                        {**card.payload, "triage": passed_triage},
-                    )
-            except Exception:
-                logger.exception("Child approval handoff persistence failed")
-                fallback = _mark_unanswered_and_revoke_locked(
-                    target_id, elicitation_id, triage["offer_id"], force_revoke=True
-                )
-                if fallback is not None:
-                    _schedule_mirror_to_ancestors(store, target_id, fallback)
-                await _receipt(
-                    store, caller_now, target, elicitation_id, body, params, undelivered=True
-                )
-                return refused("handoff_failed")
-            triage.update(state="passed", note=body.note, recommend=body.recommend)
-            cancel_deadline(target_id, elicitation_id)
-            if _offered_entry(target_id, elicitation_id, triage["offer_id"]) is None:
-                return {"status": "already_resolved"}
-            await _republish(target_id, event, store)
-            return {"status": "passed"}
-
-        actor: dict[str, str] = {
-            "session_id": caller_now.id,
-            "title": caller_now.title or caller_now.id,
-            "reason": body.reason,
-        }
-        data: dict[str, Any] = {
-            "elicitation_id": elicitation_id,
-            "action": "accept" if body.decision == "approve" else "decline",
-            "_meta": {"omnigent_answered_by": actor},
-        }
-        approval = _pi_approval(params)
-        if approval is not None:
-            data["content"] = {"0": approval["approve" if body.decision == "approve" else "deny"]}
-        if params.get("phase") == "acp_permission" and body.decision == "approve":
-            acp_choice = params.get("acp_allow_once")
-            if not isinstance(acp_choice, str) or not acp_choice:
-                schema = params.get("requestedSchema")
-                props = schema.get("properties") if isinstance(schema, dict) else None
-                ans = props.get("answer") if isinstance(props, dict) else None
-                choices = ans.get("enum") if isinstance(ans, dict) else None
-                if isinstance(choices, list) and choices and isinstance(choices[0], str):
-                    acp_choice = choices[0]
-            if isinstance(acp_choice, str) and acp_choice:
-                data["content"] = {"answer": acp_choice}
-        fingerprint = params.get("approval_request_fingerprint")
-        if params.get("phase") == "codex_command_approval" and isinstance(fingerprint, str):
-            # Bind the single-use verdict to the exact offer rechecked under the card lock.
-            data["content"] = {"request_fingerprint": fingerprint}
-        parked = _harness_parked_elicitations.get(elicitation_id)
-        server_owned = (
-            (_harness_elicitation_owners.get(elicitation_id) == target_id and future is not None)
-            or (parked is not None and parked.session_id == target_id)
-            or (card is not None and card.state == "pending")
-        )
-        if not server_owned:
-            try:
-                runner = await _get_runner_client(target_id, runner_router)
-                if runner is None:
-                    raise ConnectionError("no runner")
-                response = await runner.post(
-                    f"/v1/sessions/{target_id}/events",
-                    json={"type": "approval", "data": data},
-                    timeout=10.0,
-                )
-                response.raise_for_status()
-            except (httpx.HTTPError, ConnectionError):
-                # A producer expiry may already have removed the pending entry.
-                # Never resurrect it from the pre-forward snapshot.
-                await _publish_fallback_locked(
-                    store, target_id, elicitation_id, triage["offer_id"]
-                )
-                await _receipt(
-                    store, caller_now, target, elicitation_id, body, params, undelivered=True
-                )
-                return {"status": "delivery_failed"}
-        try:
-            outcome = await _resolve_elicitation_locked(
-                target_id,
-                data,
-                runner_router,
-                store,
-                file_store,
-                answered_by=dict(actor),
-                skip_runner_forward=not server_owned,
+            fallback_event = _end_offer_and_publish_locked(
+                target_id, elicitation_id, offer_id, state="unanswered", force_revoke=True
             )
-        except OmnigentError as exc:
-            if exc.code != ErrorCode.ELICITATION_TIMED_OUT:
-                raise
-            outcome = "already_resolved"
-        cancel_deadline(target_id, elicitation_id)
-        return {"status": "answered" if outcome == "won" else "already_resolved"}
+            post_lock_kind = "receipt_failed"
+            post_lock_event = fallback_event
+            if fallback_event is not None:
+                post_lock_triage = dict(fallback_event["params"]["triage"])
+        elif _offered_entry(target_id, elicitation_id, offer_id) is None:
+            return {"status": "already_resolved"}
+        elif body.decision == "pass_to_user":
+            passed_event = _end_offer_and_publish_locked(
+                target_id,
+                elicitation_id,
+                offer_id,
+                state="passed",
+                note=body.note,
+                recommend=body.recommend,
+            )
+            if passed_event is None:
+                return {"status": "already_resolved"}
+            post_lock_kind = "passed"
+            post_lock_event = passed_event
+            post_lock_triage = dict(passed_event["params"]["triage"])
+        else:
+            actor: dict[str, str] = {
+                "session_id": caller_now.id,
+                "title": caller_now.title or caller_now.id,
+                "reason": body.reason,
+            }
+            data: dict[str, Any] = {
+                "elicitation_id": elicitation_id,
+                "action": "accept" if body.decision == "approve" else "decline",
+                "_meta": {"omnigent_answered_by": actor},
+            }
+            approval = _pi_approval(params)
+            if approval is not None:
+                data["content"] = {
+                    "0": approval["approve" if body.decision == "approve" else "deny"]
+                }
+            if params.get("phase") == "acp_permission" and body.decision == "approve":
+                acp_choice = params.get("acp_allow_once")
+                if not isinstance(acp_choice, str) or not acp_choice:
+                    schema = params.get("requestedSchema")
+                    props = schema.get("properties") if isinstance(schema, dict) else None
+                    ans = props.get("answer") if isinstance(props, dict) else None
+                    choices = ans.get("enum") if isinstance(ans, dict) else None
+                    if isinstance(choices, list) and choices and isinstance(choices[0], str):
+                        acp_choice = choices[0]
+                if isinstance(acp_choice, str) and acp_choice:
+                    data["content"] = {"answer": acp_choice}
+            fingerprint = params.get("approval_request_fingerprint")
+            if params.get("phase") == "codex_command_approval" and isinstance(fingerprint, str):
+                # Bind the single-use verdict to the exact offer rechecked under the card lock.
+                data["content"] = {"request_fingerprint": fingerprint}
+            parked = _harness_parked_elicitations.get(elicitation_id)
+            server_owned = (
+                _harness_elicitation_owners.get(elicitation_id) == target_id and future is not None
+            ) or (parked is not None and parked.session_id == target_id)
+            if not server_owned:
+                try:
+                    records = await asyncio.wait_for(
+                        asyncio.to_thread(store.list_detached_cards),
+                        timeout=_DETACHED_WRITE_TIMEOUT_S,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Detached card lookup failed while resolving %s/%s",
+                        target_id,
+                        elicitation_id,
+                        exc_info=True,
+                    )
+                    records = ()
+                card = next(
+                    (
+                        c
+                        for c in records
+                        if c.elicitation_id == elicitation_id and c.session_id == target_id
+                    ),
+                    None,
+                )
+                server_owned = card is not None and card.state == "pending"
+            if not server_owned:
+                try:
+                    runner = await _get_runner_client(target_id, runner_router)
+                    if runner is None:
+                        raise ConnectionError("no runner")
+                    response = await runner.post(
+                        f"/v1/sessions/{target_id}/events",
+                        json={"type": "approval", "data": data},
+                        timeout=10.0,
+                    )
+                    response.raise_for_status()
+                except (httpx.HTTPError, ConnectionError):
+                    # A producer expiry may already have removed the pending entry.
+                    # Never resurrect it from the pre-forward snapshot.
+                    fallback_event = _end_offer_and_publish_locked(
+                        target_id, elicitation_id, offer_id, state="unanswered", force_revoke=True
+                    )
+                    post_lock_kind = "delivery_failed"
+                    post_lock_event = fallback_event
+                    if fallback_event is not None:
+                        post_lock_triage = dict(fallback_event["params"]["triage"])
+                    post_lock_undelivered_ctx = (caller_now, target, dict(params))
+            if post_lock_kind is None:
+                _revoke_delivery_authority(target_id, elicitation_id, offer_id=offer_id)
+                try:
+                    outcome = await _resolve_elicitation_locked(
+                        target_id,
+                        data,
+                        runner_router,
+                        store,
+                        file_store,
+                        answered_by=dict(actor),
+                        skip_runner_forward=not server_owned,
+                    )
+                except OmnigentError as exc:
+                    if exc.code != ErrorCode.ELICITATION_TIMED_OUT:
+                        raise
+                    outcome = "already_resolved"
+                cancel_deadline(target_id, elicitation_id, offer_id=offer_id)
+                return {"status": "answered" if outcome == "won" else "already_resolved"}
+
+    if post_lock_triage is not None:
+        await _persist_triage_state(store, target_id, elicitation_id, post_lock_triage)
+    if post_lock_event is not None:
+        await _mirror_to_ancestors_best_effort(store, target_id, post_lock_event)
+    if post_lock_kind == "receipt_failed":
+        return refused("receipt_failed")
+    if post_lock_kind == "passed":
+        return {"status": "passed"}
+    if post_lock_undelivered_ctx is not None:
+        caller_snap, target_snap, params_snap = post_lock_undelivered_ctx
+        await _receipt(
+            store, caller_snap, target_snap, elicitation_id, body, params_snap, undelivered=True
+        )
+    return {"status": "delivery_failed"}

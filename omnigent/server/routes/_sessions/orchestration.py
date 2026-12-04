@@ -1321,6 +1321,7 @@ async def _publish_and_wait_for_harness_elicitation(
         if conversation_store is not None:
             from omnigent.server.child_approvals import (
                 _mirror_to_ancestors,
+                persist_changed_triage_unlocked,
                 publish_request_locked,
             )
 
@@ -1328,6 +1329,7 @@ async def _publish_and_wait_for_harness_elicitation(
             mirror_event = event_payload
         else:
             _mirror_to_ancestors = None
+            persist_changed_triage_unlocked = None
             session_stream.publish(session_id, event_payload)
         publication_lock.release()
         publication_locked = False
@@ -1337,7 +1339,9 @@ async def _publish_and_wait_for_harness_elicitation(
             mirror_event is not None
             and conversation_store is not None
             and _mirror_to_ancestors is not None
+            and persist_changed_triage_unlocked is not None
         ):
+            await persist_changed_triage_unlocked(conversation_store, session_id, mirror_event)
             await _mirror_to_ancestors(conversation_store, session_id, mirror_event)
         disconnect_task: asyncio.Task[Any] | None = None
         if request is not None:

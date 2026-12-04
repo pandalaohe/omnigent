@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import threading
+import time
 from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
@@ -940,6 +941,7 @@ async def _offer_tasks():
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
     approvals._deadlines.clear()
+    approvals._deadline_offer_ids.clear()
     approvals._deliveries.clear()
     approvals._active_offer_ids.clear()
     approvals._active_offer_notices.clear()
@@ -1510,25 +1512,28 @@ async def test_pass_to_user_persists_before_changing_the_live_card(tree, monkeyp
     await _publish(tree, _claude_params())
     card = SimpleNamespace(elicitation_id="elicit_pi_dialog", session_id=tree.child_id, payload={})
     monkeypatch.setattr(tree.store, "list_detached_cards", lambda: [card])
-    state_during_write = []
+    state_during_write: list[tuple[str, int, bool]] = []
 
     def persist(_elicitation_id, **fields):
         assert fields["payload"]["triage"]["state"] == "passed"
-        state_during_write.append(_pending(tree)["triage"]["state"])
+        state_during_write.append(
+            (
+                _pending(tree)["triage"]["state"],
+                pending_elicitations.display_count(tree.child_id, 1),
+                approvals.card_lock(tree.child_id, "elicit_pi_dialog").locked(),
+            )
+        )
         if fails:
             raise RuntimeError("storage unavailable")
 
     monkeypatch.setattr(tree.store, "update_detached_card", persist)
     result = await _answer(tree, "pass_to_user", note="Please decide.", recommend="decline")
-    assert state_during_write and set(state_during_write) == {"offered"}
-    if fails:
-        assert result == {"status": "refused", "code": "handoff_failed"}
-        assert _pending(tree)["triage"]["state"] == "unanswered"
-        assert await _answer(tree) == {"status": "already_resolved"}
-    else:
-        assert result == {"status": "passed"}
-        assert _pending(tree)["triage"]["state"] == "passed"
+    assert result == {"status": "passed"}
+    # (I1) User owns the republished card before storage runs, outside card_lock.
+    assert state_during_write and set(state_during_write) == {("passed", 1, False)}
+    assert _pending(tree)["triage"]["state"] == "passed"
     assert pending_elicitations.display_count(tree.child_id, 1) == 1
+    assert await _answer(tree) == {"status": "refused", "code": "passed"}
 
 
 async def test_stalled_receipt_releases_lock_for_deadline_and_user(tree, monkeypatch):
@@ -3555,7 +3560,10 @@ async def test_terminal_transition_revokes_delivery_before_republishing(tree, mo
     assert await _answer(
         tree, "pass_to_user", note="请人工确认这条命令。", recommend="approve"
     ) == {"status": "passed"}
-    assert observed == [(False, False)]
+    # Delivery authority is revoked before publish; backstop deadline stays armed until publish
+    # has happened and is cancelled immediately after.
+    assert observed == [(False, True)]
+    assert (tree.child_id, "elicit_pi_dialog") not in approvals._deadlines
 
 
 async def test_antigravity_busy_requeue_drops_retired_notice_at_handoff(tree, monkeypatch):
@@ -3908,6 +3916,295 @@ async def test_failed_terminal_write_retries_and_survives_restart_without_reoffe
     )
     assert card.payload["triage"]["state"] == "passed"
 
+    # Exhausted-retry write still gives the user ownership, and server restart surfaces user card.
+    tree.offer.reset_mock()
+
+    def always_fail(elicitation_id, **kwargs):
+        if elicitation_id == "elicit_exhausted_write":
+            raise RuntimeError("persistent detached card write error")
+        return real_update(elicitation_id, **kwargs)
+
+    monkeypatch.setattr(tree.store, "update_detached_card", real_update)
+    await hooks._open_detached_card(
+        tree.child_id,
+        ElicitationRequestParams.model_validate(_claude_params("echo exhausted").model_dump()),
+        elicitation_id="elicit_exhausted_write",
+        kind="approval",
+        payload={"aid": "a00002", "action": "Bash: echo exhausted"},
+        grant_key=None,
+        mirror=True,
+        conversation_store=tree.store,
+        runner_router=None,
+    )
+    await poll_until_async(lambda: tree.offer.await_count == 1, timeout_s=2)
+    monkeypatch.setattr(tree.store, "update_detached_card", always_fail)
+    monkeypatch.setattr(approvals, "_TRIAGE_WRITE_RETRY_DELAY_S", 0.0)
+    assert await _answer(
+        tree,
+        "pass_to_user",
+        elicitation_id="elicit_exhausted_write",
+        note="写入失败仍转交用户。",
+        recommend="approve",
+    ) == {"status": "passed"}
+    assert (
+        pending_elicitations.lookup("elicit_exhausted_write", conversation_id=tree.child_id)[1][
+            "params"
+        ]["triage"]["state"]
+        == "passed"
+    )
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
+
+    # Simulate server restart with residual DB state -> restored straight to user, no re-offer.
+    tree.offer.reset_mock()
+    monkeypatch.setattr(tree.store, "update_detached_card", real_update)
+    pending_elicitations.reset_for_tests()
+    orchestration._harness_elicitation_registry.clear()
+    orchestration._harness_elicitation_owners.clear()
+    orchestration._harness_parked_elicitations.clear()
+    await hooks.restore_detached_cards(tree.store, None)
+
+    restored = pending_elicitations.lookup("elicit_exhausted_write", conversation_id=tree.child_id)
+    assert restored is not None
+    assert restored[1].get("params", {}).get("triage", {}).get("state") != "offered"
+    assert pending_elicitations.display_count(tree.child_id, 1) == 1
+    assert (tree.child_id, "elicit_exhausted_write") not in approvals._deadlines
+    tree.offer.assert_not_awaited()
+
+
+async def test_old_offer_finally_does_not_revoke_replacement_offer(tree, offer_clock, monkeypatch):
+    write_entered = threading.Event()
+    write_release = threading.Event()
+    real_update = tree.store.update_detached_card
+
+    def stall_unanswered(elicitation_id, **kwargs):
+        if (
+            elicitation_id == "elicit_reused"
+            and kwargs.get("payload", {}).get("triage", {}).get("state") == "unanswered"
+        ):
+            write_entered.set()
+            assert write_release.wait(5)
+        return real_update(elicitation_id, **kwargs)
+
+    monkeypatch.setattr(tree.store, "update_detached_card", stall_unanswered)
+    await hooks._open_detached_card(
+        tree.child_id,
+        ElicitationRequestParams.model_validate(_claude_params("echo first").model_dump()),
+        elicitation_id="elicit_reused",
+        kind="approval",
+        payload={"aid": "a00010", "action": "Bash: echo first"},
+        grant_key=None,
+        mirror=True,
+        conversation_store=tree.store,
+        runner_router=None,
+    )
+    await poll_until_async(lambda: tree.offer.await_count == 1, timeout_s=2)
+    key = (tree.child_id, "elicit_reused")
+    offer1_task = approvals._deadlines[key]
+    offer1_stable = next(iter(approvals._notices))
+
+    await offer_clock.advance(approvals.OFFER_TIMEOUT_S - 60.0, task=offer1_task, step=60.0)
+    await offer_clock.advance(60.0, step=60.0)
+    await poll_until_async(write_entered.is_set, timeout_s=3)
+    assert not approvals.card_lock(*key).locked()
+
+    # Replace the card with a second offer before offer1's finally runs.
+    pending_elicitations.resolve(tree.child_id, "elicit_reused")
+    await _publish(tree, _claude_params("echo second"), elicitation_id="elicit_reused")
+    offer2_task = approvals._deadlines[key]
+    offer2_entry = pending_elicitations.lookup("elicit_reused", conversation_id=tree.child_id)
+    assert offer2_entry is not None
+    offer2_id = offer2_entry[1]["params"]["triage"]["offer_id"]
+    offer2_stable = next(sid for sid in approvals._notices if sid != offer1_stable)
+    assert offer2_task is not offer1_task
+    assert pending_inputs.runtime_notice_is_queued(tree.root_id, offer2_stable)
+
+    # Release offer1 persistence -> offer1's finally must not touch offer2's delivery/deadline.
+    write_release.set()
+    await asyncio.wait_for(offer1_task, timeout=2.0)
+
+    assert approvals._active_offer_ids.get(key) == offer2_id
+    assert approvals._deadlines.get(key) is offer2_task
+    assert not offer2_task.done()
+    assert key in approvals._active_offer_notices
+    assert approvals._active_offer_notices[key][0] == offer2_id
+    assert pending_inputs.runtime_notice_is_queued(tree.root_id, offer2_stable)
+    assert await _answer(tree, elicitation_id="elicit_reused") == {"status": "answered"}
+
+
+async def test_changed_operation_preserves_deadline_until_publish_and_writes_outside_lock(
+    tree, monkeypatch
+):
+    write_entered = threading.Event()
+    write_release = threading.Event()
+    real_update = tree.store.update_detached_card
+    real_publish = session_stream.publish
+    key = (tree.child_id, "elicit_changed")
+    observed: list[tuple[str, bool, bool]] = []
+
+    def stall_changed_write(elicitation_id, **kwargs):
+        if elicitation_id == "elicit_changed":
+            write_entered.set()
+            assert write_release.wait(5)
+        return real_update(elicitation_id, **kwargs)
+
+    def spy_publish(session_id: str, event: dict[str, Any]) -> None:
+        if (
+            session_id == tree.child_id
+            and event.get("elicitation_id") == "elicit_changed"
+            and event.get("params", {}).get("triage", {}).get("state") == "unanswered"
+        ):
+            observed.append(("unanswered", key in approvals._deadlines, write_entered.is_set()))
+        real_publish(session_id, event)
+
+    monkeypatch.setattr(tree.store, "update_detached_card", stall_changed_write)
+    await hooks._open_detached_card(
+        tree.child_id,
+        ElicitationRequestParams.model_validate(_claude_params("echo one").model_dump()),
+        elicitation_id="elicit_changed",
+        kind="approval",
+        payload={"aid": "a00020", "action": "Bash: echo one"},
+        grant_key=None,
+        mirror=True,
+        conversation_store=tree.store,
+        runner_router=None,
+    )
+    await poll_until_async(lambda: tree.offer.await_count == 1, timeout_s=2)
+
+    monkeypatch.setattr(session_stream, "publish", spy_publish)
+    changed = asyncio.create_task(
+        approvals.publish_request(
+            tree.child_id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "elicit_changed",
+                "params": _claude_params("echo two").model_dump(),
+            },
+            tree.store,
+        )
+    )
+    try:
+        await poll_until_async(write_entered.is_set, timeout_s=3)
+        assert not approvals.card_lock(*key).locked()
+        entry = pending_elicitations.lookup("elicit_changed", conversation_id=tree.child_id)
+        assert entry is not None and entry[1]["params"]["triage"]["state"] == "unanswered"
+        assert pending_elicitations.display_count(tree.child_id, 1) == 1
+        assert observed == [("unanswered", True, False)]
+        assert key not in approvals._deadlines
+    finally:
+        write_release.set()
+        await asyncio.wait_for(changed, timeout=3.0)
+
+
+async def test_pass_to_user_publishes_under_lock_before_deadline_and_writes_outside_lock(
+    tree, monkeypatch
+):
+    write_entered = threading.Event()
+    write_release = threading.Event()
+    real_update = tree.store.update_detached_card
+    real_publish = session_stream.publish
+    key = (tree.child_id, "elicit_pass_stall")
+    observed: list[tuple[bool, bool, bool]] = []
+
+    def stall_pass_write(elicitation_id, **kwargs):
+        if elicitation_id == "elicit_pass_stall":
+            write_entered.set()
+            assert write_release.wait(5)
+        return real_update(elicitation_id, **kwargs)
+
+    monkeypatch.setattr(tree.store, "update_detached_card", stall_pass_write)
+    await hooks._open_detached_card(
+        tree.child_id,
+        ElicitationRequestParams.model_validate(_claude_params("echo pass").model_dump()),
+        elicitation_id="elicit_pass_stall",
+        kind="approval",
+        payload={"aid": "a00021", "action": "Bash: echo pass"},
+        grant_key=None,
+        mirror=True,
+        conversation_store=tree.store,
+        runner_router=None,
+    )
+    await poll_until_async(lambda: tree.offer.await_count == 1, timeout_s=2)
+    stable_id = next(iter(approvals._notices))
+
+    def spy_publish(session_id: str, event: dict[str, Any]) -> None:
+        if (
+            session_id == tree.child_id
+            and event.get("elicitation_id") == "elicit_pass_stall"
+            and event.get("params", {}).get("triage", {}).get("state") == "passed"
+        ):
+            observed.append(
+                (
+                    pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id),
+                    key in approvals._deadlines,
+                    approvals.card_lock(*key).locked(),
+                )
+            )
+        real_publish(session_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", spy_publish)
+    pass_task = asyncio.create_task(
+        _answer(
+            tree,
+            "pass_to_user",
+            elicitation_id="elicit_pass_stall",
+            note="请确认。",
+            recommend="approve",
+        )
+    )
+    try:
+        await poll_until_async(write_entered.is_set, timeout_s=3)
+        assert not approvals.card_lock(*key).locked()
+        entry = pending_elicitations.lookup("elicit_pass_stall", conversation_id=tree.child_id)
+        assert entry is not None and entry[1]["params"]["triage"]["state"] == "passed"
+        assert pending_elicitations.display_count(tree.child_id, 1) == 1
+        assert observed == [(False, True, True)]
+        assert key not in approvals._deadlines
+    finally:
+        write_release.set()
+    assert await asyncio.wait_for(pass_task, timeout=3.0) == {"status": "passed"}
+
+
+async def test_stalled_detached_write_times_out_per_attempt(tree, monkeypatch):
+    write_release = threading.Event()
+    write_attempts = 0
+
+    def hang_write(elicitation_id, **kwargs):
+        nonlocal write_attempts
+        write_attempts += 1
+        write_release.wait(5)
+
+    monkeypatch.setattr(approvals, "_DETACHED_WRITE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(approvals, "_TRIAGE_WRITE_RETRY_DELAY_S", 0.0)
+    await hooks._open_detached_card(
+        tree.child_id,
+        ElicitationRequestParams.model_validate(_claude_params("echo hang").model_dump()),
+        elicitation_id="elicit_hang_write",
+        kind="approval",
+        payload={"aid": "a00022", "action": "Bash: echo hang"},
+        grant_key=None,
+        mirror=True,
+        conversation_store=tree.store,
+        runner_router=None,
+    )
+    await poll_until_async(lambda: tree.offer.await_count == 1, timeout_s=2)
+    monkeypatch.setattr(tree.store, "update_detached_card", hang_write)
+    try:
+        result = await asyncio.wait_for(
+            _answer(
+                tree,
+                "pass_to_user",
+                elicitation_id="elicit_hang_write",
+                note="超时仍转交用户。",
+                recommend="approve",
+            ),
+            timeout=1.5,
+        )
+        assert result == {"status": "passed"}
+        assert write_attempts == approvals._TRIAGE_WRITE_ATTEMPTS
+        assert pending_elicitations.display_count(tree.child_id, 1) == 1
+    finally:
+        write_release.set()
+
 
 async def test_sdk_claim_read_timeout_retries_with_same_claim_id_and_succeeds(tree, monkeypatch):
     import httpx
@@ -3932,6 +4229,12 @@ async def test_sdk_claim_read_timeout_retries_with_same_claim_id_and_succeeds(tr
         runner_app._APPROVAL_NOTICE_CLAIM_TIMEOUT_S,
     )
     assert 2 * req_timeout <= runner_app._APPROVAL_NOTICE_CLAIM_TIMEOUT_S
+    fake_clock = [100.0]
+    monkeypatch.setattr(
+        runner_app,
+        "time",
+        SimpleNamespace(**{**vars(time), "monotonic": lambda: fake_clock[0]}),
+    )
     monkeypatch.setattr(runner_app, "_APPROVAL_NOTICE_CLAIM_RETRY_SLEEP_S", 0.01)
     monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
 
@@ -3944,6 +4247,7 @@ async def test_sdk_claim_read_timeout_retries_with_same_claim_id_and_succeeds(tr
             claim_ids.append(kwargs["params"]["claim_id"])
             seen_timeouts.append(float(kwargs["timeout"]))
             if len(claim_ids) == 1:
+                fake_clock[0] += float(kwargs["timeout"])
                 raise httpx.ReadTimeout("slow claim response")
             return await tree.client.post(url, params=kwargs["params"])
         return await original_post(self, url, **kwargs)
