@@ -191,7 +191,10 @@ def is_by_path(filename: str | None, source_metadata: object) -> bool:
     """
     if isinstance(source_metadata, Mapping) and "delivery" in source_metadata:
         return source_metadata["delivery"] == "filesystem"
-    return requires_filesystem(filename)
+    # Rows without a delivery key predate MP4-by-path, so match legacy extensions only.
+    return bool(
+        filename and PurePath(filename).suffix.lower() in _LEGACY_FILESYSTEM_ATTACHMENT_EXTENSIONS
+    )
 
 
 def is_purged(source_metadata: object) -> bool:

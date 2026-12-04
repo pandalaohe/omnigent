@@ -1,7 +1,7 @@
-"""Join upstream Factory and ticket owner schema with the fork usage speed schema."""
+"""Join upstream Factory and ticket owner schema with the fork Batch 63 schema."""
 
 revision: str = "a82c20261204"
-down_revision: tuple[str, str] = ("a80c20261202", "2f989bb985f7")
+down_revision: tuple[str, str] = ("a81c20261204", "2f989bb985f7")
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 

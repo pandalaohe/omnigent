@@ -1088,6 +1088,18 @@
             ],
             "title": "Failed"
           },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
+          },
           "last_at": {
             "anyOf": [
               {
@@ -1144,6 +1156,89 @@
         "title": "AnalysisAmountsV2",
         "type": "object"
       },
+      "AnalysisDisplayMetrics": {
+        "properties": {
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "failed": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed"
+          },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
+          },
+          "requests": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests"
+          },
+          "token_share_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token Share Pct"
+          },
+          "tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens"
+          },
+          "tokens_complete": {
+            "title": "Tokens Complete",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tokens",
+          "requests",
+          "failed",
+          "complete",
+          "tokens_complete",
+          "failure_pct",
+          "token_share_pct"
+        ],
+        "title": "AnalysisDisplayMetrics",
+        "type": "object"
+      },
       "AnalysisHourV2": {
         "properties": {
           "coverage": {
@@ -1165,6 +1260,18 @@
               }
             ],
             "title": "Failed"
+          },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
           },
           "label": {
             "title": "Label",
@@ -1262,6 +1369,56 @@
           "top_model"
         ],
         "title": "AnalysisHourV2",
+        "type": "object"
+      },
+      "AnalysisModelShare": {
+        "properties": {
+          "cost": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/AnalysisDisplayMetrics"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "tokens": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens"
+          }
+        },
+        "required": [
+          "name",
+          "tokens",
+          "cost",
+          "metrics"
+        ],
+        "title": "AnalysisModelShare",
         "type": "object"
       },
       "AnalysisParentTotal": {
@@ -2462,7 +2619,24 @@
                 "type": "null"
               }
             ],
+            "description": "The model a Default pick actually launches on, when the server can resolve one.",
             "title": "Default Model"
+          },
+          "default_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "host",
+                  "sandbox"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where `default_model` came from: `\"host\"` for the host's own default, `\"sandbox\"` for the managed provider's, or `None` when nothing resolved. Older clients ignore it.",
+            "title": "Default Source"
           },
           "effort": {
             "anyOf": [
@@ -2729,6 +2903,83 @@
           "label"
         ],
         "title": "ChartMarker",
+        "type": "object"
+      },
+      "ChartPoint": {
+        "properties": {
+          "at": {
+            "format": "int64",
+            "title": "At",
+            "type": "integer"
+          },
+          "bucket": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bucket"
+          },
+          "bucket_incomplete": {
+            "title": "Bucket Incomplete",
+            "type": "boolean"
+          },
+          "now": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Now"
+          },
+          "now_incomplete": {
+            "title": "Now Incomplete",
+            "type": "boolean"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous"
+          },
+          "previous_incomplete": {
+            "title": "Previous Incomplete",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "at",
+          "now",
+          "previous",
+          "bucket"
+        ],
+        "title": "ChartPoint",
         "type": "object"
       },
       "ChartSeries": {
@@ -24564,6 +24815,786 @@
         "title": "UsageAccountView",
         "type": "object"
       },
+      "UsageActivityAccount": {
+        "properties": {
+          "account": {
+            "title": "Account",
+            "type": "string"
+          },
+          "chart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageChart"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "chart_fee": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chart Fee"
+          },
+          "error_mark": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Mark"
+          },
+          "fee_per_million": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee Per Million"
+          },
+          "hosts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UsageActivityHost"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hosts"
+          },
+          "mark": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mark"
+          },
+          "models": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UsageActivityModel"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Models"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageActivityAmount"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/UsageActivityBucket"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "span": {
+            "$ref": "#/components/schemas/AnalysisSpan"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AnalysisTotals"
+          }
+        },
+        "required": [
+          "span",
+          "mark",
+          "totals",
+          "series",
+          "account"
+        ],
+        "title": "UsageActivityAccount",
+        "type": "object"
+      },
+      "UsageActivityAmount": {
+        "properties": {
+          "fee_per_million": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee Per Million"
+          },
+          "mark": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mark"
+          },
+          "series": {
+            "items": {
+              "$ref": "#/components/schemas/UsageActivityBucket"
+            },
+            "title": "Series",
+            "type": "array"
+          },
+          "span": {
+            "$ref": "#/components/schemas/AnalysisSpan"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AnalysisTotals"
+          }
+        },
+        "required": [
+          "span",
+          "mark",
+          "totals",
+          "series"
+        ],
+        "title": "UsageActivityAmount",
+        "type": "object"
+      },
+      "UsageActivityBoard": {
+        "properties": {
+          "chart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageChart"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hosts": {
+            "items": {
+              "$ref": "#/components/schemas/UsageActivityHost"
+            },
+            "title": "Hosts",
+            "type": "array"
+          },
+          "mark": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mark"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/UsageActivityModel"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "span": {
+            "$ref": "#/components/schemas/AnalysisSpan"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AnalysisTotals"
+          }
+        },
+        "required": [
+          "span",
+          "mark",
+          "totals",
+          "models",
+          "hosts"
+        ],
+        "title": "UsageActivityBoard",
+        "type": "object"
+      },
+      "UsageActivityBucket": {
+        "properties": {
+          "at": {
+            "format": "int64",
+            "title": "At",
+            "type": "integer"
+          },
+          "cost_coverage_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Coverage Pct"
+          },
+          "cost_usd": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Usd"
+          },
+          "counted_cost_usd": {
+            "default": 0.0,
+            "format": "double",
+            "title": "Counted Cost Usd",
+            "type": "number"
+          },
+          "covered_cost_usd": {
+            "default": 0.0,
+            "format": "double",
+            "title": "Covered Cost Usd",
+            "type": "number"
+          },
+          "covered_tokens": {
+            "default": 0,
+            "format": "int64",
+            "title": "Covered Tokens",
+            "type": "integer"
+          },
+          "failed": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed"
+          },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
+          },
+          "last_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last At"
+          },
+          "metered": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnalysisTotals"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "partial_rows": {
+            "default": 0,
+            "format": "int64",
+            "title": "Partial Rows",
+            "type": "integer"
+          },
+          "per_million": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Per Million"
+          },
+          "reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "title": "Reasons",
+            "type": "object"
+          },
+          "requests": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests"
+          },
+          "tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens"
+          },
+          "tokens_complete": {
+            "default": false,
+            "title": "Tokens Complete",
+            "type": "boolean"
+          },
+          "unpriced": {
+            "default": 0,
+            "format": "int64",
+            "title": "Unpriced",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at"
+        ],
+        "title": "UsageActivityBucket",
+        "type": "object"
+      },
+      "UsageActivityHost": {
+        "properties": {
+          "cost_coverage_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Coverage Pct"
+          },
+          "cost_usd": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Usd"
+          },
+          "counted_cost_usd": {
+            "default": 0.0,
+            "format": "double",
+            "title": "Counted Cost Usd",
+            "type": "number"
+          },
+          "covered_cost_usd": {
+            "default": 0.0,
+            "format": "double",
+            "title": "Covered Cost Usd",
+            "type": "number"
+          },
+          "covered_tokens": {
+            "default": 0,
+            "format": "int64",
+            "title": "Covered Tokens",
+            "type": "integer"
+          },
+          "failed": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed"
+          },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "last_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last At"
+          },
+          "metered": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnalysisTotals"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "partial_rows": {
+            "default": 0,
+            "format": "int64",
+            "title": "Partial Rows",
+            "type": "integer"
+          },
+          "per_million": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Per Million"
+          },
+          "reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "title": "Reasons",
+            "type": "object"
+          },
+          "requests": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests"
+          },
+          "share_pct": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Share Pct"
+          },
+          "tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens"
+          },
+          "tokens_complete": {
+            "default": false,
+            "title": "Tokens Complete",
+            "type": "boolean"
+          },
+          "unpriced": {
+            "default": 0,
+            "format": "int64",
+            "title": "Unpriced",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "host_id"
+        ],
+        "title": "UsageActivityHost",
+        "type": "object"
+      },
+      "UsageActivityModel": {
+        "properties": {
+          "cost_coverage_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Coverage Pct"
+          },
+          "cost_share_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Share Pct"
+          },
+          "cost_usd": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Usd"
+          },
+          "counted_cost_usd": {
+            "default": 0.0,
+            "format": "double",
+            "title": "Counted Cost Usd",
+            "type": "number"
+          },
+          "covered_cost_usd": {
+            "default": 0.0,
+            "format": "double",
+            "title": "Covered Cost Usd",
+            "type": "number"
+          },
+          "covered_tokens": {
+            "default": 0,
+            "format": "int64",
+            "title": "Covered Tokens",
+            "type": "integer"
+          },
+          "failed": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed"
+          },
+          "failure_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Pct"
+          },
+          "last_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last At"
+          },
+          "metered": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnalysisTotals"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "partial_rows": {
+            "default": 0,
+            "format": "int64",
+            "title": "Partial Rows",
+            "type": "integer"
+          },
+          "per_million": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Per Million"
+          },
+          "reasons": {
+            "additionalProperties": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "title": "Reasons",
+            "type": "object"
+          },
+          "requests": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests"
+          },
+          "tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tokens"
+          },
+          "tokens_complete": {
+            "default": false,
+            "title": "Tokens Complete",
+            "type": "boolean"
+          },
+          "unpriced": {
+            "default": 0,
+            "format": "int64",
+            "title": "Unpriced",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "UsageActivityModel",
+        "type": "object"
+      },
+      "UsageActivityView": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/UsageActivityAccount"
+            },
+            "title": "Accounts",
+            "type": "array"
+          },
+          "board": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageActivityBoard"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generated_at": {
+            "format": "double",
+            "title": "Generated At",
+            "type": "number"
+          },
+          "range": {
+            "title": "Range",
+            "type": "string"
+          },
+          "tz": {
+            "title": "Tz",
+            "type": "string"
+          }
+        },
+        "required": [
+          "generated_at",
+          "range",
+          "tz",
+          "accounts"
+        ],
+        "title": "UsageActivityView",
+        "type": "object"
+      },
       "UsageAnalysisHoursView": {
         "properties": {
           "approx": {
@@ -24630,6 +25661,18 @@
             "title": "Approx",
             "type": "boolean"
           },
+          "cache_read_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Read Pct"
+          },
           "cache_savings": {
             "additionalProperties": true,
             "title": "Cache Savings",
@@ -24640,9 +25683,32 @@
             "title": "Classes",
             "type": "object"
           },
+          "comparison": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Comparison",
+            "type": "object"
+          },
           "complete": {
             "title": "Complete",
             "type": "boolean"
+          },
+          "cumulative": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Cumulative",
+            "type": "array"
           },
           "days": {
             "items": {
@@ -24705,6 +25771,13 @@
               }
             ],
             "title": "Incomplete Reason"
+          },
+          "model_shares": {
+            "items": {
+              "$ref": "#/components/schemas/AnalysisModelShare"
+            },
+            "title": "Model Shares",
+            "type": "array"
           },
           "previous": {
             "anyOf": [
@@ -24827,12 +25900,32 @@
             "title": "Partial",
             "type": "boolean"
           },
+          "pool_activity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageActivityAccount"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pool_catalog": {
             "items": {
               "$ref": "#/components/schemas/PoolCatalogEntry"
             },
             "title": "Pool Catalog",
             "type": "array"
+          },
+          "pool_chart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageChart"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "pools": {
             "items": {
@@ -24930,6 +26023,78 @@
           "span"
         ],
         "title": "UsageAnalysisView",
+        "type": "object"
+      },
+      "UsageAttention": {
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "reasons": {
+            "items": {
+              "enum": [
+                "over_90",
+                "over_70",
+                "fast_pace",
+                "stale_report",
+                "rejected"
+              ],
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "reset_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reset At"
+          },
+          "severity": {
+            "enum": [
+              "critical",
+              "warning"
+            ],
+            "title": "Severity",
+            "type": "string"
+          },
+          "used_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Used Pct"
+          },
+          "window_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Window Id"
+          }
+        },
+        "required": [
+          "account_id",
+          "severity",
+          "reasons"
+        ],
+        "title": "UsageAttention",
         "type": "object"
       },
       "UsageBalance": {
@@ -25047,6 +26212,68 @@
         "title": "UsageBalance",
         "type": "object"
       },
+      "UsageChart": {
+        "properties": {
+          "bucket_unit": {
+            "enum": [
+              "hour",
+              "day"
+            ],
+            "title": "Bucket Unit",
+            "type": "string"
+          },
+          "mark": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mark"
+          },
+          "money": {
+            "items": {
+              "$ref": "#/components/schemas/ChartPoint"
+            },
+            "title": "Money",
+            "type": "array"
+          },
+          "previous_mark": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Mark"
+          },
+          "tokens": {
+            "items": {
+              "$ref": "#/components/schemas/ChartPoint"
+            },
+            "title": "Tokens",
+            "type": "array"
+          },
+          "tz": {
+            "title": "Tz",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bucket_unit",
+          "tz",
+          "mark",
+          "previous_mark",
+          "money",
+          "tokens"
+        ],
+        "title": "UsageChart",
+        "type": "object"
+      },
       "UsageDetails": {
         "description": "Breakdown of output token usage.",
         "properties": {
@@ -25063,6 +26290,22 @@
       },
       "UsageHostView": {
         "properties": {
+          "freshness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "fresh",
+                  "old",
+                  "none"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Freshness"
+          },
           "host_id": {
             "title": "Host Id",
             "type": "string"
@@ -25070,6 +26313,18 @@
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
           },
           "read_at": {
             "anyOf": [
@@ -25114,6 +26369,20 @@
             },
             "title": "Agents",
             "type": "object"
+          },
+          "attention": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UsageAttention"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attention"
           },
           "generated_at": {
             "format": "double",
@@ -25184,6 +26453,76 @@
         "title": "UsagePeriodView",
         "type": "object"
       },
+      "UsagePoolSpendAmount": {
+        "properties": {
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          },
+          "formatted": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Formatted",
+            "type": "object"
+          },
+          "state": {
+            "enum": [
+              "exact",
+              "range",
+              "partial",
+              "unknown"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "currency",
+          "formatted"
+        ],
+        "title": "UsagePoolSpendAmount",
+        "type": "object"
+      },
+      "UsagePoolSpendView": {
+        "properties": {
+          "d30": {
+            "$ref": "#/components/schemas/UsagePoolSpendAmount"
+          },
+          "d7": {
+            "$ref": "#/components/schemas/UsagePoolSpendAmount"
+          },
+          "h24": {
+            "$ref": "#/components/schemas/UsagePoolSpendAmount"
+          },
+          "today": {
+            "$ref": "#/components/schemas/UsagePoolSpendAmount"
+          }
+        },
+        "required": [
+          "d30",
+          "today",
+          "h24",
+          "d7"
+        ],
+        "title": "UsagePoolSpendView",
+        "type": "object"
+      },
       "UsageReport": {
         "description": "Aggregated LLM usage for the calling user, powering `omni usage`.\n\nThe cost summary is sourced from the per-user daily-cost rollup\n(`user_daily_cost`), which attributes spend to the UTC calendar day it\noccurred on. Windows are therefore calendar-day buckets summed back from\ntoday \u2014 `cost_today` / `cost_last_7d` / `cost_last_30d` \u2014 not\nrolling wall-clock hours, so a weeks-old session touched today is not\ncounted wholly in \"today\".\n\nThe `sessions` list is a separate detail view built from each session's\ncumulative `session_usage` (newest activity first), so the summary and\nthe per-session list come from different sources and are not guaranteed\nto tie out to the cent (the summary counts every priced turn ever\nrecorded for the user; the list only covers the user's currently-listed\ntop-level sessions).",
         "properties": {
@@ -25238,6 +26577,62 @@
           }
         },
         "title": "UsageReport",
+        "type": "object"
+      },
+      "UsageRequestIngestResult": {
+        "properties": {
+          "accepted": {
+            "default": 0,
+            "format": "int64",
+            "title": "Accepted",
+            "type": "integer"
+          },
+          "hours": {
+            "default": 0,
+            "format": "int64",
+            "title": "Hours",
+            "type": "integer"
+          },
+          "rejected": {
+            "items": {
+              "$ref": "#/components/schemas/UsageRequestRejectedItem"
+            },
+            "title": "Rejected",
+            "type": "array"
+          },
+          "unchanged": {
+            "default": 0,
+            "format": "int64",
+            "title": "Unchanged",
+            "type": "integer"
+          },
+          "updated": {
+            "default": 0,
+            "format": "int64",
+            "title": "Updated",
+            "type": "integer"
+          }
+        },
+        "title": "UsageRequestIngestResult",
+        "type": "object"
+      },
+      "UsageRequestRejectedItem": {
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "index": {
+            "format": "int64",
+            "title": "Index",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "index",
+          "code"
+        ],
+        "title": "UsageRequestRejectedItem",
         "type": "object"
       },
       "UsageRequestRow": {
@@ -25296,6 +26691,10 @@
               {
                 "format": "int64",
                 "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
               },
               {
                 "type": "null"
@@ -25404,6 +26803,20 @@
           "tokens": {
             "$ref": "#/components/schemas/UsageRequestTokens"
           },
+          "total_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Total across separately attributed input, cache and output tokens.",
+            "readOnly": true,
+            "title": "Total Tokens"
+          },
           "tps": {
             "anyOf": [
               {
@@ -25423,6 +26836,10 @@
                 "type": "integer"
               },
               {
+                "format": "double",
+                "type": "number"
+              },
+              {
                 "type": "null"
               }
             ],
@@ -25431,7 +26848,8 @@
         },
         "required": [
           "id",
-          "at"
+          "at",
+          "total_tokens"
         ],
         "title": "UsageRequestRow",
         "type": "object"
@@ -25612,6 +27030,18 @@
               }
             ],
             "title": "Ahead Pts"
+          },
+          "elapsed_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Elapsed Pct"
           },
           "group": {
             "anyOf": [
@@ -27946,6 +29376,23 @@
                 }
               ],
               "title": "Harness"
+            }
+          },
+          {
+            "description": "The managed provider a hostless create would launch on. When given, a Default pick is resolved against that provider's catalog \u2014 the model create would really launch.",
+            "in": "query",
+            "name": "sandbox_provider",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sandbox Provider"
             }
           }
         ],
@@ -32215,6 +33662,27 @@
                   "terminal_keyboard": {
                     "type": "object"
                   },
+                  "usage_board_bands": {
+                    "properties": {
+                      "expected": {
+                        "items": {
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "next": {
+                        "items": {
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "expected",
+                      "next"
+                    ],
+                    "type": "object"
+                  },
                   "value": {}
                 },
                 "required": [
@@ -32242,6 +33710,9 @@
           },
           "401": {
             "description": "Authentication required or account deleted"
+          },
+          "409": {
+            "description": "The usage pool groups changed before the edit was saved"
           },
           "413": {
             "description": "Request body exceeds the preferences limit"
@@ -35118,6 +36589,44 @@
                             ],
                             "title": "Product"
                           },
+                          "quota_lockout_retirement": {
+                            "anyOf": [
+                              {
+                                "description": "The publication order of an explicit recovery for one account window.",
+                                "properties": {
+                                  "account_id": {
+                                    "maxLength": 32,
+                                    "minLength": 1,
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                    "title": "Account Id",
+                                    "type": "string"
+                                  },
+                                  "published_at": {
+                                    "exclusiveMinimum": 0,
+                                    "title": "Published At",
+                                    "type": "number"
+                                  },
+                                  "window_id": {
+                                    "maxLength": 32,
+                                    "minLength": 1,
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                    "title": "Window Id",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "account_id",
+                                  "window_id",
+                                  "published_at"
+                                ],
+                                "title": "QuotaLockoutRetirement",
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "quota_source_rejection": {
                             "anyOf": [
                               {
@@ -36877,6 +38386,44 @@
                         ],
                         "title": "Product"
                       },
+                      "quota_lockout_retirement": {
+                        "anyOf": [
+                          {
+                            "description": "The publication order of an explicit recovery for one account window.",
+                            "properties": {
+                              "account_id": {
+                                "maxLength": 32,
+                                "minLength": 1,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                "title": "Account Id",
+                                "type": "string"
+                              },
+                              "published_at": {
+                                "exclusiveMinimum": 0,
+                                "title": "Published At",
+                                "type": "number"
+                              },
+                              "window_id": {
+                                "maxLength": 32,
+                                "minLength": 1,
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                                "title": "Window Id",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "account_id",
+                              "window_id",
+                              "published_at"
+                            ],
+                            "title": "QuotaLockoutRetirement",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "quota_source_rejection": {
                         "anyOf": [
                           {
@@ -37395,13 +38942,46 @@
               ],
               "title": "Include"
             }
+          },
+          {
+            "in": "query",
+            "name": "chart",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Chart",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "board_account",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+                    "type": "string"
+                  },
+                  "maxItems": 256,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Board Account"
+            }
           }
         ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/UsageActivityView"
+                }
               }
             },
             "description": "Successful Response"
@@ -37418,6 +38998,62 @@
           }
         },
         "summary": "Read Activity"
+      }
+    },
+    "/v1/me/usage/activity/spend": {
+      "get": {
+        "operationId": "read_activity_spend_v1_me_usage_activity_spend_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "board_account",
+            "required": true,
+            "schema": {
+              "items": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 256,
+              "minItems": 1,
+              "title": "Board Account",
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tz",
+            "required": false,
+            "schema": {
+              "default": "UTC",
+              "title": "Tz",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsagePoolSpendView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Activity Spend"
       }
     },
     "/v1/me/usage/analysis": {
@@ -37601,6 +39237,28 @@
           },
           {
             "in": "query",
+            "name": "share_model",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Share Model"
+            }
+          },
+          {
+            "in": "query",
             "name": "exclude",
             "required": false,
             "schema": {
@@ -37627,6 +39285,42 @@
               "default": false,
               "title": "Include Previous",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "chart_pool",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Chart Pool"
+            }
+          },
+          {
+            "in": "query",
+            "name": "detail_pool",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Detail Pool"
             }
           },
           {
@@ -37810,6 +39504,7 @@
             "schema": {
               "enum": [
                 "today",
+                "h24",
                 "d7",
                 "d30",
                 "d90",
@@ -38270,7 +39965,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Read Activity"
+        "summary": "Read Issues"
       }
     },
     "/v1/me/usage/lines": {
@@ -39060,7 +40755,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 512,
+                  "maxLength": 1280,
                   "type": "string"
                 },
                 {
@@ -39106,6 +40801,32 @@
           }
         },
         "summary": "Read Usage Requests"
+      },
+      "post": {
+        "operationId": "ingest_requests_v1_me_usage_requests_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageRequestIngestResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Ingest Requests"
       }
     },
     "/v1/me/usage/sources": {
