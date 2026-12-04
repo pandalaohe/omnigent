@@ -7312,7 +7312,9 @@ async def _settle_lost_runner_input(
             )
             if claimed and not expired and claim_outcome is None and not sdk_notice_lost:
                 return False
-            uncertain = (claimed and not expired) if claim_outcome is None else claim_outcome
+            uncertain = (
+                (claimed and not sdk_notice_lost) if claim_outcome is None else claim_outcome
+            )
             if not isinstance(attempt_id, str):
                 return False
             error_code = "native_input_delivery_uncertain" if uncertain else code

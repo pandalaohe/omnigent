@@ -2443,6 +2443,11 @@ class OfferTicket:
                     break
 
             if fallback_needed:
+                if sending is not None and not sending.done():
+                    sending.cancel()
+                    await asyncio.gather(sending, return_exceptions=True)
+                sending = None
+                _deliveries.pop(self.offer_id, None)
                 await _return_to_user(
                     self.session_id, self.elicitation_id, self.offer_id, self.store
                 )
