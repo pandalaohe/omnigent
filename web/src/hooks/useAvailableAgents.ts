@@ -325,7 +325,9 @@ function useOptionalSessionAgents(enabled = true) {
     return {
       data: enabled ? ([] as AvailableAgent[]) : undefined,
       isError: false,
+      isFetching: false,
       isPending: false,
+      refetch: undefined,
     };
   }
   return { ...mine, data };
