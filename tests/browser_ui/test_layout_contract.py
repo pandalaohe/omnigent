@@ -130,6 +130,20 @@ def test_usage_pool_spend_layout(
     if width == 390:
         assert first["y"] == second["y"] < third["y"] == fourth["y"] < attention["y"]
         assert first["x"] == third["x"] < second["x"] == fourth["x"]
+        board = page.locator(".usage-scroll")
+        assert board.evaluate("(board) => board.scrollWidth <= board.clientWidth")
+        bounds = board.evaluate("""board => {
+            const rect = board.getBoundingClientRect();
+            const x = rect.x + board.clientLeft, y = rect.y + board.clientTop;
+            return { x, y, right: x + board.clientWidth, bottom: y + board.clientHeight };
+        }""")
+        cards = spend.locator(".usage-pool-spend-card")
+        expect(cards).to_have_count(4)
+        for card in cards.all():
+            rect = card.bounding_box()
+            assert rect is not None
+            assert bounds["x"] <= rect["x"] and rect["x"] + rect["width"] <= bounds["right"]
+            assert bounds["y"] <= rect["y"] and rect["y"] + rect["height"] <= bounds["bottom"]
     else:
         assert first["y"] == second["y"] == third["y"] == fourth["y"]
         assert first["x"] < second["x"] < third["x"] < fourth["x"] < attention["x"]

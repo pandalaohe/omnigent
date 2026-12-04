@@ -361,6 +361,24 @@ def test_half_hour_and_combined_untagged_filter(service):
 
 
 @pytest.mark.asyncio
+async def test_v2_hourly_route_accepts_rolling_24_hours(service, monkeypatch):
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v1/me/usage/analysis/hours",
+            params={"group": "account", "range": "h24", "day": "2026-11-05", "tz": "Asia/Taipei"},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["filter"]["range"] == "h24"
+
+
+@pytest.mark.asyncio
 async def test_v2_route_rejections_and_filter_echo(service):
     app = FastAPI()
     app.include_router(

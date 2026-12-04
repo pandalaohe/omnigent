@@ -58,10 +58,14 @@ export function UsagePoolSpend({ accountIds }: { accountIds: string[] }) {
                 )}
               </strong>
             </Link>
-            {range === "d30" ? (
+            {range === "d30" || range === "d7" ? (
               <UsageTipButton
-                label={t("poolSpendDefinition")}
-                model={{ title: t("poolSpendDefinition"), rows: [] }}
+                label={t(range === "d30" ? "poolSpendDefinition" : "poolSpendCalendar")}
+                model={
+                  range === "d30"
+                    ? { title: t("poolSpendDefinition"), note: t("poolSpendCalendar"), rows: [] }
+                    : { title: t("poolSpendCalendar"), rows: [] }
+                }
                 className="usage-pool-spend-tip"
               >
                 <CircleHelpIcon aria-hidden="true" className="size-3.5" />

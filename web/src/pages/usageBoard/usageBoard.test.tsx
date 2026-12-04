@@ -254,7 +254,10 @@ describe("board", () => {
             {
               currency: "USD",
               state: index === 2 ? "partial" : "exact",
-              formatted: { low: `${index + 10}.00`, high: index === 2 ? null : `${index + 10}.00` },
+              formatted: {
+                low: index === 2 ? "2.00" : `${index + 10}.00`,
+                high: index === 2 ? null : `${index + 10}.00`,
+              },
             },
           ]),
         ),
@@ -263,7 +266,11 @@ describe("board", () => {
     try {
       renderRoute("/usage/board?theme=dark&focus=codex");
       const spend = await screen.findByTestId("usage-pool-spend");
-      await within(spend).findByText("≥$12.00");
+      await within(spend).findByText("≥$2.00");
+      const calendar =
+        "The 7-day and 30-day calendar windows start at local midnight on the first included day.";
+      fireEvent.click(within(spend).getByRole("button", { name: calendar }));
+      expect(screen.getByTestId("usage-tip-card")).toHaveTextContent(calendar);
       const links = within(spend).getAllByRole("link");
       expect(links.map((link) => link.getAttribute("href"))).toEqual([
         "/usage/board/analysis?theme=dark",

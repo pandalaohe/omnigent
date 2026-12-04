@@ -137,7 +137,7 @@ async def _usage_report_body(request: Request) -> tuple[Any, dict[str, Any] | No
 
 
 AnalysisGroup = Literal["account", "pool", "model", "card", "host", "agent"]
-AnalysisRange = Literal["today", "d7", "d30", "d90", "custom"]
+AnalysisRange = Literal["today", "h24", "d7", "d30", "d90", "custom"]
 AnalysisAccounts = Annotated[list[str] | None, Query(alias="account", max_length=64)]
 AnalysisModels = Annotated[list[str] | None, Query(alias="model", max_length=64)]
 AnalysisHosts = Annotated[list[str] | None, Query(alias="host", max_length=64)]

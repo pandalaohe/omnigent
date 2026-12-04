@@ -64,6 +64,7 @@ def _value_usage_stream(
     valuation_cache: dict | None = None,
     payment_context=None,
     include_payment: bool = True,
+    allow_partial_api_value: bool = False,
 ) -> Generator[None, list[AnalysisRowView] | None, dict[str, Any]]:
     """Never split a shared purchase by model or infer pool activity from payment."""
     pools = {(parent, pool) for parent in view.account_spans} if pool is not None else pools
@@ -481,7 +482,7 @@ def _value_usage_stream(
     covered = units_complete and usage_units > 0 and priced_units * 2 >= usage_units
     api = (
         money(api_total, "USD", coverage)
-        if covered
+        if covered or (allow_partial_api_value and priced_units > 0)
         else unknown(
             pricing_reasons[0]
             if len(pricing_reasons) == 1
@@ -492,7 +493,7 @@ def _value_usage_stream(
         upper = money(api_high, "USD", coverage)
         api = api.model_copy(update={"state": "range", "high": upper.high})
     api = api.model_copy(update={"price_sources": price_sources})
-    if api.low is not None and (api_partial or priced_units < usage_units):
+    if api.low is not None and (not covered or api_partial or priced_units < usage_units):
         api = api.model_copy(
             update={"state": "partial", "high": None, "reason": "incomplete_usage_or_pricing"}
         )

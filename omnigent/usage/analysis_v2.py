@@ -10,11 +10,11 @@ from zoneinfo import ZoneInfo
 from omnigent.stores.usage_agent_parts import MEASURES, split_row
 from omnigent.stores.usage_hours_store import UsageReadLimit
 from omnigent.usage.analysis_filters import AnalysisFilter
-from omnigent.usage.analysis_fold import AnalysisFold, ScopeFold
+from omnigent.usage.analysis_fold import AnalysisFold
 from omnigent.usage.analysis_presentation import model_family
 from omnigent.usage.contract import AnalysisSpan, UsagePoolSpendAmount, UsagePoolSpendView
 from omnigent.usage.pricing import PricingBaseline
-from omnigent.usage.pricing_projection import add_card_models
+from omnigent.usage.pricing_projection import _PricingFold, add_card_models
 
 CARD_MODEL_LIMIT = 20000
 
@@ -299,7 +299,14 @@ def read_pool_spend(service, owner: str, accounts: set[str], tz: str, *, evidenc
         view = reader.metadata.model_copy(
             update={"span": view_span, "account_spans": dict.fromkeys(billable, view_span)}
         )
-        folds[key] = ScopeFold(view, baseline, {}, payment=False)
+        folds[key] = _PricingFold(
+            view,
+            baseline,
+            card_models={},
+            include_components=False,
+            include_payment=False,
+            allow_partial_api_value=True,
+        )
 
     budget = ScanBudget()
     for view, raw in reader.chunks(include_agents=False):
@@ -311,11 +318,13 @@ def read_pool_spend(service, owner: str, accounts: set[str], tz: str, *, evidenc
         ]
         for key, fold in folds.items():
             selected = [row for row in visible if row.hour >= spans[key].counted_from]
-            fold.add(selected, partial=any(row.coverage == "partial" for row in selected))
+            if any(row.coverage == "partial" or row.reason for row in selected):
+                fold.view.partial = True
+            fold.add(selected)
 
     amounts = {}
     for key, fold in folds.items():
-        value = fold.result(payment=False)["api_value"]
+        value = fold.result()["api_value"]
         if value.low is not None and spans[key].approx:
             # A partially overlapping opening hour has no reliable proration.
             value = value.model_copy(update={"state": "partial", "high": None})

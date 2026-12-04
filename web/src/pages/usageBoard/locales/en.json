@@ -126,6 +126,7 @@
   "currentHostAccounts": "Current host accounts",
   "poolSpend30": "Last 30 days · At API price",
   "poolSpendToday": "Today",
+  "poolSpendCalendar": "The 7-day and 30-day calendar windows start at local midnight on the first included day.",
   "poolSpendDefinition": "API-priced usage for visible accounts, excluding subscription and prepaid plans. Separate accounts are counted separately.",
   "hostReportFresh": "Fresh reading",
   "hostReportOld": "Stale reading",

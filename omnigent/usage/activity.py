@@ -35,6 +35,8 @@ def attributed_rows(
     meters: Mapping[tuple[str, str], set[str | None]],
     native_accounts: Sequence[str] = (),
     hostless: Set[str] = frozenset(),
+    *,
+    native_defaults: Mapping[str, str] | None = None,
 ) -> dict[str, list[HourRow]]:
     result: dict[str, list[HourRow]] = defaultdict(list)
     coverage = {
@@ -75,7 +77,7 @@ def attributed_rows(
         == 1
         and record.get("activity_writer") != "otlp"
     )
-    linked: dict[str, str] = {}
+    linked = dict(native_defaults or {})
     for account, record in sorted(accounts.items()):
         if record.get("product"):
             linked.setdefault(str(record["product"]), account)

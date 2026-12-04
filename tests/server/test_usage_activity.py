@@ -1368,6 +1368,26 @@ async def test_pool_spend_uses_visible_accounts_and_four_local_windows(
     monkeypatch.setattr("omnigent.usage.analysis_v2.time.time", lambda: NOW)
 
     service.pool_store = UsagePoolStore(db_uri)
+    service.preferences.replace_session_choice(
+        "local",
+        {"codexRoutePools": {"gateway-route": "codex", "other-route": "native:codex"}},
+        service.preferences.session_choice("local")["revision"],
+    )
+    service.hours_store.add_turn(
+        "local",
+        "native:codex",
+        HOUR,
+        "native-model",
+        "native-host",
+        "metered",
+        True,
+        10,
+        0,
+        0,
+        2,
+        12,
+        4,
+    )
 
     def entry(hour, price, *, coverage="complete", model="example-model"):
         return ActivityEntryV2(
@@ -1404,6 +1424,14 @@ async def test_pool_spend_uses_visible_accounts_and_four_local_windows(
     app = FastAPI()
     service.report_account(
         "local",
+        "codex",
+        UsageReportV2(
+            schema_version=2, observed_at=NOW, product="codex", activity=[entry(HOUR, 99)]
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        "local",
         "hidden-linked",
         UsageReportV2.model_validate(
             {
@@ -1428,15 +1456,15 @@ async def test_pool_spend_uses_visible_accounts_and_four_local_windows(
     ) as client:
         response = await client.get(
             "/v1/me/usage/activity/spend",
-            params={"tz": "Asia/Taipei", "board_account": ["visible", "native:codex"]},
+            params={"tz": "Asia/Taipei", "board_account": ["visible", "native:codex:2"]},
         )
         assert response.status_code == 200
         amounts = response.json()
         assert {key: amount["formatted"]["low"] for key, amount in amounts.items()} == {
-            "today": "2.00",
-            "h24": "5.00",
-            "d7": "23.00",
-            "d30": "36.00",
+            "today": "6.00",
+            "h24": "9.00",
+            "d7": "27.00",
+            "d30": "40.00",
         }
         assert all(amount["state"] == "partial" for amount in amounts.values())
         analysis = await client.get(
@@ -1447,6 +1475,48 @@ async def test_pool_spend_uses_visible_accounts_and_four_local_windows(
         payload = analysis.json()
         assert payload["filter"]["range"] == "h24"
         assert {item["key"] for item in payload["groups"]} >= {"visible", "hidden"}
+
+
+@pytest.mark.asyncio
+async def test_pool_spend_preserves_known_subtotal_when_tokens_are_missing(service, monkeypatch):
+    monkeypatch.setattr("omnigent.usage.analysis_v2.time.time", lambda: NOW)
+    service.report_account(
+        "local",
+        "plan",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            activity=[
+                ActivityEntryV2(
+                    hour=HOUR, model="priced", tokens=100, cost_basis="list", cost_usd=2
+                ),
+                ActivityEntryV2(hour=HOUR, model="incomplete", coverage="partial"),
+            ],
+        ),
+        now=NOW,
+    )
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v1/me/usage/activity/spend", params={"board_account": "plan"}
+        )
+        assert response.status_code == 200
+        assert response.json()["today"] == {
+            "state": "partial",
+            "currency": "USD",
+            "formatted": {"low": "2.00", "high": None},
+        }
+        analysis = await client.get(
+            "/v1/me/usage/analysis",
+            params={"group": "account", "range": "today", "account": "plan"},
+        )
+        assert analysis.status_code == 200
+        assert analysis.json()["totals"]["api_value"]["state"] == "unknown"
 
 
 def test_activity_returns_fee_and_metered_efficiency_for_the_owner(service):
