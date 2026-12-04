@@ -557,7 +557,7 @@ async def test_project_cannot_opt_in_to_unlisted_model_launches(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("unlisted_as_requested")
 @pytest.mark.parametrize("agent_model", [None, "gpt-5.6-astra"])
-# A router pin is never listed; a typo or a model the list lags looks the same.
+# The gate must preserve an unlisted pin and an unlisted bare model alike.
 @pytest.mark.parametrize("pick", [_RETIRED_PICK, "router-a/gpt-6.2-sol"])
 async def test_unlisted_pick_launches_as_requested_with_a_notice(
     pick: str,
@@ -600,6 +600,86 @@ async def test_unlisted_pick_launches_as_requested_with_a_notice(
     # The server posts the notice when the started thread's binding names the pick.
     assert harness.unlisted_bindings == [pick]
     assert harness.notices == []
+    harness.probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick", "listed", "mode", "launched", "unlisted"),
+    [
+        pytest.param(None, True, "as_requested", "cxrouter/example-model", False, id="automatic"),
+        pytest.param(
+            "official/example-model",
+            True,
+            "as_requested",
+            "official/example-model",
+            False,
+            id="listed-official",
+        ),
+        pytest.param(
+            "krill/example-model",
+            True,
+            "as_requested",
+            "krill/example-model",
+            False,
+            id="listed-krill",
+        ),
+        pytest.param(
+            "krill/example-model",
+            False,
+            "as_requested",
+            "krill/example-model",
+            True,
+            id="unlisted-krill-kept",
+        ),
+        pytest.param(
+            "krill/example-model",
+            False,
+            "fallback",
+            "cxrouter/example-model",
+            False,
+            id="unlisted-krill-replaced",
+        ),
+    ],
+)
+async def test_qualified_catalog_picks_respect_the_host_launch_policy(
+    pick: str | None,
+    listed: bool,
+    mode: str,
+    launched: str,
+    unlisted: bool,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = codex_launch_harness
+    _set_unlisted_mode(mode)
+    codex_home = Path(os.environ["CODEX_HOME"])
+    codex_home.mkdir(exist_ok=True)
+    (codex_home / "config.toml").write_text(
+        'model_provider = "openai"\n'
+        'openai_base_url = "https://router.example.test/codex"\n'
+        'model = "cxrouter/example-model"\n'
+    )
+    monkeypatch.setattr(codex_app, "resolve_native_codex_launch", _RESOLVE_NATIVE_CODEX_LAUNCH)
+    harness.snapshot["model_override"] = pick
+    rows = [{"id": "cxrouter/example-model", "isDefault": True}, {"id": "official/example-model"}]
+    if listed:
+        rows.append({"id": "krill/example-model"})
+    harness.seed_catalog(rows)
+
+    await harness.launch()
+
+    assert harness.builds[0]["model"] == launched
+    assert harness.unlisted_bindings == [pick if unlisted else None]
+    if mode == "fallback":
+        assert harness.snapshot["model_override"] is None
+        assert harness.resets == [{"expected_model_override": pick}]
+        assert pick is not None
+        assert harness.notices == [_unavailable_notice(pick, launched)]
+    else:
+        assert harness.snapshot["model_override"] == pick
+        assert harness.resets == []
+        assert harness.notices == []
     harness.probe.assert_not_awaited()
 
 

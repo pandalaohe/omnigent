@@ -52,6 +52,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import Host
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests.server.test_quota_stop_lines import stop_env as stop_env
 
 pytestmark = pytest.mark.asyncio
 
@@ -630,6 +631,39 @@ async def test_codex_session_uses_the_shorter_interval(harness: _Harness) -> Non
     assert len(pings) == 1
     assert pings[0]["body"]["family"] == "codex"
     assert pings[0]["body"]["harness"] == "codex-native"
+
+
+async def test_keep_warm_uses_external_stop_exemption(harness: _Harness, stop_env) -> None:
+    harness.sweeper._app = stop_env.app
+    stop_env.prefs.patch_namespace(
+        RESERVED_USER_LOCAL, "keep_warm", {"agents": {_CODEX_AGENT: {"child": True}}}
+    )
+    parent = _parent(harness, host_id=_HOST_ID, workspace="/opt/work/omnigent/fork/sample")
+    due = harness.now - _CODEX_INTERVAL_S
+    child = _child(
+        harness,
+        parent.id,
+        harness_override="codex-native",
+        agent_id=_CODEX_AGENT,
+        labels={KEEP_WARM_LABEL: _warm_label(t=due, interval=_CODEX_INTERVAL_S)},
+        running_since=due,
+    )
+
+    await _tick(harness)
+    assert harness.forward.calls == []
+
+    stop_env.value["externalAdmission"] = [
+        {"host": _HOST_ID, "agent": _CODEX_AGENT, "admittedByRouter": True}
+    ]
+    stop_env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        stop_env.value,
+        stop_env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    await _tick(harness)
+    (ping,) = harness.forward.pings()
+    assert ping["session_id"] == child.id
+    assert ping["body"]["harness"] == "codex-native"
 
 
 async def test_codex_sdk_session_is_pinged_with_its_own_harness(harness: _Harness) -> None:
