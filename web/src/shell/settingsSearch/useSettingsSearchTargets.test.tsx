@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useShortcutPageContext } from "@/components/KeyboardShortcutsDialog";
 import type * as CuratedOutHarnessesModule from "@/hooks/useCuratedOutHarnesses";
-import type { ServerInfo } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import {
@@ -75,10 +75,10 @@ describe("useSettingsSearchTargets and harness curation", () => {
     const offered = offeredHarnesses();
     expect(offered.has(curated)).toBe(false);
     expect([...offered].sort()).toEqual([...kept].sort());
-    // Its card on the grid goes too, with the card's actions; the kept harnesses' cards stay.
+    // Only the offered harnesses' detail pages appear in search.
     const ids = searchTargets().targets.map((target) => target.entry.id);
-    expect(ids).not.toContain(`harness-${curated}`);
-    for (const harness of kept) expect(ids).toContain(`harness-${harness}`);
+    expect(ids).not.toContain(`harness-${curated}-detail`);
+    for (const harness of kept) expect(ids).toContain(`harness-${harness}-detail`);
   });
 
   it("leaves out unavailable harness rows and their section", () => {
@@ -86,6 +86,13 @@ describe("useSettingsSearchTargets and harness curation", () => {
     const { targets, sections } = searchTargets();
     expect(sections.has("agents")).toBe(false);
     expect(targets.filter((target) => target.entry.id.startsWith("harness-"))).toEqual([]);
+  });
+
+  it("keeps the Agents search for install-only servers without native harnesses", () => {
+    curation.curatedOut = new Set(HARNESSES);
+    const { targets, sections } = searchTargets({ ...FALLBACK_SERVER_INFO, agent_install: true });
+    expect(sections.has("agents")).toBe(true);
+    expect(targets.some((target) => target.key === "custom-agents-list:search")).toBe(true);
   });
 });
 

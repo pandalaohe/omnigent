@@ -1,14 +1,8 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { interfaceText } from "@/lib/interfaceText";
+import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  CheckCircle2Icon,
-  ChevronDownIcon,
-  KeyRoundIcon,
-  Plus,
-  SettingsIcon,
-  TriangleAlertIcon,
-} from "lucide-react";
-import { Link, useNavigate, useSearchParams } from "@/lib/routing";
+import { CheckCircle2Icon, KeyRoundIcon, TriangleAlertIcon } from "lucide-react";
+import { useSearchParams } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { AgentNameTag } from "@/components/AgentNameTag";
 import { AgentSettingsEditor } from "@/components/AgentsSettings";
@@ -20,19 +14,11 @@ import {
   agentConfiguredOnHost,
   agentPresentOnHost,
   agentSettingsHarnessLabel,
-  agentSettingsPath,
   harnessSettingsBadgeId,
 } from "@/lib/agentSettings";
 import { Switch } from "@/components/ui/switch";
 import { Segmented } from "@/components/ui/segmented";
 import { callingDefaultHarnesses, callingDefaultParent } from "@/lib/callingDefaults";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -66,6 +52,7 @@ import { HarnessFixDialog } from "./HarnessFixDialog";
 import { AgentSettingsFolder } from "./AgentSettingsFolder";
 import { AgentModelList } from "./AgentModelList";
 import { AgentTerminalAccessCard } from "./AgentTerminalAccessCard";
+import { HarnessAgentPreferences } from "./AgentDetailPreferences";
 import {
   applyHarnessFixResult,
   harnessFixMode,
@@ -75,7 +62,6 @@ import {
 } from "@/lib/harnessFix";
 import { useSettingsRoute } from "../../shell/settingsNav";
 import {
-  HARNESS_CARD_ENTRIES,
   HARNESS_CREDENTIAL_ENTRIES,
   HARNESS_DESCRIPTIONS,
   HARNESS_DETAIL_ENTRIES,
@@ -84,18 +70,12 @@ import {
   type HarnessCredentialActionName,
   type HarnessFixActionName,
   harnessInventoryPage,
-  HARNESSES_GRID_ENTRY,
   type NativeHarnessId,
   type FixOpener,
 } from "./search/catalog/harnesses";
 import { SettingsEntryLabel, SettingsItem } from "./search/SettingsItem";
 import { HIDE_UNCONFIGURED_HARNESSES_ENTRY } from "./search/catalog/appearance";
-import {
-  SettingsOverlayOwner,
-  SettingsOwner,
-  settingsOverlayProps,
-  settingsRuntimeChoiceProps,
-} from "./search/settingsOwnership";
+import { SettingsOverlayOwner, SettingsOwner } from "./search/settingsOwnership";
 import { type SettingsControlProps, settingsControlProps } from "./search/settingsControl";
 
 interface HarnessEntry {
@@ -127,12 +107,7 @@ function catalogHarness(harness: string): NativeHarnessId | undefined {
   return HARNESS_DETAIL_ENTRIES.members.find((member) => member === harness);
 }
 
-/**
- * Settings → Harnesses: the harness grid at /settings/harnesses, or one
- * harness's details at /settings/harnesses/<harness>. An unknown slug, or one
- * the deployment curated out, shows the grid. Host selection lives here so it
- * survives grid ↔ details navigation.
- */
+/** Settings → Agents: the selected harness and its host-specific setup. */
 export const SettingsHarnessesSection = () => {
   const { harness } = useSettingsRoute();
   const registry = useAgentRegistry();
@@ -246,11 +221,6 @@ export const SettingsHarnessesSection = () => {
   ) => setFixTarget({ entry, host: targetHost, mode, opener });
   const fixCatalogHarness = fixTarget ? catalogHarness(fixTarget.entry.harness) : undefined;
 
-  const notSetUp = offered.filter(
-    (entry) =>
-      !sortedHosts.some((host) => agentConfiguredOnHost(entry.harness, host, capabilities)),
-  );
-
   const registered = registry.items.find(
     (item) => item.key === `harness:${harness}` || item.aliasKeys?.includes(`harness:${harness}`),
   );
@@ -283,8 +253,8 @@ export const SettingsHarnessesSection = () => {
     <div className="@container">
       {detail ? (
         <>
-          <div className="mb-4">
-            {selectedHost && (
+          {selectedHost && sortedHosts.length > 1 && (
+            <div className="mb-4">
               <Segmented
                 label="Host"
                 options={sortedHosts.map((host) => ({
@@ -295,8 +265,8 @@ export const SettingsHarnessesSection = () => {
                 onChange={setSelectedHostId}
                 className="flex-wrap"
               />
-            )}
-          </div>
+            </div>
+          )}
           <HarnessDetail
             key={detail.harness}
             entry={detail}
@@ -323,88 +293,17 @@ export const SettingsHarnessesSection = () => {
             onFix={(mode, opener) => selectedHost && openFix(detail, selectedHost, mode, opener)}
           />
         </>
-      ) : harness && !isCuratedOut ? (
+      ) : harness ? (
         <>
           <BackButton label="Agents" to="/settings/agents" />
           <p
-            role={registry.isLoading ? "status" : "alert"}
+            role={registry.isLoading && !isCuratedOut ? "status" : "alert"}
             className="text-sm text-muted-foreground"
           >
-            {registry.isLoading ? "Loading agent…" : "Agent not found."}
+            {registry.isLoading && !isCuratedOut ? "Loading agent…" : "Agent not found."}
           </p>
         </>
-      ) : (
-        <SettingsItem entry={HARNESSES_GRID_ENTRY}>
-          {offered.length === 0 && (
-            <p className="text-sm text-muted-foreground">
-              This server offers no harnesses to set up.
-            </p>
-          )}
-          {notSetUp.length > 0 && (
-            <details className="border-t border-border pt-4" id="not-set-up">
-              <summary
-                {...settingsControlProps(HARNESSES_GRID_ENTRY, "setup")}
-                className="cursor-pointer text-ui font-medium"
-              >
-                Not set up ({notSetUp.length})
-              </summary>
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <HostSelect
-                  hosts={sortedHosts}
-                  selected={selectedHost}
-                  onSelect={setSelectedHostId}
-                />
-              </div>
-              {!selectedHost && <NoHostNotice loading={hostsLoading} />}
-              <div
-                className={cn(
-                  "mt-4 grid grid-cols-1 gap-3 @[520px]:grid-cols-2",
-                  // No host to resolve status against — dim the catalog to read as inactive.
-                  !selectedHost && "opacity-50",
-                )}
-              >
-                {notSetUp.map((entry) => (
-                  <HarnessCard
-                    key={entry.harness}
-                    entry={entry}
-                    host={selectedHost}
-                    canSetup={canSetup}
-                    installable={harnessInstallableOnHost(info, entry.harness, selectedHost)}
-                    credentialKind={
-                      selectedHost
-                        ? credentialKinds[hostHarnessKey(selectedHost.host_id, entry.harness)]
-                        : undefined
-                    }
-                    onFix={(mode) => selectedHost && openFix(entry, selectedHost, mode)}
-                  />
-                ))}
-              </div>
-            </details>
-          )}
-          <section className="mt-8 flex flex-col gap-3">
-            <h2 className="text-ui font-medium">Session picker</h2>
-            <div className="rounded-xl border border-border bg-card p-4">
-              <HideUnconfiguredHarnessesControl />
-            </div>
-          </section>
-        </SettingsItem>
-      )}
-      {fixTarget?.opener === "setUp" && (
-        <SettingsOverlayOwner
-          entry={fixCatalogHarness ? HARNESS_CARD_ENTRIES.entry(fixCatalogHarness) : undefined}
-          opener="setUp"
-        >
-          <HarnessFixDialog
-            open
-            onOpenChange={(open) => !open && setFixTarget(null)}
-            mode={fixTarget.mode}
-            host={fixTarget.host}
-            harness={fixTarget.entry.harness}
-            harnessLabel={fixTarget.entry.name}
-            onFixed={handleFixed}
-          />
-        </SettingsOverlayOwner>
-      )}
+      ) : null}
       {fixTarget?.opener === "fixAction" && (
         <SettingsOverlayOwner
           entry={fixCatalogHarness ? HARNESS_DETAIL_ENTRIES.entry(fixCatalogHarness) : undefined}
@@ -440,15 +339,22 @@ export const SettingsHarnessesSection = () => {
         </SettingsOverlayOwner>
       )}
       {badgeEditing && (
-        <AgentSettingsEditor
-          agent={{ ...badgeEditing, custom: false }}
-          onClose={() => setBadgeEditing(null)}
-          onSaved={async () => {}}
-        />
+        <AgentSettingsEditor agent={badgeEditing} onClose={() => setBadgeEditing(null)} />
       )}
     </div>
   );
 };
+
+export function HarnessSessionPickerSettings() {
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-ui font-medium">Session picker</h2>
+      <div className="rounded-xl border border-border bg-card p-4">
+        <HideUnconfiguredHarnessesControl />
+      </div>
+    </section>
+  );
+}
 
 function HideUnconfiguredHarnessesControl() {
   const [value, setValue] = useState(readHideUnconfiguredHarnesses);
@@ -482,87 +388,6 @@ function NoHostNotice({ loading }: { loading: boolean }) {
     <p className="text-ui text-muted-foreground" data-testid="harness-no-host">
       Connect an online host to see which harnesses are installed and to set them up.
     </p>
-  );
-}
-
-/** Online/offline status dot, mirroring the composer host rows. */
-function HostStatusDot({ online }: { online: boolean }) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "size-2 shrink-0 rounded-full",
-        online ? "bg-success" : "border-[1.5px] border-muted-foreground",
-      )}
-    />
-  );
-}
-
-/**
- * Host picker for the Harnesses grid — a compact status pill that opens a menu
- * of hosts (online selectable, offline disabled). Mirrors the composer's host
- * rows (status dot + name) without its connect-new-host / sandbox affordances.
- */
-function HostSelect({
-  hosts,
-  selected,
-  onSelect,
-}: {
-  hosts: Host[];
-  selected: Host | null;
-  onSelect: (hostId: string) => void;
-}) {
-  if (hosts.length === 0) return null;
-  return (
-    <div className="flex items-center gap-2">
-      <span className="text-ui text-muted-foreground">Machine</span>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-8 shrink-0 gap-1.5"
-            data-testid="harness-host-select"
-            componentId="settings.harnesses.host"
-            {...settingsControlProps(HARNESSES_GRID_ENTRY, "machine", {
-              runtime: selected?.name ?? "Select a host",
-            })}
-          >
-            <HostStatusDot online={selected?.status === "online"} />
-            <span className="max-w-40 truncate">{selected?.name ?? "Select a host"}</span>
-            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="start"
-          className="min-w-52"
-          {...settingsOverlayProps(HARNESSES_GRID_ENTRY, "machine")}
-        >
-          {/* One host is the selected one, so its item is checked. */}
-          <DropdownMenuRadioGroup value={selected?.host_id ?? ""}>
-            {hosts.map((h) => {
-              const online = h.status === "online";
-              return (
-                <DropdownMenuRadioItem
-                  key={h.host_id}
-                  value={h.host_id}
-                  disabled={!online}
-                  onSelect={() => online && onSelect(h.host_id)}
-                  data-active={h.host_id === selected?.host_id ? "true" : undefined}
-                  data-testid={`harness-host-${h.host_id}`}
-                  {...settingsRuntimeChoiceProps(HARNESSES_GRID_ENTRY, "machine")}
-                  className="gap-1.5 data-[active=true]:bg-muted dark:data-[active=true]:bg-muted/50"
-                >
-                  <HostStatusDot online={online} />
-                  <span className="min-w-0 flex-1 truncate">{h.name}</span>
-                  {!online && <span className="text-xs text-muted-foreground">Offline</span>}
-                </DropdownMenuRadioItem>
-              );
-            })}
-          </DropdownMenuRadioGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
-    </div>
   );
 }
 
@@ -717,133 +542,6 @@ function HarnessIcon({ entry }: { entry: HarnessEntry }) {
   );
 }
 
-function SetupButton({ entry, onSetup }: { entry: HarnessEntry; onSetup: () => void }) {
-  return (
-    <Button
-      variant="ghost"
-      size="icon-sm"
-      className="shrink-0"
-      {...settingsControlProps(
-        HARNESS_CARD_ENTRIES.entry(entry.harness as NativeHarnessId),
-        "setUp",
-      )}
-      data-testid={`harness-action-${entry.harness}`}
-      componentId="settings.harnesses.setup"
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        onSetup();
-      }}
-    >
-      <Plus />
-      {/* Set up */}
-    </Button>
-  );
-}
-
-/** Grid card. An installed harness's card opens its details page. */
-function HarnessCard({
-  entry,
-  host,
-  canSetup,
-  installable,
-  credentialKind,
-  onFix,
-}: {
-  entry: HarnessEntry;
-  host: Host | null;
-  canSetup: boolean;
-  installable: boolean;
-  credentialKind?: HarnessCredentialKind;
-  onFix: (mode: HarnessFixMode) => void;
-}) {
-  const status = harnessStatus(entry.harness, host);
-  const mode = harnessFixMode(status.reason);
-  const canFix = canSetup && host?.status === "online" && !host.sandbox_provider;
-  const canInstall = canFix && installable && mode === "install";
-  const needsAttention = status.needsSetup || status.reason === "cli-unresponsive";
-  const opensDetail = status.ready || (needsAttention && canFix);
-  const navigate = useNavigate();
-  // This card is only rendered for the built-in harness catalog.
-  const card = HARNESS_CARD_ENTRIES.entry(entry.harness as NativeHarnessId);
-  // The link is named by the harness; its status and description are its description.
-  const statusId = useId();
-  const descriptionId = useId();
-  const body = (
-    <>
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-3">
-          <HarnessIcon entry={entry} />
-          <div className="flex min-w-0 flex-col">
-            <span className="truncate text-ui font-medium text-foreground">{entry.name}</span>
-            <div id={statusId}>
-              <HarnessStatusText
-                status={status}
-                enhanced={canSetup}
-                configuredCredential={
-                  status.ready && canSetup
-                    ? (configuredAccountLabel(host, entry.harness) ??
-                      credentialPresentation(host, entry.harness, credentialKind).label)
-                    : undefined
-                }
-              />
-            </div>
-          </div>
-        </div>
-        {(status.ready || (needsAttention && canFix && !canInstall)) && (
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            {...settingsControlProps(card, "settings")}
-            data-testid={`harness-settings-${entry.harness}`}
-            componentId="settings.harnesses.open_settings"
-            onClick={(e) => {
-              // Inside the card's link: don't also follow it to the MCP servers tab.
-              e.preventDefault();
-              navigate(`${agentSettingsPath(entry.harness, host?.host_id)}&tab=settings`);
-            }}
-          >
-            <SettingsIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-          </Button>
-        )}
-        {status.needsSetup && canInstall && (
-          <SetupButton entry={entry} onSetup={() => onFix("install")} />
-        )}
-      </div>
-      <p id={descriptionId} className="line-clamp-2 text-sm text-muted-foreground">
-        {entry.description}
-      </p>
-    </>
-  );
-  const className =
-    "flex flex-col gap-2 rounded-xl border border-border bg-card p-4 transition-colors";
-  // The grid cell wraps the card so search can reveal it; the card still fills the cell's height.
-  return (
-    <SettingsItem entry={card} className="grid">
-      {opensDetail ? (
-        <Link
-          {...settingsControlProps(card, "open")}
-          aria-describedby={`${statusId} ${descriptionId}`}
-          to={`${agentSettingsPath(entry.harness, host?.host_id)}${status.ready ? "" : "&tab=settings"}`}
-          // Only cards that open a details page get the hover, so it reads as clickable.
-          className={cn(
-            className,
-            "hover:border-foreground/20 hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none",
-          )}
-          data-testid={`harness-card-${entry.harness}`}
-          componentId="settings.harnesses.open"
-        >
-          {body}
-        </Link>
-      ) : (
-        <div className={className} data-testid={`harness-card-${entry.harness}`}>
-          {body}
-        </div>
-      )}
-    </SettingsItem>
-  );
-}
-
 /** Details page for one harness on the selected host. */
 function HarnessDetail({
   entry,
@@ -965,17 +663,28 @@ function HarnessDetail({
             />
           </div>
         </div>
-        {entry.agentId && (
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-label={`Edit badge for ${entry.name}`}
-            onClick={() => onEditBadge(entry.agentId!, entry.name, entry.harness)}
-          >
-            Edit badge
-          </Button>
-        )}
       </div>
+      <section className="mt-6 space-y-3" aria-label={interfaceText("agentDetailThis")}>
+        <h2 className="text-ui font-medium">{interfaceText("agentDetailThis")}</h2>
+        {entry.agentId && (
+          <div className="flex items-center gap-3 text-sm">
+            <span>Badge</span>
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label={`Edit badge for ${entry.name}`}
+              onClick={() => onEditBadge(entry.agentId!, entry.name, entry.harness)}
+            >
+              Edit badge
+            </Button>
+          </div>
+        )}
+        <HarnessAgentPreferences
+          harness={entry.harness}
+          agentId={entry.agentId}
+          name={entry.agentName}
+        />
+      </section>
     </>
   );
   const credentialCard = (

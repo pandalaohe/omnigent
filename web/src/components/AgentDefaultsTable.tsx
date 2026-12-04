@@ -128,6 +128,7 @@ export interface AgentDefaultsTableProps {
   linkToDetails?: boolean;
   visibleHostId?: string;
   foldUnavailable?: boolean;
+  detail?: { harness: string; host: string; readOnly?: boolean };
   onEditAgentPermissions?: (harness: string) => void;
   onEditAgentModels?: (harness: string) => void;
   onChange: (table: CallingDefaultsTable) => void;
@@ -368,6 +369,7 @@ export function AgentDefaultsTable({
   linkToDetails = false,
   visibleHostId,
   foldUnavailable,
+  detail,
   onEditAgentPermissions,
   onEditAgentModels,
   onChange,
@@ -665,6 +667,45 @@ export function AgentDefaultsTable({
       />
     );
   }
+  if (detail) {
+    const { harness: row, host: col, readOnly } = detail;
+    if (
+      (field === "model" && !callingDefaultHasModels(row, capabilities)) ||
+      (field !== "model" && optionsFor(row, col).length === 0 && !master[col]?.[row]?.[field])
+    )
+      return null;
+    const fieldLabel = FIELDS.find((item) => item.value === field)?.label;
+    const resolved = resolve(row, col);
+    const displayed = displayValue(resolved.value, resolved.parent ?? row, col);
+    return (
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+        <span className="min-w-24">{fieldLabel}</span>
+        {readOnly ? (
+          <span className="min-w-0 wrap-anywhere text-muted-foreground">{displayed}</span>
+        ) : (
+          renderEditor(
+            { level: "cell", row, col },
+            <Button
+              variant="outline"
+              size="sm"
+              className="min-w-0 max-w-full"
+              aria-label={interfaceText("agentDetailEditDefault", {
+                field: fieldLabel ?? field,
+                host: hostLabel(col),
+              })}
+            >
+              <span className="truncate">{displayed}</span>
+            </Button>,
+          )
+        )}
+        {status && (
+          <span role="status" className="text-xs text-muted-foreground">
+            {status}
+          </span>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="flex min-w-0 flex-col gap-2" data-testid="agent-defaults-table">
       <div className="flex flex-wrap items-center gap-2">
@@ -702,91 +743,92 @@ export function AgentDefaultsTable({
             Boolean(agentControls) &&
             callingDefaultHasModels(row, capabilities);
           const canEditRow = canEditPermissions || canEditModels;
+          const heading = (
+            <span className="flex flex-wrap items-center gap-1.5 whitespace-normal">
+              <AgentNameTag
+                agentId={agentIds?.[row] ?? null}
+                name={label(row)}
+                harness={row}
+                kindTag={kind}
+                className="max-w-full"
+              />
+              {((field === "permission" && agentControl?.customized) ||
+                (field === "model" && agentControl?.model_customized)) && (
+                <Badge
+                  variant="secondary"
+                  className="h-5 px-1.5 text-[10px]"
+                  data-testid={
+                    field === "model"
+                      ? `agent-models-customised-${row}`
+                      : `agent-permissions-customised-${row}`
+                  }
+                >
+                  {interfaceText("agentControlsCustomisedMark")}
+                </Badge>
+              )}
+            </span>
+          );
           return {
             id: row,
             label: label(row),
-            content: (
-              <span className="flex flex-wrap items-center gap-1.5 whitespace-normal">
-                <AgentNameTag
-                  agentId={agentIds?.[row] ?? null}
-                  name={label(row)}
-                  harness={row}
-                  kindTag={kind}
-                  className="max-w-full"
-                />
-                {((field === "permission" && agentControl?.customized) ||
-                  (field === "model" && agentControl?.model_customized)) && (
-                  <Badge
-                    variant="secondary"
-                    className="h-5 px-1.5 text-[10px]"
-                    data-testid={
-                      field === "model"
-                        ? `agent-models-customised-${row}`
-                        : `agent-permissions-customised-${row}`
-                    }
-                  >
-                    {interfaceText("agentControlsCustomisedMark")}
-                  </Badge>
+            content: heading,
+            link: linkToDetails ? (
+              <Link
+                to={agentSettingsPath(
+                  row,
+                  agentSettingsHost(row, hostList, visibleHostId, capabilities),
                 )}
-              </span>
-            ),
-            action:
-              canEditRow || linkToDetails ? (
-                <div className="flex shrink-0 items-center">
-                  {canEditPermissions && (
-                    <button
-                      type="button"
-                      aria-label={interfaceText("agentControlsEditAgentPermissions", {
-                        agent: label(row),
-                      })}
-                      title={interfaceText("agentControlsEditAgentPermissions", {
-                        agent: label(row),
-                      })}
-                      data-testid={`edit-agent-permissions-${row}`}
-                      className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onEditAgentPermissions?.(row);
-                      }}
-                    >
-                      <SlidersHorizontalIcon className="size-4" aria-hidden />
-                    </button>
-                  )}
-                  {canEditModels && (
-                    <button
-                      type="button"
-                      aria-label={interfaceText("agentControlsEditAgentModels", {
-                        agent: label(row),
-                      })}
-                      title={interfaceText("agentControlsEditAgentModels", {
-                        agent: label(row),
-                      })}
-                      data-testid={`edit-agent-models-${row}`}
-                      className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onEditAgentModels?.(row);
-                      }}
-                    >
-                      <SlidersHorizontalIcon className="size-4" aria-hidden />
-                    </button>
-                  )}
-                  {linkToDetails && (
-                    <Link
-                      to={agentSettingsPath(
-                        row,
-                        agentSettingsHost(row, hostList, visibleHostId, capabilities),
-                      )}
-                      aria-label={`${label(row)} details`}
-                      aria-description={kind ?? undefined}
-                      className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                      componentId="settings.agents.detail"
-                    >
-                      <ArrowRightIcon className="size-4" aria-hidden />
-                    </Link>
-                  )}
-                </div>
-              ) : undefined,
+                aria-label={`${label(row)} details`}
+                aria-description={kind ?? undefined}
+                className="flex min-h-11 min-w-0 items-center justify-between gap-1 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                componentId="settings.agents.detail"
+              >
+                {heading}
+                <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+              </Link>
+            ) : undefined,
+            action: canEditRow ? (
+              <div className="flex shrink-0 items-center">
+                {canEditPermissions && (
+                  <button
+                    type="button"
+                    aria-label={interfaceText("agentControlsEditAgentPermissions", {
+                      agent: label(row),
+                    })}
+                    title={interfaceText("agentControlsEditAgentPermissions", {
+                      agent: label(row),
+                    })}
+                    data-testid={`edit-agent-permissions-${row}`}
+                    className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onEditAgentPermissions?.(row);
+                    }}
+                  >
+                    <SlidersHorizontalIcon className="size-4" aria-hidden />
+                  </button>
+                )}
+                {canEditModels && (
+                  <button
+                    type="button"
+                    aria-label={interfaceText("agentControlsEditAgentModels", {
+                      agent: label(row),
+                    })}
+                    title={interfaceText("agentControlsEditAgentModels", {
+                      agent: label(row),
+                    })}
+                    data-testid={`edit-agent-models-${row}`}
+                    className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onEditAgentModels?.(row);
+                    }}
+                  >
+                    <SlidersHorizontalIcon className="size-4" aria-hidden />
+                  </button>
+                )}
+              </div>
+            ) : undefined,
             detail: master["*"]?.[row]?.[field]
               ? displayValue(master["*"][row][field], row)
               : undefined,

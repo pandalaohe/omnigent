@@ -62,7 +62,7 @@ it.each([
       result.current,
     );
     const rows = entries.filter((entry) => entry.part === undefined).map((entry) => entry.key);
-    expect(rows).toEqual(install && detail ? CUSTOM_AGENTS_SETTINGS.map((entry) => entry.id) : []);
+    expect(rows).toEqual(install ? CUSTOM_AGENTS_SETTINGS.map((entry) => entry.id) : []);
   },
 );
 

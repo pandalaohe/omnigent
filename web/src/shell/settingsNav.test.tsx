@@ -229,11 +229,11 @@ describe("SettingsSidebarBody", () => {
     { customAgents: true, harnessesOffered: true },
     { customAgents: true, harnessesOffered: false },
   ])(
-    "lists the combined Agents page while the deployment offers a harness: %o",
+    "lists the combined Agents page when agents or harnesses are available: %o",
     ({ customAgents, harnessesOffered }) => {
       mocks.agentInstall = customAgents;
       renderBody({ harnessesOffered });
-      expect(!!screen.queryByTestId("settings-nav-agents")).toBe(harnessesOffered);
+      expect(!!screen.queryByTestId("settings-nav-agents")).toBe(harnessesOffered || customAgents);
       expect(screen.queryByTestId("settings-nav-custom-agents")).toBeNull();
     },
   );

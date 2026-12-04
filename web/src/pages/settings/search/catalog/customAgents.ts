@@ -1,37 +1,24 @@
 import { settingsEntry } from "./types";
 
-/** Each listed agent opens its own page, named by the agent; none of its data is searchable. */
-const OPENS_AGENT = { rowActions: { open: { dataName: true } } } as const;
-/** Back to the agent list, named around the list's label: "Back to Custom agents". */
+/** Back to the Agents overview. */
 const BACK_TO_LIST = { before: "Back to " } as const;
 
 export const CUSTOM_AGENTS_LIST_ENTRY = settingsEntry({
   id: "custom-agents-list",
   section: "agents",
-  label: "Custom agents",
+  label: "Search agents",
   description: "The agents you can start sessions with: the server's own, and the ones you made.",
   available: (availability) => availability.customAgentControls,
   keywords: ["agents", "custom agent", "create agent", "new agent", "server agents", "built-in"],
   parts: {
     search: "Search agents",
     create: "Create custom agent",
-    previousServer: "Previous",
-    nextServer: "Next",
-    previousYours: "Previous",
-    nextYours: "Next",
-    retryServer: "Retry loading server agents",
-    retryYours: "Retry loading your agents",
+    retry: "Retry loading agents",
+    showBadges: "Show Agent badges",
   },
-  // Paging and retry show only while a list has more, or failed to load.
   presence: {
-    previousServer: { states: ["more server agents"] },
-    nextServer: { states: ["more server agents"] },
-    previousYours: { states: ["more agents"] },
-    nextYours: { states: ["more agents"] },
-    retryServer: { states: ["server agents failed"] },
-    retryYours: { states: ["agents failed"] },
+    retry: { states: ["agents failed"] },
   },
-  regions: { serverAgents: OPENS_AGENT, yourAgents: OPENS_AGENT },
   focus: "search",
 });
 
@@ -45,11 +32,13 @@ export const CUSTOM_AGENT_CREATE_ENTRY = settingsEntry({
   available: (availability) => availability.customAgentControls,
   keywords: ["new agent", "create agent", "custom agent", "system instructions", "mcp tools"],
   parts: {
-    back: "Back to Custom agents",
+    back: "Back to Agents",
     name: "Name",
     description: "Description",
     harness: "Harness, model, effort, speed",
     instructions: "System instructions",
+    saveToLibrary: "Save to your agent library",
+    showBadge: "Show badge",
     addServer: "Add server",
     serverName: "Server name",
     serverTransport: "Transport",
@@ -77,6 +66,7 @@ export const CUSTOM_AGENT_CREATE_ENTRY = settingsEntry({
   },
   partChoices: { serverTransport: ["stdio", "http"] },
   presence: {
+    saveToLibrary: { states: ["supports both agent stores"] },
     serverName: { states: ["has servers"] },
     serverTransport: { states: ["has servers"] },
     removeServer: { states: ["has servers"] },
@@ -108,7 +98,7 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
   available: (availability) => availability.customAgentControls,
   keywords: ["agent", "instructions", "model", "harness", "description", "delete agent", "edit"],
   parts: {
-    back: "Back to Custom agents",
+    back: "Back to Agents",
     delete: "Delete agent",
     confirmDelete: "Delete",
     retry: "Retry loading this agent",

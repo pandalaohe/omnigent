@@ -35,14 +35,14 @@ import {
 export function CustomAgentConfigForm({
   id,
   name,
-  badgeAction,
+  preferences,
   returnLabel,
   onBack,
   onDelete,
 }: {
   id: string;
   name: string;
-  badgeAction: ReactNode;
+  preferences: ReactNode;
   returnLabel: string;
   onBack: () => void;
   onDelete: () => void;
@@ -155,7 +155,6 @@ export function CustomAgentConfigForm({
       <div className="mb-6 flex items-start justify-between gap-4">
         <h1 className="settings-page-title min-w-0 break-words text-2xl font-medium">{name}</h1>
         <div className="flex shrink-0 items-center gap-2">
-          {badgeAction}
           <Button
             {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "delete")}
             variant="ghost"
@@ -167,6 +166,7 @@ export function CustomAgentConfigForm({
           </Button>
         </div>
       </div>
+      {preferences}
       {!draft ? (
         loadError ? (
           <p role="alert">
