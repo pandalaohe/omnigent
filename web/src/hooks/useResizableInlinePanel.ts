@@ -24,6 +24,7 @@ import {
   type PanelSizePreferences,
   readPanelSizePreference,
   subscribePanelSizePreferences,
+  subscribeRememberedPanelWidthEdits,
   writePanelKindWidth,
   writePanelSizePreference,
 } from "@/lib/panelSizePreferences";
@@ -333,9 +334,6 @@ export function useResizableInlinePanel(
   // Per-open-item manual overrides kept in memory while each item stays open.
   const itemStates = useRef(new Map<string, ManualItemState>());
   const lastResetVersionRef = useRef(resetVersion);
-  const prevKindWidthsRef = useRef(prefs.inlinePanelKindWidthsPx);
-  const prevWideDragWidthRef = useRef(prefs.widePanelDragWidthPx);
-  const lastSelfWideDragRef = useRef<number | undefined>(undefined);
   const wideAnchorRef = useRef<WideAnchorState | null>(null);
   const wideEpisodeRef = useRef<WideEpisode | null>(null);
   const narrowDefaultRef = useRef<number | null>(null);
@@ -344,45 +342,12 @@ export function useResizableInlinePanel(
   let effectiveRaw = raw;
   if (lastResetVersionRef.current !== resetVersion) {
     lastResetVersionRef.current = resetVersion;
-    prevKindWidthsRef.current = prefs.inlinePanelKindWidthsPx;
-    prevWideDragWidthRef.current = prefs.widePanelDragWidthPx;
-    lastSelfWideDragRef.current = undefined;
     itemStates.current.clear();
     wideAnchorRef.current = null;
     wideEpisodeRef.current = null;
     preferredWidth = prefs.inlinePanelWidthPx ?? null;
     storedWidth = preferredWidth;
     effectiveRaw = storedWidth;
-  } else {
-    if (prefs.inlinePanelKindWidthsPx !== prevKindWidthsRef.current) {
-      const prevKindWidths = prevKindWidthsRef.current;
-      prevKindWidthsRef.current = prefs.inlinePanelKindWidthsPx;
-      for (const [id, entry] of itemStates.current) {
-        if (entry.hasFit || entry.kind === null) continue;
-        const prevW = prevKindWidths?.[entry.kind];
-        const nextW = prefs.inlinePanelKindWidthsPx?.[entry.kind];
-        if (nextW !== prevW && entry.px !== nextW) {
-          itemStates.current.delete(id);
-        }
-      }
-    }
-    if (prefs.widePanelDragWidthPx !== prevWideDragWidthRef.current) {
-      prevWideDragWidthRef.current = prefs.widePanelDragWidthPx;
-      if (
-        lastSelfWideDragRef.current !== undefined &&
-        prefs.widePanelDragWidthPx === lastSelfWideDragRef.current
-      ) {
-        lastSelfWideDragRef.current = undefined;
-      } else if (wideEpisodeRef.current !== null) {
-        wideEpisodeRef.current = options?.smartWideEpisode
-          ? {
-              recalledPanelWidth: prefs.rememberWidePanelDrag
-                ? prefs.widePanelDragWidthPx
-                : undefined,
-            }
-          : null;
-      }
-    }
   }
 
   // Before the one-time migration effect commits, derive this render from the
@@ -721,6 +686,8 @@ export function useResizableInlinePanel(
   persistEnabledRef.current = persistEnabled;
   const smartLayoutRef = useRef(smartLayout);
   smartLayoutRef.current = smartLayout;
+  const smartWideEpisodeRef = useRef(Boolean(options?.smartWideEpisode));
+  smartWideEpisodeRef.current = Boolean(options?.smartWideEpisode);
   const onRefitRef = useRef(content?.onRefit);
   onRefitRef.current = content?.onRefit;
   // Frozen at mousedown so content switching mid-drag writes to the item/kind started on.
@@ -745,6 +712,32 @@ export function useResizableInlinePanel(
   useEffect(() => {
     loadSession(sessionId);
   }, [sessionId]);
+
+  // Apply explicit Settings edits or clears live without letting drags or cross-tab writes
+  // disturb other open items, manual wide widths with Remember off, or an active wide drag.
+  useEffect(() => {
+    return subscribeRememberedPanelWidthEdits((target) => {
+      if (target === "widePanelDragWidthPx") {
+        const snapshot = getPanelSizePreferencesSnapshot();
+        if (!snapshot.rememberWidePanelDrag || dragTargetRef.current?.wideEpisode) return;
+        if (wideEpisodeRef.current !== null) {
+          wideEpisodeRef.current = smartWideEpisodeRef.current
+            ? { recalledPanelWidth: snapshot.widePanelDragWidthPx }
+            : null;
+          bumpViewport();
+        }
+        return;
+      }
+      let changed = false;
+      for (const [id, entry] of itemStates.current) {
+        if (!entry.hasFit && entry.kind === target && dragTargetRef.current?.itemId !== id) {
+          itemStates.current.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) bumpViewport();
+    });
+  }, [bumpViewport]);
 
   // A drag cannot cross a session switch (including siblings in the same tree) or a tentative width key.
   useLayoutEffect(() => {
@@ -886,7 +879,6 @@ export function useResizableInlinePanel(
       if (episode !== null) {
         episode.manualChatWidth = window.innerWidth - reservedRef.current - GAP_PX - next;
         if (getPanelSizePreferencesSnapshot().rememberWidePanelDrag) {
-          lastSelfWideDragRef.current = next;
           writePanelSizePreference("widePanelDragWidthPx", next);
         }
         bumpViewport();
@@ -989,7 +981,6 @@ export function useResizableInlinePanel(
             target.wideEpisode === wideEpisodeRef.current &&
             getPanelSizePreferencesSnapshot().rememberWidePanelDrag
           ) {
-            lastSelfWideDragRef.current = target.lastPx;
             writePanelSizePreference("widePanelDragWidthPx", target.lastPx);
           }
         } else if (target.kind === null) {

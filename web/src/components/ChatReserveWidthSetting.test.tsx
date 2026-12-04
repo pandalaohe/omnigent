@@ -1,5 +1,5 @@
-import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   resetWidthStoreForTesting,
   useResizableInlinePanel,
@@ -228,6 +228,98 @@ describe("Workspace layout width settings", () => {
       fireEvent.change(filesInput, { target: { value: "420" } });
       fireEvent.blur(filesInput);
       expect(readPanelKindWidth("files")).toBe(420);
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        writable: true,
+        value: originalWidth,
+      });
+    }
+  });
+
+  it("clears without committing dirty draft first and keeps keyboard focus inside the popover", () => {
+    writePanelKindWidth("subagents", 700);
+    writePanelKindWidth("files", 640);
+
+    render(<RememberedPanelWidthsSetting />);
+    fireEvent.click(screen.getByTestId("remembered-panel-widths-trigger"));
+
+    const agentsInput = screen.getByRole("spinbutton", { name: "Agents width in pixels" });
+    const clearAgents = screen.getByRole("button", { name: "Clear Agents width" });
+
+    // Typing a dirty value and immediately clicking Clear must delete without saving 620 first.
+    const spy = vi.fn();
+    window.addEventListener("omnigent:panel-size-preferences-changed", spy);
+    try {
+      agentsInput.focus();
+      fireEvent.change(agentsInput, { target: { value: "620" } });
+      fireEvent.pointerDown(clearAgents);
+      fireEvent.mouseDown(clearAgents);
+      fireEvent.blur(agentsInput, { relatedTarget: clearAgents });
+      fireEvent.click(clearAgents);
+    } finally {
+      window.removeEventListener("omnigent:panel-size-preferences-changed", spy);
+    }
+
+    expect(readPanelKindWidth("subagents")).toBeNull();
+    // Only one preference write (the clear), never an intermediate commit of 620.
+    expect(spy).toHaveBeenCalledTimes(1);
+
+    // Focus must move to the surviving row's input rather than falling back to document.body.
+    const filesInput = screen.getByRole("spinbutton", { name: "Files width in pixels" });
+    expect(document.activeElement).toBe(filesInput);
+
+    // External deletion of the focused surviving row moves focus to the popover body.
+    act(() => {
+      writePanelKindWidth("files", null);
+    });
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+  });
+
+  it("cancels a dirty draft on Escape without dismissing the popover", () => {
+    writePanelKindWidth("subagents", 700);
+
+    render(<RememberedPanelWidthsSetting />);
+    fireEvent.click(screen.getByTestId("remembered-panel-widths-trigger"));
+
+    const agentsInput = screen.getByRole("spinbutton", { name: "Agents width in pixels" });
+    fireEvent.change(agentsInput, { target: { value: "620" } });
+    fireEvent.keyDown(agentsInput, { key: "Escape", bubbles: true });
+
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(readPanelKindWidth("subagents")).toBe(700);
+    expect(agentsInput).toHaveValue(700);
+  });
+
+  it("refreshes the upper bound on window resize while the popover is open", () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 2000,
+    });
+    try {
+      writePanelKindWidth("subagents", 700);
+
+      render(<RememberedPanelWidthsSetting />);
+      fireEvent.click(screen.getByTestId("remembered-panel-widths-trigger"));
+
+      const agentsInput = screen.getByRole("spinbutton", { name: "Agents width in pixels" });
+      expect(agentsInput).toHaveAttribute("max", "2400");
+
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        writable: true,
+        value: 3600,
+      });
+      fireEvent(window, new Event("resize"));
+
+      expect(agentsInput).toHaveAttribute("max", "3112");
+      fireEvent.change(agentsInput, { target: { value: "2800" } });
+      fireEvent.keyDown(agentsInput, { key: "Enter" });
+      expect(readPanelKindWidth("subagents")).toBe(2800);
     } finally {
       Object.defineProperty(window, "innerWidth", {
         configurable: true,

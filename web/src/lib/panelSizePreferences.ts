@@ -67,6 +67,9 @@ type WideLayoutSetting = "collapseSidebarForWideContent" | "rememberWidePanelDra
 
 const STORAGE_KEY = "omnigent:panel-size-preferences";
 const CHANGED_EVENT = "omnigent:panel-size-preferences-changed";
+const REMEMBERED_WIDTH_EDITED_EVENT = "omnigent:remembered-panel-width-edited";
+
+export type RememberedPanelWidthEditTarget = PanelKind | "widePanelDragWidthPx";
 export const CHAT_RESERVE_DEFAULT_PX = 875;
 export const CHAT_RESERVE_MIN_PX = 480;
 export const CHAT_RESERVE_MAX_PX = 1600;
@@ -281,6 +284,33 @@ export function subscribePanelSizePreferences(callback: () => void): () => void 
   return () => {
     window.removeEventListener(CHANGED_EVENT, callback);
     window.removeEventListener("storage", callback);
+  };
+}
+
+/** Notify open panels that Settings explicitly edited or cleared a remembered width. */
+export function notifyRememberedPanelWidthEdit(target: RememberedPanelWidthEditTarget): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<RememberedPanelWidthEditTarget>(REMEMBERED_WIDTH_EDITED_EVENT, {
+      detail: target,
+    }),
+  );
+}
+
+/** Subscribe to explicit Settings edits or clears of remembered panel widths. */
+export function subscribeRememberedPanelWidthEdits(
+  callback: (target: RememberedPanelWidthEditTarget) => void,
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handle = (event: Event) => {
+    const detail = (event as CustomEvent<RememberedPanelWidthEditTarget>).detail;
+    if (detail === "widePanelDragWidthPx" || isPanelKind(detail)) {
+      callback(detail);
+    }
+  };
+  window.addEventListener(REMEMBERED_WIDTH_EDITED_EVENT, handle);
+  return () => {
+    window.removeEventListener(REMEMBERED_WIDTH_EDITED_EVENT, handle);
   };
 }
 
