@@ -94,6 +94,8 @@ NOTIFICATION_ESCALATED = 5
 # A worker may answer during delivery; keep the handoff retryable until it settles.
 NOTIFICATION_HANDOFF_PENDING = 6
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
+# Readers must hide this key before digest workers begin writing frozen manifests.
+BATCH_PAYLOAD_KEY = "notification_batch"
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
 NOTIFICATION_STATES = frozenset(
@@ -268,6 +270,15 @@ class TicketEvent:
     payload: dict[str, Any]
     created_at: int
     notification_state: int
+
+
+def public_event_payload(event: TicketEvent) -> dict[str, Any]:
+    """An activity payload without the notification worker's private metadata."""
+    return {
+        key: value
+        for key, value in event.payload.items()
+        if key not in (HANDOFF_PAYLOAD_KEY, BATCH_PAYLOAD_KEY)
+    }
 
 
 @dataclass(frozen=True)
@@ -1265,6 +1276,50 @@ class SqlAlchemyProjectTicketStore:
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
+    def list_events_of_kind(
+        self,
+        project_id: str,
+        ticket_id: str,
+        kind: str,
+        *,
+        after: str | None = None,
+        limit: int = 50,
+    ) -> Page[TicketEvent]:
+        """A ticket's events of *kind*, newest first.
+
+        Served by ``ix_project_ticket_events_kind``.
+        """
+        _check_kinds([kind])
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return Page([])
+        limit = _page_limit(limit, EVENT_PAGE_MAX)
+        workspace_id, project, ticket = key
+        stmt = select(SqlProjectTicketEvent).where(
+            SqlProjectTicketEvent.workspace_id == workspace_id,
+            SqlProjectTicketEvent.project_id == project,
+            SqlProjectTicketEvent.ticket_id == ticket,
+            SqlProjectTicketEvent.kind == EVENT_KINDS[kind],
+        )
+        if after is not None:
+            position, last_id = _split_cursor(after, 2)
+            stmt = stmt.where(
+                keyset_after(
+                    self._dialect,
+                    (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id),
+                    (_cursor_int(position, bits=32), _require_id(last_id, "cursor")),
+                    descending=True,
+                )
+            )
+        stmt = stmt.order_by(
+            SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc()
+        ).limit(limit + 1)
+        with self._session("list_ticket_events_of_kind") as session:
+            rows = select_envelope_rows(session, stmt, SqlProjectTicketEvent)
+        page = rows[:limit]
+        next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
+        return Page([_event(row, self._session_ids) for row in page], next_cursor)
+
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
         key = self._ticket_key(project_id, ticket_id)
@@ -1800,7 +1855,10 @@ class SqlAlchemyProjectTicketStore:
             return count_project_tickets(session, project_id, limit=limit)
 
     def delete_project_ticket_batch(self, project_id: str) -> dict[str, int]:
-        """Remove at most :data:`DELETE_BATCH` rows, including activity, without decryption."""
+        """Remove at most :data:`DELETE_BATCH` rows, including activity, without decryption.
+
+        Lock only the tickets this batch actually works on.
+        """
 
         def write(session: Session) -> dict[str, int]:
             if _lock_project(session, project_id) is None:
@@ -1814,13 +1872,17 @@ class SqlAlchemyProjectTicketStore:
                     .where(*scope)
                     .order_by(model.id)
                     .limit(TICKET_PAGE_MAX)
-                    .with_for_update()
                 )
             )
             budget = DELETE_BATCH
             deleted = 0
             for ticket_id in ids:
                 key = (current_workspace_id(), project_id, ticket_id)
+                locked_id = session.scalar(
+                    select(model.id).where(*scope, model.id == ticket_id).with_for_update()
+                )
+                if locked_id is None:
+                    continue
                 for child, order in _CHILDREN:
                     budget -= _delete_child_batch(session, child, order, key, limit=budget)
                     if budget == 0:
@@ -1913,6 +1975,8 @@ def _delete_child_batch(
         .where(*_child_filter(model, key))
         .order_by(order)
         .limit(limit)
+        # Use a current read so an earlier snapshot cannot hide committed children.
+        .with_for_update()
     )
     ids = list(session.execute(batch).scalars())
     if ids:

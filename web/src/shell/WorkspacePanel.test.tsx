@@ -796,7 +796,7 @@ describe("WorkspacePanel surface presentation", () => {
       close.mockClear();
       spaceRailTabs.state = { tabs, canClose: true, close, selected: "space:g1" };
       rerender({ rightRailTab: "space" });
-      fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
+      fireEvent.click(screen.getByRole("button", { name: "Hide from this session" }));
       expect(close).toHaveBeenCalledWith("space:g1");
       spaceRailTabs.state = { tabs: [], canClose: true, close, selected: null };
       rerender({});

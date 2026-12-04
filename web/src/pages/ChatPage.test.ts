@@ -2300,11 +2300,10 @@ describe("useInitialPromptDispatch", () => {
   });
 
   it("listens for its conversation's prompts only while mounted", () => {
-    const { unmount } = renderDispatch(loaded("conv_listen_1"));
-    expect(isListeningForInitialPrompt("conv_listen_1")).toBe(true);
+    const { dispatch, unmount } = renderDispatch(loaded("conv_listen_1"));
     unmount();
-    expect(isListeningForInitialPrompt("conv_listen_1")).toBe(false);
     setPendingInitialPrompt("conv_listen_1", prompt);
+    expect(dispatch).not.toHaveBeenCalled();
     expect(consumePendingInitialPrompt("conv_listen_1")).toEqual(prompt);
   });
 });

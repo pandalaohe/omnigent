@@ -28,7 +28,7 @@ vi.mock("@/store/chatStore", () => ({
   uploadComposerParts: vi.fn(),
   uploadFileBlocks: vi.fn(),
   setPendingInitialPrompt: vi.fn(),
-  isListeningForInitialPrompt: vi.fn(() => true),
+  showHandedOffPrompt: vi.fn(),
 }));
 
 import { ApiError, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
@@ -36,6 +36,7 @@ import { sendVerdictFromServer } from "@/lib/userInputDelivery";
 import {
   isListeningForInitialPrompt,
   setPendingInitialPrompt,
+  showHandedOffPrompt,
   uploadComposerParts,
   uploadFileBlocks,
 } from "@/store/chatStore";
@@ -450,7 +451,10 @@ describe("acceptLaunchOffer", () => {
     files: [{ name: "a.txt", type: "text/plain", bytes: new Uint8Array([104, 105]) }],
   };
 
-  it("queues the rebuilt message for its session only after the shell confirms it", async () => {
+  // The shell routes the page to the session before it offers the message.
+  beforeEach(() => window.history.replaceState({}, "", "/c/conv_1"));
+
+  it("shows the rebuilt message on its session only after the shell confirms it", async () => {
     bridge.takeLaunchOffer.mockResolvedValue(message);
     let confirm: (value: boolean) => void = () => {};
     bridge.confirmLaunchOffer.mockReturnValue(
@@ -461,14 +465,15 @@ describe("acceptLaunchOffer", () => {
 
     const accepted = acceptLaunchOffer(offer);
     await vi.waitFor(() => expect(bridge.confirmLaunchOffer).toHaveBeenCalledWith(7));
-    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
+    expect(showHandedOffPrompt).not.toHaveBeenCalled();
     confirm(true);
     await accepted;
 
     expect(bridge.takeLaunchOffer).toHaveBeenCalledWith(7);
     expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
-    expect(setPendingInitialPrompt).toHaveBeenCalledTimes(1);
-    const [sessionId, prompt] = vi.mocked(setPendingInitialPrompt).mock.calls[0]!;
+    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
+    expect(showHandedOffPrompt).toHaveBeenCalledTimes(1);
+    const [sessionId, prompt] = vi.mocked(showHandedOffPrompt).mock.calls[0]!;
     expect(sessionId).toBe("conv_1");
     expect(prompt.text).toBe("Fix the build");
     expect(prompt.skill).toBeNull();
@@ -476,8 +481,24 @@ describe("acceptLaunchOffer", () => {
     expect(file).toBeInstanceOf(File);
     expect(file).toMatchObject({ name: "a.txt", type: "text/plain", size: 2 });
     expect(new TextDecoder().decode(new Uint8Array(await file!.arrayBuffer()))).toBe("hi");
-    expect(vi.mocked(setPendingInitialPrompt).mock.invocationCallOrder[0]!).toBeGreaterThan(
+    expect(vi.mocked(showHandedOffPrompt).mock.invocationCallOrder[0]!).toBeGreaterThan(
       bridge.confirmLaunchOffer.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("queues a confirmed message for later when the page leaves the session during the confirm", async () => {
+    bridge.takeLaunchOffer.mockResolvedValue(message);
+    bridge.confirmLaunchOffer.mockImplementation(async () => {
+      window.history.replaceState({}, "", "/settings");
+      return true;
+    });
+
+    await acceptLaunchOffer(offer);
+
+    expect(showHandedOffPrompt).not.toHaveBeenCalled();
+    expect(setPendingInitialPrompt).toHaveBeenCalledWith(
+      "conv_1",
+      expect.objectContaining({ text: "Fix the build" }),
     );
   });
 
@@ -500,6 +521,7 @@ describe("acceptLaunchOffer", () => {
 
     expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
     expect(bridge.declineLaunchOffer).toHaveBeenCalledWith(7);
+    expect(showHandedOffPrompt).not.toHaveBeenCalled();
     expect(setPendingInitialPrompt).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(
       "[floatingComposer] couldn't take a launch's message:",
@@ -508,15 +530,15 @@ describe("acceptLaunchOffer", () => {
     warn.mockRestore();
   });
 
-  it("confirms nothing when no page is showing the session to send it", async () => {
+  it("confirms nothing when the page isn't on the session to send it", async () => {
     bridge.takeLaunchOffer.mockResolvedValue(message);
-    vi.mocked(isListeningForInitialPrompt).mockReturnValueOnce(false);
+    window.history.replaceState({}, "", "/c/conv_other");
 
     await acceptLaunchOffer(offer);
 
-    expect(isListeningForInitialPrompt).toHaveBeenCalledWith("conv_1");
     expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
     expect(bridge.declineLaunchOffer).toHaveBeenCalledWith(7);
+    expect(showHandedOffPrompt).not.toHaveBeenCalled();
     expect(setPendingInitialPrompt).not.toHaveBeenCalled();
   });
 
@@ -526,6 +548,7 @@ describe("acceptLaunchOffer", () => {
 
     await acceptLaunchOffer(offer);
 
+    expect(showHandedOffPrompt).not.toHaveBeenCalled();
     expect(setPendingInitialPrompt).not.toHaveBeenCalled();
   });
 
@@ -536,6 +559,7 @@ describe("acceptLaunchOffer", () => {
 
     expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
     expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
+    expect(showHandedOffPrompt).not.toHaveBeenCalled();
     expect(setPendingInitialPrompt).not.toHaveBeenCalled();
   });
 
@@ -552,6 +576,7 @@ describe("acceptLaunchOffer", () => {
 
     expect(bridge.confirmLaunchOffer).not.toHaveBeenCalled();
     expect(bridge.declineLaunchOffer).toHaveBeenCalledWith(7);
+    expect(showHandedOffPrompt).not.toHaveBeenCalled();
     expect(setPendingInitialPrompt).not.toHaveBeenCalled();
   });
 

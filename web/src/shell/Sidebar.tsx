@@ -18,6 +18,12 @@ import {
 } from "@/lib/sessionFamilies";
 import { filterSessionScope } from "@/lib/sessionVisibility";
 import { isTempConvId } from "@/lib/tempConversationId";
+import {
+  forkSourceRegistrations,
+  hasPendingForkSources,
+  subscribeForkSources,
+  takeListedForkSources,
+} from "@/lib/forkSources";
 import { useGridSessions } from "@/grid/GridSessionsContext";
 import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
@@ -443,6 +449,7 @@ import {
   groupConversations,
   MAX_STORED_COLLAPSED_SESSION_FAMILIES,
   moveCustomOrder,
+  placeForksBelowSources,
   orderByPinnedTimestamp,
   appendPinWrites,
   pinOrderWrites,
@@ -598,6 +605,8 @@ const EnclosingProjectFolderContext = createContext<{ id: string | null; name: s
 // `useViewerId` (an identity-resolve effect) per instance.
 const IsMobileContext = createContext<boolean>(false);
 const ViewerIdContext = createContext<string | null>(null);
+// The viewer /v1/me resolved. Leave revokes this id, never one inferred from rows.
+const ResolvedViewerIdContext = createContext<string | null>(null);
 const ServerInfoContext = createContext<ReturnType<typeof useServerInfo>>("loading");
 const RowActivationContext = createContext<
   (id: string, event: MouseEvent<HTMLAnchorElement>, href: string, suppressScroll?: boolean) => void
@@ -662,6 +671,7 @@ function SidebarRowDataProvider({
   show,
   isMobile,
   viewerId,
+  resolvedViewerId,
   serverInfo,
   onActivate,
   suppressedScrollIdRef,
@@ -676,6 +686,7 @@ function SidebarRowDataProvider({
   show: readonly SidebarShowField[];
   isMobile: boolean;
   viewerId: string | null;
+  resolvedViewerId: string | null;
   serverInfo: ReturnType<typeof useServerInfo>;
   onActivate: ContextType<typeof RowActivationContext>;
   suppressedScrollIdRef: RefObject<string | null>;
@@ -700,7 +711,11 @@ function SidebarRowDataProvider({
                             value={worktreeStatusEnabled}
                           >
                             <ScopedStableNavigation>
-                              <SessionActionsProvider>{children}</SessionActionsProvider>
+                              <SessionActionsProvider>
+                                <ResolvedViewerIdContext.Provider value={resolvedViewerId}>
+                                  {children}
+                                </ResolvedViewerIdContext.Provider>
+                              </SessionActionsProvider>
                             </ScopedStableNavigation>
                           </SidebarWorktreeStatusEnabledContext.Provider>
                         </NestMoveContext.Provider>
@@ -2631,6 +2646,22 @@ function ProjectFolder({
         </p>
       </div>
     );
+  } else if (query.isError) {
+    footer = (
+      <div className="pl-6">
+        <p className={cn(SIDEBAR_ROW, "flex w-full items-center gap-1 text-left text-destructive")}>
+          Couldn't load sessions.
+          <button
+            type="button"
+            className="font-medium underline-offset-4 hover:underline disabled:opacity-50"
+            disabled={query.isFetching}
+            onClick={() => void query.refetch()}
+          >
+            Retry
+          </button>
+        </p>
+      </div>
+    );
   } else if (pageSize === undefined) {
     footer = (
       <InfiniteScrollSentinel
@@ -2744,7 +2775,7 @@ function ProjectFolder({
               : undefined
           }
           emptyMessage={
-            loadingFirstPage ? undefined : archived ? (
+            loadingFirstPage || query.isError ? undefined : archived ? (
               "No archived sessions"
             ) : placeholder ? (
               "No sessions"
@@ -3266,6 +3297,8 @@ function ConversationList({
     pinned: pinnedQuery,
     sharedActive,
     splitShared,
+    viewerId,
+    resolvedViewerId,
   } = useSidebarData();
   const updateView = useStableCallback((patch: Partial<SidebarViewPreferences>) => {
     // Regrouping swaps which sections (and selection scopes) exist, so leave
@@ -4954,6 +4987,39 @@ function ConversationList({
       ),
     [projection],
   );
+  // Custom saves a fork made in this tab right below its source once a list
+  // shows it; a folder lists its window members and its own loaded rows. A
+  // list can show the fork before the fork request returns, so registering
+  // its source checks again.
+  const forkRegistrations = useSyncExternalStore(subscribeForkSources, forkSourceRegistrations);
+  const placeListedForks = useStableCallback(() => {
+    if (!hasPendingForkSources()) return;
+    const lists = [
+      loadedSections.sessions,
+      ...loadedSections.projectGroups.map((group) => [
+        ...group.conversations,
+        ...(folderConversations.get(group.name)?.conversations ?? []),
+      ]),
+    ];
+    const forkSources = takeListedForkSources((forkId) =>
+      lists.some((list) => list.some((row) => row.id === forkId)),
+    );
+    if (forkSources.size === 0 || view.ordering !== "custom" || !view.custom) return;
+    const custom = placeForksBelowSources(
+      view.custom,
+      orderingRows(),
+      lists,
+      loadedSections.groupTitles,
+      forkSources,
+      activeOverride,
+      frozenKeys,
+    );
+    if (custom) saveView({ custom });
+  });
+  useLayoutEffect(
+    () => placeListedForks(),
+    [loadedSections, folderConversations, forkRegistrations, placeListedForks],
+  );
 
   // The projects-scope selection pool: the folders' own rendered rows (the
   // authoritative, possibly-out-of-window set) unioned with the global-derived
@@ -5568,6 +5634,7 @@ function ConversationList({
       show={view.show}
       isMobile={isMobile}
       viewerId={viewerId}
+      resolvedViewerId={resolvedViewerId}
       serverInfo={serverInfo}
       onActivate={activateRow}
       suppressedScrollIdRef={suppressedScrollIdRef}
@@ -9155,10 +9222,8 @@ function ConversationRowImpl({
   // effective-permission level, so rename/share/move/drag are owner-only and
   // non-owners get a read-only row. (Finer-grained edit/manage affordances
   // live on the open-session view, which fetches the caller's real level.)
-  // Also the id Leave revokes: leaving is a self-revoke, so it needs the
-  // viewer's own id — resolved by the time a non-owned row renders, since
-  // `isOwner` below is derived from it. From context (ViewerIdContext).
   const viewerId = useContext(ViewerIdContext);
+  const resolvedViewerId = useContext(ResolvedViewerIdContext);
   const isOwner = isOwnedByViewer(conversation, viewerId);
   // Server-wide sharing kill switch (OMNIGENT_SHARING_MODE=off) reported by
   // /v1/info — disables the row's Share item even for managers. Fail open
@@ -9242,7 +9307,7 @@ function ConversationRowImpl({
   } = useSessionActions({
     conversation,
     label,
-    viewerId,
+    viewerId: resolvedViewerId,
     serverInfo,
     // Leaving the open session leaves its view, as ⌘K's actions do.
     onLeave: isActive
@@ -11351,7 +11416,7 @@ function BulkActionBar({
   const bulkDelete = useBulkDeleteConversations();
   const bulkMove = useBulkMoveToProject();
   const { data: projects = [] } = useProjects();
-  const viewerId = useViewerId();
+  const { viewerId } = useSidebarData();
 
   const selectedConversations = useMemo(
     () => allConversations.filter((c) => !c.provisional && selectedIds.has(c.id)),

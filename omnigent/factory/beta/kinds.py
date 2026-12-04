@@ -1,4 +1,4 @@
-"""The beta document kinds, event streams and work queues, with the limits the store enforces.
+"""The beta document kinds and event streams, with the limits the store enforces.
 
 This is the one registry of stored codes: features add their entries here and keep
 none of their own. Codes are stored and imported by name, so entries are append-only:
@@ -66,6 +66,11 @@ SLACK_ID = external_id("slack_id", "[A-Z0-9]{1,32}", "C0123456789")
 SLACK_TS = external_id("slack_ts", r"[0-9]{1,12}\.[0-9]{1,8}", "1700000000.000100")
 #: A session id in its public form, kept as an opaque token and never parsed.
 SESSION_ID = external_id("session_id", "[0-9A-Za-z_-]{1,64}", "0e5d2c9a7b8f4e3d9c1a2b3c4d5e6f70")
+
+#: An opaque id for one reply from a deployment's reply tool.
+REPLY_ID = external_id("reply_id", "[0-9a-z-]{1,64}", "reply-0e5d2c9a7b8f")
+#: An hourly marker prefix, padded so that keys sort by UTC hour.
+HOUR = KeyPart("hour", "h[0-9]{7}", "h0500000")
 
 
 @dataclass(frozen=True)
@@ -185,33 +190,15 @@ class EventStream:
     burst: int = 50
 
 
-@dataclass(frozen=True)
-class WorkQueue:
-    """A leased work queue.
-
-    :param code: Stored queue code.
-    :param max_attempts: Claims an item gets before it becomes a dead letter.
-    :param lease_seconds: How long a claim holds an item before it is due again.
-    :param backoff_seconds: The first retry's delay; each later retry doubles it.
-    :param writes_per_second: Per-pod token-bucket refill for each (project, queue).
-    :param burst: Per-pod token-bucket size.
-    """
-
-    code: int
-    max_attempts: int = 5
-    lease_seconds: int = 60
-    backoff_seconds: int = 30
-    writes_per_second: float = 2.0
-    burst: int = 20
-
-
 #: The store's own per-(scope, kind) and per-scope document counters.
 COUNTER_KIND_CODE = 0
-#: Queue items that ran out of attempts, kept as documents until they expire.
+#: Reserved for old dead-letter documents. Never reuse this kind code.
 DEAD_LETTER_KIND_CODE = 1
 #: Worker leases, one queue row per worker.
 LEASE_QUEUE_CODE = 0
-#: The first code a feature's kind, stream or queue may take.
+#: Queue code 100 held slack_out. It must never be reused.
+RESERVED_QUEUE_CODES = frozenset({100})
+#: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
 #: Feature document kinds by name. A later change brings back the Inbox's attention
@@ -227,9 +214,18 @@ DOC_KINDS: dict[str, DocKind] = {
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
     # A project's link to one Slack channel; its payload names the channel.
     "slack_binding": DocKind(code=105, cap=50, key=key_format(ID)),
-    # Binding, then the thread's or message's Slack timestamp.
+    # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
-    "slack_msg": DocKind(code=107, cap=20_000, key=key_format(ID, SLACK_TS), ttl_days=30),
+    # Two documents per reply, enough for 20 replies an hour over 30 days.
+    "slack_msg": DocKind(
+        code=107,
+        cap=30_000,
+        key=one_of(
+            key_format(literal("r"), REPLY_ID),
+            key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
+        ),
+        ttl_days=30,
+    ),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
@@ -250,6 +246,8 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
         held_by=HeldBy("slack_binding", "channel_id"),
     ),
+    # One rolling read window per source project, retained through a short outage.
+    "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
 }
 
 
@@ -273,9 +271,5 @@ check_doc_kinds(DOC_KINDS)
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
-}
-
-#: Feature work queues by name.
-QUEUES: dict[str, WorkQueue] = {
-    "slack_out": WorkQueue(code=100),
+    "board_reads": EventStream(code=103, ttl_days=30),
 }

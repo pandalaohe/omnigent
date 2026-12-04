@@ -10,7 +10,6 @@ import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -25,7 +24,6 @@ from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
     SqlBetaFactoryEvent,
-    SqlBetaFactoryQueue,
 )
 from omnigent.db.db_models import (
     SqlPreference,
@@ -128,6 +126,33 @@ def test_documents_replace_by_key_and_list_in_key_order(
         store.put_doc(project, "note", "d", {"text": "unversioned"})
     with pytest.raises(BetaStoreError):
         store.put_doc(project, "unknown", "d", {"v": 1})
+
+
+def test_insert_only_documents_preserve_existing_rows_and_caps(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    db_uri: str,
+    closed: set[str],
+) -> None:
+    for index in range(5):
+        assert store.put_doc(project, "note", f"k{index}", {"v": 2}, insert_only=True)
+    before = _docs(db_uri, project, kinds.DOC_KINDS["note"].code)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert not store.put_doc(project, "note", "k0", {"v": 1}, insert_only=True)
+    assert not any(
+        sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
+    )
+    assert _docs(db_uri, project, kinds.DOC_KINDS["note"].code) == before
+    with pytest.raises(BetaCapError):
+        store.put_doc(project, "note", "k5", {"v": 1}, insert_only=True)
+    assert {
+        key: value[0]["n"]
+        for key, value in _docs(db_uri, project, kinds.COUNTER_KIND_CODE).items()
+    } == {kinds.DOC_KINDS["note"].code.to_bytes(2, "big"): 5, b"total": 5}
+    closed.add(project)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert not store.put_doc(project, "note", "new", {"v": 1}, insert_only=True)
+    assert statements == []
 
 
 def test_document_caps_count_new_keys_exactly(
@@ -360,11 +385,13 @@ def test_forgetting_a_scope_leaves_only_expiring_documents_and_counters(
     assert new is not None and new != old
     assert store.list_docs(new, "user_note").items == []
     clock.now += 31 * 86_400
-    # Small batches remove the documents before their counters.
+    # A full walk passes kept counters, then the next walk removes them.
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
     deleted = 0
-    while count := store.purge_steps()[0]().deleted:
-        deleted += count
+    for _ in range(2):
+        step = store.purge_steps()[0]
+        while (batch := step()).scanned:
+            deleted += batch.deleted
     assert deleted == 3
     with get_or_create_engine(db_uri).connect() as connection:
         assert (
@@ -453,7 +480,10 @@ def test_a_rewrite_between_purge_batches_keeps_its_place_under_the_caps(
         store.put_doc(scope, "user_note", key, {"v": 1})
     clock.now += 31 * 86_400
     monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
-    assert store.purge_steps()[0]().deleted == 1
+    step = store.purge_steps()[0]
+    assert step().deleted == 0
+    assert step().deleted == 0
+    assert step().deleted == 1
     assert store.get_doc(scope, "user_note", "a") is None
     assert store.get_doc(scope, "user_note", "b") is not None
     store.put_doc(scope, "user_note", "b", {"v": 2})
@@ -462,6 +492,349 @@ def test_a_rewrite_between_purge_batches_keeps_its_place_under_the_caps(
         store.put_doc(scope, "user_note", f"k{index}", {"v": 1})
     with pytest.raises(BetaCapError):
         store.put_doc(scope, "user_note", "too_many", {"v": 1})
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_purge_reads_a_bounded_page_before_checking_each_counter_scope(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+    live: bool,
+) -> None:
+    scope = store.ensure_user_scope("alice@example.test")
+    assert scope is not None
+    store.put_doc(scope, "user_note", "a", {"v": 1})
+    later = "f" * 32
+    store.put_doc(later, "seen", "later", {"v": 1})
+    clock.now += 31 * 86400
+    if live:
+        # Leave counters expired while the document remains live.
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlBetaFactoryDoc)
+                .where(SqlBetaFactoryDoc.project_id == scope, SqlBetaFactoryDoc.kind > 0)
+                .values(expires_day=day_of(clock.now) + 30)
+            )
+    limits = []
+
+    def record_limits(
+        _conn: Any, _cursor: Any, sql: str, parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if "ORDER BY beta_factory_docs.expires_day" in sql:
+            limits.append(context.compiled.params["param_1"])
+        if store._engine.dialect.name == "mysql" and (
+            "ORDER BY beta_factory_docs.expires_day" in sql
+            or "ORDER BY beta_factory_docs.kind" in sql
+        ):
+            print("Purge SQL:", sql, "Parameters:", parameters)
+
+    sa.event.listen(store._engine, "before_cursor_execute", record_limits)
+    try:
+        with recorded_statements(engines=[store._engine]) as statements:
+            result = store.purge_steps()[0]()
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record_limits)
+    assert limits == [200]
+    selects = [sql for sql in statements if sql.startswith("SELECT")]
+    page = selects[0]
+    assert "EXISTS" not in page.upper() and page.upper().count("SELECT") == 1
+    assert "LIMIT" in page.upper() and result.scanned == (3 if live else 4)
+    seeks = [sql for sql in selects if "ORDER BY beta_factory_docs.kind" in sql]
+    assert len(seeks) == 1  # Both counters share one scope check.
+    assert "LIMIT" in seeks[0]
+    if store._engine.dialect.name == "mysql":
+        assert "FORCE INDEX (ix_beta_factory_docs_expiry)" in page
+        assert "FORCE INDEX (PRIMARY)" in seeks[0]
+    assert store.get_doc(later, "seen", "later") is None
+    with get_or_create_engine(db_uri).connect() as connection:
+        rows = (
+            connection.execute(
+                sa.select(SqlBetaFactoryDoc.kind).where(SqlBetaFactoryDoc.project_id == scope)
+            )
+            .scalars()
+            .all()
+        )
+    assert len(rows) == (3 if live else 0)
+    assert result.deleted == (1 if live else 4)
+
+
+def test_kept_counters_do_not_stop_the_purge_cursor(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope = store.ensure_user_scope("alice@example.test")
+    assert scope is not None
+    store.put_doc(scope, "user_note", "live", {"v": 1})
+    store.put_doc("f" * 32, "seen", "expired", {"v": 1})
+    clock.now += 31 * 86400
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.project_id == scope, SqlBetaFactoryDoc.kind > 0)
+            .values(expires_day=day_of(clock.now) + 30)
+        )
+    monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+    step = store.purge_steps()[0]
+    for _ in range(2):
+        page = step()
+        assert page.scanned == 1 and page.deleted == 0 and page.cursor is not None
+    assert step().deleted == 1
+    assert step().scanned == 0
+    assert store.get_doc(scope, "user_note", "live") is not None
+
+
+@pytest.mark.parametrize("batch_writer", [False, True])
+def test_insert_waits_for_purge_then_recreates_the_counters(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    db_uri: str,
+    batch_writer: bool,
+) -> None:
+    if store._engine.dialect.name not in {"postgresql", "mysql"}:
+        pytest.skip("requires independent row locks")
+    store.put_doc(project, "seen", "old", {"v": 1})
+    store.delete_doc(project, "seen", "old")
+    clock.now += 31 * 86400
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.project_id == project)
+            .values(expires_day=day_of(clock.now) - 1)
+        )
+    attempting, finished = threading.Event(), threading.Event()
+    writer_thread = None
+    future = None
+
+    def insert() -> None:
+        nonlocal writer_thread
+        writer_thread = threading.get_ident()
+        try:
+            with workspace_scope(0):
+                if batch_writer:
+                    assert store.add_to_totals(project, "seen", {"new": 1}, field="n")
+                else:
+                    assert store.put_doc(project, "seen", "new", {"v": 1})
+        finally:
+            finished.set()
+
+    def before(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if threading.get_ident() == writer_thread and "FOR UPDATE" in sql:
+            # The first document lookup may finish; the counter lookup must wait.
+            if "beta_factory_docs.payload" in sql and "doc_key IN" not in sql:
+                attempting.set()
+
+    def after(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        nonlocal future
+        if "ORDER BY beta_factory_docs.expires_day" in sql:
+            assert "EXISTS" not in sql.upper()
+            future = pool.submit(insert)
+            assert attempting.wait(10)
+            assert not finished.wait(0.2)
+
+    with ThreadPoolExecutor(1) as pool:
+        sa.event.listen(store._engine, "before_cursor_execute", before)
+        sa.event.listen(store._engine, "after_cursor_execute", after)
+        try:
+            assert store.purge_steps()[0]().deleted == 2
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", before)
+            sa.event.remove(store._engine, "after_cursor_execute", after)
+        assert future is not None
+        future.result(timeout=20)
+    with get_or_create_engine(db_uri).connect() as connection:
+        counters = (
+            connection.execute(
+                sa.select(SqlBetaFactoryDoc.payload).where(
+                    SqlBetaFactoryDoc.project_id == project, SqlBetaFactoryDoc.kind == 0
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert counters == [{"v": 1, "n": 1}, {"v": 1, "n": 1}]
+    assert store.get_doc(project, "seen", "new") is not None
+
+
+@pytest.mark.parametrize("resume_writer_before_purge", [False, True])
+def test_purge_skips_a_scope_when_a_writer_holds_its_kind_counter(
+    store: SqlAlchemyBetaFactoryStore,
+    clock: FakeClock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    resume_writer_before_purge: bool,
+) -> None:
+    if store._engine.dialect.name not in {"postgresql", "mysql"}:
+        pytest.skip("requires independent row locks")
+    scope = store.ensure_user_scope("alice@example.test")
+    healthy = store.ensure_user_scope("bob@example.test")
+    assert scope is not None and healthy is not None
+    for owner in (scope, healthy):
+        store.put_doc(owner, "user_note", "old", {"v": 1})
+    clock.now += 31 * 86400
+    kind_locked, page_locked = threading.Event(), threading.Event()
+    release_writer, release_purge = threading.Event(), threading.Event()
+    total_attempted = threading.Event()
+    writer_thread = None
+    original_move = store._move_counter
+
+    def move(
+        session: Any,
+        workspace: int,
+        project: str,
+        key: bytes,
+        delta: int,
+        cap: int | None,
+        now: int,
+    ) -> None:
+        if threading.get_ident() == writer_thread and key == beta_store._TOTAL_KEY:
+            kind_locked.set()
+            assert release_writer.wait(15)
+            total_attempted.set()
+        original_move(session, workspace, project, key, delta, cap, now)
+
+    def insert() -> None:
+        nonlocal writer_thread
+        writer_thread = threading.get_ident()
+        with workspace_scope(0):
+            assert store.put_doc(scope, "user_note", "new", {"v": 1})
+
+    def purge() -> Any:
+        with workspace_scope(0):
+            return store.purge_steps()[0]()
+
+    def after_page(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if "ORDER BY beta_factory_docs.expires_day" in sql:
+            page_locked.set()
+            assert release_purge.wait(15)
+
+    def record_locks(
+        _conn: Any, _cursor: Any, sql: str, parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if sql.startswith("SELECT beta_factory_docs.doc_key") and "SKIP LOCKED" in sql:
+            assert context.compiled.params["param_1"] <= beta_store.DELETE_BATCH
+            assert "beta_factory_docs.doc_key IN" in sql
+            print("Counter lock SQL:", sql, "Parameters:", parameters)
+
+    monkeypatch.setattr(store, "_move_counter", move)
+    sa.event.listen(store._engine, "after_cursor_execute", after_page)
+    sa.event.listen(store._engine, "before_cursor_execute", record_locks)
+    with ThreadPoolExecutor(2) as pool:
+        writer = pool.submit(insert)
+        try:
+            assert kind_locked.wait(10)
+            with recorded_statements(engines=[store._engine]) as statements:
+                purger = pool.submit(purge)
+                assert page_locked.wait(10)
+                if resume_writer_before_purge:
+                    release_writer.set()
+                    assert total_attempted.wait(10)
+                release_purge.set()
+                result = purger.result(timeout=5)
+        finally:
+            release_purge.set()
+            release_writer.set()
+            sa.event.remove(store._engine, "after_cursor_execute", after_page)
+            sa.event.remove(store._engine, "before_cursor_execute", record_locks)
+        writer.result(timeout=15)
+    assert result.deleted == 3  # Only the healthy scope is removed.
+    assert result.scanned == 5
+    assert any("SKIP LOCKED" in sql and "doc_key IN" in sql for sql in statements)
+    rollbacks = [sql for sql in statements if sql.startswith("ROLLBACK TO SAVEPOINT")]
+    assert len(rollbacks) == 1
+    print("Scope rollback SQL:", rollbacks[0])
+    assert store.get_doc(scope, "user_note", "old") is not None
+    assert store.get_doc(scope, "user_note", "new") is not None
+    with get_or_create_engine(db_uri).connect() as connection:
+        counters = (
+            connection.execute(
+                sa.select(SqlBetaFactoryDoc.payload).where(
+                    SqlBetaFactoryDoc.project_id == scope, SqlBetaFactoryDoc.kind == 0
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert (
+            connection.execute(
+                sa.select(sa.func.count())
+                .select_from(SqlBetaFactoryDoc)
+                .where(SqlBetaFactoryDoc.project_id == healthy)
+            ).scalar_one()
+            == 0
+        )
+    assert counters == [{"v": 1, "n": 2}, {"v": 1, "n": 2}]
+    # Lock contention does not exclude the scope from the next walk.
+    assert store.purge_steps()[0]().deleted == 1
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert connection.execute(
+            sa.select(SqlBetaFactoryDoc.payload).where(
+                SqlBetaFactoryDoc.project_id == scope, SqlBetaFactoryDoc.kind == 0
+            )
+        ).scalars().all() == [{"v": 1, "n": 1}, {"v": 1, "n": 1}]
+
+
+@pytest.mark.parametrize("kind", ["seen", "ws_note"])
+def test_purge_leaves_missing_counters_alone_without_waiting_for_an_insert(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    kind: str,
+    clock: FakeClock,
+    db_uri: str,
+) -> None:
+    scope = project if kind == "seen" else WORKSPACE_SCOPE
+    store.put_doc(scope, kind, "old", {"v": 1})
+    table = SqlBetaFactoryDoc
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(sa.delete(table).where(table.project_id == scope, table.kind == 0))
+    clock.now += 31 * 86400
+
+    def purge() -> Any:
+        with workspace_scope(0):
+            return store.purge_steps()[0]()
+
+    def record(
+        _conn: Any, _cursor: Any, sql: str, parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if sql.startswith("SELECT beta_factory_docs.doc_key"):
+            assert context.compiled.params["param_1"] == 1
+            print("Counter read SQL:", sql, "Parameters:", parameters)
+
+    with ThreadPoolExecutor(1) as pool:
+        with get_or_create_engine(db_uri).connect() as connection:
+            transaction = connection.begin()
+            try:
+                if store._engine.dialect.name in {"postgresql", "mysql"}:
+                    # The counter is absent to plain reads while this insert is uncommitted.
+                    connection.execute(
+                        sa.insert(table).values(
+                            workspace_id=0,
+                            project_id=scope,
+                            kind=0,
+                            doc_key=kinds.DOC_KINDS[kind].code.to_bytes(2, "big"),
+                            payload={"v": 1, "n": 0},
+                            updated_at=int(clock.now),
+                        )
+                    )
+                sa.event.listen(store._engine, "before_cursor_execute", record)
+                try:
+                    with recorded_statements(engines=[store._engine]) as statements:
+                        result = pool.submit(purge).result(timeout=5)
+                finally:
+                    sa.event.remove(store._engine, "before_cursor_execute", record)
+            finally:
+                transaction.rollback()
+    assert result.deleted == 1
+    assert not any(sql.startswith("INSERT") for sql in statements)
+    with get_or_create_engine(db_uri).connect() as connection:
+        assert (
+            connection.execute(
+                sa.select(sa.func.count()).select_from(table).where(table.project_id == scope)
+            ).scalar_one()
+            == 0
+        )
 
 
 def test_scope_reads_and_creation_are_gated_without_queries(
@@ -563,15 +936,6 @@ def test_oversized_values_are_refused_without_counting(
         store.append_events(project, "usage", [oversized])
     with pytest.raises(BetaValueTooLargeError):
         store.append_events(project, "usage", [{"v": 1}, oversized])
-    with pytest.raises(BetaValueTooLargeError):
-        store.enqueue("jobs", project, {"v": 1, "blob": os.urandom(12_000).hex()})
-    with store._engine.connect() as connection:
-        assert (
-            connection.execute(
-                sa.select(SqlBetaFactoryQueue.id).where(SqlBetaFactoryQueue.project_id == project)
-            ).first()
-            is None
-        )
     day = day_of(clock.now)
     assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert store.get_doc(project, "note", "big") is None
@@ -596,29 +960,8 @@ def test_document_writes_are_rate_limited_per_project_and_kind(
     assert store.put_doc(project, "note", "a", {"v": 3}) is True
 
 
-def test_queue_writes_are_rate_limited_per_project_and_queue(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    limited = replace(kinds.QUEUES["jobs"], writes_per_second=1.0, burst=2)
-    monkeypatch.setitem(kinds.QUEUES, "jobs", limited)
-    monkeypatch.setitem(kinds.QUEUES, "other", replace(limited, code=902))
-    assert store.enqueue("jobs", project, {"v": 1}) is not None
-    assert store.enqueue("jobs", project, {"v": 1}) is not None
-    with pytest.raises(BetaRateLimitError):
-        store.enqueue("jobs", project, {"v": 1})
-    assert store.enqueue("jobs", uuid.uuid4().hex, {"v": 1}) is not None
-    assert store.enqueue("other", project, {"v": 1}) is not None
-    clock.now += 1
-    assert store.enqueue("jobs", project, {"v": 1}) is not None
-    with pytest.raises(BetaRateLimitError):
-        store.enqueue("jobs", project, {"v": 1})
-
-
 def test_events_append_to_their_day_and_read_in_bounded_pages(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, record_property: Any
 ) -> None:
     day = day_of(clock.now)
     assert store.append_events(project, "usage", [{"v": 1, "n": n} for n in range(3)]) == 3
@@ -645,6 +988,126 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
         store.read_events(project, "usage", first_day=day, last_day=day + 31)
     with pytest.raises(BetaStoreError):
         store.append_events(project, "usage", [{"v": 1}] * 51)
+
+    # A cursor outside the requested days must not change the selected window.
+    before = store.read_events(
+        project, "usage", first_day=day, last_day=day + 1, after=f"{day - 1}:" + "f" * 32
+    )
+    assert [(event.day, event.id) for event in before.items] == [
+        (event.day, event.id) for page in pages for event in page
+    ]
+    assert (
+        store.read_events(
+            project, "usage", first_day=day, last_day=day + 1, after=f"{day + 2}:" + "0" * 32
+        ).items
+        == []
+    )
+    if store._engine.dialect.name == "sqlite":
+        with store._engine.connect() as connection:
+            template = dict(
+                connection.execute(sa.select(SqlBetaFactoryEvent.__table__).limit(1))
+                .mappings()
+                .one()
+            )
+        deep_project = uuid.uuid4().hex
+        steps: dict[int, int] = {}
+        plans: dict[int, list[str]] = {}
+        instructions: list[int] = []
+        connections: set[Any] = set()
+        reads: list[tuple[str, Any]] = []
+
+        def capture(connection: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
+            if sql.startswith("SELECT") and "FROM beta_factory_events" in sql:
+                reads.append((sql, parameters))
+                raw = connection.connection.driver_connection
+                connections.add(raw)
+                raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
+
+        for earlier_rows in (1000, 10000):
+            start = 0 if earlier_rows == 1000 else 1000
+            rows = [
+                dict(template, project_id=deep_project, day=day, id=f"{index:032x}")
+                for index in range(start, earlier_rows)
+            ]
+            if start == 0:
+                rows.extend(
+                    dict(template, project_id=deep_project, day=day + 1, id=f"{index:032x}")
+                    for index in range(3)
+                )
+            with store._engine.begin() as connection:
+                connection.execute(sa.insert(SqlBetaFactoryEvent.__table__), rows)
+                connection.exec_driver_sql("ANALYZE beta_factory_events")
+            instructions.clear()
+            connections.clear()
+            reads.clear()
+
+            sa.event.listen(store._engine, "before_cursor_execute", capture)
+            try:
+                page = store.read_events(
+                    deep_project,
+                    "usage",
+                    first_day=day,
+                    last_day=day + 1,
+                    after=f"{day + 1}:" + "0" * 32,
+                    limit=1,
+                )
+                assert [event.id for event in page.items] == [f"{1:032x}"]
+                assert page.next_cursor == f"{day + 1}:{1:032x}"
+                assert instructions, "Measure the connection the store actually uses"
+                steps[earlier_rows] = len(instructions)
+            finally:
+                sa.event.remove(store._engine, "before_cursor_execute", capture)
+                for raw in connections:
+                    raw.set_progress_handler(None, 0)
+            with store._engine.connect() as connection:
+                plans[earlier_rows] = [
+                    str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, args).all())
+                    for sql, args in reads
+                ]
+        record_property("continuation_vm_steps", str(steps))
+        record_property("continuation_plans", str(plans))
+        assert max(steps.values()) < 1000, (steps, plans)
+        assert steps[10000] <= steps[1000] * 2 + 100, (steps, plans)
+
+
+@pytest.mark.parametrize(
+    "day",
+    [
+        "2147483648",
+        "9223372036854775808",
+        "-2147483649",
+        "-9223372036854775809",
+        "day",
+        "+1",
+        "1_0",
+        " 1",
+        "١",
+        "00000000000",
+    ],
+)
+def test_event_cursors_refuse_invalid_days_before_reading(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, day: str
+) -> None:
+    today = day_of(clock.now)
+    with recorded_statements(engines=(store._engine,)) as statements:
+        with pytest.raises(BetaStoreError, match=r"^malformed cursor$"):
+            store.read_events(
+                project, "usage", first_day=today, last_day=today, after=f"{day}:" + "b" * 32
+            )
+    assert statements == []
+
+
+@pytest.mark.parametrize("day", [0, 2**31 - 1])
+def test_event_cursors_accept_the_day_columns_bounds(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, day: int
+) -> None:
+    today = day_of(clock.now)
+    assert (
+        store.read_events(
+            project, "usage", first_day=today, last_day=today, after=f"{day}:" + "b" * 32
+        ).items
+        == []
+    )
 
 
 @pytest.mark.parametrize("stream", ["usage", "slack_audit"])
@@ -790,57 +1253,6 @@ def test_rows_are_scoped_to_their_workspace(
             assert store.put_doc(project, "note", f"k{index}", {"v": 1}) is True
 
 
-def test_queue_mutations_leave_other_workspaces_unchanged(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    clock: FakeClock,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with workspace_scope(1):
-        queued = {store.enqueue("jobs", project, {"v": 1}) for _ in range(3)}
-    with workspace_scope(2):
-        assert store.claim("jobs") == []
-        local_id = store.enqueue("jobs", project, {"v": 1})
-        [local] = store.claim("jobs")
-        assert local.id == local_id
-        store.retry(local)
-        clock.now += 10
-        [local] = store.claim("jobs")
-        assert store.ack(local)
-    with workspace_scope(1):
-        items = store.claim("jobs")
-        assert {item.id for item in items} == queued
-    rows = (
-        sa.select(SqlBetaFactoryQueue)
-        .where(SqlBetaFactoryQueue.workspace_id == 1)
-        .order_by(SqlBetaFactoryQueue.id)
-    )
-    with get_or_create_engine(db_uri).connect() as connection:
-        before = connection.execute(rows).all()
-    with workspace_scope(2):
-        assert store.ack(items[0]) is False
-        store.retry(items[1])
-        with monkeypatch.context() as patch:
-            patch.setitem(kinds.QUEUES, "jobs", replace(kinds.QUEUES["jobs"], max_attempts=1))
-            store.retry(items[2])
-        assert store.claim("jobs") == []
-        assert _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, workspace=2) == {}
-    with get_or_create_engine(db_uri).connect() as connection:
-        assert connection.execute(rows).all() == before
-    with workspace_scope(1):
-        assert store.claim("jobs") == []
-        assert all(store.ack(item) for item in items)
-        dead = store.enqueue("jobs", project, {"v": 1})
-        [item] = store.claim("jobs")
-        with monkeypatch.context() as patch:
-            patch.setitem(kinds.QUEUES, "jobs", replace(kinds.QUEUES["jobs"], max_attempts=1))
-            store.retry(item)
-        assert f"901:{dead}".encode() in _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, 1)
-    with workspace_scope(2):
-        assert _docs(db_uri, project, kinds.DEAD_LETTER_KIND_CODE, workspace=2) == {}
-
-
 def test_a_closed_gate_drops_every_call_without_a_query(
     store: SqlAlchemyBetaFactoryStore,
     project: str,
@@ -880,10 +1292,6 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     store.append_events(project, "usage", [{"v": 1}] * 3)
     other = uuid.uuid4().hex
     store.put_doc(other, "note", "a", {"v": 1})
-    queue_only = uuid.uuid4().hex
-    for owner in (project, queue_only):
-        for _ in range(3):
-            store.enqueue("jobs", owner, {"v": 1})
     closed.add(project)
     batches = []
     while deleted := store.delete_project(project):
@@ -895,15 +1303,6 @@ def test_project_delete_runs_in_bounded_batches_and_ignores_the_gate(
     assert store.list_docs(project, "note").items == []
     assert store.read_events(project, "usage", first_day=day, last_day=day).items == []
     assert store.get_doc(other, "note", "a") is not None
-    # Queue cleanup is independent of project-prefixed rows and the project gate.
-    closed.update((project, queue_only))
-    state: dict[str, Any] = {}
-    queue_batches = []
-    while not state.get("queue_complete"):
-        queue_batches.append(store.sweep_queue(state).deleted)
-    assert queue_batches == [2, 2, 2, 0]
-    with store._engine.connect() as connection:
-        assert connection.execute(sa.select(SqlBetaFactoryQueue.id)).first() is None
 
 
 def test_beta_pool_saturation_leaves_the_core_pool_free(
@@ -945,11 +1344,9 @@ def test_every_scan_is_limited(
 def test_registry_codes_are_unique_and_clear_of_the_reserved_codes() -> None:
     doc_codes = [kind.code for kind in kinds.DOC_KINDS.values()]
     stream_codes = [stream.code for stream in kinds.EVENT_STREAMS.values()]
-    queue_codes = [queue.code for queue in kinds.QUEUES.values()]
-    for codes in (doc_codes, stream_codes, queue_codes):
+    for codes in (doc_codes, stream_codes):
         assert len(set(codes)) == len(codes)
     assert {kinds.COUNTER_KIND_CODE, kinds.DEAD_LETTER_KIND_CODE}.isdisjoint(doc_codes)
-    assert kinds.LEASE_QUEUE_CODE not in queue_codes
 
 
 def test_registered_streams_fit_within_the_unknown_stream_retention() -> None:
@@ -1048,18 +1445,6 @@ def test_two_racing_first_writes_share_one_user_scope(
             )
     finally:
         other.close()
-
-
-def test_queue_delays_cannot_exceed_seven_days(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
-) -> None:
-    with pytest.raises(BetaStoreError, match="at most seven days"):
-        store.enqueue("jobs", project, {"v": 1}, delay_seconds=beta_store.MAX_DELAY_SECONDS + 1)
-    item = store.enqueue("jobs", project, {"v": 1}, delay_seconds=beta_store.MAX_DELAY_SECONDS)
-    clock.now += beta_store.MAX_DELAY_SECONDS - 1
-    assert store.claim("jobs") == []
-    clock.now += 1
-    assert [claimed.id for claimed in store.claim("jobs")] == [item]
 
 
 @pytest.mark.parametrize("workspace", [0, 27])

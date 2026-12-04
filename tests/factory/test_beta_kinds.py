@@ -24,13 +24,22 @@ DOC_KINDS = {
     "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None),
     "slack_binding": (105, 50, "id", "project", 2.0, 20, None),
     "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30),
-    "slack_msg": (107, 20000, "id:slack_ts", "project", 2.0, 20, 30),
+    "slack_msg": (
+        107,
+        30000,
+        "'r':reply_id | hour:slack_id:slack_ts:reply_id",
+        "project",
+        2.0,
+        20,
+        30,
+    ),
     "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None),
     "memory": (110, 1000, "hash", "project", 2.0, 20, None),
     "cost_day": (111, 20000, "day:session_id", "project", 2.0, 20, 400),
     "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
     "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
     "slack_channel": (114, 10000, "slack_id", "workspace", 2.0, 20, 30),
+    "board_read_window": (115, 500, "id", "project", 2.0, 20, 2),
 }
 # Each workspace-wide claim, and the project document field that holds it.
 HELD_BY = {"slack_channel": "slack_binding.channel_id"}
@@ -41,11 +50,10 @@ RESERVED_DOC_CODES = {109: "attention"}
 EVENT_STREAMS = {
     "usage": (100, 30, 50000, 5.0, 50),
     "slack_audit": (102, 90, 50000, 5.0, 50),
+    "board_reads": (103, 30, 50000, 5.0, 50),
 }
 # Stream codes of removed streams, so no other stream may take them.
 RESERVED_STREAM_CODES = {101: "cost"}
-# Fields: code, max_attempts, lease_seconds, backoff_seconds, writes_per_second, burst.
-QUEUES = {"slack_out": (100, 5, 60, 30, 2.0, 20)}
 
 FREE_TEXT_KEYS = ("Q4 revenue goal", "https://example.com/pr/1", "docs/plan.md", "")
 
@@ -78,11 +86,10 @@ def test_every_stored_code_and_limit_is_frozen() -> None:
     held = {name: str(kind.held_by) for name, kind in kinds.DOC_KINDS.items() if kind.held_by}
     assert held == HELD_BY
     assert _snapshot(kinds.EVENT_STREAMS) == EVENT_STREAMS
-    assert _snapshot(kinds.QUEUES) == QUEUES
 
 
 def test_codes_are_unique_per_table_and_clear_of_the_store_s_own() -> None:
-    for registry in (kinds.DOC_KINDS, kinds.EVENT_STREAMS, kinds.QUEUES):
+    for registry in (kinds.DOC_KINDS, kinds.EVENT_STREAMS):
         codes = [entry.code for entry in registry.values()]
         assert len(set(codes)) == len(codes)
         assert min(codes) >= kinds.FEATURE_CODE_MIN
@@ -152,3 +159,41 @@ def test_user_kinds_accept_a_ttl_within_30_days(ttl: int) -> None:
         ).ttl_days
         == ttl
     )
+
+
+def test_work_queues_are_removed_and_their_codes_stay_reserved() -> None:
+    assert not hasattr(kinds, "QUEUES")
+    assert not hasattr(kinds, "WorkQueue")
+    assert frozenset({100}) == kinds.RESERVED_QUEUE_CODES
+    assert kinds.LEASE_QUEUE_CODE == 0
+    assert kinds.LEASE_QUEUE_CODE not in kinds.RESERVED_QUEUE_CODES
+    assert kinds.DEAD_LETTER_KIND_CODE == 1
+    assert all(kind.code != 1 for kind in kinds.DOC_KINDS.values())
+
+
+def test_reply_keys_hold_only_an_hour_a_channel_a_thread_timestamp_and_a_reply_id() -> None:
+    key = kinds.DOC_KINDS["slack_msg"].key
+    assert key.matches("r:" + "a" * 64)
+    assert key.matches("h0500000:C0123ABC:1700000000.000100:r-1")
+    longest = f"h9999999:{'C' * 32}:{'9' * 12}.{'9' * 8}:{'a' * 64}"
+    assert key.matches(longest)
+    assert len(longest.encode()) == BETA_FACTORY_DOC_KEY_MAX_BYTES == 128
+    for wrong in (
+        "r:Reply",
+        "r:" + "a" * 65,
+        "r:a:b",
+        "r:",
+        "h500000:C0123ABC:1700000000.000100:r1",
+        "h0500000:r1",
+        "h0500000:C0123ABC:1700000000.000100:",
+        "h:0500000:C0123ABC:1700000000.000100:r1",
+        "h0500000:1700000000.000100:r1",
+        f"h0500000:{'C' * 33}:1700000000.000100:r1",
+        "h0500000:channel:1700000000.000100:r1",
+        "h0500000:C0123ABC:1700000000:r1",
+        f"h0500000:C0123ABC:{'9' * 13}.000100:r1",
+        f"h0500000:C0123ABC:1700000000.{'9' * 9}:r1",
+        "h0500000:C0123ABC:1700000000.000100:" + "a" * 65,
+        "x:r1",
+    ):
+        assert not key.matches(wrong), wrong

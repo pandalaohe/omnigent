@@ -4050,7 +4050,7 @@ function NewChatLandingContent({
   const thisMachineInList =
     thisMachineHostId != null && allHosts.some((h) => h.host_id === thisMachineHostId);
   const canConnectThisMachine = Boolean(desktopHost?.cliInstalled);
-  // The floating panel starts agents only on this Mac or in a new sandbox. In the desktop shell
+  // The floating panel offers online hosts, this Mac and new sandboxes. In the desktop shell
   // only the shell's own answer names this Mac, never the loopback guess, and a missing
   // identity names no host; outside the shell only the loopback rule applies.
   const panel = panelDestinations({
@@ -4063,11 +4063,13 @@ function NewChatLandingContent({
     sandboxesOffered: info === "loading" ? null : managedSandboxesEnabled,
   });
   const panelHostId = panel.thisMac?.hostId ?? null;
+  // The panel labels a host as this Mac only on the shell's word.
+  const thisMachineLabelHostId = floating ? panelHostId : thisMachineHostId;
   const showConnectThisMachine =
     siblingMayUseOtherHosts &&
     canConnectThisMachine &&
     (floating
-      ? // The panel trusts only the shell's identity, and can't start on other hosts.
+      ? // The panel trusts only the shell's identity, and offers this Mac beside other hosts.
         !panel.pending && panel.thisMac === null
       : !thisMachineInList && onlineHosts.length === 0);
 
@@ -4231,11 +4233,13 @@ function NewChatLandingContent({
     if (!onboardingHostSettled.current) {
       if (onboardingHost.pending) return;
       onboardingHostSettled.current = true;
+      const onboardingTarget = (hosts ?? []).find((h) => h.host_id === onboardingHost.hostId);
       if (
         onboardingHost.hostId &&
-        allowed(onboardingHost.hostId) &&
         !sandboxSelected &&
-        selectedHostId === null
+        selectedHostId === null &&
+        // The panel takes only a host it offers, like the remembered pick below.
+        (!floating || (onboardingTarget && panelAllowsHost(panelHostId, onboardingTarget)))
       ) {
         writeLastHostChoice(onboardingHost.hostId);
         setSelectedHostId(onboardingHost.hostId);
@@ -4243,14 +4247,6 @@ function NewChatLandingContent({
       }
     }
     if (sandboxSelected) return;
-    if (floating && selectedHostId !== null && !allowed(selectedHostId)) {
-      // A restored draft may name a host the panel can't start on; it takes its default instead.
-      setSelectedHostId(null);
-      setWorkspace("");
-      workspaceFromConfigRef.current = false;
-      seededHostRef.current = null;
-      return;
-    }
     if (selectedHostId !== null) return;
 
     // Read the persisted pick once, as a mount-time seed — deliberately NOT a
@@ -4274,13 +4270,13 @@ function NewChatLandingContent({
       // Wait for the list so a remembered host cannot lose to a default.
       if (hostsLoading) return;
       const stored = (hosts ?? []).find((h) => h.host_id === lastChoice);
-      if (stored && allowed(stored.host_id)) {
+      if (stored && (!floating || panelAllowsHost(panelHostId, stored))) {
         setSelectedHostId(stored.host_id);
         return;
       }
       // A transient host-list gap must not replace the saved VM with the local
       // or sandbox default. Leave the slot empty until it returns or the user picks again.
-      // The panel can't start on that host anyway, so it takes its default.
+      // The panel hides that host, so it takes its default.
       if (!floating) return;
     }
 
@@ -4289,7 +4285,10 @@ function NewChatLandingContent({
       setSandboxProvider(defaultSandboxProvider());
       return;
     }
-    const firstOnline = (hosts ?? []).find((h) => h.status === "online" && allowed(h.host_id));
+    const online = (hosts ?? []).filter((h) => h.status === "online");
+    // Prefer this Mac so the panel's default matches the shell's identity.
+    const firstOnline =
+      (floating ? online.find((h) => h.host_id === panelHostId) : undefined) ?? online[0];
     if (firstOnline) setSelectedHostId(firstOnline.host_id);
   }, [
     hosts,
@@ -7614,7 +7613,7 @@ function NewChatLandingContent({
   }, [pickerLoading, pickerSelectionError, pickerEdits]);
 
   const selectedHostDisplayName = selectedHost
-    ? displayNameForHost(selectedHost, thisMachineHostId, navigator.userAgent)
+    ? displayNameForHost(selectedHost, thisMachineLabelHostId, navigator.userAgent)
     : null;
   const projectHostUnavailable =
     configProjectId !== null &&
@@ -9099,8 +9098,11 @@ function NewChatLandingContent({
     !!host.sandbox_provider || host.name.toLowerCase().includes("cloud");
   const isReconnectRow = (host: Host) =>
     host.status === "offline" && host.host_id === thisMachineHostId && canConnectThisMachine;
-  // The panel can launch only on this Mac, so other hosts aren't offered.
-  const pickable = (host: Host) => !floating || panelAllowsHost(panel, host.host_id);
+  // The panel hides offline hosts other than this Mac; the main window offers them.
+  // The selected host stays listed (disabled while offline) so the chip's choice is visible.
+  const pickable = (host: Host) =>
+    !floating || host.host_id === selectedHostId || panelAllowsHost(panelHostId, host);
+  const hidesOfflineHosts = offlineHosts.some((host) => !pickable(host));
   // Keep the selected host and this machine's reconnect action above the fold.
   const listedHosts = [
     ...onlineHosts,
@@ -9141,12 +9143,12 @@ function NewChatLandingContent({
           }
           data-active={!sandboxSelected && host.host_id === selectedHostId ? "true" : undefined}
           title={`${host.name} — ${host.status}`}
-          className={cn("min-w-0 flex-1", reconnect && "group")}
+          className={cn("mobile-touch-target min-w-0 flex-1", reconnect && "group")}
         >
           <HostOption
             host={host}
             cloud={isCloudHostEntry(host)}
-            displayName={displayNameForHost(host, thisMachineHostId, navigator.userAgent)}
+            displayName={displayNameForHost(host, thisMachineLabelHostId, navigator.userAgent)}
             subtitle={host.host_id === arcaHostId ? "Arca instance" : undefined}
             action={
               reconnect ? (
@@ -10232,6 +10234,17 @@ function NewChatLandingContent({
                                   )}
                                 </>
                               )}
+                            </>
+                          )}
+                          {hidesOfflineHosts && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <div
+                                className="px-2 py-1 text-xs leading-[18px] text-muted-foreground/75"
+                                data-testid="new-chat-landing-offline-hosts-hint"
+                              >
+                                Offline hosts: open the main window to use them
+                              </div>
                             </>
                           )}
                           {siblingMayUseOtherHosts && (

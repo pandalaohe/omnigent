@@ -47,7 +47,7 @@ def _claim_key(project: str) -> str:
 
 
 def _write_everything(store: SqlAlchemyBetaFactoryStore, project: str) -> None:
-    """One document of every kind, an event of every stream and an item of every queue.
+    """Every key shape of every kind and an event of every stream.
 
     Each claim is written with the document that holds it, through the paired write.
     """
@@ -58,11 +58,11 @@ def _write_everything(store: SqlAlchemyBetaFactoryStore, project: str) -> None:
             payload = {"v": 1, holder.key_field: _claim_key(project)}
             assert store.put_with_claim(project, holder.kind, key, payload, claim_kind=name)
         elif name not in paired_kinds():
-            assert store.put_doc(scopes[kind.scope], name, kind.key.example(), {"v": 1}) is True
+            for shape in kind.key.shapes:
+                key = ":".join(part.example for part in shape)
+                assert store.put_doc(scopes[kind.scope], name, key, {"v": 1}) is True
     for stream in kinds.EVENT_STREAMS:
         assert store.append_events(project, stream, [{"v": 1}]) == 1
-    for queue in kinds.QUEUES:
-        assert store.enqueue(queue, project, {"v": 1}) is not None
 
 
 def test_a_project_delete_leaves_nothing_of_any_kind_or_stream(
@@ -83,11 +83,6 @@ def test_a_project_delete_leaves_nothing_of_any_kind_or_stream(
             key = _claim_key(project) if kind.held_by is not None else kind.key.example()
             doc = store.get_doc(scopes[kind.scope], name, key)
             assert doc is not None and doc.expires_day is not None
-    # Queue items go when a worker claims them, since the deleted project's gate is closed.
-    closed.add(project)
-    for queue in kinds.QUEUES:
-        assert [item.project_id for item in store.claim(queue)] == [other]
-        assert store.claim(queue) == []
     # The other project kept everything.
     assert _rows(db_uri, SqlBetaFactoryEvent, other) == len(kinds.EVENT_STREAMS)
     for name, kind in kinds.DOC_KINDS.items():
