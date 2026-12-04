@@ -28,6 +28,13 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 class ConfigChanged(Exception):
     pass
 
@@ -66,6 +73,18 @@ def _snapshots() -> dict[Path, bytes | None]:
     return _local.snapshots
 
 
+def _initial_snapshots() -> dict[Path, bytes | None]:
+    if not hasattr(_local, "initial_snapshots"):
+        _local.initial_snapshots = {}
+    return _local.initial_snapshots
+
+
+def had_config(path: Path) -> bool:
+    """Return whether ``path`` existed when the outer home lock was acquired."""
+    key = path.parent.resolve() / path.name
+    return _initial_snapshots().get(key) is not None
+
+
 def _held_locks() -> set[Path]:
     if not hasattr(_local, "held_locks"):
         _local.held_locks = set()
@@ -80,11 +99,13 @@ def home_lock(config_path: Path, *, timeout: float | None = None) -> Iterator[No
     """
     path = config_path.parent.resolve() / config_path.name
     snapshots = _snapshots()
+    initial = _initial_snapshots()
     lock_path = path.parent / ".collab-generations" / "home.lock"
     held = _held_locks()
     if lock_path in held:
         if path not in snapshots:
             snapshots[path] = _read(path)
+            initial.setdefault(path, snapshots[path])
         yield
         return
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -115,12 +136,16 @@ def home_lock(config_path: Path, *, timeout: float | None = None) -> Iterator[No
             handle.flush()
             held.add(lock_path)
             snapshots[path] = _read(path)
+            initial[path] = snapshots[path]
             yield
         finally:
             held.discard(lock_path)
             for key in tuple(snapshots):
                 if key.parent == path.parent:
                     snapshots.pop(key)
+            for key in tuple(initial):
+                if key.parent == path.parent:
+                    initial.pop(key)
             _lock(handle.fileno(), release=True)
 
 
@@ -167,21 +192,38 @@ def config_writer(
     return decorate
 
 
+def _matches_expected(actual: bytes | None, expected: bytes | str | None) -> bool:
+    if isinstance(expected, str):
+        if actual is None:
+            return False
+        try:
+            text = actual.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return text.replace("\r\n", "\n").replace("\r", "\n") == expected
+    return actual == expected
+
+
 def replace_config(
-    temporary: str | Path, path: Path, *, check_publish: Callable[[], None] | None = None
+    temporary: str | Path,
+    path: Path,
+    *,
+    check_publish: Callable[[], None] | None = None,
+    expected: bytes | str | _UnsetType | None = _UNSET,
 ) -> None:
     """Compare against the read under the home lock immediately before replacing."""
     key = path.parent.resolve() / path.name
     snapshots = _snapshots()
     if key not in snapshots:
         raise RuntimeError("Codex config replacement requires the home lock")
+    baseline = snapshots[key] if isinstance(expected, _UnsetType) else expected
     first_error: PermissionError | None = None
     for attempt in range(_REPLACE_ATTEMPTS):
-        if _read(path) != snapshots[key]:
+        if not _matches_expected(_read(path), baseline):
             raise ConfigChanged
         if check_publish is not None:
             check_publish()
-        if snapshots[key] is None:
+        if baseline is None:
             try:
                 os.link(temporary, path)
             except FileExistsError:
@@ -202,7 +244,12 @@ def replace_config(
     snapshots[key] = _read(path)
 
 
-def write_config(path: Path, content: str) -> None:
+def write_config(
+    path: Path,
+    content: str,
+    *,
+    expected: bytes | str | _UnsetType | None = _UNSET,
+) -> None:
     """Atomically publish a private copy, preserving its file permissions."""
     descriptor, temporary = tempfile.mkstemp(prefix=".config.", dir=path.parent)
     try:
@@ -212,7 +259,7 @@ def write_config(path: Path, content: str) -> None:
             os.fsync(handle.fileno())
         if path.exists():
             os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
-        replace_config(temporary, path)
+        replace_config(temporary, path, expected=expected)
     finally:
         Path(temporary).unlink(missing_ok=True)
 

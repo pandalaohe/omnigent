@@ -1,7 +1,9 @@
 import errno
+import json
 import subprocess
 import sys
 import threading
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +17,7 @@ from omnigent.harnesses.codex_native.app_server import (
 )
 from omnigent.harnesses.codex_native.bridge import _upsert_top_level_config_key
 from omnigent.harnesses.codex_native.launch_args import materialize_codex_config_profile
+from omnigent.inner import codex_config_sync
 from omnigent.inner.codex_executor import (
     _populate_codex_home_config,
     _sync_codex_role_defaults,
@@ -93,9 +96,29 @@ def test_profile_retry_restores_prepared_journal(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX interoperability")
-def test_external_holder_waits_then_skips_and_next_sync_succeeds(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("writer", ["pin", "stance", "roles", "windows"])
+def test_external_holder_waits_then_skips_and_next_sync_succeeds(
+    tmp_path, monkeypatch, caplog, writer
+):
+    monkeypatch.setattr(codex_config_sync, "load_global_config", dict)
+    source = tmp_path / "source.toml"
+    source.write_text(
+        'approval_policy = "on-request"\n'
+        "[agents]\n"
+        'default_subagent_model = "new-worker"\n'
+        "[windows]\n"
+        'sandbox = "elevated"\n'
+    )
     config = tmp_path / "config.toml"
-    original = 'model = "old"\n'
+    original = (
+        'model = "old"\n'
+        'openai_base_url = "http://127.0.0.1:9876/codex/omnigent"\n'
+        'approval_policy = "never"\n'
+        "[agents]\n"
+        'default_subagent_model = "old-worker"\n'
+        "[windows]\n"
+        'sandbox = "disabled"\n'
+    )
     config.write_text(original)
     lock = tmp_path / ".collab-generations" / "home.lock"
     lock.parent.mkdir()
@@ -112,26 +135,62 @@ def test_external_holder_waits_then_skips_and_next_sync_succeeds(tmp_path, monke
         stdout=subprocess.PIPE,
         text=True,
     )
+
+    def invoke_writer():
+        if writer == "pin":
+            return _pin_codex_config_model(tmp_path, "new-model")
+        if writer == "stance":
+            return codex_config_sync.sync_codex_config(
+                source, config, minimal_config=False, include_credentials=True
+            )
+        if writer == "roles":
+            return _sync_codex_role_defaults(source, config)
+        return _sync_codex_windows_sandbox(source, config)
+
     try:
         assert child.stdout is not None
         assert child.stdout.readline().strip() == "held"
-        monkeypatch.setattr(codex_home_lock, "_TIMEOUT", 0.02)
+        clock = 100.0
         sleeps = []
-        sleep = codex_home_lock.time.sleep
 
-        def record_wait(seconds):
+        def fake_monotonic():
+            return clock
+
+        def advance_wait(seconds):
+            nonlocal clock
             sleeps.append(seconds)
-            sleep(seconds)
+            clock += seconds
 
-        monkeypatch.setattr(codex_home_lock.time, "sleep", record_wait)
-        _pin_codex_config_model(tmp_path, "new-model")
+        monkeypatch.setattr(codex_home_lock.time, "monotonic", fake_monotonic)
+        monkeypatch.setattr(codex_home_lock.time, "sleep", advance_wait)
+        result = invoke_writer()
         assert sleeps
+        assert sum(sleeps) == pytest.approx(codex_home_lock._TIMEOUT)
         assert config.read_text() == original
         assert "lock busy" in caplog.text
+        if writer == "stance":
+            assert result == "conflict"
     finally:
         child.communicate(timeout=5)
-    _pin_codex_config_model(tmp_path, "new-model")
-    assert 'model = "new-model"' in config.read_text()
+    result = invoke_writer()
+    parsed = tomllib.loads(config.read_text())
+    assert parsed["openai_base_url"] == "http://127.0.0.1:9876/codex/omnigent"
+    if writer == "pin":
+        assert parsed["model"] == "new-model"
+    elif writer == "stance":
+        assert result == "updated"
+        assert parsed["approval_policy"] == "on-request"
+        # Kit `_holder_info` skips byte 0 (mandatory byte on Windows) and prepends `{`.
+        raw_lock = lock.read_bytes()
+        assert raw_lock.startswith(b"{")
+        holder = json.loads("{" + raw_lock[1:].decode("utf-8").strip())
+        assert isinstance(holder["pid"], int)
+        assert holder["writer_id"].startswith("pid:")
+        assert isinstance(holder["acquired_at"], (int, float))
+    elif writer == "roles":
+        assert parsed["agents"]["default_subagent_model"] == "new-worker"
+    else:
+        assert parsed["windows"]["sandbox"] == "elevated"
 
 
 def test_exception_releases_lock_and_reentry_uses_same_holder(tmp_path):
@@ -300,3 +359,233 @@ def test_replace_retry_bound_keeps_original(tmp_path, monkeypatch, winerror, cou
     assert config.read_text() == original
     assert len(errors) == count
     assert failure.value is errors[0]
+
+
+@pytest.mark.parametrize("writer", ["stance", "roles", "windows", "populate"])
+def test_sync_writers_preserve_concurrent_relay_removal(tmp_path, monkeypatch, writer):
+    source_dir = tmp_path / "source"
+    private_dir = tmp_path / "private"
+    source_dir.mkdir()
+    private_dir.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(codex_config_sync, "load_global_config", dict)
+    monkeypatch.setattr("omnigent.inner.codex_executor.sys.platform", "win32")
+    source = source_dir / "config.toml"
+    config = private_dir / "config.toml"
+    source.write_text(
+        'approval_policy = "on-request"\n'
+        "[agents]\n"
+        'default_subagent_model = "new-worker"\n'
+        "[windows]\n"
+        'sandbox = "elevated"\n'
+    )
+    relay_line = 'openai_base_url = "http://127.0.0.1:9876/codex/omnigent"\n'
+    config.write_text(
+        relay_line
+        + 'model = "session"\n'
+        + 'approval_policy = "never"\n'
+        + "[agents]\n"
+        + 'default_subagent_model = "old-worker"\n'
+        + "[windows]\n"
+        + 'sandbox = "disabled"\n'
+    )
+    edited = False
+
+    def remove_relay_line() -> None:
+        nonlocal edited
+        if not edited:
+            edited = True
+            config.write_text(config.read_text().replace(relay_line, ""))
+
+    if writer in {"stance", "populate"}:
+        real_fsync = codex_config_sync.os.fsync
+
+        def fsync_with_bypass(fd: int) -> None:
+            real_fsync(fd)
+            remove_relay_line()
+
+        monkeypatch.setattr(codex_config_sync.os, "fsync", fsync_with_bypass)
+    else:
+        real_read_text = Path.read_text
+
+        def read_with_bypass(path: Path, *args, **kwargs):
+            text = real_read_text(path, *args, **kwargs)
+            if path == config:
+                remove_relay_line()
+            return text
+
+        monkeypatch.setattr(Path, "read_text", read_with_bypass)
+
+    if writer == "stance":
+        result = codex_config_sync.sync_codex_config(
+            source, config, minimal_config=False, include_credentials=True
+        )
+        assert result == "updated"
+    elif writer == "roles":
+        _sync_codex_role_defaults(source, config)
+    elif writer == "windows":
+        _sync_codex_windows_sandbox(source, config)
+    else:
+        _populate_codex_home_config(private_dir, source_dir, minimal_config=False)
+
+    assert edited
+    parsed = tomllib.loads(config.read_text())
+    assert "openai_base_url" not in parsed
+    assert parsed["model"] == "session"
+    if writer in {"stance", "populate"}:
+        assert parsed["approval_policy"] == "on-request"
+    if writer in {"roles", "populate"}:
+        assert parsed["agents"]["default_subagent_model"] == "new-worker"
+    if writer in {"windows", "populate"}:
+        assert parsed["windows"]["sandbox"] == "elevated"
+
+
+def test_stance_sync_retries_when_target_mutates_during_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex_config_sync, "load_global_config", dict)
+    source = tmp_path / "source.toml"
+    source.write_text('approval_policy = "on-request"\n')
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'openai_base_url = "http://127.0.0.1:9876/codex/omnigent"\napproval_policy = "never"\n'
+    )
+    real_snapshot = codex_config_sync._snapshot
+    injected = False
+
+    def race_target_snapshot(path):
+        nonlocal injected
+        if path == config and not injected:
+            injected = True
+            config.write_text('model = "session"\napproval_policy = "never"\n')
+            raise ValueError("CONCURRENT_CHANGE")
+        return real_snapshot(path)
+
+    monkeypatch.setattr(codex_config_sync, "_snapshot", race_target_snapshot)
+    result = codex_config_sync.sync_codex_config(
+        source, config, minimal_config=False, include_credentials=True
+    )
+    parsed = tomllib.loads(config.read_text())
+    assert injected
+    assert result == "updated"
+    assert "openai_base_url" not in parsed
+    assert parsed["model"] == "session"
+    assert parsed["approval_policy"] == "on-request"
+
+
+@pytest.mark.parametrize("writer", ["stance", "roles", "windows"])
+def test_sync_writers_do_not_resurrect_keys_from_aba_drift(tmp_path, monkeypatch, writer):
+    monkeypatch.setattr(codex_config_sync, "load_global_config", dict)
+    source = tmp_path / "source.toml"
+    source.write_text(
+        'approval_policy = "on-request"\n'
+        "[agents]\n"
+        'default_subagent_model = "new-worker"\n'
+        "[windows]\n"
+        'sandbox = "elevated"\n'
+    )
+    config = tmp_path / "config.toml"
+    baseline = (
+        'model = "session"\n'
+        'approval_policy = "never"\n'
+        "[agents]\n"
+        'default_subagent_model = "old-worker"\n'
+        "[windows]\n"
+        'sandbox = "disabled"\n'
+    )
+    transient = 'openai_base_url = "http://127.0.0.1:9876/codex/omnigent"\n' + baseline
+    config.write_text(baseline)
+
+    real_read_text = Path.read_text
+    real_snapshot = codex_config_sync._snapshot
+    real_replace = codex_home_lock.replace_config
+    drifted = False
+    reverted = False
+
+    def inject_on_source_read(path, *args, **kwargs):
+        nonlocal drifted
+        result = real_read_text(path, *args, **kwargs)
+        if path == source and not drifted:
+            drifted = True
+            config.write_text(transient)
+        return result
+
+    def inject_on_source_snapshot(path):
+        nonlocal drifted
+        result = real_snapshot(path)
+        if path == source and not drifted:
+            drifted = True
+            config.write_text(transient)
+        return result
+
+    def revert_before_replace(temporary, target, **kwargs):
+        nonlocal reverted
+        if target == config and not reverted:
+            reverted = True
+            config.write_text(baseline)
+        return real_replace(temporary, target, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", inject_on_source_read)
+    monkeypatch.setattr(codex_config_sync, "_snapshot", inject_on_source_snapshot)
+    codex_executor = sys.modules[_sync_codex_role_defaults.__module__]
+    for module in (codex_home_lock, codex_executor, codex_config_sync):
+        monkeypatch.setattr(module, "replace_config", revert_before_replace)
+    if writer == "stance":
+        result = codex_config_sync.sync_codex_config(
+            source, config, minimal_config=False, include_credentials=True
+        )
+        assert result == "updated"
+    elif writer == "roles":
+        _sync_codex_role_defaults(source, config)
+    else:
+        _sync_codex_windows_sandbox(source, config)
+
+    parsed = tomllib.loads(config.read_text())
+    assert drifted and reverted
+    assert "openai_base_url" not in parsed
+    assert parsed["model"] == "session"
+    if writer == "stance":
+        assert parsed["approval_policy"] == "on-request"
+    elif writer == "roles":
+        assert parsed["agents"]["default_subagent_model"] == "new-worker"
+    else:
+        assert parsed["windows"]["sandbox"] == "elevated"
+
+
+@pytest.mark.parametrize("writer", ["stance", "populate"])
+def test_existing_home_sync_does_not_copy_host_after_concurrent_delete(
+    tmp_path, monkeypatch, writer
+):
+    source_dir = tmp_path / "source"
+    private_dir = tmp_path / "private"
+    source_dir.mkdir()
+    private_dir.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(codex_config_sync, "load_global_config", dict)
+    source = source_dir / "config.toml"
+    source.write_text(
+        'openai_base_url = "http://127.0.0.1:9876/codex/omnigent"\n'
+        'approval_policy = "on-request"\n'
+    )
+    config = private_dir / "config.toml"
+    config.write_text('model = "session"\napproval_policy = "never"\n')
+
+    real_fsync = codex_config_sync.os.fsync
+    unlinked = False
+
+    def unlink_after_stage(fd: int) -> None:
+        nonlocal unlinked
+        real_fsync(fd)
+        if not unlinked:
+            unlinked = True
+            config.unlink()
+
+    monkeypatch.setattr(codex_config_sync.os, "fsync", unlink_after_stage)
+    if writer == "stance":
+        result = codex_config_sync.sync_codex_config(
+            source, config, minimal_config=False, include_credentials=True
+        )
+        assert result == "conflict"
+    else:
+        _populate_codex_home_config(private_dir, source_dir, minimal_config=False)
+
+    assert unlinked
+    assert not config.exists()
