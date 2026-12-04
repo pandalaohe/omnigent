@@ -12,7 +12,7 @@ Run the relay suite and the ACP suite separately:
 - `tests/harnesses/test_permission_tiers.py::test_call_tool_permissions_use_the_inner_call_and_search_is_read`
 - the fitted-catalog cases in `tests/inner/test_acp_executor.py` (explicitly pinned to `OMNIGENT_TOOL_EXPOSURE=legacy`)
 
-Use `infra/fork-ci-check.sh` where the checkout provides `.venv/bin/python`. On HDS, use the worktree's `.venv/Scripts/python.exe` directly with empty HOME/USERPROFILE/APPDATA/TMP and runner variables unset. Apply the host CPU gate, BelowNormal and one worker. Finish with ruff, format and pyrefly on the touched files.
+Use `infra/fork-ci-check.sh` where the checkout provides `.venv/bin/python`. On Windows, use the worktree's `.venv/Scripts/python.exe` directly with empty HOME/USERPROFILE/APPDATA/TMP and runner variables unset. Apply the host CPU gate, BelowNormal and one worker. Finish with ruff, format and pyrefly on the touched files.
 
 ## Real agy acceptance
 

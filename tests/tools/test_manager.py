@@ -153,7 +153,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # every non-agy harness advertises them. agy is the exception: its fitted
         # MCP catalog sits at the 52 KB budget, so sys_keep_warm_* holds the last
         # optional tier and is dropped there until on-demand tool loading ships
-        # (26ACP-020, tests/inner/test_acp_executor.py covers the agy side).
+        # (tests/inner/test_acp_executor.py covers the agy side).
         "sys_keep_warm_read",
         "sys_keep_warm_update",
         "sys_quota_floor",
