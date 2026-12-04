@@ -1314,24 +1314,31 @@ async def _publish_and_wait_for_harness_elicitation(
             params=params,
         )
         event_payload = event.model_dump()
-        offer_ticket = None
+        mirror_event: dict[str, Any] | None = None
         # Publication can expose the local card before awaiting ancestor delivery.
         # A cancellation during that await must still arrange its cleanup.
         published_request = True
         if conversation_store is not None:
-            from omnigent.server.child_approvals import publish_request_locked
-
-            offer_ticket = await publish_request_locked(
-                session_id, event_payload, conversation_store
+            from omnigent.server.child_approvals import (
+                _mirror_to_ancestors,
+                publish_request_locked,
             )
+
+            await publish_request_locked(session_id, event_payload, conversation_store)
+            mirror_event = event_payload
         else:
+            _mirror_to_ancestors = None
             session_stream.publish(session_id, event_payload)
         publication_lock.release()
         publication_locked = False
-        if offer_ticket is not None:
-            offer_ticket.deliver()
         if published is not None:
             published.set()
+        if (
+            mirror_event is not None
+            and conversation_store is not None
+            and _mirror_to_ancestors is not None
+        ):
+            await _mirror_to_ancestors(conversation_store, session_id, mirror_event)
         disconnect_task: asyncio.Task[Any] | None = None
         if request is not None:
             disconnect_task = asyncio.create_task(
@@ -11005,8 +11012,13 @@ async def _forward_native_terminal_message(
         agent_revision=agent_revision,
     )
     event["usage_admission"] = usage_admission
-    if harness == "claude-native" and isinstance(event.get("pending_id"), str):
-        event["pending_input_claim_required"] = True
+    if harness in ("claude-native", "antigravity-native") and isinstance(
+        event.get("pending_id"), str
+    ):
+        if harness == "claude-native" or body.data.get("_approval_notice") is True:
+            event["pending_input_claim_required"] = True
+        if body.data.get("_approval_notice") is True:
+            event["_approval_notice"] = True
     event.pop("startup_attempt", None)
     event.pop("startup_required", None)
     if startup_context is not None and startup_context.startup is not None:

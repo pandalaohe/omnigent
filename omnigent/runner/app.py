@@ -852,7 +852,8 @@ _INPUT_LIFECYCLE_EVENT_TYPES = frozenset(
 # budget waiting. When it finally runs as its own turn it gets this fresh
 # consumption budget; retry/wake frames keep their own deadlines.
 _BUFFERED_INPUT_ADMISSION_TIMEOUT_S = 300.0
-_APPROVAL_NOTICE_CLAIM_TIMEOUT_S = 5.0
+_APPROVAL_NOTICE_CLAIM_REQUEST_TIMEOUT_S = 5.0
+_APPROVAL_NOTICE_CLAIM_TIMEOUT_S = 18.0
 _APPROVAL_NOTICE_CLAIM_RETRY_SLEEP_S = 0.5
 _APPROVAL_NOTICE_CLAIM_MAX_ATTEMPTS = 3
 
@@ -3275,7 +3276,7 @@ def create_runner_app(
                 response = await server_client.post(
                     f"/v1/sessions/{session_id}/pending-inputs/{pending_id}/claim",
                     params=params,
-                    timeout=min(5.0, max(0.001, remaining)),
+                    timeout=min(_APPROVAL_NOTICE_CLAIM_REQUEST_TIMEOUT_S, max(0.001, remaining)),
                 )
                 if response.is_success:
                     decision = response.json()
@@ -3293,6 +3294,33 @@ def create_runner_app(
             if sleep_s > 0:
                 await asyncio.sleep(sleep_s)
         return False
+
+    def _should_claim_approval_notice(conv_id: str, body: Mapping[str, object]) -> bool:
+        return body.get("_approval_notice") is True and (
+            not _is_native_harness(conv_id)
+            or _session_harness_name(conv_id) == "antigravity-native"
+        )
+
+    def _refuse_approval_notice_claim(
+        conv_id: str, body: _JsonObject, *, input_identity: Mapping[str, object] | None = None
+    ) -> None:
+        failure = _input_only_failure(
+            body,
+            {
+                "code": "native_input_claim_refused",
+                "message": "Queued approval notice could not be claimed.",
+                "undelivered": True,
+            },
+            source="runner",
+        )
+        _undelivered_input_reports.setdefault(conv_id, []).append(failure)
+        _wake_input_report_delivery()
+        _on_proxy_stream_end(
+            conv_id,
+            cancelled=True,
+            admission_refused=True,
+            input_identity=input_identity if input_identity is not None else _input_identity(body),
+        )
 
     async def _relay_input_execution_claim_impl(
         harness_client: httpx.AsyncClient, session_id: str, event: object
@@ -11543,28 +11571,10 @@ def create_runner_app(
                         else:
                             _on_proxy_stream_end(conv, error={"message": start_error})
                         return
-                    if (
-                        msg_body.get("_approval_notice") is True
-                        and not _is_native_harness(conv)
-                        and not await _claim_queued_approval_notice(conv, msg_body)
-                    ):
-                        failure = _input_only_failure(
-                            msg_body,
-                            {
-                                "code": "native_input_claim_refused",
-                                "message": "Queued approval notice could not be claimed.",
-                                "undelivered": True,
-                            },
-                            source="runner",
-                        )
-                        _undelivered_input_reports.setdefault(conv, []).append(failure)
-                        _wake_input_report_delivery()
-                        _on_proxy_stream_end(
-                            conv,
-                            cancelled=True,
-                            admission_refused=True,
-                            input_identity=_input_identity(msg_body),
-                        )
+                    if _should_claim_approval_notice(
+                        conv, msg_body
+                    ) and not await _claim_queued_approval_notice(conv, msg_body):
+                        _refuse_approval_notice_claim(conv, msg_body)
                         return
                     _turn_stamp[conv] = _record_input_stamp(conv, msg_body)
                     if _own_task is not None:
@@ -11914,7 +11924,6 @@ def create_runner_app(
             harness_body["_cancel_generation"] = cancel_gen
         for admission_field in (
             "input_admission_required",
-            "pending_input_claim_required",
             "retry_guard",
             "auto_retry",
             "input_admission_deadline",
@@ -11923,6 +11932,15 @@ def create_runner_app(
         ):
             if admission_field in msg_body:
                 harness_body[admission_field] = msg_body[admission_field]
+        if (
+            msg_body.get("pending_input_claim_required") is True
+            and harness_name == "claude-native"
+        ):
+            harness_body["pending_input_claim_required"] = True
+        if msg_body.get("_approval_notice") is True:
+            harness_body["_approval_notice"] = True
+            if isinstance(msg_body.get("_approval_notice_claim_id"), str):
+                harness_body["_approval_notice_claim_id"] = msg_body["_approval_notice_claim_id"]
         if msg_body.get("delivery_mode") == "queue":
             harness_body["delivery_mode"] = "queue"
         # Resolve the effort for this turn — an explicit per-event value, else
@@ -13185,8 +13203,23 @@ def create_runner_app(
                         "ordinary",
                         execution[3],
                     )
+                _notice_check_body = {
+                    k: event_body[k]
+                    for k in ("pending_id", "delivery_attempt_id", "_approval_notice_claim_id")
+                    if k in event_body
+                }
+                _check_notice_at_handoff = _should_claim_approval_notice(conv_id, event_body)
+                event_body.pop("_approval_notice", None)
+                event_body.pop("_approval_notice_claim_id", None)
                 if _is_stale_for_cancel(conv_id, body):
                     _on_proxy_stream_end(conv_id, cancelled=True, admission_refused=True)
+                    return
+                if _check_notice_at_handoff and not await _claim_queued_approval_notice(
+                    conv_id, _notice_check_body
+                ):
+                    _refuse_approval_notice_claim(
+                        conv_id, body, input_identity=turn_input_identity
+                    )
                     return
                 if _setup_phase_turns.get(conv_id) is asyncio.current_task():
                     _setup_phase_turns.pop(conv_id, None)

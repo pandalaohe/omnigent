@@ -2492,6 +2492,7 @@ def register_events_routes(
                 "_input_admission_required",
                 "_final_wake",
                 "_runtime_notice",
+                "_approval_notice",
                 "input_admission_deadline",
                 "workflow_answer_digest",
             ):

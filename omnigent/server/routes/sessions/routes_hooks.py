@@ -987,6 +987,7 @@ def _park_detached_card(
     runner_router: RunnerRouter | None,
     published: asyncio.Event | None = None,
     wake_app_state: State | None = None,
+    restored: bool = False,
 ) -> None:
     """
     Park one recorded card under its own id.
@@ -996,11 +997,17 @@ def _park_detached_card(
     :param conversation_store: Store for the ancestor mirror and record.
     :param runner_router: Router used to deliver the verdict.
     :param published: Set once the card is published, mirrors included.
+    :param restored: Whether the card is being re-parked on server startup.
     :returns: None.
     """
     params = dict(card.params)
-    if isinstance(card.payload.get("triage"), dict):
-        params["triage"] = card.payload["triage"]
+    triage = card.payload.get("triage")
+    if isinstance(triage, dict):
+        if restored and triage.get("state") == "offered":
+            triage = {**triage, "state": "unanswered"}
+        params["triage"] = triage
+    elif restored and card.kind == "approval":
+        params["triage"] = {"state": "unanswered"}
     start_detached_elicitation(
         card.session_id,
         ElicitationRequestParams.model_validate(params),
@@ -1247,6 +1254,7 @@ async def restore_detached_cards(
                 runner_router=runner_router,
                 published=published[-1],
                 wake_app_state=wake_app_state,
+                restored=True,
             )
             continue
         if granted and remaining > 0:
