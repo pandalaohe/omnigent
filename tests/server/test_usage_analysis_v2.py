@@ -361,8 +361,23 @@ def test_half_hour_and_combined_untagged_filter(service):
 
 
 @pytest.mark.asyncio
-async def test_v2_hourly_route_accepts_rolling_24_hours(service, monkeypatch):
+async def test_v2_hourly_rolling_24_hours_matches_first_day_subtotal(service, monkeypatch):
     monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    opening_hour = HOUR - 23 * 3600
+    service.report_account(
+        "local",
+        "plan",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            activity=[
+                ActivityEntryV2(hour=opening_hour - 3600, tokens=25, model="model"),
+                ActivityEntryV2(hour=opening_hour, tokens=7, model="model"),
+                ActivityEntryV2(hour=HOUR, tokens=12, model="model"),
+            ],
+        ),
+        now=NOW,
+    )
     app = FastAPI()
     app.include_router(
         create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
@@ -370,12 +385,20 @@ async def test_v2_hourly_route_accepts_rolling_24_hours(service, monkeypatch):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
+        params = {"group": "account", "range": "h24", "tz": "Asia/Taipei"}
+        summary = await client.get("/v1/me/usage/analysis", params=params)
         response = await client.get(
             "/v1/me/usage/analysis/hours",
-            params={"group": "account", "range": "h24", "day": "2026-11-05", "tz": "Asia/Taipei"},
+            params={**params, "day": "2026-11-04"},
         )
+    assert summary.status_code == 200, summary.text
     assert response.status_code == 200, response.text
-    assert response.json()["filter"]["range"] == "h24"
+    payload = response.json()
+    assert payload["filter"]["range"] == "h24"
+    assert [hour["start"] for hour in payload["hours"]] == [opening_hour]
+    assert payload["span"]["counted_from"] == opening_hour
+    day = next(item for item in summary.json()["days"] if item["day"] == "2026-11-04")
+    assert sum(hour["tokens"] for hour in payload["hours"]) == day["tokens"] == 7
 
 
 @pytest.mark.asyncio

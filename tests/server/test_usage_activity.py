@@ -1361,18 +1361,34 @@ async def test_board_activity_returns_selected_totals_and_host_shares(service, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unset_meter", [False, True], ids=["no-link", "unset-meter"])
 async def test_pool_spend_uses_visible_accounts_and_four_local_windows(
-    service, db_uri, monkeypatch
+    service, db_uri, monkeypatch, unset_meter
 ):
     monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW)
     monkeypatch.setattr("omnigent.usage.analysis_v2.time.time", lambda: NOW)
 
     service.pool_store = UsagePoolStore(db_uri)
+    settings = {"codexRoutePools": {"gateway-route": "codex", "other-route": "native:codex"}}
+    if unset_meter:
+        monkeypatch.setattr(
+            "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+            lambda *args, **kwargs: "codex-native",
+        )
+        settings["presets"] = [
+            {
+                "id": "native",
+                "name": "Native",
+                "links": [{"agent": "native-agent", "model": "native-model", "meter": None}],
+            }
+        ]
     service.preferences.replace_session_choice(
         "local",
-        {"codexRoutePools": {"gateway-route": "codex", "other-route": "native:codex"}},
+        settings,
         service.preferences.session_choice("local")["revision"],
     )
+    if unset_meter:
+        assert service._activity_meters("local") == {("codex", "native-model"): {None}}
     service.hours_store.add_turn(
         "local",
         "native:codex",
@@ -1490,7 +1506,13 @@ async def test_pool_spend_preserves_known_subtotal_when_tokens_are_missing(servi
                 ActivityEntryV2(
                     hour=HOUR, model="priced", tokens=100, cost_basis="list", cost_usd=2
                 ),
-                ActivityEntryV2(hour=HOUR, model="incomplete", coverage="partial"),
+                ActivityEntryV2(
+                    hour=HOUR,
+                    model="incomplete",
+                    coverage="partial",
+                    cost_basis="list",
+                    cost_usd=2,
+                ),
             ],
         ),
         now=NOW,
@@ -1509,7 +1531,7 @@ async def test_pool_spend_preserves_known_subtotal_when_tokens_are_missing(servi
         assert response.json()["today"] == {
             "state": "partial",
             "currency": "USD",
-            "formatted": {"low": "2.00", "high": None},
+            "formatted": {"low": "4.00", "high": None},
         }
         analysis = await client.get(
             "/v1/me/usage/analysis",

@@ -77,7 +77,8 @@ def attributed_rows(
         == 1
         and record.get("activity_writer") != "otlp"
     )
-    linked = dict(native_defaults or {})
+    native_defaults = native_defaults or {}
+    linked = dict(native_defaults)
     for account, record in sorted(accounts.items()):
         if record.get("product"):
             linked.setdefault(str(record["product"]), account)
@@ -96,7 +97,7 @@ def attributed_rows(
                     meter
                     if meter
                     and (meter in accounts or meter in native_accounts or meter == product)
-                    else product
+                    else native_defaults.get(product, product)
                 )
             else:
                 target = linked.get(product, product)

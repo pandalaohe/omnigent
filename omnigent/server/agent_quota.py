@@ -2954,7 +2954,7 @@ class AgentQuotaService:
                 target = (
                     meter
                     if meter and (meter in records or meter in views or meter == product)
-                    else product
+                    else native_defaults.get(product, product)
                 )
                 if (target in cohort) != default_selected:
                     exceptions.add(model)

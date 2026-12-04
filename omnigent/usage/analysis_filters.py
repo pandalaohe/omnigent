@@ -101,8 +101,16 @@ class AnalysisFilter:
         if self.from_date and self.to_date and (self.to_date - self.from_date).days >= 370:
             raise ValueError("usage analysis supports at most 370 local dates")
         if self.day:
-            current = local_day(date.fromisoformat(self.day), zone, now)
-            previous = local_day(date.fromisoformat(self.day) - timedelta(days=1), zone, now)
+            day = date.fromisoformat(self.day)
+            current = local_day(day, zone, now)
+            previous = local_day(day - timedelta(days=1), zone, now)
+            if self.range == "h24":
+                rolling, _ = range_spans("h24", now, zone)
+                start = max(current.requested_from, rolling.requested_from)
+                if start >= current.until:
+                    raise ValueError("usage analysis day is outside the selected range")
+                counted = math.ceil(start / 3600) * 3600
+                current = Span(start, counted, current.until, counted != start)
             return current, previous
         current, previous = range_spans(
             cast(RangeKey, self.range), now, zone, from_date=self.from_date, to_date=self.to_date
