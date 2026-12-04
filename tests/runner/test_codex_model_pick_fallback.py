@@ -38,6 +38,7 @@ _SESSION_ID = "c91a9d508b344ad59c65628ed80b5230"
 _PROVIDER_DEFAULT = "gpt-5.6-terra"
 _RETIRED_PICK = "gpt-5.4-retired"
 _DISCOVER_THREAD_AND_FORWARD = runner_native._codex_discover_thread_and_forward
+_BUILD_CODEX_NATIVE_SERVER = codex_app.build_codex_native_server
 _RESOLVE_NATIVE_CODEX_LAUNCH = codex_app.resolve_native_codex_launch
 
 
@@ -661,6 +662,17 @@ async def test_qualified_catalog_picks_respect_the_host_launch_policy(
         'model = "cxrouter/example-model"\n'
     )
     monkeypatch.setattr(codex_app, "resolve_native_codex_launch", _RESOLVE_NATIVE_CODEX_LAUNCH)
+    monkeypatch.setattr(codex_app, "build_codex_native_server", _BUILD_CODEX_NATIVE_SERVER)
+    model_overrides: list[str] = []
+
+    async def start_without_process(server: codex_app.CodexNativeAppServer) -> None:
+        server.codex_cli_version = (0, 145, 0)
+        model_overrides.extend(
+            override for override in server.config_overrides if override.startswith("model=")
+        )
+
+    monkeypatch.setattr(codex_app.CodexNativeAppServer, "start", start_without_process)
+    monkeypatch.setattr(codex_app.CodexNativeAppServer, "close", AsyncMock())
     harness.snapshot["model_override"] = pick
     rows = [{"id": "cxrouter/example-model", "isDefault": True}, {"id": "official/example-model"}]
     if listed:
@@ -669,7 +681,7 @@ async def test_qualified_catalog_picks_respect_the_host_launch_policy(
 
     await harness.launch()
 
-    assert harness.builds[0]["model"] == launched
+    assert model_overrides == [f"model={json.dumps(launched)}"]
     assert harness.unlisted_bindings == [pick if unlisted else None]
     if mode == "fallback":
         assert harness.snapshot["model_override"] is None

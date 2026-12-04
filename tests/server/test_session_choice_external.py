@@ -14,6 +14,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.session_choice import (
     CHOICE_LABEL,
@@ -241,6 +242,7 @@ async def test_failed_child_excludes_only_its_host_and_preserves_real_expiry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ["failure_detail", "output"])
 @pytest.mark.parametrize(
     ("code", "expected_pool"),
     [
@@ -251,27 +253,49 @@ async def test_failed_child_excludes_only_its_host_and_preserves_real_expiry(
     ],
     ids=["stop", "follow_rejected", "reviewer_unavailable", "nothing_admits"],
 )
-async def test_only_nothing_admits_excludes_the_external_link(quota_runner, code, expected_pool):
+async def test_only_nothing_admits_excludes_the_external_link(
+    quota_runner, monkeypatch, code, expected_pool, payload
+):
     env = quota_runner
     rule = save_external(env, exhaustionCode="nothing_admits")
-    first = await create(env)
+    first = await create(
+        env, **({"harness_override": "codex-native"} if payload == "output" else {})
+    )
     assert first.status_code == 201, first.text
     child = first.json()
     assert child["session_choice"]["pool"] == "pool-0"
+    child_id = child["id"]
+    refusal = f"[{rule['refusalPrefix']}:{code} clears_at=-]"
+    if payload == "output":
+        from omnigent.harnesses.codex_native.forwarder import _post_status
 
-    response = await env.client.post(
-        f"/v1/sessions/{child['id']}/events",
-        json={
-            "type": "external_session_status",
-            "data": {
-                "status": "failed",
+        assert env.store.get_conversation(child_id).harness_override == "codex-native"
+        binding = "test-codex-route-runner"
+        env.store.clear_runner_id(child_id)
+        assert env.store.set_runner_id(child_id, token_bound_runner_id(binding))
+        with monkeypatch.context() as patch:
+            patch.setitem(env.client.headers, RUNNER_TUNNEL_TOKEN_HEADER, binding)
+            turn = {
                 "response_id": "refused-turn",
-                "failure_detail": f"[{rule['refusalPrefix']}:{code} clears_at=-]",
+                "input_id": "refused-input",
+                "native_generation": 1,
+            }
+            assert await _post_status(env.client, child_id, "running", **turn)
+            assert await _post_status(env.client, child_id, "failed", output=refusal, **turn)
+    else:
+        response = await env.client.post(
+            f"/v1/sessions/{child_id}/events",
+            json={
+                "type": "external_session_status",
+                "data": {
+                    "status": "failed",
+                    "response_id": "refused-turn",
+                    "failure_detail": refusal,
+                },
             },
-        },
-    )
-    assert response.status_code == 202, response.text
-    env.store.set_session_live_status(child["id"], "idle")
+        )
+        assert response.status_code == 202, response.text
+    env.store.set_session_live_status(child_id, "idle")
 
     next_child = await create(env)
     assert next_child.status_code == 201, next_child.text
@@ -513,16 +537,31 @@ async def test_external_stop_exemption_shared_paths_and_running_attribution(
     assert tile_of_session(conv, settings, readings, {}) is None
     assert stopped_line(env.app, conv) is None
     refuse_if_stopped(env.app, conv)
-    post = AsyncMock(return_value={"queued": False})
-    monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
-    await enforce_stop_lines(env.app)
-    post.assert_not_awaited()
     running = running_pools(
         env.app, RESERVED_USER_LOCAL, settings, session_products(env.app, settings), env.now
     )
     identity = next(row for row in running.identities if row.session_id == conv.id)
     assert identity.pool == "account-a"
     assert running["account-a"] == (conv.id,)
+
+    control = env.store.create_conversation(
+        harness_override="codex-native",
+        host_id=HOST,
+        workspace="/opt/work/omnigent/fork/session-choice",
+        labels={CHOICE_LABEL: json.dumps({"pool": "account-a"})},
+    )
+    env.store.set_runner_id(control.id, "c" * 32)
+    env.store.touch_runner_liveness(["c" * 32], int(env.now))
+    env.store.set_session_live_status(control.id, "running")
+    control_line = stopped_line(env.app, env.store.get_conversation(control.id))
+    assert control_line is not None and control_line.state == "stop"
+    post = AsyncMock(return_value={"queued": False})
+    monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
+    await enforce_stop_lines(env.app)
+    assert [(call.args[1], call.args[2].type) for call in post.await_args_list] == [
+        (control.id, "stop_session")
+    ]
+
     # Another host and a disabled rule retain the previous enforcing tile.
     assert (
         tile_of_session(replace(conv, host_id="other-host"), settings, readings, {}) == "account-a"
@@ -605,7 +644,7 @@ async def test_native_prompt_uses_external_stop_exemption(external_stop_session,
     delegate_stop_to_external_router(env)
     delegated = await client.post(url, json=body)
     assert delegated.status_code == 200, delegated.text
-    assert delegated.json().get("reason") != "quota_stopped"
+    assert delegated.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
 def test_scope_isolation_models_and_config_removal():
