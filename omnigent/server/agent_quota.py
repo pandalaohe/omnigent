@@ -3133,7 +3133,7 @@ class AgentQuotaService:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], until))
             else:
                 merged.append((start, until))
-        cohort, native_models = self._usage_cohort(
+        cohort, native_models, native_defaults = self._usage_cohort(
             board_accounts
             if board_accounts is not None
             else {account}
@@ -3161,7 +3161,14 @@ class AgentQuotaService:
                 scanned += getattr(rows, "scanned_count", len(rows))
                 if scanned > 400000:
                     raise UsageReadLimit("scan_over_limit")
-                projected = attributed_rows(rows, records, meters, list(views), hostless=hostless)
+                projected = attributed_rows(
+                    rows,
+                    records,
+                    meters,
+                    list(views),
+                    hostless=hostless,
+                    native_defaults=native_defaults,
+                )
                 for key, own in projected.items():
                     if key not in selected_views:
                         continue
@@ -3268,14 +3275,21 @@ class AgentQuotaService:
 
     @staticmethod
     def _usage_cohort(requested, records, meters, views, relations=None):
+        # Overview gives native tiles distinct IDs when a reported account
+        # takes the plain product ID. The scan and projection share that default.
+        native_defaults = {
+            view.product: view.id
+            for view in views.values()
+            if view.kind == "native" and view.product is not None and view.id != view.product
+        }
         if requested is None:
-            return None, {}
+            return None, {}, native_defaults
         cohort = requested | {
             item.account_id
             for item in (relations or {}).values()
             if item.parent_account_id in requested
         }
-        linked = {}
+        linked = dict(native_defaults)
         for account_id, record in sorted(records.items()):
             if record.get("product"):
                 linked.setdefault(str(record["product"]), account_id)
@@ -3291,13 +3305,13 @@ class AgentQuotaService:
                 target = (
                     meter
                     if meter and (meter in records or meter in views or meter == product)
-                    else product
+                    else native_defaults.get(product, product)
                 )
                 if (target in cohort) != default_selected:
                     exceptions.add(model)
             if default_selected or exceptions:
                 native_models[product] = (default_selected, exceptions)
-        return cohort, native_models
+        return cohort, native_models, native_defaults
 
     def analysis(self, owner: str, **options: Any) -> UsageAnalysisView:
         result = self._analysis(owner, **options)
@@ -3432,7 +3446,7 @@ class AgentQuotaService:
         meters = {
             key: matches - non_usage for key, matches in self._activity_meters(owner).items()
         }
-        cohort, native_models = self._usage_cohort(
+        cohort, native_models, native_defaults = self._usage_cohort(
             requested, usage_records, meters, views, relations
         )
         hostless = self.hours_store.hostless_accounts(owner) if self.hours_store else set()
@@ -3458,6 +3472,7 @@ class AgentQuotaService:
                 meters,
                 list(views),
                 hostless=hostless - non_usage,
+                native_defaults=native_defaults,
             )
             selected = [
                 replace(

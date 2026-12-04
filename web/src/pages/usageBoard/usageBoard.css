@@ -805,6 +805,86 @@ main[data-shell-header="visible"] .usage-scroll {
   border: 1px solid var(--usage-line);
   border-radius: 16px;
 }
+
+.usage-pool-signals,
+.usage-pool-spend {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.usage-pools {
+  container: usage-pools / inline-size;
+}
+
+.usage-pool-signals {
+  align-items: start;
+}
+
+.usage-pool-spend {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.usage-pool-spend-card {
+  position: relative;
+  min-width: 0;
+  padding: 0;
+}
+
+.usage-pool-spend-link {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  height: 100%;
+  padding: 0.75rem;
+  border-radius: inherit;
+}
+
+.usage-pool-spend-link:hover {
+  background: var(--muted);
+}
+
+.usage-pool-spend-link:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.usage-pool-spend-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+
+.usage-pool-spend-amount {
+  margin-top: auto;
+  font-size: 1.25rem;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.usage-pool-spend-card:has(.usage-pool-spend-tip) .usage-pool-spend-label {
+  padding-inline-end: 1.5rem;
+}
+
+.usage-pool-spend-tip {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0.25rem;
+}
+
+@container usage-pools (min-width: 760px) {
+  .usage-pool-signals {
+    grid-template-columns: minmax(0, 4fr) minmax(0, 1fr);
+  }
+
+  .usage-pool-spend {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
 .usage-card-head {
   display: flex;
   align-items: baseline;

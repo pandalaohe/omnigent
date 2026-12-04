@@ -12,8 +12,9 @@ from omnigent.stores.usage_hours_store import UsageReadLimit
 from omnigent.usage.analysis_filters import AnalysisFilter
 from omnigent.usage.analysis_fold import AnalysisFold
 from omnigent.usage.analysis_presentation import model_family
+from omnigent.usage.contract import AnalysisSpan, UsagePoolSpendAmount, UsagePoolSpendView
 from omnigent.usage.pricing import PricingBaseline
-from omnigent.usage.pricing_projection import add_card_models
+from omnigent.usage.pricing_projection import _PricingFold, add_card_models
 
 CARD_MODEL_LIMIT = 20000
 
@@ -268,6 +269,71 @@ def collect_window(
     except UsageReadLimit as exc:
         return fold.result(), str(exc)
     return fold.result(), None
+
+
+def read_pool_spend(service, owner: str, accounts: set[str], tz: str, *, evidence=None):
+    """Fold all four Pools tiles from a single bounded read of the visible accounts."""
+    now = time.time()
+    spans = {
+        key: AnalysisFilter("account", key, tz).spans(now)[0]
+        for key in ("d30", "today", "h24", "d7")
+    }
+    reader = service.analysis_reader(
+        owner, account_ids=accounts, range_key="d30", tz=tz, now=now, span_override=spans["d30"]
+    )
+    baseline = service.pricing_store.read(owner) if service.pricing_store else PricingBaseline()
+    # Flat-rate purchases and their private rates are outside the API spend tiles.
+    classes = {**reader.metadata.account_cost_classes, **baseline.account_classes}
+    billable = {
+        account for account in accounts if classes.get(account) not in {"subscription", "prepaid"}
+    }
+    baseline = baseline.model_copy(update={"cards": []})
+    folds = {}
+    for key, span in spans.items():
+        view_span = AnalysisSpan(
+            requested_from=span.requested_from,
+            counted_from=span.counted_from,
+            until=span.until,
+            approx=span.approx,
+        )
+        view = reader.metadata.model_copy(
+            update={"span": view_span, "account_spans": dict.fromkeys(billable, view_span)}
+        )
+        folds[key] = _PricingFold(
+            view,
+            baseline,
+            card_models={},
+            include_components=False,
+            include_payment=False,
+            allow_partial_api_value=True,
+        )
+
+    budget = ScanBudget()
+    for view, raw in reader.chunks(include_agents=False):
+        budget.add(getattr(raw, "scanned_count", len(raw)))
+        if evidence is not None:
+            evidence.attach_prices(owner, view, bounded=True)
+        visible = [
+            row for row in view.rows if row.account_id in billable and row.basis != "subscription"
+        ]
+        for key, fold in folds.items():
+            selected = [row for row in visible if row.hour >= spans[key].counted_from]
+            if any(row.coverage == "partial" or row.reason for row in selected):
+                fold.view.partial = True
+            fold.add(selected)
+
+    amounts = {}
+    for key, fold in folds.items():
+        value = fold.result()["api_value"]
+        if value.low is not None and spans[key].approx:
+            # A partially overlapping opening hour has no reliable proration.
+            value = value.model_copy(update={"state": "partial", "high": None})
+        amounts[key] = UsagePoolSpendAmount(
+            state=value.state,
+            currency=value.currency,
+            formatted=value.display(),
+        )
+    return UsagePoolSpendView.model_validate(amounts)
 
 
 def read_analysis_v2(

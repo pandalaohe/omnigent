@@ -565,6 +565,19 @@ class UsageActivityView(BaseModel):
     board: UsageActivityBoard | None = None
 
 
+class UsagePoolSpendAmount(BaseModel):
+    state: Literal["exact", "range", "partial", "unknown"]
+    currency: str | None
+    formatted: dict[str, str | None]
+
+
+class UsagePoolSpendView(BaseModel):
+    d30: UsagePoolSpendAmount
+    today: UsagePoolSpendAmount
+    h24: UsagePoolSpendAmount
+    d7: UsagePoolSpendAmount
+
+
 class PoolCatalogEntry(BaseModel):
     """One observed pool, listed even while its usage stays unavailable.
 

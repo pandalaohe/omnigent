@@ -14,6 +14,7 @@ import { useUsageOverview } from "./usageBoardData";
 import { useUsageActivity } from "./usageActivityData";
 import { UsagePoolGroups } from "./UsagePoolGroups";
 import { UsagePoolSignals } from "./UsagePoolSignals";
+import { UsagePoolSpend } from "./UsagePoolSpend";
 import { onBoardAccounts } from "./usageBoardLayout";
 import { t } from "./usageText";
 
@@ -85,9 +86,10 @@ export function UsageBoardPage() {
       error={overview.error}
     >
       {hasPools ? (
-        <div className="flex min-w-0 flex-col gap-3">
+        <div className="usage-pools flex min-w-0 flex-col gap-3">
           <UsagePoolSignals
             accounts={visibleAccounts}
+            spend={<UsagePoolSpend accountIds={[...visibleIds]} />}
             attention={attention}
             onAttention={(item) =>
               openPool(item.account_id, undefined, { windowId: item.window_id ?? undefined })
