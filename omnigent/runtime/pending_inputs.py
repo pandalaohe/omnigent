@@ -168,6 +168,7 @@ NativeInputCauseClass = Literal[
 NativeInputDeliveryStage = Literal[
     "server_queued",
     "forward_requested",
+    "forward_ambiguous",
     "forward_accepted",
     "native_turn_started",
     "native_turn_accepted",
@@ -193,6 +194,7 @@ _DELIVERY_STAGES = frozenset(
     {
         "server_queued",
         "forward_requested",
+        "forward_ambiguous",
         "forward_accepted",
         "native_turn_started",
         "native_turn_accepted",
@@ -534,14 +536,15 @@ def runner_accepted_ids(conversation_id: str) -> set[str]:
             entry.pending_id
             for entry in _pending.get(conversation_id, {}).values()
             if entry.last_runner_renewal is not None
+            and not entry.interrupted
             and (
-                (
-                    entry.runner_claim_id is None
-                    and entry.last_delivery_stage not in {"server_queued", "forward_requested"}
-                )
+                entry.last_delivery_stage not in {"server_queued", "forward_requested"}
+                or entry.runner_claim_id is not None
+            )
+            and (
+                entry.runner_claim_id is None
                 or (entry.runtime_notice and entry.native_harness is None)
             )
-            and not entry.interrupted
         }
 
 
@@ -875,10 +878,10 @@ def delivery_attributes_for(conversation_id: str, pending_id: str) -> dict[str, 
 def mark_delivery_stage(
     conversation_id: str,
     pending_id: str,
-    stage: Literal["forward_requested", "forward_accepted"],
+    stage: Literal["forward_requested", "forward_ambiguous", "forward_accepted"],
 ) -> None:
     """Remember the latest server-observed stage while an input is still pending."""
-    if stage not in {"forward_requested", "forward_accepted"}:
+    if stage not in {"forward_requested", "forward_ambiguous", "forward_accepted"}:
         log_input_event(
             logging.getLogger(__name__),
             "native_input_invalid_delivery_stage",
@@ -891,6 +894,7 @@ def mark_delivery_stage(
         if entry is not None and entry.last_delivery_stage in {
             "server_queued",
             "forward_requested",
+            "forward_ambiguous",
             "forward_accepted",
         }:
             entry.last_delivery_stage = stage
@@ -1005,7 +1009,11 @@ def classify_missing_native_record(entry: DrainedInput) -> DrainedInput:
         reason_code = "native_turn_started_without_outcome"
     elif entry.last_delivery_stage == "native_turn_failed":
         reason_code = "native_turn_failed_without_record"
-    elif entry.last_delivery_stage in {"forward_requested", "forward_accepted"}:
+    elif entry.last_delivery_stage in {
+        "forward_requested",
+        "forward_ambiguous",
+        "forward_accepted",
+    }:
         reason_code = "no_identity_linked_lifecycle"
     else:
         reason_code = "missing_delivery_evidence"
