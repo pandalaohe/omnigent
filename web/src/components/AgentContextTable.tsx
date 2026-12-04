@@ -147,18 +147,7 @@ function ContextTable({
         return {
           id: harness,
           label: names[harness] ?? harness,
-          content: (
-            <span className="block whitespace-normal">
-              <AgentNameTag
-                agentId={agentIds[harness] ?? null}
-                name={names[harness] ?? harness}
-                harness={harness}
-                kindTag={kind}
-                className="max-w-full"
-              />
-            </span>
-          ),
-          action: (
+          link: (
             <Link
               to={agentSettingsPath(
                 harness,
@@ -172,9 +161,18 @@ function ContextTable({
               aria-label={`${names[harness] ?? harness} details`}
               aria-description={kind ?? undefined}
               componentId="settings.agents.detail"
-              className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-h-11 min-w-0 items-center justify-between gap-1 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
-              <ArrowRightIcon className="size-4" aria-hidden />
+              <span className="block whitespace-normal">
+                <AgentNameTag
+                  agentId={agentIds[harness] ?? null}
+                  name={names[harness] ?? harness}
+                  harness={harness}
+                  kindTag={kind}
+                  className="max-w-full"
+                />
+              </span>
+              <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
             </Link>
           ),
         };

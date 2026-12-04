@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { CallingDefaultsSection } from "@/components/CallingDefaultsSection";
 import { useSettingsRoute } from "@/shell/settingsNav";
 import { SettingsCustomAgentsSection } from "./SettingsCustomAgentsSection";
-import { SettingsHarnessesSection } from "./SettingsHarnessesSection";
+import { HarnessSessionPickerSettings, SettingsHarnessesSection } from "./SettingsHarnessesSection";
 import { AGENT_CALLING_DEFAULTS_ENTRY } from "./search/catalog/harnesses";
 import { SettingsItem } from "./search/SettingsItem";
 
@@ -28,8 +28,9 @@ export function SettingsAgentsSection() {
           </SettingsItem>
         </section>
       )}
-      {harness ? <SettingsHarnessesSection /> : <SettingsCustomAgentsSection />}
-      {!viewingDetail && <SettingsHarnessesSection />}
+      {harness && <SettingsHarnessesSection />}
+      {agentId && <SettingsCustomAgentsSection />}
+      {!viewingDetail && <HarnessSessionPickerSettings />}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { interfaceText } from "@/lib/interfaceText";
 import {
   useEffect,
   useMemo,
@@ -36,7 +37,12 @@ import {
 import { useHosts } from "@/hooks/useHosts";
 import { useKeepWarmPreferences } from "@/hooks/useKeepWarmPreferences";
 import { useHarnessCatalog, type HarnessCapability } from "@/lib/agentLabels";
-import { agentConfiguredOnHost } from "@/lib/agentSettings";
+import {
+  agentConfiguredOnHost,
+  agentSettingsPath,
+  customAgentSettingsPath,
+} from "@/lib/agentSettings";
+import { Link } from "@/lib/routing";
 import { getOmnigentServerIdentity } from "@/lib/host";
 import { authenticatedFetch, getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import {
@@ -804,12 +810,18 @@ function BulkEditor({
   );
 }
 
-export function KeepWarmTable() {
+export function KeepWarmTable({ detail }: { detail?: { row: string; readOnly?: boolean } } = {}) {
   const scope = useSyncExternalStore(subscribeIdentity, scopeKey, () => "");
-  return <ScopedKeepWarmTable key={scope} scope={scope} />;
+  return <ScopedKeepWarmTable key={scope} scope={scope} detail={detail} />;
 }
 
-function ScopedKeepWarmTable({ scope }: { scope: string }) {
+function ScopedKeepWarmTable({
+  scope,
+  detail,
+}: {
+  scope: string;
+  detail?: { row: string; readOnly?: boolean };
+}) {
   const preferences = useKeepWarmPreferences();
   const registry = useAgentRegistry();
   const sessions = useAgentsWithSessions();
@@ -939,6 +951,10 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
     nameCounts.set(item.label, (nameCounts.get(item.label) ?? 0) + 1);
   }
   const fullIdFor = (item: RegistryItem) => productIdFor(item, registry) ?? item.key;
+  const settingsPathFor = (item: RegistryItem) =>
+    item.key.startsWith("harness:") && item.harness
+      ? agentSettingsPath(item.harness)
+      : customAgentSettingsPath(item.key);
   const shortIdFor = (item: RegistryItem) => {
     const id = fullIdFor(item);
     return id.startsWith("harness:") ? id.slice(8) : id.slice(-6);
@@ -1259,6 +1275,49 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
     );
   }
 
+  if (detail) {
+    const item = rowItemFor(detail.row);
+    if (!item || !familyForItem(item) || unavailable) return null;
+    return (
+      <section className="space-y-2" aria-label="Keep-warm">
+        <h3 className="text-ui font-medium">Keep-warm</h3>
+        {error && editing === null && (
+          <p role="alert" className="text-sm text-destructive">
+            {interfaceText("agentDetailKeepWarmLoadFailed")}
+          </p>
+        )}
+        {conversion.isPending && <p role="status">Loading keep-warm settings…</p>}
+        {layers &&
+          hosts.map((col) => {
+            const cell = renderCell(detail.row, col);
+            if (cell.unavailable) return null;
+            return (
+              <div
+                key={col}
+                className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm"
+              >
+                <span className="min-w-24 wrap-anywhere">{hostName(col)}</span>
+                {detail.readOnly || !editable
+                  ? cell.content
+                  : renderEditor(
+                      { level: "cell", row: detail.row, col },
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-label={interfaceText("agentDetailEditKeepWarm", {
+                          host: hostName(col),
+                        })}
+                      >
+                        {cell.content}
+                      </Button>,
+                    )}
+              </div>
+            );
+          })}
+      </section>
+    );
+  }
+
   return (
     <div className="space-y-4" data-testid="keep-warm-table">
       {conversion.isPending && (
@@ -1377,6 +1436,19 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
                   />
                 </span>
               ),
+              link: (
+                <Link
+                  to={settingsPathFor(item)}
+                  className="flex min-h-11 min-w-0 items-center px-2.5 hover:underline"
+                  componentId="settings.keep_warm.agent"
+                >
+                  <AgentNameTag
+                    agentId={badgeIdFor(item)}
+                    name={rowNameFor(item)}
+                    harness={item.harness}
+                  />
+                </Link>
+              ),
               detail: levelMarks(rowGlyph(item)),
               summary: glyphSummaryOf(rowGlyph(item)),
             }))}
@@ -1432,13 +1504,18 @@ function ScopedKeepWarmTable({ scope }: { scope: string }) {
             <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
               <span>No keep-warm:</span>
               {noChannel.map((item) => (
-                <span key={item.key} title={fullIdFor(item)}>
+                <Link
+                  key={item.key}
+                  to={settingsPathFor(item)}
+                  className="hover:underline"
+                  componentId="settings.keep_warm.agent"
+                >
                   <AgentNameTag
                     agentId={badgeIdFor(item)}
                     name={rowNameFor(item)}
                     harness={item.harness}
                   />
-                </span>
+                </Link>
               ))}
               <HelpTip label="About agents with no keep-warm channel" className="size-11 md:size-4">
                 These agents have no cache channel to ping, and they show no warm or cold state.

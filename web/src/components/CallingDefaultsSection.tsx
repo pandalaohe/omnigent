@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRightIcon, LayersIcon } from "lucide-react";
+import { ArrowRightIcon, LayersIcon, PlusIcon } from "lucide-react";
 
 import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsTable";
 import { AgentContextTable } from "@/components/AgentContextTable";
@@ -20,6 +20,8 @@ import { useAgentControls, useAgentControlsMutations } from "@/lib/agentControls
 import { interfaceText } from "@/lib/interfaceText";
 import { sessionDefaultModeOptions } from "@/lib/sessionDefaultModes";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { AgentBadgeDisplaySetting } from "@/components/AgentsSettings";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import {
   Select,
@@ -31,7 +33,8 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { useHosts } from "@/hooks/useHosts";
 import { useAgentRegistry } from "@/hooks/useAgentRegistry";
-import { useCustomAgents as useManagedAgents } from "@/hooks/useCustomAgents";
+import { useSettingsOwnedAgents } from "@/hooks/useCustomAgents";
+import { usePagedRows } from "@/hooks/usePagedRows";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useHarnessCapabilities } from "@/lib/agentLabels";
 import {
@@ -62,15 +65,16 @@ import { relativeTime } from "@/lib/relativeTime";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { agentRootName } from "@/lib/forkHarness";
 import { harnessReadinessOnHost } from "@/lib/harnessSetup";
-import {
-  nativeCodingAgentForAgentName,
-  nativeCodingAgentForHarness,
-} from "@/lib/nativeCodingAgents";
+import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { setProjectHostAgent, useProjectHostAgents } from "@/lib/projectHostAgents";
 import { customAgentForPicker, useCustomAgents } from "@/lib/customAgentsApi";
+import { CUSTOM_AGENTS_LIST_ENTRY } from "@/pages/settings/search/catalog/customAgents";
+import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
+import { SettingsItem } from "@/pages/settings/search/SettingsItem";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -98,16 +102,16 @@ export function CallingDefaultsSection() {
   const registry = useAgentRegistry();
   const curatedOut = useCuratedOutHarnesses();
   const info = useServerInfo();
-  const agentDetailsAvailable =
-    info !== "loading" && info.agent_detail === true && customAgentsSettingsEnabled(info);
-  const { query: installedAgents, pager: installedPager } = useManagedAgents(
-    "user",
-    agentDetailsAvailable,
-  );
+  const canInstall = customAgentsSettingsEnabled(info);
+  const installedAgents = useSettingsOwnedAgents(canInstall);
+  const [search, setSearch] = useState("");
+  const searchTerm = search.trim().toLocaleLowerCase();
+  const matches = (...values: (string | null | undefined)[]) =>
+    values.join(" ").toLocaleLowerCase().includes(searchTerm);
   const mobile = useIsMobileViewport();
   const location = useLocation();
-  const tabFromSearch = (search: string): AgentField | "prompt" | "provider" | null => {
-    const tab = new URLSearchParams(search).get("tab");
+  const tabFromSearch = (urlSearch: string): AgentField | "prompt" | "provider" | null => {
+    const tab = new URLSearchParams(urlSearch).get("tab");
     if (
       tab === "permission" ||
       tab === "model" ||
@@ -225,50 +229,70 @@ export function CallingDefaultsSection() {
   const agentIds = Object.fromEntries(
     harnesses.map((harness) => [harness, harnessSettingsBadgeId(harness, registry.legacyProducts)]),
   );
-  const seededProductNames = new Set(
-    Object.values(registry.legacyProducts)
-      .map((item) => item.name)
-      .filter((name): name is string => typeof name === "string" && name.length > 0),
+  const catalog = registry.serverAgents;
+  const owned = installedAgents.data ?? (agents ?? []).filter((agent) => agent.mine === true);
+  const saved = (customCatalog.data ?? []).map(customAgentForPicker);
+  const ownedIds = new Set([...owned, ...saved].map((agent) => agent.id));
+  const currentIds = new Set([...catalog, ...owned, ...saved].map((agent) => agent.id));
+  const fromSessions = (agents ?? []).filter(
+    (agent) => agent.sessionId && !agent.templateId && !currentIds.has(agent.id),
   );
-  const detailRows = agentDetailsAvailable
-    ? [
-        ...registry.installedServerAgents.map((agent) => ({
-          id: agent.id,
-          name: agent.display_name,
-          harness: agent.harness,
-          integration_mode: agent.integration_mode,
-        })),
-        ...(installedAgents.data?.data ?? []).filter((agent) => {
-          const root = agentRootName(agent.name);
-          return !nativeCodingAgentForAgentName(root) && !seededProductNames.has(root);
-        }),
-      ].map(({ id, name, harness, integration_mode }) => {
-        const kind = nonNativeAgentKind(
-          harness,
-          integration_mode ?? (harness ? capabilities[harness]?.integration_mode : undefined),
-        );
-        return {
-          id,
-          unavailable:
-            hostList.length > 0 &&
-            !!harness &&
-            !hostList.some((candidate) => agentConfiguredOnHost(harness, candidate, capabilities)),
-          content: (
-            <Link
-              to={customAgentSettingsPath(id)}
-              state={{ fromAgentsTable: true }}
-              aria-label={`${name} details`}
-              aria-description={kind ?? undefined}
-              componentId="settings.agents.detail"
-              className="flex min-h-11 min-w-0 items-center justify-between gap-2 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            >
-              <AgentNameTag agentId={id} name={name} harness={harness} kindTag={kind} />
-              <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-            </Link>
-          ),
-        };
-      })
-    : [];
+  const serverRows = catalog.filter(
+    (agent) =>
+      !ownedIds.has(agent.id) &&
+      !registry.legacyProducts[agent.id] &&
+      matches(agent.display_name, agent.name, agent.description, agent.harness),
+  );
+  const ownedRows = [
+    ...new Map(
+      [
+        ...fromSessions,
+        ...saved,
+        ...owned.map((agent) => ({ ...agent, display_name: agent.name })),
+      ].map((agent) => [agent.id, agent]),
+    ).values(),
+  ].filter((agent) => matches(agent.display_name, agent.name, agent.description, agent.harness));
+  const { pageRows: serverPage, ...serverPager } = usePagedRows(serverRows, {
+    resetKey: searchTerm,
+  });
+  const { pageRows: ownedPage, ...ownedPager } = usePagedRows(ownedRows, { resetKey: searchTerm });
+  const visibleHarnesses = harnesses.filter((harness) =>
+    matches(
+      names[harness],
+      harness,
+      products.find((item) => item.harness === harness)?.description,
+      nonNativeAgentKind(harness, capabilities[harness]?.integration_mode),
+    ),
+  );
+  const detailRows = [...serverPage, ...ownedPage].map(
+    ({ id, display_name: name, harness, integration_mode }) => {
+      const kind = nonNativeAgentKind(
+        harness,
+        integration_mode ?? (harness ? capabilities[harness]?.integration_mode : undefined),
+      );
+      return {
+        id,
+        unavailable:
+          hostList.length > 0 &&
+          !!harness &&
+          !hostList.some((candidate) => agentConfiguredOnHost(harness, candidate, capabilities)),
+        content: (
+          <Link
+            to={`${customAgentSettingsPath(id)}${fromSessions.some((agent) => agent.id === id) ? "?source=session" : ""}`}
+            state={{ fromAgentsTable: true }}
+            aria-label={`${name} details`}
+            aria-description={kind ?? undefined}
+            data-settings-row-action="open"
+            componentId="settings.agents.detail"
+            className="flex min-h-11 min-w-0 items-center justify-between gap-2 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            <AgentNameTag agentId={id} name={name} harness={harness} kindTag={kind} />
+            <ArrowRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          </Link>
+        ),
+      };
+    },
+  );
   const fields = [
     { value: "model", label: "Model" },
     { value: "effort", label: "Thinking" },
@@ -305,6 +329,52 @@ export function CallingDefaultsSection() {
 
   return (
     <div className="flex min-w-0 flex-col gap-6" data-testid="calling-defaults-section">
+      <SettingsItem entry={CUSTOM_AGENTS_LIST_ENTRY} id="custom-agents" className="space-y-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <label htmlFor="agent-settings-search" className="text-sm">
+            {interfaceText("agentsSearch")}
+          </label>
+          <Input
+            {...settingsControlProps(CUSTOM_AGENTS_LIST_ENTRY, "search")}
+            id="agent-settings-search"
+            aria-label={interfaceText("agentsSearch")}
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            className="min-w-40 flex-1"
+          />
+          {info !== "loading" && (canInstall || !customCatalog.isError) && (
+            <Button asChild variant="outline">
+              <Link
+                {...settingsControlProps(CUSTOM_AGENTS_LIST_ENTRY, "create")}
+                to={customAgentSettingsPath("new")}
+                componentId="settings.agents.create"
+              >
+                <PlusIcon className="size-4" aria-hidden />
+                {interfaceText("agentsCreate")}
+              </Link>
+            </Button>
+          )}
+        </div>
+        <AgentBadgeDisplaySetting
+          control={settingsControlProps(CUSTOM_AGENTS_LIST_ENTRY, "showBadges")}
+        />
+        {(registry.isError || installedAgents.isError || customCatalog.isError) && (
+          <p role="alert" className="text-sm">
+            {interfaceText("agentsLoadFailed")}{" "}
+            <Button
+              {...settingsControlProps(CUSTOM_AGENTS_LIST_ENTRY, "retry")}
+              variant="link"
+              onClick={() => {
+                registry.retry();
+                if (canInstall) void installedAgents.refetch();
+                if (customCatalog.isError) void customCatalog.refetch();
+              }}
+            >
+              Retry
+            </Button>
+          </p>
+        )}
+      </SettingsItem>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Segmented<AgentField | "prompt" | "provider">
           label="Agent setting"
@@ -378,9 +448,18 @@ export function CallingDefaultsSection() {
           {error ?? errorText(catalogQuery.error ?? agentControlsQuery.error)}
         </p>
       )}
-      {(hostList.length > 0 || detailRows.length > 0) && (
+      {searchTerm &&
+        !registry.isLoading &&
+        !installedAgents.isFetching &&
+        visibleHarnesses.length === 0 &&
+        detailRows.length === 0 && (
+          <p role="status" className="text-sm text-muted-foreground">
+            {interfaceText("agentsNoSearchMatch")}
+          </p>
+        )}
+      {(visibleHarnesses.length > 0 || detailRows.length > 0) && (
         <>
-          {mobile && host && (
+          {mobile && host && hostList.length > 1 && (
             <Segmented
               label="Host"
               options={hostList.map((candidate) => ({
@@ -392,47 +471,49 @@ export function CallingDefaultsSection() {
               className="flex-wrap"
             />
           )}
-          {field === "prompt" || field === "provider" ? (
-            <AgentContextTable
-              field={field}
-              hosts={hostList}
-              visibleHostId={mobile ? host?.host_id : undefined}
-              harnesses={harnesses}
-              names={names}
-              agentIds={agentIds}
-              capabilities={capabilities}
-              detailRows={detailRows}
-              foldUnavailable
-            />
-          ) : (
-            <AgentDefaultsTable
-              hosts={hostList}
-              visibleHostId={mobile ? host?.host_id : undefined}
-              master={master}
-              catalogs={catalogs}
-              capabilities={capabilities}
-              agentControls={agentControls}
-              field={field}
-              harnesses={harnesses}
-              names={names}
-              agentIds={agentIds}
-              linkToDetails
-              detailRows={detailRows}
-              foldUnavailable
-              onLoadCatalog={loadCatalog}
-              onEditAgentPermissions={
-                field === "permission" && agentControls
-                  ? (harness) => setEditingPermissionHarness(harness)
-                  : undefined
-              }
-              onEditAgentModels={
-                field === "model" && agentControls
-                  ? (harness) => setEditingModelHarness(harness)
-                  : undefined
-              }
-              onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
-            />
-          )}
+          <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="agents">
+            {field === "prompt" || field === "provider" ? (
+              <AgentContextTable
+                field={field}
+                hosts={hostList}
+                visibleHostId={mobile ? host?.host_id : undefined}
+                harnesses={visibleHarnesses}
+                names={names}
+                agentIds={agentIds}
+                capabilities={capabilities}
+                detailRows={detailRows}
+                foldUnavailable
+              />
+            ) : (
+              <AgentDefaultsTable
+                hosts={hostList}
+                visibleHostId={mobile ? host?.host_id : undefined}
+                master={master}
+                catalogs={catalogs}
+                capabilities={capabilities}
+                agentControls={agentControls}
+                field={field}
+                harnesses={visibleHarnesses}
+                names={names}
+                agentIds={agentIds}
+                linkToDetails
+                detailRows={detailRows}
+                foldUnavailable
+                onLoadCatalog={loadCatalog}
+                onEditAgentPermissions={
+                  field === "permission" && agentControls
+                    ? (harness) => setEditingPermissionHarness(harness)
+                    : undefined
+                }
+                onEditAgentModels={
+                  field === "model" && agentControls
+                    ? (harness) => setEditingModelHarness(harness)
+                    : undefined
+                }
+                onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
+              />
+            )}
+          </SettingsDataRegion>
         </>
       )}
       {agentControls && editingPermissionHarness !== null && (
@@ -479,9 +560,8 @@ export function CallingDefaultsSection() {
           onSaveDocument={saveAgentControlsDoc}
         />
       )}
-      {agentDetailsAvailable && (
-        <SettingsPager label="Installed agents pages" {...installedPager} />
-      )}
+      <SettingsPager label={interfaceText("agentsServerPages")} {...serverPager} />
+      <SettingsPager label={interfaceText("agentsYourPages")} {...ownedPager} />
       <details id="calling-defaults" className="border-t border-border pt-4">
         <summary className="cursor-pointer text-ui font-medium">New session options</summary>
         <div className="mt-4 flex min-w-0 flex-col gap-4">

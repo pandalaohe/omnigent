@@ -8,6 +8,7 @@ import { ColorSpectrum } from "@/components/theme/ColorSpectrum";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { useSettingsOwnership } from "@/pages/settings/search/settingsOwnership";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
   isAgentBadgeHexColor,
@@ -62,6 +63,7 @@ export function AgentBadgeEditor({
   onValidityChange,
   className,
 }: AgentBadgeEditorProps) {
+  const settings = useSettingsOwnership();
   const labelId = useId();
   const errorId = `${labelId}-error`;
   const colorId = `${labelId}-color`;
@@ -197,6 +199,7 @@ export function AgentBadgeEditor({
           Show badge
         </label>
         <Switch
+          {...settings.control({ outside: { "aria-label": "Show badge" } })}
           id={`${labelId}-enabled`}
           checked={showBadge}
           onCheckedChange={(checked) => {
@@ -204,7 +207,6 @@ export function AgentBadgeEditor({
             if (checked) emitIfValid({ label, borderColor, textColor });
             else onChange(null);
           }}
-          aria-label="Show badge"
         />
       </div>
 

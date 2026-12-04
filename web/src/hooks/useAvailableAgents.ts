@@ -798,5 +798,9 @@ export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   return {
     ...query,
     isLoading: query.isLoading || (enabled && query.isPending && catalogQuery.isPending),
+    sessionDiscoveryLoading:
+      enabled && sessionAgents.data === undefined && sessionAgents.isFetching,
+    sessionDiscoveryError: enabled && sessionAgents.isError,
+    retrySessionDiscovery: sessionAgents.refetch,
   };
 }

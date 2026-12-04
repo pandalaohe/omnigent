@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -124,7 +125,9 @@ function renderTable() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <KeepWarmTable />
+      <MemoryRouter>
+        <KeepWarmTable />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
 }
@@ -366,10 +369,12 @@ describe("KeepWarmTable review regressions", () => {
     expect(column.querySelectorAll(".bg-pink-500")).toHaveLength(2);
     const row = screen.getByTestId("layered-row-harness:codex");
     expect(row).toHaveAccessibleName(expect.stringContaining("main on, children off (set here)"));
-    expect(row.querySelectorAll(".bg-pink-500")).toHaveLength(1);
+    expect(row.closest("[data-agent-row]")!.querySelectorAll(".bg-pink-500")).toHaveLength(1);
     // One filled light and one hollow one, so on and off differ by more than colour.
-    expect(row.querySelectorAll(".bg-success")).toHaveLength(1);
-    expect(row.querySelectorAll(".border-muted-foreground")).toHaveLength(1);
+    expect(row.closest("[data-agent-row]")!.querySelectorAll(".bg-success")).toHaveLength(1);
+    expect(
+      row.closest("[data-agent-row]")!.querySelectorAll(".border-muted-foreground"),
+    ).toHaveLength(1);
     expect(row).not.toHaveTextContent(/every|up to|Main only/);
     expect(screen.getByText("Differs from above")).toBeVisible();
     expect(screen.getByText("No host: sessions with no host")).toBeVisible();

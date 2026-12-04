@@ -36,23 +36,6 @@ export const HARNESS_DESCRIPTIONS: Readonly<Record<NativeHarnessId, string>> = {
   "hermes-native": "An agent that learns reusable skills from experience.",
 };
 
-/** Available setup for harnesses on the selected machine. */
-export const HARNESSES_GRID_ENTRY = settingsEntry({
-  id: "harnesses",
-  section: "agents",
-  label: "Harnesses",
-  description: "Which agent harnesses are set up on a machine, and setting them up.",
-  keywords: ["harness", "agent", "machine", "host", "install", "setup"],
-  parts: { setup: "Not set up", machine: "Machine" },
-  nameTemplates: { machine: { before: "Machine: " } },
-  presence: {
-    setup: { states: ["has unconfigured harnesses"] },
-    machine: { states: ["has hosts"] },
-  },
-  overlays: { machine: { runtimeChoices: {} } },
-  focus: "setup",
-});
-
 /** The credential form's controls, shown in the fix dialog's credentials step. */
 const CREDENTIAL_FORM_PARTS = {
   adoptCredential: "Use it for the detected credential",
@@ -104,53 +87,6 @@ function fixDialogPresence<const Opener extends FixOpener>(opener: Opener) {
   return Object.fromEntries(
     Object.keys(FIX_DIALOG_PARTS).map((part) => [part, { overlay: opener }]),
   ) as { readonly [Part in keyof typeof FIX_DIALOG_PARTS]: { readonly overlay: Opener } };
-}
-
-/**
- * A harness's card on the Harnesses page. Its link is named by the card's content, which shows
- * the harness's status, so the link carries only its id, not a name of its own.
- */
-export const HARNESS_CARD_ENTRIES = settingsEntryFamily({
-  key: "harness-cards",
-  members: NATIVE_HARNESS_IDS,
-  build: (harness) => {
-    const name = harnessName(harness);
-    return settingsEntry({
-      id: `harness-${harness}`,
-      section: "agents",
-      label: name,
-      description: HARNESS_DESCRIPTIONS[harness],
-      keywords: ["harness", "agent"],
-      parts: {
-        open: name,
-        settings: `${name} settings`,
-        setUp: `Set up ${name}`,
-        ...FIX_DIALOG_PARTS,
-      },
-      nameAlternatives: FIX_DIALOG_ALTERNATIVES,
-      partChoices: FIX_DIALOG_PART_CHOICES,
-      // A card opens its page only when the harness is ready or can be fixed from here; its
-      // gear shows once it has settings to open; Set up only for a harness that can be installed.
-      presence: {
-        open: { states: ["opens its page"] },
-        settings: { states: ["has settings"] },
-        setUp: { states: ["can be installed"] },
-        ...fixDialogPresence("setUp"),
-      },
-      overlays: { setUp: FIX_DIALOG_OVERLAY },
-    });
-  },
-});
-
-/**
- * The harness a Harnesses row is for: the page it lives on, or for a card, which lives on the
- * grid and so names no page, the card's own harness.
- */
-export function harnessOfSettingsEntry(entry: SettingsEntry): string | undefined {
-  if (entry.harness !== undefined) return entry.harness;
-  return HARNESS_CARD_ENTRIES.members.find(
-    (harness) => HARNESS_CARD_ENTRIES.entry(harness).id === entry.id,
-  );
 }
 
 /** The fix a harness page's setup warning offers, by its name's key: "Set up" unless one of these. */
@@ -482,6 +418,8 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
   label: "Agents",
   description: "Review agent settings across hosts, including agents installed on no host.",
   keywords: [
+    "harness",
+    "set up an agent",
     "permission tiers",
     "Omni auto",
     "composite tiers",
@@ -490,6 +428,7 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
     "model mapping",
   ],
   parts: { fold: "Not installed" },
+  regions: { agents: OPENS_BY_NAME },
   nameTemplates: { fold: { before: "Not installed (", after: ")" } },
   presence: { fold: { states: ["uninstalled rows"] } },
 });
@@ -518,8 +457,6 @@ export const HARNESS_TERMINAL_ACCESS_OTHER_ENTRY = settingsEntry({
 
 export const HARNESS_SETTINGS: readonly SettingsEntry[] = [
   AGENT_CALLING_DEFAULTS_ENTRY,
-  HARNESSES_GRID_ENTRY,
-  ...HARNESS_CARD_ENTRIES.entries,
   ...HARNESS_DETAIL_ENTRIES.entries,
   ...HARNESS_TERMINAL_ACCESS_ENTRIES.entries,
   HARNESS_TERMINAL_ACCESS_OTHER_ENTRY,

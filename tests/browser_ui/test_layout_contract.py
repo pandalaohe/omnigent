@@ -27,7 +27,7 @@ _LONG_MEMBER = "example-member-with-an-uncommonly-long-account-name-for-testing"
 _SETTINGS = {
     "account": ("Account", "Sign out"),
     "admin": ("Admin settings", "Nested agent destinations"),
-    "agents": ("Agents", "No custom agents yet."),
+    "agents": ("Agents", "Show Agent badges"),
     "api-keys": ("API keys", "No API keys yet."),
     "appearance": ("Appearance", "Interface typography"),
     "archived": ("Archived sessions", "No archived sessions match."),
@@ -341,6 +341,15 @@ def test_settings_layout(
     browser_contract.json("/v1/policies", list_payload([]))
     browser_contract.json("/v1/policy-registry", list_payload([]))
     if section == "agents":
+        browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
+        browser_contract.json(
+            "/v1/me/preferences/keep_warm/convert",
+            {
+                "layers": {"corner": {}, "hosts": {}, "agents": {}, "cells": {}, "hostWins": {}},
+                "already": True,
+            },
+            method="POST",
+        )
         browser_contract.json(
             "/v1/agents",
             list_payload(
@@ -416,6 +425,9 @@ def test_settings_layout(
     expect(main.get_by_text(marker, exact=True)).to_be_visible(timeout=5_000)
     if section == "agents":
         table = main.get_by_role("table", name="Model defaults")
+        expect(main.get_by_role("textbox", name="Search agents")).to_have_count(1)
+        expect(main.get_by_role("link", name="Create custom agent")).to_have_count(1)
+        expect(main.get_by_role("heading", name="Custom agents", exact=True)).to_have_count(0)
         # Installed agents stay in the main table without a default; uninstalled ones fold.
         native = table.get_by_text("Codex", exact=True)
         sdk = table.get_by_text("Codex SDK", exact=True)
@@ -431,12 +443,14 @@ def test_settings_layout(
         native_box, sdk_box = native.bounding_box(), sdk.bounding_box()
         assert native_box is not None and sdk_box is not None
         assert abs(native_box["x"] - sdk_box["x"]) < 1
+        assert sdk_box["height"] <= native_box["height"] * 2.1
         fold = table.get_by_test_id("layered-fold-toggle")
         expect(fold).to_have_text("Not installed (5)")
         expect(fold).to_have_attribute("aria-expanded", "false")
         expect(fold).to_be_in_viewport(ratio=1)
         expect(table.get_by_text("Claude Code", exact=True)).to_have_count(0)
         assert_layout(main, "settings-agents-folded", Path(output_path))
+        page.screenshot(path=str(Path(output_path) / f"agents-overview-{width}.png"))
         fold.click()
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
@@ -445,10 +459,14 @@ def test_settings_layout(
         main.get_by_role("link", name="Codex SDK details").click()
         edit_badge = page.get_by_role("button", name="Edit badge for Codex SDK")
         expect(edit_badge).to_be_visible(timeout=5_000)
+        expect(page.get_by_role("heading", name="This agent")).to_be_visible()
+        expect(page.get_by_role("heading", name="Defaults per host")).to_be_visible()
+        page.screenshot(path=str(Path(output_path) / f"agent-detail-{width}.png"))
         terminal_card = page.get_by_test_id("agent-terminal-access-card")
         expect(terminal_card).to_be_visible(timeout=5_000)
         terminal_switch = page.get_by_test_id("agent-allow-terminals-codex")
         expect(terminal_switch).to_have_attribute("aria-checked", "true")
+        terminal_card.scroll_into_view_if_needed()
         expect(terminal_switch).to_be_in_viewport(ratio=1)
         expect(page.get_by_test_id("agent-terminal-access-scope")).to_be_in_viewport(ratio=1)
         assert_layout(
@@ -456,6 +474,7 @@ def test_settings_layout(
             "settings-agents-detail",
             Path(output_path),
         )
+        edit_badge.scroll_into_view_if_needed()
         edit_badge.click()
         dialog = page.get_by_role("dialog")
         expect(dialog.get_by_test_id("agent-badge-editor")).to_be_visible(timeout=5_000)

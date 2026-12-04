@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router-dom";
 import type * as RegistryModule from "@/hooks/useAgentRegistry";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as HostsModule from "@/hooks/useHosts";
@@ -6,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeepWarmSettings } from "./KeepWarmSettings";
+import { KeepWarmTable } from "./KeepWarmTable";
 import { OfflineHostArchiveSettings } from "./OfflineHostArchiveSettings";
 import {
   KEEP_WARM_STORAGE_KEY,
@@ -190,7 +192,7 @@ afterEach(() => {
   client.clear();
 });
 
-async function mount(namespace: Record<string, unknown> = {}) {
+async function mount(namespace: Record<string, unknown> = {}, detailRow?: string) {
   server = namespace;
   await initializeUserPreferencesSync(
     { version: 1, settings: { keep_warm: namespace } },
@@ -199,7 +201,9 @@ async function mount(namespace: Record<string, unknown> = {}) {
   );
   const view = render(
     <QueryClientProvider client={client}>
-      <KeepWarmSettings />
+      <MemoryRouter>
+        {detailRow ? <KeepWarmTable detail={{ row: detailRow }} /> : <KeepWarmSettings />}
+      </MemoryRouter>
     </QueryClientProvider>,
   );
   await waitFor(() =>
@@ -274,10 +278,12 @@ describe("KeepWarmSettings table", () => {
       },
     });
     await mount();
-    expect(screen.getByTestId("layered-row-harness:pi")).toHaveTextContent("Pi · …pi");
-    expect(screen.getByTestId("layered-row-harness:pi-native")).toHaveTextContent(
-      "Pi · …pi-native",
-    );
+    expect(
+      screen.getByTestId("layered-row-harness:pi").closest("[data-agent-row]"),
+    ).toHaveTextContent("Pi · …pi");
+    expect(
+      screen.getByTestId("layered-row-harness:pi-native").closest("[data-agent-row]"),
+    ).toHaveTextContent("Pi · …pi-native");
     const native = openEditor("Edit Pi · …pi-native on Hawk");
     expect(within(native).getByText("Pi · …pi-native on Hawk")).toBeInTheDocument();
     choose(native, "Main sessions", "On");
@@ -502,6 +508,22 @@ describe("KeepWarmSettings table", () => {
     expect(editButton("Edit Claude Code on Hawk")).toHaveAccessibleName(
       /main on( \(set here\))?, children on/,
     );
+  });
+
+  it("edits only the installed agent's row from its detail when a host and harness are shared", async () => {
+    state.preview.layers = layersWith({
+      corner: { main: true, child: true },
+      cells: { h1: { "harness:claude-native": { child: false }, ca_codex: { child: false } } },
+    });
+    await mount({}, "direct");
+    const editor = openEditor("Edit keep-warm on Hawk");
+    choose(editor, "Main sessions", "Off");
+    await saveAndClose(editor);
+    expect(latestLayers().cells.h1).toEqual({
+      "harness:claude-native": { child: false },
+      ca_codex: { child: false },
+      direct: { main: false },
+    });
   });
 
   it("retains a first edit across a normal remount", async () => {

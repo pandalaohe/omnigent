@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useAdminViewSwitchShown } from "@/hooks/useAdminViewSwitchShown";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { desktopAppHandoffSupported } from "@/lib/desktopAppHandoff";
-import { customAgentControlsAvailable, isFeatureEnabled } from "@/lib/capabilities";
+import { customAgentsSettingsEnabled, isFeatureEnabled } from "@/lib/capabilities";
 import {
   getDesktopFeatures,
   supportsBrowser,
@@ -42,7 +42,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const desktopAppHandoff = desktopAppHandoffSupported();
   const adminView = useAdminViewSwitchShown();
   const accountsEnabled = loaded?.accounts_enabled === true;
-  const customAgentControls = customAgentControlsAvailable(info);
+  const customAgentControls = customAgentsSettingsEnabled(info);
   const archiveWorktreeCleanup = loaded?.worktree_status === true;
   const mcpServices = providers.includes("mcp");
   const github = providers.includes("github");

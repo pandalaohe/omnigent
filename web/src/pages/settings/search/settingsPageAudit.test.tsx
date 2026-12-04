@@ -47,7 +47,7 @@ import { EMPTY_CHOICE } from "../sessionChoice/sessionChoiceData";
 import { UNOWNED_CONTROLS } from "./settingsUnownedBaseline";
 import {
   AGENT_CALLING_DEFAULTS_ENTRY,
-  HARNESS_CARD_ENTRIES,
+  harnessName,
   FIX_DIALOG_PARTS,
   HARNESS_CREDENTIAL_ENTRIES,
   HARNESS_DETAIL_ENTRIES,
@@ -55,7 +55,6 @@ import {
   HARNESS_TERMINAL_ACCESS_OTHER_ENTRY,
   HARNESS_PLUGIN_ENTRIES,
   HARNESS_SKILL_ENTRIES,
-  HARNESSES_GRID_ENTRY,
   isInventoryPageHarness,
   isSkillPageHarness,
   MCP_SERVER_LIST_ENTRIES,
@@ -87,7 +86,13 @@ const MANAGED_AGENT = {
   builtin: true,
   skills: [],
 };
-const USER_AGENT = { ...MANAGED_AGENT, id: "ag_mine", name: "my-reviewer", builtin: false };
+const USER_AGENT = {
+  ...MANAGED_AGENT,
+  id: "ag_mine",
+  name: "my-reviewer",
+  harness: "claude-native",
+  builtin: false,
+};
 /** An agent's own page replaces the list. */
 const AGENT_PAGE = "An agent's own page replaces the agent list.";
 const ARCHIVE_NOW = 1_790_000_000_000;
@@ -175,6 +180,12 @@ const ROUTES: readonly SettingsRoute[] = [
   { url: "/v1/agents?limit=20&scope=user", body: page([USER_AGENT]) },
   { url: "/v1/agents?scope=user&limit=50", body: page([USER_AGENT]) },
   { url: "/v1/custom-agents?limit=100&offset=0", body: page([]) },
+  { url: "/v1/agents/with-sessions", body: { agent_ids: [] } },
+  {
+    url: "/v1/me/preferences/keep_warm/convert",
+    method: "POST",
+    body: { already: true, layers: { corner: {}, hosts: {}, agents: {}, cells: {}, hostWins: {} } },
+  },
   { url: "/v1/calling-defaults/catalogs", body: { rows: [] } },
   {
     url: "/v1/agent-controls",
@@ -398,7 +409,7 @@ interface SettingsAuditScenario {
   inlineActions?: readonly InlineAction[];
 }
 
-const ALL_HARNESSES = HARNESS_CARD_ENTRIES.members;
+const ALL_HARNESSES = NATIVE_HARNESS_IDS;
 const ON_DETAIL_PAGE = "It's on the harness's own page.";
 // The grid shows none of the harness pages' rows.
 const HARNESS_PAGE_HIDES = Object.fromEntries(
@@ -414,11 +425,6 @@ const HARNESS_PAGE_HIDES = Object.fromEntries(
     ...MCP_SERVER_LIST_ENTRIES.members.map((harness) => MCP_SERVER_LIST_ENTRIES.entry(harness).id),
   ].map((id) => [id, ON_DETAIL_PAGE]),
 );
-const READY_CARD = ["opens its page", "has settings"];
-const cardStates = (harnesses: readonly NativeHarnessId[], states: readonly string[]) =>
-  Object.fromEntries(harnesses.map((harness) => [HARNESS_CARD_ENTRIES.entry(harness).id, states]));
-const configured = (harnesses: readonly NativeHarnessId[], value: boolean | string) =>
-  Object.fromEntries(harnesses.map((harness) => [harness, value]));
 const harnessHost = (overrides: Record<string, unknown> = {}) => ({
   host_id: "host_1",
   name: "laptop",
@@ -561,12 +567,8 @@ const pageRowIds = (harness: NativeHarnessId) => [
 ];
 const ON_OTHER_PAGE = "It's on another harness's page.";
 const NESTED_PAGE_CLOSED = "Its page opens only from its row, and none is open.";
-const ON_GRID = "It's on the Harnesses grid.";
-/** On `harness`'s own page: the grid and the other harnesses' pages are elsewhere. */
+/** On a harness's own page, the other harness pages are elsewhere. */
 const onHarnessPage = (harness: NativeHarnessId): Record<string, string> => ({
-  ...Object.fromEntries(
-    [HARNESSES_GRID_ENTRY, ...HARNESS_CARD_ENTRIES.entries].map((entry) => [entry.id, ON_GRID]),
-  ),
   ...Object.fromEntries(
     ALL_HARNESSES.filter((other) => other !== harness)
       .flatMap(pageRowIds)
@@ -580,7 +582,7 @@ const onHarnessPage = (harness: NativeHarnessId): Record<string, string> => ({
 function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
   return {
     section: "harnesses",
-    scenario: `web › ${HARNESS_CARD_ENTRIES.entry(harness).label} page`,
+    scenario: `web › ${harnessName(harness)} page`,
     path: `/settings/harnesses/${harness}?host=host_1`,
     routes: [hostsRoute([harnessHost({ configured_harnesses: { [harness]: true } })])],
     ready: [{ row: HARNESS_DETAIL_ENTRIES.entry(harness).id }],
@@ -620,95 +622,27 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "harnesses",
-    scenario: "web",
-    ready: ["laptop"],
-    hides: HARNESS_PAGE_HIDES,
-    states: {
-      [HARNESSES_GRID_ENTRY.id]: ["has hosts"],
-      ...cardStates(["claude-native", "codex-native"], READY_CARD),
-    },
-  },
-  {
-    section: "harnesses",
-    scenario: "web › every harness ready",
-    routes: [hostsRoute([harnessHost({ configured_harnesses: configured(ALL_HARNESSES, true) })])],
-    ready: ["Session picker"],
-    hides: HARNESS_PAGE_HIDES,
-    states: { [HARNESSES_GRID_ENTRY.id]: ["has hosts"], ...cardStates(ALL_HARNESSES, READY_CARD) },
-  },
-  {
-    section: "harnesses",
-    scenario: "web › two machines",
-    routes: [
-      hostsRoute([
-        harnessHost(),
-        harnessHost({ host_id: "host_2", name: "desktop", status: "offline" }),
-      ]),
-    ],
-    ready: [{ label: "Machine: laptop" }],
-    hides: HARNESS_PAGE_HIDES,
-    states: {
-      [HARNESSES_GRID_ENTRY.id]: ["has hosts"],
-      ...cardStates(["claude-native", "codex-native"], READY_CARD),
-    },
-    actions: [
-      {
-        name: "machine menu",
-        open: () => userEvent.click(screen.getByRole("button", { name: "Machine: laptop" })),
-        witness: "Offline",
-      },
-    ],
-  },
-  {
-    section: "harnesses",
-    scenario: "web › only an offline machine",
-    routes: [hostsRoute([harnessHost({ status: "offline" })])],
-    ready: [{ label: "Machine: laptop" }],
-    hides: HARNESS_PAGE_HIDES,
-    states: { [HARNESSES_GRID_ENTRY.id]: ["has hosts"] },
-  },
-  {
-    section: "harnesses",
-    scenario: "web › no machine",
-    routes: [hostsRoute([])],
-    ready: ["Connect an online host"],
+    scenario: "web › unified overview",
+    ready: ["Session picker", { label: "Search agents" }],
     hides: HARNESS_PAGE_HIDES,
   },
   ...NATIVE_HARNESS_IDS.filter((harness) => !isInventoryPageHarness(harness)).map(
     harnessPageScenario,
   ),
-  { section: "custom-agents", scenario: "web", ready: ["my-reviewer"] },
+  { section: "custom-agents", scenario: "web", ready: [{ label: "my-reviewer details" }] },
   {
     section: "custom-agents",
-    scenario: "web › more of both lists",
-    routes: [
-      {
-        url: "/v1/agents?limit=20",
-        body: { ...page([MANAGED_AGENT]), has_more: true, last_id: "ag_polly" },
-      },
-      {
-        url: "/v1/agents?limit=20&scope=user",
-        body: { ...page([USER_AGENT]), has_more: true, last_id: "ag_mine" },
-      },
-    ],
-    ready: ["my-reviewer", "Page 1"],
-    states: { "custom-agents-list": ["more server agents", "more agents"] },
-  },
-  {
-    section: "custom-agents",
-    scenario: "web › both lists failed",
-    routes: [
-      { url: "/v1/agents?limit=20", status: 500, body: {} },
-      { url: "/v1/agents?limit=20&scope=user", status: 500, body: {} },
-    ],
-    ready: [{ label: "Retry loading server agents" }, { label: "Retry loading your agents" }],
-    states: { "custom-agents-list": ["server agents failed", "agents failed"] },
+    scenario: "web › agent list retry",
+    routes: [{ url: "/v1/agents?limit=20&scope=user", status: 500, body: {} }],
+    ready: [{ label: "Retry loading agents" }],
+    states: { "custom-agents-list": ["agents failed"] },
   },
   {
     section: "custom-agents",
     scenario: "web › creating an agent",
     path: "/settings/custom-agents/new",
-    ready: [{ label: "System instructions" }],
+    ready: [{ label: "System instructions" }, { label: "Save to your agent library" }],
+    states: { "custom-agent-create": ["supports both agent stores"] },
     hides: { "custom-agents-list": AGENT_PAGE, "custom-agent-detail": AGENT_PAGE },
     actions: [
       {
@@ -1328,7 +1262,7 @@ async function auditScenario(
       ? screen.queryByRole("button", { name: /^Not installed \(\d+\)$/ })
       : null;
     if (agentOverview && !scenario.includes("no machine")) {
-      expect(fold).not.toBeNull();
+      expect(fold, where).not.toBeNull();
     }
     for (const [id, reason] of Object.entries(hides)) {
       if (document.querySelector(rowSelector(id))) {
@@ -1465,7 +1399,7 @@ async function auditScenario(
   }
 }
 
-// Harnesses is audited on its own, for its many dialog journeys; the findings and coverage are
+// Agents is audited on its own, for its detail journeys; the findings and coverage are
 // still checked over every section together, once both have run.
 const ALL_AUDITS: ScenarioAudits = {
   audits: [],
@@ -1536,20 +1470,24 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
 };
 
 describe("every Settings section, rendered by the real page", () => {
-  it("answers to the catalog in every audited section but Harnesses", async () => {
+  it("answers to the catalog in audited sections outside Agents", async () => {
     const own = { ...ALL_AUDITS, problems: [] as string[] };
     await auditScenarios(
-      SCENARIOS.filter((scenario) => scenario.section !== "harnesses"),
+      SCENARIOS.filter(
+        (scenario) => scenario.section !== "harnesses" && scenario.section !== "custom-agents",
+      ),
       own,
     );
     ALL_AUDITS.problems.push(...own.problems);
     expect(own.problems).toEqual([]);
   }, 120_000);
 
-  it("answers to the catalog on the Harnesses grid and on the pages without tabs", async () => {
+  it("answers to the catalog on the Agents overview and detail pages", async () => {
     const own = { ...ALL_AUDITS, problems: [] as string[] };
     await auditScenarios(
-      SCENARIOS.filter((scenario) => scenario.section === "harnesses"),
+      SCENARIOS.filter(
+        (scenario) => scenario.section === "harnesses" || scenario.section === "custom-agents",
+      ),
       own,
     );
     ALL_AUDITS.problems.push(...own.problems);

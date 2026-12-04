@@ -66,7 +66,7 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => ({
   useCodexRateLimits: () => ({ data: null, isLoading: false }),
 }));
 
-import { ContextUsageSettings } from "./ContextUsageSettings";
+import { AgentContextLimits, ContextUsageSettings } from "./ContextUsageSettings";
 
 const CLAUDE: RegistryItem = {
   key: "harness:claude-native",
@@ -554,6 +554,97 @@ describe("ContextUsageSettings", () => {
     expect(within(picker).queryByRole("option")).not.toBeInTheDocument();
   });
 
+  it("writes only the selected agent and model key without maintaining the overview list", async () => {
+    const research = { ...OPUS, agentName: "research" };
+    const review = { ...OPUS, agentName: "review" };
+    const researchKey = usageContextLevelKey({ ...research, hostId: "" }, "agent-model");
+    const reviewKey = usageContextLevelKey({ ...review, hostId: "" }, "agent-model");
+    const harnessKey = usageContextLevelKey({ ...OPUS, hostId: "" }, "agent-model");
+    store([OPUS], {
+      [researchKey]: value(120_000),
+      [reviewKey]: value(160_000),
+      [harnessKey]: value(240_000),
+    });
+    render(<AgentContextLimits agentName="research" harness={OPUS.harness} />);
+    expect(screen.getByRole("heading", { name: OPUS.model })).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: `Edit context limit for ${OPUS.model} on All computers` }),
+    );
+    const total = await screen.findByRole("spinbutton", { name: /Context total/ });
+    fireEvent.change(total, {
+      target: { value: "128000" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(readUsageContextPreferences().overrides[researchKey]).toEqual(value(128_000)),
+    );
+    expect(readUsageContextPreferences().overrides[reviewKey]).toEqual(value(160_000));
+    expect(readUsageContextPreferences().overrides[harnessKey]).toEqual(value(240_000));
+    expect(readUsageContextPreferences().contextList?.entries).toEqual([OPUS]);
+  });
+
+  it.each([
+    ["codex-native", "codex-native-ui", "codex"],
+    ["claude-native", "claude-native-ui", "claude-code-native-ui"],
+  ])("edits and clears the existing model key for %s", async (harness, name, alias) => {
+    const legacy = { agentName: alias, harness, model: OPUS.model };
+    const key = usageContextLevelKey({ ...legacy, hostId: "" }, "agent-model");
+    const alternate = usageContextLevelKey(
+      { ...legacy, hostId: "", agentName: name },
+      "agent-model",
+    );
+    mocks.registryItems = [
+      {
+        key: `harness:${harness}`,
+        name,
+        label: name,
+        section: "native",
+        harness,
+        description: null,
+        deployed: true,
+        source: "builtin",
+      },
+    ];
+    store([legacy], {
+      ...(harness === "claude-native" ? { [alternate]: value(200_000) } : {}),
+      [key]: value(272_000),
+    });
+    render(<AgentContextLimits agentName={name} harness={harness} />);
+    const detailCell = screen.getByRole("button", {
+      name: `Edit context limit for ${OPUS.model} on All computers`,
+    });
+    expect(detailCell).toHaveTextContent("272k");
+    fireEvent.click(detailCell);
+    const total = await screen.findByRole("spinbutton", { name: /Context total/ });
+    expect(total).toHaveValue(272000);
+    fireEvent.change(total, { target: { value: "280000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(readUsageContextPreferences().overrides[key]).toEqual(value(280_000));
+    fireEvent.click(detailCell);
+    fireEvent.click(screen.getByRole("button", { name: "Clear this level" }));
+    expect(readUsageContextPreferences().overrides[key]).toBeUndefined();
+    expect(readUsageContextPreferences().overrides[alternate]).toBeUndefined();
+  });
+
+  it("keeps compact buffer when editing the context total of a Claude alias cell", async () => {
+    const source = { ...AGENT, hostId: "host-a", agentName: "claude-code-native-ui" };
+    const primary = usageContextLevelKey(source, "cell");
+    const alternate = usageContextLevelKey({ ...source, agentName: "claude-native-ui" }, "cell");
+    store([AGENT], { [primary]: value(272_000, 16_000), [alternate]: value(200_000, 20_000) });
+    render(<AgentContextLimits agentName="claude-native-ui" harness="claude-native" />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit context limit for All models on Alpha" }),
+    );
+    const total = await screen.findByRole("spinbutton", { name: /Context total/ });
+    expect(total).toHaveValue(272000);
+    expect(screen.getByRole("spinbutton", { name: /Compact buffer/ })).toHaveValue(16000);
+    fireEvent.change(total, { target: { value: "280000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const saved = { ...value(280_000, 16_000), compactBufferMode: "tokens" };
+    expect(readUsageContextPreferences().overrides[primary]).toEqual(saved);
+    expect(readUsageContextPreferences().overrides[alternate]).toEqual(saved);
+  });
+
   it("puts the agent's badge before its name and the marks on a second line", () => {
     mocks.legacyProducts = { "claude-product": { ...CLAUDE, key: "claude-product" } };
     localStorage.setItem(
@@ -566,14 +657,15 @@ describe("ContextUsageSettings", () => {
     );
     store([AGENT, OPUS, CODEX_AGENT]);
     renderSettings();
-    const name = screen.getByRole("button", { name: "Add a model to Claude Code" });
+    const name = screen.getByRole("link", { name: /Claude Code/ });
+    expect(name).toHaveAttribute("href", "/settings/agents/claude-native");
     expect(name.firstElementChild).toHaveAttribute("data-testid", "agent-name-badge");
     expect(name.firstElementChild).toHaveTextContent("CC");
     const header = screen.getByTestId(`context-row-${CLAUDE_ROW}`).querySelector("th")!;
     expect(within(header).getByTestId("agent-name-mark")).toHaveTextContent("Native");
     expect(within(header).getByTestId("context-model-count")).toHaveTextContent("1");
     expect(name).not.toContainElement(within(header).getByTestId("agent-name-mark"));
-    const codex = screen.getByRole("button", { name: "Add a model to Codex" });
+    const codex = screen.getByRole("link", { name: "Codex" });
     expect(within(codex).queryByTestId("agent-name-badge")).not.toBeInTheDocument();
   });
 
