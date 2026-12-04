@@ -3,6 +3,7 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PanelKind } from "@/lib/panelKind";
 import {
+  notifyRememberedPanelWidthEdit,
   readPanelKindWidth,
   readPanelSizePreference,
   resetInlinePanelWidths,
@@ -1106,5 +1107,267 @@ describe("useResizableInlinePanel wide-content Cmin 875 and window resize lock",
     expect(snap.result.current.panelWidth).toBe(700);
     snap.rerender({ itemId: "snap_a", fitWidth: 500 });
     expect(snap.result.current.panelWidth).toBe(700);
+  });
+
+  it("updates an open normal panel live when a remembered kind width is edited or cleared externally after a drag", () => {
+    setInnerWidth(2000);
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(
+        SESSION,
+        makeContent("subagents"),
+        undefined,
+        320,
+        true,
+        undefined,
+        false,
+        SESSION,
+        {
+          smartWideEpisode: false,
+        },
+      ),
+    );
+
+    dragTo(result, 2000 - 651);
+    expect(result.current.panelWidth).toBe(651);
+    expect(readPanelKindWidth("subagents")).toBe(651);
+
+    act(() => {
+      writePanelKindWidth("subagents", 520);
+      notifyRememberedPanelWidthEdit("subagents");
+    });
+    expect(result.current.panelWidth).toBe(520);
+
+    act(() => {
+      writePanelKindWidth("subagents", null);
+      notifyRememberedPanelWidthEdit("subagents");
+    });
+    expect(result.current.panelWidth).toBe(600);
+  });
+
+  it("updates an open wide episode live when widePanelDragWidthPx is edited or cleared from Settings", () => {
+    setInnerWidth(2000);
+    writeWideLayoutSetting("rememberWidePanelDrag", true);
+    writePanelSizePreference("widePanelDragWidthPx", 700);
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(
+        SESSION,
+        makeContent("file"),
+        undefined,
+        320,
+        true,
+        undefined,
+        false,
+        SESSION,
+        {
+          smartWideEpisode: true,
+        },
+      ),
+    );
+    expect(result.current.panelWidth).toBe(700);
+
+    act(() => {
+      writePanelSizePreference("widePanelDragWidthPx", 780);
+      notifyRememberedPanelWidthEdit("widePanelDragWidthPx");
+    });
+    expect(result.current.panelWidth).toBe(780);
+
+    act(() => {
+      writePanelSizePreference("widePanelDragWidthPx", null);
+      notifyRememberedPanelWidthEdit("widePanelDragWidthPx");
+    });
+    expect(result.current.panelWidth).toBe(797);
+  });
+
+  it("preserves a manual wide width when widePanelDragWidthPx changes with Remember my drag off", () => {
+    setInnerWidth(2400);
+    writeWideLayoutSetting("rememberWidePanelDrag", false);
+    writePanelSizePreference("widePanelDragWidthPx", 700);
+    resetWidthStoreForTesting();
+
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(
+        SESSION,
+        makeContent("file"),
+        undefined,
+        320,
+        true,
+        undefined,
+        false,
+        SESSION,
+        { smartWideEpisode: true },
+      ),
+    );
+    // Drag manually to 900 px while Remember my drag is off.
+    dragTo(result, 2400 - 900);
+    expect(result.current.panelWidth).toBe(900);
+
+    act(() => {
+      writePanelSizePreference("widePanelDragWidthPx", 760);
+      notifyRememberedPanelWidthEdit("widePanelDragWidthPx");
+    });
+    expect(result.current.panelWidth).toBe(900);
+  });
+
+  it("applies a Settings edit back to the starting wide width after a zero-net drag", () => {
+    setInnerWidth(2000);
+    writeWideLayoutSetting("rememberWidePanelDrag", true);
+    writePanelSizePreference("widePanelDragWidthPx", 700);
+    resetWidthStoreForTesting();
+
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(
+        SESSION,
+        makeContent("file"),
+        undefined,
+        320,
+        true,
+        undefined,
+        false,
+        SESSION,
+        { smartWideEpisode: true },
+      ),
+    );
+    expect(result.current.panelWidth).toBe(700);
+
+    // Drag away to 760 and back to 700 in one gesture before releasing.
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        clientX: 2000 - 700,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 2000 - 760 }));
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 2000 - 700 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 2000 - 700 }));
+    });
+    expect(result.current.panelWidth).toBe(700);
+
+    act(() => {
+      writePanelSizePreference("widePanelDragWidthPx", 780);
+      notifyRememberedPanelWidthEdit("widePanelDragWidthPx");
+    });
+    expect(result.current.panelWidth).toBe(780);
+
+    act(() => {
+      writePanelSizePreference("widePanelDragWidthPx", 700);
+      notifyRememberedPanelWidthEdit("widePanelDragWidthPx");
+    });
+    expect(result.current.panelWidth).toBe(700);
+  });
+
+  it("preserves session A manual kind width when session B drags the same kind or another tab writes storage", () => {
+    setInnerWidth(2000);
+    const { result, rerender } = renderHook(
+      ({ session, openItemIds }) =>
+        useResizableInlinePanel(
+          session,
+          {
+            ownerId: session,
+            kind: "subagents",
+            itemId: `${session}:tab:subagents`,
+            openItemIds,
+          },
+          undefined,
+          320,
+          true,
+          undefined,
+          false,
+          session,
+          { smartWideEpisode: false },
+        ),
+      {
+        initialProps: {
+          session: "conv_a",
+          openItemIds: ["conv_a:tab:subagents"],
+        },
+      },
+    );
+
+    // Drag Agents in session A to 900 px (clientX = 2000 - 900 = 1100).
+    dragTo(result, 1100);
+    expect(result.current.panelWidth).toBe(900);
+    expect(readPanelKindWidth("subagents")).toBe(900);
+
+    // Switch to session B and drag Agents to 1000 px (clientX = 2000 - 1000 = 1000).
+    rerender({
+      session: "conv_b",
+      openItemIds: ["conv_a:tab:subagents", "conv_b:tab:subagents"],
+    });
+    dragTo(result, 1000);
+    expect(result.current.panelWidth).toBe(1000);
+    expect(readPanelKindWidth("subagents")).toBe(1000);
+
+    // Returning to session A must keep session A's manual width (900 px), not 797 px.
+    rerender({
+      session: "conv_a",
+      openItemIds: ["conv_a:tab:subagents", "conv_b:tab:subagents"],
+    });
+    expect(result.current.panelWidth).toBe(900);
+
+    // Cross-tab storage write must also leave session A's manual width untouched.
+    act(() => {
+      const next = JSON.parse(
+        window.localStorage.getItem("omnigent:panel-size-preferences") ?? "{}",
+      );
+      next.inlinePanelKindWidthsPx = { ...(next.inlinePanelKindWidthsPx ?? {}), subagents: 1100 };
+      window.localStorage.setItem("omnigent:panel-size-preferences", JSON.stringify(next));
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:panel-size-preferences" }));
+    });
+    expect(result.current.panelWidth).toBe(900);
+  });
+
+  it("does not cancel an active wide drag when another tab writes widePanelDragWidthPx", async () => {
+    setInnerWidth(2400);
+    writeWideLayoutSetting("rememberWidePanelDrag", true);
+    writePanelSizePreference("widePanelDragWidthPx", 700);
+    resetWidthStoreForTesting();
+
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(
+        SESSION,
+        makeContent("file"),
+        undefined,
+        320,
+        true,
+        undefined,
+        false,
+        SESSION,
+        { smartWideEpisode: true },
+      ),
+    );
+    expect(result.current.panelWidth).toBe(700);
+
+    // Begin dragging the wide divider in tab A.
+    act(() =>
+      result.current.handleProps.onMouseDown({
+        clientX: 2400 - 700,
+        preventDefault: () => {},
+      } as React.MouseEvent),
+    );
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 2400 - 800 }));
+    });
+    await waitFor(() => {
+      expect(result.current.panelWidth).toBe(800);
+    });
+
+    // Cross-tab storage update arrives mid-drag with 760 px.
+    act(() => {
+      const next = JSON.parse(
+        window.localStorage.getItem("omnigent:panel-size-preferences") ?? "{}",
+      );
+      next.widePanelDragWidthPx = 760;
+      window.localStorage.setItem("omnigent:panel-size-preferences", JSON.stringify(next));
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:panel-size-preferences" }));
+    });
+
+    // Finishing the drag at 900 px must persist 900 px rather than snapping back to 760 px.
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 2400 - 900 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { clientX: 2400 - 900 }));
+    });
+    expect(result.current.panelWidth).toBe(900);
+    expect(readPanelSizePreference("widePanelDragWidthPx")).toBe(900);
   });
 });

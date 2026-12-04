@@ -24,6 +24,7 @@ import {
   type PanelSizePreferences,
   readPanelSizePreference,
   subscribePanelSizePreferences,
+  subscribeRememberedPanelWidthEdits,
   writePanelKindWidth,
   writePanelSizePreference,
 } from "@/lib/panelSizePreferences";
@@ -34,6 +35,8 @@ import {
 } from "@/lib/workspacePanelPreferences";
 
 const MIN_WIDTH_PX = 240;
+export const INLINE_PANEL_MIN_WIDTH_PX = MIN_WIDTH_PX;
+export const INLINE_PANEL_MAX_WIDTH_PX = 2400;
 const MAX_WIDTH_RATIO = 0.99;
 /** The center chat column never shrinks past this, whatever the rail wants. */
 const CHAT_MIN_WIDTH_PX = 480;
@@ -90,6 +93,16 @@ function maxManualWidth(reservedPx: number, chatMinPx: number): number {
       window.innerWidth - reservedPx - chatMinPx - GAP_PX,
     ),
   );
+}
+
+/** Editable bounds matching the resize handle floor and wide-display ceiling. */
+export function getInlinePanelEditableBounds(): { min: number; max: number } {
+  const viewportCeiling =
+    typeof window === "undefined" ? 0 : Math.floor(maxManualWidth(0, CHAT_MIN_WIDTH_PX));
+  return {
+    min: INLINE_PANEL_MIN_WIDTH_PX,
+    max: Math.max(INLINE_PANEL_MAX_WIDTH_PX, viewportCeiling),
+  };
 }
 
 // Manual/legacy clamp against the chat hard floor (`chatMinPx`).
@@ -228,6 +241,8 @@ export interface InlinePanelContent {
 interface ManualItemState {
   ownerId: string | null;
   px: number;
+  kind: PanelKind | null;
+  hasFit: boolean;
 }
 
 interface DragTarget {
@@ -671,6 +686,8 @@ export function useResizableInlinePanel(
   persistEnabledRef.current = persistEnabled;
   const smartLayoutRef = useRef(smartLayout);
   smartLayoutRef.current = smartLayout;
+  const smartWideEpisodeRef = useRef(Boolean(options?.smartWideEpisode));
+  smartWideEpisodeRef.current = Boolean(options?.smartWideEpisode);
   const onRefitRef = useRef(content?.onRefit);
   onRefitRef.current = content?.onRefit;
   // Frozen at mousedown so content switching mid-drag writes to the item/kind started on.
@@ -695,6 +712,32 @@ export function useResizableInlinePanel(
   useEffect(() => {
     loadSession(sessionId);
   }, [sessionId]);
+
+  // Apply explicit Settings edits or clears live without letting drags or cross-tab writes
+  // disturb other open items, manual wide widths with Remember off, or an active wide drag.
+  useEffect(() => {
+    return subscribeRememberedPanelWidthEdits((target) => {
+      if (target === "widePanelDragWidthPx") {
+        const snapshot = getPanelSizePreferencesSnapshot();
+        if (!snapshot.rememberWidePanelDrag || dragTargetRef.current?.wideEpisode) return;
+        if (wideEpisodeRef.current !== null) {
+          wideEpisodeRef.current = smartWideEpisodeRef.current
+            ? { recalledPanelWidth: snapshot.widePanelDragWidthPx }
+            : null;
+          bumpViewport();
+        }
+        return;
+      }
+      let changed = false;
+      for (const [id, entry] of itemStates.current) {
+        if (!entry.hasFit && entry.kind === target && dragTargetRef.current?.itemId !== id) {
+          itemStates.current.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) bumpViewport();
+    });
+  }, [bumpViewport]);
 
   // A drag cannot cross a session switch (including siblings in the same tree) or a tentative width key.
   useLayoutEffect(() => {
@@ -842,7 +885,12 @@ export function useResizableInlinePanel(
         return;
       }
       if (effectiveItemId !== null) {
-        itemStates.current.set(effectiveItemId, { ownerId: content?.ownerId ?? null, px: next });
+        itemStates.current.set(effectiveItemId, {
+          ownerId: content?.ownerId ?? null,
+          px: next,
+          kind: effectiveKind,
+          hasFit,
+        });
       }
       if (!hasFit) {
         writePanelKindWidth(effectiveKind, next);
@@ -892,7 +940,12 @@ export function useResizableInlinePanel(
         } else if (target.kind === null) {
           setStoredWidth(next);
         } else if (target.itemId !== null) {
-          itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
+          itemStates.current.set(target.itemId, {
+            ownerId: target.ownerId,
+            px: next,
+            kind: target.kind,
+            hasFit: target.hasFit,
+          });
           if (sameTarget) {
             actionVersionRef.current += 1;
             bumpViewport();
