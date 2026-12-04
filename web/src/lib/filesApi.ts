@@ -55,6 +55,21 @@ export async function deleteSessionFile(sessionId: string, fileId: string): Prom
   if (!res.ok) throw await apiErrorFromResponse(res);
 }
 
+/** False only when this upload is gone, never for a temporary lookup failure. */
+export async function isSessionUploadAvailable(
+  sessionId: string,
+  fileId: string,
+): Promise<boolean> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files/${encodeURIComponent(fileId)}`,
+  );
+  if (res.status === 404 || res.status === 410) return false;
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  const resource: { metadata?: { source_metadata?: { purge?: { state?: string } } } } =
+    await res.json();
+  return resource.metadata?.source_metadata?.purge?.state !== "done";
+}
+
 /**
  * Upload one attachment, reporting transfer progress.
  *

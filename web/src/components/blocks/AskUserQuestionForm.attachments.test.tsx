@@ -24,6 +24,7 @@ import { ApprovalCard } from "./ApprovalCard";
 vi.mock("@/lib/filesApi", async (importOriginal) => ({
   ...(await importOriginal<typeof filesApi>()),
   uploadFile: vi.fn(),
+  isSessionUploadAvailable: vi.fn(),
 }));
 
 const fileViewer = {
@@ -37,6 +38,7 @@ const fileViewer = {
 
 beforeEach(() => {
   vi.mocked(filesApi.uploadFile).mockReset();
+  vi.mocked(filesApi.isSessionUploadAvailable).mockReset();
 });
 afterEach(() => {
   cleanup();
@@ -48,6 +50,7 @@ function renderAsyncForm(
   onReject = vi.fn(),
   limits?: AttachmentLimits,
   policy?: FilesystemAttachmentsInfo,
+  elicitationId?: string,
 ) {
   const payload = castAskUserQuestionPayload({ questions: specs });
   if (!payload) throw new Error("Expected valid question payload");
@@ -64,6 +67,7 @@ function renderAsyncForm(
       <CapabilitiesProvider info={info}>
         <FileViewerContext.Provider value={fileViewer}>
           <AskUserQuestionForm
+            elicitationId={elicitationId}
             questions={payload.questions}
             asyncTarget={{ sessionId: "session-a", cardId: "card-a" }}
             onSubmit={onSubmit}
@@ -142,6 +146,75 @@ describe("async question answer attachments", () => {
       ),
     );
     expect(filesApi.uploadFile).toHaveBeenCalledWith("session-a", image);
+  });
+
+  it("submits all pasted images after the same pending card remounts", async () => {
+    vi.mocked(filesApi.uploadFile).mockImplementation(
+      async (_session, file) =>
+        ({
+          id: file.name,
+        }) as Awaited<ReturnType<typeof filesApi.uploadFile>>,
+    );
+    const mount = () =>
+      renderAsyncForm(
+        [{ id: "q1", question: "Show the problem" }],
+        undefined,
+        undefined,
+        undefined,
+        "elicit-remounted-images",
+      );
+    mount();
+    const names = ["one.png", "two.png", "three.png", "four.png"];
+    fireEvent.paste(screen.getByTestId("ask-user-question-custom-input"), {
+      clipboardData: {
+        items: names.map((name) => ({
+          kind: "file",
+          getAsFile: () => new File([name], name, { type: "image/png" }),
+        })),
+      },
+    });
+    cleanup();
+    const onSubmit = mount();
+    expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue(
+      "[image 1] [image 2] [image 3] [image 4] ",
+    );
+    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        { q1: "[image 1] [image 2] [image 3] [image 4]" },
+        { omnigent_question_images: { q1: names } },
+      ),
+    );
+  });
+
+  it("re-uploads just the missing file when the saved IDs are rejected", async () => {
+    vi.mocked(filesApi.uploadFile).mockImplementation(async (_session, file) => {
+      const count = vi.mocked(filesApi.uploadFile).mock.calls.filter(([, f]) => f === file).length;
+      return { id: `${file.name}-${count}` } as Awaited<ReturnType<typeof filesApi.uploadFile>>;
+    });
+    vi.mocked(filesApi.isSessionUploadAvailable).mockImplementation(async (_session, id) => {
+      return id !== "missing.png-1";
+    });
+    const onSubmit = renderAsyncForm([{ id: "q1", question: "Show the problem" }]);
+    onSubmit.mockResolvedValueOnce(false);
+    fireEvent.change(screen.getByLabelText("Choose answer files"), {
+      target: {
+        files: ["keep.png", "missing.png"].map(
+          (name) => new File(["png"], name, { type: "image/png" }),
+        ),
+      },
+    });
+    const submit = screen.getByTestId("ask-user-question-submit");
+    fireEvent.click(submit);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not submit the answer");
+    fireEvent.click(submit);
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenLastCalledWith(
+        { q1: "[image 1] [image 2]" },
+        { omnigent_question_images: { q1: ["keep.png-1", "missing.png-2"] } },
+      ),
+    );
+    expect(filesApi.uploadFile).toHaveBeenCalledTimes(3);
   });
 
   it("lets the user remove a pasted image before sending", async () => {

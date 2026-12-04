@@ -18,7 +18,7 @@ import {
   authenticatedRequestHeaders,
   handleUnauthorizedResponse,
 } from "./identity";
-import { deleteSessionFile, uploadFile } from "./filesApi";
+import { deleteSessionFile, isSessionUploadAvailable, uploadFile } from "./filesApi";
 import { SLICE_KEY_HEADER } from "./routingKey";
 
 /** Minimal XHR the upload path drives, so tests can script status + progress. */
@@ -331,6 +331,36 @@ describe("deleteSessionFile", () => {
     await expect(deleteSessionFile("session_1", "file_1")).rejects.toMatchObject({
       message: "Cannot delete this file",
       status: 403,
+    });
+  });
+});
+
+describe("isSessionUploadAvailable", () => {
+  it.each([404, 410])("reports a %i response as unavailable", async (status) => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status }));
+
+    await expect(isSessionUploadAvailable("session/1", "file/1")).resolves.toBe(false);
+    expect(authenticatedFetch).toHaveBeenCalledWith(
+      "/v1/sessions/session%2F1/resources/files/file%2F1",
+    );
+  });
+
+  it.each([
+    ["done", false],
+    ["claimed", true],
+  ])("checks bytes with purge state %s", async (state, expected) => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      Response.json({ metadata: { source_metadata: { purge: { state } } } }),
+    );
+
+    await expect(isSessionUploadAvailable("session_1", "file_1")).resolves.toBe(expected);
+  });
+
+  it("keeps a temporary failure distinct from an unavailable upload", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status: 503 }));
+
+    await expect(isSessionUploadAvailable("session_1", "file_1")).rejects.toMatchObject({
+      status: 503,
     });
   });
 });
