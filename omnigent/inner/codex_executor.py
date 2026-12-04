@@ -98,7 +98,9 @@ from omnigent.models.codex_model_vocabulary import (
     EXTENDED_MODEL_INPUT_MODALITIES,
 )
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
+from omnigent.models.model_override import is_databricks_model_id
 from omnigent.native import _native_forwarder_health as native_forwarder_health
+from omnigent.onboarding.ambient import codex_config_uses_databricks_gateway
 from omnigent.runtime.filesystem_registry import detect_git_root, linked_worktree_git_dir
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.sdk_peer_delivery import PeerOutcome, ReportPeerOutcome, SDKPeerInput, SDKPeerOutcome
@@ -7606,6 +7608,7 @@ class CodexExecutor(Executor):
         cfg = config or ExecutorConfig()
         session_key = _session_key(messages)
         state = self._session_states.get(session_key) or _CodexSessionState()
+        self._session_states[session_key] = state
         cold_admitted = False
         if state.codex_path is None:
             await claim_startup_boundary("executor_prepare")
@@ -7620,12 +7623,19 @@ class CodexExecutor(Executor):
             _codex_binary_identity(state.codex_path),
             _codex_binary_identity(runtime_path),
         )
-        # cfg.model (per-request /model override) wins over the spec default.
-        # Codex resolves its own default on native login. With a CLI-config
-        # provider, only an explicit per-turn pick overrides that default.
+        # Per-request selection wins over the spec default. Native aliases on
+        # CLI-config providers still defer to the CLI's configured model.
         model = cfg.model or self._model_override
         if self._model_provider_override is not None:
-            model = cfg.model
+            if not (
+                model is not None
+                and is_databricks_model_id(model)
+                and codex_config_uses_databricks_gateway(
+                    _codex_home_config_source_from_env() / "config.toml",
+                    self._model_provider_override,
+                )
+            ):
+                model = None
         elif model is None and self._gateway_uses_databricks_profile:
             resolution = await run_sync_on_thread(
                 model_catalog.resolve_catalog_model,

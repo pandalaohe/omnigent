@@ -11256,9 +11256,9 @@ def test_run_turn_cli_config_uses_binary_default_until_model_picked():
         )
         executor = CodexExecutor(
             codex_path="/bin/echo",
-            model="gpt-5.6",
+            model=None,
             model_provider_override="Databricks",
-            app_session_factory=lambda **kwargs: fake_session,
+            app_session_factory=Mock(return_value=fake_session),
         )
         async for _ in executor.run_turn(
             [{"role": "user", "content": "hi", "session_id": "s1"}],
@@ -11277,6 +11277,79 @@ def test_run_turn_cli_config_uses_binary_default_until_model_picked():
         assert fake_session.calls[1]["model"] == "picked"
 
     _run(_t())
+
+
+@pytest.mark.parametrize(
+    ("spec_model", "request_model", "compatible_provider", "expected_model"),
+    [
+        (None, None, True, None),
+        ("native-model-alias", None, True, None),
+        ("system.ai.example-model", None, True, "system.ai.example-model"),
+        ("databricks-example-model", None, True, "databricks-example-model"),
+        ("databricks/databricks-example-model", None, True, "databricks/databricks-example-model"),
+        (
+            "system.ai.example-default",
+            "system.ai.example-selected",
+            True,
+            "system.ai.example-selected",
+        ),
+        ("system.ai.example-default", "native-model-alias", True, None),
+        ("system.ai.example-model", None, False, None),
+    ],
+)
+def test_run_turn_cli_config_preserves_databricks_model_selection(
+    spec_model: str | None,
+    request_model: str | None,
+    compatible_provider: bool,
+    expected_model: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Explicit Databricks models survive the provider pin; native aliases use CLI defaults."""
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_home = tmp_path / "custom-codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    endpoint = (
+        "https://workspace.ai-gateway.example.test/codex/v1"
+        if compatible_provider
+        else "https://gateway.example.com/codex/v1"
+    )
+    (codex_home / "config.toml").write_text(
+        'model_provider = "Other"\n'
+        '[model_providers.Other]\nbase_url = "https://gateway.example.com/codex/v1"\n'
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n'
+    )
+
+    async def run() -> None:
+        fake_session = _FakeAppSession([[TurnComplete(response="done")]])
+        factory = Mock(return_value=fake_session)
+        executor = CodexExecutor(
+            codex_path="/bin/echo",
+            model=spec_model,
+            model_provider_override="Databricks",
+            app_session_factory=factory,
+        )
+        try:
+            async for _ in executor.run_turn(
+                [{"role": "user", "content": "hi", "session_id": "s1"}],
+                [],
+                "",
+                ExecutorConfig(model=request_model),
+            ):
+                pass
+            assert fake_session.calls[0]["model"] == expected_model
+            assert (
+                'model_provider="Databricks"' in factory.call_args.kwargs["codex_config_overrides"]
+            )
+        finally:
+            await executor.close_session("s1")
+
+    _run(run())
 
 
 def test_default_factory_wires_fresh_typed_signer_per_session(tmp_path: Path) -> None:

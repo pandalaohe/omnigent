@@ -136,6 +136,7 @@ from omnigent.runner.resource_registry import (
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
+from omnigent.runner.session_instructions import latest_session_instructions
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.session_default_modes import CLAUDE_FAST_MODE_SETTINGS, SPEED_TIER_LABEL_KEY
 from omnigent.spec.types import AgentSpec
@@ -2982,10 +2983,10 @@ async def _auto_create_opencode_terminal(
             )
 
     # opencode 2.0 ignores config ``instructions``; the per-session global AGENTS.md is read.
-    instructions_path = write_opencode_instructions(
-        xdg_config_home,
-        _opencode_session_instructions(agent_spec, global_instructions=global_instructions),
-    )
+    agents_md = _opencode_session_instructions(agent_spec, global_instructions=global_instructions)
+    if (session_instructions := latest_session_instructions(session_id)) is not None:
+        agents_md = "\n\n".join(part for part in (agents_md, session_instructions) if part)
+    instructions_path = write_opencode_instructions(xdg_config_home, agents_md)
     config = build_opencode_config(
         model=model_override,
         gateway=gateway,
@@ -5619,6 +5620,8 @@ async def _auto_create_devin_terminal(
         )
         if part.text is not None and (part.kind != "author" or not rule_is_live)
     ]
+    if (session_instructions := latest_session_instructions(session_id)) is not None:
+        preamble_parts.append(session_instructions)
     if preamble_parts:
         write_agent_instructions_preamble(bridge_dir, "\n\n".join(preamble_parts))
     if rule_is_live:
@@ -9769,7 +9772,8 @@ async def _native_startup_instructions(
     Compose a native harness's startup instructions, including long-term memory.
 
     Joins :func:`_native_startup_instructions_from_spec`, any launch notes (e.g.
-    the routed spawn note), and the memory guidance, skipping empty parts.
+    the routed spawn note), the memory guidance, and the session instructions the
+    server last sent for *session_id*, skipping empty parts.
 
     :param agent_spec: The session's agent spec, or ``None``.
     :param server_client: The runner's client for the Omnigent server, used to
@@ -9792,6 +9796,7 @@ async def _native_startup_instructions(
         ),
         *launch_notes,
         await memory_startup_guidance(server_client, session_id, agent_spec, workspace=workspace),
+        latest_session_instructions(session_id),
     ]
     return "\n\n".join(part for part in parts if part) or None
 

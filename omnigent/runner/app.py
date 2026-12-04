@@ -221,6 +221,10 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
     parse_runner_session_init_envelope,
 )
+from omnigent.runner.session_instructions import (
+    forget_session_instructions,
+    remember_session_instructions,
+)
 from omnigent.runner.session_runtime_lifecycle import (
     SessionRuntimeLifecycle,
     SessionRuntimeLock,
@@ -4908,6 +4912,9 @@ def create_runner_app(
         if isinstance(service_tier, str) and valid_speed_tier(service_tier, "codex"):
             _session_service_tier[session_id] = service_tier
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
+        # Save the session's instructions so that every launch after this one adds them.
+        # An empty string clears the saved text; a message without the field keeps it.
+        remember_session_instructions(session_id, envelope.session_instructions)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -6874,6 +6881,7 @@ def create_runner_app(
         from omnigent.runner.tool_dispatch import forget_spawn_family
 
         forget_spawn_family(session_id)
+        forget_session_instructions(session_id)
 
         # Increment before clearing caches so in-flight fills see a changed
         # generation and discard rather than repopulating entries for a dead

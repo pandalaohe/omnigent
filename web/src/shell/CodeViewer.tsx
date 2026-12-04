@@ -57,6 +57,8 @@ import rehypeSlug from "rehype-slug";
 import { createMathPlugin } from "@streamdown/math";
 import { ExternalPreviewLink } from "./ExternalPreviewLink";
 import { MermaidPreview } from "./MermaidPreview";
+import { VegaLiteChart } from "@/components/charts/VegaLiteChart";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import type { Comment } from "@/hooks/useComments";
 import {
   downloadWorkspaceFile,
@@ -698,6 +700,12 @@ export interface CodeViewerProps {
   onContentFitWidth?: (width: number | null) => void;
 }
 
+/** Download name for a chart file, e.g. ``"sales"`` for ``"charts/sales.vl.json"``. */
+function chartDownloadName(path: string): string {
+  const name = path.split("/").pop() ?? path;
+  return name.replace(/\.(vl|vega-lite)\.json$/i, "") || "chart";
+}
+
 export function CodeViewer({
   position,
   conversationId,
@@ -800,8 +808,14 @@ export function CodeViewer({
   const isDataTablePreview = viewMode === "preview" && isDataTablePath(path);
   // Excel and Parquet have no text to show, so they open on the table in every mode but diff.
   const isSpreadsheetPreview = viewMode !== "diff" && isSpreadsheetPath(path);
+  // FileViewer offers preview for chart files only while the chart feature is on.
+  const isChartPreview = viewMode === "preview" && isVegaLitePath(path);
   const isRenderedPreview =
-    isHtmlPreview || isMarkdownOrNotebookPreview || isDataTablePreview || isSpreadsheetPreview;
+    isHtmlPreview ||
+    isMarkdownOrNotebookPreview ||
+    isDataTablePreview ||
+    isSpreadsheetPreview ||
+    isChartPreview;
   const contentTypeForFit = binaryQuery?.data?.contentType ?? fileQuery.data?.content_type;
   const isFittedRenderer =
     isHtmlPreview || isImageFile(path, contentTypeForFit) || isPdfFile(path, contentTypeForFit);
@@ -935,9 +949,10 @@ export function CodeViewer({
   // Open search on Cmd+F / Ctrl+F in the Shiki source view.
   useEffect(() => {
     // Skip in Monaco mode (Monaco owns Cmd+F), LargeTextViewer (owns its own
-    // find bar), OfficeViewer (owns its own in-document find), and markdown
-    // editor mode (handled above with its own find bar).
-    if (!panelOpen || isMarkdownEditor || showMonaco || largeText || isOfficePreview) return;
+    // find bar), OfficeViewer (owns its own in-document find), chart previews
+    // (no text to find), and markdown editor mode (handled above with its own find bar).
+    if (!panelOpen || isMarkdownEditor || showMonaco || largeText || isOfficePreview || isChartPreview)
+      return;
     const handler = (e: KeyboardEvent) => {
       if (
         hasCommandModifier(e) &&
@@ -979,6 +994,7 @@ export function CodeViewer({
     showMonaco,
     largeText,
     isOfficePreview,
+    isChartPreview,
     searchOpen,
     setSearchOpen,
     searchInputRef,
@@ -1450,6 +1466,20 @@ export function CodeViewer({
         onAnnotateControlChange={onAnnotateControlChange}
         onContentFitWidth={onContentFitWidth}
       />
+    );
+  }
+
+  if (isChartPreview) {
+    return (
+      <div data-preview-scroll className="h-full overflow-auto px-6 py-4">
+        {truncated ? (
+          <p className="text-muted-foreground text-ui">
+            This file is too large to draw as a chart. View its source instead.
+          </p>
+        ) : (
+          <VegaLiteChart spec={content} filename={chartDownloadName(path)} />
+        )}
+      </div>
     );
   }
 

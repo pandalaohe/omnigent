@@ -229,6 +229,7 @@ def _required_policy_names(scheduled: str) -> list[str]:
             [],
             False,
         ),
+        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True),
         (
             _CODEX,
             {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},

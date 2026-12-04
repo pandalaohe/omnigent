@@ -56,6 +56,7 @@ from omnigent.entities.subagent_retry import InputExecutionReceipt
 from omnigent.errors import ErrorCode, HarnessTransportClosedError, OmnigentError
 from omnigent.inner.executor import (
     ExecutorResidentInventory,
+    ExecutorRuntimeConnection,
     ExecutorThreadInventorySnapshot,
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
@@ -615,6 +616,7 @@ class TurnContext:
         self.provider_usage: dict[str, Any] | None = None
         # Set when the executor confirmed its native terminal holds the input.
         self.input_received = False
+        self.runtime_connection: ExecutorRuntimeConnection | None = None
         self.native_acceptance: NativeTurnAcceptance | None = None
         # Idle-watchdog reset hook. ``_guarded_run_turn`` sets this to
         # push the per-turn idle deadline forward on each real progress

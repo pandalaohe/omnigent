@@ -98,6 +98,7 @@ from omnigent.harness_plugins import (
 )
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 from omnigent.host.frames import RUNNER_LOG_TAIL_HEADING
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.member_snapshot import (
     MEMBER_LABEL_KEY_MAX_CHARS,
@@ -371,6 +372,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     ToolOutputDeltaEvent,
 )
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.session_default_modes import CODEX_NATIVE_PERMISSION_DEFAULT_ARGS
@@ -11412,7 +11414,7 @@ async def _emit_server_routing_decision(
         data=parsed_data,
     )
     try:
-        persisted = await asyncio.to_thread(conversation_store.append, session_id, [routing_item])
+        persisted = await to_thread_joined(conversation_store.append, session_id, [routing_item])
         persisted_id: str | None = persisted[0].id if persisted else None
     except Exception:  # noqa: BLE001
         _logger.exception(
@@ -15703,10 +15705,13 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = build_runner_session_init_payload(
+                body = await with_session_instructions(
+                    build_runner_session_init_payload(
+                        conversation,
+                        server_version=VERSION,
+                        suppress_recovery_turn=True,
+                    ),
                     conversation,
-                    server_version=VERSION,
-                    suppress_recovery_turn=True,
                 )
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.

@@ -236,8 +236,8 @@ def _required_approval_specs(
     """
     The approval guards appended to *conversation*'s engine.
 
-    Adding a policy always asks. A session whose own mode doesn't ask a person, one
-    that skips approval or runs in Claude Code's auto mode, gets the scheduled-task
+    Adding a policy always asks. A session whose harness doesn't ask a person, in a
+    mode that skips approval, in an automatic mode, or in Pi, gets the scheduled-task
     check instead of the review, so malformed changes are still refused.
 
     :param conversation: The refreshed conversation row, or ``None`` when there is none.

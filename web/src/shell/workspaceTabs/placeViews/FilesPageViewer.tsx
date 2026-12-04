@@ -12,6 +12,7 @@ import {
   useState,
 } from "react";
 
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -27,6 +28,8 @@ import { type Comment, useComments } from "@/hooks/useComments";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import { useFileContent, useLargeTextPreview } from "@/hooks/useFileContent";
 import { isVideoFile } from "@/lib/video";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isFileComment } from "@/lib/localReviewComments";
@@ -168,10 +171,14 @@ export function FilesPageViewer({
     }
   }, [conversationId, editorLatched, file.data, largeBinaryActive, largeTextSource, path]);
   const contentType = file.data?.content_type;
-  // Markdown, media, Office documents and binaries show in the app's viewer, which then draws the toolbar row.
+  const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
+  // Markdown, media, Office documents, charts and binaries show in the app's viewer, which then draws the toolbar row.
   const rich =
     isOffice ||
-    (file.data != null && (commentId !== undefined || showsInFileViewer(path, contentType)));
+    (file.data != null &&
+      (commentId !== undefined ||
+        showsInFileViewer(path, contentType) ||
+        (chartsEnabled && isVegaLitePath(path))));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
     conversationId,

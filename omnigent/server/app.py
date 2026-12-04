@@ -267,6 +267,10 @@ from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSetting
 from omnigent.stores.project_host_binding_store import ProjectHostBindingStore
 from omnigent.stores.project_repository_store import ProjectRepositoryStore
 from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.access import (
+    DefaultProjectAccessProvider,
+    ProjectAccessProvider,
+)
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.dispatch import ScheduledTaskDispatchStore
 from omnigent.stores.user_settings_store import (
@@ -2251,6 +2255,7 @@ def create_app(
     memory_store: MemoryStore | None = None,
     gadget_store: GadgetStore | None = None,
     gadget_access: GadgetAccess | None = None,
+    project_access_provider: ProjectAccessProvider | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2301,6 +2306,9 @@ def create_app(
         routes and the ``sys_gadget_*`` tools also need the ``gadgets`` release feature.
     :param gadget_access: Who may do what with a gadget; ``None`` gives the owner
         everything and everyone else their gadget grants in ``permission_store``.
+    :param project_access_provider: Project access beyond ownership (levels, shares and
+        project-derived session access), consulted only while ``factory`` is on for the
+        caller. ``None`` uses the default, which gives the owner MANAGE and shares nothing.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -3690,6 +3698,11 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
+    app.state.project_access_provider = (
+        project_access_provider
+        if project_access_provider is not None
+        else DefaultProjectAccessProvider()
+    )
     app.state.harness_install = app_harness_install
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations

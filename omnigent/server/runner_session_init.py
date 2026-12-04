@@ -37,6 +37,7 @@ from omnigent.server.permission_tiers import (
     legacy_permission_tier,
 )
 from omnigent.server.project_placement import project_code_locations
+from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.turn_recovery import RECOVERY_INPUT_LABEL, recovery_input_id
 from omnigent.startup_protocol import STARTUP_QUEUE_V1, StartupAttemptRef
 from omnigent.update_check import _read_build_info
@@ -925,12 +926,15 @@ class RunnerSessionInitializer:
                         host_registry=None,
                         tunnel_registry=self._registry,
                     )
+            session_payload = await with_session_instructions(
+                payload, conversation, store_slots=store_slots
+            )
             self.require_generation(runner_id, runner_client, generation)
             response = await self._post_initialize(
                 runner_client,
                 conversation=conversation,
                 runner_id=runner_id,
-                payload=payload,
+                payload=session_payload,
                 timeout=timeout,
                 resume_interrupted_turn=resume_interrupted_turn,
                 suppress_recovery_turn=suppress_recovery_turn,
@@ -944,23 +948,27 @@ class RunnerSessionInitializer:
             )
             if refreshed is not None:
                 self.require_generation(runner_id, runner_client, generation)
-                refreshed_payload = build_runner_session_init_payload(
-                    refreshed,
-                    usage_storage_location=getattr(
-                        self._conversation_store, "storage_location", None
+                refreshed_payload = await with_session_instructions(
+                    build_runner_session_init_payload(
+                        refreshed,
+                        usage_storage_location=getattr(
+                            self._conversation_store, "storage_location", None
+                        ),
+                        server_version=self._server_version,
+                        suppress_recovery_turn=suppress_recovery_turn,
+                        archive_states=archive_states,
+                        peer_messaging_enabled=peer,
+                        allow_terminals=allow_terminals,
+                        global_instructions=global_instructions,
+                        instructions_override=instructions_override,
+                        project_code=project_code,
+                        resume_interrupted_turn=resume_interrupted_turn,
+                        recovery_id=recovery_id,
+                        recovery_prompt=recovery_prompt,
+                        require_recovery_admission=trigger == "host_recovery",
                     ),
-                    server_version=self._server_version,
-                    suppress_recovery_turn=suppress_recovery_turn,
-                    archive_states=archive_states,
-                    peer_messaging_enabled=peer,
-                    allow_terminals=allow_terminals,
-                    global_instructions=global_instructions,
-                    instructions_override=instructions_override,
-                    project_code=project_code,
-                    resume_interrupted_turn=resume_interrupted_turn,
-                    recovery_id=recovery_id,
-                    recovery_prompt=recovery_prompt,
-                    require_recovery_admission=trigger == "host_recovery",
+                    refreshed,
+                    store_slots=store_slots,
                 )
                 response = await self._post_initialize(
                     runner_client,
