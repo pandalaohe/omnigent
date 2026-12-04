@@ -1,13 +1,15 @@
+import type * as LibraryModule from "@/lib/customAgentsApi";
+import type * as AvailableModule from "@/hooks/useAvailableAgents";
+import type * as LabelsModule from "@/lib/agentLabels";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsCustomAgentsSection } from "./SettingsCustomAgentsSection";
 import { authenticatedFetch } from "@/lib/identity";
 import { buildAgentBundle } from "@/lib/agentBundle";
 import type { AgentConfig } from "@/lib/agentsApi";
 import type { ManagedAgent } from "@/hooks/useCustomAgents";
-import { expectSettingsPages } from "@/test/settingsPaging";
 import { readAgentBadgePreferences } from "@/lib/agentBadgePreferences";
 import type * as AgentsSettingsModule from "@/components/AgentsSettings";
 import { useAppCommands } from "@/shell/appCommands";
@@ -19,6 +21,9 @@ const flags = vi.hoisted(() => ({
   install: true,
   detail: true as boolean | undefined,
   edit: true as boolean | undefined,
+  sessionDiscoveryError: false,
+  sessionDiscoveryLoading: false,
+  retrySessionDiscovery: vi.fn(),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({
@@ -27,7 +32,8 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
     agent_config_edit: flags.edit,
   }),
 }));
-vi.mock("@/lib/agentLabels", () => ({
+vi.mock("@/lib/agentLabels", async (original) => ({
+  ...(await original<typeof LabelsModule>()),
   fetchHarnessCatalog: vi.fn(async () => ({
     rows: [],
     capabilitiesByHarness: {},
@@ -46,17 +52,24 @@ vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 vi.mock("@/lib/agentBundle", () => ({ buildAgentBundle: vi.fn() }));
 vi.mock("@/components/AgentsSettings", async (original) => ({
   ...(await original<typeof AgentsSettingsModule>()),
-  AgentsSettings: ({
-    renderInstalled,
-  }: {
-    renderInstalled?: (pin: () => null) => React.ReactNode;
-  }) => (
-    <>
-      <h2>Custom agents</h2>
-      {renderInstalled?.(() => null)}
-      <div data-testid="agent-library">Team agent controls</div>
-    </>
-  ),
+  AgentDetailPin: () => null,
+  AgentTeamActions: () => null,
+}));
+vi.mock("@/pages/settings/AgentDetailPreferences", () => ({
+  InstalledAgentPreferences: () => null,
+}));
+vi.mock("@/hooks/useAvailableAgents", async (original) => ({
+  ...(await original<typeof AvailableModule>()),
+  useAvailableAgents: () => ({
+    data: [],
+    sessionDiscoveryError: flags.sessionDiscoveryError,
+    sessionDiscoveryLoading: flags.sessionDiscoveryLoading,
+    retrySessionDiscovery: flags.retrySessionDiscovery,
+  }),
+}));
+vi.mock("@/lib/customAgentsApi", async (original) => ({
+  ...(await original<typeof LibraryModule>()),
+  useCustomAgents: () => ({ data: [], isLoading: false }),
 }));
 
 const agent = (id: string, name = id): ManagedAgent => ({
@@ -107,10 +120,22 @@ function mount(path = "/settings/custom-agents", state?: { fromAgentsTable: bool
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  const url = new URL(path, "https://settings.example.test");
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[{ pathname: path, state }]}>
-        <SettingsCustomAgentsSection />
+      <MemoryRouter initialEntries={[{ pathname: url.pathname, search: url.search, state }]}>
+        <Routes>
+          <Route
+            path="/settings/agents"
+            element={
+              <>
+                <h1>Agents</h1>
+                <Link to="/settings/agents/custom/a1">research</Link>
+              </>
+            }
+          />
+          <Route path="*" element={<SettingsCustomAgentsSection />} />
+        </Routes>
         <SearchSettingsCommand />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -121,6 +146,9 @@ beforeEach(() => {
   flags.install = true;
   flags.detail = true;
   flags.edit = true;
+  flags.sessionDiscoveryError = false;
+  flags.sessionDiscoveryLoading = false;
+  flags.retrySessionDiscovery.mockClear();
   failSave = false;
   failDelete = false;
   inUse = false;
@@ -180,6 +208,20 @@ afterEach(() => {
 });
 
 describe("Custom agents settings", () => {
+  it("waits for session discovery while opening a cold bookmark or retrying", () => {
+    flags.sessionDiscoveryError = true;
+    flags.sessionDiscoveryLoading = true;
+    mount("/settings/agents/custom/a1?source=session");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading agent");
+    expect(screen.queryByText("Agent not found.")).toBeNull();
+  });
+  it("retries discovery when the session source of the bookmark failed", async () => {
+    flags.sessionDiscoveryError = true;
+    mount("/settings/agents/custom/a1?source=session");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry loading this agent" }));
+    expect(flags.retrySessionDiscovery).toHaveBeenCalledOnce();
+    expect(authenticatedFetch).not.toHaveBeenCalledWith("/v1/agents/a1", expect.anything());
+  });
   it("edits an installed agent's badge from its configuration page", async () => {
     mount("/settings/agents/custom/a1", { fromAgentsTable: true });
     fireEvent.click(await screen.findByRole("button", { name: "Edit badge for research" }));
@@ -193,164 +235,18 @@ describe("Custom agents settings", () => {
     expect(readAgentBadgePreferences().entries.a2).toBeUndefined();
     expect(await screen.findByLabelText("Instructions")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Back to Agents" }));
-    expect(await screen.findByRole("heading", { name: "Custom agents" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Agents" })).toBeVisible();
   });
 
-  it("rebuilds server-agent paging after a deleted cursor returns an empty terminal page", async () => {
-    let cursorDeleted = false;
-    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
-      const { searchParams } = new URL(String(input), "https://example.test");
-      if (searchParams.has("scope")) return response(page([]));
-      const after = searchParams.get("after");
-      if (after === "deleted-cursor") {
-        cursorDeleted = true;
-        return response({
-          object: "list",
-          data: [],
-          first_id: null,
-          last_id: null,
-          has_more: false,
-        });
-      }
-      if (after === "replacement-cursor") return response(page([agent("next-server")]));
-      return cursorDeleted
-        ? response(page([agent("rebuilt-server")], true, "replacement-cursor"))
-        : response(page([agent("initial-server")], true, "deleted-cursor"));
-    });
-    mount();
-    fireEvent.click(
-      within(await screen.findByRole("navigation", { name: "Server agent pages" })).getByRole(
-        "button",
-        { name: "Next" },
-      ),
-    );
-    await screen.findByRole("link", { name: /rebuilt-server/ });
-    const pager = within(screen.getByRole("navigation", { name: "Server agent pages" }));
-    expect(pager.getByText("Page 1")).toBeInTheDocument();
-    expect(pager.getByRole("button", { name: "Previous" })).toBeDisabled();
-    fireEvent.click(pager.getByRole("button", { name: "Next" }));
-    await screen.findByRole("link", { name: /next-server/ });
-    expect(authenticatedFetch).toHaveBeenCalledWith(
-      "/v1/agents?limit=20&after=replacement-cursor",
-      expect.anything(),
-    );
-  });
-
-  it("restarts only the scope whose cursor was deleted", async () => {
-    let deleted = false;
-    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
-      const { searchParams } = new URL(String(input), "http://localhost");
-      const after = searchParams.get("after");
-      if (searchParams.get("scope") !== "user") {
-        return response(
-          after ? page([agent("server-two")]) : page([agent("server-one")], true, "server-one"),
-        );
-      }
-      if (after) {
-        deleted = true;
-        return response({ error: { code: "stale_cursor", message: "Cursor was deleted" } }, 400);
-      }
-      return response(page([agent(deleted ? "user-rebuilt" : "user-one")], true, "user-one"));
-    });
-    mount();
-    const serverPager = within(
-      await screen.findByRole("navigation", { name: "Server agent pages" }),
-    );
-    fireEvent.click(serverPager.getByRole("button", { name: "Next" }));
-    await screen.findByRole("link", { name: /server-two/ });
-    const userPager = within(await screen.findByRole("navigation", { name: "Your agent pages" }));
-    fireEvent.click(userPager.getByRole("button", { name: "Next" }));
-    await screen.findByRole("link", { name: "user-rebuilt" });
-    expect(
-      within(screen.getByRole("navigation", { name: "Your agent pages" })).getByText("Page 1"),
-    ).toBeInTheDocument();
-    expect(serverPager.getByText("Page 2")).toBeInTheDocument();
-  });
-
-  it("loads a bounded window per scope and keeps the two pages independent", async () => {
-    const fixture = (label: string) =>
-      Array.from({ length: 45 }, (_, index) =>
-        agent(`${label}-${index + 1}`, `${label} ${index + 1}`),
-      );
-    const server = fixture("Server agent");
-    const user = fixture("Owned agent");
-    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
-      const { searchParams } = new URL(String(input), "http://localhost");
-      expect(searchParams.get("limit")).toBe("20");
-      const dataset = searchParams.get("scope") === "user" ? user : server;
-      const after = searchParams.get("after");
-      const start = after ? dataset.findIndex((row) => row.id === after) + 1 : 0;
-      const data = dataset.slice(start, start + 20);
-      return response(page(data, start + 20 < dataset.length, data.at(-1)?.id));
-    });
-    mount();
-    await expectSettingsPages("Your agent pages", (number) => `Owned agent ${number}`);
-    expect(screen.getByRole("link", { name: /Server agent 1 description/ })).toBeVisible();
-    await expectSettingsPages("Server agent pages", (number) => `Server agent ${number}`);
-    expect(screen.getByRole("link", { name: "Owned agent 45" })).toBeVisible();
-    const pager = within(screen.getByRole("navigation", { name: "Your agent pages" }));
-    fireEvent.click(pager.getByRole("button", { name: "Previous" }));
-    expect(await screen.findByRole("link", { name: "Owned agent 21" })).toBeVisible();
-    expect(screen.getByRole("link", { name: /Server agent 45 description/ })).toBeVisible();
-  });
-
-  it("uses has_more and the cursor through an empty page followed by a short page", async () => {
-    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://localhost");
-      if (url.searchParams.get("scope") === "user") return response(page([]));
-      const after = url.searchParams.get("after");
-      if (!after) return response(page([], true, "hidden-id"));
-      if (after === "hidden-id")
-        return response(page([agent("visible-id", "Later server agent")], true, "short-id"));
-      return response(page([agent("last-id", "Last server agent")]));
-    });
-    mount();
-    const pager = within(await screen.findByRole("navigation", { name: "Server agent pages" }));
-    fireEvent.click(pager.getByRole("button", { name: "Next" }));
-    expect(await screen.findByRole("link", { name: /Later server agent/ })).toBeVisible();
-    fireEvent.click(pager.getByRole("button", { name: "Next" }));
-    expect(await screen.findByRole("link", { name: /Last server agent/ })).toBeVisible();
-    expect(pager.getByRole("button", { name: "Next" })).toBeDisabled();
-    expect(authenticatedFetch).toHaveBeenCalledWith(
-      "/v1/agents?limit=20&after=hidden-id",
-      expect.anything(),
-    );
-    expect(authenticatedFetch).toHaveBeenCalledWith(
-      "/v1/agents?limit=20&after=short-id",
-      expect.anything(),
-    );
-  });
-
-  it("keeps server loading and failure visible before any row can be shown", async () => {
-    let finish!: (value: Response) => void;
-    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://localhost");
-      return url.searchParams.get("scope") === "user"
-        ? response(page([]))
-        : new Promise<Response>((resolve) => {
-            finish = resolve;
-          });
-    });
-    mount();
-    const server = screen.getByRole("region", { name: "Server agents" });
-    expect(within(server).getByText("Loading agents…")).toBeVisible();
-    finish(response({ error: { message: "Unavailable" } }, 500));
-    expect(await within(server).findByRole("alert")).toHaveTextContent("Could not load agents");
-    expect(
-      within(server).getByRole("button", { name: "Retry loading server agents" }),
-    ).toBeVisible();
-  });
-
-  it("keeps duplicate names by ID and reviews server agents without mutation actions", async () => {
-    mount();
-    expect(await screen.findAllByRole("link", { name: "research" })).toHaveLength(2);
-    expect(screen.queryByRole("link", { name: /jcode/ })).toBeNull();
-    cleanup();
+  it("reviews a read-only server agent and returns to the unified table", async () => {
     mount("/settings/agents/custom/builtin-polly");
     expect(await screen.findByRole("heading", { name: "Polly" })).toBeVisible();
     expect(screen.getByText("Review code")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Delete agent" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Back to Agents" })).toHaveAttribute(
+      "href",
+      "/settings/agents#agent-settings-table",
+    );
   });
 
   it("opens a bookmark with direct detail and configuration requests and no list scans", async () => {
@@ -433,79 +329,14 @@ describe("Custom agents settings", () => {
   );
 
   it("opens an agent whose ID needs URL encoding", async () => {
-    users = [agent("agent/space %2F?#é", "encoded-agent")];
-    mount();
-    fireEvent.click(await screen.findByRole("link", { name: "encoded-agent" }));
+    const id = "agent/space %2F?#é";
+    users = [agent(id, "encoded-agent")];
+    mount(`/settings/agents/custom/${encodeURIComponent(id)}`);
     expect(await screen.findByRole("heading", { name: "encoded-agent" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Delete agent" })).toBeVisible();
     expect(authenticatedFetch).toHaveBeenCalledWith(
-      `/v1/agents/${encodeURIComponent(users[0].id)}`,
+      `/v1/agents/${encodeURIComponent(id)}`,
       expect.anything(),
     );
-  });
-
-  it("renders the list from its Settings catalog entry, with each agent's open link and paging", async () => {
-    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://localhost");
-      if (url.searchParams.get("scope") !== "user")
-        return response(page([{ ...polly, builtin: false }]));
-      return response(page(users, true, "a2"));
-    });
-    mount();
-    await screen.findAllByRole("link", { name: "research" });
-    await screen.findByText("Polly description");
-
-    expect(document.querySelector('[data-settings-item="custom-agents-list"]')).not.toBeNull();
-    expect(screen.getByRole("searchbox", { name: "Search agents" })).toHaveAttribute(
-      "data-settings-control",
-      "custom-agents-list:search",
-    );
-    expect(
-      document.querySelector('[data-settings-region="custom-agents-list:yourAgents"]'),
-    ).not.toBeNull();
-    expect(
-      document.querySelector('[data-settings-region="custom-agents-list:serverAgents"]'),
-    ).not.toBeNull();
-    expect(screen.getByRole("link", { name: "Create custom agent" })).toHaveAttribute(
-      "data-settings-control",
-      "custom-agents-list:create",
-    );
-    const yoursLink = screen.getAllByRole("link", { name: "research" })[0];
-    expect(yoursLink.getAttribute("data-settings-row-action")).toBe("open");
-    expect(
-      within(screen.getByRole("navigation", { name: "Your agent pages" }))
-        .getByRole("button", { name: "Next" })
-        .getAttribute("data-settings-control"),
-    ).toBe("custom-agents-list:nextYours");
-  });
-
-  it("updates search results when the term or loaded pages change", async () => {
-    const shared = agent("server-reviewer", "Shared reviewer");
-    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
-      const url = new URL(String(input), "http://localhost");
-      if (url.searchParams.get("scope") !== "user") return response(page([shared]));
-      return response(
-        url.searchParams.has("after")
-          ? page([agent("later", "research-later")])
-          : page(users, true, "a2"),
-      );
-    });
-    mount();
-    expect(await screen.findAllByRole("link", { name: "research" })).toHaveLength(2);
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search agents" }), {
-      target: { value: " RESEARCH " },
-    });
-    expect(screen.queryByRole("link", { name: /Shared reviewer description/ })).toBeNull();
-    expect(screen.getAllByRole("link", { name: "research" })).toHaveLength(2);
-    const pager = within(screen.getByRole("navigation", { name: "Your agent pages" }));
-    fireEvent.click(pager.getByRole("button", { name: "Next" }));
-    expect(await screen.findByRole("link", { name: "research-later" })).toBeVisible();
-    expect(screen.queryByRole("link", { name: "research" })).toBeNull();
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search agents" }), {
-      target: { value: "shared" },
-    });
-    expect(screen.getByRole("link", { name: /Shared reviewer description/ })).toBeVisible();
-    expect(screen.queryByRole("link", { name: "research-later" })).toBeNull();
   });
 
   it("retains form input after failure and saves a bundle without creating a session", async () => {
@@ -570,38 +401,18 @@ describe("Custom agents settings", () => {
     failDelete = false;
     fireEvent.click(screen.getByRole("button", { name: "Remove anyway" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(await screen.findAllByRole("link", { name: "research" })).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: "research" })).toBeNull();
   });
 
-  it.each([undefined, false])("disables every entry point when agent_detail=%s", (detail) => {
-    flags.detail = detail;
-    for (const path of [
-      "/settings/custom-agents",
-      "/settings/custom-agents/new",
-      "/settings/custom-agents/a1",
-    ]) {
-      const view = mount(path);
-      expect(screen.getByRole("alert")).toHaveTextContent("Update the server and reload");
-      expect(screen.queryByRole("searchbox")).toBeNull();
-      expect(screen.queryByRole("button", { name: /Save agent|Delete agent/ })).toBeNull();
-      expect(authenticatedFetch).not.toHaveBeenCalled();
-      view.unmount();
-    }
-  });
-
-  it("does not fetch without the install capability", () => {
-    flags.install = false;
-    mount();
-    expect(screen.getByTestId("agent-library")).toBeInTheDocument();
-    expect(authenticatedFetch).not.toHaveBeenCalled();
-  });
-
-  it("shows custom and team sections together without library tabs", async () => {
-    mount();
-    expect(await screen.findAllByRole("link", { name: "research" })).toHaveLength(2);
-    expect(screen.getByTestId("agent-library")).toBeInTheDocument();
-    expect(screen.queryByRole("tab")).toBeNull();
-  });
+  it.each([undefined, false])(
+    "does not fetch the managed detail when agent_detail=%s",
+    async (detail) => {
+      flags.detail = detail;
+      mount("/settings/custom-agents/a1");
+      expect(await screen.findByRole("button", { name: "Delete agent" })).toBeVisible();
+      expect(authenticatedFetch).not.toHaveBeenCalledWith("/v1/agents/a1", expect.anything());
+    },
+  );
 });
 
 const editableConfig: AgentConfig = {
@@ -725,6 +536,45 @@ describe("editing custom agents", () => {
       expect.anything(),
     );
   });
+  it("loads a same-name owned agent from the third cursor page without the detail endpoint", async () => {
+    flags.detail = false;
+    flags.edit = false;
+    users = Array.from({ length: 45 }, (_, index) => agent(`owned-${index}`, "research"));
+    const baseline = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    const cursors: (string | null)[] = [];
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.searchParams.get("scope") !== "user" || url.searchParams.get("limit") !== "20") {
+        return baseline(input, init);
+      }
+      const after = url.searchParams.get("after");
+      cursors.push(after);
+      const start = after ? users.findIndex((entry) => entry.id === after) + 1 : 0;
+      const data = users.slice(start, start + 20);
+      return response(page(data, start + data.length < users.length, data.at(-1)?.id ?? null));
+    });
+    mount("/settings/agents/custom/owned-44");
+    expect(await screen.findByRole("button", { name: "Delete agent" })).toBeVisible();
+    expect(cursors).toEqual([null, "owned-19", "owned-39"]);
+    expect(authenticatedFetch).not.toHaveBeenCalledWith("/v1/agents/owned-44", expect.anything());
+  });
+
+  it("offers a retry when the owned agent list fails on a server without detail reads", async () => {
+    flags.detail = false;
+    flags.edit = false;
+    const baseline = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    let fail = true;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (fail && String(input) === "/v1/agents?limit=20&scope=user") {
+        fail = false;
+        return response({}, 500);
+      }
+      return baseline(input, init);
+    });
+    mount("/settings/agents/custom/a1");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry loading this agent" }));
+    expect(await screen.findByRole("button", { name: "Delete agent" })).toBeVisible();
+  });
   it.each([
     [true, true],
     [false, false],
@@ -797,7 +647,7 @@ describe("editing custom agents", () => {
     expect(screen.getByLabelText("Description")).toBe(description);
     expect(description).toHaveValue("Unsaved second draft");
     expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Back to Custom agents" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Back to Agents" })).toBeVisible();
     expect(warning).toHaveTextContent("Could not refresh this agent");
 
     fireEvent.click(within(warning).getByRole("button", { name: "Retry loading this agent" }));
@@ -819,7 +669,7 @@ describe("editing custom agents", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(await screen.findByRole("heading", { name: "Custom agents" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Agents" })).toBeVisible();
     fireEvent.click((await screen.findAllByRole("link", { name: "research" }))[0]);
     expect(await screen.findByLabelText("Instructions")).toHaveValue(" literal\n");
     expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
@@ -832,7 +682,7 @@ describe("editing custom agents", () => {
     fireEvent.click(screen.getByRole("button", { name: "Run Search settings" }));
     clearSettingsSearchFocus();
     expect(screen.getByLabelText("System instructions")).toHaveValue("Keep this draft.");
-    expect(screen.queryByRole("heading", { name: "Custom agents" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Agents" })).toBeNull();
   });
   it("keeps an unsaved edit when ⌘K opens Settings search from the agent's page", async () => {
     configResponses();
@@ -857,12 +707,12 @@ describe("editing custom agents", () => {
     configResponses();
     await openEditor();
     fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Unsaved" } });
-    fireEvent.click(screen.getByRole("button", { name: "Back to Custom agents" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to Agents" }));
     fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
     expect(screen.getByLabelText("Description")).toHaveValue("Unsaved");
-    fireEvent.click(screen.getByRole("button", { name: "Back to Custom agents" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to Agents" }));
     fireEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
-    expect(await screen.findByRole("heading", { name: "Custom agents" })).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Agents" })).toBeVisible();
     expect(
       vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "PATCH"),
     ).toBe(false);

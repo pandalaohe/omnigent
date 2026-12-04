@@ -15,8 +15,7 @@ import type { HarnessInventory, HostMcpServer } from "@/hooks/useHarnessInventor
 import { toast } from "sonner";
 import { ApiError } from "@/lib/sessionsApi";
 import type { HarnessStartup, Host } from "@/hooks/useHosts";
-import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
-import { SettingsHarnessesSection } from "./SettingsHarnessesSection";
+import { HarnessSessionPickerSettings, SettingsHarnessesSection } from "./SettingsHarnessesSection";
 import type { RegistryItem } from "@/hooks/useAgentRegistry";
 import { AgentDefaultsTable } from "@/components/AgentDefaultsTable";
 import { readAgentBadgePreferences, writeAgentBadgePreferences } from "@/lib/agentBadgePreferences";
@@ -40,6 +39,10 @@ const registryData = vi.hoisted(() => ({
 vi.mock("@/hooks/useAgentRegistry", async (original) => ({
   ...(await original<Record<string, unknown>>()),
   useAgentRegistry: () => ({ ...registryData, isLoading: false, isError: false }),
+}));
+vi.mock("@/hooks/useAvailableAgents", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  useAvailableAgents: () => ({ data: [] }),
 }));
 vi.mock("@/lib/agentLabels", async (original) => ({
   ...(await original<Record<string, unknown>>()),
@@ -288,8 +291,6 @@ function selectTab(name: string) {
   fireEvent.click(tab);
 }
 
-const card = (harness: string) => screen.getByTestId(`harness-card-${harness}`);
-
 const ONLINE: Host = {
   host_id: "h1",
   name: "my-laptop",
@@ -331,25 +332,17 @@ afterEach(() => {
   curatedOut = new Set();
 });
 
-describe("Agent setup list", () => {
-  it("folds only products present on no host into Not set up", () => {
-    hosts = [ONLINE, { ...ONLINE, host_id: "other", configured_harnesses: { "pi-native": true } }];
-    renderHarnesses();
-    expect(screen.getByText(/^Not set up/).closest("details")).not.toHaveAttribute("open");
-    expect(screen.queryByTestId("harness-card-claude-native")).toBeNull();
-    expect(screen.queryByTestId("harness-card-codex-native")).toBeNull();
-    expect(screen.queryByTestId("harness-card-pi-native")).toBeNull();
-    expect(card("qwen-native")).toBeInTheDocument();
-  });
+describe("Agent setup", () => {
   it("leaves out the harnesses the deployment curated out, even by direct link", () => {
     hosts = [ONLINE];
     curatedOut = new Set(["codex-native"]);
     renderHarnesses("codex-native");
 
-    // A link to a curated-out harness lands on the grid, like an unknown one.
-    expect(screen.getByRole("heading", { name: "Session picker" })).toBeInTheDocument();
-    expect(card("devin-native")).toBeInTheDocument();
-    expect(screen.queryByTestId("harness-card-codex-native")).toBeNull();
+    expect(screen.getByText("Agent not found.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Agents" })).toHaveAttribute(
+      "href",
+      "/settings/agents",
+    );
     expect(startupCalls).not.toHaveBeenCalledWith("h1", "codex-native");
   });
 
@@ -364,26 +357,18 @@ describe("Agent setup list", () => {
     curatedOut = new Set([canonical]);
     renderHarnesses(alias, "", "/settings/agents");
 
-    expect(screen.getByRole("heading", { name: "Session picker" })).toBeInTheDocument();
+    expect(screen.getByText("Agent not found.")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: title })).toBeNull();
     expect(startupCalls).not.toHaveBeenCalledWith("h1", alias);
   });
 
-  it("says so when the deployment offers no harness", () => {
-    hosts = [ONLINE];
-    curatedOut = new Set(NATIVE_CODING_AGENTS.map((spec) => spec.harness));
-    renderHarnesses();
-
-    expect(screen.getByText("This server offers no harnesses to set up.")).toBeInTheDocument();
-  });
-
   it("requests accounts only on a capable online host with setup enabled", () => {
     hosts = [{ ...ONLINE, harness_accounts_supported: true }];
-    renderHarnesses();
+    renderHarnesses("claude-native");
     expect(accountRefreshCalls).toHaveBeenLastCalledWith("h1", true);
     cleanup();
     harnessInstall = false;
-    renderHarnesses();
+    renderHarnesses("claude-native");
     expect(accountRefreshCalls).toHaveBeenLastCalledWith("h1", false);
   });
 
@@ -398,11 +383,11 @@ describe("Agent setup list", () => {
 
   it("reads the shared hosts list when no host is linked", () => {
     hosts = [ONLINE];
-    renderHarnesses();
+    renderHarnesses("claude-native");
     // `null` would key a separate cache entry from every other `useHosts()` caller.
     expect(hostsCalls).toHaveBeenCalled();
     for (const [options] of hostsCalls.mock.calls)
-      expect((options as { sourceHostId?: unknown }).sourceHostId).toBeUndefined();
+      expect((options as { sourceHostId?: unknown } | undefined)?.sourceHostId).toBeUndefined();
   });
 
   it("shows hosts loading rather than asking to connect one while the list loads", () => {
@@ -412,24 +397,10 @@ describe("Agent setup list", () => {
     expect(screen.queryByTestId("harness-no-host")).toBeNull();
   });
 
-  it("opens install for a missing product on the selected host", () => {
-    hosts = [{ ...ONLINE, configured_harnesses: { "codex-native": "binary-missing" } }];
-    renderHarnesses();
-    screen.getByText(/^Not set up/).closest("details")!.open = true;
-    fireEvent.click(screen.getByTestId("harness-action-codex-native"));
-    expect(screen.getByTestId("fix-dialog")).toHaveAttribute("data-host", "h1");
-    expect(screen.getByTestId("fix-dialog")).toHaveAttribute("data-mode", "install");
-  });
-
   it.each(["pi-native", "codex-native"])(
     "says a CLI that missed its version check did not respond, not that it is outdated (%s)",
     (harness) => {
       hosts = [{ ...ONLINE, configured_harnesses: { [harness]: "cli-unresponsive" } }];
-      renderHarnesses();
-      // Installed products live in the master table, outside the missing-product cards.
-      expect(screen.queryByTestId(`harness-card-${harness}`)).toBeNull();
-      expect(screen.queryByTestId(`harness-action-${harness}`)).toBeNull();
-      cleanup();
       renderHarnesses(harness, "?tab=settings");
       expect(screen.getByText(/CLI on my-laptop didn’t respond to a version check/)).toBeTruthy();
       expect(screen.queryByText(/out of date|isn’t set up/)).toBeNull();
@@ -441,26 +412,6 @@ describe("Agent setup list", () => {
     },
   );
 
-  it("keeps recovery on the detail page when one-click installation is unsupported", () => {
-    hosts = [{ ...ONLINE, configured_harnesses: { "cursor-native": "binary-missing" } }];
-    renderHarnesses();
-    screen.getByText(/^Not set up/).closest("details")!.open = true;
-    expect(screen.queryByTestId("harness-action-cursor-native")).toBeNull();
-    fireEvent.click(screen.getByTestId("harness-settings-cursor-native"));
-    expect(screen.getByRole("heading", { name: "Cursor" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Set up" })).toBeInTheDocument();
-  });
-  it("keeps unknown inventory out of the missing-products list", () => {
-    hosts = [{ ...ONLINE, configured_harnesses: null }];
-    renderHarnesses();
-    expect(screen.queryByText(/^Not set up/)).toBeNull();
-    expect(screen.queryByTestId("harness-action-claude-native")).toBeNull();
-  });
-  it("keeps setup disabled on an offline host", () => {
-    hosts = [{ ...ONLINE, status: "offline" }];
-    renderHarnesses();
-    expect(screen.queryByTestId("harness-action-codex-native")).toBeNull();
-  });
   it("preselects an encoded host link and retains its cached offline metadata", () => {
     hosts = [ONLINE, { ...ONLINE, host_id: "host & two", name: "Server", status: "offline" }];
     renderHarnesses("claude-native", "?host=host%20%26%20two");
@@ -475,70 +426,16 @@ describe("Agent setup list", () => {
   });
 });
 
-describe("Harnesses grid catalog rows", () => {
-  it("names the setup disclosure and session picker switch from the catalog", () => {
-    hosts = [ONLINE];
-    renderHarnesses();
-
-    const setup = screen.getByText(/^Not set up/);
-    expect(document.querySelector('[data-settings-item="harnesses"]')).toContainElement(setup);
-    expect(setup).toHaveAttribute("data-settings-control", "harnesses:setup");
-    expect(screen.getByRole("switch", { name: "Hide unconfigured harnesses" })).toHaveAttribute(
-      "data-settings-control",
-      "hide-unconfigured-harnesses:",
-    );
-  });
-
-  it("gives each card its own row, with its open link, settings and Set up controls", () => {
-    hosts = [
-      {
-        ...ONLINE,
-        configured_harnesses: {
-          "cursor-native": "binary-missing",
-          "codex-native": "binary-missing",
-        },
-      },
-    ];
-    renderHarnesses();
-
-    screen.getByText(/^Not set up/).closest("details")!.open = true;
-    const cursorCard = card("cursor-native");
-    expect(cursorCard.closest('[data-settings-item="harness-cursor-native"]')).toContainElement(
-      cursorCard,
-    );
-    expect(cursorCard).toHaveAttribute("data-settings-control", "harness-cursor-native:open");
-    expect(cursorCard).toHaveAccessibleName("Cursor");
-    // The link is named by its harness, as the card's open part, and nothing overrides that name.
-    expect(cursorCard).toHaveAttribute("aria-label", "Cursor");
-    // Its status and description stay available to screen readers as its description.
-    expect(cursorCard).toHaveAccessibleDescription(
-      expect.stringContaining("An AI editor with agents"),
-    );
-
-    expect(screen.getByRole("button", { name: "Cursor settings" })).toHaveAttribute(
-      "data-settings-control",
-      "harness-cursor-native:settings",
-    );
-    expect(screen.getByRole("button", { name: "Set up Codex" })).toHaveAttribute(
-      "data-settings-control",
-      "harness-codex-native:setUp",
-    );
-  });
+it("retains the Session picker setting under the table", () => {
+  render(
+    <MemoryRouter>
+      <HarnessSessionPickerSettings />
+    </MemoryRouter>,
+  );
+  expect(screen.getByRole("switch", { name: "Hide unconfigured harnesses" })).toBeVisible();
 });
 
 describe("Harness fix dialog catalog rows", () => {
-  it("is owned by the card's Set up control that opens it", () => {
-    hosts = [{ ...ONLINE, configured_harnesses: { "codex-native": "binary-missing" } }];
-    renderHarnesses();
-
-    fireEvent.click(screen.getByTestId("harness-action-codex-native"));
-
-    expect(screen.getByTestId("fix-dialog")).toHaveAttribute(
-      "data-settings-overlay-owner",
-      "harness-codex-native:setUp",
-    );
-  });
-
   it("is owned by the page's fix button that opens it", () => {
     hosts = [{ ...ONLINE, configured_harnesses: { "codex-native": "binary-missing" } }];
     renderHarnesses("codex-native");
@@ -651,7 +548,7 @@ describe("Harness plugin and skill catalog rows", () => {
   });
 });
 
-describe("Harness card navigation", () => {
+describe("Harness detail navigation", () => {
   const selected = (name: string) =>
     screen.getByRole("tab", { name }).getAttribute("aria-selected");
 
@@ -659,15 +556,6 @@ describe("Harness card navigation", () => {
     hosts = [ONLINE];
     renderHarnesses("claude-native", "", "/settings/agents");
     expect(selected("MCP servers · 2")).toBe("true");
-  });
-
-  it("opens recovery settings from the gear when automatic setup is unavailable", () => {
-    hosts = [{ ...ONLINE, configured_harnesses: { "cursor-native": "binary-missing" } }];
-    renderHarnesses();
-    screen.getByText(/^Not set up/).closest("details")!.open = true;
-    fireEvent.click(screen.getByTestId("harness-settings-cursor-native"));
-    expect(screen.getByRole("heading", { name: "Cursor" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Set up" })).toBeVisible();
   });
 });
 
@@ -1923,12 +1811,8 @@ it.each([
   await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message));
 });
 
-it("displays AG as the antigravity-native title while keeping Google Antigravity in the description", () => {
+it("uses AG as the Antigravity detail heading", () => {
   hosts = [ONLINE];
-  renderHarnesses();
-  const agyCard = card("antigravity-native");
-  expect(within(agyCard).getByText("AG")).toBeInTheDocument();
-  expect(
-    within(agyCard).getByText(/Google Antigravity’s agent platform for software development\./),
-  ).toBeInTheDocument();
+  renderHarnesses("antigravity-native");
+  expect(screen.getByRole("heading", { name: "AG" })).toBeInTheDocument();
 });

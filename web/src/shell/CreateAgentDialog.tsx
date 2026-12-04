@@ -272,10 +272,14 @@ export function CreateAgentForm({
   onCreate,
   onCancel,
   notice,
+  extraFields,
+  submitDisabled = false,
 }: {
   onCreate: (input: AgentBundleInput) => void | Promise<void>;
   onCancel: () => void;
   notice?: string;
+  extraFields?: ReactNode;
+  submitDisabled?: boolean;
 }) {
   const fields = useAgentFormFields();
   const [pending, setPending] = useState(false);
@@ -283,7 +287,7 @@ export function CreateAgentForm({
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (pending || !fields.canSubmit) return;
+    if (pending || !fields.canSubmit || submitDisabled) return;
     setPending(true);
     setError(null);
     try {
@@ -301,6 +305,7 @@ export function CreateAgentForm({
       <div className="-mx-1 flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto px-1">
         <fieldset disabled={pending} className="contents">
           <AgentFormFields {...fields} />
+          {extraFields}
         </fieldset>
       </div>
       {error && (
@@ -323,7 +328,7 @@ export function CreateAgentForm({
           type="submit"
           data-testid="create-agent-submit"
           loading={pending}
-          disabled={!fields.canSubmit || pending}
+          disabled={!fields.canSubmit || pending || submitDisabled}
         >
           {CUSTOM_AGENT_CREATE_ENTRY.parts.submit}
         </Button>

@@ -498,6 +498,89 @@ describe("useIdleNotifications turn-end transitions", () => {
 });
 
 describe("useIdleNotifications elicitation transitions", () => {
+  it("announces a replacement of an actionable card at the same count", () => {
+    const parent = { ...conv("parent", "idle", 1), pending_approval_ids: ["first"] };
+    setConversations([parent]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([{ ...parent, pending_approval_ids: ["replacement"] }]);
+    rerender();
+    rerender();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("announces a revised request whose harness reused the same id", () => {
+    const parent = {
+      ...conv("parent", "idle", 1),
+      pending_approval_ids: ["request"],
+      pending_elicitation_key: "original",
+    };
+    setConversations([parent]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([{ ...parent, pending_elicitation_key: "revised" }]);
+    rerender();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not alert on a raw count without a locally actionable prompt", () => {
+    const parent = conv("parent", "idle", 0);
+    setConversations([parent]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations([{ ...parent, pending_elicitations_count: 1, pending_approval_ids: [] }]);
+    rerender();
+    expect(showMock).not.toHaveBeenCalled();
+  });
+
+  it("alerts for a new card even when two old cards resolved, with one toast for its mirror", () => {
+    const parent = { ...conv("parent", "idle", 2), pending_approval_ids: ["first", "second"] };
+    const child = { ...conv("child", "idle", 2), pending_approval_ids: ["first", "second"] };
+    setConversations([parent, child]);
+    const { rerender } = renderHook(() => useIdleNotifications());
+    setConversations(
+      [parent, child].map((row) => ({ ...row, pending_approval_ids: ["replacement"] })),
+    );
+    rerender();
+    expect(showMock).toHaveBeenCalledOnce();
+  });
+
+  it.each(["passed", "user-only", "returned unanswered"])(
+    "alerts once for a %s child card when only its parent row is loaded",
+    () => {
+      const parent = { ...conv("parent", "idle", 0), runner_online: false };
+      setConversations([
+        { ...parent, child_pending_elicitations_count: 0, pending_approval_ids: [] },
+      ]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+
+      // The server's visible counts stay zero while the card belongs to the parent.
+      setConversations([
+        { ...parent, child_pending_elicitations_count: 1, pending_approval_ids: [] },
+      ]);
+      rerender();
+      expect(showMock).not.toHaveBeenCalled();
+
+      setConversations([
+        {
+          ...parent,
+          child_pending_elicitations_count: 1,
+          pending_approval_ids: ["child-approval"],
+        },
+      ]);
+      rerender();
+      setConversations([
+        {
+          ...parent,
+          child_pending_elicitations_count: 1,
+          pending_approval_ids: ["child-approval"],
+        },
+      ]);
+      rerender();
+      expect(showMock).toHaveBeenCalledOnce();
+      expect(showMock).toHaveBeenCalledWith(
+        expect.objectContaining({ body: "Agent is asking for your input." }),
+      );
+    },
+  );
+
   it("notifies when pending_elicitations_count increases (0 -> 1)", () => {
     setConversations([conv("a", "running", 0)]);
     const { rerender } = renderHook(() => useIdleNotifications());

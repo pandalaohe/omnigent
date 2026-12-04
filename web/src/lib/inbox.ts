@@ -49,10 +49,12 @@ export function collectInboxItems(sources: InboxSource[]): InboxItem[] {
   const seen = new Set<string>();
   const newestFirst = [...sources].sort((a, b) => b.row.updated_at - a.row.updated_at);
   for (const { row, pendingElicitations } of newestFirst) {
+    const actionable = row.pending_approval_ids && new Set(row.pending_approval_ids);
     for (const raw of pendingElicitations) {
       const evt = parseEvent("response.elicitation_request", raw);
       if (evt === null || evt.type !== "elicitation_request") continue;
       if (evt.triage?.state === "offered") continue;
+      if (actionable && !actionable.has(evt.elicitationId)) continue;
       if (seen.has(evt.elicitationId)) continue;
       seen.add(evt.elicitationId);
       items.push({
@@ -89,7 +91,7 @@ export function collectUnreadInboxItems(
     .filter(
       (row) =>
         !row.archived &&
-        (row.pending_elicitations_count ?? 0) === 0 &&
+        pendingApprovalCount(row) === 0 &&
         showsUnreadFor(row, isUnseen(row.id, row.updated_at, row.status)),
     )
     .sort((a, b) => b.updated_at - a.updated_at)
@@ -152,6 +154,13 @@ export function collectCommentInboxItems(
   return items;
 }
 
+/** An older server supplies only the row's pending-elicitation count. */
+export function pendingApprovalCount(
+  row: Pick<Conversation, "pending_approval_ids" | "pending_elicitations_count">,
+): number {
+  return row.pending_approval_ids?.length ?? row.pending_elicitations_count ?? 0;
+}
+
 /**
  * Total outstanding approval prompts across loaded session rows —
  * powers the sidebar Inbox badge. Archived rows are excluded to
@@ -159,11 +168,16 @@ export function collectCommentInboxItems(
  */
 export function sumPendingApprovals(rows: Conversation[]): number {
   let total = 0;
+  const indexed = new Set<string>();
   for (const row of rows) {
     if (row.archived) continue;
-    total += row.pending_elicitations_count ?? 0;
+    if (row.pending_approval_ids === undefined) {
+      total += pendingApprovalCount(row);
+      continue;
+    }
+    for (const id of row.pending_approval_ids) indexed.add(id);
   }
-  return total;
+  return total + indexed.size;
 }
 
 /** Recency bucket the Inbox lists an item under. */

@@ -418,7 +418,6 @@ from omnigent.server.routes._sessions.helpers import (
     _provision_managed_sandbox,
     _prune_pre_resolved_harness_elicitations,
     _publish_child_status_to_parent,
-    _publish_elicitation_request_to_ancestors,
     _publish_elicitation_resolved,
     _publish_elicitation_resolved_to_ancestors,
     _publish_error_event,
@@ -628,7 +627,7 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
         ``"9f86d081..."``.
     """
     canonical = json.dumps(
-        params.model_dump(mode="json", exclude={"triage"}),
+        params.model_dump(mode="json", exclude={"triage", "approval_owner_reason"}),
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -852,25 +851,17 @@ def _delivery_reference(text: str) -> str | None:
     return f"#{match.group(1)}" if match is not None else None
 
 
-async def _persist_answer_delivery_notice(
-    session_id: str,
-    text: str,
-    conversation_store: ConversationStore,
-    *,
-    status: Literal["waiting", "delivered", "expired", "undelivered", "delivery_uncertain"],
-) -> None:
-    """
-    Persist + publish one deduplicated delivery status for a card answer.
+_AnswerDeliveryStatus = Literal[
+    "waiting",
+    "delivered",
+    "expired",
+    "undelivered",
+    "delivery_uncertain",
+    "attachment_unavailable",
+]
 
-    Uses the same stable-id dedupe as
-    :func:`_persist_approval_timeout_notice` so repeated retry windows
-    cannot append the same status twice.
 
-    :param session_id: Session/conversation identifier.
-    :param text: The ``[System: …]`` message, used for correlation.
-    :param conversation_store: Store for the durable append.
-    :param status: Delivery progress or the final outcome.
-    """
+def _answer_delivery_notice_item(text: str, status: _AnswerDeliveryStatus) -> NewConversationItem:
     reference = _delivery_reference(text)
     subject = f"Answer to {reference}" if reference is not None else "An answer"
     code = f"answer_{status}"
@@ -882,25 +873,46 @@ async def _persist_answer_delivery_notice(
         ),
         "undelivered": f"{subject} could not be delivered; re-ask.",
         "delivery_uncertain": f"{subject} may have arrived. Check the terminal before resending.",
+        "attachment_unavailable": (
+            f"{subject} has attachments that could not be loaded. Send them again in chat."
+        ),
     }[status]
-    item = NewConversationItem(
+    return NewConversationItem(
         type="error",
         response_id=generate_task_id(),
         data=ErrorData(
             source="harness",
             code=code,
             message=message,
-            level="info",
+            level="warning" if status == "attachment_unavailable" else "info",
+            title="Question attachment could not be loaded"
+            if status == "attachment_unavailable"
+            else None,
         ),
         stable_id=_answer_delivery_notice_id(text, status),
     )
+
+
+async def _persist_answer_delivery_notice(
+    session_id: str,
+    text: str,
+    conversation_store: ConversationStore,
+    *,
+    status: _AnswerDeliveryStatus,
+) -> None:
+    """Persist and publish a deduplicated card-answer delivery status."""
+    item = _answer_delivery_notice_item(text, status)
     try:
         persisted = await asyncio.to_thread(
             conversation_store.append,
             session_id,
             [item],
         )
-    except Exception:  # noqa: BLE001
+    except Exception:
+        if status == "attachment_unavailable":
+            # Keep the answer owed until the warning is durable. The caller
+            # retries before sending any input to the runner.
+            raise
         _logger.warning(
             "Failed to persist answer-delivery notice for session %s",
             session_id,
@@ -1333,7 +1345,7 @@ async def _publish_and_wait_for_harness_elicitation(
         published_request = True
         if conversation_store is not None:
             from omnigent.server.child_approvals import (
-                _mirror_to_ancestors,
+                _schedule_mirror_to_ancestors,
                 persist_changed_triage_unlocked,
                 publish_request_locked,
             )
@@ -1341,7 +1353,7 @@ async def _publish_and_wait_for_harness_elicitation(
             await publish_request_locked(session_id, event_payload, conversation_store)
             mirror_event = event_payload
         else:
-            _mirror_to_ancestors = None
+            _schedule_mirror_to_ancestors = None
             persist_changed_triage_unlocked = None
             session_stream.publish(session_id, event_payload)
         publication_lock.release()
@@ -1351,11 +1363,11 @@ async def _publish_and_wait_for_harness_elicitation(
         if (
             mirror_event is not None
             and conversation_store is not None
-            and _mirror_to_ancestors is not None
+            and _schedule_mirror_to_ancestors is not None
             and persist_changed_triage_unlocked is not None
         ):
             await persist_changed_triage_unlocked(conversation_store, session_id, mirror_event)
-            await _mirror_to_ancestors(conversation_store, session_id, mirror_event)
+            _schedule_mirror_to_ancestors(conversation_store, session_id, mirror_event)
         disconnect_task: asyncio.Task[Any] | None = None
         if request is not None:
             disconnect_task = asyncio.create_task(
@@ -1524,8 +1536,7 @@ async def _publish_and_wait_for_harness_elicitation(
                         reason=settled_reason,
                     )
                     if conversation_store is not None:
-                        await asyncio.to_thread(
-                            _publish_elicitation_resolved_to_ancestors,
+                        _schedule_mirror_resolved_to_ancestors(
                             conversation_store,
                             session_id,
                             elicitation_id,
@@ -1612,6 +1623,69 @@ def start_detached_elicitation(
     return elicitation_id
 
 
+async def _mirror_resolved_to_ancestors_best_effort(
+    conversation_store: ConversationStore,
+    session_id: str,
+    elicitation_id: str,
+    action: str | None = None,
+    reason: str | None = None,
+    *,
+    answered_by: dict[str, str] | None = None,
+) -> None:
+    """Mirror an elicitation resolution off the local wait/verdict path with a hang guard."""
+    from omnigent.server.child_approvals import _MIRROR_TIMEOUT_S
+
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                _publish_elicitation_resolved_to_ancestors,
+                conversation_store,
+                session_id,
+                elicitation_id,
+                action,
+                reason,
+                answered_by=answered_by,
+            ),
+            timeout=_MIRROR_TIMEOUT_S,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Failed to mirror elicitation resolution %s for %s to ancestors",
+            elicitation_id,
+            session_id,
+            exc_info=True,
+        )
+
+
+def _schedule_mirror_resolved_to_ancestors(
+    conversation_store: ConversationStore,
+    session_id: str,
+    elicitation_id: str,
+    action: str | None = None,
+    reason: str | None = None,
+    *,
+    answered_by: dict[str, str] | None = None,
+) -> asyncio.Task[None]:
+    """Dispatch ancestor resolution mirroring without blocking local verdict delivery."""
+    from omnigent.server.child_approvals import _mirror_tasks
+
+    task = asyncio.create_task(
+        _mirror_resolved_to_ancestors_best_effort(
+            conversation_store,
+            session_id,
+            elicitation_id,
+            action,
+            reason,
+            answered_by=answered_by,
+        )
+    )
+    _mirror_tasks[task] = task
+    task.add_done_callback(lambda done: _mirror_tasks.pop(done, None))
+    return task
+
+
 async def cancel_detached_elicitation_tasks() -> None:
     """
     Cancel and await every request-detached task.
@@ -1624,7 +1698,13 @@ async def cancel_detached_elicitation_tasks() -> None:
 
     :returns: None once every task has settled.
     """
-    tasks = list(_detached_elicitation_tasks)
+    from omnigent.server.child_approvals import _mirror_tasks
+
+    tasks = [
+        *_detached_elicitation_tasks,
+        *_mirror_tasks.all_values(),
+        *_sdk_notice_persist_tasks.all_values(),
+    ]
     if not tasks:
         return
     for task in tasks:
@@ -1754,8 +1834,7 @@ def _schedule_deferred_elicitation_clear(
             reason = None if resolved_in_terminal else "unanswered"
             _publish_elicitation_resolved(session_id, elicitation_id, reason=reason)
             if conversation_store is not None:
-                await asyncio.to_thread(
-                    _publish_elicitation_resolved_to_ancestors,
+                _schedule_mirror_resolved_to_ancestors(
                     conversation_store,
                     session_id,
                     elicitation_id,
@@ -2963,7 +3042,6 @@ def _build_session_list_item(
     permissions_enabled: bool,
     pending_count: int,
     child_pending_count: int = 0,
-    pending_key: str | None = None,
     child_session_ids: list[str],
     comments_fingerprint: CommentsFingerprint | None,
     activity_unverified_child_ids: set[str] | None = None,
@@ -3012,10 +3090,6 @@ def _build_session_list_item(
         this conversation's live direct children, summed per child with
         the same persisted-row fallback as ``pending_count`` and
         filtered to live child runners by the caller.
-    :param pending_key: Opaque key identifying this row's outstanding
-        prompts (own plus counted live children), from
-        :func:`_pending_elicitation_key`. ``None`` when none are
-        indexed.
     :param pending_revision: The conversation's pending revision, from
         ``pending_elicitations.revisions_for()``. It changes on every park
         and resolve, so a client can tell a re-asked prompt from the one it
@@ -3148,7 +3222,6 @@ def _build_session_list_item(
             ),
         ),
         child_pending_elicitations_count=child_pending_count,
-        pending_elicitation_key=pending_key,
         pending_elicitations_revision=pending_revision,
         background_work_running=conv.background_work_running is True,
         blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
@@ -4944,21 +5017,76 @@ def _question_card_attachment_blocks(
     session_id: str,
     file_store: FileStore | None,
 ) -> list[dict[str, Any]]:
-    """Build ``input_image`` / ``input_file`` blocks for validated question attachments."""
-    get_file = getattr(file_store, "get", None)
+    """Build typed references for validated question attachments."""
     blocks: list[dict[str, Any]] = []
     for file_id in file_ids:
-        stored = get_file(file_id, session_id=session_id) if callable(get_file) else None
-        content_type = getattr(stored, "content_type", None) if stored is not None else None
-        if stored is None or (isinstance(content_type, str) and content_type.startswith("image/")):
+        stored = file_store.get(file_id, session_id=session_id) if file_store is not None else None
+        if stored is None or (stored.content_type or "").startswith("image/"):
             blocks.append({"type": "input_image", "file_id": file_id})
             continue
         block: dict[str, Any] = {"type": "input_file", "file_id": file_id}
-        filename = getattr(stored, "filename", None)
-        if isinstance(filename, str) and filename:
-            block["filename"] = filename
+        if stored.filename:
+            block["filename"] = stored.filename
         blocks.append(block)
     return blocks
+
+
+def _prepare_question_answer_content(
+    content: list[dict[str, Any]],
+    file_store: FileStore,
+    artifact_store: ArtifactStore,
+    session_id: str,
+    *,
+    text_only: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Keep file IDs in history, but read each attachment once for the forwarded answer."""
+    from omnigent.inner.native_attachments import (
+        is_by_path,
+        is_purged,
+        unresolved_attachment_marker,
+    )
+    from omnigent.runtime.content_resolver import _resolve_message_content
+
+    history: list[dict[str, Any]] = []
+    forwarded: list[dict[str, Any]] = []
+    failed = False
+    for block in content:
+        file_id = block.get("file_id")
+        if block.get("type") not in ("input_image", "input_file") or not isinstance(file_id, str):
+            history.append(block)
+            forwarded.append(block)
+            continue
+        stored = file_store.get(file_id, session_id=session_id)
+        try:
+            if stored is None or is_purged(stored.source_metadata) or text_only:
+                raise KeyError(file_id)
+            if is_by_path(stored.filename, stored.source_metadata) and not artifact_store.exists(
+                stored.blob_key or file_id
+            ):
+                raise KeyError(file_id)
+            forwarded.extend(
+                _resolve_message_content(
+                    [block],
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    defer_filesystem_files=True,
+                )
+            )
+        except (FileNotFoundError, KeyError, ValueError):
+            block = {
+                "type": "input_text",
+                "text": unresolved_attachment_marker(
+                    {
+                        "filename": stored.filename if stored is not None else None,
+                        "file_id": file_id,
+                    }
+                ),
+            }
+            forwarded.append(block)
+            failed = True
+        history.append(block)
+    return history, forwarded, failed
 
 
 def _validate_question_card_attachments(
@@ -5215,9 +5343,9 @@ async def _resolve_native_delivery(
     }
     session_stream.publish(session_id, waiting)
     if conversation_store is not None:
-        await asyncio.to_thread(
-            _publish_elicitation_request_to_ancestors, conversation_store, session_id, waiting
-        )
+        from omnigent.server.child_approvals import _schedule_mirror_to_ancestors
+
+        _schedule_mirror_to_ancestors(conversation_store, session_id, waiting)
     return True
 
 
@@ -5548,8 +5676,7 @@ async def _resolve_elicitation_locked(
             session_id, elicitation_id, action=data.get("action"), answered_by=answered_by
         )
         if conversation_store is not None:
-            await asyncio.to_thread(
-                _publish_elicitation_resolved_to_ancestors,
+            _schedule_mirror_resolved_to_ancestors(
                 conversation_store,
                 session_id,
                 elicitation_id,
@@ -6288,6 +6415,7 @@ async def _persist_external_conversation_item_unlocked(
     drained: pending_inputs.DrainedInput | None = None
     match_method: str | None = None
     delivery_confirmed = False
+    failed_card_attachment_answer: str | None = None
     source_less_successors: frozenset[str] = frozenset()
     # Every drain below holds its entries in place (``hold=True``): they keep
     # their slot until the append settles, so a failed append restores the
@@ -6443,6 +6571,23 @@ async def _persist_external_conversation_item_unlocked(
                 if drained.origin is not None and item.data.origin is None:
                     item_updates["origin"] = drained.origin
                 item = item.model_copy(update={"data": item.data.model_copy(update=item_updates)})
+            if (
+                delivery_confirmed
+                and drained.notice_item
+                and any(
+                    block.get("type") in ("input_image", "input_file") for block in drained.content
+                )
+            ):
+                # The pending upload blocks replace the native echo on the web.
+                # Preserve new card-attachment failure markers as a warning.
+                from omnigent.inner.native_attachments import UNRESOLVED_ATTACHMENT_MARKER_PATTERN
+
+                answer_text = _message_text(drained.content) or ""
+                pattern = rf"(?m)^{UNRESOLVED_ATTACHMENT_MARKER_PATTERN}$"
+                if answer_text.startswith("[System: answers to your question card #") and len(
+                    re.findall(pattern, text)
+                ) > len(re.findall(pattern, answer_text)):
+                    failed_card_attachment_answer = answer_text
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -6562,9 +6707,16 @@ async def _persist_external_conversation_item_unlocked(
     # most ``2 * cap + 1`` rows whatever state a rolled-back drain left the
     # queue in. A concurrent retry that slipped past the probe above comes
     # back deduplicated and its queue entries are unheld.
+    attachment_warning = (
+        _answer_delivery_notice_item(failed_card_attachment_answer, "attachment_unavailable")
+        if failed_card_attachment_answer is not None
+        else None
+    )
     try:
         skipped_new_items = _build_skipped_native_items(session_id, conv, skipped_pending)
         batch = [*skipped_new_items, item, *claude_subagent_completion_markers(item)]
+        if attachment_warning is not None:
+            batch.append(attachment_warning)
         pending_background_title = prepare_background_session_title(
             coordinator=background_title_coordinator,
             conversation=conv,
@@ -6707,6 +6859,8 @@ async def _persist_external_conversation_item_unlocked(
         cleared_pending_id=cleared_pending_id,
         delivery_confirmed=cleared_pending_id is None or delivery_confirmed,
     )
+    if attachment_warning is not None and not persisted_items[-1].deduplicated:
+        _publish_external_conversation_item(session_id, persisted_items[-1])
     if drains_pending_inputs and isinstance(persisted.data, MessageData):
         log_input_event(
             _logger,
@@ -7080,24 +7234,91 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         )
 
 
+_SDK_NOTICE_PERSIST_ATTEMPTS = 3
+_SDK_NOTICE_PERSIST_RETRY_DELAY_S = 0.05
+_SDK_NOTICE_PERSIST_BG_DELAYS_S = (0.2, 0.5, 1.0, 2.0, 5.0)
+_SDK_NOTICE_PERSIST_POLL_DELAY_S = 15.0
+_sdk_notice_persist_tasks: WorkspaceScopedCache[tuple[str, str], asyncio.Task[None]] = (
+    WorkspaceScopedCache()
+)
+_relay_reconcile_enrollments: WorkspaceScopedCache[str, tuple[set[str], set[str]]] = (
+    WorkspaceScopedCache()
+)
+
+
+def _enroll_ambiguous_input_for_reconcile(session_id: str, pending_id: str) -> None:
+    """Defer a newly ambiguous input by one heartbeat so stale frames cannot retire it."""
+    enrolled = _relay_reconcile_enrollments.get(session_id)
+    if enrolled is not None and pending_id in pending_inputs.runner_accepted_ids(session_id):
+        enrolled[1].add(pending_id)
+
+
+def _schedule_sdk_approval_notice_persist_retry(
+    conversation_store: ConversationStore,
+    session_id: str,
+    event: Mapping[str, Any],
+) -> None:
+    """Retry persisting a completed SDK approval notice across the retention window."""
+    stable_id = input_attributes(event).get("input_stable_id")
+    if not isinstance(stable_id, str) or not stable_id:
+        return
+    key = (session_id, stable_id)
+    existing = _sdk_notice_persist_tasks.get(key)
+    if existing is not None and not existing.done():
+        return
+    event_copy = dict(event)
+
+    async def _retry() -> None:
+        from omnigent.server.child_approvals import (
+            OFFER_TIMEOUT_S,
+            get_sdk_offer_notice_text,
+        )
+
+        deadline = time.monotonic() + OFFER_TIMEOUT_S + 300.0
+        delays = iter(_SDK_NOTICE_PERSIST_BG_DELAYS_S)
+        while get_sdk_offer_notice_text(session_id, stable_id) is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            delay = next(delays, _SDK_NOTICE_PERSIST_POLL_DELAY_S)
+            await asyncio.sleep(min(delay, remaining))
+            if await _persist_confirmed_sdk_approval_notice(
+                conversation_store, session_id, event_copy
+            ):
+                return
+
+    task = asyncio.create_task(_retry())
+    _sdk_notice_persist_tasks[key] = task
+    task.add_done_callback(
+        lambda done: (
+            _sdk_notice_persist_tasks.pop(key, None)
+            if _sdk_notice_persist_tasks.get(key) is done
+            else None
+        )
+    )
+
+
 async def _persist_confirmed_sdk_approval_notice(
     conversation_store: ConversationStore | None,
     session_id: str,
     event: Mapping[str, Any],
-) -> None:
+) -> bool:
     """Persist an SDK approval offer only after its turn completes execution."""
     if conversation_store is None:
-        return
+        return True
     if event.get("type") != "response.completed" or event.get("input_execution_skipped") is True:
-        return
+        return True
     stable_id = input_attributes(event).get("input_stable_id")
     if not isinstance(stable_id, str) or not stable_id:
-        return
-    from omnigent.server.child_approvals import take_sdk_offer_notice_text
+        return True
+    from omnigent.server.child_approvals import (
+        clear_sdk_offer_notice_text,
+        get_sdk_offer_notice_text,
+    )
 
-    text = take_sdk_offer_notice_text(session_id, stable_id)
+    text = get_sdk_offer_notice_text(session_id, stable_id)
     if text is None:
-        return
+        return True
     raw_resp = event.get("response")
     resp_id = raw_resp.get("id") if isinstance(raw_resp, dict) else None
     response_id = resp_id if isinstance(resp_id, str) and resp_id else f"turn_{stable_id}"
@@ -7115,7 +7336,32 @@ async def _persist_confirmed_sdk_approval_notice(
             },
         ),
     )
-    await asyncio.to_thread(conversation_store.append, session_id, [item])
+    for attempt in range(_SDK_NOTICE_PERSIST_ATTEMPTS):
+        try:
+            persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
+        except Exception:  # noqa: BLE001
+            if attempt + 1 < _SDK_NOTICE_PERSIST_ATTEMPTS:
+                _logger.warning(
+                    "Relay: SDK approval notice persist retry %d/%d for session=%s",
+                    attempt + 1,
+                    _SDK_NOTICE_PERSIST_ATTEMPTS,
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                await asyncio.sleep(_SDK_NOTICE_PERSIST_RETRY_DELAY_S * (attempt + 1))
+                continue
+            _logger.exception(
+                "Relay: failed to persist SDK approval notice for session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return False
+        if not persisted:
+            return False
+        clear_sdk_offer_notice_text(session_id, stable_id)
+        return True
+    return False
 
 
 async def _settle_undelivered_native_input(
@@ -7463,6 +7709,7 @@ async def _reconcile_runner_input_leases(
     session_id: str,
     event: Mapping[str, Any],
     previous_ids: set[str],
+    deferred_ids: set[str] | None = None,
 ) -> None:
     active, queued = event.get("active_pending_ids"), event.get("queued_pending_ids")
     if not isinstance(active, list) or not isinstance(queued, list):
@@ -7477,12 +7724,18 @@ async def _reconcile_runner_input_leases(
             session_id,
             {"type": "session.input.sending", "pending_id": pending_id, "since_ms": since},
         )
-    for pending_id in previous_ids.difference(held_ids):
+    # Drain and promote before any await so concurrent enrollments survive settlement.
+    to_settle = list(previous_ids.difference(held_ids))
+    previous_ids.clear()
+    if deferred_ids:
+        promoted = deferred_ids.difference(held_ids)
+        deferred_ids.clear()
+        previous_ids.update(promoted)
+    for pending_id in to_settle:
         if pending_inputs.runner_lease_remaining(session_id, pending_id) is not None:
             await _settle_lost_runner_input(
                 conversation_store, session_id, pending_id, "native_input_runner_lost"
             )
-    previous_ids.clear()
 
 
 async def _commit_undelivered_input_content(
@@ -11271,6 +11524,7 @@ async def _forward_native_terminal_message(
     native_shell_authorized: bool = False,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     delivery_outcome_out: list[str] | None = None,
+    resolved_question_content: list[dict[str, Any]] | None = None,
 ) -> bool:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -11340,7 +11594,9 @@ async def _forward_native_terminal_message(
         event.get("model_override"),
         extra={"session_id": session_id},
     )
-    if (
+    if resolved_question_content is not None:
+        event["content"] = resolved_question_content
+    elif (
         file_store is not None
         and artifact_store is not None
         and isinstance(event.get("content"), list)
@@ -12023,6 +12279,7 @@ async def _forward_event_to_runner(
     delivery_outcome_out: list[str] | None = None,
     allow_terminals: bool | None = None,
     notice_input_delivery: Mapping[str, object] | None = None,
+    resolved_question_content: list[dict[str, Any]] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -12186,7 +12443,9 @@ async def _forward_event_to_runner(
     carried_cancel_gen = parse_cancel_generation_stamp(forwarded_data)
     forwarded_data.pop("_cancel_generation", None)
     cancel_stamp = carried_cancel_gen if carried_cancel_gen is not None else conv.cancel_generation
-    if (
+    if resolved_question_content is not None:
+        forwarded_data["content"] = resolved_question_content
+    elif (
         file_store is not None
         and artifact_store is not None
         and "content" in forwarded_data
@@ -13398,6 +13657,7 @@ async def _dispatch_session_event_to_runner_impl(
     startup_input: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     allow_terminals: bool | None = None,
+    resolved_question_content: list[dict[str, Any]] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13550,6 +13810,11 @@ async def _dispatch_session_event_to_runner_impl(
                 "awaiting_approval",
                 "Session is waiting on an approval or prompt and cannot be steered.",
             )
+    resolved_options = (
+        {"resolved_question_content": resolved_question_content}
+        if resolved_question_content is not None
+        else {}
+    )
     if body.type == "message" and _codex_side_chat_thread_id(conv) is not None:
         # Codex /side follow-up: drive the child on its own Codex thread via the
         # parent's runner/bridge; do not persist AP-side (the forwarder mirrors
@@ -13903,6 +14168,10 @@ async def _dispatch_session_event_to_runner_impl(
                         }
                     }
                 )
+                if resolved_question_content is not None:
+                    resolved_options["resolved_question_content"] = shell_notes.prepend(
+                        resolved_question_content, taken_notes.prefix
+                    )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             native_delivery_outcomes: list[str] = []
@@ -13925,6 +14194,7 @@ async def _dispatch_session_event_to_runner_impl(
                 native_shell_authorized=native_shell_authorized,
                 before_forward=before_forward,
                 delivery_outcome_out=native_delivery_outcomes,
+                **resolved_options,
             )
             forwarded = True
             if pending_id is not None:
@@ -13964,6 +14234,13 @@ async def _dispatch_session_event_to_runner_impl(
                 or lost_confirmation
                 or isinstance(exc, (_NativeDeliveryUncertain, _NativePeerBuffered))
             )
+            if (
+                pending_id is not None
+                and forwarded
+                and isinstance(exc, (_NativeForwardReplyLost, _NativeDeliveryUncertain))
+            ):
+                pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_ambiguous")
+                _enroll_ambiguous_input_for_reconcile(session_id, pending_id)
             log_input_event(
                 _logger,
                 "native_input_forward_finished",
@@ -14112,6 +14389,7 @@ async def _dispatch_session_event_to_runner_impl(
                 delivery_outcome_out=sdk_delivery_outcomes,
                 allow_terminals=resolved_allow_terminals,
                 notice_input_delivery=notice_input_delivery or None,
+                **resolved_options,
             )
             sdk_notice_forwarded = True
             if notice_pending_id is not None:
@@ -14122,7 +14400,8 @@ async def _dispatch_session_event_to_runner_impl(
             if notice_pending_id is None:
                 raise
             sdk_notice_forwarded = True
-            pending_inputs.mark_delivery_stage(session_id, notice_pending_id, "forward_accepted")
+            pending_inputs.mark_delivery_stage(session_id, notice_pending_id, "forward_ambiguous")
+            _enroll_ambiguous_input_for_reconcile(session_id, notice_pending_id)
             return _SessionEventDispatchResult(
                 item_id=None,
                 pending_id=notice_pending_id,
@@ -15014,6 +15293,9 @@ async def _relay_runner_stream_once(
     _relay_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
     heartbeat_seen = False
     previous_pending_ids = pending_inputs.runner_accepted_ids(session_id)
+    deferred_ambiguous_ids: set[str] = set()
+    enrollment_slot = (previous_pending_ids, deferred_ambiguous_ids)
+    _relay_reconcile_enrollments[session_id] = enrollment_slot
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
         # status edges and input-only failures are handled below; an older runner
@@ -15220,6 +15502,7 @@ async def _relay_runner_stream_once(
                                 session_id,
                                 event,
                                 previous_pending_ids,
+                                deferred_ambiguous_ids,
                             )
                         continue
 
@@ -15623,10 +15906,13 @@ async def _relay_runner_stream_once(
                     # continue precedes accumulation), so a post-Stop flush
                     # carries pre-stop narration only.
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
-                        if evt_type == "response.completed":
-                            await _persist_confirmed_sdk_approval_notice(
+                        if evt_type == "response.completed" and conversation_store is not None:
+                            if not await _persist_confirmed_sdk_approval_notice(
                                 conversation_store, session_id, event
-                            )
+                            ):
+                                _schedule_sdk_approval_notice_persist_retry(
+                                    conversation_store, session_id, event
+                                )
                         _resp_obj = event.get("response")
                         _resp_model = (
                             _resp_obj.get("model") if isinstance(_resp_obj, dict) else None
@@ -16180,8 +16466,8 @@ async def _relay_runner_stream_once(
                                     action=event.get("action"),
                                     reason=event.get("reason"),
                                 )
-                                await asyncio.to_thread(
-                                    _publish_elicitation_resolved_to_ancestors,
+                            if conversation_store is not None:
+                                _schedule_mirror_resolved_to_ancestors(
                                     conversation_store,
                                     session_id,
                                     elicitation_id,
@@ -16228,6 +16514,8 @@ async def _relay_runner_stream_once(
     except asyncio.CancelledError:
         raise
     finally:
+        if _relay_reconcile_enrollments.get(session_id) is enrollment_slot:
+            _relay_reconcile_enrollments.pop(session_id, None)
         _logger.info(
             "Relay: task exiting for session=%s",
             session_id,
@@ -16510,13 +16798,10 @@ async def _register_policy_elicitation(
             session_id, elicitation_id, tool_name, tool_input, conversation_store, ask_timeout_s
         )
     )
+    from omnigent.server.child_approvals import _schedule_mirror_to_ancestors
+
     session_stream.publish(session_id, _elicit_event)
-    await asyncio.to_thread(
-        _publish_elicitation_request_to_ancestors,
-        conversation_store,
-        session_id,
-        _elicit_event,
-    )
+    _schedule_mirror_to_ancestors(conversation_store, session_id, _elicit_event)
     return elicitation_id
 
 
@@ -17088,6 +17373,9 @@ async def _post_system_message(
         conversation_store,
         conversation=conv,
     )
+    message_content = [{"type": "input_text", "text": text}]
+    resolved_question_content = None
+    failed_attachment = False
     if image_ids:
         from omnigent.runtime import get_artifact_store, get_file_store
 
@@ -17101,18 +17389,26 @@ async def _post_system_message(
             session_id=session_id,
             file_store=file_store,
         )
+        message_content, resolved_question_content, failed_attachment = await asyncio.to_thread(
+            _prepare_question_answer_content,
+            [*message_content, *attachment_blocks],
+            file_store,
+            artifact_store,
+            session_id,
+            text_only=_codex_side_chat_thread_id(conv) is not None,
+        )
     else:
         file_store = None
         artifact_store = None
-        attachment_blocks = []
+    if failed_attachment:
+        await _persist_answer_delivery_notice(
+            session_id, text, conversation_store, status="attachment_unavailable"
+        )
     body = SessionEventInput(
         type="message",
         data={
             "role": "user",
-            "content": [
-                {"type": "input_text", "text": text},
-                *attachment_blocks,
-            ],
+            "content": message_content,
             "runtime_notice": True,
         },
     )
@@ -17143,7 +17439,11 @@ async def _post_system_message(
         )
         marked_for_forward = True
 
-    forward_options = {"before_forward": mark_for_forward} if card_answer_wake is not None else {}
+    forward_options: dict[str, Any] = {}
+    if card_answer_wake is not None:
+        forward_options["before_forward"] = mark_for_forward
+    if resolved_question_content is not None:
+        forward_options["resolved_question_content"] = resolved_question_content
     try:
         # None args: a system notice carries no agent/files/artifacts; the runner
         # recomputes has_mcp_servers from the session's cached spec.

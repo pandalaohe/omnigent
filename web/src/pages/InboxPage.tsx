@@ -958,6 +958,11 @@ export function InboxPage() {
             cwd={item.elicitation.cwd}
             agyPermission={item.elicitation.agyPermission}
             onSubmit={makeSubmit(item)}
+            requester={
+              item.resolveSessionId !== item.row.id
+                ? { sessionId: item.resolveSessionId, ancestorSessionId: item.row.id }
+                : null
+            }
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>

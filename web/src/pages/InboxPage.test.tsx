@@ -441,6 +441,32 @@ describe("InboxPage approval items", () => {
     expect(screen.getByText(/1 approval/)).toBeInTheDocument();
   });
 
+  it("loads a child's actionable card from a parent whose own pending count is zero", async () => {
+    const row = conversation({
+      id: "parent",
+      pending_elicitations_count: 0,
+      child_pending_elicitations_count: 1,
+      pending_approval_ids: ["child-approval"],
+      runner_online: false,
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("child-approval", "Check the changes?", { target_session_id: "child" }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+
+    expect(await screen.findByText("Check the changes?")).toBeVisible();
+    expect(sessionsApi.getSession).toHaveBeenCalledWith("parent");
+    fireEvent.click(screen.getByRole("button", { name: "Stub Accept" }));
+    await waitFor(() =>
+      expect(sessionsApi.approve).toHaveBeenCalledWith("child", "child-approval", {
+        action: "accept",
+      }),
+    );
+  });
+
   it("excludes archived rows and rows with no pending prompts", async () => {
     // WHY: `rows` filters to non-archived rows with pending_elicitations_count
     // > 0, so neither an archived row nor a zero-count row mounts a snapshot.
@@ -574,7 +600,13 @@ describe("InboxPage approval items", () => {
 
     await act(async () => {
       queryClient.setQueryData(
-        ["inbox-elicitations", row.id, row.pending_elicitations_count, row.updated_at],
+        [
+          "inbox-elicitations",
+          row.id,
+          row.pending_elicitations_count,
+          row.pending_elicitations_revision ?? null,
+          row.updated_at,
+        ],
         prompt("new command"),
       );
     });

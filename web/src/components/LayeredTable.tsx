@@ -1,4 +1,4 @@
-import { ChevronRightIcon, TriangleAlertIcon } from "lucide-react";
+import { ChevronRightIcon, PencilIcon, TriangleAlertIcon } from "lucide-react";
 import { useEffect, useState, type ReactElement, type ReactNode } from "react";
 
 import { HelpTip } from "@/components/HelpTip";
@@ -12,6 +12,7 @@ export interface LayeredTableRow {
   id: string;
   label: string;
   content?: ReactNode;
+  link?: ReactNode;
   detail?: ReactNode;
   mark?: boolean;
   /** Spoken and hover text for a level whose values show only as marks. */
@@ -218,7 +219,10 @@ export function LayeredTable({
   foldUnavailableBy,
   foldControlProps,
 }: LayeredTableProps) {
-  const firstColumn = cn(FIRST_COLUMN, rows.some((row) => row.action) && "min-w-50 max-w-50");
+  const firstColumn = cn(
+    FIRST_COLUMN,
+    rows.some((row) => row.action) && "min-w-50 max-w-50 md:min-w-68 md:max-w-68",
+  );
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [unfolded, setUnfolded] = useState(false);
@@ -327,9 +331,42 @@ export function LayeredTable({
     return (
       <tr key={`row:${row.id}`} className="[&:last-child>*]:border-b-0">
         <th scope="row" className={cn("lt-c z-10", LEVEL_CELL, firstColumn)}>
-          <div className="flex size-full min-w-0 items-stretch">
+          <div
+            className={cn(
+              "flex size-full min-w-0 items-stretch",
+              row.link && row.action && !selecting && "flex-col md:flex-row",
+            )}
+          >
             <div className="min-w-0 flex-1">
-              {folded ? (
+              {row.link && !selecting ? (
+                <div
+                  data-testid={folded || readOnly ? `layered-row-${row.id}` : undefined}
+                  data-agent-row={row.id}
+                  className="flex min-h-11 min-w-0 items-stretch"
+                >
+                  <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
+                    {row.link}
+                    {row.detail && (
+                      <div className="px-2.5 pb-1.5">
+                        <LevelState mark={row.mark}>{row.detail}</LevelState>
+                      </div>
+                    )}
+                  </div>
+                  {!folded && !readOnly && (
+                    <div className="w-8 shrink-0">
+                      {editorButton(
+                        { level: "row", row: row.id },
+                        <PencilIcon className="size-3.5" aria-hidden />,
+                        `Edit ${row.label}`,
+                        undefined,
+                        undefined,
+                        `layered-row-${row.id}`,
+                        row.summary,
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : folded ? (
                 <div
                   data-testid={`layered-row-${row.id}`}
                   className="flex size-full min-h-11 min-w-0 flex-col items-start justify-center gap-0.5 px-2.5 py-1.75 text-left"
@@ -352,7 +389,9 @@ export function LayeredTable({
                 )
               )}
             </div>
-            {row.action}
+            {row.action && (
+              <div className="flex shrink-0 self-end md:self-stretch">{row.action}</div>
+            )}
           </div>
         </th>
         {columns.map((col) => {
@@ -402,7 +441,7 @@ export function LayeredTable({
 
   function renderDetailRow(row: LayeredDetailRow) {
     return (
-      <tr key={`detail:${row.id}`} className="[&:last-child>*]:border-b-0">
+      <tr key={`detail:${row.id}`} data-settings-region-row className="[&:last-child>*]:border-b-0">
         <th scope="row" className={cn("lt-c z-10", LEVEL_CELL, firstColumn)}>
           {row.content}
         </th>

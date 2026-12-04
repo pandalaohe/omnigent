@@ -2055,14 +2055,12 @@ class ChildPendingElicitations(NamedTuple):
 
     :param counts: Map from parent id to its summed live-child pending
         count (``0`` for parents whose children have none).
-    :param latest_ids_by_parent: Map from parent id to the most recently
-        inserted outstanding elicitation id of each counted live child.
-        Children whose count came only from the persisted row (no
-        in-memory index entry on this replica) contribute no id.
+    :param actionable_ids_by_parent: Indexed, user-actionable prompt ids on
+        live children, excluding session-private questions.
     """
 
     counts: dict[str, int]
-    latest_ids_by_parent: dict[str, list[str]]
+    actionable_ids_by_parent: dict[str, dict[str, tuple[str, str]]]
 
 
 async def _child_pending_elicitations_by_parent(
@@ -2092,11 +2090,15 @@ async def _child_pending_elicitations_by_parent(
         cannot compute liveness. Only children with a non-zero pending
         count are queried.
     :returns: The summed live-child pending count per parent, plus the
-        latest outstanding elicitation id of each counted child.
+        ids of actionable prompts that can appear in the parent snapshot.
     """
+    from omnigent.server.routes._codex_elicitation import is_session_private_question
+
     all_child_ids = {child_id for ids in child_ids_by_parent.values() for child_id in ids}
     index_counts = pending_elicitations.counts_for(list(all_child_ids))
-    child_latest_ids = pending_elicitations.latest_ids_for(list(all_child_ids))
+    child_actionable_ids = pending_elicitations.actionable_prompts_for(
+        list(all_child_ids), is_private=is_session_private_question
+    )
     child_counts: dict[str, int] = {}
     for child_id in all_child_ids:
         child = child_rows.get(child_id)
@@ -2123,46 +2125,57 @@ async def _child_pending_elicitations_by_parent(
         parent_id: sum(child_counts.get(child_id, 0) for child_id in child_ids)
         for parent_id, child_ids in child_ids_by_parent.items()
     }
-    latest_ids_by_parent = {
-        parent_id: [
-            child_latest_ids[child_id]
+    actionable_ids_by_parent = {
+        parent_id: {
+            elicitation_id: prompt
             for child_id in child_ids
-            if child_counts.get(child_id, 0) > 0 and child_id in child_latest_ids
-        ]
+            if child_counts.get(child_id, 0) > 0
+            for elicitation_id, prompt in child_actionable_ids[child_id].items()
+        }
         for parent_id, child_ids in child_ids_by_parent.items()
     }
     return ChildPendingElicitations(
         counts=counts,
-        latest_ids_by_parent=latest_ids_by_parent,
+        actionable_ids_by_parent=actionable_ids_by_parent,
     )
 
 
-def _pending_elicitation_key(
-    own_latest_id: str | None,
-    child_latest_ids: Sequence[str],
-) -> str | None:
-    """
-    Derive the opaque key identifying one row's outstanding prompts.
-
-    The key must be stable while the same prompts are pending and change
-    the moment a new one appears, so an alert id built from it is
-    de-duplicated per prompt rather than per row update. Hashes the
-    sorted latest ids so a set that merely reorders reads the same.
-
-    :param own_latest_id: This session's own latest outstanding
-        elicitation id, or ``None`` when it has none.
-    :param child_latest_ids: Latest outstanding elicitation id of each
-        counted live direct child.
-    :returns: The first 16 hex chars of a sha256 over the sorted ids, or
-        ``None`` when there are no ids.
-    """
-    ids = list(child_latest_ids)
-    if own_latest_id is not None:
-        ids.append(own_latest_id)
-    if not ids:
-        return None
-    digest = hashlib.sha256(",".join(sorted(ids)).encode("utf-8")).hexdigest()
-    return digest[:16]
+async def _apply_pending_approval_attention(
+    items: list[SessionListItem],
+    own_prompts: dict[str, dict[str, tuple[str, str]]],
+    child_prompts: dict[str, dict[str, tuple[str, str]]],
+    liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
+) -> None:
+    """Publish the actionable cards available on this replica, deduplicating mirrors."""
+    candidates = {item.id: own_prompts[item.id] | child_prompts[item.id] for item in items}
+    targets = {
+        target
+        for item_id, row in candidates.items()
+        for target, _ in row.values()
+        if target != item_id
+    }
+    liveness = (
+        await asyncio.to_thread(liveness_lookup, list(targets))
+        if liveness_lookup is not None and targets
+        else {}
+    )
+    for item in items:
+        revisions = {
+            elicitation_id: revision
+            for elicitation_id, (target, revision) in candidates[item.id].items()
+            if (
+                item.runner_online is not False
+                if target == item.id
+                else (target not in liveness or liveness[target].runner_online)
+            )
+        }
+        item.pending_approval_ids = sorted(revisions)
+        if revisions:
+            signature = ",".join(
+                f"{eid}:{revisions[eid]}" if revisions[eid] else eid
+                for eid in item.pending_approval_ids
+            )
+            item.pending_elicitation_key = hashlib.sha256(signature.encode()).hexdigest()[:16]
 
 
 def _elicitation_source_label(conv: Conversation) -> str:
@@ -17449,6 +17462,7 @@ __all__ = [
     "_antigravity_subagent_labels_from_body",
     "_antigravity_subagent_title",
     "_apply_liveness_to_items",
+    "_apply_pending_approval_attention",
     "_apply_pending_policy_ask_writes",
     "_attachment_disposition",
     "_authorize_bundled_parent_and_inherit_runner",
@@ -17561,7 +17575,6 @@ __all__ = [
     "_parse_skill_slash_command",
     "_parse_token_buckets",
     "_parse_tokens_by_model",
-    "_pending_elicitation_key",
     "_pending_elicitation_snapshot_for_session",
     "_permission_level_from_grants",
     "_persist_external_assistant_message",

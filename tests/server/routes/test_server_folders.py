@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -12,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import shared_folders as shared_folders_module
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.server_config import SHARED_FOLDERS_ENV, parse_filesystem_attachment_policy
@@ -126,6 +129,38 @@ async def test_unconfigured_shared_folders_returns_404_everywhere(
         for method, path in routes:
             resp = await admin.request(method, path)
             assert resp.status_code == 404, (method, path, resp.text)
+
+
+@pytest.mark.asyncio
+async def test_configured_shared_folders_are_disabled_on_native_windows(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(shared_folders_module, "sys", SimpleNamespace(platform="win32"))
+    share_dir = tmp_path / "shared"
+    share_dir.mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    settings_path = data_dir / FOLDER_SETTINGS_FILENAME
+    root = str(share_dir.resolve())
+    original_settings = json.dumps(
+        {
+            "version": 1,
+            "folders": {root: {"revision": 2, "hosts": {"host_one": "write"}}},
+            "delete_intents": {
+                "pending": {"root": root, "folder_id": folder_id_for_root(share_dir)}
+            },
+        }
+    )
+    settings_path.write_text(original_settings, encoding="utf-8")
+
+    app, _, _, _, _ = _build_test_app(db_uri, tmp_path, shared_folders=[str(share_dir)])
+
+    async with _client(app, _ADMIN) as admin:
+        assert (await admin.get("/health")).status_code == 200
+        assert (await admin.get("/v1/server-folders")).status_code == 404
+    assert settings_path.read_text(encoding="utf-8") == original_settings
+    assert "Shared Folders are disabled on native Windows" in caplog.text
+    assert "Run the server on Linux or macOS" in caplog.text
 
 
 @pytest.mark.asyncio

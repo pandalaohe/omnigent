@@ -47,7 +47,7 @@ import {
   tokenText,
   type TokenKind,
 } from "@/lib/composerTokens";
-import { uploadFile } from "@/lib/filesApi";
+import { isSessionUploadAvailable, uploadFile } from "@/lib/filesApi";
 import { clearQuestionCardInputTarget, setQuestionCardInputTarget } from "@/lib/questionCardInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { useComposerEngineHandoff } from "@/components/composer/engine/useComposerEngineHandoff";
@@ -61,6 +61,7 @@ import { cn } from "@/lib/utils";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import {
   type AskUserQuestionDraft,
+  type StagedCommentBlock,
   askUserQuestionSignature,
   clearAskUserQuestionDraft,
   getAskUserQuestionDraft,
@@ -84,11 +85,8 @@ import {
  */
 export type AskUserQuestionAnswers = Record<string, string | string[]>;
 
-interface StagedCommentBlock {
-  text: string;
-  files: File[];
-  ids: string[];
-}
+// The same File can return with the draft while its original upload is still running.
+const uploadedFileIds = new WeakMap<File, Map<string, Promise<string>>>();
 
 interface AskUserQuestionFormProps {
   /** Pending elicitation the questions belong to; keys the unsent draft. */
@@ -275,6 +273,8 @@ function QuestionForm({
   const [draftQuestions] = useState(questions);
   const [signature] = useState(() => askUserQuestionSignature(questions));
   const [draft] = useState(() => getAskUserQuestionDraft(elicitationId, signature));
+  const savedAttachments =
+    draft?.attachments?.sessionId === asyncTarget?.sessionId ? draft?.attachments : undefined;
   const [initial] = useState(() => initialAnswers(questions));
   const editorInputRef = useRef<ComposerTextTarget | null>(null);
   const radioArrowKeyRef = useRef(false);
@@ -306,17 +306,18 @@ function QuestionForm({
 
   const customInputsRef = useRef(customInputs);
   customInputsRef.current = customInputs;
-  const [images, setImages] = useState<Record<string, File[]>>({});
+  const [images, setImages] = useState<Record<string, File[]>>(savedAttachments?.files ?? {});
   const imagesRef = useRef(images);
   imagesRef.current = images;
-  const [stagedComments, setStagedComments] = useState<Record<string, StagedCommentBlock[]>>({});
+  const [stagedComments, setStagedComments] = useState<Record<string, StagedCommentBlock[]>>(
+    savedAttachments?.comments ?? {},
+  );
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const resolvedRef = useRef(false);
   const mountedRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const uploadedFileIdsRef = useRef<WeakMap<File, Map<string, Promise<string>>>>(new WeakMap());
   const customInputRef = useRef<HTMLTextAreaElement>(null);
   const editRevisionRef = useRef<Record<string, number>>({});
   const caretRef = useRef<Record<string, { start: number; end: number }>>({});
@@ -514,6 +515,8 @@ function QuestionForm({
   }, [useRichEditor, currentQuestionKey]);
 
   useEffect(() => {
+    const files: Record<string, File[]> = {};
+    const comments: Record<string, StagedCommentBlock[]> = {};
     const answers = {
       selections: { ...selections },
       customSelected: { ...customSelected },
@@ -524,6 +527,8 @@ function QuestionForm({
     for (const q of draftQuestions) {
       const key = questionKey(q);
       if (!q.isSecret) {
+        if (images[key]?.length) files[key] = images[key];
+        if (stagedComments[key]?.length) comments[key] = stagedComments[key];
         // Only tags whose token still shows in their own answer are kept.
         const kept = presentTaggedMentions(
           { files: [], sessions: sessionMentionsByKey[key] ?? [] },
@@ -536,12 +541,16 @@ function QuestionForm({
       answers.customSelected[key] = initial.customSelected[key]!;
       answers.customInputs[key] = initial.customInputs[key]!;
     }
+    const attachments =
+      asyncSessionId && (Object.keys(files).length || Object.keys(comments).length)
+        ? { sessionId: asyncSessionId, files, comments }
+        : undefined;
     // Untouched cards keep no draft, so they cannot evict real ones.
-    if (currentIndex === 0 && JSON.stringify(answers) === JSON.stringify(initial)) {
+    if (!attachments && currentIndex === 0 && JSON.stringify(answers) === JSON.stringify(initial)) {
       clearAskUserQuestionDraft(elicitationId, signature);
       return;
     }
-    saveAskUserQuestionDraft(elicitationId, signature, { currentIndex, ...answers });
+    saveAskUserQuestionDraft(elicitationId, signature, { currentIndex, ...answers, attachments });
   }, [
     elicitationId,
     draftQuestions,
@@ -552,6 +561,9 @@ function QuestionForm({
     customSelected,
     customInputs,
     sessionMentionsByKey,
+    asyncSessionId,
+    images,
+    stagedComments,
   ]);
   if (!current) return null;
   const currentKey = questionKey(current);
@@ -677,10 +689,10 @@ function QuestionForm({
           if (files.length) {
             imageIds[key] = await Promise.all(
               files.map((file) => {
-                let bySession = uploadedFileIdsRef.current.get(file);
+                let bySession = uploadedFileIds.get(file);
                 if (bySession === undefined) {
                   bySession = new Map<string, Promise<string>>();
-                  uploadedFileIdsRef.current.set(file, bySession);
+                  uploadedFileIds.set(file, bySession);
                 }
                 let pending = bySession.get(asyncTarget.sessionId);
                 if (pending === undefined) {
@@ -752,8 +764,30 @@ function QuestionForm({
           : deliveredText;
       }
       const accepted = await onSubmit(finalAnswers, Object.keys(meta).length ? meta : undefined);
-      if (accepted === false) setAttachmentError("Could not submit the answer. Try again.");
-      else {
+      if (accepted === false) {
+        // A deleted upload can make resolve fail repeatedly. Keep other upload
+        // IDs after transient failures so retry does not make duplicate files.
+        await Promise.allSettled(
+          questions.flatMap((q) => {
+            const key = questionKey(q);
+            return (images[key] ?? []).map(async (file, index) => {
+              const fileId = imageIds[key]?.[index];
+              if (!fileId) return;
+              const cache = uploadedFileIds.get(file);
+              const cached = cache?.get(asyncTarget.sessionId);
+              if (
+                cached &&
+                (await cached) === fileId &&
+                !(await isSessionUploadAvailable(asyncTarget.sessionId, fileId)) &&
+                cache?.get(asyncTarget.sessionId) === cached
+              ) {
+                cache.delete(asyncTarget.sessionId);
+              }
+            });
+          }),
+        );
+        setAttachmentError("Could not submit the answer. Try again.");
+      } else {
         resolvedRef.current = true;
         clearQuestionCardInputTarget(asyncTarget.sessionId, asyncTarget.cardId);
       }

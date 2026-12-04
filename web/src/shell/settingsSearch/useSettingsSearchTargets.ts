@@ -6,7 +6,6 @@ import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutH
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { effectiveShortcutPageGroups, mergedChordMatcher } from "@/pages/settings/mergedShortcuts";
 import { SETTINGS_ENTRIES } from "@/pages/settings/search/catalog";
-import { harnessOfSettingsEntry } from "@/pages/settings/search/catalog/harnesses";
 import {
   type SettingsSearchMatcher,
   type SettingsSearchTarget,
@@ -61,7 +60,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
         .map((item) => [item.id, item] as const),
     );
     const entries = SETTINGS_ENTRIES.filter((entry) => {
-      const harness = harnessOfSettingsEntry(entry);
+      const harness = entry.harness;
       return harness === undefined || !curatedOut.has(harness);
     });
     const resolvedEnvironment = { mac, native, desktopMenu, goMenu, submitWithModEnter };

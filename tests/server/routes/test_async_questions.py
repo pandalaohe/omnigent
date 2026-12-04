@@ -365,23 +365,31 @@ async def test_async_question_image_only_answer_keeps_references_and_rejects_for
         await collector.stop()
 
 
-async def test_async_question_mixed_files_deliver_across_all_native_harnesses(
+@pytest.mark.parametrize(
+    ("missing_upload", "retry_warning"),
+    [(False, False), (True, False), (True, True)],
+    ids=["all-files", "missing-image", "warning-store-retry"],
+)
+async def test_async_question_mixed_files_deliver_across_harnesses(
     client: httpx.AsyncClient,
     db_uri: str,
     conv_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
+    missing_upload: bool,
+    retry_warning: bool,
 ) -> None:
     """Video (by-path), PDF (inline file), and PNG (image) all reach Claude, Codex, Pi, and AG."""
+    from omnigent.entities import ErrorData
     from omnigent.inner import (
         antigravity_native_executor,
         claude_native_executor,
+        claude_sdk_executor,
         codex_native_executor,
         native_attachments,
         pi_native_executor,
     )
     from omnigent.runner.app_support import _resolve_forwarded_message_content
-    from omnigent.runtime.content_resolver import _resolve_message_content
     from omnigent.stores.artifact_store.local import LocalArtifactStore
 
     _, session_id = await _create_agent_session(client, "test-async-mixed-files-delivery")
@@ -404,14 +412,46 @@ async def test_async_question_mixed_files_deliver_across_all_native_harnesses(
     artifact_store.put(image.id, png_bytes)
     artifact_store.put(video.id, mp4_bytes)
     artifact_store.put(pdf.id, pdf_bytes)
+    unavailable = (
+        file_store.create("missing.png", len(png_bytes), "image/png", session_id=session_id)
+        if missing_upload
+        else None
+    )
+    if unavailable is not None:
+        # A stale existence result must not hide failure of the actual read.
+        monkeypatch.setattr(artifact_store, "exists", lambda _key: True)
 
     dispatched: list[list[dict[str, Any]]] = []
+    dispatched_wire: list[list[dict[str, Any]]] = []
+    warning_attempts = 0
+    if retry_warning:
+        append = SqlAlchemyConversationStore.append
+
+        def fail_first_warning(store: SqlAlchemyConversationStore, target: str, items: Any) -> Any:
+            nonlocal warning_attempts
+            if any(
+                isinstance(item.data, ErrorData)
+                and item.data.code == "answer_attachment_unavailable"
+                for item in items
+            ):
+                assert not dispatched
+                warning_attempts += 1
+                if warning_attempts == 1:
+                    raise RuntimeError("warning store temporarily unavailable")
+            return append(store, target, items)
+
+        async def skip_retry_delay(_delay: float) -> None:
+            assert not dispatched
+
+        monkeypatch.setattr(SqlAlchemyConversationStore, "append", fail_first_warning)
+        monkeypatch.setattr(orchestration, "_delivery_retry_sleep", skip_retry_delay)
 
     async def bound_runner(*_args: object) -> object:
         return object()
 
-    async def dispatch(*args: Any, **_kwargs: Any) -> Any:
+    async def dispatch(*args: Any, **kwargs: Any) -> Any:
         dispatched.append(list(args[2].data["content"]))
+        dispatched_wire.append(kwargs["resolved_question_content"])
         return orchestration._SessionEventDispatchResult(item_id=None, pending_id=None)
 
     import omnigent.runtime as runtime
@@ -422,31 +462,55 @@ async def test_async_question_mixed_files_deliver_across_all_native_harnesses(
     monkeypatch.setattr(runtime, "get_file_store", lambda: file_store)
     monkeypatch.setattr(runtime, "get_artifact_store", lambda: artifact_store)
 
-    delivered = await orchestration._post_system_message(
-        session_id,
-        "[System: answers to your question card]",
-        conversation_store=conv_store,
-        runner_router=None,
-        image_ids=[image.id, video.id, pdf.id],
-    )
-    assert delivered
+    collector = await start_session_stream_collector(session_id)
+    try:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/async-questions",
+            json={"questions": [{"question": "Show the problem"}]},
+        )
+        assert response.status_code == 200, response.text
+        elicitation_id = (await _next_elicitation(collector))["elicitation_id"]
+        image_ids = [image.id, video.id, pdf.id]
+        if unavailable is not None:
+            image_ids.append(unavailable.id)
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={
+                "action": "accept",
+                "content": {"Show the problem": "[image 1]"},
+                "_meta": {"omnigent_question_images": {"Show the problem": image_ids}},
+            },
+        )
+        assert response.status_code == 202, response.text
+        await _wait_until(lambda: bool(dispatched) and not conv_store.list_detached_cards())
+    finally:
+        await collector.stop()
+
+    marker = "[Attachment missing.png could not be loaded]"
+    if retry_warning:
+        assert warning_attempts == 2
+    if missing_upload:
+        history = await client.get(f"/v1/sessions/{session_id}/items")
+        assert history.status_code == 200
+        assert any(
+            item.get("code") == "answer_attachment_unavailable" for item in history.json()["data"]
+        )
+    assert len(dispatched) == 1
+    answer = dispatched[0][0]
+    assert answer["text"].startswith("[System: answers to your question card #q")
+    assert answer["text"].endswith("Show the problem → [image 1]")
     assert dispatched == [
         [
-            {"type": "input_text", "text": "[System: answers to your question card]"},
+            answer,
             {"type": "input_image", "file_id": image.id},
             {"type": "input_file", "file_id": video.id, "filename": "demo.mp4"},
             {"type": "input_file", "file_id": pdf.id, "filename": "spec.pdf"},
+            *([{"type": "input_text", "text": marker}] if missing_upload else []),
         ]
     ]
 
     # Server resolves inline image + PDF to data URIs and defers by-path video for runner fetch.
-    server_resolved = _resolve_message_content(
-        dispatched[0],
-        file_store,
-        artifact_store,
-        session_id=session_id,
-        defer_filesystem_files=True,
-    )
+    [server_resolved] = dispatched_wire
     assert server_resolved[1]["type"] == "input_image"
     assert server_resolved[1]["image_url"].startswith("data:image/png;base64,")
     assert server_resolved[2] == {
@@ -502,7 +566,7 @@ async def test_async_question_mixed_files_deliver_across_all_native_harnesses(
     import re
 
     def _attached_paths(text: str) -> dict[str, Path]:
-        assert "could not be loaded" not in text
+        assert (marker in text) is missing_upload
         return {
             Path(match).name: Path(match)
             for match in re.findall(r"\[Attached(?: file)?: ([^\]]+)\]", text)
@@ -514,6 +578,13 @@ async def test_async_question_mixed_files_deliver_across_all_native_harnesses(
     assert claude_files["shot.png"].read_bytes() == png_bytes
     assert claude_files["demo.mp4"].read_bytes() == mp4_bytes
     assert claude_files["spec.pdf"].read_bytes() == pdf_bytes
+
+    # The SDK receives the same image as a structured Anthropic content block.
+    sdk_content = claude_sdk_executor._to_anthropic_content_blocks(runner_content)
+    from base64 import b64encode
+
+    assert sdk_content[1]["source"]["data"] == b64encode(png_bytes).decode("ascii")
+    assert any(block.get("text") == marker for block in sdk_content) is missing_upload
 
     # Codex native: image arrives as localImage; video and PDF arrive as readable path references.
     codex_items = codex_native_executor._content_to_input_items(
@@ -681,13 +752,19 @@ async def test_codex_async_question_hook_enriches_mixed_attachment_blocks(
 
 async def test_async_question_image_delivery_dispatches_image_with_file_store(
     client: httpx.AsyncClient,
+    db_uri: str,
     conv_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
 ) -> None:
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+
     _, session_id = await _create_agent_session(client, "test-async-image-dispatch")
     runner_client = object()
-    file_store = object()
-    artifact_store = object()
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    image = file_store.create("shot.png", 3, "image/png", session_id=session_id)
+    artifact_store.put(image.id, b"png")
     dispatched: list[tuple[list[dict[str, Any]], object, object]] = []
     notice_marks: list[object] = []
 
@@ -714,7 +791,7 @@ async def test_async_question_image_delivery_dispatches_image_with_file_store(
         "[System: answers to your question card]",
         conversation_store=conv_store,
         runner_router=None,
-        image_ids=["image-a"],
+        image_ids=[image.id],
     )
 
     assert delivered
@@ -722,7 +799,7 @@ async def test_async_question_image_delivery_dispatches_image_with_file_store(
         (
             [
                 {"type": "input_text", "text": "[System: answers to your question card]"},
-                {"type": "input_image", "file_id": "image-a"},
+                {"type": "input_image", "file_id": image.id},
             ],
             file_store,
             artifact_store,
@@ -742,7 +819,7 @@ async def test_async_question_image_delivery_dispatches_image_with_file_store(
         "[System: answers to your question card]",
         conversation_store=conv_store,
         runner_router=None,
-        image_ids=["image-a"],
+        image_ids=[image.id],
     )
 
 
@@ -782,6 +859,65 @@ async def test_restored_answered_card_redelivers_its_image_metadata(
 
     assert delivered.calls == [(session_id, "[System: answers to your question card #q1]")]
     assert delivered.image_calls == [["image-restored"]]
+
+
+async def test_claude_card_reports_attachment_failure_from_native_echo(
+    conv_store: SqlAlchemyConversationStore, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities import ErrorData
+    from omnigent.inner.claude_native_executor import _content_to_text
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.schemas import SessionEventInput
+
+    conv = conv_store.create_conversation(title="Native", harness_override="claude-native")
+    answer = "[System: answers to your question card #q123456]\nDescribe it → [image 1]"
+    content = [
+        {"type": "input_text", "text": answer},
+        {"type": "input_image", "file_id": "file_unavailable", "filename": "missing.png"},
+    ]
+    pending_id = pending_inputs.record(conv.id, content, notice_item=True, runner_managed=True)
+    assert pending_inputs.claim_runner_input(conv.id, pending_id, "claim")
+    attempt = pending_inputs.delivery_attributes_for(conv.id, pending_id)["delivery_attempt_id"]
+    assert isinstance(attempt, str)
+    prompt = _content_to_text(content, tmp_path, attempt_id=attempt)
+    assert "[Attachment missing.png could not be loaded]" in prompt
+    mirror = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "source_id": "claude-record-1",
+            "item_type": "message",
+            "item_data": {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
+            "response_id": "resp_mirror",
+        },
+    )
+    append = conv_store.append
+    attempts = 0
+
+    def fail_with_warning_once(session_id: str, items: Any) -> Any:
+        nonlocal attempts
+        if any(
+            isinstance(item.data, ErrorData) and item.data.code == "answer_attachment_unavailable"
+            for item in items
+        ):
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("append failed")
+        return append(session_id, items)
+
+    monkeypatch.setattr(conv_store, "append", fail_with_warning_once)
+    with pytest.raises(RuntimeError, match="append failed"):
+        await orchestration._persist_external_conversation_item(conv.id, conv, mirror, conv_store)
+    assert pending_inputs.pending_ids(conv.id) == [pending_id]
+    assert conv_store.list_items(conv.id).data == []
+    await orchestration._persist_external_conversation_item(conv.id, conv, mirror, conv_store)
+    assert not pending_inputs.pending_ids(conv.id)
+    await orchestration._persist_external_conversation_item(conv.id, conv, mirror, conv_store)
+    warnings = [
+        item.data.message
+        for item in conv_store.list_items(conv.id, type="error").data
+        if isinstance(item.data, ErrorData) and item.data.code == "answer_attachment_unavailable"
+    ]
+    assert len(warnings) == 1 and "#q123456" in warnings[0]
 
 
 async def test_failed_dispatch_does_not_mark_question_comments_addressed(

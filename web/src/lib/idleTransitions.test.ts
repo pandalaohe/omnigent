@@ -161,13 +161,13 @@ describe("detectNewElicitations", () => {
   }
 
   it("detects a 0 -> 1 increase (agent newly asks for input)", () => {
-    const prev = new Map([["a", 0]]);
+    const prev = buildElicitationMap([convE("a", 0)]);
     // Previous count 0, now 1 -> a genuine new prompt, must fire.
     expect(detectNewElicitations(prev, [convE("a", 1)]).map((c) => c.id)).toEqual(["a"]);
   });
 
   it("detects an increase across more than one (1 -> 3)", () => {
-    const prev = new Map([["a", 1]]);
+    const prev = buildElicitationMap([convE("a", 1)]);
     // A second and third prompt arrived between polls; still a single fire
     // for the session (the hook de-dupes per id, not per count).
     expect(detectNewElicitations(prev, [convE("a", 3)]).map((c) => c.id)).toEqual(["a"]);
@@ -181,22 +181,22 @@ describe("detectNewElicitations", () => {
 
   it("ignores a new prompt on a muted conversation", () => {
     const muted = { ...convE("a", 1), labels: { [MUTED_LABEL_KEY]: "1" } };
-    expect(detectNewElicitations(new Map([["a", 0]]), [muted])).toEqual([]);
+    expect(detectNewElicitations(buildElicitationMap([convE("a", 0)]), [muted])).toEqual([]);
   });
 
   it("ignores a steady elicitation count", () => {
-    const prev = new Map([["a", 2]]);
+    const prev = buildElicitationMap([convE("a", 2)]);
     expect(detectNewElicitations(prev, [convE("a", 2)])).toEqual([]);
   });
 
   it("ignores a decrease (the user answered a prompt)", () => {
-    const prev = new Map([["a", 2]]);
+    const prev = buildElicitationMap([convE("a", 2)]);
     // Count dropped 2 -> 1: the user resolved one; not a new ask, must not fire.
     expect(detectNewElicitations(prev, [convE("a", 1)])).toEqual([]);
   });
 
   it("treats missing count as 0", () => {
-    const prev = new Map([["a", 0]]);
+    const prev = buildElicitationMap([convE("a", 0)]);
     const conversation = { ...convE("a", 0), pending_elicitations_count: undefined };
     expect(detectNewElicitations(prev, [conversation])).toEqual([]);
   });
@@ -218,8 +218,8 @@ describe("buildElicitationMap", () => {
 
   it("keys each conversation's elicitation count by id", () => {
     const map = buildElicitationMap([convE("a", 2), convE("b", 0)]);
-    expect(map.get("a")).toBe(2);
-    expect(map.get("b")).toBe(0);
+    expect(map.get("a")).toEqual({ count: 2 });
+    expect(map.get("b")).toEqual({ count: 0 });
   });
 
   it("defaults a missing count to 0 (so a later 0 -> n increase can fire)", () => {
@@ -227,7 +227,7 @@ describe("buildElicitationMap", () => {
     // otherwise detectNewElicitations would treat its first real count as a
     // fresh load and never fire.
     const map = buildElicitationMap([convE("a")]);
-    expect(map.get("a")).toBe(0);
+    expect(map.get("a")).toEqual({ count: 0 });
   });
 });
 

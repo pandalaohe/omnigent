@@ -52,6 +52,7 @@ const AUDITED = `${INTERACTIVE}, ${TAB_LIST}, ${TAB_PANEL}`;
 const FOCUS_GUARD = "span[data-radix-focus-guard][aria-hidden='true']";
 /** The select primitive's hidden native select, which carries its value in a form. */
 const FORM_VALUE_SELECT = "select[aria-hidden='true'][tabindex='-1']";
+const FORM_VALUE_SWITCH = "input[type='checkbox'][aria-hidden='true'][tabindex='-1']";
 
 export interface SettingsDomAuditInput {
   /** The page, plus any open portals. */
@@ -330,8 +331,10 @@ export function auditSettingsDomFindings({
       if (control.matches(FOCUS_GUARD)) continue;
       // Beside its own trigger, it only holds the trigger's value for the form; no one uses it.
       if (
-        control.matches(FORM_VALUE_SELECT) &&
-        control.previousElementSibling?.matches("[role=combobox]")
+        (control.matches(FORM_VALUE_SELECT) &&
+          control.previousElementSibling?.matches("[role=combobox]")) ||
+        (control.matches(FORM_VALUE_SWITCH) &&
+          control.previousElementSibling?.matches("[role=switch]"))
       ) {
         continue;
       }

@@ -77,8 +77,9 @@ describe("ApprovalCard — binary approve/reject", () => {
     );
     const view = render(wrap(<ApprovalCard {...props} />));
     expect(screen.getByText("Parent review")).toBeVisible();
+    expect(screen.getByText("No action needed from you")).toBeVisible();
     expect(screen.getByTestId("approval-offer")).not.toHaveAttribute("open");
-    fireEvent.click(screen.getByText("Review and answer"));
+    fireEvent.click(screen.getByText("No action needed from you"));
     fireEvent.click(screen.getByRole("button", { name: "Approve", hidden: true }));
     expect(submit).toHaveBeenCalledWith("child-offer", "accept");
     view.rerender(
@@ -95,6 +96,7 @@ describe("ApprovalCard — binary approve/reject", () => {
       ),
     );
     expect(screen.queryByTestId("approval-offer")).toBeNull();
+    expect(screen.getByText("Parent session passed this to you")).toBeVisible();
     expect(screen.getByText("请确认是否允许这次操作。")).toBeVisible();
     expect(screen.getByText("Parent recommends: reject")).toBeVisible();
     view.rerender(
@@ -117,6 +119,65 @@ describe("ApprovalCard — binary approve/reject", () => {
     expect(screen.getByText("Outside the assigned workspace")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     client.clear();
+  });
+
+  it.each([
+    [{ approval_owner_reason: "user_only" }, "This action requires your approval."],
+    [
+      {
+        triage: {
+          state: "unanswered",
+          mode: "note_only",
+          offer_id: "offer",
+          root_session_id: "parent",
+        },
+      },
+      "The parent session can recommend a decision.",
+    ],
+    [
+      {
+        triage: {
+          state: "unanswered",
+          mode: "answer",
+          offer_id: "offer",
+          root_session_id: "parent",
+        },
+      },
+      "The parent session did not complete this approval.",
+    ],
+  ])("shows the user's ownership and reason from the request %j", (ownership, reason) => {
+    const [event] = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          elicitation_id: "child-user-approval",
+          params: {
+            message: "Run the check?",
+            phase: "pre_tool_use",
+            policy_name: "claude_native_permission",
+            content_preview: "echo ready",
+            requestedSchema: {},
+            ...ownership,
+          },
+        },
+      }),
+    ]);
+    if (event?.type !== "elicitation_request") throw new Error("Expected approval request");
+    render(
+      <ApprovalCard
+        elicitationId={event.elicitationId}
+        message={event.message}
+        phase={event.phase}
+        policyName={event.policyName}
+        contentPreview={event.contentPreview}
+        requestedSchema={event.requestedSchema}
+        triage={event.triage}
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByText("Only you can answer this")).toBeVisible();
+    expect(screen.getByText(reason)).toBeVisible();
   });
 
   it("transports the frozen terminal-access fields through SSE, block stream and renderer", () => {

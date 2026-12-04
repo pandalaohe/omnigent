@@ -1,3 +1,4 @@
+import { interfaceText } from "@/lib/interfaceText";
 import { ChevronRightIcon, PlusIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import {
   useEffect,
@@ -45,7 +46,11 @@ import { useStableProviderUsageLimits } from "@/hooks/useStableProviderUsageLimi
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { agentBadgeFor } from "@/lib/agentBadgePreferences";
 import { BRAIN_HARNESS_LABELS } from "@/lib/agentLabels";
-import { agentConfiguredOnHost } from "@/lib/agentSettings";
+import {
+  agentConfiguredOnHost,
+  agentSettingsPath,
+  customAgentSettingsPath,
+} from "@/lib/agentSettings";
 import { formatTokenCountShort } from "@/lib/formatCost";
 import { missingCellText } from "@/lib/layeredValues";
 import type { HarnessCapabilityMap } from "@/lib/sessionDefaultModes";
@@ -58,7 +63,7 @@ import {
   providerUsageLimitsFromCodex,
   type ProviderUsageLimitsSnapshot,
 } from "@/lib/providerUsageLimits";
-import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
+import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
   addUsageContextEntry,
@@ -66,8 +71,10 @@ import {
   inheritedUsageContext,
   reportedUsageContext,
   resolveUsageContextLevel,
+  resolveUsageContextOverrideAtLevel,
   seedUsageContextList,
   setUsageContextLevel,
+  usageContextAgentNameCandidates,
   usageContextEntryKey,
   usageContextHasValue,
   usageContextKeysOfEntry,
@@ -233,7 +240,9 @@ function registryItemFor(
     (item.name?.toLowerCase() === entry.agentName.toLowerCase() ||
       item.label.toLowerCase() === entry.agentName.toLowerCase() ||
       (item.key === `harness:${entry.harness}` &&
-        nativeCodingAgentForAgentName(entry.agentName)?.harness === entry.harness));
+        (nativeCodingAgentForAgentName(entry.agentName)?.harness === entry.harness ||
+          (item.name &&
+            usageContextAgentNameCandidates(item.name, entry.harness).includes(entry.agentName)))));
   return (
     items.find((item) => exact(item) && item.source === "builtin") ??
     items.find(exact) ??
@@ -874,6 +883,163 @@ function ValueEditor({
         error={error}
       />
     </LayeredEditor>
+  );
+}
+
+/** The exact agent/model levels used by the overview, without its saved-list maintenance. */
+export function AgentContextLimits({
+  agentName,
+  harness,
+  readOnly,
+}: {
+  agentName: string;
+  harness: string;
+  readOnly?: boolean;
+}) {
+  const preferences = useUsageContextPreferences();
+  const { data: hosts = [] } = useHosts();
+  const { capabilities, items } = useAgentRegistry();
+  const [open, setOpen] = useState<string | null>(null);
+  const groupId = groupIdOf({ agentName, harness }, items);
+  const runtimeNames = usageContextAgentNameCandidates(agentName, harness);
+  const storageName = runtimeNames[0] ?? agentName;
+  const belongsToAgent = (entry: UsageContextListEntry) =>
+    entry.harness === harness &&
+    (runtimeNames.includes(entry.agentName) || groupIdOf(entry, items) === groupId);
+  const sources = [
+    ...usageContextRows(preferences),
+    ...usageContextRecordedEntries(preferences),
+  ].filter(belongsToAgent);
+  const [group] = contextGroups(
+    sources.map((entry) => ({ ...entry, agentName })),
+    items,
+  );
+  const models = group?.models.map((row) => row.entry.model) ?? [];
+  const aliases = new Set([...runtimeNames, ...sources.map((entry) => entry.agentName)]);
+  const saved = Object.entries(preferences.overrides).flatMap(([key, value]) => {
+    const record = usageContextRecordFromKey(key);
+    if (
+      !record ||
+      record.level === "all" ||
+      record.level === "host" ||
+      !belongsToAgent(record.source)
+    ) {
+      return [];
+    }
+    return [{ key, value, ...record }];
+  });
+  const overrides = { ...preferences.overrides };
+  for (const { source, level, value } of saved) {
+    const model =
+      models.find((entry) => entry.toLowerCase() === source.model.toLowerCase()) ?? source.model;
+    const key = usageContextLevelKey({ ...source, agentName: storageName, harness, model }, level);
+    overrides[key] ??= value;
+  }
+  const effective = { ...preferences, overrides };
+  const columns = hostColumns(hosts, preferences, null).filter(
+    (column) =>
+      column.all ||
+      (column.host !== null && agentConfiguredOnHost(harness, column.host, capabilities)) ||
+      sources.some((entry) =>
+        usageContextHasValue(
+          preferences.overrides[
+            usageContextLevelKey(
+              { ...entry, hostId: column.hostId },
+              entry.model ? "model" : "cell",
+            )
+          ],
+        ),
+      ),
+  );
+  return (
+    <section className="space-y-3" aria-label="Context limits">
+      <h3 className="text-ui font-medium">Context limits</h3>
+      {["", ...models].map((model) => (
+        <div key={model} className="space-y-2">
+          <h4 className="text-sm font-medium wrap-anywhere">{model || "All models"}</h4>
+          {columns.map((column) => {
+            const source = { agentName: storageName, harness, model, hostId: column.hostId };
+            const level = model
+              ? column.all
+                ? "agent-model"
+                : "model"
+              : column.all
+                ? "column"
+                : "cell";
+            const key = usageContextLevelKey(source, level);
+            const own = resolveUsageContextOverrideAtLevel(effective, source, level);
+            const editorPreferences =
+              own && own !== overrides[key]
+                ? { ...effective, overrides: { ...overrides, [key]: own } }
+                : effective;
+            const reported =
+              [...aliases]
+                .map((alias) => reportedUsageContext(preferences, { ...source, agentName: alias }))
+                .find(
+                  (value) => value.contextWindow !== null || value.autoCompactTokenLimit !== null,
+                ) ?? NOTHING_REPORTED;
+            const resolved = resolveUsageContextLevel(effective, source, level, reported);
+            const title = `${model || "All models"} on ${column.label}`;
+            const values = <ValueSlots resolved={resolved} level={level} />;
+            return (
+              <div
+                key={key}
+                className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm"
+              >
+                <span className="min-w-24">{column.label}</span>
+                {readOnly ? (
+                  values
+                ) : (
+                  <ValueEditor
+                    trigger={
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-label={interfaceText("agentDetailEditContext", { target: title })}
+                      >
+                        {values}
+                      </Button>
+                    }
+                    title={title}
+                    label={title}
+                    open={open === key}
+                    onOpenChange={(next) => setOpen(next ? key : null)}
+                    preferences={editorPreferences}
+                    source={source}
+                    level={level}
+                    levelText={(value) =>
+                      usageContextLevelLabel(value, {
+                        hostLabel: column.label,
+                        agentLabel: agentName,
+                      })
+                    }
+                    reported={reported}
+                    clearBelowCount={0}
+                    onClearBelow={() => {}}
+                    onCommitLevel={(value) => {
+                      const next = { ...preferences.overrides };
+                      const keys = saved
+                        .filter(
+                          (entry) =>
+                            entry.level === level &&
+                            entry.source.hostId === source.hostId &&
+                            entry.source.model.toLowerCase() === model.toLowerCase(),
+                        )
+                        .map((entry) => entry.key);
+                      for (const storedKey of keys.length ? keys : [key]) {
+                        if (value) next[storedKey] = value;
+                        else Reflect.deleteProperty(next, storedKey);
+                      }
+                      writeUsageContextPreferences({ ...preferences, overrides: next });
+                    }}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </section>
   );
 }
 
@@ -1851,6 +2017,11 @@ export function ContextUsageSettings() {
 
   const agentHeader = (group: ContextGroup, open: boolean) => {
     const label = group.agent.label;
+    const item = registryItemFor(registry.items, group.agent.entry);
+    const settingsPath =
+      item && !item.key.startsWith("harness:")
+        ? customAgentSettingsPath(item.key)
+        : agentSettingsPath(group.agent.entry.harness);
     const models = group.models.length;
     const options = modelOptions(group);
     const badge = agentBadgeFor(badges, badgeIdOfEntry(group.agent.entry));
@@ -1873,39 +2044,44 @@ export function ContextUsageSettings() {
           <span aria-hidden className="w-7 shrink-0 md:w-6" />
         )}
         <span className="flex min-w-0 flex-1 flex-col items-start gap-0.5 py-1">
-          <EntryPicker
-            trigger={
-              <button
-                type="button"
-                aria-label={`Add a model to ${label}`}
-                title={`Add a model to ${label}`}
-                data-testid={`context-add-model-${group.agent.testId}`}
-                className="group/name flex max-w-full min-w-0 items-center gap-1.5 rounded-sm text-left text-ui font-medium text-foreground underline-offset-2 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring aria-expanded:underline"
-              >
-                {badge ? <AgentBadgeMark badge={badge} data-testid="agent-name-badge" /> : null}
-                <span className="min-w-0 truncate" title={label}>
-                  {label}
-                </span>
-                <PlusIcon
-                  aria-hidden
-                  className="hidden size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/name:opacity-100 group-focus-visible/name:opacity-100 group-aria-expanded/name:opacity-100 md:block"
-                />
-              </button>
-            }
-            label={`Add a model to ${label}`}
-            placeholder="Type a model"
-            heading="Used before"
-            options={options}
-            typedEntry={(typed) => {
-              const entry = { ...group.agent.entry, model: typed };
-              if (listedKeys.has(usageContextEntryKey(entry))) return null;
-              return options.some((option) => option.entry.model === typed) ? null : entry;
-            }}
-            emptyText={(typed) => (typed ? `${typed} is already listed.` : "Type a model name.")}
-            testId="context-model-picker"
-            opensEditor
-            onAdd={addModel}
-          />
+          <span className="flex max-w-full min-w-0 items-center gap-1">
+            <Link
+              to={settingsPath}
+              className="flex min-w-0 items-center gap-1.5 rounded-sm text-ui font-medium hover:underline"
+              componentId="settings.context_limits.agent"
+            >
+              {badge ? <AgentBadgeMark badge={badge} data-testid="agent-name-badge" /> : null}
+              <span className="min-w-0 truncate" title={label}>
+                {label}
+              </span>
+            </Link>
+            <EntryPicker
+              trigger={
+                <button
+                  type="button"
+                  aria-label={`Add a model to ${label}`}
+                  title={`Add a model to ${label}`}
+                  data-testid={`context-add-model-${group.agent.testId}`}
+                  className="flex size-8 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <PlusIcon aria-hidden className="size-3.5" />
+                </button>
+              }
+              label={`Add a model to ${label}`}
+              placeholder="Type a model"
+              heading="Used before"
+              options={options}
+              typedEntry={(typed) => {
+                const entry = { ...group.agent.entry, model: typed };
+                if (listedKeys.has(usageContextEntryKey(entry))) return null;
+                return options.some((option) => option.entry.model === typed) ? null : entry;
+              }}
+              emptyText={(typed) => (typed ? `${typed} is already listed.` : "Type a model name.")}
+              testId="context-model-picker"
+              opensEditor
+              onAdd={addModel}
+            />
+          </span>
           <span className="flex flex-wrap items-center gap-1">
             <AgentIntegrationMark harness={group.agent.entry.harness} />
             {models > 0 ? (

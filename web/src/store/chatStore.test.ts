@@ -1637,7 +1637,7 @@ describe("chatStore — switchTo", () => {
     await useChatStore.getState().switchTo(id);
     const entry = conversationRegistry.peek(id)!;
     const original = entry.getState().blocks[0] as ElicitationBlock;
-    expect(original.triage?.state).toBe("offered");
+    if (original.triage?.state !== "offered") throw new Error("Expected an offered approval");
     const stale = await defaultFetchHandler(`/v1/sessions/${id}`, {});
     let finish!: (response: Response) => void;
     const held = new Promise<Response>((resolve) => {
@@ -1661,7 +1661,7 @@ describe("chatStore — switchTo", () => {
       blocks: [
         {
           ...original,
-          triage: { ...original.triage!, state: "passed", note: "请确认", recommend: "approve" },
+          triage: { ...original.triage, state: "passed", note: "请确认", recommend: "approve" },
         },
       ],
     });

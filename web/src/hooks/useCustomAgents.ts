@@ -1,11 +1,8 @@
-import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "./useAgents";
-import { useSettingsPageCursor } from "./useSettingsPageCursor";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { SETTINGS_PAGE_SIZE } from "@/lib/settingsPagination";
-import { isStaleCursorError } from "@/lib/staleCursor";
 import { buildAgentBundle, type AgentBundleInput } from "@/lib/agentBundle";
 import {
   getAgentConfig,
@@ -35,49 +32,30 @@ interface AgentPage {
 }
 
 /** Management keeps every ID, including same-name agents omitted by the picker. */
-export function useCustomAgents(scope: "server" | "user", enabled: boolean) {
-  const client = useQueryClient();
-  const { cursor, page, previous, next, restart } = useSettingsPageCursor();
-  const query = useQuery({
-    queryKey: ["settings-agents", scope, cursor],
-    queryFn: async ({ signal }): Promise<AgentPage> => {
-      const params = new URLSearchParams({ limit: String(SETTINGS_PAGE_SIZE) });
-      if (scope === "user") params.set("scope", scope);
-      if (cursor) params.set("after", cursor);
-      const res = await authenticatedFetch(`/v1/agents?${params}`, { signal });
-      if (!res.ok) throw await apiErrorFromResponse(res);
-      return res.json();
+export function useSettingsOwnedAgents(enabled: boolean) {
+  return useQuery({
+    queryKey: ["settings-agents", "owned"],
+    queryFn: async ({ signal }): Promise<ManagedAgent[]> => {
+      const agents: ManagedAgent[] = [];
+      const cursors = new Set<string>();
+      const params = new URLSearchParams({ limit: String(SETTINGS_PAGE_SIZE), scope: "user" });
+      /* oxlint-disable no-await-in-loop -- The next request depends on the current cursor. */
+      for (;;) {
+        const res = await authenticatedFetch(`/v1/agents?${params}`, { signal });
+        if (!res.ok) throw await apiErrorFromResponse(res);
+        const page: AgentPage = await res.json();
+        agents.push(...page.data);
+        if (!page.has_more) return agents;
+        if (!page.last_id || cursors.has(page.last_id)) {
+          throw new Error("Could not load all agents.");
+        }
+        cursors.add(page.last_id);
+        params.set("after", page.last_id);
+      }
+      /* oxlint-enable no-await-in-loop */
     },
     enabled,
   });
-  // A deleted server cursor returns a successful empty window with no bounds.
-  const emptyServerWindow =
-    scope === "server" &&
-    query.isSuccess &&
-    !query.isFetching &&
-    query.data.data.length === 0 &&
-    query.data.last_id === null &&
-    !query.data.has_more;
-  const lostCursor =
-    !!cursor && (isStaleCursorError(query.error ?? query.failureReason) || emptyServerWindow);
-  useEffect(() => {
-    if (!lostCursor || !enabled) return;
-    void client.invalidateQueries({ queryKey: ["settings-agents", scope], refetchType: "none" });
-    restart();
-  }, [client, enabled, lostCursor, restart, scope]);
-  const hasNext = query.data?.has_more === true;
-  return {
-    query,
-    pager: {
-      page,
-      hasNext,
-      busy: query.isFetching,
-      onPrevious: previous,
-      onNext: () => {
-        if (hasNext) next(query.data?.last_id);
-      },
-    },
-  };
 }
 
 export function useCustomAgent(id: string | undefined, enabled: boolean) {

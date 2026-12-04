@@ -610,7 +610,7 @@ export function inheritedUsageContext(
   return resolveUsageContextAt(preferences, source, usageContextLevelsAt(level).slice(1), reported);
 }
 
-function agentNameCandidates(agentName: string, harness: string): string[] {
+export function usageContextAgentNameCandidates(agentName: string, harness: string): string[] {
   const candidates: string[] = [];
   const push = (value: string) => {
     if (value && !candidates.includes(value)) candidates.push(value);
@@ -629,7 +629,7 @@ function agentNameCandidates(agentName: string, harness: string): string[] {
   return candidates;
 }
 
-function resolveOverrideAtLevel(
+export function resolveUsageContextOverrideAtLevel(
   preferences: UsageContextPreferences,
   source: UsageContextSource,
   level: UsageContextLevel,
@@ -637,7 +637,7 @@ function resolveOverrideAtLevel(
   if (level === "all" || level === "host") {
     return preferences.overrides[usageContextLevelKey(source, level)];
   }
-  for (const agentName of agentNameCandidates(source.agentName, source.harness)) {
+  for (const agentName of usageContextAgentNameCandidates(source.agentName, source.harness)) {
     const candidate = preferences.overrides[usageContextLevelKey({ ...source, agentName }, level)];
     if (candidate) return candidate;
   }
@@ -670,7 +670,7 @@ function resolveUsageContextAt(
     ? []
     : levels.map((level) => ({
         level,
-        override: resolveOverrideAtLevel(preferences, source, level),
+        override: resolveUsageContextOverrideAtLevel(preferences, source, level),
       }));
   let contextWindow: ResolvedUsageContext["contextWindow"] = {
     value: reported.contextWindow,

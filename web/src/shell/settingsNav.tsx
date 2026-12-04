@@ -33,6 +33,7 @@ import { Button } from "@/components/ui/button";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   adminGeneralSettingsAvailable,
+  customAgentsSettingsEnabled,
   isFeatureEnabled,
   isSingleUserMode,
 } from "@/lib/capabilities";
@@ -378,7 +379,7 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
     info !== "loading" && info.api_keys_available === true,
     info !== "loading" && info.sibling_sessions === true,
     supportsBrowser(),
-    harnessesOffered,
+    harnessesOffered || customAgentsSettingsEnabled(info),
     adminGeneralSettingsAvailable(info),
   );
 }

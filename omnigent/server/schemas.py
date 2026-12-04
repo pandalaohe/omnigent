@@ -4575,9 +4575,9 @@ class SessionListItem(BaseModel):
         prompts on live direct child sessions. Lets the sidebar light a
         parent row's "needs attention" badge when only a sub-agent is
         blocked on the user.
-    :param pending_elicitation_key: Opaque key of the outstanding prompts
-        counted in this row's Needs response state (own and live direct
-        children); changes when a new prompt appears, stable otherwise.
+    :param pending_approval_ids: Unique ids of indexed prompts the user can
+        open from this row, including actionable child cards.
+    :param pending_elicitation_key: Opaque key of those actionable prompts.
         ``None`` when the in-memory index holds none.
     :param pending_elicitations_revision: Changes on every park and resolve
         of this session's prompts, so a client sees a re-asked prompt even when
@@ -4687,6 +4687,7 @@ class SessionListItem(BaseModel):
     shared_with_others: bool | None = None
     pending_elicitations_count: int = 0
     child_pending_elicitations_count: int = 0
+    pending_approval_ids: list[str] | None = None
     pending_elicitation_key: str | None = None
     # Changes on every park and resolve of this session's prompts, even when the
     # count reads the same (a re-ask within one stream tick). Clients key their

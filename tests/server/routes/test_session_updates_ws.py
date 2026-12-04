@@ -554,12 +554,21 @@ def test_child_pending_elicitations_drop_when_child_runner_offline(
     """
     parent_id = _seed_session(stores, owner=ALICE, title="parent")
     child_id = _seed_child_with_pending(stores, parent_id, pending=1)
+    pending_elicitations.record_publish(
+        parent_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": "mirror",
+            "params": {"target_session_id": child_id, "message": "Run the checks?"},
+        },
+    )
     liveness_state[child_id] = SessionLiveness(runner_online=False, host_online=None)
 
     resp = TestClient(app).get("/v1/sessions", headers={"X-Forwarded-Email": ALICE})
     assert resp.status_code == 200
     row = {item["id"]: item for item in resp.json()["data"]}[parent_id]
     assert row["child_pending_elicitations_count"] == 0
+    assert row["pending_approval_ids"] == []
 
     with TestClient(app).websocket_connect(
         "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
@@ -568,6 +577,7 @@ def test_child_pending_elicitations_drop_when_child_runner_offline(
         snapshot = _recv_until(ws, {"snapshot"})
         items = {item["id"]: item for item in snapshot["items"]}  # type: ignore[index]
         assert items[parent_id]["child_pending_elicitations_count"] == 0
+        assert items[parent_id]["pending_approval_ids"] == []
 
 
 def test_child_pending_elicitations_survive_parent_runner_offline(
@@ -730,6 +740,24 @@ def test_pending_elicitation_key_changes_across_prompt_cycles(app: FastAPI, stor
     assert second == "00d5a66639eb7857"
 
 
+def test_pending_approval_key_changes_when_a_request_reuses_an_id(app: FastAPI, stores):
+    session_id = _seed_session(stores, owner=ALICE, title="cycles")
+    keys = []
+    for message in ("Approve the check?", "Approve the second check?"):
+        pending_elicitations.record_publish(
+            session_id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": "same-id",
+                "params": {"message": message},
+            },
+        )
+        row = _list_row(app, session_id)
+        assert row["pending_approval_ids"] == ["same-id"]
+        keys.append(row["pending_elicitation_key"])
+    assert keys[0] != keys[1]
+
+
 def test_pending_elicitation_key_includes_live_child_prompt(app: FastAPI, stores) -> None:
     """A parked prompt on a live child sets the parent row's key."""
     parent_id = _seed_session(stores, owner=ALICE, title="parent")
@@ -739,7 +767,42 @@ def test_pending_elicitation_key_includes_live_child_prompt(app: FastAPI, stores
         {"type": "response.elicitation_request", "elicitation_id": "elic_child"},
     )
 
-    assert _list_row(app, parent_id)["pending_elicitation_key"] == "4f03a3a1b74e0f0d"
+    row = _list_row(app, parent_id)
+    assert row["pending_elicitation_key"] == "4f03a3a1b74e0f0d"
+    assert row["pending_approval_ids"] == ["elic_child"]
+
+
+def test_pending_attention_filters_private_and_parent_owned_child_cards(app: FastAPI, stores):
+    parent_id = _seed_session(stores, owner=ALICE, title="parent")
+    child_id = _seed_child_with_pending(stores, parent_id, pending=0)
+    store = stores[0]
+    store.set_pending_elicitation_count(parent_id, 1)
+    store.set_pending_elicitation_count(child_id, 1)
+    unknown = _list_row(app, parent_id)
+    assert not unknown.get("pending_elicitation_key")
+    assert unknown["pending_approval_ids"] == []
+
+    def publish(eid: str, **params):
+        pending_elicitations.record_publish(
+            child_id,
+            {"type": "response.elicitation_request", "elicitation_id": eid, "params": params},
+        )
+
+    publish("private", async_kind="question")
+    publish("offered", triage={"state": "offered"})
+    quiet = _list_row(app, parent_id)
+    assert not quiet.get("pending_elicitation_key")
+    assert quiet["pending_approval_ids"] == []
+
+    publish("first")
+    first = _list_row(app, parent_id)
+    assert first["pending_approval_ids"] == ["first"]
+    assert first["pending_elicitation_key"]
+    pending_elicitations.resolve(child_id, "first")
+    publish("offered", triage={"state": "passed"})
+    second = _list_row(app, parent_id)
+    assert second["pending_approval_ids"] == ["offered"]
+    assert second["pending_elicitation_key"] != first["pending_elicitation_key"]
 
 
 def test_background_shell_count_flows_through_updates_stream(

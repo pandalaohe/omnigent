@@ -6,8 +6,8 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
 // Notifications fire on "attention" TRANSITIONS, diffed against the
 // previous snapshot:
 //   * a turn finishing — status `running` -> `idle`/`failed`
-//   * a new elicitation — `pending_elicitations_count` increased (the agent
-//     is asking the user for input)
+//   * a new user-facing elicitation — the actionable count grew or its
+//     set of prompts changed at the same count
 //   * a new runner-log runaway report — the session's
 //     `omnigent.runner_log_runaway` label changed (the runner may be stuck
 //     in an error loop)
@@ -63,8 +63,10 @@ import {
   detectIdleTransitions,
   detectNewElicitations,
   detectNewRunnerLogRunaways,
+  type ElicitationAttention,
 } from "@/lib/idleTransitions";
 import { runnerLogRunawayNotice } from "@/lib/runnerLogRunaway";
+import { pendingApprovalCount } from "@/lib/inbox";
 import { hasSeenSince, isConversationUnseen, useUnseenTick } from "@/hooks/useUnseenConversations";
 import { getConversationForegroundStatus } from "@/hooks/useSessionState";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
@@ -141,7 +143,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // `data` subtracts answers in flight; new prompts are detected on the server's counts.
   const { data, serverRows } = useLoadedConversations();
   const prevStatus = useRef<Map<string, ConversationStatus>>(new Map());
-  const prevElicitations = useRef<Map<string, number>>(new Map());
+  const prevElicitations = useRef<Map<string, ElicitationAttention>>(new Map());
   const prevRunaways = useRef<Map<string, string>>(new Map());
   // Last badge state sent to the shell, as a `count|navigatePath|title|body` key.
   // `null` (nothing sent yet) makes the FIRST computation send unconditionally —
@@ -464,9 +466,13 @@ export function useIdleNotifications(activeConversationId?: string): void {
       }
       for (const conversation of newElicitations) {
         if (windowFocused && conversation.id === activeConversationId) continue;
-        // Same offline-runner guard: a prompt on a dead-runner session can't be
-        // acted on and is almost always stale reconciliation.
-        if (conversation.runner_online === false) continue;
+        // A parent whose own runner is offline can still expose live child cards.
+        if (
+          conversation.runner_online === false &&
+          !conversation.child_pending_elicitations_count
+        ) {
+          continue;
+        }
         // "Needs response" is surfaced immediately. Drop any deferred or held
         // turn-end cue for this session — it's awaiting input, not quietly finishing.
         const pending = timers.get(conversation.id);
@@ -524,9 +530,7 @@ function badgeActivationFor(
   // reads "Nothing waiting on you". Fall back to the session list —
   // ?sidebar=open so phone-width shells (sidebar closed by default) actually
   // show it instead of a bare composer (see AppShell).
-  const anyAwaiting = conversations.some(
-    (c) => ids.has(c.id) && (c.pending_elicitations_count ?? 0) > 0,
-  );
+  const anyAwaiting = conversations.some((c) => ids.has(c.id) && pendingApprovalCount(c) > 0);
   return {
     navigatePath: anyAwaiting ? "/inbox" : "/?sidebar=open",
     body: `${ids.size} sessions need your attention`,

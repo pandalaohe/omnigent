@@ -235,6 +235,16 @@ export const REMEMBERED_PANEL_WIDTHS_ENTRY = settingsEntry({
   parts: { view: "View widths", reset: "Reset remembered panel widths" },
   focus: "view",
   overlays: { view: {} },
+  regions: {
+    widths: {
+      rowFields: {
+        width: { before: "", after: " width in pixels" },
+      },
+      rowActions: {
+        clear: { dataName: true },
+      },
+    },
+  },
 });
 
 export const WORKSPACE_TABS_ENTRY = settingsEntry({

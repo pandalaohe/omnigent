@@ -7,7 +7,12 @@ import { type QueryClient, useQueries, useQueryClient, type Query } from "@tanst
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
 import type { Conversation } from "@/hooks/useConversations";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
-import { collectInboxItems, type InboxItem, type InboxSource } from "@/lib/inbox";
+import {
+  collectInboxItems,
+  pendingApprovalCount,
+  type InboxItem,
+  type InboxSource,
+} from "@/lib/inbox";
 import {
   acknowledgeLocalElicitationResolution,
   affectedSessionIds,
@@ -46,15 +51,16 @@ type RespondedMap = Record<string, ApprovalVerdict>;
  * count and `updated_at`. A row dropping to zero falls out.
  */
 export function usePendingApprovalItems(rows: Conversation[], { enabled = true } = {}) {
-  const pendingRows = enabled ? rows.filter((c) => (c.pending_elicitations_count ?? 0) > 0) : [];
+  const pendingRows = enabled ? rows.filter((row) => pendingApprovalCount(row) > 0) : [];
   const snapshotQueries = useQueries({
     queries: pendingRows.map((row) => ({
       queryKey: [
         "inbox-elicitations",
         row.id,
-        row.pending_elicitations_count,
+        pendingApprovalCount(row),
         row.pending_elicitations_revision ?? null,
         row.updated_at,
+        ...(row.pending_elicitation_key ? [row.pending_elicitation_key] : []),
       ],
       queryFn: () => getSession(row.id),
       retry: 1,
@@ -64,6 +70,15 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
       // The count and snapshot can disagree briefly while a native request re-parks.
       refetchInterval: (query: Query<Session>) =>
         query.state.data?.pendingElicitations?.length === 0 ||
+        (query.state.data &&
+          row.pending_approval_ids?.some(
+            (id) =>
+              !query.state.data?.pendingElicitations?.some((event) => {
+                const params = event.params as Record<string, unknown> | undefined;
+                const triage = params?.triage as { state?: unknown } | undefined;
+                return event.elicitation_id === id && triage?.state !== "offered";
+              }),
+          )) ||
         query.state.data?.pendingElicitations?.some((event) => {
           const params = event.params as Record<string, unknown> | undefined;
           return params?.native_delivery !== undefined;

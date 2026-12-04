@@ -47,6 +47,20 @@ function rowState(
 const IMMEDIATE_EMPTY = { immediate: [], settleStart: [], settleCancel: [] };
 
 describe("sound alert transitions", () => {
+  it("rings for a replacement prompt at the same count", () => {
+    const previous = buildRowSoundStates(
+      [conv("parent", { pending_approval_ids: ["first"] })],
+      () => CTX,
+    );
+    const next = buildRowSoundStates(
+      [conv("parent", { pending_approval_ids: ["second"] })],
+      () => CTX,
+    );
+    expect(detectEdges(previous, next).immediate.map((alert) => alert.level)).toEqual([
+      "needs_response",
+    ]);
+  });
+
   it("fires nothing for the first snapshot", () => {
     const next = buildRowSoundStates(
       [conv("conv_a", { pending_elicitations_count: 2 })],

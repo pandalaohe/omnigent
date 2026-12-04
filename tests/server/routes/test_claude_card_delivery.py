@@ -181,6 +181,7 @@ async def test_cancelled_confirmation_releases_turn_slot(stage: str) -> None:
             "type": "message",
             "role": "user",
             "content": "Answer the card.",
+            "agent_id": "card-agent",
             "harness": "omnigent",
         }
         task = asyncio.create_task(runner.post(url, json=body))

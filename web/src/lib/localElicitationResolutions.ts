@@ -4,6 +4,7 @@
 
 import { useSyncExternalStore } from "react";
 import type { Conversation } from "@/hooks/useConversations";
+import { pendingApprovalCount } from "@/lib/inbox";
 
 /** Stop holding a verdict whose POST has not returned after this long. */
 export const SUBMIT_TIMEOUT_MS = 15_000;
@@ -164,20 +165,31 @@ export function cancelLocalElicitationResolution(elicitationId: string, token: n
  * @param rows - Loaded session rows with the server's pending counts.
  */
 export function observeSessionPendingCounts(
-  rows: readonly Pick<Conversation, "id" | "pending_elicitations_count">[],
+  rows: readonly Pick<Conversation, "id" | "pending_elicitations_count" | "pending_approval_ids">[],
 ): void {
   const previousCounts = lastObservedCounts;
   const currentCounts = new Map<string, number>();
-  for (const row of rows) currentCounts.set(row.id, row.pending_elicitations_count ?? 0);
   let changed = false;
-  for (const [sessionId, count] of currentCounts) {
+  for (const row of rows) {
+    const sessionId = row.id;
+    const count = pendingApprovalCount(row);
+    currentCounts.set(sessionId, count);
     const previousCount = previousCounts.get(sessionId) ?? heldCount(sessionId);
-    if (previousCount === undefined || count === previousCount) continue;
-    if (count < previousCount) {
+    if (previousCount === undefined) continue;
+    if (row.pending_approval_ids === undefined && count < previousCount) {
       changed = releaseHoldsForCountDrop(sessionId, previousCount - count) || changed;
     }
-    for (const hold of holds.values()) {
-      if (hold.counts.has(sessionId)) {
+    const ids = row.pending_approval_ids && new Set(row.pending_approval_ids);
+    for (const [elicitationId, hold] of holds) {
+      if (!hold.counts.has(sessionId)) continue;
+      if (ids && !ids.has(elicitationId)) {
+        hold.counts.delete(sessionId);
+        if (hold.counts.size === 0) {
+          clearTimeout(hold.timer);
+          holds.delete(elicitationId);
+        }
+        changed = true;
+      } else if (hold.counts.get(sessionId) !== count) {
         hold.counts.set(sessionId, count);
         changed = true;
       }
@@ -212,15 +224,21 @@ export function applyLocalElicitationResolutions(
   const adjusted = rows.map((row) => {
     const session = heldBySession.get(row.id);
     if (session === undefined) return row;
+    const actionable = pendingApprovalCount(row);
     const count = row.pending_elicitations_count ?? 0;
-    const countedOut = Math.min(session.answers, Math.max(0, session.observedCount - count));
-    const effective = Math.max(0, count - (session.answers - countedOut));
-    if (effective === count) return row;
+    const countedOut = Math.min(session.answers, Math.max(0, session.observedCount - actionable));
+    const heldAnswers = session.answers - countedOut;
+    const effective = Math.max(0, count - heldAnswers);
+    const approvalIds = row.pending_approval_ids?.filter(
+      (id) => !held.answeredElicitationIds.has(id),
+    );
+    if (effective === count && approvalIds?.length === row.pending_approval_ids?.length) return row;
     changed = true;
     // Answering the last counted prompt normally ends the terminal block it parked on.
     return {
       ...row,
       pending_elicitations_count: effective,
+      ...(approvalIds === undefined ? {} : { pending_approval_ids: approvalIds }),
       blocked_on: effective === 0 ? undefined : row.blocked_on,
     };
   });

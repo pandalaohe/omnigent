@@ -484,7 +484,7 @@ function sdkAgentNameForPolicyName(policyName: string): string | undefined {
 
 function ParentApprovalName({ sessionId }: { sessionId: string }) {
   const { session } = useSession(sessionId);
-  return <span className="break-words">{session?.title || "parent session"}</span>;
+  return <span className="[overflow-wrap:anywhere]">{session?.title || "The parent session"}</span>;
 }
 
 function TerminalAccessActions({
@@ -1261,6 +1261,15 @@ export function ApprovalCard({
     );
   }
 
+  const userOnlyReason =
+    triage?.state === "user_only"
+      ? "This action requires your approval."
+      : triage?.state === "unanswered"
+        ? triage.mode === "note_only"
+          ? "The parent session can recommend a decision."
+          : "The parent session did not complete this approval."
+        : null;
+
   // Pending state.
   const card = (
     <Alert
@@ -1271,12 +1280,19 @@ export function ApprovalCard({
     >
       {triage?.state === "passed" && (
         <div className="space-y-1 text-sm" role="note">
-          <p className="break-words whitespace-pre-wrap">{triage.note}</p>
+          <p className="font-medium">Parent session passed this to you</p>
+          {triage.note && <p className="break-words whitespace-pre-wrap">{triage.note}</p>}
           {triage.recommend && (
             <span className="inline-flex rounded bg-muted px-2 py-1 text-xs font-medium">
               Parent recommends: {triage.recommend === "approve" ? "approve" : "reject"}
             </span>
           )}
+        </div>
+      )}
+      {userOnlyReason && (
+        <div className="space-y-1 text-sm" role="note">
+          <p className="font-medium">Only you can answer this</p>
+          <p className="text-muted-foreground">{userOnlyReason}</p>
         </div>
       )}
       <AlertTitle className="flex items-center gap-2 text-ui max-md:flex-wrap max-md:gap-y-0.5">
@@ -1467,8 +1483,8 @@ export function ApprovalCard({
       <details data-testid="approval-offer" className="min-w-0">
         <summary className="cursor-pointer rounded-md border border-border p-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <ClockIcon className="mr-2 inline size-4 text-muted-foreground" />
-          Waiting for <ParentApprovalName sessionId={triage.rootSessionId} />
-          <span className="ml-2 text-muted-foreground">Review and answer</span>
+          <ParentApprovalName sessionId={triage.rootSessionId} /> is handling this
+          <span className="mt-0.5 block pl-6 text-muted-foreground">No action needed from you</span>
         </summary>
         <div className="mt-2">{card}</div>
       </details>

@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   clearClassicViewingTarget,
@@ -19,6 +19,7 @@ import {
   useIsViewingIncluded,
   viewingTargetFromWorkspacePlace,
 } from "./activeViewingTarget";
+import { FILE_BROWSER_STORAGE_KEY, writeViewingMarkerMode } from "./fileBrowserPreferences";
 
 describe("activeViewingTarget", () => {
   beforeEach(() => {
@@ -136,5 +137,63 @@ describe("activeViewingTarget", () => {
       window.dispatchEvent(new StorageEvent("storage", { key, storageArea: window.localStorage }));
     });
     expect(result.current).toBe(true);
+  });
+
+  it("remembers the other tab's change to an inactive session when its choice cannot be read", () => {
+    const { result, rerender } = renderHook((id) => useIsViewingIncluded(id), {
+      initialProps: "conv_a",
+    });
+    act(() => setViewingIncluded("conv_a", true));
+    expect(result.current).toBe(true);
+    rerender("conv_b");
+
+    const key = "omnigent.viewingIncluded:conv_a";
+    act(() => {
+      localStorage.setItem(key, "false");
+      window.dispatchEvent(
+        new StorageEvent("storage", { key, newValue: "false", storageArea: localStorage }),
+      );
+    });
+
+    const getItem = Storage.prototype.getItem;
+    const storage = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      name,
+    ) {
+      if (name === key) throw new DOMException("Temporary read failure", "SecurityError");
+      return getItem.call(this, name);
+    });
+    try {
+      rerender("conv_a");
+      expect(result.current).toBe(false);
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
+  it("waits for a readable preference before saving a new session's initial choice", () => {
+    writeViewingMarkerMode("checked");
+    const getItem = Storage.prototype.getItem;
+    const storage = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key,
+    ) {
+      if (key === FILE_BROWSER_STORAGE_KEY) {
+        throw new DOMException("Temporary read failure", "SecurityError");
+      }
+      return getItem.call(this, key);
+    });
+    const key = "omnigent.viewingIncluded:conv_new";
+    try {
+      const { result } = renderHook(() => useIsViewingIncluded("conv_new"));
+      expect(result.current).toBe(false);
+      expect(localStorage.getItem(key)).toBeNull();
+    } finally {
+      storage.mockRestore();
+    }
+
+    const { result } = renderHook(() => useIsViewingIncluded("conv_new"));
+    expect(result.current).toBe(true);
+    expect(localStorage.getItem(key)).toBe("true");
   });
 });

@@ -1254,7 +1254,11 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     const params = data.params;
     if (!params || typeof params !== "object" || Array.isArray(params)) return null;
     const p = params as Record<string, unknown>;
-    const triage = parseApprovalTriage(p.triage);
+    const triage =
+      parseApprovalTriage(p.triage) ??
+      (p.approval_owner_reason === "user_only"
+        ? ({ state: "user_only", reason: "user_only" } as const)
+        : undefined);
     const requestedSchema = p.requestedSchema;
     const targetSessionId = p.target_session_id;
     const phase = String(p.phase ?? "");

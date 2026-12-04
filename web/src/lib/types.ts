@@ -43,14 +43,16 @@ export interface FileEditRequest {
 /** Persistence scopes advertised by Codex for MCP tool approvals. */
 export type CodexPersistMode = "session" | "always";
 
-export interface ApprovalTriage {
-  offerId: string;
-  rootSessionId: string;
-  mode: "answer" | "note_only";
-  state: "offered" | "passed" | "unanswered";
-  note?: string;
-  recommend?: "approve" | "decline";
-}
+export type ApprovalTriage =
+  | {
+      offerId: string;
+      rootSessionId: string;
+      mode: "answer" | "note_only";
+      state: "offered" | "passed" | "unanswered";
+      note?: string;
+      recommend?: "approve" | "decline";
+    }
+  | { state: "user_only"; reason: "user_only" };
 
 export interface ApprovalAnswerer {
   sessionId: string;

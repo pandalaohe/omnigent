@@ -7,6 +7,7 @@
 import type { Conversation } from "@/hooks/useConversations";
 import type { SoundAlertQuietHours, SoundLevel } from "@/lib/soundAlertPreferences";
 import { rowMark, type RowMark, type RowMarkContext } from "@/lib/rowMark";
+import { hasNewActionableApproval } from "@/lib/idleTransitions";
 
 export interface RowSoundState {
   mark: RowMark;
@@ -17,6 +18,7 @@ export interface RowSoundState {
    * prompt cycle re-alerts even when the row's updated_at does not move.
    */
   pendingKey: string | null;
+  pendingApprovalIds?: readonly string[];
 }
 
 export interface SoundAlert {
@@ -65,7 +67,12 @@ export function detectEdges(
   for (const [sessionId, state] of next) {
     const prior = previous.get(sessionId);
     if (prior === undefined) continue;
-    if (state.mark.awaitingCount > prior.mark.awaitingCount) {
+    if (
+      hasNewActionableApproval(
+        { count: prior.mark.awaitingCount, ids: prior.pendingApprovalIds, key: prior.pendingKey },
+        { count: state.mark.awaitingCount, ids: state.pendingApprovalIds, key: state.pendingKey },
+      )
+    ) {
       result.immediate.push({
         sessionId,
         level: "needs_response",
@@ -116,10 +123,15 @@ export function buildRowSoundStates(
   const states = new Map<string, RowSoundState>();
   for (const conversation of conversations) {
     if (conversation.parent_session_id) continue;
+    const mark = rowMark(conversation, ctxFor(conversation));
     states.set(conversation.id, {
-      mark: rowMark(conversation, ctxFor(conversation)),
+      mark:
+        conversation.pending_approval_ids === undefined
+          ? mark
+          : { ...mark, awaitingCount: conversation.pending_approval_ids.length },
       updatedAt: conversation.updated_at,
       pendingKey: conversation.pending_elicitation_key ?? null,
+      pendingApprovalIds: conversation.pending_approval_ids,
     });
   }
   return states;

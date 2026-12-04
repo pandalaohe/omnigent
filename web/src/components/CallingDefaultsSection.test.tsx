@@ -18,6 +18,8 @@ import type * as CustomAgentsApi from "@/lib/customAgentsApi";
 import { Link, useLocation } from "@/lib/routing";
 import App from "@/App";
 import { writeAgentBadgePreferences } from "@/lib/agentBadgePreferences";
+import { InstalledAgentPreferences } from "@/pages/settings/AgentDetailPreferences";
+import { setProjectHostAgent } from "@/lib/projectHostAgents";
 
 const mocks = vi.hoisted(() => ({
   hosts: [] as Record<string, unknown>[],
@@ -28,10 +30,26 @@ const mocks = vi.hoisted(() => ({
   queuePatch: vi.fn(),
   customAgents: [] as CustomAgent[],
   installed: [] as { id: string; name: string; harness: string; integration_mode?: string }[],
-  installedNext: [] as { id: string; name: string; harness: string }[],
+  server: [] as {
+    id: string;
+    name: string;
+    display_name: string;
+    harness: string;
+    description: string | null;
+  }[],
   registryItems: [] as Record<string, unknown>[],
   legacyProducts: {} as Record<string, Record<string, unknown>>,
   suppressedNames: new Set<string>(),
+  catalogComplete: true,
+  rawCatalog: [] as { id: string; name: string }[],
+  pinnedAgents: [] as {
+    id: string;
+    name: string;
+    display_name: string;
+    harness: string;
+    skills: never[];
+    description: null;
+  }[],
   agentControls: null as AgentControlsApi.AgentControlsSnapshot | null,
   saveAgentControls: vi.fn(),
   resetAgentControls: vi.fn(),
@@ -47,11 +65,16 @@ const mocks = vi.hoisted(() => ({
   ],
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({
-  useAvailableAgents: () => ({ data: mocks.agents }),
+  useAvailableAgents: (options?: { pinnedAgentIds?: string[] }) => ({
+    data: [
+      ...mocks.agents,
+      ...mocks.pinnedAgents.filter((agent) => options?.pinnedAgentIds?.includes(agent.id)),
+    ],
+  }),
   useAgentCatalog: () => ({
-    harnessAgents: [],
+    harnessAgents: mocks.rawCatalog,
     suppressedNames: mocks.suppressedNames,
-    complete: mocks.suppressedNames.size > 0,
+    complete: mocks.catalogComplete,
   }),
 }));
 vi.mock("@/lib/customAgentsApi", async (importOriginal) => ({
@@ -94,29 +117,16 @@ vi.mock("@/hooks/useAgentRegistry", async (original) => ({
   ...(await original<Record<string, unknown>>()),
   useAgentRegistry: () => ({
     items: mocks.registryItems,
-    installedServerAgents: [],
+    serverAgents: mocks.server,
     legacyProducts: mocks.legacyProducts,
   }),
 }));
-vi.mock("@/hooks/useCustomAgents", async () => {
-  const { useState } = await import("react");
-  return {
-    useCustomAgents: () => {
-      const [page, setPage] = useState(0);
-      return {
-        query: { data: { data: page === 0 ? mocks.installed : mocks.installedNext } },
-        pager: {
-          page,
-          hasNext: page === 0 && mocks.installedNext.length > 0,
-          onPrevious: () => setPage(0),
-          onNext: () => setPage(1),
-        },
-      };
-    },
-  };
-});
+vi.mock("@/hooks/useCustomAgents", () => ({
+  useSettingsOwnedAgents: () => ({ data: mocks.installed }),
+}));
 vi.mock("@/pages/settings/SettingsHarnessesSection", () => ({
   SettingsHarnessesSection: () => null,
+  HarnessSessionPickerSettings: () => null,
 }));
 vi.mock("@/shell/AppShell", () => ({
   AppShell: () => <Outlet />,
@@ -213,10 +223,13 @@ beforeEach(() => {
   mocks.queuePatch.mockReset();
   mocks.customAgents = [];
   mocks.installed = [];
-  mocks.installedNext = [];
+  mocks.server = [];
   mocks.registryItems = [];
   mocks.legacyProducts = {};
   mocks.suppressedNames = new Set();
+  mocks.catalogComplete = true;
+  mocks.rawCatalog = [];
+  mocks.pinnedAgents = [];
   mocks.capabilities = {};
   mocks.agentControls = null;
   mocks.saveAgentControls.mockReset().mockResolvedValue(undefined);
@@ -275,7 +288,10 @@ describe("CallingDefaultsSection", () => {
     expect(screen.queryByRole("button", { name: /Select Release assistant/ })).toBeNull();
   });
 
-  it("omits user-scope rows duplicating seeded native or built-in product agents", async () => {
+  it("keeps separately managed agents with the same name as a seeded product", async () => {
+    mocks.hosts = [
+      { ...HOST, configured_harnesses: { ...HOST.configured_harnesses, "acp:hermes-fn": true } },
+    ];
     mocks.legacyProducts = {
       "8001677c98097148edfa65fb5c334189": {
         key: "8001677c98097148edfa65fb5c334189",
@@ -294,15 +310,89 @@ describe("CallingDefaultsSection", () => {
       { id: "dup-hermes", name: "hermes-fn", harness: "acp:hermes-fn" },
       { id: "keep-custom", name: "My helper", harness: "claude-native" },
     ];
+    mocks.customAgents = [
+      {
+        id: "ca_hermes",
+        name: "hermes-fn",
+        description: null,
+        harness: "acp:hermes-fn",
+        model: null,
+        version: 1,
+        created_at: 0,
+        updated_at: null,
+        members: null,
+      },
+    ];
     render(<CallingDefaultsSection />);
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
-    expect(screen.queryByRole("link", { name: "claude-native-ui details" })).toBeNull();
-    expect(screen.queryByRole("link", { name: "claude-native-ui (fork a1b2) details" })).toBeNull();
-    expect(screen.queryByRole("link", { name: "hermes-fn details" })).toBeNull();
+    expect(screen.getByRole("link", { name: "claude-native-ui details" })).toHaveAttribute(
+      "href",
+      "/settings/agents/custom/dup-claude",
+    );
+    expect(
+      screen
+        .getAllByRole("link", { name: "hermes-fn details" })
+        .map((link) => link.getAttribute("href")),
+    ).toEqual(["/settings/agents/custom/ca_hermes", "/settings/agents/custom/dup-hermes"]);
     expect(screen.getByRole("link", { name: "My helper details" })).toHaveAttribute(
       "href",
       "/settings/agents/custom/keep-custom",
     );
+  });
+
+  it("keeps picker visibility read-only when an installed and a library agent share a name", () => {
+    const installed = mocks.agents[0];
+    mocks.customAgents = [
+      {
+        id: "ca_same_name",
+        name: installed.name,
+        description: null,
+        harness: installed.harness,
+        model: null,
+        version: 1,
+        created_at: 0,
+        updated_at: null,
+        members: null,
+      },
+    ];
+    render(
+      <InstalledAgentPreferences agentId={installed.id} name={installed.name} harness={null} />,
+    );
+    expect(screen.getByText("Show in agent pickers")).toBeVisible();
+    expect(screen.getByText("Shown")).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Show in agent pickers" })).toBeNull();
+  });
+
+  it("keeps picker visibility read-only when a per-host default restores a same-name agent", () => {
+    const installed = mocks.agents[0];
+    const other = { ...installed, id: "older-installed" };
+    mocks.pinnedAgents = [other];
+    setProjectHostAgent("host-1", other.id);
+    render(
+      <InstalledAgentPreferences agentId={installed.id} name={installed.name} harness={null} />,
+    );
+    expect(screen.getByText("Shown")).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Show in agent pickers" })).toBeNull();
+  });
+
+  it("keeps picker visibility read-only when an owned source is incomplete", () => {
+    const installed = mocks.agents[0];
+    mocks.catalogComplete = false;
+    render(
+      <InstalledAgentPreferences agentId={installed.id} name={installed.name} harness={null} />,
+    );
+    expect(screen.getByText("Shown")).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Show in agent pickers" })).toBeNull();
+  });
+
+  it("uses recovered same-name catalog entries even before the merged picker cache refreshes", () => {
+    const installed = mocks.agents[0];
+    mocks.rawCatalog = [{ ...installed, id: "recovered-agent" }];
+    render(
+      <InstalledAgentPreferences agentId={installed.id} name={installed.name} harness={null} />,
+    );
+    expect(screen.getByText("Shown")).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Show in agent pickers" })).toBeNull();
   });
 
   it("shows ag-acp beside AG with ACP permission options and badge id", async () => {
@@ -379,12 +469,20 @@ describe("CallingDefaultsSection", () => {
   });
 
   it("keeps the selected setting and page when returning from an installed agent", async () => {
-    mocks.installedNext = [
+    mocks.installed = [
+      ...Array.from({ length: 20 }, (_, index) => ({
+        id: `owned-${index}`,
+        name: `Release helper ${index}`,
+        harness: "codex-native",
+      })),
       { id: "agent-next", name: "Release assistant", harness: "codex-native" },
     ];
     render(<App />, "/settings/agents");
     await waitFor(() => expect(mocks.listCatalogs).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("radio", { name: "Thinking" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Search agents" }), {
+      target: { value: "Release" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     fireEvent.click(screen.getByRole("link", { name: "Release assistant details" }));
     expect(screen.queryByRole("radio", { name: "Thinking" })).toBeNull();
@@ -392,6 +490,57 @@ describe("CallingDefaultsSection", () => {
     expect(screen.getByRole("radio", { name: "Thinking" })).toBeChecked();
     expect(screen.getByRole("link", { name: "Release assistant details" })).toBeVisible();
     expect(screen.getByText("Page 2")).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Search agents" })).toHaveValue("Release");
+  });
+
+  it("pages server rows 20/20/5 and looks across all sources with one search", () => {
+    mocks.server = Array.from({ length: 45 }, (_, index) => ({
+      id: `server-${index}`,
+      name: `server-${index}`,
+      display_name: `Server agent ${index + 1}`,
+      harness: "codex-native",
+      description: null,
+    }));
+    mocks.customAgents = [
+      {
+        id: "ca_searchable",
+        name: "Library agent",
+        description: "Unique description",
+        harness: "codex-native",
+        model: null,
+        version: 1,
+        created_at: 0,
+        updated_at: null,
+        members: null,
+      },
+    ];
+    mocks.installed = [{ id: "server-0", name: "Server agent 1", harness: "codex-native" }];
+    render(<CallingDefaultsSection />);
+    expect(screen.getAllByRole("textbox", { name: "Search agents" })).toHaveLength(1);
+    expect(screen.getAllByRole("link", { name: "Create custom agent" })).toHaveLength(1);
+    expect(screen.getAllByRole("link", { name: "Server agent 1 details" })).toHaveLength(1);
+    mocks.installed.length = 0;
+    cleanup();
+    render(<CallingDefaultsSection />);
+    const serverLinks = () => screen.getAllByRole("link", { name: /^Server agent \d+ details$/ });
+    expect(serverLinks()).toHaveLength(20);
+    const search = screen.getByRole("textbox", { name: "Search agents" });
+    fireEvent.change(search, { target: { value: "Server agent 45" } });
+    expect(serverLinks()).toHaveLength(1);
+    expect(serverLinks()[0]).toHaveAttribute("href", "/settings/agents/custom/server-44");
+    fireEvent.change(search, { target: { value: "" } });
+    const next = within(screen.getByRole("navigation", { name: "Server agents pages" })).getByRole(
+      "button",
+      { name: "Next" },
+    );
+    fireEvent.click(next);
+    expect(serverLinks()).toHaveLength(20);
+    fireEvent.click(next);
+    expect(serverLinks()).toHaveLength(5);
+    fireEvent.change(screen.getByRole("textbox", { name: "Search agents" }), {
+      target: { value: "Unique description" },
+    });
+    expect(screen.getByRole("link", { name: "Library agent details" })).toBeVisible();
   });
 
   it("keeps host aliases out and directs an ACP row to the host that reported it", async () => {

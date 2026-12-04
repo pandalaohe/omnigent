@@ -162,6 +162,40 @@ describe("agent layered defaults", () => {
     },
   );
 
+  it("writes the same cell from agent details and shows an installed agent's shared value read-only", async () => {
+    const change = vi.fn();
+    const props = {
+      hosts,
+      master: {
+        desktop: {
+          "claude-native": { permission: "default" },
+          codex: { permission: "acceptEdits" },
+        },
+      },
+      catalogs: [],
+      harnesses: ["claude-native"],
+      field: "permission" as const,
+      onChange: change,
+    };
+    const view = render(
+      <AgentDefaultsTable
+        {...props}
+        detail={{ harness: "claude-native", host: "desktop", readOnly: true }}
+      />,
+    );
+    expect(screen.getByText("Manual")).toBeVisible();
+    expect(screen.queryByRole("button")).toBeNull();
+    view.rerender(
+      <AgentDefaultsTable {...props} detail={{ harness: "claude-native", host: "desktop" }} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Edit Permission on/ }));
+    await choose("Plan");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(change).toHaveBeenCalledWith({
+      desktop: { "claude-native": { permission: "plan" }, codex: { permission: "acceptEdits" } },
+    });
+  });
+
   it("keeps a saved speed override visible when a cached catalog omits its tier", () => {
     seed({
       "*": { "codex-native": { speed: "standard" } },

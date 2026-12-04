@@ -417,7 +417,7 @@ export function useAgentRegistry() {
   );
   return {
     items,
-    installedServerAgents: catalog.data?.agents.filter((agent) => agent.builtin === false) ?? [],
+    serverAgents: catalog.data?.agents ?? [],
     legacyProducts,
     legacyLabels,
     capabilities: harnesses.data?.capabilitiesByHarness,

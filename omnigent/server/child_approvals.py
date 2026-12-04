@@ -93,7 +93,9 @@ _active_offer_ids: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedC
 _active_offer_notices: WorkspaceScopedCache[tuple[str, str], tuple[str, str, list[str]]] = (
     WorkspaceScopedCache()
 )
-_mirror_tasks: WorkspaceScopedCache[asyncio.Task[None], None] = WorkspaceScopedCache()
+_mirror_tasks: WorkspaceScopedCache[asyncio.Task[None], asyncio.Task[None]] = (
+    WorkspaceScopedCache()
+)
 _notices: WorkspaceScopedCache[str, _OfferNotice] = WorkspaceScopedCache(
     lambda: TTLCache(maxsize=4096, ttl=OFFER_TIMEOUT_S + 300.0)
 )
@@ -115,7 +117,13 @@ def mark_sdk_offer_notice(session_id: str, stable_id: str, *, text: str | None =
             _sdk_offer_texts[(session_id, stable_id)] = text
 
 
-def take_sdk_offer_notice_text(session_id: str, stable_id: str) -> str | None:
+def get_sdk_offer_notice_text(session_id: str, stable_id: str) -> str | None:
+    """Read cached offer text without dropping it before persistence succeeds."""
+    with _notice_lock:
+        return _sdk_offer_texts.get((session_id, stable_id))
+
+
+def clear_sdk_offer_notice_text(session_id: str, stable_id: str) -> str | None:
     """Pop stored offer text once SDK turn completion persists the delivered message."""
     with _notice_lock:
         return _sdk_offer_texts.pop((session_id, stable_id), None)
@@ -2164,8 +2172,6 @@ def _revoke_delivery_authority(
     if root_session_id is not None:
         pairs.extend((root_session_id, nid) for nid in notice_ids)
     for rid, nid in pairs:
-        with _notice_lock:
-            _sdk_offer_texts.pop((rid, nid), None)
         pending_inputs.retire_runtime_notice(rid, nid)
     if offer_id is None or current_offer == offer_id:
         _active_offer_ids.pop(key, None)
@@ -2232,7 +2238,7 @@ def _schedule_mirror_to_ancestors(
     store: ConversationStore, session_id: str, event: dict[str, Any]
 ) -> asyncio.Task[None]:
     task = asyncio.create_task(_mirror_to_ancestors_best_effort(store, session_id, event))
-    _mirror_tasks[task] = None
+    _mirror_tasks[task] = task
     task.add_done_callback(lambda done: _mirror_tasks.pop(done, None))
     return task
 
@@ -2643,6 +2649,14 @@ async def prepare_offer(
     session_id: str, elicitation_id: str, params: dict[str, Any], store: ConversationStore
 ) -> OfferTicket | None:
     """Caller holds card_lock until the stamped event's first publish and mirrors."""
+    from omnigent.server.routes._codex_elicitation import is_session_private_question
+
+    params.pop("approval_owner_reason", None)
+    if floor(params) == "user_only" or (
+        params.get("ask_user_question") and not is_session_private_question(params)
+    ):
+        # Ownership copy stays independent of the parent-offer protocol.
+        params["approval_owner_reason"] = "user_only"
     if params.get("target_session_id") not in (None, session_id):
         return None
     entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
@@ -2714,12 +2728,12 @@ async def prepare_offer(
 async def publish_request(
     session_id: str, event: dict[str, Any], store: ConversationStore
 ) -> None:
-    """Stamp, hide and arm deadline under lock, then mirror and persist outside it."""
+    """Stamp, hide and arm deadline under lock, persist outside it, and schedule mirror."""
     elicitation_id = event["elicitation_id"]
     async with card_lock(session_id, elicitation_id):
         await publish_request_locked(session_id, event, store)
     await persist_changed_triage_unlocked(store, session_id, event)
-    await _mirror_to_ancestors(store, session_id, event)
+    _schedule_mirror_to_ancestors(store, session_id, event)
 
 
 async def persist_changed_triage_unlocked(
