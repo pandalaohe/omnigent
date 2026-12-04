@@ -15952,8 +15952,6 @@ async def test_write_host_load_file_retries_windows_permission_error(
     from omnigent.util.atomic_json import atomic_write_json
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(connect_mod.sys, "platform", "win32")
-    monkeypatch.setattr(connect_mod.time, "sleep", lambda _s: None)
     host = _make_host_process()
     attempts = 0
 
@@ -15964,7 +15962,6 @@ async def test_write_host_load_file_retries_windows_permission_error(
             raise PermissionError("reader holds file")
         atomic_write_json(path, payload)
 
-    monkeypatch.setattr(connect_mod, "atomic_write_json", flaky_write)
     try:
         report = LoadLevelReport(
             level="spare",
@@ -15977,20 +15974,24 @@ async def test_write_host_load_file_retries_windows_permission_error(
             cpu_heavy=85.0,
             cpu_new_session=95.0,
         )
-        host._write_host_load_file(
-            now_wall=1_796_210_000.0,
-            reading_at=1_796_210_000.0,
-            cpu_count=24,
-            cpu_pct_10s=10.0,
-            cpu_pct_60s=10.0,
-            mem_pct=50.0,
-            load1=None,
-            load_equiv_val=None,
-            load_per_core=None,
-            gpu=None,
-            user_idle_s=None,
-            report=report,
-        )
+        with monkeypatch.context() as scoped_patch:
+            scoped_patch.setattr(connect_mod.sys, "platform", "win32")
+            scoped_patch.setattr(connect_mod.time, "sleep", lambda _s: None)
+            scoped_patch.setattr(connect_mod, "atomic_write_json", flaky_write)
+            host._write_host_load_file(
+                now_wall=1_796_210_000.0,
+                reading_at=1_796_210_000.0,
+                cpu_count=24,
+                cpu_pct_10s=10.0,
+                cpu_pct_60s=10.0,
+                mem_pct=50.0,
+                load1=None,
+                load_equiv_val=None,
+                load_per_core=None,
+                gpu=None,
+                user_idle_s=None,
+                report=report,
+            )
         assert attempts == 3
         assert (tmp_path / "run" / "host-load.json").exists()
     finally:

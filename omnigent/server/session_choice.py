@@ -2205,8 +2205,6 @@ def _filter_link(
             settings, link.model, product, request.provider_groups
         ):
             return Skipped(link, "model_mismatch")
-    if needs_route_model(settings, link, product, request.provider_groups):
-        return Skipped(link, "model_unavailable")
     if (
         link._model_resolution is not None
         and link._model_resolution.target is not None

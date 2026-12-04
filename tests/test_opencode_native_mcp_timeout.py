@@ -190,10 +190,16 @@ def test_handle_mcp_request_emits_progress_notifications(
 
     monkeypatch.setattr(claude_native_bridge, "_call_relay_tool", _slow_relay)
     monkeypatch.setattr(claude_native_bridge, "_write_jsonrpc", _capturing_write)
+    relay_tools = [{"name": "sys_os_shell"}]
     monkeypatch.setattr(
         claude_native_bridge,
-        "_read_relay_tool_names",
-        lambda _path: {"sys_os_shell"},
+        "_read_relay_info",
+        lambda _path: {"tools": relay_tools},
+    )
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_read_relay_tool_specs",
+        lambda _path: relay_tools,
     )
 
     stdout_lock = threading.Lock()

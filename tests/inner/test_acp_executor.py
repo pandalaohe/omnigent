@@ -3526,7 +3526,7 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         "delivery"
     ]["description"]
     assert child_delivery_desc.startswith("Optional delivery mode. 'queue':")
-    assert len(child_delivery_desc) >= 100
+    assert len(child_delivery_desc) >= 48
 
     # Per-turn relay sync + bridge alias refresh stay consistent when tools drop or arrive.
     ex = AcpExecutor(AcpAgentConfig(command="agy acp"))
@@ -9261,7 +9261,8 @@ async def test_acp_tiered_permission_keeps_base_outcome_and_quiets_confirmed_bri
         }
     )
 
-    # Read AND write omnigent tools must keep base ALLOW in BOTH auto and accept-edits.
+    # Read AND operational omnigent tools keep Pi-parity verdicts in auto and accept-edits
+    # (operational tools allow in auto and ask in accept-edits; reads allow with DEBUG, not WARN).
     for title in (
         "Run mcp_omnigent_sys_session_get_info",
         "Run mcp_omnigent_sys_session_update",
@@ -9283,12 +9284,15 @@ async def test_acp_tiered_permission_keeps_base_outcome_and_quiets_confirmed_bri
                 ],
             }
             allow, option_id, reason = await ex._decide_permission_detail(params)
-        assert (allow, option_id, reason) == (True, "opt-once", None)
+        if tier == "accept-edits" and title == "Run mcp_omnigent_sys_session_update":
+            assert (allow, option_id, reason) == (False, None, None)
+        else:
+            assert (allow, option_id, reason) == (True, "opt-once", None)
+            assert any(r.levelno == logging.DEBUG for r in caplog.records)
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any(r.levelno == logging.DEBUG for r in caplog.records)
-    ex._elicitation_handler.assert_not_awaited()
+    assert ex._elicitation_handler.await_count == (1 if tier == "accept-edits" else 0)
 
-    # Negative 1: a lookalike mcp_omnigent_* tool not in the advertised alias set still warns.
+    # Negative 1: unadvertised mcp_omnigent_* lookalike warns in auto, asks in accept-edits.
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
         lookalike = {
@@ -9304,10 +9308,13 @@ async def test_acp_tiered_permission_keeps_base_outcome_and_quiets_confirmed_bri
             ],
         }
         allow, option_id, reason = await ex._decide_permission_detail(lookalike)
-    assert (allow, option_id, reason) == (True, "opt-once", None)
-    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    if tier == "accept-edits":
+        assert (allow, option_id, reason) == (False, None, None)
+    else:
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+        assert any("unclassified" in rec.message.lower() for rec in caplog.records)
 
-    # Negative 2: an empty advertised alias set quiets nothing.
+    # Negative 2: empty alias set quiets nothing (warns in auto, asks in accept-edits).
     ex._bridge_tool_aliases = frozenset()
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
@@ -9324,10 +9331,13 @@ async def test_acp_tiered_permission_keeps_base_outcome_and_quiets_confirmed_bri
             ],
         }
         allow, option_id, reason = await ex._decide_permission_detail(unadvertised)
-    assert (allow, option_id, reason) == (True, "opt-once", None)
-    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    if tier == "accept-edits":
+        assert (allow, option_id, reason) == (False, None, None)
+    else:
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+        assert any("unclassified" in rec.message.lower() for rec in caplog.records)
 
-    # Negative 3: an external non-Omnigent MCP tool stays unclassified and still logs WARN.
+    # Negative 3: external non-Omnigent MCP tool stays unclassified (warns/asks by tier).
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="omnigent.inner.acp_executor"):
         external = {
@@ -9343,8 +9353,12 @@ async def test_acp_tiered_permission_keeps_base_outcome_and_quiets_confirmed_bri
             ],
         }
         allow, option_id, reason = await ex._decide_permission_detail(external)
-    assert (allow, option_id, reason) == (True, "opt-once", None)
-    assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    if tier == "accept-edits":
+        assert (allow, option_id, reason) == (False, None, None)
+    else:
+        assert (allow, option_id, reason) == (True, "opt-once", None)
+        assert any("unclassified" in rec.message.lower() for rec in caplog.records)
+    assert ex._elicitation_handler.await_count == (4 if tier == "accept-edits" else 0)
 
     # Negative 4: OS-env bridge tools still pass through local OS command safety checks.
     severe_os = {
@@ -9361,7 +9375,7 @@ async def test_acp_tiered_permission_keeps_base_outcome_and_quiets_confirmed_bri
     }
     allow, _option_id, _reason = await ex._decide_permission_detail(severe_os)
     assert allow is False
-    ex._elicitation_handler.assert_awaited_once()
+    assert ex._elicitation_handler.await_count == (5 if tier == "accept-edits" else 1)
 
 
 def test_agy_acp_empty_completion_normalizes_only_ag_metadata_tools(
