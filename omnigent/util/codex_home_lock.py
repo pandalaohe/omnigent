@@ -28,6 +28,13 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 class ConfigChanged(Exception):
     pass
 
@@ -167,21 +174,38 @@ def config_writer(
     return decorate
 
 
+def _matches_expected(actual: bytes | None, expected: bytes | str | None) -> bool:
+    if isinstance(expected, str):
+        if actual is None:
+            return False
+        try:
+            text = actual.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return text.replace("\r\n", "\n").replace("\r", "\n") == expected
+    return actual == expected
+
+
 def replace_config(
-    temporary: str | Path, path: Path, *, check_publish: Callable[[], None] | None = None
+    temporary: str | Path,
+    path: Path,
+    *,
+    check_publish: Callable[[], None] | None = None,
+    expected: bytes | str | _UnsetType | None = _UNSET,
 ) -> None:
     """Compare against the read under the home lock immediately before replacing."""
     key = path.parent.resolve() / path.name
     snapshots = _snapshots()
     if key not in snapshots:
         raise RuntimeError("Codex config replacement requires the home lock")
+    baseline = snapshots[key] if isinstance(expected, _UnsetType) else expected
     first_error: PermissionError | None = None
     for attempt in range(_REPLACE_ATTEMPTS):
-        if _read(path) != snapshots[key]:
+        if not _matches_expected(_read(path), baseline):
             raise ConfigChanged
         if check_publish is not None:
             check_publish()
-        if snapshots[key] is None:
+        if baseline is None:
             try:
                 os.link(temporary, path)
             except FileExistsError:
@@ -202,7 +226,12 @@ def replace_config(
     snapshots[key] = _read(path)
 
 
-def write_config(path: Path, content: str) -> None:
+def write_config(
+    path: Path,
+    content: str,
+    *,
+    expected: bytes | str | _UnsetType | None = _UNSET,
+) -> None:
     """Atomically publish a private copy, preserving its file permissions."""
     descriptor, temporary = tempfile.mkstemp(prefix=".config.", dir=path.parent)
     try:
@@ -212,7 +241,7 @@ def write_config(path: Path, content: str) -> None:
             os.fsync(handle.fileno())
         if path.exists():
             os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
-        replace_config(temporary, path)
+        replace_config(temporary, path, expected=expected)
     finally:
         Path(temporary).unlink(missing_ok=True)
 

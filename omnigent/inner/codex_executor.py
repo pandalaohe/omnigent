@@ -114,7 +114,14 @@ from omnigent.startup_protocol import (
     unknown_context_evidence_v2,
 )
 from omnigent.telemetry.surface import harness_client_surface
-from omnigent.util.codex_home_lock import config_writer, copy_config, replace_config, write_config
+from omnigent.util.codex_home_lock import (
+    _UNSET,
+    _UnsetType,
+    config_writer,
+    copy_config,
+    replace_config,
+    write_config,
+)
 from omnigent.util.codex_inventory import read_loaded_codex_thread_ids
 from omnigent.util.reasoning_effort import (
     CODEX_EFFORTS,
@@ -1371,7 +1378,8 @@ def _sync_codex_role_defaults(source_config: Path, dest_config: Path) -> None:
     if not isinstance(source_agents, dict):
         source_agents = {}
     try:
-        document = tomlkit.parse(dest_config.read_text(encoding="utf-8"))
+        original = dest_config.read_text(encoding="utf-8")
+        document = tomlkit.parse(original)
     except (OSError, UnicodeDecodeError, tomlkit.exceptions.TOMLKitError) as exc:
         logger.warning("could not parse %s (%s); skipping role-default sync", dest_config, exc)
         return
@@ -1397,7 +1405,7 @@ def _sync_codex_role_defaults(source_config: Path, dest_config: Path) -> None:
             changed = True
     if changed:
         try:
-            write_config(dest_config, tomlkit.dumps(document))
+            write_config(dest_config, tomlkit.dumps(document), expected=original)
         except OSError as exc:
             logger.warning("could not write %s (%s); skipping role-default sync", dest_config, exc)
 
@@ -1420,7 +1428,8 @@ def _sync_codex_windows_sandbox(source_config: Path, dest_config: Path) -> None:
         return
 
     try:
-        document = tomlkit.parse(dest_config.read_text(encoding="utf-8"))
+        original = dest_config.read_text(encoding="utf-8")
+        document = tomlkit.parse(original)
     except (OSError, UnicodeDecodeError, tomlkit.exceptions.TOMLKitError) as exc:
         logger.warning("could not parse %s (%s); skipping Windows sandbox sync", dest_config, exc)
         return
@@ -1445,7 +1454,7 @@ def _sync_codex_windows_sandbox(source_config: Path, dest_config: Path) -> None:
         with handle:
             handle.write(tomlkit.dumps(document))
         os.chmod(tmp_name, stat.S_IMODE(dest_config.stat().st_mode))
-        replace_config(tmp_name, dest_config)
+        replace_config(tmp_name, dest_config, expected=original)
     except OSError as exc:
         logger.warning("could not write %s (%s); skipping Windows sandbox sync", dest_config, exc)
     finally:
@@ -1479,7 +1488,8 @@ def _apply_codex_current_route(
         logger.warning("Codex current route skipped: %s", type(exc).__name__)
         return None
     try:
-        document = tomlkit.parse(config_path.read_text(encoding="utf-8"))
+        original = config_path.read_text(encoding="utf-8")
+        document = tomlkit.parse(original)
         picker_keys = {
             "model",
             "model_catalog_json",
@@ -1505,7 +1515,7 @@ def _apply_codex_current_route(
         if source_home is not None:
             normalize_codex_catalog_paths(document, source_home)
         drop_usage_metrics_exporter(document)
-        if _write_codex_config(config_path, tomlkit.dumps(document)):
+        if _write_codex_config(config_path, tomlkit.dumps(document), expected=original):
             return hashlib.sha256(route_content).hexdigest()
     except (OSError, UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
         logger.warning("Codex current route skipped: %s", type(exc).__name__)
@@ -1888,7 +1898,9 @@ def materialize_codex_provider_config(
 
     import tomlkit
 
-    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    existing: str | None = (
+        config_path.read_text(encoding="utf-8") if config_path.exists() else None
+    )
     document = tomlkit.parse(existing) if existing else tomlkit.document()
     providers: MutableMapping[str, Any] | None = None
     declared_providers = document.get("model_providers")
@@ -2033,7 +2045,7 @@ def materialize_codex_provider_config(
         os.chmod(tmp_name, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(tomlkit.dumps(document))
-        replace_config(tmp_name, config_path, check_publish=check_publish)
+        replace_config(tmp_name, config_path, check_publish=check_publish, expected=existing)
         os.chmod(config_path, 0o600)
     finally:
         with suppress(FileNotFoundError):
@@ -2739,7 +2751,12 @@ def write_codex_model_catalog(
 
 
 @config_writer("config_path", busy=False)
-def _write_codex_config(config_path: Path, text: str) -> bool:
+def _write_codex_config(
+    config_path: Path,
+    text: str,
+    *,
+    expected: bytes | str | _UnsetType | None = _UNSET,
+) -> bool:
     """Publish a complete private config, retaining the prior file on failure."""
     temporary_path: Path | None = None
     try:
@@ -2753,7 +2770,7 @@ def _write_codex_config(config_path: Path, text: str) -> bool:
         ) as handle:
             temporary_path = Path(handle.name)
             handle.write(text)
-        replace_config(temporary_path, config_path)
+        replace_config(temporary_path, config_path, expected=expected)
     except OSError as exc:
         logger.warning("could not write %s (%s)", config_path, exc)
         return False
@@ -2786,7 +2803,9 @@ def set_codex_model_catalog_path(
     import tomlkit
 
     try:
-        existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        existing: str | None = (
+            config_path.read_text(encoding="utf-8") if config_path.exists() else None
+        )
         document = tomlkit.parse(existing) if existing else tomlkit.document()
         endpoint_catalog = _codex_endpoint_owns_catalog(
             document,
@@ -2801,7 +2820,7 @@ def set_codex_model_catalog_path(
     if "model_catalog_json" in document or endpoint_catalog:
         return False
     document["model_catalog_json"] = str(catalog_path)
-    return _write_codex_config(config_path, tomlkit.dumps(document))
+    return _write_codex_config(config_path, tomlkit.dumps(document), expected=existing)
 
 
 def write_required_brokered_model_catalog(
@@ -2939,11 +2958,12 @@ def _normalize_copied_codex_catalog_paths(config_path: Path, source_home: Path) 
     import tomlkit
 
     try:
-        document = tomlkit.parse(config_path.read_text(encoding="utf-8"))
+        original = config_path.read_text(encoding="utf-8")
+        document = tomlkit.parse(original)
     except (OSError, ValueError):
         return
     if normalize_codex_catalog_paths(document, source_home):
-        _write_codex_config(config_path, tomlkit.dumps(document))
+        _write_codex_config(config_path, tomlkit.dumps(document), expected=original)
 
 
 @config_writer("config_path")
@@ -3012,7 +3032,7 @@ def _normalize_copied_codex_effort(
             array_depth = 0
     if changed:
         try:
-            write_config(config_path, "".join(lines))
+            write_config(config_path, "".join(lines), expected=text)
         except OSError:
             logger.warning("could not normalize model_reasoning_effort in %s", config_path)
 
