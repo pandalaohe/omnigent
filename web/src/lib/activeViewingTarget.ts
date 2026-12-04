@@ -29,7 +29,7 @@ const MAX_SENT_VIEWING_PER_SESSION = 100;
 const publishedTargets = new Map<string, ViewingTarget | null>();
 const classicTargets = new Map<symbol, { conversationId: string; target: ViewingTarget | null }>();
 const viewingSourceModes = new Map<symbol, "tabs" | "classic">();
-const unsavedViewingChoices = new Map<string, boolean>();
+const viewingChoices = new Map<string, { included: boolean; persisted: boolean }>();
 const VIEWING_CHOICE_STORAGE_PREFIX = "omnigent.viewingIncluded:";
 const listenersBySession = new Map<string, Set<() => void>>();
 const modeListeners = new Set<() => void>();
@@ -243,12 +243,14 @@ function viewingChoiceStorageKey(conversationId: string): string {
 }
 
 function storeViewingChoice(conversationId: string, included: boolean): void {
+  let persisted = false;
   try {
     window.localStorage.setItem(viewingChoiceStorageKey(conversationId), String(included));
-    unsavedViewingChoices.delete(conversationId);
+    persisted = true;
   } catch {
-    unsavedViewingChoices.set(conversationId, included);
+    // Keep the choice in this tab when storage refuses the write.
   }
+  viewingChoices.set(conversationId, { included, persisted });
 }
 
 export function setViewingIncluded(conversationId: string, included: boolean): void {
@@ -259,13 +261,20 @@ export function setViewingIncluded(conversationId: string, included: boolean): v
 export function isViewingIncluded(conversationId: string | undefined): boolean {
   if (!conversationId || typeof window === "undefined") return false;
   const mode = readViewingMarkerMode();
-  const unsaved = unsavedViewingChoices.get(conversationId);
-  if (unsaved !== undefined) return mode !== "hidden" && unsaved;
+  const known = viewingChoices.get(conversationId);
+  if (known && !known.persisted) return mode !== "hidden" && known.included;
   try {
     const stored = window.localStorage.getItem(viewingChoiceStorageKey(conversationId));
-    if (stored === "true" || stored === "false") return mode !== "hidden" && stored === "true";
+    if (stored === "true" || stored === "false") {
+      const included = stored === "true";
+      if (known?.included !== included) {
+        viewingChoices.set(conversationId, { included, persisted: true });
+      }
+      return mode !== "hidden" && included;
+    }
   } catch {
-    // Use the configured default when storage is unavailable.
+    // An unreadable key may still hold a choice. Only initialize it after a successful read.
+    return mode !== "hidden" && (known?.included ?? mode === "checked");
   }
   const included = mode === "checked";
   storeViewingChoice(conversationId, included);
@@ -279,7 +288,14 @@ export function useIsViewingIncluded(conversationId: string | undefined): boolea
       const unsubscribe = subscribePublishedViewingTarget(conversationId, listener);
       const onStorage = (event: StorageEvent) => {
         if (!isStorageEventFor(event, viewingChoiceStorageKey(conversationId))) return;
-        unsavedViewingChoices.delete(conversationId);
+        if (event.newValue === "true" || event.newValue === "false") {
+          viewingChoices.set(conversationId, {
+            included: event.newValue === "true",
+            persisted: true,
+          });
+        } else {
+          viewingChoices.delete(conversationId);
+        }
         listener();
       };
       window.addEventListener("storage", onStorage);
@@ -448,7 +464,7 @@ export function resetActiveViewingTargetsForTests(): void {
   for (const key of Object.keys(window.localStorage)) {
     if (key.startsWith(VIEWING_CHOICE_STORAGE_PREFIX)) window.localStorage.removeItem(key);
   }
-  unsavedViewingChoices.clear();
+  viewingChoices.clear();
   sentViewingBySession.clear();
   writeStoredSentViewing({});
   for (const sessionId of sessionIds) {
