@@ -2057,7 +2057,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: AddPendingReviewCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> AddPendingReviewCommentResponse:
         """
@@ -2081,7 +2081,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: AddReactionRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> AddReactionResponse:
         """
@@ -2104,7 +2104,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: DeleteCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> DeleteCommentResponse:
         """
@@ -2127,7 +2127,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: DeletePendingReviewCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> DeletePendingReviewCommentResponse:
         """
@@ -2150,7 +2150,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: DequeuePullRequestRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> DequeuePullRequestResponse:
         """
@@ -2173,7 +2173,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: DiscardPendingReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> DiscardPendingReviewResponse:
         """
@@ -2196,7 +2196,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: EditCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> EditCommentResponse:
         """
@@ -2219,7 +2219,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: EnableAutoMergeRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> EnableAutoMergeResponse:
         """
@@ -2242,7 +2242,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: EnqueuePullRequestRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> EnqueuePullRequestResponse:
         """
@@ -2265,7 +2265,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: GetMergeQueueRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetMergeQueueResponse:
@@ -2290,7 +2290,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: GetMergeReadinessRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetMergeReadinessResponse:
@@ -2315,7 +2315,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: GetPendingReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetPendingReviewResponse:
@@ -2340,7 +2340,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: GetPullRequestListStatsRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetPullRequestListStatsResponse:
@@ -2365,7 +2365,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: GetPullRequestStackRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetPullRequestStackResponse:
@@ -2390,7 +2390,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: GetPullRequestNativeStackRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetPullRequestNativeStackResponse:
@@ -2415,7 +2415,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: ListBranchPullRequestsRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> ListBranchPullRequestsResponse:
@@ -2440,7 +2440,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: LookupPullRequestRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> LookupPullRequestResponse:
@@ -2465,7 +2465,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: PreviewReviewerPingRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> PreviewReviewerPingResponse:
         """
@@ -2488,7 +2488,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: ReadPullRequestImageRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> AsyncIterator[ReadPullRequestImageResponse]:
         """
@@ -2515,7 +2515,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: RemoveReactionRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> RemoveReactionResponse:
         """
@@ -2538,7 +2538,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SearchCompletionsRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> SearchCompletionsResponse:
@@ -2563,7 +2563,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SearchReviewersRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> SearchReviewersResponse:
@@ -2588,7 +2588,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SendReviewerPingRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SendReviewerPingResponse:
         """
@@ -2611,7 +2611,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SetPullRequestDraftRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SetPullRequestDraftResponse:
         """
@@ -2634,7 +2634,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SetPullRequestStateRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SetPullRequestStateResponse:
         """
@@ -2657,7 +2657,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SetReviewThreadResolvedRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SetReviewThreadResolvedResponse:
         """
@@ -2680,7 +2680,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: StartPendingReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> StartPendingReviewResponse:
         """
@@ -2703,7 +2703,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SubmitPendingReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SubmitPendingReviewResponse:
         """
@@ -2726,7 +2726,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SubmitReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SubmitReviewResponse:
         """
@@ -2750,7 +2750,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: SubmitReviewVerdictRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SubmitReviewVerdictResponse:
         """
@@ -2773,7 +2773,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: UpdatePendingReviewCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> UpdatePendingReviewCommentResponse:
         """
@@ -2796,7 +2796,7 @@ class WorkspaceServiceClient(ConnectClient):
         self,
         request: UploadAttachmentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> UploadAttachmentResponse:
         """
@@ -4835,7 +4835,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: AddPendingReviewCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> AddPendingReviewCommentResponse:
         """
@@ -4859,7 +4859,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: AddReactionRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> AddReactionResponse:
         """
@@ -4882,7 +4882,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: DeleteCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> DeleteCommentResponse:
         """
@@ -4905,7 +4905,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: DeletePendingReviewCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> DeletePendingReviewCommentResponse:
         """
@@ -4928,7 +4928,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: DequeuePullRequestRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> DequeuePullRequestResponse:
         """
@@ -4951,7 +4951,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: DiscardPendingReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> DiscardPendingReviewResponse:
         """
@@ -4974,7 +4974,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: EditCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> EditCommentResponse:
         """
@@ -4997,7 +4997,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: EnableAutoMergeRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> EnableAutoMergeResponse:
         """
@@ -5020,7 +5020,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: EnqueuePullRequestRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> EnqueuePullRequestResponse:
         """
@@ -5043,7 +5043,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: GetMergeQueueRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetMergeQueueResponse:
@@ -5068,7 +5068,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: GetMergeReadinessRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetMergeReadinessResponse:
@@ -5093,7 +5093,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: GetPendingReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetPendingReviewResponse:
@@ -5118,7 +5118,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: GetPullRequestListStatsRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetPullRequestListStatsResponse:
@@ -5143,7 +5143,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: GetPullRequestStackRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetPullRequestStackResponse:
@@ -5168,7 +5168,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: GetPullRequestNativeStackRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> GetPullRequestNativeStackResponse:
@@ -5193,7 +5193,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: ListBranchPullRequestsRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> ListBranchPullRequestsResponse:
@@ -5218,7 +5218,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: LookupPullRequestRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> LookupPullRequestResponse:
@@ -5243,7 +5243,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: PreviewReviewerPingRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> PreviewReviewerPingResponse:
         """
@@ -5266,7 +5266,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: ReadPullRequestImageRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> Iterator[ReadPullRequestImageResponse]:
         """
@@ -5293,7 +5293,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: RemoveReactionRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> RemoveReactionResponse:
         """
@@ -5316,7 +5316,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SearchCompletionsRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> SearchCompletionsResponse:
@@ -5341,7 +5341,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SearchReviewersRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
         use_get: bool = False,
     ) -> SearchReviewersResponse:
@@ -5366,7 +5366,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SendReviewerPingRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SendReviewerPingResponse:
         """
@@ -5389,7 +5389,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SetPullRequestDraftRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SetPullRequestDraftResponse:
         """
@@ -5412,7 +5412,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SetPullRequestStateRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SetPullRequestStateResponse:
         """
@@ -5435,7 +5435,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SetReviewThreadResolvedRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SetReviewThreadResolvedResponse:
         """
@@ -5458,7 +5458,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: StartPendingReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> StartPendingReviewResponse:
         """
@@ -5481,7 +5481,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SubmitPendingReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SubmitPendingReviewResponse:
         """
@@ -5504,7 +5504,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SubmitReviewRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SubmitReviewResponse:
         """
@@ -5528,7 +5528,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: SubmitReviewVerdictRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> SubmitReviewVerdictResponse:
         """
@@ -5551,7 +5551,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: UpdatePendingReviewCommentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> UpdatePendingReviewCommentResponse:
         """
@@ -5574,7 +5574,7 @@ class WorkspaceServiceClientSync(ConnectClientSync):
         self,
         request: UploadAttachmentRequest,
         *,
-        headers: Headers | Mapping[str, str] | None = None, 
+        headers: Headers | Mapping[str, str] | None = None,
         timeout_ms: int | None = None,
     ) -> UploadAttachmentResponse:
         """
