@@ -21,14 +21,11 @@ export interface FileBrowserPreferences {
 
 const DEFAULT_VIEWING_MARKER_MODE: ViewingMarkerMode = "unchecked";
 
-const DEFAULT_FILE_BROWSER_PREFERENCES: FileBrowserPreferences = {
-  sendViewingMarker: DEFAULT_VIEWING_MARKER_MODE,
-};
-
 const CHANGE_EVENT = `${FILE_BROWSER_STORAGE_KEY}-change`;
 
-function readFileBrowserPreferences(): FileBrowserPreferences {
-  if (typeof window === "undefined") return DEFAULT_FILE_BROWSER_PREFERENCES;
+/** Read the mode for rendering or delivery. Null means the preference could not be read. */
+export function readAvailableViewingMarkerMode(): ViewingMarkerMode | null {
+  if (typeof window === "undefined") return null;
   try {
     const parsed: unknown = JSON.parse(
       window.localStorage.getItem(FILE_BROWSER_STORAGE_KEY) ?? "null",
@@ -37,16 +34,16 @@ function readFileBrowserPreferences(): FileBrowserPreferences {
       typeof parsed === "object" && parsed !== null && "sendViewingMarker" in parsed
         ? parsed.sendViewingMarker
         : parsed;
-    if (mode === false || mode === "hidden") return { sendViewingMarker: "hidden" };
-    if (mode === "checked") return { sendViewingMarker: mode };
+    if (mode === false || mode === "hidden") return "hidden";
+    if (mode === "checked") return mode;
+    return DEFAULT_VIEWING_MARKER_MODE;
   } catch {
-    // Unavailable or malformed storage uses the default.
+    return null;
   }
-  return DEFAULT_FILE_BROWSER_PREFERENCES;
 }
 
 export function readViewingMarkerMode(): ViewingMarkerMode {
-  return readFileBrowserPreferences().sendViewingMarker;
+  return readAvailableViewingMarkerMode() ?? DEFAULT_VIEWING_MARKER_MODE;
 }
 
 /** Notify same-tab subscribers that the persisted `file_browser` preferences changed. */
@@ -90,5 +87,13 @@ export function useViewingMarkerMode(): ViewingMarkerMode {
     subscribeFileBrowserPreferences,
     readViewingMarkerMode,
     () => DEFAULT_VIEWING_MARKER_MODE,
+  );
+}
+
+export function useAvailableViewingMarkerMode(): ViewingMarkerMode | null {
+  return useSyncExternalStore(
+    subscribeFileBrowserPreferences,
+    readAvailableViewingMarkerMode,
+    () => null,
   );
 }

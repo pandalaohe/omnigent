@@ -1,9 +1,14 @@
 import { act, renderHook } from "@testing-library/react";
 import { type ReactNode, useMemo } from "react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { resetActiveViewingTargetsForTests } from "@/lib/activeViewingTarget";
-import { writeViewingMarkerMode } from "@/lib/fileBrowserPreferences";
+import {
+  publishActiveViewingTarget,
+  readEffectiveViewingTarget,
+  resetActiveViewingTargetsForTests,
+} from "@/lib/activeViewingTarget";
+import { FILE_BROWSER_STORAGE_KEY, writeViewingMarkerMode } from "@/lib/fileBrowserPreferences";
+import { applyViewingMarkerToOutgoing } from "@/lib/outgoingComposerMessage";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FileViewerContext } from "@/shell/FileViewerContext";
@@ -130,6 +135,52 @@ describe("useSessionViewingTarget", () => {
     act(() => result.current.toggleIncluded());
     expect(result.current.target).toEqual({ kind: "workspace", path: "README.md" });
     expect(result.current.included).toBe(true);
+  });
+
+  it("hides the chip and suppresses delivery when the mode cannot be read, then restores the choice", () => {
+    const info = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, workspace_sidebar_v2: true },
+    };
+    const target = { kind: "workspace", path: "README.md" } as const;
+    publishActiveViewingTarget("conv_1", target);
+    const { result, rerender } = renderHook(() => useSessionViewingTarget("conv_1"), {
+      wrapper: wrapWithTabs(info),
+    });
+    act(() => result.current.toggleIncluded());
+    expect(result.current).toMatchObject({ target, included: true });
+    act(() => writeViewingMarkerMode("hidden"));
+    expect(result.current.target).toBeNull();
+
+    const getItem = Storage.prototype.getItem;
+    const storage = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key,
+    ) {
+      if (key === FILE_BROWSER_STORAGE_KEY) {
+        throw new DOMException("Temporary read failure", "SecurityError");
+      }
+      return getItem.call(this, key);
+    });
+    try {
+      rerender();
+      expect(result.current).toMatchObject({ target: null, included: false });
+      expect(readEffectiveViewingTarget("conv_1")).toBeNull();
+      expect(readEffectiveViewingTarget("conv_1", { suppressed: false })).toBeNull();
+      const base = {
+        text: "Review this",
+        sendFiles: undefined,
+        parts: undefined,
+        replyDraft: undefined,
+      };
+      expect(applyViewingMarkerToOutgoing(base, target)).toEqual({ outgoing: base });
+    } finally {
+      storage.mockRestore();
+    }
+
+    act(() => writeViewingMarkerMode("unchecked"));
+    expect(result.current).toMatchObject({ target, included: true });
+    expect(readEffectiveViewingTarget("conv_1")).toEqual(target);
   });
 
   it("does not resurrect a stale tabs target when switching to the classic viewer with null path", async () => {

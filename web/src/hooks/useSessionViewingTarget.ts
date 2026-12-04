@@ -15,7 +15,7 @@ import {
   usePublishedViewingTarget,
   type ViewingTarget,
 } from "@/lib/activeViewingTarget";
-import { useViewingMarkerMode } from "@/lib/fileBrowserPreferences";
+import { useAvailableViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { ensureWorkspaceViewingSync } from "@/shell/workspaceTabsRouting";
@@ -27,8 +27,8 @@ export interface SessionViewingState {
 }
 
 export function useSessionViewingTarget(conversationId: string | undefined): SessionViewingState {
-  const mode = useViewingMarkerMode();
-  const enabled = mode !== "hidden";
+  const mode = useAvailableViewingMarkerMode();
+  const enabled = mode !== null && mode !== "hidden";
   const tabsSidebar = useTabsSidebar();
   const fileViewer = useContext(FileViewerContext);
   const publishedTarget = usePublishedViewingTarget(conversationId);
