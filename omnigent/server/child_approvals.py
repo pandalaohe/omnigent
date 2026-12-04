@@ -93,7 +93,9 @@ _active_offer_ids: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedC
 _active_offer_notices: WorkspaceScopedCache[tuple[str, str], tuple[str, str, list[str]]] = (
     WorkspaceScopedCache()
 )
-_mirror_tasks: WorkspaceScopedCache[asyncio.Task[None], None] = WorkspaceScopedCache()
+_mirror_tasks: WorkspaceScopedCache[asyncio.Task[None], asyncio.Task[None]] = (
+    WorkspaceScopedCache()
+)
 _notices: WorkspaceScopedCache[str, _OfferNotice] = WorkspaceScopedCache(
     lambda: TTLCache(maxsize=4096, ttl=OFFER_TIMEOUT_S + 300.0)
 )
@@ -2236,7 +2238,7 @@ def _schedule_mirror_to_ancestors(
     store: ConversationStore, session_id: str, event: dict[str, Any]
 ) -> asyncio.Task[None]:
     task = asyncio.create_task(_mirror_to_ancestors_best_effort(store, session_id, event))
-    _mirror_tasks[task] = None
+    _mirror_tasks[task] = task
     task.add_done_callback(lambda done: _mirror_tasks.pop(done, None))
     return task
 

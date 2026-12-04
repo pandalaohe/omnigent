@@ -4500,6 +4500,7 @@ async def test_native_notice_lost_forward_reply_reconciles_on_empty_heartbeat(tr
         AsyncMock(return_value=SimpleNamespace(post=slow_lost_post)),
     )
     in_flight_id = uuid4().hex
+    in_flight_pid = pending_inputs.make_pending_id(tree.root_id, in_flight_id)
     send_task = asyncio.create_task(
         tree.post_system_message(
             tree.root_id,
@@ -4509,25 +4510,43 @@ async def test_native_notice_lost_forward_reply_reconciles_on_empty_heartbeat(tr
             approval_notice_id=in_flight_id,
         )
     )
-    first_hb_done = asyncio.Event()
-    first_reconciled = asyncio.Event()
-    second_hb_gate = asyncio.Event()
+    hb_frame = (
+        'data: {"type": "session.heartbeat", "active_pending_ids": [], '
+        '"queued_pending_ids": []}\n\n'
+    )
+    hb1_done = asyncio.Event()
+    hb2_gate = asyncio.Event()
+    hb2_done = asyncio.Event()
+    hb3_gate = asyncio.Event()
+    hb3_done = asyncio.Event()
+    hb4_gate = asyncio.Event()
+    reconcile_count = 0
+    reconciled_event = asyncio.Event()
     real_reconcile = orchestration._reconcile_runner_input_leases
 
     async def spy_reconcile(*args, **kwargs):
+        nonlocal reconcile_count
         try:
             return await real_reconcile(*args, **kwargs)
         finally:
-            first_reconciled.set()
+            reconcile_count += 1
+            reconciled_event.set()
 
     monkeypatch.setattr(orchestration, "_reconcile_runner_input_leases", spy_reconcile)
 
-    class _TwoHeartbeatStream(httpx.AsyncByteStream):
+    class _FourHeartbeatStream(httpx.AsyncByteStream):
         async def __aiter__(self):
-            yield hb_sse.replace("data: [DONE]\n\n", "").encode()
-            first_hb_done.set()
-            await second_hb_gate.wait()
-            yield hb_sse.encode()
+            yield hb_frame.encode()
+            hb1_done.set()
+            await hb2_gate.wait()
+            # Delayed frame already in flight when POST fails must not retire late enrollment.
+            yield hb_frame.encode()
+            hb2_done.set()
+            await hb3_gate.wait()
+            yield hb_frame.encode()
+            hb3_done.set()
+            await hb4_gate.wait()
+            yield (hb_frame + "data: [DONE]\n\n").encode()
 
     try:
         await asyncio.wait_for(post_entered.wait(), timeout=2.0)
@@ -4536,7 +4555,7 @@ async def test_native_notice_lost_forward_reply_reconciles_on_empty_heartbeat(tr
             transport=httpx.MockTransport(
                 lambda _req: httpx.Response(
                     200,
-                    stream=_TwoHeartbeatStream(),
+                    stream=_FourHeartbeatStream(),
                     headers={"content-type": "text/event-stream"},
                 )
             ),
@@ -4544,18 +4563,113 @@ async def test_native_notice_lost_forward_reply_reconciles_on_empty_heartbeat(tr
             relay_task = asyncio.create_task(
                 orchestration._relay_runner_stream_once(tree.root_id, live_relay, tree.store)
             )
-            await asyncio.wait_for(first_hb_done.wait(), timeout=2.0)
-            await asyncio.wait_for(first_reconciled.wait(), timeout=2.0)
-            # First heartbeat during forward_requested must not settle the in-flight notice.
+            await asyncio.wait_for(hb1_done.wait(), timeout=2.0)
+            await asyncio.wait_for(reconciled_event.wait(), timeout=2.0)
+            reconciled_event.clear()
             assert pending_inputs.runtime_notice_is_queued(tree.root_id, in_flight_id)
+
             post_release.set()
             assert await asyncio.wait_for(send_task, timeout=2.0) is True
-            second_hb_gate.set()
+            attempt_id = pending_inputs.delivery_attributes_for(tree.root_id, in_flight_pid)[
+                "delivery_attempt_id"
+            ]
+
+            # Delayed empty heartbeat before a newer snapshot must keep the notice claimable.
+            hb2_gate.set()
+            await asyncio.wait_for(hb2_done.wait(), timeout=2.0)
+            await asyncio.wait_for(reconciled_event.wait(), timeout=2.0)
+            reconciled_event.clear()
+            assert pending_inputs.runtime_notice_is_queued(tree.root_id, in_flight_id)
+            assert pending_inputs.claim_runner_input(
+                tree.root_id, in_flight_pid, "claim-delayed-hb", expected_attempt_id=attempt_id
+            )
+            pending_inputs.resolve(tree.root_id, in_flight_pid)
+
+            fresh_id = uuid4().hex
+            fresh_pid = pending_inputs.record(
+                tree.root_id,
+                [{"type": "input_text", "text": "[System: approval offered 3.]"}],
+                stable_id=fresh_id,
+                native_harness="codex-native",
+                runtime_notice=True,
+                notice_item=True,
+            )
+            pending_inputs.enable_runner_lease(tree.root_id, fresh_pid)
+            pending_inputs.mark_delivery_stage(tree.root_id, fresh_pid, "forward_ambiguous")
+            orchestration._enroll_ambiguous_input_for_reconcile(tree.root_id, fresh_pid)
+
+            older_pid = pending_inputs.record(
+                tree.root_id,
+                [{"type": "input_text", "text": "[System: older.]"}],
+                stable_id=uuid4().hex,
+                native_harness="codex-native",
+                runtime_notice=True,
+                notice_item=True,
+            )
+            pending_inputs.enable_runner_lease(tree.root_id, older_pid)
+            pending_inputs.mark_delivery_stage(tree.root_id, older_pid, "forward_accepted")
+            settle_entered = asyncio.Event()
+            settle_release = asyncio.Event()
+            real_settle = orchestration._settle_lost_runner_input
+
+            async def slow_settle(store_arg, sid_arg, pid_arg, *args, **kwargs):
+                if pid_arg == older_pid:
+                    settle_entered.set()
+                    await settle_release.wait()
+                return await real_settle(store_arg, sid_arg, pid_arg, *args, **kwargs)
+
+            monkeypatch.setattr(orchestration, "_settle_lost_runner_input", slow_settle)
+            concurrent_id = uuid4().hex
+            concurrent_pid = pending_inputs.record(
+                tree.root_id,
+                [{"type": "input_text", "text": "[System: concurrent.]"}],
+                stable_id=concurrent_id,
+                native_harness="codex-native",
+                runtime_notice=True,
+                notice_item=True,
+            )
+            pending_inputs.enable_runner_lease(tree.root_id, concurrent_pid)
+            pending_inputs.mark_delivery_stage(tree.root_id, concurrent_pid, "forward_requested")
+            prev_set = {older_pid}
+            def_set: set[str] = set()
+            reconcile_task = asyncio.create_task(
+                orchestration._reconcile_runner_input_leases(
+                    tree.store,
+                    tree.root_id,
+                    {"active_pending_ids": [], "queued_pending_ids": []},
+                    prev_set,
+                    def_set,
+                )
+            )
+            await asyncio.wait_for(settle_entered.wait(), timeout=2.0)
+            pending_inputs.mark_delivery_stage(tree.root_id, concurrent_pid, "forward_ambiguous")
+            def_set.add(concurrent_pid)
+            settle_release.set()
+            await asyncio.wait_for(reconcile_task, timeout=2.0)
+            assert concurrent_pid in def_set
+            await orchestration._reconcile_runner_input_leases(
+                tree.store,
+                tree.root_id,
+                {"active_pending_ids": [], "queued_pending_ids": []},
+                prev_set,
+                def_set,
+            )
+            assert concurrent_pid in prev_set
+
+            # hb3 promotes fresh_pid; hb4 (causally newer) settles it.
+            hb3_gate.set()
+            await asyncio.wait_for(hb3_done.wait(), timeout=2.0)
+            await asyncio.wait_for(reconciled_event.wait(), timeout=2.0)
+            reconciled_event.clear()
+            assert pending_inputs.runtime_notice_is_queued(tree.root_id, fresh_id)
+            hb4_gate.set()
             await asyncio.wait_for(relay_task, timeout=2.0)
-        assert not pending_inputs.runtime_notice_is_queued(tree.root_id, in_flight_id)
+        assert not pending_inputs.runtime_notice_is_queued(tree.root_id, fresh_id)
     finally:
         post_release.set()
-        second_hb_gate.set()
+        hb2_gate.set()
+        hb3_gate.set()
+        hb4_gate.set()
         await asyncio.gather(send_task, return_exceptions=True)
 
 
@@ -4625,21 +4739,22 @@ async def test_sdk_notice_persistence_survives_transient_store_failure_and_retri
     assert persisted_msgs[0].data.runtime_notice is True
     assert (tree.root_id, stable_id) not in approvals._sdk_offer_texts
 
-    # A single completion event on the relay recovers even when the outage outlasts inline retries.
+    # A single completion event on the relay recovers even after the backoff schedule exhausts.
     monkeypatch.setattr(orchestration, "_SDK_NOTICE_PERSIST_RETRY_DELAY_S", 0.01)
-    monkeypatch.setattr(orchestration, "_SDK_NOTICE_PERSIST_BG_DELAYS_S", (0.02, 0.02))
+    monkeypatch.setattr(orchestration, "_SDK_NOTICE_PERSIST_BG_DELAYS_S", (0.01,))
+    monkeypatch.setattr(orchestration, "_SDK_NOTICE_PERSIST_POLL_DELAY_S", 0.01)
     retry_id = uuid4().hex
     approvals.mark_sdk_offer_notice(tree.root_id, retry_id, text="[System: approval retry.]")
     retry_attempts = 0
 
-    def fail_four_times_then_append(*args, **kwargs):
+    def fail_six_times_then_append(*args, **kwargs):
         nonlocal retry_attempts
         retry_attempts += 1
-        if retry_attempts <= 4:
+        if retry_attempts <= 6:
             raise RuntimeError("transient outage")
         return real_append(*args, **kwargs)
 
-    monkeypatch.setattr(tree.store, "append", fail_four_times_then_append)
+    monkeypatch.setattr(tree.store, "append", fail_six_times_then_append)
     completed_payload = json.dumps(
         {
             "type": "response.completed",
@@ -4661,8 +4776,27 @@ async def test_sdk_notice_persistence_survives_transient_store_failure_and_retri
     await poll_until_async(
         lambda: tree.store.get_item(tree.root_id, retry_id) is not None, timeout_s=2.0
     )
-    assert retry_attempts == 5
+    assert retry_attempts == 7
     assert (tree.root_id, retry_id) not in approvals._sdk_offer_texts
+
+    # Cross-workspace shutdown cancels mirror and SDK persist tasks created in other workspaces.
+    from omnigent.db.db_models import workspace_scope
+
+    other_task_blocker = asyncio.Event()
+
+    async def hold():
+        await other_task_blocker.wait()
+
+    with workspace_scope(999999):
+        other_mirror_task = asyncio.create_task(hold())
+        approvals._mirror_tasks[other_mirror_task] = other_mirror_task
+        other_persist_task = asyncio.create_task(hold())
+        orchestration._sdk_notice_persist_tasks[("conv_other_ws", uuid4().hex)] = (
+            other_persist_task
+        )
+    await orchestration.cancel_detached_elicitation_tasks()
+    assert other_mirror_task.cancelled()
+    assert other_persist_task.cancelled()
 
 
 async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_stalls(

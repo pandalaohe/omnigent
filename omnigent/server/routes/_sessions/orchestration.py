@@ -1655,7 +1655,7 @@ def _schedule_mirror_resolved_to_ancestors(
             answered_by=answered_by,
         )
     )
-    _mirror_tasks[task] = None
+    _mirror_tasks[task] = task
     task.add_done_callback(lambda done: _mirror_tasks.pop(done, None))
     return task
 
@@ -1674,7 +1674,11 @@ async def cancel_detached_elicitation_tasks() -> None:
     """
     from omnigent.server.child_approvals import _mirror_tasks
 
-    tasks = [*_detached_elicitation_tasks, *_mirror_tasks, *_sdk_notice_persist_tasks.values()]
+    tasks = [
+        *_detached_elicitation_tasks,
+        *_mirror_tasks.all_values(),
+        *_sdk_notice_persist_tasks.all_values(),
+    ]
     if not tasks:
         return
     for task in tasks:
@@ -7070,17 +7074,20 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
 _SDK_NOTICE_PERSIST_ATTEMPTS = 3
 _SDK_NOTICE_PERSIST_RETRY_DELAY_S = 0.05
 _SDK_NOTICE_PERSIST_BG_DELAYS_S = (0.2, 0.5, 1.0, 2.0, 5.0)
+_SDK_NOTICE_PERSIST_POLL_DELAY_S = 15.0
 _sdk_notice_persist_tasks: WorkspaceScopedCache[tuple[str, str], asyncio.Task[None]] = (
     WorkspaceScopedCache()
 )
-_relay_reconcile_enrollments: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
+_relay_reconcile_enrollments: WorkspaceScopedCache[str, tuple[set[str], set[str]]] = (
+    WorkspaceScopedCache()
+)
 
 
 def _enroll_ambiguous_input_for_reconcile(session_id: str, pending_id: str) -> None:
-    """Include an input whose forward finished ambiguously in the active relay check."""
+    """Defer a newly ambiguous input by one heartbeat so stale frames cannot retire it."""
     enrolled = _relay_reconcile_enrollments.get(session_id)
     if enrolled is not None and pending_id in pending_inputs.runner_accepted_ids(session_id):
-        enrolled.add(pending_id)
+        enrolled[1].add(pending_id)
 
 
 def _schedule_sdk_approval_notice_persist_retry(
@@ -7088,7 +7095,7 @@ def _schedule_sdk_approval_notice_persist_retry(
     session_id: str,
     event: Mapping[str, Any],
 ) -> None:
-    """Retry persisting a completed SDK approval notice if inline attempts hit an outage."""
+    """Retry persisting a completed SDK approval notice across the retention window."""
     stable_id = input_attributes(event).get("input_stable_id")
     if not isinstance(stable_id, str) or not stable_id:
         return
@@ -7099,8 +7106,19 @@ def _schedule_sdk_approval_notice_persist_retry(
     event_copy = dict(event)
 
     async def _retry() -> None:
-        for delay in _SDK_NOTICE_PERSIST_BG_DELAYS_S:
-            await asyncio.sleep(delay)
+        from omnigent.server.child_approvals import (
+            OFFER_TIMEOUT_S,
+            get_sdk_offer_notice_text,
+        )
+
+        deadline = time.monotonic() + OFFER_TIMEOUT_S + 300.0
+        delays = iter(_SDK_NOTICE_PERSIST_BG_DELAYS_S)
+        while get_sdk_offer_notice_text(session_id, stable_id) is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            delay = next(delays, _SDK_NOTICE_PERSIST_POLL_DELAY_S)
+            await asyncio.sleep(min(delay, remaining))
             if await _persist_confirmed_sdk_approval_notice(
                 conversation_store, session_id, event_copy
             ):
@@ -7527,6 +7545,7 @@ async def _reconcile_runner_input_leases(
     session_id: str,
     event: Mapping[str, Any],
     previous_ids: set[str],
+    deferred_ids: set[str] | None = None,
 ) -> None:
     active, queued = event.get("active_pending_ids"), event.get("queued_pending_ids")
     if not isinstance(active, list) or not isinstance(queued, list):
@@ -7541,12 +7560,18 @@ async def _reconcile_runner_input_leases(
             session_id,
             {"type": "session.input.sending", "pending_id": pending_id, "since_ms": since},
         )
-    for pending_id in previous_ids.difference(held_ids):
+    # Drain and promote before any await so concurrent enrollments survive settlement.
+    to_settle = list(previous_ids.difference(held_ids))
+    previous_ids.clear()
+    if deferred_ids:
+        promoted = deferred_ids.difference(held_ids)
+        deferred_ids.clear()
+        previous_ids.update(promoted)
+    for pending_id in to_settle:
         if pending_inputs.runner_lease_remaining(session_id, pending_id) is not None:
             await _settle_lost_runner_input(
                 conversation_store, session_id, pending_id, "native_input_runner_lost"
             )
-    previous_ids.clear()
 
 
 async def _commit_undelivered_input_content(
@@ -14838,7 +14863,9 @@ async def _relay_runner_stream_once(
     _relay_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
     heartbeat_seen = False
     previous_pending_ids = pending_inputs.runner_accepted_ids(session_id)
-    _relay_reconcile_enrollments[session_id] = previous_pending_ids
+    deferred_ambiguous_ids: set[str] = set()
+    enrollment_slot = (previous_pending_ids, deferred_ambiguous_ids)
+    _relay_reconcile_enrollments[session_id] = enrollment_slot
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
         # status edges and input-only failures are handled below; an older runner
@@ -15019,6 +15046,7 @@ async def _relay_runner_stream_once(
                                 session_id,
                                 event,
                                 previous_pending_ids,
+                                deferred_ambiguous_ids,
                             )
                         continue
 
@@ -15956,7 +15984,7 @@ async def _relay_runner_stream_once(
     except asyncio.CancelledError:
         raise
     finally:
-        if _relay_reconcile_enrollments.get(session_id) is previous_pending_ids:
+        if _relay_reconcile_enrollments.get(session_id) is enrollment_slot:
             _relay_reconcile_enrollments.pop(session_id, None)
         _logger.info(
             "Relay: task exiting for session=%s",
