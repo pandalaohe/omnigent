@@ -281,7 +281,17 @@ async def test_only_nothing_admits_excludes_the_external_link(
                 "native_generation": 1,
             }
             assert await _post_status(env.client, child_id, "running", **turn)
+            observer = AsyncMock(wraps=observe_external_admission)
+            patch.setattr(
+                "omnigent.server.session_choice_runtime.observe_external_admission", observer
+            )
             assert await _post_status(env.client, child_id, "failed", output=refusal, **turn)
+            observer.assert_awaited_once()
+            observed = observer.await_args
+            assert observed is not None
+            assert observed.args[1].id == child_id
+            assert observed.args[2] == refusal and observed.kwargs["status"] == "failed"
+            assert observed.kwargs["from_runner"] is True
     else:
         response = await env.client.post(
             f"/v1/sessions/{child_id}/events",
@@ -544,8 +554,13 @@ async def test_external_stop_exemption_shared_paths_and_running_attribution(
     assert identity.pool == "account-a"
     assert running["account-a"] == (conv.id,)
 
+    control_agent = await create_test_agent(
+        client,
+        name="locally-admitted",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
     control = env.store.create_conversation(
-        harness_override="codex-native",
+        agent_id=control_agent["id"],
         host_id=HOST,
         workspace="/opt/work/omnigent/fork/session-choice",
         labels={CHOICE_LABEL: json.dumps({"pool": "account-a"})},
