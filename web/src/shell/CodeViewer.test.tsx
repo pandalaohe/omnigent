@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactNode, useMemo } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -211,6 +211,7 @@ interface RenderViewerOpts {
   searchOpen?: boolean;
   setSearchOpen?: (open: boolean) => void;
   ownsFindShortcut?: () => boolean;
+  tocOpen?: boolean;
 }
 
 const MINIMAL_NB = JSON.stringify({
@@ -1864,6 +1865,38 @@ describe("large Markdown source fallback", () => {
     fireEvent.click(screen.getByRole("button", { name: /switch to edit mode/i }));
     expect(onRequestEditMode).toHaveBeenCalledOnce();
   });
+
+  it("chunks the preview's blocks and keeps every heading in the table of contents", async () => {
+    const blocks = Array.from({ length: 70 }, (_, i) => (i % 10 ? `para ${i}` : `## Part ${i}`));
+    renderViewer(blocks.join("\n\n"), true, "large.md", {
+      viewMode: "preview",
+      markdownSourceFallback: true,
+      tocOpen: true,
+    });
+    const nav = await screen.findByRole("navigation", { name: "Table of contents" });
+    expect(within(nav).getAllByRole("button", { name: /Part/ })).toHaveLength(7);
+    const root = document.querySelector(".markdown-preview");
+    expect([...(root?.children ?? [])].map((chunk) => chunk.children.length)).toEqual([32, 32, 6]);
+    expect(root?.querySelectorAll(":scope > :not([data-md-chunk])")).toHaveLength(0);
+  });
+});
+
+it("reuses a large document's rendered preview across remounts", async () => {
+  const big = (title: string) => `# ${title}\n\n${"word ".repeat(15_000)}`;
+  const parsesOnMount = async (content: string, opts: ViewerOptions = {}) => {
+    slugRuns.count = 0;
+    const view = renderViewer(content, true, "big.md", { viewMode: "preview", ...opts });
+    await screen.findByRole("heading");
+    view.unmount();
+    return slugRuns.count;
+  };
+  expect(await parsesOnMount(big("Cached"))).toBeGreaterThan(0);
+  expect(await parsesOnMount(big("Cached"))).toBe(0);
+  // Chunking is part of the key, so the deferred preview is not the cached plain one.
+  expect(await parsesOnMount(big("Cached"), { markdownSourceFallback: true })).toBeGreaterThan(0);
+  expect(await parsesOnMount(big("Other"))).toBeGreaterThan(0);
+  expect(await parsesOnMount("# Small")).toBeGreaterThan(0);
+  expect(await parsesOnMount("# Small")).toBeGreaterThan(0);
 });
 
 it("does not re-parse the Markdown preview when only unrelated props change", async () => {
@@ -1879,6 +1912,7 @@ it("does not re-parse the Markdown preview when only unrelated props change", as
   expect(document.querySelector(".markdown-preview")?.className).not.toContain(
     "content-visibility",
   );
+  expect(document.querySelector("[data-md-chunk]")).toBeNull();
   view.rerender(viewerElement("# Changed", true, "notes.md", opts));
   expect(await screen.findByRole("heading", { name: "Changed" })).toBeVisible();
   expect(slugRuns.count).toBeGreaterThan(parsesAfterMount);

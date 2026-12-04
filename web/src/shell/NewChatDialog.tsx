@@ -3356,9 +3356,14 @@ function NewChatLandingContent({
 
   // The chip inserter comes from useMentionBrowser, set up further down.
   const attachPastedFilesRef = useRef<
-    (files: File[], target: ComposerTextTarget, trayFiles: File[]) => File[]
-  >(() => []);
+    (
+      files: File[],
+      target: ComposerTextTarget,
+      trayFiles: File[],
+    ) => { placed: File[]; refused: File[] }
+  >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
+  const dechipFileRef = useRef<(file: File) => void>(() => {});
 
   // Attachments for the first message — same affordances as the in-session
   // composer (paperclip + paste); carried to ChatPage via the pending
@@ -3374,7 +3379,6 @@ function NewChatLandingContent({
     addFiles,
     removeFile: removeAttachment,
     restoreFiles,
-    appendFiles,
     onPaste,
     clearError,
   } = useComposerAttachments({
@@ -3397,6 +3401,10 @@ function NewChatLandingContent({
         setMessage(outcome.text);
         pendingCaretRef.current = { caret: outcome.caret };
       }
+    },
+    // A file leaving the tray turns its chips back into plain text.
+    onRemoved: (removed) => {
+      for (const file of removed) dechipFileRef.current(file);
     },
     onPasteChips:
       composerEngine === "codemirror"
@@ -7373,6 +7381,7 @@ function NewChatLandingContent({
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    dechipFile,
     mentionTokens,
     ownedChipTokens,
     resetMentions,
@@ -7389,20 +7398,13 @@ function NewChatLandingContent({
     setText: setMessage,
     textareaRef,
     initialMentions: restoresDraftText ? restoredDraft?.mentions : undefined,
-    onDemoteChips: appendFiles,
   });
   clearTaggedMentionsRef.current = resetMentions;
   // The draft snapshot is built above the hook; add the tags it owns.
   draftRef.current.mentions = { files: mentionedItems, sessions: mentionedSessions };
   attachPastedFilesRef.current = attachPastedFiles;
   chipTokensRef.current = ownedChipTokens;
-  // Pasted chips send their files with the tray's; a chip's file goes only while its token is in the message.
-  const attachedFiles = [
-    ...files,
-    ...presentMentions(mentionedAttachments, [message]).map((attachment) => attachment.file),
-  ];
-  // The draft a sibling or new session picks up carries live chips as tray files.
-  draftRef.current.files = attachedFiles;
+  dechipFileRef.current = dechipFile;
   const skillCommandNames = useMemo(() => Object.keys(skillCommands), [skillCommands]);
   const taggedMentions = useMemo(
     () =>
@@ -7419,7 +7421,7 @@ function NewChatLandingContent({
   const highlight = useComposerHighlight({
     value: message,
     commandNames: skillCommandNames,
-    enabled: attachedFiles.length === 0,
+    enabled: files.length === 0,
     nativeShell: supportsNativeShellInput(skillsHarness) ? skillsHarness : null,
     classifyValue: sanitizeInitialPrompt(message),
     mentionTokens,
@@ -7685,7 +7687,7 @@ function NewChatLandingContent({
         message: "This project's configured agent is unavailable — pick an agent to continue",
       };
     }
-    if (message.trim().length === 0 && attachedFiles.length === 0) {
+    if (message.trim().length === 0 && files.length === 0) {
       return { field: "other", message: "Enter a message to get started" };
     }
     if (selectedAgent == null || creating) return { field: "other", message: null };
@@ -8073,7 +8075,6 @@ function NewChatLandingContent({
       addNestedSessionDraft(queryClient, provisional.id, siblingSource, clearNestedDraft);
       if (onScreenRef.current) setNestedProvisional(provisional);
     }
-    // The relinquished message's pasted chips go with its tray files: the temporary draft holds the same Files.
     const originalDraft =
       temporaryConversationId && !hasPendingLocalMessage(temporaryConversationId)
         ? { ...draftRef.current, message: "", files: [] }
@@ -8473,7 +8474,7 @@ function NewChatLandingContent({
         const bundled = await createBundledSession(
           bundle,
           metadata,
-          serverOwnsInitialInput ? attachedFiles : [],
+          serverOwnsInitialInput ? files : [],
         );
         for (const warning of bundled.warnings ?? []) showToast(warning);
         data = { id: bundled.id };
@@ -9665,7 +9666,7 @@ function NewChatLandingContent({
               onActiveInputChange={bindTextarea}
               appearance={composerAppearance}
               hasContent={
-                attachedFiles.length > 0 ||
+                files.length > 0 ||
                 mentionedItems.length > 0 ||
                 mentionedSessions.length > 0 ||
                 attachmentError !== null

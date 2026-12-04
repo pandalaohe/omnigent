@@ -229,6 +229,50 @@ _KEEP_WARM_UPDATE_APPROVAL_SPEC = FunctionPolicySpec(
     ),
 )
 
+
+def _required_approval_specs(
+    conversation: Conversation | None, harness: str | None
+) -> tuple[FunctionPolicySpec, ...]:
+    """
+    The approval guards appended to *conversation*'s engine.
+
+    Adding a policy always asks. A session whose own mode doesn't ask a person, one
+    that skips approval or runs in Claude Code's auto mode, gets the scheduled-task
+    check instead of the review, so malformed changes are still refused.
+
+    :param conversation: The refreshed conversation row, or ``None`` when there is none.
+    :param harness: The harness the session runs, e.g. ``"claude-native"``.
+    :returns: The guard specs, in evaluation order.
+    """
+    from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
+
+    if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
+        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
+    return _REQUIRED_APPROVAL_SPECS
+
+
+def _session_harness(conversation: Conversation | None, spec: AgentSpec) -> str | None:
+    """
+    The harness *conversation* runs, as the server resolves a native session's.
+
+    A native wrapper's label wins, since a wrapper-only session can keep a non-native
+    agent declaration; then the session's harness override, then the agent's executor.
+
+    :param conversation: The refreshed conversation row, or ``None`` when there is none.
+    :param spec: The agent spec the session runs, the child's for a sub-agent.
+    :returns: The harness, e.g. ``"claude-native"``.
+    """
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+
+    if conversation is None:
+        return spec.executor.harness_kind
+    wrapper = native_coding_agent_for_wrapper_label(conversation.labels.get(WRAPPER_LABEL_KEY))
+    if wrapper is not None:
+        return wrapper.harness
+    return conversation.harness_override or spec.executor.harness_kind
+
+
 # The policy caches below are pure caches over the DB and are reached from
 # ``asyncio.to_thread`` workers, so they reset themselves if the backing
 # cache ever raises instead of turning every evaluation into a deny.
@@ -816,7 +860,6 @@ def build_policy_engine(
         )
         or instruction_approval_configured
     )
-
     label_defs = dict((guardrails.labels or {}) if guardrails else {})
     # One conversation read (``conv``, resolved above for policy
     # inheritance) and ONE spawn-tree load feed everything below: labels,

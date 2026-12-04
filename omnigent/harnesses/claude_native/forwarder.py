@@ -7270,6 +7270,16 @@ async def _forward_available_status_events(
                 extra={"session_id": session_id},
             )
             return durable
+        with contextlib.suppress(Exception):
+            _logger.info(
+                "Claude native hook status forwarded: session=%s status=%s "
+                "source=%s background_tasks=%s",
+                session_id,
+                status,
+                record.event_name,
+                record.background_task_summary,
+                extra={"session_id": session_id},
+            )
         retry_tracker.clear(retry_key)
         if status_response_id is not None and not superseded:
             # The turn ended — record its id as a pending settle so a later

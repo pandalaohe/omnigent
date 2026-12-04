@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +11,7 @@ import {
   writePanelSizePreference,
   writeWideLayoutSetting,
 } from "@/lib/panelSizePreferences";
-import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { writeWidenWorkspaceForContent } from "@/lib/workspacePanelPreferences";
 import {
   type InlinePanelContent,
@@ -139,6 +140,33 @@ describe("useResizableInlinePanel no-kind / legacy fallback", () => {
     const second = renderHook(() => useResizableInlinePanel("conv_other_root"));
     expect(second.result.current.panelWidth).toBe(680);
     second.unmount();
+  });
+
+  it("resizes the incoming session even before its width-store effect runs", () => {
+    const from = "conv_width_from";
+    const to = "conv_width_to";
+    writeSessionWorkspaceState(from, { widthPx: 320 });
+    writeSessionWorkspaceState(to, { widthPx: 420 });
+    const { rerender } = renderHook(
+      ({ sessionId }) => {
+        const panel = useResizableInlinePanel(sessionId);
+        useLayoutEffect(() => {
+          if (sessionId === to) {
+            panel.handleProps.onKeyDown({
+              key: "ArrowLeft",
+              preventDefault: () => {},
+            } as React.KeyboardEvent);
+          }
+        }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+        return panel;
+      },
+      { initialProps: { sessionId: from } },
+    );
+
+    rerender({ sessionId: to });
+
+    expect(readSessionWorkspaceState(from).widthPx).toBe(320);
+    expect(readSessionWorkspaceState(to).widthPx).toBe(440);
   });
 
   it("re-derives on resize: clamps down on shrink, springs back on widen", () => {
@@ -472,6 +500,64 @@ describe("useResizableInlinePanel drag overlay and #15249 guard", () => {
       (c): c is HTMLElement =>
         c instanceof HTMLElement && c.style.position === "fixed" && c.style.zIndex === "2147483647",
     ) ?? null;
+
+  it("ignores drag input while persistence is disabled for a tentative key", () => {
+    const sessionId = "conv_tentative";
+    const { result, unmount } = renderHook(() =>
+      useResizableInlinePanel(sessionId, undefined, undefined, 0, false),
+    );
+    const initialWidth = result.current.panelWidth;
+    expect(result.current.handleProps["aria-disabled"]).toBe(true);
+    expect(result.current.handleProps.tabIndex).toBe(-1);
+
+    act(() =>
+      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+    );
+    expect(overlaySelector()).toBeNull();
+
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 100 }));
+      window.dispatchEvent(new MouseEvent("mouseup"));
+    });
+    expect(result.current.panelWidth).toBe(initialWidth);
+    expect(readSessionWorkspaceState(sessionId).widthPx).toBeUndefined();
+    unmount();
+  });
+
+  it.each([
+    [false, true],
+    [true, true],
+    [false, false],
+  ])(
+    "does not carry a drag across a session switch (same root: %s, pending: %s)",
+    async (sameRoot, pending) => {
+      const from = "conv_drag_from";
+      const to = sameRoot ? from : "conv_drag_to";
+      writeSessionWorkspaceState(from, { widthPx: 320 });
+      if (!sameRoot) writeSessionWorkspaceState(to, { widthPx: 420 });
+      const { result, rerender } = renderHook(
+        ({ sessionId, persistEnabled }) =>
+          useResizableInlinePanel(sessionId, undefined, undefined, 0, persistEnabled),
+        { initialProps: { sessionId: from, persistEnabled: true } },
+      );
+      act(() =>
+        result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+      );
+      act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 })));
+      await waitFor(() => expect(result.current.panelWidth).toBe(800));
+      if (pending) rerender({ sessionId: to, persistEnabled: false });
+      rerender({ sessionId: to, persistEnabled: true });
+      expect(result.current.panelWidth).toBe(sameRoot ? 320 : 420);
+      act(() => {
+        window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1300 }));
+        window.dispatchEvent(new MouseEvent("mouseup"));
+      });
+      expect(readSessionWorkspaceState(from).widthPx).toBe(320);
+      expect(readSessionWorkspaceState(to).widthPx).toBe(sameRoot ? 320 : 420);
+      expect(result.current.isDragging).toBe(false);
+      expect(overlaySelector()).toBeNull();
+    },
+  );
 
   it("ends and reverts a drag when sessionId changes or persistEnabled turns false", async () => {
     const { result, rerender, unmount } = renderHook(

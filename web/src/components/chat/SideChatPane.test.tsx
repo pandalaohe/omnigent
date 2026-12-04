@@ -1379,9 +1379,9 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).toHaveBeenCalledTimes(1);
   });
 
-  it("steers a follow-up into the running side chat when Always steer is on", () => {
+  it.each([false, true])("steers mid-turn (full session: %s)", (fullSession) => {
     writeAlwaysSteer(true);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "Steer this side answer" } });
     fireEvent.keyDown(input, { key: "Enter" });
@@ -1396,9 +1396,9 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).not.toHaveBeenCalled();
   });
 
-  it("queues a follow-up with Mod+Enter when Always steer is on, and sends it when the turn ends", async () => {
+  it.each([false, true])("queues with Mod+Enter (full session: %s)", async (fullSession) => {
     writeAlwaysSteer(true);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "After this answer" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
@@ -1437,21 +1437,27 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).toHaveBeenLastCalledWith(childId, "codex_turn_side");
   });
 
-  it("queues a follow-up while the side chat runs and sends it when the turn ends", async () => {
+  it.each([false, true])("queues, then drains (full session: %s)", async (fullSession) => {
     writeAlwaysSteer(false);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     expect(screen.queryByTestId("side-chat-send")).toBeNull();
     fireEvent.change(input, { target: { value: "Also check the tests" } });
     expect(screen.queryByTestId("side-chat-interrupt")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Send side question" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: fullSession ? "Send message" : "Send side question" }),
+    );
 
     expect(send).not.toHaveBeenCalled();
     expect(input).toHaveValue("");
     expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent(
       "Also check the tests",
     );
-    expect(screen.getByRole("button", { name: "Interrupt side chat" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", {
+        name: fullSession ? "Interrupt session" : "Interrupt side chat",
+      }),
+    ).toBeEnabled();
     expect(useChatStore.getState().queuedMessages).toEqual([
       expect.objectContaining({ conversationId: childId, agentId: "agent_side" }),
     ]);
@@ -1467,29 +1473,38 @@ describe("side-chat interrupt", () => {
     expect(screen.queryByRole("list", { name: "Queued messages" })).toBeNull();
   });
 
-  it("drains a queued follow-up after its side-chat tab unmounts", async () => {
-    writeAlwaysSteer(false);
-    const view = renderPane(<SideChatPane childId={childId} />);
-    const input = screen.getByTestId("side-chat-input");
-    fireEvent.change(input, { target: { value: "Send after I switch tabs" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    view.unmount();
-    expect(send).not.toHaveBeenCalled();
+  it.each([
+    { fullSession: false, activeConversationId: "conv_main" },
+    { fullSession: false, activeConversationId: childId },
+    { fullSession: true, activeConversationId: "conv_main" },
+    { fullSession: true, activeConversationId: childId },
+  ])(
+    "drains after unmount (full session: $fullSession, active: $activeConversationId)",
+    async ({ fullSession, activeConversationId }) => {
+      useChatStore.setState({ conversationId: activeConversationId });
+      writeAlwaysSteer(false);
+      const view = renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
+      const input = screen.getByTestId("side-chat-input");
+      fireEvent.change(input, { target: { value: "Send after I switch tabs" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      view.unmount();
+      expect(send).not.toHaveBeenCalled();
 
-    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
-    await waitFor(() => expect(send).toHaveBeenCalledOnce());
-    expect(send).toHaveBeenCalledWith(
-      "Send after I switch tabs",
-      "agent_side",
-      undefined,
-      expect.objectContaining({ pinnedConversationId: childId }),
-    );
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-  });
+      conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+      await waitFor(() => expect(send).toHaveBeenCalledOnce());
+      expect(send).toHaveBeenCalledWith(
+        "Send after I switch tabs",
+        "agent_side",
+        undefined,
+        expect.objectContaining({ pinnedConversationId: childId }),
+      );
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    },
+  );
 
-  it("edits, steers, and steers all queued follow-ups like the main composer", () => {
+  it.each([false, true])("edits and steers its queue (full session: %s)", (fullSession) => {
     writeAlwaysSteer(false);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     for (const text of ["first", "second", "third"]) {
       fireEvent.change(input, { target: { value: text } });
@@ -1514,7 +1529,7 @@ describe("side-chat interrupt", () => {
     expect(useChatStore.getState().queuedMessages).toEqual([]);
   });
 
-  it("restores a queued follow-up's quote when it is edited", () => {
+  it.each([false, true])("restores a queued quote (full session: %s)", (fullSession) => {
     writeAlwaysSteer(false);
     useChatStore.setState({
       sideChatComposers: {
@@ -1525,7 +1540,7 @@ describe("side-chat interrupt", () => {
         },
       },
     });
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.queryByRole("textbox", { name: "Reply text before quote 1" })).toBeNull();
@@ -1572,18 +1587,17 @@ describe("side-chat interrupt", () => {
     expect(input).toHaveValue("/compact");
   });
 
-  it("keeps a running grid session's draft until its turn ends", () => {
+  it("keeps a full session's draft without interrupting on Escape", () => {
     renderPane(<SideChatPane childId={childId} fullSession />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "Wait for this turn" } });
-    fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.keyDown(input, { key: "Escape" });
 
     expect(send).not.toHaveBeenCalled();
     expect(sessionsApi.interrupt).not.toHaveBeenCalled();
     expect(input).toHaveValue("Wait for this turn");
-    expect(screen.queryByTestId("side-chat-send")).toBeNull();
-    expect(screen.getByRole("button", { name: "Interrupt session" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+    expect(screen.queryByTestId("side-chat-interrupt")).toBeNull();
   });
 
   it.each([
@@ -2602,6 +2616,37 @@ describe("history a side chat copied from its parent", () => {
     expect(screen.queryByText("Copied reply")).toBeNull();
     expect(screen.queryByText("Hidden input")).toBeNull();
     expect(screen.getByText("Asked in the side chat")).toBeInTheDocument();
+  });
+
+  it("keeps a copied hidden anchor before later side-chat turns", () => {
+    listSideChat();
+    const copied = userItem(`${childId.slice(0, 12)}copy`, "resp_copy", "Copied context");
+    const later = userItem("side_later", "resp_later", "Later side turn");
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "openai-agents",
+      loadingConversation: false,
+      blocks: itemsToBlocks([copied, later]),
+      loadedItemIds: [copied.id, later.id],
+      failedInputs: [
+        {
+          pendingId: "pending_first",
+          content: [{ type: "input_text", text: "Lost send" }],
+          precedingItemIds: [copied.id],
+          followingItemIds: [],
+        },
+      ],
+    });
+    renderPane(
+      <MemoryRouter>
+        <SideChatPane childId={childId} />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByText("Copied context")).toBeNull();
+    const notice = screen.getByTestId("message-undelivered");
+    const laterText = screen.getByText("Later side turn");
+    expect(notice.compareDocumentPosition(laterText) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
+      0,
+    );
   });
 
   it("waits for the session before choosing which history to hide", () => {

@@ -299,9 +299,9 @@ def test_default_timers_register_without_collaboration() -> None:
     assert SysTimerCancelTool.name() in names
 
 
-def test_timers_true_registers_both_tools_and_schemas() -> None:
+def test_timers_register_both_tools_and_schemas_by_default() -> None:
     """
-    With ``timers=True`` the manager registers both tools and
+    By default (``timers=True``) the manager registers both tools and
     surfaces them in ``get_tool_schemas``.
 
     The schema visibility is what the LLM sees in its function
@@ -310,7 +310,7 @@ def test_timers_true_registers_both_tools_and_schemas() -> None:
     tool name it can't actually use (the runtime would still
     dispatch on call_tool, but the LLM never knew to call it).
     """
-    spec = AgentSpec(spec_version=1, timers=True)
+    spec = AgentSpec(spec_version=1)
     manager = ToolManager(spec=spec)
     names = manager.get_tool_names()
     assert SysTimerSetTool.name() in names

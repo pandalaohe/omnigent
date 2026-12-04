@@ -201,6 +201,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     SUCCEEDED_BY_LABEL_KEY,
     ConversationNotFoundError,
+    muted_labels,
 )
 from omnigent.stores.scheduled_task_store import ARCHIVED_TARGET_CODE, ArchivedTarget
 from omnigent.util.session_lifecycle import is_session_closed
@@ -2418,7 +2419,8 @@ def _session_labels(
     with the same services. A managed fire's session records the
     sandbox host id it was launched under, so the host routes by that id from
     its first connection and a relaunch keeps the same replica. A task with no
-    services writes no selection labels, so a copied session keeps its own.
+    services writes no selection labels, so a copied session keeps its own. A
+    task with notifications off mutes each one for its owner.
     """
     selection_labels = (
         (mcp_selection or mcp_selection_for(None)).session_labels(task.mcp_services)
@@ -2434,6 +2436,8 @@ def _session_labels(
         from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 
         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
+    if not task.notifications:
+        labels.update(muted_labels(task.user_id))
     return labels
 
 
@@ -3224,6 +3228,8 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
     Wakes the session's runner through the same ladder a user message uses
     (live runner, relaunch on its online host, or wake its managed sandbox); a
     session whose runner cannot be woken raises so the fire records a failure.
+    No user waits on the run, so a sandbox whose recent launches failed is not
+    woken again until its backoff passes.
     """
 
     async def _dispatch(conv: Conversation, task: ScheduledTask) -> None:
@@ -3260,6 +3266,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                     app_state=deps.app_state,
                     conversation_store=deps.conversation_store,
                     runner_router=deps.runner_router,
+                    unattended=True,
                 )
                 if runner_client is None:
                     raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")

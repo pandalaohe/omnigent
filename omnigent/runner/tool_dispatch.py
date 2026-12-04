@@ -814,6 +814,9 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _USER_INBOX_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
+    # A timer's wake reaches a native session as a message does, and a saved one
+    # outlives the CLI's own background waits.
+    | _TIMER_TOOLS
     # ``browser_*`` must ride the native relay: the Omnigent desktop app
     # runs native (claude/codex/pi) sessions, which ignore ``request.tools``
     # and see ONLY this relay surface — without this union member the
@@ -15027,25 +15030,20 @@ async def _execute_os_env_tool(
                     if resource_registry is not None and conversation_id is not None
                     else []
                 )
+                os_env_kwargs: dict[str, Any] = {
+                    "additional_read_roots": additional_read_roots,
+                    "model_access": model_access,
+                    "disposable_shell": tool_name == SysOsShellTool.name(),
+                }
                 if permission_tier is not None:
-                    construction = asyncio.create_task(
-                        asyncio.to_thread(
-                            create_os_environment,
-                            effective_spec,
-                            additional_read_roots=additional_read_roots,
-                            model_access=model_access,
-                            permission_tier=permission_tier,
-                        )
+                    os_env_kwargs["permission_tier"] = permission_tier
+                construction = asyncio.create_task(
+                    asyncio.to_thread(
+                        create_os_environment,
+                        effective_spec,
+                        **os_env_kwargs,
                     )
-                else:
-                    construction = asyncio.create_task(
-                        asyncio.to_thread(
-                            create_os_environment,
-                            effective_spec,
-                            additional_read_roots=additional_read_roots,
-                            model_access=model_access,
-                        )
-                    )
+                )
                 try:
                     os_env = await asyncio.shield(construction)
                 except BaseException:

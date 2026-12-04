@@ -129,7 +129,7 @@ with their own terminal retain the switcher.
   opening tabs, or to Files if the rail opened directly into a tab.
   In a grid, a cell's workspace stays open when its last tab
   closes, since the workspace is shared across the grid's panes.
-- Tabs sidebar: with `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a
+- Tabs sidebar: with `workspace_sidebar_v2` on and the `gadgets` feature off, in a desktop app or desktop browser (not a
   touch client), shells open as tabs in the workspace sidebar. The
   session-actions menu's **Shells** shows the session's selected or last shell tab,
   or a New tab to start one. A shell tab that can't show its terminal yet says why:

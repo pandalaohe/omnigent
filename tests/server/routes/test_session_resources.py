@@ -13467,7 +13467,7 @@ async def test_sdk_send_rechecks_runtime_after_upload(
     assert len(file_conv_store.appended_items) == 1 + int(retained_history)
 
 
-@pytest.mark.parametrize("filename", ["trace.gz", "clip.mp4"])
+@pytest.mark.parametrize("filename", ["trace.gz", "clip.mp4", "Screen Recording.mov"])
 @pytest.mark.parametrize(
     ("retained_history", "host_tier", "status"),
     [

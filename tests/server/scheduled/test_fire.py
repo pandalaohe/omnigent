@@ -78,10 +78,12 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    MUTED_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     SessionActivity,
+    muted_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -941,6 +943,17 @@ async def test_active_creates_session_grant_and_run(
     assert len(store.runs) == 1
     assert any("last_run_at" in u for u in store.updates)
     assert any("last_run_conversation_id" in u for u in store.updates)
+
+
+@pytest.mark.parametrize("user_id", [None, "alice@example.com"])
+@pytest.mark.parametrize("notifications", [True, False])
+def test_notifications_off_mutes_each_new_session_for_its_owner(
+    user_id: str | None, notifications: bool
+) -> None:
+    labels = fire_mod._session_labels(_task(user_id=user_id, notifications=notifications))
+
+    muted = {key: value for key, value in labels.items() if key.startswith(MUTED_LABEL_KEY)}
+    assert muted == ({} if notifications else {muted_label_key(user_id): "1"})
 
 
 class _ListLabelSelection:
@@ -3517,6 +3530,7 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notifications", [True, False])
 @pytest.mark.parametrize("worktree", [False, True])
 @pytest.mark.parametrize(
     "permission_settings",
@@ -3529,7 +3543,7 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
     ],
 )
 async def test_continue_sends_the_prompt_into_the_session(
-    worktree: bool, permission_settings: dict[str, Any]
+    worktree: bool, notifications: bool, permission_settings: dict[str, Any]
 ) -> None:
     from omnigent.server.routes._host_worktree import (
         WORKTREE_ROOT_LABEL_KEY,
@@ -3548,10 +3562,17 @@ async def test_continue_sends_the_prompt_into_the_session(
     session.labels.update(permission_settings.get("labels", {}))
     if "terminal_launch_args" in permission_settings:
         session.terminal_launch_args = permission_settings["terminal_launch_args"]
+    # The session's own mute disagrees with the task's switch, and the run keeps it.
+    if notifications:
+        session.labels = {**session.labels, muted_label_key(None): "1"}
     conv_store = _ExistingConversationStore(session)
     perm = FakePermissionStore()
     store = FakeScheduledTaskStore(
-        rows={"task_1": _continuing_task(base_branch="HEAD" if worktree else None)}
+        rows={
+            "task_1": _continuing_task(
+                base_branch="HEAD" if worktree else None, notifications=notifications
+            )
+        }
     )
 
     launched = await _fire_once(_deps(store, conversation_store=conv_store, permission_store=perm))
@@ -3563,6 +3584,11 @@ async def test_continue_sends_the_prompt_into_the_session(
     assert [(run["status"], run["conversation_id"]) for run in store.runs] == [
         ("succeeded", "conv_prev")
     ]
+    written = [
+        *conv_store.label_writes.values(),
+        *(u.get("labels") or {} for u in conv_store.updated),
+    ]
+    assert not any(key.startswith(MUTED_LABEL_KEY) for labels in written for key in labels)
 
 
 @pytest.mark.asyncio
@@ -4859,10 +4885,12 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
         tracker.begin("conv_prev")
     conv_store = _ExistingConversationStore(_continued_session(host_id=None, workspace=None))
     reached: list[str | None] = []
+    unattended_flags: list[bool] = []
 
-    async def _connected(*, conv: Any, **_: Any) -> tuple[object, Any]:
+    async def _connected(*, conv: Any, unattended: bool = False, **_: Any) -> tuple[object, Any]:
         # Stands in for the runner wake path, which this test does not exercise.
         reached.append(conv.host_id)
+        unattended_flags.append(unattended)
         return object(), conv
 
     monkeypatch.setattr(sessions, "ensure_runner_connected", _connected)
@@ -4883,6 +4911,8 @@ async def test_a_continue_waits_for_the_first_sandbox_still_provisioning(
     await sending
 
     assert reached == [own]
+    # No user waits on an automation's wake, so a failing sandbox backs off.
+    assert unattended_flags == [True]
     fire_mod._send_prompt.assert_awaited_once()
 
 

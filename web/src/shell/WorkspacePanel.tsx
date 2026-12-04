@@ -88,6 +88,7 @@ import type { InlinePanelContent } from "@/hooks/useResizableInlinePanel";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useNewBrowserHotkey } from "@/hooks/useNewBrowserHotkey";
+import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
 import { useSideChats } from "@/hooks/useSideChats";
@@ -754,6 +755,7 @@ export function RailTerminalView({
  * shell keeps single-source-of-truth over file/terminal/panel state.
  */
 interface WorkspacePanelProps {
+  browserActive?: boolean;
   /** Keep the panel and its viewers inside an independently scoped grid workspace. */
   contained?: boolean;
   /** Whether app-wide workspace hotkeys act here; a grid sets it on its selected cell. */
@@ -772,6 +774,12 @@ interface WorkspacePanelProps {
   width: number;
   /** Whether the panel is closed/collapsed (hides it from keyboard nav + assistive tech). */
   inert?: boolean;
+  /**
+   * Hide the panel's contents behind a placeholder while a warm session switch
+   * is pending, so the outgoing session's tabs, file and tree never show under
+   * the incoming session's header. Purely visual: the tree stays mounted.
+   */
+  masked?: boolean;
   /** Visual presence state; false collapses the panel. */
   open?: boolean;
   /** Animate this open/close transition; false keeps width changes immediate. */
@@ -1023,6 +1031,7 @@ function WorkspacePanelImpl({
   conversationId,
   archiveInitialProject,
   archiveInitialHostId,
+  browserActive = true,
   contained = false,
   keyboardTarget = !contained,
   sessionHarness,
@@ -1031,6 +1040,7 @@ function WorkspacePanelImpl({
   width,
   handleProps,
   inert,
+  masked = false,
   open = true,
   animateVisibility = false,
   resizing = false,
@@ -1148,6 +1158,8 @@ function WorkspacePanelImpl({
   // Shells the user confirmed closing, by strip key, so a slow kill isn't requested again.
   // Entries go once their tab leaves or the kill fails.
   const closeIntentsRef = useRef(new Set<string>());
+  // The latest returnFrom, so a close that finishes later uses the tabs open by then.
+  const returnFromRef = useRef<(point: ReturnPoint) => void>(() => {});
   // Bumped when the session changes or this rail unmounts, so late work can tell it left.
   const sessionVisitRef = useRef(0);
   // A return point belongs to its session: leaving the session, or this rail unmounting,
@@ -1647,6 +1659,7 @@ function WorkspacePanelImpl({
     chatTabLabels[tabId] = subagentTabLabels[tabId] ?? `Side chat ${++sideChatNumber}`;
   }
   const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef);
+  const maskPlaceholderRef = useMaskFocusPark(masked, railRef);
   const selectedSideChat = sideChats.selected;
   const selectedSubagentId =
     selectedSideChat === null ? null : subagentSessionIdFromTab(selectedSideChat);
@@ -2178,7 +2191,7 @@ function WorkspacePanelImpl({
     })),
     ...(gadgetRail.canClose ? gadgetRail.tabs : []).map((tab) => ({
       key: `gadget:${tab.key}`,
-      closeNow: (hide: boolean) => closeGadget(tab.key, hide),
+      closeNow: () => closeGadget(tab.key),
     })),
   ];
   // The tab a bulk close keeps, selected once the closed tabs (and any file viewer among
@@ -2314,6 +2327,7 @@ function WorkspacePanelImpl({
       aria-label="Workspace"
       ref={railInertRef}
       aria-hidden={!open}
+      tabIndex={-1}
       // The resize hook can starve the rail to width 0 while it stays mounted;
       // marking it collapsed keeps index.css's safe-area padding off it so a
       // zero-width rail can't paint a ghost bg-card strip on native shells.
@@ -2359,7 +2373,12 @@ function WorkspacePanelImpl({
     >
       <div
         data-workspace-panel-inner
-        className="relative flex h-full min-h-0 shrink-0 flex-col"
+        className={cn(
+          "relative flex h-full min-h-0 shrink-0 flex-col",
+          // Skips rendering the subtree without discarding it, so a warm switch
+          // never shows the outgoing session's contents but pays no full recalc.
+          masked && "[content-visibility:hidden]",
+        )}
         style={{ width: maximized ? "100%" : width }}
       >
         {/* Left-edge horizontal resize handle — suppressed while maximized. */}
@@ -2863,9 +2882,7 @@ function WorkspacePanelImpl({
                 // slot to position the native view over it.
                 <BrowserPane
                   key={browsers.viewId}
-                  conversationId={browsers.viewId!}
-                  agentBrowser={browsers.agentBrowser}
-                  active={open}
+                  active={open && browserActive}
                   focus={browserFocus?.viewId === browsers.viewId ? browserFocus.target : null}
                   onFocused={clearBrowserFocus}
                   className="min-h-0 flex-1"
@@ -2898,6 +2915,7 @@ function WorkspacePanelImpl({
           </DeferredWorkspaceContent>
         </div>
       </div>
+      {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
     </aside>
   );
   return (

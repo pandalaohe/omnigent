@@ -14,6 +14,7 @@ import type { ConversationState } from "./chatStore";
 // missing key and a stale one.
 const CONVERSATION_STATE_KEY_MAP: Record<keyof ConversationState, true> = {
   blocks: true,
+  loadedItemIds: true,
   pendingUserMessages: true,
   settledShellInputs: true,
   activeResponse: true,
@@ -95,6 +96,7 @@ export function isConversationStateKey(key: string | symbol): key is keyof Conve
 export function createInitialConversationState(): ConversationState {
   return {
     blocks: [],
+    loadedItemIds: [],
     pendingUserMessages: [],
     settledShellInputs: [],
     activeResponse: null,

@@ -167,6 +167,14 @@ const GadgetOpenPage = withPageView(
     lazy(() => import("@/gadgets/ui/GadgetOpenPage").then((m) => ({ default: m.GadgetOpenPage }))),
   ),
 );
+const GadgetTemplatePage = withPageView(
+  "gadgets.template",
+  withPaneLoading(
+    lazy(() =>
+      import("@/gadgets/ui/GadgetTemplatePage").then((m) => ({ default: m.GadgetTemplatePage })),
+    ),
+  ),
+);
 const SettingsPage = withPaneLoading(
   lazy(() => import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))),
 );
@@ -430,6 +438,14 @@ function AppRoutes({ basename }: AppProps) {
             element={
               <FeatureGatedPage feature="gadgets">
                 <GadgetStartPage />
+              </FeatureGatedPage>
+            }
+          />
+          <Route
+            path={`${prefix}/gadget/template/:templateId`}
+            element={
+              <FeatureGatedPage feature="gadgets">
+                <GadgetTemplatePage />
               </FeatureGatedPage>
             }
           />

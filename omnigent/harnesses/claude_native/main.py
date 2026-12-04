@@ -6540,6 +6540,11 @@ def _claude_transcript_records_from_session_items(
     """
     Convert Omnigent session items into Claude Code transcript records.
 
+    As in Claude Code's own transcripts, a run of tool calls (one model response's
+    parallel calls) shares one ``message.id``. Each result hangs off its own call, so
+    without the shared id ``--resume`` drops every call and result of the batch but
+    the last.
+
     :param items: Flat Omnigent item dicts in chronological order, e.g.
         ``{"type": "message", "role": "user", "content": [...]}``.
     :param session_id: Omnigent conversation id, e.g.
@@ -6557,6 +6562,7 @@ def _claude_transcript_records_from_session_items(
     tool_parent_by_call_id: dict[str, str] = {}
     tool_names_by_call_id: dict[str, str] = {}
     terminal_tasks: dict[str, _JsonObject] = {}
+    batch_message_id: str | None = None
     snapshot_item_ids: set[str] = set()
     previous_item: _JsonObject | None = None
     for index, item in enumerate(items):
@@ -6604,6 +6610,7 @@ def _claude_transcript_records_from_session_items(
                 records.clear()
                 parent_uuid = None
                 tool_parent_by_call_id.clear()
+                batch_message_id = None
                 snapshot_item_ids.clear()
                 authoritative = _is_authoritative_claude_compaction(item)
                 if authoritative:
@@ -6700,10 +6707,15 @@ def _claude_transcript_records_from_session_items(
         if record is None:
             continue
         records.append(record)
-        if item.get("type") == "function_call":
+        message = record.get("message")
+        if item.get("type") == "function_call" and isinstance(message, dict):
+            batch_message_id = batch_message_id or f"msg_{record_uuid}"
+            message["id"] = batch_message_id
             call_id = item.get("call_id")
             if isinstance(call_id, str) and call_id:
                 tool_parent_by_call_id[call_id] = record_uuid
+        else:
+            batch_message_id = None
         parent_uuid = record_uuid
     if records and terminal_tasks:
         # Compaction drops earlier model context, but must not erase the
