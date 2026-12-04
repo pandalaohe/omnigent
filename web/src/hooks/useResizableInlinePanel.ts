@@ -34,6 +34,8 @@ import {
 } from "@/lib/workspacePanelPreferences";
 
 const MIN_WIDTH_PX = 240;
+export const INLINE_PANEL_MIN_WIDTH_PX = MIN_WIDTH_PX;
+export const INLINE_PANEL_MAX_WIDTH_PX = 2400;
 const MAX_WIDTH_RATIO = 0.99;
 /** The center chat column never shrinks past this, whatever the rail wants. */
 const CHAT_MIN_WIDTH_PX = 480;
@@ -90,6 +92,16 @@ function maxManualWidth(reservedPx: number, chatMinPx: number): number {
       window.innerWidth - reservedPx - chatMinPx - GAP_PX,
     ),
   );
+}
+
+/** Editable bounds matching the resize handle floor and wide-display ceiling. */
+export function getInlinePanelEditableBounds(): { min: number; max: number } {
+  const viewportCeiling =
+    typeof window === "undefined" ? 0 : Math.floor(maxManualWidth(0, CHAT_MIN_WIDTH_PX));
+  return {
+    min: INLINE_PANEL_MIN_WIDTH_PX,
+    max: Math.max(INLINE_PANEL_MAX_WIDTH_PX, viewportCeiling),
+  };
 }
 
 // Manual/legacy clamp against the chat hard floor (`chatMinPx`).
@@ -228,6 +240,8 @@ export interface InlinePanelContent {
 interface ManualItemState {
   ownerId: string | null;
   px: number;
+  kind: PanelKind | null;
+  hasFit: boolean;
 }
 
 interface DragTarget {
@@ -319,6 +333,9 @@ export function useResizableInlinePanel(
   // Per-open-item manual overrides kept in memory while each item stays open.
   const itemStates = useRef(new Map<string, ManualItemState>());
   const lastResetVersionRef = useRef(resetVersion);
+  const prevKindWidthsRef = useRef(prefs.inlinePanelKindWidthsPx);
+  const prevWideDragWidthRef = useRef(prefs.widePanelDragWidthPx);
+  const lastSelfWideDragRef = useRef<number | undefined>(undefined);
   const wideAnchorRef = useRef<WideAnchorState | null>(null);
   const wideEpisodeRef = useRef<WideEpisode | null>(null);
   const narrowDefaultRef = useRef<number | null>(null);
@@ -327,12 +344,45 @@ export function useResizableInlinePanel(
   let effectiveRaw = raw;
   if (lastResetVersionRef.current !== resetVersion) {
     lastResetVersionRef.current = resetVersion;
+    prevKindWidthsRef.current = prefs.inlinePanelKindWidthsPx;
+    prevWideDragWidthRef.current = prefs.widePanelDragWidthPx;
+    lastSelfWideDragRef.current = undefined;
     itemStates.current.clear();
     wideAnchorRef.current = null;
     wideEpisodeRef.current = null;
     preferredWidth = prefs.inlinePanelWidthPx ?? null;
     storedWidth = preferredWidth;
     effectiveRaw = storedWidth;
+  } else {
+    if (prefs.inlinePanelKindWidthsPx !== prevKindWidthsRef.current) {
+      const prevKindWidths = prevKindWidthsRef.current;
+      prevKindWidthsRef.current = prefs.inlinePanelKindWidthsPx;
+      for (const [id, entry] of itemStates.current) {
+        if (entry.hasFit || entry.kind === null) continue;
+        const prevW = prevKindWidths?.[entry.kind];
+        const nextW = prefs.inlinePanelKindWidthsPx?.[entry.kind];
+        if (nextW !== prevW && entry.px !== nextW) {
+          itemStates.current.delete(id);
+        }
+      }
+    }
+    if (prefs.widePanelDragWidthPx !== prevWideDragWidthRef.current) {
+      prevWideDragWidthRef.current = prefs.widePanelDragWidthPx;
+      if (
+        lastSelfWideDragRef.current !== undefined &&
+        prefs.widePanelDragWidthPx === lastSelfWideDragRef.current
+      ) {
+        lastSelfWideDragRef.current = undefined;
+      } else if (wideEpisodeRef.current !== null) {
+        wideEpisodeRef.current = options?.smartWideEpisode
+          ? {
+              recalledPanelWidth: prefs.rememberWidePanelDrag
+                ? prefs.widePanelDragWidthPx
+                : undefined,
+            }
+          : null;
+      }
+    }
   }
 
   // Before the one-time migration effect commits, derive this render from the
@@ -836,13 +886,19 @@ export function useResizableInlinePanel(
       if (episode !== null) {
         episode.manualChatWidth = window.innerWidth - reservedRef.current - GAP_PX - next;
         if (getPanelSizePreferencesSnapshot().rememberWidePanelDrag) {
+          lastSelfWideDragRef.current = next;
           writePanelSizePreference("widePanelDragWidthPx", next);
         }
         bumpViewport();
         return;
       }
       if (effectiveItemId !== null) {
-        itemStates.current.set(effectiveItemId, { ownerId: content?.ownerId ?? null, px: next });
+        itemStates.current.set(effectiveItemId, {
+          ownerId: content?.ownerId ?? null,
+          px: next,
+          kind: effectiveKind,
+          hasFit,
+        });
       }
       if (!hasFit) {
         writePanelKindWidth(effectiveKind, next);
@@ -892,7 +948,12 @@ export function useResizableInlinePanel(
         } else if (target.kind === null) {
           setStoredWidth(next);
         } else if (target.itemId !== null) {
-          itemStates.current.set(target.itemId, { ownerId: target.ownerId, px: next });
+          itemStates.current.set(target.itemId, {
+            ownerId: target.ownerId,
+            px: next,
+            kind: target.kind,
+            hasFit: target.hasFit,
+          });
           if (sameTarget) {
             actionVersionRef.current += 1;
             bumpViewport();
@@ -928,6 +989,7 @@ export function useResizableInlinePanel(
             target.wideEpisode === wideEpisodeRef.current &&
             getPanelSizePreferencesSnapshot().rememberWidePanelDrag
           ) {
+            lastSelfWideDragRef.current = target.lastPx;
             writePanelSizePreference("widePanelDragWidthPx", target.lastPx);
           }
         } else if (target.kind === null) {

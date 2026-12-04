@@ -1107,4 +1107,69 @@ describe("useResizableInlinePanel wide-content Cmin 875 and window resize lock",
     snap.rerender({ itemId: "snap_a", fitWidth: 500 });
     expect(snap.result.current.panelWidth).toBe(700);
   });
+
+  it("updates an open normal panel live when a remembered kind width is edited or cleared externally after a drag", () => {
+    setInnerWidth(2000);
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(
+        SESSION,
+        makeContent("subagents"),
+        undefined,
+        320,
+        true,
+        undefined,
+        false,
+        SESSION,
+        {
+          smartWideEpisode: false,
+        },
+      ),
+    );
+
+    dragTo(result, 2000 - 651);
+    expect(result.current.panelWidth).toBe(651);
+    expect(readPanelKindWidth("subagents")).toBe(651);
+
+    act(() => {
+      writePanelKindWidth("subagents", 520);
+    });
+    expect(result.current.panelWidth).toBe(520);
+
+    act(() => {
+      writePanelKindWidth("subagents", null);
+    });
+    expect(result.current.panelWidth).toBe(600);
+  });
+
+  it("updates an open wide episode live when widePanelDragWidthPx is edited or cleared externally", () => {
+    setInnerWidth(2000);
+    writeWideLayoutSetting("rememberWidePanelDrag", true);
+    writePanelSizePreference("widePanelDragWidthPx", 700);
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(
+        SESSION,
+        makeContent("file"),
+        undefined,
+        320,
+        true,
+        undefined,
+        false,
+        SESSION,
+        {
+          smartWideEpisode: true,
+        },
+      ),
+    );
+    expect(result.current.panelWidth).toBe(700);
+
+    act(() => {
+      writePanelSizePreference("widePanelDragWidthPx", 780);
+    });
+    expect(result.current.panelWidth).toBe(780);
+
+    act(() => {
+      writePanelSizePreference("widePanelDragWidthPx", null);
+    });
+    expect(result.current.panelWidth).toBe(797);
+  });
 });
