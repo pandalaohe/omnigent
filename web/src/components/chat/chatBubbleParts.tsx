@@ -1294,7 +1294,7 @@ function UserBubble({
   const ts = formatBubbleTimestamp(bubble.createdAtS);
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
   const { toggleActions, visibilityClassName, visibilityToggle, actionsId } =
-    useMessageActionVisibility(awaitingAgent, awaitingAgent && !text);
+    useMessageActionVisibility(awaitingAgent, awaitingAgent);
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.
@@ -1563,8 +1563,8 @@ function UserBubble({
         )}
         {visibilityToggle}
         <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
-          {/* Outside the hover-revealed actions: a mid-turn message can wait
-              minutes behind a long tool call and must not look delivered. */}
+          {/* A mid-turn message can wait minutes behind a long tool call and must
+              not look delivered, so its whole footer stays visible until read. */}
           {awaitingAgent && (
             <span
               className="min-w-0 truncate text-sm leading-4 text-muted-foreground"

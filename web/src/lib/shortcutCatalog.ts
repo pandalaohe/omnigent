@@ -99,6 +99,7 @@ function configurableRow(row: ShortcutPageRow, context: ShortcutCatalogContext):
     case "Pick a question option by number":
     case "Cancel pending question":
       return [];
+    case "Jump to a sidebar session (1–9)":
     case "Jump to a sidebar session (1–10)":
       return [
         {

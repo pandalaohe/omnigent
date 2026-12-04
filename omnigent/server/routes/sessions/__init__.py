@@ -28,7 +28,7 @@ import mimetypes
 import secrets
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
@@ -859,6 +859,7 @@ def create_sessions_router(
     app_state: Any | None = None,
     user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
     pull_request_refresher: PullRequestRefresher | None = None,
+    read_only_code_hosts: Sequence[str] = (),
     register_runner_ingest: Callable[..., None] | None = None,
     register_startup_dispatch: Callable[..., None] | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
@@ -941,6 +942,7 @@ def create_sessions_router(
         without preferences) makes every hook take the defaults.
     :param pull_request_refresher: The app-owned refresher of stored session
         PRs; ``None`` builds one for this router, as focused router tests do.
+    :param read_only_code_hosts: Host patterns whose pull requests are served read-only.
     :returns: A configured :class:`APIRouter` exposing the
         ``/sessions`` endpoints.
     """
@@ -1034,6 +1036,7 @@ def create_sessions_router(
         comment_store=comment_store,
         register_initial_file_upload=register_initial_file_upload,
         pull_request_refresher=pull_request_refresher,
+        read_only_code_hosts=read_only_code_hosts,
     )
 
     register_ui_routes(

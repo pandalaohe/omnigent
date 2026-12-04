@@ -63,6 +63,7 @@ import {
   barHeightPx,
   useMobileAssistantPreferences,
 } from "@/lib/mobileAssistantPreferences";
+import { noteTerminalInput } from "@/lib/terminalInputTimes";
 import {
   TerminalClipboardPrompt,
   type TerminalClipboardDecision,
@@ -916,7 +917,11 @@ export function TerminalView({
           },
           isDarkRef.current,
           notifyActivity,
-          notifyInput,
+          // Typing makes an earlier "is this shell idle?" reading of this shell out of date.
+          () => {
+            noteTerminalInput(sessionId, terminalId);
+            notifyInput();
+          },
           !readOnly && activeRef.current,
           notifyClipboardRequest,
           focusOnConnectRef.current && !isPhoneRef.current,

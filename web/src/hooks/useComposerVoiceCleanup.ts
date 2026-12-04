@@ -1,4 +1,4 @@
-import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import { isComposerTextarea, type ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   cleanupDictation,
@@ -23,7 +23,11 @@ interface Take {
 /** Observe only dictation writes; any other draft revision invalidates the take. */
 export function useComposerVoiceCleanup(
   draft: string,
-  setDraft: (value: string) => void,
+  setDraft: (
+    value: string,
+    change?: { from: number; to: number; insert: string },
+    final?: boolean,
+  ) => string | void,
   inputRef: RefObject<ComposerTextTarget | null>,
   scope: string,
   getDraftRevision?: () => number,
@@ -81,10 +85,15 @@ export function useComposerVoiceCleanup(
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const write = (value: string) => {
-    live.current.draft = value;
+  const write = (
+    value: string,
+    change?: { from: number; to: number; insert: string },
+    final?: boolean,
+  ) => {
+    const written = setter.current(value, change, final) ?? value;
+    live.current.draft = written;
     live.current.revision++;
-    setter.current(value);
+    return written;
   };
   return {
     notice,
@@ -126,45 +135,82 @@ export function useComposerVoiceCleanup(
       const start = current.start + offset;
       const matchEnd = start + original.length;
       const next = current.expected.slice(0, start) + text + current.expected.slice(matchEnd);
-      replaceDictatedText(current.field, current.expected, start, matchEnd, text);
+      if (isComposerTextarea(current.field)) {
+        replaceDictatedText(current.field, current.expected, start, matchEnd, text);
+      }
       const nextCaret =
         matchEnd === end ? start + text.length : current.end + (text.length - original.length);
       pendingCaret.current = { value: next, position: nextCaret };
-      write(next);
-      current.end += text.length - original.length;
-      current.expected = next;
+      const written = write(next, { from: start, to: matchEnd, insert: text }, true);
+      current.end += written.length - current.expected.length;
+      current.expected = written;
       current.revision = live.current.revision;
       current.draftRevision = getDraftRevision?.();
       current.field?.setSelectionRange(nextCaret, nextCaret);
     },
-    produce: (value: string, region?: { start: number; text: string; replaceEnd?: number }) => {
+    produce: (
+      value: string,
+      region?:
+        | { start: number; text: string; replaceEnd?: number }
+        | { from: number; to: number; insert: string },
+      final?: boolean,
+    ): string | void => {
+      const normalized =
+        region === undefined
+          ? undefined
+          : "start" in region
+            ? region
+            : {
+                start: region.from,
+                text: region.insert,
+                ...(final && region.to > region.from ? { replaceEnd: region.to } : {}),
+              };
       const current = take.current;
       if (
         !current ||
         !matches(current) ||
-        (region &&
+        (normalized &&
           current.start !== null &&
-          (region.start > current.end || region.start + region.text.length < current.start))
+          (normalized.start > current.end ||
+            normalized.start + normalized.text.length < current.start))
       )
-        return;
-      if (region?.replaceEnd !== undefined) {
+        return value;
+      if (
+        normalized?.replaceEnd !== undefined &&
+        isComposerTextarea(current.field)
+      ) {
         replaceDictatedText(
           current.field,
           current.expected,
-          region.start,
-          region.replaceEnd,
-          region.text,
+          normalized.start,
+          normalized.replaceEnd,
+          normalized.text,
         );
       }
-      const delta = value.length - live.current.draft.length;
-      write(value);
-      if (take.current && region) {
-        take.current.start = Math.min(take.current.start ?? region.start, region.start);
-        take.current.end = Math.max(take.current.end + delta, region.start + region.text.length);
-        take.current.expected = value;
+      const change =
+        region === undefined
+          ? undefined
+          : "from" in region
+            ? region
+            : {
+                from: region.start,
+                to: region.replaceEnd ?? region.start,
+                insert: region.text,
+              };
+      const prevLength = live.current.draft.length;
+      const written = write(value, change, final);
+      const delta = written.length - prevLength;
+      if (take.current && normalized) {
+        take.current.start = Math.min(take.current.start ?? normalized.start, normalized.start);
+        take.current.end = Math.max(
+          take.current.end + delta,
+          normalized.start + normalized.text.length,
+        );
+        take.current.expected = written;
         take.current.revision = live.current.revision;
         take.current.draftRevision = getDraftRevision?.();
       }
+      return written;
     },
     discard: () => {
       const current = take.current;

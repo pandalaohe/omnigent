@@ -1,6 +1,7 @@
 // Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage.
 // The server can hold a POST for minutes (a sandbox launch or wake) without persisting
 // it, and the queue lives in memory, so a reload would otherwise lose the text.
+import { isPageHiding } from "./pageLifecycle";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
 
 export interface UnsentSend {
@@ -32,18 +33,6 @@ const UNSENT_SENDS_KEY = "omnigent.unsentSends";
 const QUEUED_SENDS_KEY = "omnigent.queuedSends";
 const RESTORED_SENDS_KEY = "omnigent.restoredSends";
 
-// A page that is going away aborts its open sends, and their cleanup still runs
-// as it unloads; keep their records for the next page instead.
-let pageHiding = false;
-if (typeof window !== "undefined") {
-  window.addEventListener("pagehide", () => {
-    pageHiding = true;
-  });
-  window.addEventListener("pageshow", () => {
-    pageHiding = false;
-  });
-}
-
 function parseViewingFields(
   entry: object,
 ): Pick<UnsentSend, "sentText" | "sentReplyDraft" | "viewingDismissed"> {
@@ -62,7 +51,6 @@ function parseViewingFields(
     ...(typeof viewingDismissed === "boolean" ? { viewingDismissed } : {}),
   };
 }
-
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
@@ -127,7 +115,8 @@ export function rememberUnsentSend(conversationId: string, send: UnsentSend): vo
 
 /** Drop only the send that settled. Other messages may still be uploading. */
 export function forgetUnsentSend(conversationId: string, stableId: string): void {
-  if (pageHiding) return;
+  // A page going away aborts its open sends; their records stay for the next page.
+  if (isPageHiding()) return;
   const records = read(UNSENT_SENDS_KEY, parseUnsentSends);
   const sends = records[conversationId];
   if (!sends?.some((send) => send.stableId === stableId)) return;
@@ -152,7 +141,7 @@ export function peekUnsentSend(conversationId: string): UnsentSend | null {
 
 /** Record the messages a session's queue holds, in order; an empty list clears it. */
 export function rememberQueuedSends(conversationId: string, sends: UnsentSend[]): void {
-  if (pageHiding) return;
+  if (isPageHiding()) return;
   const queues = Object.entries(read(QUEUED_SENDS_KEY, parseQueue));
   const others = queues.filter(([id]) => id !== conversationId);
   write(

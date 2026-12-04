@@ -115,11 +115,11 @@ export interface ChildSessionInfo {
 }
 
 /**
- * Wire shape of a single entry in the ``child_sessions`` response.
+ * A row of a ``child_sessions`` or ``descendants`` listing as the server sends it.
  * Field set matches the server's ``ChildSessionSummary`` Pydantic
  * model. Extra wire fields are silently ignored.
  */
-interface ChildSessionWire {
+export interface ChildSessionWire {
   id: string;
   title: string | null;
   task_summary?: string | null;
@@ -151,9 +151,13 @@ interface ChildSessionWire {
   archived_at?: number | null;
   created_at?: number | null;
   warm_state?: string | null;
+  /** Set on rows of a ``descendants`` listing: the row's own parent. */
+  parent_session_id?: string | null;
+  /** Set on rows of a ``descendants`` listing: levels below the requested session. */
+  depth?: number;
 }
 
-interface ChildSessionsResponse {
+export interface ChildSessionsResponse {
   object: "list";
   data: ChildSessionWire[];
   has_more?: boolean;
@@ -312,7 +316,7 @@ export function executionLogTabKey(idOrMain: string): string {
   return `executionLog:${idOrMain}`;
 }
 
-function parseChildSessionError(value: unknown): ChildSessionError | null {
+export function parseChildSessionError(value: unknown): ChildSessionError | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   if (typeof record.code !== "string" || typeof record.message !== "string") return null;

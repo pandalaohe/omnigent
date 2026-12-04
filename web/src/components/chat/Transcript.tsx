@@ -61,8 +61,10 @@ import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
 import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
+import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
 import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import { ChatPlanAccordion } from "@/shell/ChatPlanAccordion";
+import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import {
   RunnerStartingIndicator,
@@ -148,6 +150,61 @@ function bubbleHasMarker(bubble: Bubble, markerId: string): boolean {
   return bubble.items.some((item) => item.kind === "subagent_activity" && matches(item.data));
 }
 
+function isSessionMessageBubble(bubble: Bubble): boolean {
+  return bubble.kind === "user" && userMessageOrigin(bubble.content) !== null;
+}
+
+function isUserTurnBubble(
+  bubble: Bubble,
+  hideSessionMessages: boolean,
+): bubble is Extract<Bubble, { kind: "user" }> {
+  return (
+    bubble.kind === "user" &&
+    !isSystemBubble(bubble) &&
+    !(hideSessionMessages && isSessionMessageBubble(bubble))
+  );
+}
+
+/** One rail tick per user turn, reusing records and the array when their previews match. */
+export function buildTranscriptTurns(
+  bubbles: readonly Bubble[],
+  previous: readonly Turn[] = [],
+  hideSessionMessages = false,
+): readonly Turn[] {
+  let out: Turn[] | null = null;
+  let turnIndex = 0;
+  for (let index = 0; index < bubbles.length; index++) {
+    const bubble = bubbles[index]!;
+    if (!isUserTurnBubble(bubble, hideSessionMessages)) continue;
+    let preview = "";
+    for (let nextIndex = index + 1; nextIndex < bubbles.length; nextIndex++) {
+      const next = bubbles[nextIndex]!;
+      if (isUserTurnBubble(next, hideSessionMessages)) break;
+      if (next.kind === "assistant") {
+        const textItem = next.items.find((item) => item.kind === "text" && item.text.trim());
+        if (textItem && textItem.kind === "text") {
+          preview = textItem.text.trim();
+          break;
+        }
+      }
+    }
+    const userText = extractUserText(bubble.content);
+    const responsePreview = preview.slice(0, 240);
+    const previousTurn = previous[turnIndex];
+    if (
+      previousTurn?.itemId === bubble.itemId &&
+      previousTurn.userText === userText &&
+      previousTurn.responsePreview === responsePreview
+    ) {
+      out?.push(previousTurn);
+    } else {
+      out ??= previous.slice(0, turnIndex);
+      out.push({ itemId: bubble.itemId, userText, responsePreview });
+    }
+    turnIndex++;
+  }
+  return out ?? (turnIndex === previous.length ? previous : previous.slice(0, turnIndex));
+}
 /**
  * Keep model-facing sub-agent wake messages out of the visible row geometry.
  *
@@ -520,16 +577,12 @@ function TranscriptImpl({
   // Single nav instance shared by hotkey + buttons. System-message bubbles are
   // excluded — the hotkey is for navigating real user turns, not markers.
   // Hidden messages from other sessions aren't turns the reader can reach either.
-  const isUserTurnBubble = useCallback(
-    (b: Bubble): b is Extract<Bubble, { kind: "user" }> =>
-      b.kind === "user" &&
-      !isSystemBubble(b) &&
-      !(hideSessionMessages && isSessionMessageBubble(b)),
-    [hideSessionMessages],
-  );
   const userMessageIds = useMemo(
-    () => display.bubbles.filter(isUserTurnBubble).map((b) => b.itemId),
-    [display.bubbles, isUserTurnBubble],
+    () =>
+      display.bubbles
+        .filter((bubble) => isUserTurnBubble(bubble, hideSessionMessages))
+        .map((bubble) => bubble.itemId),
+    [display.bubbles, hideSessionMessages],
   );
   const nav = useUserMessageNav(userMessageIds, ensureItemVisible, scroller?.el);
   // The bottom pin's growth check, run by the list when a mounted row grows.
@@ -543,39 +596,23 @@ function TranscriptImpl({
 
   // One rail tick per real user turn, paired with a preview of the reply that
   // followed. Mirrors the transcript's loaded window and grows lazily.
-  const turns = useMemo<Turn[]>(() => {
-    const out: Turn[] = [];
-    for (let i = 0; i < display.bubbles.length; i++) {
-      const b = display.bubbles[i];
-      if (!isUserTurnBubble(b)) continue;
-      let preview = "";
-      for (let j = i + 1; j < display.bubbles.length; j++) {
-        const next = display.bubbles[j];
-        if (isUserTurnBubble(next)) break;
-        if (next.kind === "assistant") {
-          const textItem = next.items.find((it) => it.kind === "text" && it.text.trim());
-          if (textItem && textItem.kind === "text") {
-            preview = textItem.text.trim();
-            break;
-          }
-        }
-      }
-      out.push({
-        itemId: b.itemId,
-        userText: extractUserText(b.content),
-        responsePreview: preview.slice(0, 240),
-      });
-    }
-    return out;
-  }, [display.bubbles, isUserTurnBubble]);
+  const turnsRef = useRef<readonly Turn[]>([]);
+  const turns = useMemo(() => {
+    turnsRef.current = buildTranscriptTurns(display.bubbles, turnsRef.current, hideSessionMessages);
+    return turnsRef.current;
+  }, [display.bubbles, hideSessionMessages]);
 
   const lastAssistantIndex = useMemo(
     () => liveCandidateAssistantIndex(display.streamBubbles),
     [display.streamBubbles],
   );
 
-  // Cmd+Alt+↑/↓ (Ctrl+Alt on win/linux) user-turn navigation.
+  // Message steps: the registry's chords with quick_pick_palette, which leave Ctrl+Alt+Shift+↑/↓
+  // to session steps off macOS; otherwise any Cmd+Alt+↑/↓ (Ctrl+Alt on Windows and Linux).
+  const registryMessageSteps = useQuickPickPaletteEnabled();
+  useMessageNavHotkeys(nav, registryMessageSteps);
   useEffect(() => {
+    if (registryMessageSteps) return;
     const handler = (e: globalThis.KeyboardEvent) => {
       if (!hasCommandModifier(e) || !e.altKey) return;
       if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
@@ -586,7 +623,7 @@ function TranscriptImpl({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [nav]);
+  }, [nav, registryMessageSteps]);
 
   const showWorkingIndicator =
     !sandboxFailed &&
@@ -764,6 +801,7 @@ function TranscriptImpl({
           <TranscriptPaletteCommands
             conversationId={display.conversationId}
             bubbles={display.streamBubbles}
+            messageNav={nav}
           />
           <ConversationScrollButton
             className={
@@ -1072,6 +1110,7 @@ export function VirtualBubbleList({
   const listOffsetRef = useRef<{ el: HTMLElement; offset: number; scrollable: boolean } | null>(
     null,
   );
+  const measureListOffsetRef = useRef<((observed: boolean) => void) | null>(null);
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper || !scrollEl) return;
@@ -1089,9 +1128,9 @@ export function VirtualBubbleList({
       // change, so their writes add rather than double-count.
       // Native scroll anchoring would also answer the virtualizer's own row
       // corrections, so it is off for this scroller (data-virtualized-transcript).
-      // Only the observer sees the net change per painted frame; a layout
-      // effect can catch the indicator mid unmount-and-remount. At the very
-      // top the indicator is meant to be seen, so nothing moves there.
+      // Outside a restore, only the observer sees the net change per painted
+      // frame; a layout effect can catch the indicator mid unmount-and-remount.
+      // At the very top the indicator is meant to be seen, so nothing moves there.
       // While the transcript is shorter than its viewport the column is
       // bottom-aligned, so the list's offset moves with every growth; only a
       // scrollable transcript's offset reflects content above the list.
@@ -1117,8 +1156,13 @@ export function VirtualBubbleList({
       }
       setScrollMargin((prev) => (Math.abs(prev - offset) >= 1 ? offset : prev));
     };
+    measureListOffsetRef.current = measure;
     measure(false);
-    if (typeof ResizeObserver === "undefined") return;
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        measureListOffsetRef.current = null;
+      };
+    }
     let viewportHeight = scrollEl.clientHeight;
     const observer = new ResizeObserver(() => {
       const nextViewportHeight = scrollEl.clientHeight;
@@ -1131,7 +1175,10 @@ export function VirtualBubbleList({
     });
     observer.observe(scrollEl); // viewport height changes
     if (wrapper.parentElement) observer.observe(wrapper.parentElement); // content reflow above
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      measureListOffsetRef.current = null;
+    };
   }, [scrollEl, bubbles.length, hasTasks, disableVirtualization]);
 
   // Marks the scroller as virtualized so the stylesheet turns native scroll
@@ -1178,6 +1225,83 @@ export function VirtualBubbleList({
     prevFirstKeyRef.current = undefined;
   }
 
+
+  // An assistant bubble is keyed by its first item, so a history page that
+  // continues the top turn renames it. Keep rendering it under the key its row
+  // already has: React keeps the node (a remount replays the action row's hover
+  // fade on every page) and react-virtual keeps the measured height.
+  // Only a prepend can rename a bubble, and a prepend always changes the first
+  // bubble's key, so the alias map is only rebuilt then.
+  const firstBubbleKey = bubbles.length > 0 ? bubbleKey(bubbles[0]!) : undefined;
+  if (
+    renderedFirstKeyRef.current !== undefined &&
+    firstBubbleKey !== undefined &&
+    firstBubbleKey !== renderedFirstKeyRef.current
+  ) {
+    // Flagged in render so the mount-time measurements of this commit's rows
+    // (which run before the layout effect below) already see it.
+    prependCommitRef.current = true;
+    const aliases = rowKeyAliasRef.current;
+    const renamed = renamedRowKeysRef.current;
+    renamed.clear();
+    const currentKeys = new Set(bubbles.map(bubbleKey));
+    // Per response, the row key of the assistant bubble that just vanished. A
+    // prepend renames at most one bubble per response (the topmost, which the
+    // page extends), so one entry per response is enough.
+    const vanishedByResponse = new Map<string, string>();
+    for (const bubble of renderedBubblesRef.current) {
+      const key = bubbleKey(bubble);
+      if (bubble.kind === "assistant" && !currentKeys.has(key)) {
+        vanishedByResponse.set(bubble.responseId, aliases.get(key) ?? key);
+      }
+    }
+    for (const bubble of bubbles) {
+      const key = bubbleKey(bubble);
+      if (bubble.kind !== "assistant" || aliases.has(key)) continue;
+      const aliasKey = vanishedByResponse.get(bubble.responseId);
+      if (aliasKey === undefined) continue;
+      aliases.set(key, aliasKey);
+      renamed.add(aliasKey);
+      vanishedByResponse.delete(bubble.responseId);
+    }
+    for (const key of aliases.keys()) {
+      if (!currentKeys.has(key)) aliases.delete(key);
+    }
+  }
+  renderedFirstKeyRef.current = firstBubbleKey;
+  renderedBubblesRef.current = bubbles;
+  const rowKey = (bubble: Bubble): string => {
+    const key = bubbleKey(bubble);
+    return rowKeyAliasRef.current.get(key) ?? key;
+  };
+
+  // Finalized bubbles retain their references; only replaced objects need key checks.
+  const previousKeyBubblesRef = useRef(bubbles);
+  const keyTopologyRef = useRef({ conversationId, bubbles });
+  const previousKeyBubbles = previousKeyBubblesRef.current;
+  if (
+    keyTopologyRef.current.conversationId !== conversationId ||
+    previousKeyBubbles.length !== bubbles.length ||
+    (previousKeyBubbles !== bubbles &&
+      bubbles.some(
+        (bubble, index) =>
+          bubble !== previousKeyBubbles[index] &&
+          bubbleKey(bubble) !== bubbleKey(previousKeyBubbles[index]!),
+      ))
+  ) {
+    keyTopologyRef.current = { conversationId, bubbles };
+  }
+  previousKeyBubblesRef.current = bubbles;
+  const keyTopology = keyTopologyRef.current;
+  // Alias changes accompany a prepend/rename or conversation switch, which invalidate this too.
+  const getItemKey = useCallback(
+    (index: number) => {
+      const key = bubbleKey(keyTopology.bubbles[index]!);
+      return rowKeyAliasRef.current.get(key) ?? key;
+    },
+    [keyTopology],
+  );
+
   const virtualizer = useVirtualizer({
     enabled: !disableVirtualization,
     count: bubbles.length,
@@ -1185,15 +1309,19 @@ export function VirtualBubbleList({
     // Corrected per row by measureElement; a middling bubble keeps the initial
     // total close enough that the first paint doesn't jump.
     estimateSize: () => 280,
-    getItemKey: (index) => {
-      const key = bubbleKey(bubbles[index]!);
-      return rowKeyAliasRef.current.get(key) ?? key;
-    },
+    getItemKey,
     gap: ROW_GAP_PX,
     overscan: 6,
     scrollMargin,
+    // Unrounded, unlike the library default: in-flow rows sit at their exact
+    // heights, so rounded sizes would drift each row off its virtual offset.
     measureElement: measureRowAndPin(pinRef),
   });
+
+  if (prependCommitRef.current) {
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
+  }
+
   // While answering, the card anchor compensates actual layout above it.
   // A separate virtual-row estimate correction would apply the same shift
   // twice, or move the viewport even if the estimate never reached paint.
@@ -1230,56 +1358,6 @@ export function VirtualBubbleList({
     },
     [virtualizer],
   );
-
-  // An assistant bubble is keyed by its first item, so a history page that
-  // continues the top turn renames it. Keep rendering it under the key its row
-  // already has: React keeps the node (a remount replays the action row's hover
-  // fade on every page) and react-virtual keeps the measured height.
-  // Only a prepend can rename a bubble, and a prepend always changes the first
-  // bubble's key, so the alias map is only rebuilt then.
-  const firstBubbleKey = bubbles.length > 0 ? bubbleKey(bubbles[0]!) : undefined;
-  if (
-    renderedFirstKeyRef.current !== undefined &&
-    firstBubbleKey !== undefined &&
-    firstBubbleKey !== renderedFirstKeyRef.current
-  ) {
-    // Flagged in render so the mount-time measurements of this commit's rows
-    // (which run before the layout effect below) already see it.
-    prependCommitRef.current = true;
-    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = () => false;
-    const aliases = rowKeyAliasRef.current;
-    const renamed = renamedRowKeysRef.current;
-    renamed.clear();
-    const currentKeys = new Set(bubbles.map(bubbleKey));
-    // Per response, the row key of the assistant bubble that just vanished. A
-    // prepend renames at most one bubble per response (the topmost, which the
-    // page extends), so one entry per response is enough.
-    const vanishedByResponse = new Map<string, string>();
-    for (const bubble of renderedBubblesRef.current) {
-      const key = bubbleKey(bubble);
-      if (bubble.kind === "assistant" && !currentKeys.has(key)) {
-        vanishedByResponse.set(bubble.responseId, aliases.get(key) ?? key);
-      }
-    }
-    for (const bubble of bubbles) {
-      const key = bubbleKey(bubble);
-      if (bubble.kind !== "assistant" || aliases.has(key)) continue;
-      const aliasKey = vanishedByResponse.get(bubble.responseId);
-      if (aliasKey === undefined) continue;
-      aliases.set(key, aliasKey);
-      renamed.add(aliasKey);
-      vanishedByResponse.delete(bubble.responseId);
-    }
-    for (const key of aliases.keys()) {
-      if (!currentKeys.has(key)) aliases.delete(key);
-    }
-  }
-  renderedFirstKeyRef.current = firstBubbleKey;
-  renderedBubblesRef.current = bubbles;
-  const rowKey = (bubble: Bubble): string => {
-    const key = bubbleKey(bubble);
-    return rowKeyAliasRef.current.get(key) ?? key;
-  };
 
   // Latest bubbles/virtualizer read through refs so published callbacks keep a
   // stable identity across renders.
@@ -1466,6 +1544,9 @@ export function VirtualBubbleList({
         if (virtualizer.itemSizeCache.has(key) && !renamedRowKeysRef.current.has(key)) continue;
         virtualizer.resizeItem(Number(node.dataset.index), node.getBoundingClientRect().height);
       }
+      // The restore can pin before the observer delivers the list's new offset.
+      if (conversationId && restoringRef.current === conversationId)
+        measureListOffsetRef.current?.(true);
     }
     prependCommitRef.current = false;
     syncRowAdjustment();

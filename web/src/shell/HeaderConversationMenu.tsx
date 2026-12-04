@@ -110,6 +110,7 @@ import { useDesktopCommand } from "@/lib/desktopCommands";
 import { supportsDesktopCommands } from "@/lib/nativeBridge";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { showArchiveUndoToast } from "./archiveUndoToast";
+import { leaveSessionView } from "./sessionCommands/archiveNavigation";
 import { unpinWithUndo } from "./unpinUndoToast";
 import { useArchivePrompt } from "./ArchivePrompt";
 import type { ArchiveWorktreeMode } from "@/lib/archiveWorktreePreferences";
@@ -431,7 +432,7 @@ export function HeaderConversationMenu({
       return;
     }
 
-    navigate("/", { replace: true });
+    leaveSessionView("archive", { conversation, source: "header_menu", navigate, queryClient });
   };
 
   const togglePin = () =>

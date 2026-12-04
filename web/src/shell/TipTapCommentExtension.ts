@@ -17,6 +17,7 @@ import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import { findPmRangeForComment } from "./TipTapEditorHelpers";
 import { isRenderedTextAnchor } from "./renderedTextAnchor";
+import { REVEAL_DECORATION_SPEC } from "./TipTapRevealDecoration";
 
 export const commentDecorationKey = new PluginKey<DecorationSet>("commentDecoration");
 
@@ -46,10 +47,15 @@ function buildDecorations(
       activeSelection?.end_index === comment.end_index &&
       activeSelection?.anchor_content === comment.anchor_content;
     decos.push(
-      Decoration.inline(range.from, range.to, {
-        class: isActive ? "md-comment md-comment-active" : "md-comment",
-        "data-comment-id": comment.id,
-      }),
+      Decoration.inline(
+        range.from,
+        range.to,
+        {
+          class: isActive ? "md-comment md-comment-active" : "md-comment",
+          "data-comment-id": comment.id,
+        },
+        isActive ? REVEAL_DECORATION_SPEC : undefined,
+      ),
     );
   }
 

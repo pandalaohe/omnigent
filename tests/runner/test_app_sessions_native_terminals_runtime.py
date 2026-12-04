@@ -4163,10 +4163,12 @@ async def test_auto_create_antigravity_wires_omnigent_mcp_relay(
     assert captured_spec["env"]["AGY_ENV"] == "1"
 
     # 4) Workspace trust, survey settings, and permissions compose in the isolated home.
+    settings = iso_gemini / "antigravity-cli" / "settings.json"
     assert settings.is_file()
     settings_data = json.loads(settings.read_text(encoding="utf-8"))
     workspace_key = str((tmp_path / "workspace").resolve())
     assert workspace_key in settings_data.get("trustedWorkspaces", [])
+    assert "mcp(omnigent/*)" in settings_data.get("permissions", {}).get("allow", [])
     assert settings_data.get("showFeedbackSurvey") is False
     assert settings_data["permissions"] == (
         {**user_permissions, "allow": [*user_permissions["allow"], "mcp(omnigent/*)"]}

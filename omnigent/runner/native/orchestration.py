@@ -80,7 +80,11 @@ from omnigent.errors import (
     OmnigentError,
 )
 from omnigent.harness_plugins import native_provider_for_key
-from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
+from omnigent.host.harness_startup import (
+    env_wrapper_chdir,
+    env_wrapper_command,
+    env_wrapper_environment,
+)
 from omnigent.host.recovery import RuntimeObservation
 from omnigent.inference_config import ModelNotAllowedError
 from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
@@ -8722,7 +8726,8 @@ async def _auto_create_antigravity_terminal(
         wrapped agy sees the ``sys_*`` tools (#1194). ``None`` skips relay wiring
         (the ``_run_turn_bg`` first-turn fallback re-ensures it).
     :param agent_spec: The session's resolved agent spec; supplies the author
-        text of the startup instructions in the isolated agy home.
+        text and memory guidance of the startup instructions in the isolated
+        agy home.
     :param global_instructions: The server-held global instructions text for
         this session, or ``None`` when none is set. Delivered with the rest of
         the startup text through the isolated agy home.
@@ -8743,6 +8748,7 @@ async def _auto_create_antigravity_terminal(
         replace_agy_tier_launch_args,
         resolve_agy_permission_tier,
         seed_isolated_agy_home,
+        write_agent_instructions,
         write_bridge_state,
         write_mcp_config,
         write_tmux_target,
@@ -8840,6 +8846,15 @@ async def _auto_create_antigravity_terminal(
     await asyncio.to_thread(write_mcp_config, bridge_dir)
     tier = resolve_agy_permission_tier(
         labels if isinstance(labels, dict) else None, terminal_launch_args
+    )
+    startup_instructions = await _native_startup_instructions(
+        agent_spec,
+        server_client,
+        session_id,
+        workspace=workspace,
+        global_instructions=global_instructions,
+        has_parent=isinstance(snapshot.get("parent_session_id"), str),
+        peer_messaging_enabled=get_session_peer_messaging_enabled(session_id),
     )
     env_overrides = await asyncio.to_thread(
         seed_isolated_agy_home,
@@ -9721,6 +9736,25 @@ def _opencode_session_instructions(
     )
 
 
+async def _antigravity_startup_agent_spec(
+    session_id: str,
+    resolve: Callable[[str], Awaitable[AgentSpec | None]],
+) -> AgentSpec | None:
+    """Prepare framework guidance if optional Antigravity instruction retrieval fails."""
+    from omnigent.runner._entry import AgentSpecFetchError
+
+    try:
+        return await resolve(session_id)
+    except AgentSpecFetchError:
+        _logger.warning(
+            "Could not fetch Antigravity startup instructions; preparing framework "
+            "guidance: session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        return None
+
+
 async def _native_startup_instructions(
     agent_spec: AgentSpec | ResolvedSpec | None,
     server_client: httpx.AsyncClient | None,
@@ -10350,7 +10384,9 @@ def _claude_terminal_pre_wrapper_env(spec: TerminalEnvSpec) -> dict[str, str]:
     )
 
 
-def _claude_terminal_launch_env(spec: TerminalEnvSpec) -> dict[str, str]:
+def _claude_terminal_launch_env(
+    spec: TerminalEnvSpec, *, require_resolved: bool = False
+) -> dict[str, str]:
     """
     Return the environment the native Claude terminal process starts with.
 
@@ -10361,12 +10397,26 @@ def _claude_terminal_launch_env(spec: TerminalEnvSpec) -> dict[str, str]:
 
     :param spec: The Claude terminal launch spec, e.g. one with
         ``command="env"`` and ``args=["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
+    :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
     :returns: The effective environment, e.g.
         ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``.
     """
     env = _claude_terminal_pre_wrapper_env(spec)
     wrapper = env_wrapper_environment(spec.command or "", list(spec.args), env)
     if wrapper is None and Path(spec.command or "").name == "env":
+        if require_resolved:
+            from omnigent.config import global_config_path
+            from omnigent.mcp_disabled_servers import McpStrictModeError
+
+            raise McpStrictModeError(
+                "claude-native",
+                global_config_path(),
+                "unresolved env wrapper",
+                problem=(
+                    "the configured env wrapper cannot be resolved for strict MCP discovery; "
+                    "use a supported env wrapper or launch Claude directly"
+                ),
+            )
         _logger.info(
             "Claude terminal env wrapper form is not modeled; trust seeding uses the "
             "pre-wrapper environment"
@@ -10865,6 +10915,8 @@ def _ensure_orchestrator_skills_in_bundle(
     enabled = {"build-omnigent"}
     spec = _unwrap_resolved_spec(agent_spec)
     if isinstance(spec, AgentSpec):
+        # ``gadget`` follows the spec's tool group, which the runner turns off for a
+        # server without gadgets.
         enabled.update(framework_skill_names(spec))
     if not workflows_enabled:
         enabled.difference_update(WORKFLOW_FRAMEWORK_SKILLS)
@@ -11344,6 +11396,7 @@ async def _auto_create_claude_terminal(
 
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
+        apply_claude_launch_mcp_policy,
         augment_claude_args,
         bridge_dir_for_bridge_id,
         claude_terminal_relay_env,
@@ -12174,6 +12227,8 @@ async def _auto_create_claude_terminal(
     claude_args = augment_claude_args(
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+        # Strict MCP discovery runs once the wrapper's cwd and environment are known.
+        defer_inherited_mcp_discovery=True,
         bridge_dir=bridge_dir,
         workspace=Path(workspace),
         ap_server_url=server_url,
@@ -12246,11 +12301,23 @@ async def _auto_create_claude_terminal(
     )
     # Seed trust and onboarding in the config selected by the terminal's launch environment.
     try:
-        ensure_claude_workspace_trusted(
-            _claude_terminal_launch_cwd(env_spec, agent_os_env),
-            env=_claude_terminal_launch_env(env_spec),
-            added_dirs=trusted_added_dirs,
+        from omnigent.mcp_inheritance import resolve_mcp_inheritance
+
+        launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
+        launch_env = _claude_terminal_launch_env(
+            env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
         )
+        wrapped_command = env_wrapper_command(
+            env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
+        )
+        apply_claude_launch_mcp_policy(
+            bridge_dir,
+            cwd=launch_cwd,
+            env=launch_env,
+            active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+            claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
+        )
+        ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
     except BaseException as seed_error:
         release_offer()
         # No forwarder owns the routers yet, so release the ones this launch started.

@@ -50,6 +50,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
   const mac = environment.mac;
   const native = environment.native;
   const desktopMenu = environment.desktopMenu;
+  const goMenu = environment.goMenu;
   const submitWithModEnter = environment.submitWithModEnter;
   return useMemo(() => {
     void shortcutsVersion;
@@ -63,7 +64,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
       const harness = harnessOfSettingsEntry(entry);
       return harness === undefined || !curatedOut.has(harness);
     });
-    const resolvedEnvironment = { mac, native, desktopMenu, submitWithModEnter };
+    const resolvedEnvironment = { mac, native, desktopMenu, goMenu, submitWithModEnter };
     const defaultContext = { submitWithModEnter, nativeShell: native };
     const mergedPageGroups = effectiveShortcutPageGroups(shortcutGroups, {
       environment: resolvedEnvironment,
@@ -92,6 +93,7 @@ export function useSettingsSearchTargets(): SettingsSearchTargets {
     mac,
     native,
     desktopMenu,
+    goMenu,
     submitWithModEnter,
   ]);
 }

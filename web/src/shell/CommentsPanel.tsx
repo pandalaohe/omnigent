@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { CheckIcon, Link2Icon, WandSparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useResizableCommentsPanel } from "@/hooks/useResizableCommentsPanel";
 import { commentAuthorLabel, isVisitorAuthor } from "@/lib/comments";
+import { replaceEmojiShortcodes } from "@/lib/emojiShortcodes";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { cn } from "@/lib/utils";
@@ -40,8 +41,11 @@ export interface CommentsPanelProps {
   comments: Comment[];
   addressedComments: Comment[];
   activeSelection: ActiveSelection | null;
-  /** A returned promise delays the composer/draft clear until the post lands. */
-  onAddComment: (body: string) => void | Promise<void>;
+  /**
+   * Adds a comment on the active selection. One that returns a promise delays the
+   * draft clear until the post lands (or returns `false`), so a failed save can be tried again.
+   */
+  onAddComment: (body: string) => void | Promise<void | boolean>;
   onAddressAll: () => void;
   onEditComment: (id: string, body: string) => void;
   onDeleteComment: (id: string) => void;
@@ -61,6 +65,8 @@ export interface CommentsPanelProps {
    * owner/editor access).
    */
   canEdit?: boolean;
+  /** What the panel says to a viewer who can't comment; the default names a session. */
+  readOnlyMessage?: string;
   /**
    * Called when the user clicks the "Copy link" icon on a comment.
    * The caller is responsible for building the URL and writing to clipboard.
@@ -109,6 +115,7 @@ export function CommentsPanel({
   addressFileCount = 1,
   addressPending,
   canEdit = true,
+  readOnlyMessage = "You have read-only access to this session.",
   pendingBodyRef,
   conversationId,
   commentPath,
@@ -143,11 +150,18 @@ export function CommentsPanel({
   const activeSelectionEnd = activeSelection?.end_index;
   const activeAnchorContent = activeSelection?.anchor_content ?? "";
   const activeCommentId = activeSelection?.comment_id;
+  const activeAnchor = activeSelection?.anchor_content;
+  // Counts selections, so a save that finishes after the viewer moved on leaves the new text.
+  const selectionGeneration = useRef(0);
+  // While a save is in flight the draft is read-only, so its completion can't erase newer text.
+  const [saving, setSaving] = useState(false);
 
   // An unsent draft follows its page and its anchor: switching files clears the
   // composer, and returning restores the body only against the selection it was
   // typed on — offsets alone can collide across different HTML selections.
   useEffect(() => {
+    selectionGeneration.current += 1;
+    setSaving(false);
     const draft =
       conversationId && commentPath ? getCommentDraft(conversationId, commentPath) : undefined;
     const restored =
@@ -231,19 +245,31 @@ export function CommentsPanel({
   // Submitting clears the composer before the post lands, so nothing is left to
   // send twice; the stored draft survives until the post settles.
   const submitComment = () => {
+    if (saving) return;
     const text = body.trim();
     if (!text) return;
     const posted = { ...composerSnapshot(), body: text };
     const result = onAddComment(text);
-    setBody("");
-    if (pendingBodyRef) pendingBodyRef.current = "";
     if (result && typeof result.then === "function") {
+      const generation = selectionGeneration.current;
+      setSaving(true);
+      setBody("");
+      if (pendingBodyRef) pendingBodyRef.current = "";
       void result.then(
-        () => clearPostedDraft(posted),
-        () => restoreRejectedDraft(text, posted),
+        (saved) => {
+          if (selectionGeneration.current === generation) setSaving(false);
+          if (saved === false) restoreRejectedDraft(text, posted);
+          else clearPostedDraft(posted);
+        },
+        () => {
+          if (selectionGeneration.current === generation) setSaving(false);
+          restoreRejectedDraft(text, posted);
+        },
       );
       return;
     }
+    setBody("");
+    if (pendingBodyRef) pendingBodyRef.current = "";
     clearPostedDraft(posted);
   };
 
@@ -385,7 +411,7 @@ export function CommentsPanel({
 
       {!canEdit && (
         <div className="shrink-0 border-b border-border px-3 py-2 text-sm text-muted-foreground">
-          You have read-only access to this session.
+          {readOnlyMessage}
         </div>
       )}
 
@@ -414,6 +440,8 @@ export function CommentsPanel({
                 rows={3}
                 placeholder="Add a comment…"
                 value={body}
+                readOnly={saving}
+                aria-busy={saving || undefined}
                 onChange={(e) => {
                   setBody(e.target.value);
                   if (pendingBodyRef) pendingBodyRef.current = e.target.value;
@@ -427,7 +455,7 @@ export function CommentsPanel({
                 }}
                 onKeyDown={(e) => {
                   if (isImeCompositionKeyEvent(e, isComposingRef.current)) return;
-                  if (e.key === "Enter" && !e.shiftKey && body.trim()) {
+                  if (e.key === "Enter" && !e.shiftKey && body.trim() && !saving) {
                     e.preventDefault();
                     submitComment();
                   }
@@ -437,10 +465,10 @@ export function CommentsPanel({
                 type="button"
                 size="xs"
                 className="w-full"
-                disabled={!body.trim()}
+                disabled={!body.trim() || saving}
                 onClick={submitComment}
               >
-                Add Comment
+                {saving ? "Saving…" : "Add Comment"}
               </Button>
             </div>
           ) : null)}
@@ -532,6 +560,8 @@ function CommentCard({
 }: CommentCardProps) {
   const [editing, setEditing] = useState(false);
   const [editBody, setEditBody] = useState(c.body);
+  // Display only: editing still shows the body as typed.
+  const displayBody = useMemo(() => replaceEmojiShortcodes(c.body), [c.body]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [linkCopied, setLinkCopied] = useState(false);
   const linkCopiedTimerRef = useRef<number>(0);
@@ -649,7 +679,7 @@ function CommentCard({
               !expanded && "line-clamp-4",
             )}
           >
-            {c.body}
+            {displayBody}
           </p>
           {(clamped || expanded) && (
             <button

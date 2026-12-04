@@ -49,7 +49,7 @@ export function workspaceTabLayout(width: number, count: number, activeIndex: nu
 }
 
 /** Fit tabs to the strip; excess tabs remain available in the panel picker. */
-export function WorkspaceTabsScroller({ children }: { children: ReactNode }) {
+export function WorkspaceTabsScroller({ children }: { children: ReactNode; tabCount?: number }) {
   const viewportRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {

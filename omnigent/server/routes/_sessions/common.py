@@ -365,6 +365,9 @@ _ARCHIVED_BY_KEEP_WARM: str = "keep_warm"
 _ARCHIVE_EXEMPT_SINCE_LABEL_KEY: str = "omnigent.archive_exempt_since"
 
 
+_LAST_TASK_ERROR_AT_LABEL_KEY: str = "omnigent.last_task_error_at"
+
+
 _LAST_TASK_ERROR_CODE_LABEL_KEY: str = "omnigent.last_task_error_code"
 
 

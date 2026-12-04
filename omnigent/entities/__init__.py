@@ -35,6 +35,7 @@ from omnigent.entities.inbox_item import InboxItem
 from omnigent.entities.pagination import PagedList
 from omnigent.entities.peer_message import SessionPeerMessage
 from omnigent.entities.permission import (
+    GadgetPermission,
     ResolvedAccess,
     ScheduledTaskPermission,
     SessionPermission,
@@ -74,6 +75,7 @@ __all__ = [
     "ErrorData",
     "FunctionCallData",
     "FunctionCallOutputData",
+    "GadgetPermission",
     "GithubConnection",
     "InboxItem",
     "ItemData",

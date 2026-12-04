@@ -785,6 +785,13 @@ class ResourceEventData(BaseModel):
     resource: dict[str, Any] | None = None
 
 
+class TerminalCommandSubmission(BaseModel):
+    """Server-owned identity of the web submission consumed by a shell input."""
+
+    pending_id: str | None = None
+    stable_id: str | None = None
+
+
 class TerminalCommandData(BaseModel):
     """
     Data payload for a runner-side terminal command (``!cmd``) observed
@@ -809,6 +816,8 @@ class TerminalCommandData(BaseModel):
         ``None`` otherwise.
     """
 
+    # None is legacy; an empty identity explicitly consumed no web submission.
+    submission: TerminalCommandSubmission | None = None
     kind: Literal["input", "output"]
     input: str | None = None
     stdout: str | None = None

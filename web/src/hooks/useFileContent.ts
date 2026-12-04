@@ -577,7 +577,7 @@ async function fetchFileContentConditional(
     signal,
     cached,
     query = {},
-  }: { signal?: AbortSignal; cached?: FileContentResponse; query?: { scope?: "workspace" } } = {},
+  }: { signal?: AbortSignal; cached?: FileContentResponse; query?: { scope?: FileReadScope } } = {},
 ): Promise<FileContentResponse> {
   const headers = conditionalHeadersFor(cached);
   const res = await authenticatedFetch(
@@ -601,11 +601,17 @@ async function fetchFileContentConditional(
   return data;
 }
 
+/**
+ * A confined read the server must acknowledge: `workspace` reads only the session's own
+ * workspace; `family` reads a host-absolute path from a same-family session's workspace.
+ */
+export type FileReadScope = "workspace" | "family";
+
 export async function fetchFileContent(
   conversationId: string,
   path: string,
   signal?: AbortSignal,
-  options: { scope?: "workspace"; sshTarget?: string | null } = {},
+  options: { scope?: FileReadScope; sshTarget?: string | null } = {},
 ): Promise<FileContentResponse> {
   const { sshTarget, ...query } = options;
   // The workspace API reads only inside the workspace, so it serves either scope.
@@ -621,7 +627,7 @@ export async function fetchFileContentViaRest(
   conversationId: string,
   path: string,
   signal?: AbortSignal,
-  query: { scope?: "workspace" } = {},
+  query: { scope?: FileReadScope } = {},
 ): Promise<FileContentResponse> {
   return fetchFileContentConditional(conversationId, path, { signal, query });
 }

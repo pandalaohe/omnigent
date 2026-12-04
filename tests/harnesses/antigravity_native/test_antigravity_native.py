@@ -35,6 +35,8 @@ from omnigent.harnesses.antigravity_native.launch import (
     AgyLaunchCommand,
 )
 from omnigent.harnesses.antigravity_native.main import antigravity_terminal_resource_id
+from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.spec.types import AgentSpec
 
 
 def test_agy_startup_wait_budgets_are_nested() -> None:
@@ -816,6 +818,111 @@ async def test_launch_and_record_strips_snapshot_skip_flag_for_non_full_tier(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("sub_agent_name", "available", "expected"),
+    [
+        (None, True, "Parent instructions."),
+        ("worker", True, "Child instructions."),
+        (None, False, None),
+        ("missing-worker", True, None),
+    ],
+    ids=["root", "sub-agent", "missing-legacy-bundle", "missing-named-child"],
+)
+async def test_cli_fallback_delivers_effective_session_startup_instructions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sub_agent_name: str | None,
+    available: bool,
+    expected: str | None,
+) -> None:
+    """The CLI uses the selected session agent and retains old-server fallback."""
+    from omnigent.runner.native import orchestration
+
+    child = AgentSpec(spec_version=1, name="worker", instructions="Child instructions.")
+    root = AgentSpec(
+        spec_version=1,
+        name="parent",
+        instructions="Parent instructions.",
+        sub_agents=[child],
+    )
+
+    async def resolve(
+        _client: object, _cache: object, agent_id: str, session_id: str | None = None
+    ) -> orchestration.ResolvedSpec | None:
+        assert (agent_id, session_id) == ("agent", "sess")
+        return orchestration.ResolvedSpec(root, None) if available else None
+
+    selected: list[AgentSpec | None] = []
+
+    async def memory(
+        _client: object,
+        session_id: str,
+        entry: orchestration.ResolvedSpec | None,
+        *,
+        workspace: object = None,
+    ) -> str | None:
+        assert session_id == "sess"
+        selected.append(entry.spec if entry is not None else None)
+        return "MEMORY GUIDANCE" if entry is not None else None
+
+    monkeypatch.setattr("omnigent.runner._entry._resolve_agent_spec_from_server", resolve)
+    monkeypatch.setattr(orchestration, "memory_startup_guidance", memory)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/sess"
+        return httpx.Response(200, json={"agent_id": "agent", "sub_agent_name": sub_agent_name})
+
+    bridge_dir = tmp_path / "bridge"
+    async with _mock_client(handler) as client:
+        await _mod._write_cli_startup_instructions(client, "sess", bridge_dir)
+
+    rule = bridge_mod.agy_gemini_dir(bridge_dir) / "config/rules/omnigent_instructions.md"
+    text = rule.read_text(encoding="utf-8")
+    assert WORKSPACE_IMAGE_INSTRUCTION in text
+    if expected is not None:
+        assert expected in text
+        assert "MEMORY GUIDANCE" in text
+    else:
+        assert "MEMORY GUIDANCE" not in text
+    assert ("Parent instructions." in text) is (available and sub_agent_name is None)
+    assert ("Child instructions." in text) is (available and sub_agent_name == "worker")
+    assert selected == [
+        child
+        if sub_agent_name == "worker"
+        else root
+        if available and sub_agent_name is None
+        else None
+    ]
+
+
+@pytest.mark.parametrize("failure", ["invalid-archive", "invalid-root", "invalid-yaml"])
+async def test_cli_bundle_failures_preserve_framework_startup_guidance(
+    tmp_path: Path, failure: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Optional bundle failures share the real loader and framework fallback."""
+    from tests._helpers.session import bundle_files
+
+    content = b"not an archive"
+    if failure in {"invalid-root", "invalid-yaml"}:
+        content = bundle_files(
+            {"config.yaml": b"[]\n" if failure == "invalid-root" else b"executor: [\n"}
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/agent/contents"):
+            return httpx.Response(200, content=content)
+        assert request.url.path == "/v1/sessions/sess"
+        return httpx.Response(200, json={"agent_id": "agent"})
+
+    bridge_dir = tmp_path / "bridge"
+    async with _mock_client(handler) as client:
+        await _mod._write_cli_startup_instructions(client, "sess", bridge_dir)
+
+    rule = bridge_mod.agy_gemini_dir(bridge_dir) / "config/rules/omnigent_instructions.md"
+    assert WORKSPACE_IMAGE_INSTRUCTION in rule.read_text(encoding="utf-8")
+    assert "Warning: Could not load your agent's startup instructions" in capsys.readouterr().err
+
+
 class _FakeStream:
     """Minimal stdin/stdout stand-in with a controllable ``isatty``."""
 
@@ -986,18 +1093,21 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
     assert captured_args[0] == f"--gemini_dir={iso_gemini}"
     # HOME must stay real: relocating it breaks keyring-backed auth on macOS.
     assert "HOME" not in captured_env
-    # The relay config + token expose the tools the shared relay advertises.
+    # The relay config + token exist without enabledTools so agy exposes every
+    # dynamically advertised relay tool; permissions.allow auto-approves them.
     relay_config = iso_gemini / "config" / "mcp_config.json"
     payload = json.loads(relay_config.read_text(encoding="utf-8"))
     assert "enabledTools" not in payload["mcpServers"]["omnigent"]
     assert (bridge_dir / "bridge.json").is_file()
-    # The survey/trust seeds landed in the isolated dir, never the user's own file.
+    # The survey/trust/permission seeds landed in the isolated dir, never the user's own file.
     iso_settings = json.loads(
         (iso_gemini / "antigravity-cli" / "settings.json").read_text(encoding="utf-8")
     )
     assert iso_settings["showFeedbackSurvey"] is False
     assert "mcp(omnigent/*)" in iso_settings["permissions"]["allow"]
     assert user_settings.read_text(encoding="utf-8") == '{"model":"gemini-3-pro"}'
+    warning = capsys.readouterr().err
+    assert ("Warning:" in warning) is (startup_case != "authored")
 
 
 # ---------------------------------------------------------------------------
