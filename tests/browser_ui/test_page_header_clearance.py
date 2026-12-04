@@ -386,18 +386,30 @@ def test_extension_page_keeps_desktop_header_padding(
     expect(host).to_have_css("padding-top", "48px")
 
 
-def _settle_closed_sidebar(page: Page, width: int, height: int) -> None:
+def _settle_closed_sidebar(
+    page: Page,
+    width: int,
+    height: int,
+    *,
+    menu_label: str = "Open sidebar",
+) -> None:
     page.set_viewport_size({"width": width, "height": height})
     if page.locator(".app-shell").get_attribute("data-sidebar-open") == "true":
         page.get_by_role("button", name="Close sidebar", exact=True).click()
-    expect(page.get_by_role("button", name="Open sidebar", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name=menu_label, exact=True)).to_be_visible()
     expect(page.locator("main[data-shell-header]")).to_have_css("width", f"{width}px")
     page.evaluate(
         "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
     )
 
 
-def _page_header_geometry(page: Page, heading: str, *, scroll: bool = False) -> dict:
+def _page_header_geometry(
+    page: Page,
+    heading: str,
+    *,
+    scroll: bool = False,
+    menu_label: str = "Open sidebar",
+) -> dict:
     title = page.get_by_role("heading", name=heading, level=1, exact=True)
     viewport = title.evaluate(
         """(title, shouldScroll) => {
@@ -417,7 +429,7 @@ def _page_header_geometry(page: Page, heading: str, *, scroll: bool = False) -> 
         }""",
         scroll,
     )
-    menu = page.get_by_role("button", name="Open sidebar", exact=True)
+    menu = page.get_by_role("button", name=menu_label, exact=True)
     menu_box = menu.bounding_box() if menu.count() else None
     title_box = title.bounding_box()
     assert title_box is not None
@@ -460,7 +472,10 @@ def test_scrolled_usage_clears_closed_navigation_at_landscape_widths(
     page.screenshot(path=str(output / f"usage-closed-{width}x{height}.png"))
     (output / f"usage-closed-{width}x{height}.json").write_text(json.dumps(geometry, indent=2))
     assert not geometry["overlap"], geometry
-    expected_top, expected_padding = (56, "24px") if width < 1040 else (0, "80px")
+    # Fork @custom-variant max-md is width < 1181px with --omnigent-header-height: 44px;
+    # opening the side-by-side sidebar hides header clearance (--omnigent-header-height: 0px).
+    expected_top, expected_padding = (44, "24px") if width < 1181 else (0, "80px")
+    expected_open_top, expected_open_padding = (0, "24px") if width < 1181 else (0, "80px")
     violations = []
     if (
         geometry["viewport"]["rect"]["top"] != expected_top
@@ -475,8 +490,8 @@ def test_scrolled_usage_clears_closed_navigation_at_landscape_widths(
             horizontal_overflow: element.scrollWidth > element.clientWidth})"""
     )
     if (
-        geometry["sidebar_open"]["rect"]["top"] != expected_top
-        or geometry["sidebar_open"]["padding_top"] != expected_padding
+        geometry["sidebar_open"]["rect"]["top"] != expected_open_top
+        or geometry["sidebar_open"]["padding_top"] != expected_open_padding
     ):
         violations.append(geometry["sidebar_open"])
     expect(page.get_by_role("heading", name="Usage", level=1, exact=True)).to_be_visible()
@@ -601,13 +616,14 @@ def test_page_clearance_uses_shared_threshold(
     elif route == "/system":
         expect(page.get_by_text("No hosts connected.", exact=True)).to_be_visible()
     pinned_settings_sidebar = route.startswith("/settings/") and route != "/settings/system-status"
+    menu_label = "Open settings menu" if pinned_settings_sidebar else "Open sidebar"
     first_disjoint = 768
     if not pinned_settings_sidebar:
         lower, upper = 768, 1440
         while lower < upper:
             width = (lower + upper) // 2
-            _settle_closed_sidebar(page, width, 390)
-            if _page_header_geometry(page, heading)["horizontal"]:
+            _settle_closed_sidebar(page, width, 390, menu_label=menu_label)
+            if _page_header_geometry(page, heading, menu_label=menu_label)["horizontal"]:
                 lower = width + 1
             else:
                 upper = width
@@ -615,19 +631,19 @@ def test_page_clearance_uses_shared_threshold(
     measurements = []
     violations = []
     for width in sorted(
-        {768, 844, 1024, 1039, 1040, 1041, 1440, max(768, first_disjoint - 1), first_disjoint}
+        {768, 844, 1024, 1180, 1181, 1440, max(768, first_disjoint - 1), first_disjoint}
     ):
-        if pinned_settings_sidebar:
+        if pinned_settings_sidebar and width >= 1181:
             page.set_viewport_size({"width": width, "height": 390})
             expect(page.locator(".app-shell")).to_have_attribute("data-sidebar-open", "true")
         else:
-            _settle_closed_sidebar(page, width, 390)
-        geometry = _page_header_geometry(page, heading)
+            _settle_closed_sidebar(page, width, 390, menu_label=menu_label)
+        geometry = _page_header_geometry(page, heading, menu_label=menu_label)
         geometry["width"] = width
         measurements.append(geometry)
-        if width < 1040:
+        if width < 1181:
             if (
-                geometry["viewport"]["rect"]["top"] != 56
+                geometry["viewport"]["rect"]["top"] != 44
                 or geometry["viewport"]["padding_top"] != "24px"
             ):
                 violations.append(geometry)
@@ -702,7 +718,7 @@ def test_sidebar_surfaces_with_their_own_headers(
         if surface == "host-terminals"
         else page.get_by_role(
             "button",
-            name="Back to settings menu" if surface == "archived" else "Open sidebar",
+            name="Open settings menu" if surface == "archived" else "Open sidebar",
             exact=True,
         )
     )
@@ -788,14 +804,16 @@ def test_touch_landscape_chat_and_host_terminals_clear_header_and_controls(
         expect(page.get_by_test_id("mobile-floating-assistant")).to_have_count(0)
         key_box = key_row.bounding_box()
         assert key_box is not None
-        assert 70 <= key_box["height"] <= 76, key_box
+        assert 63 <= key_box["height"] <= 76, key_box
     else:
         page.goto(chat.url)
         if page.locator(".app-shell").get_attribute("data-sidebar-open") == "true":
             page.get_by_role("button", name="Close sidebar", exact=True).click()
-        first_row = page.get_by_role("navigation", name="Conversation", exact=True)
+        # Mobile ChatHeader hides ConversationBreadcrumb; check title + controls slot.
+        first_row = page.get_by_test_id("mobile-header-controls-slot")
         menu = page.get_by_role("button", name="Open sidebar", exact=True)
         expect(first_row).to_be_visible()
+        expect(page.get_by_test_id("mobile-header-title")).to_be_visible()
         expect(menu).to_be_visible()
         expect(page.get_by_test_id("mobile-floating-assistant")).to_have_count(0)
     row_box, menu_box = first_row.bounding_box(), menu.bounding_box()

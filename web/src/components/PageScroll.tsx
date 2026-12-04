@@ -65,7 +65,7 @@ export function PageScroll({
     <div
       data-testid={testId}
       className={cn(
-        "min-h-0 w-full flex-1 overflow-y-auto mt-[var(--page-scroll-top-clearance)] pt-[var(--page-scroll-extra-top)] min-[1040px]:mt-0 min-[1040px]:pt-[calc(var(--page-scroll-top-clearance)_+_var(--page-scroll-extra-top))]",
+        "min-h-0 w-full flex-1 overflow-y-auto mt-[var(--page-scroll-top-clearance)] pt-[var(--page-scroll-extra-top)] md:mt-0 md:pt-[calc(var(--page-scroll-top-clearance)_+_var(--page-scroll-extra-top))]",
         className,
       )}
       style={style}

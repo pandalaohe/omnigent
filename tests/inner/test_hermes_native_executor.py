@@ -113,7 +113,6 @@ async def test_unconfirmed_delivery_preserves_native_work_and_late_input_matchin
     tmp_path: Path, monkeypatch, db_uri: str
 ) -> None:
     import asyncio
-    import uuid
     from unittest.mock import Mock
 
     from omnigent.runtime import pending_inputs, session_stream
@@ -188,9 +187,9 @@ async def test_unconfirmed_delivery_preserves_native_work_and_late_input_matchin
             )
         saved = store.list_items(conv.id).data
         expected_ids = [
-            uuid.uuid5(
-                uuid.NAMESPACE_URL, f"omnigent-external-item:{conv.id}:hermes:late-row:{index}"
-            ).hex
+            SqlAlchemyConversationStore._idempotent_item_id(
+                conv.id, f"external:hermes:late-row:{index}"
+            )
             for index in range(2)
         ]
         assert [item.id for item in saved] == expected_ids

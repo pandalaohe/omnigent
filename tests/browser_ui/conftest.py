@@ -203,9 +203,16 @@ def browser_contract(
 
     def deny_http(route: Route, request: Request) -> None:
         parsed = urlparse(request.url)
-        is_contract_request = request.resource_type in _NETWORK_RESOURCE_TYPES or bool(
-            _API_PATH.match(parsed.path)
+        # Vite-bundled WASM workers (e.g. @silurus/ooxml) fetch /assets/*.wasm from the
+        # static bundle server; keep blocking every other fetch/xhr/eventsource and API route.
+        is_static_wasm = (
+            request.method == "GET"
+            and parsed.path.startswith("/assets/")
+            and parsed.path.endswith(".wasm")
         )
+        is_contract_request = (
+            request.resource_type in _NETWORK_RESOURCE_TYPES and not is_static_wasm
+        ) or bool(_API_PATH.match(parsed.path))
         if _same_origin(request.url, browser_base_url) and is_contract_request:
             contract.violations.append(f"{request.method} {request.resource_type} {request.url}")
             route.abort("blockedbyclient")
