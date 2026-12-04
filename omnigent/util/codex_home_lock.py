@@ -73,6 +73,18 @@ def _snapshots() -> dict[Path, bytes | None]:
     return _local.snapshots
 
 
+def _initial_snapshots() -> dict[Path, bytes | None]:
+    if not hasattr(_local, "initial_snapshots"):
+        _local.initial_snapshots = {}
+    return _local.initial_snapshots
+
+
+def had_config(path: Path) -> bool:
+    """Return whether ``path`` existed when the outer home lock was acquired."""
+    key = path.parent.resolve() / path.name
+    return _initial_snapshots().get(key) is not None
+
+
 def _held_locks() -> set[Path]:
     if not hasattr(_local, "held_locks"):
         _local.held_locks = set()
@@ -87,11 +99,13 @@ def home_lock(config_path: Path, *, timeout: float | None = None) -> Iterator[No
     """
     path = config_path.parent.resolve() / config_path.name
     snapshots = _snapshots()
+    initial = _initial_snapshots()
     lock_path = path.parent / ".collab-generations" / "home.lock"
     held = _held_locks()
     if lock_path in held:
         if path not in snapshots:
             snapshots[path] = _read(path)
+            initial.setdefault(path, snapshots[path])
         yield
         return
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -122,12 +136,16 @@ def home_lock(config_path: Path, *, timeout: float | None = None) -> Iterator[No
             handle.flush()
             held.add(lock_path)
             snapshots[path] = _read(path)
+            initial[path] = snapshots[path]
             yield
         finally:
             held.discard(lock_path)
             for key in tuple(snapshots):
                 if key.parent == path.parent:
                     snapshots.pop(key)
+            for key in tuple(initial):
+                if key.parent == path.parent:
+                    initial.pop(key)
             _lock(handle.fileno(), release=True)
 
 

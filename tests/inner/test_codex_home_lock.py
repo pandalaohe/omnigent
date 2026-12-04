@@ -548,3 +548,44 @@ def test_sync_writers_do_not_resurrect_keys_from_aba_drift(tmp_path, monkeypatch
         assert parsed["agents"]["default_subagent_model"] == "new-worker"
     else:
         assert parsed["windows"]["sandbox"] == "elevated"
+
+
+@pytest.mark.parametrize("writer", ["stance", "populate"])
+def test_existing_home_sync_does_not_copy_host_after_concurrent_delete(
+    tmp_path, monkeypatch, writer
+):
+    source_dir = tmp_path / "source"
+    private_dir = tmp_path / "private"
+    source_dir.mkdir()
+    private_dir.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(codex_config_sync, "load_global_config", dict)
+    source = source_dir / "config.toml"
+    source.write_text(
+        'openai_base_url = "http://127.0.0.1:9876/codex/omnigent"\n'
+        'approval_policy = "on-request"\n'
+    )
+    config = private_dir / "config.toml"
+    config.write_text('model = "session"\napproval_policy = "never"\n')
+
+    real_fsync = codex_config_sync.os.fsync
+    unlinked = False
+
+    def unlink_after_stage(fd: int) -> None:
+        nonlocal unlinked
+        real_fsync(fd)
+        if not unlinked:
+            unlinked = True
+            config.unlink()
+
+    monkeypatch.setattr(codex_config_sync.os, "fsync", unlink_after_stage)
+    if writer == "stance":
+        result = codex_config_sync.sync_codex_config(
+            source, config, minimal_config=False, include_credentials=True
+        )
+        assert result == "conflict"
+    else:
+        _populate_codex_home_config(private_dir, source_dir, minimal_config=False)
+
+    assert unlinked
+    assert not config.exists()

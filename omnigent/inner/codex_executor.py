@@ -119,6 +119,7 @@ from omnigent.util.codex_home_lock import (
     _UnsetType,
     config_writer,
     copy_config,
+    had_config,
     replace_config,
     write_config,
 )
@@ -1600,7 +1601,8 @@ def _populate_codex_home_config(
     :param catalog_codex_version: Select inline versus file profiles as the launch does.
     """
     catalog_config_overrides = tuple(catalog_config_overrides)
-    config_existed = (target_dir / "config.toml").exists()
+    config_path = target_dir / "config.toml"
+    config_existed = config_path.exists() or config_path.is_symlink() or had_config(config_path)
     if required_brokered_probe is not None:
         codex_path, cwd, os_env = required_brokered_probe
         probe = prepare_codex_catalog_probe(
@@ -1640,6 +1642,7 @@ def _populate_codex_home_config(
         minimal_config=minimal_config,
         include_credentials=include_credentials,
         locked_gateway=require_native_tools_disabled,
+        update_only=config_existed,
     )
     if not source_dir.is_dir():
         return
@@ -1769,7 +1772,9 @@ def _populate_codex_home_config(
             continue
         dest_path = target_dir / filename
         synced_copy = filename == "config.toml" and config_sync == "created"
-        if not synced_copy and (dest_path.exists() or dest_path.is_symlink()):
+        if (not synced_copy and (dest_path.exists() or dest_path.is_symlink())) or (
+            filename == "config.toml" and config_existed
+        ):
             if (
                 filename == "config.toml"
                 and not minimal_config
