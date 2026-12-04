@@ -5584,7 +5584,15 @@ class AcpExecutor(Executor):
             return True, allow_once, None
 
         if tier in ("ask", "plan", "accept-edits", "auto"):
-            if self._is_agy_acp:
+            cls_name, cls_args, kind = self._classify_acp_permission_call(params)
+            if self._is_agy_acp and (
+                cls_name is None
+                or (
+                    self._mcp.meta_exposure_enabled
+                    and cls_name == CALL_TOOL
+                    and tool_name != CALL_TOOL
+                )
+            ):
                 tool_call = (
                     params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
                 )
@@ -5594,19 +5602,16 @@ class AcpExecutor(Executor):
                     "read_file": "read",
                     "write_to_file": "edit",
                 }.get(tool_name, tool_call.get("kind"))
-                normalized_params = {
-                    **params,
-                    "toolCall": {
-                        "toolCallId": tool_call.get("toolCallId"),
-                        "name": tool_name,
-                        "title": tool_name,
-                        "kind": normalized_kind,
-                        "rawInput": tool_input,
-                    },
+                fallback_tool_call: _AcpJsonObject = {
+                    **tool_call,
+                    "name": tool_name,
+                    "title": tool_name,
+                    "kind": normalized_kind,
+                    "rawInput": tool_input,
                 }
-                cls_name, cls_args, kind = self._classify_acp_permission_call(normalized_params)
-            else:
-                cls_name, cls_args, kind = self._classify_acp_permission_call(params)
+                cls_name, cls_args, kind = self._classify_acp_permission_call(
+                    {**params, "toolCall": fallback_tool_call}
+                )
             eval_name = cls_name if cls_name is not None else "unknown"
             eval_args = cls_args if cls_args is not None else tool_input
             state = HostPermissionState(
@@ -5652,26 +5657,25 @@ class AcpExecutor(Executor):
                         detail=tier,
                     ),
                 )
-            if decision.reason == "relaxed-auto:unknown-tool" or decision.reason.startswith(
+            if self._is_confirmed_bridge_permission_tool(params):
+                logger.debug(
+                    "acp permission allowed for bridged tool (tier=%s): tool=%s kind=%s",
+                    tier,
+                    tool_name,
+                    kind,
+                )
+            elif decision.reason == "relaxed-auto:unknown-tool" or decision.reason.startswith(
                 "unclassified:"
             ):
-                if self._is_confirmed_bridge_permission_tool(params):
-                    logger.debug(
-                        "acp permission allowed for bridged tool (tier=%s): tool=%s kind=%s",
-                        tier,
-                        tool_name,
-                        kind,
-                    )
-                else:
-                    logger.warning(
-                        "acp permission unclassified under tier=%s "
-                        "(tool=%s canonical=%s kind=%s reason=%s); allowing",
-                        tier,
-                        tool_name,
-                        eval_name,
-                        kind,
-                        decision.reason,
-                    )
+                logger.warning(
+                    "acp permission unclassified under tier=%s "
+                    "(tool=%s canonical=%s kind=%s reason=%s); allowing",
+                    tier,
+                    tool_name,
+                    eval_name,
+                    kind,
+                    decision.reason,
+                )
             else:
                 logger.info("acp permission allowed (tier=%s): tool=%s", tier, tool_name)
             return True, allow_once, None

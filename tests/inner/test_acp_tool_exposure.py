@@ -302,7 +302,7 @@ async def test_wrapped_shell_is_denied_under_plan_from_one_normalized_call() -> 
     )
 
     assert allowed is False
-    assert "Plan tier permits only reads" in (reason or "")
+    assert "Plan tier permits only known reads and user questions" in (reason or "")
 
 
 @pytest.mark.asyncio
