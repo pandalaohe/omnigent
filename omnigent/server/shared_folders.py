@@ -114,8 +114,10 @@ def default_chown(path: Path, uid: int, gid: int) -> None:
     """Set ``uid:gid`` on *path* without following symlinks or altering mode bits."""
     if hasattr(os, "lchown"):
         os.lchown(path, uid, gid)
-    else:
+    elif hasattr(os, "chown"):
         os.chown(path, uid, gid)
+    else:
+        raise NotImplementedError("Changing file ownership is unavailable on this platform.")
 
 
 def folder_id_for_root(root: Path) -> str:
@@ -1332,6 +1334,14 @@ class SharedFoldersService:
         self._settings_path = self._data_dir / FOLDER_SETTINGS_FILENAME
         self._settings_lock_path = self._data_dir / _SETTINGS_LOCK_FILENAME
 
+        supported_platform = sys.platform != "win32"
+        if not supported_platform and roots:
+            _logger.warning(
+                "Shared Folders are disabled on native Windows. "
+                "Run the server on Linux or macOS to use shared_folders."
+            )
+            roots = ()
+
         folders: dict[str, ConfiguredSharedFolder] = {}
         ordered_ids: list[str] = []
         root_fds: dict[str, int] = {}
@@ -1382,7 +1392,9 @@ class SharedFoldersService:
                 if stat.S_ISDIR(st.st_mode) and st.st_ino != 0:
                     self._staging_dir_ids.add((st.st_dev, st.st_ino))
         self._finalizer = weakref.finalize(self, _close_fd_dict, self._root_fds)
-        self.reconcile_settings()
+        # Reconciliation would prune the saved settings of every ignored root.
+        if supported_platform:
+            self.reconcile_settings()
 
     def close(self) -> None:
         """Close open root anchor file descriptors held by this service."""
@@ -1486,24 +1498,24 @@ class SharedFoldersService:
             if not create_dir and not self._data_dir.exists():
                 yield
                 return
-            if _fcntl is None:  # pragma: no cover - non-POSIX fallback
-                yield
-                return
-            self._data_dir.mkdir(parents=True, exist_ok=True)
-            lock_fd = os.open(
-                self._settings_lock_path,
-                os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC,
-                0o600,
-            )
-            try:
-                _fcntl.flock(lock_fd, _fcntl.LOCK_EX)
+            if sys.platform != "win32" and _fcntl is not None:
+                self._data_dir.mkdir(parents=True, exist_ok=True)
+                lock_fd = os.open(
+                    self._settings_lock_path,
+                    os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC,
+                    0o600,
+                )
                 try:
-                    yield
+                    _fcntl.flock(lock_fd, _fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        with contextlib.suppress(OSError):
+                            _fcntl.flock(lock_fd, _fcntl.LOCK_UN)
                 finally:
-                    with contextlib.suppress(OSError):
-                        _fcntl.flock(lock_fd, _fcntl.LOCK_UN)
-            finally:
-                _close_fd(lock_fd)
+                    _close_fd(lock_fd)
+            else:  # pragma: no cover - non-POSIX fallback
+                yield
 
     def _read_storage_unlocked(self) -> tuple[dict[str, Any], bool]:
         if os.path.islink(self._settings_path):
