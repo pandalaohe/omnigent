@@ -2802,9 +2802,6 @@ function GeneralSection() {
         <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
           <SoundAlertSettings />
         </SettingsGroup>
-        <SettingsGroup title="Terminal" testId="settings-group-terminal">
-          <TerminalClipboardControl />
-        </SettingsGroup>
         <SettingsGroup title="Links" testId="settings-group-links">
           <ArtifactSharingSettings />
         </SettingsGroup>

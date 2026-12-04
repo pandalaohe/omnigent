@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from pathlib import Path
 
 from playwright.sync_api import Locator, Page, expect
@@ -50,10 +51,8 @@ _FIXTURES = Path(__file__).parents[3] / "web" / "src" / "shell" / "__fixtures__"
 def _serve_binary_file(page: Page, session: BrowserSession, path: str, data: bytes) -> None:
     """Serve *path* as the runner sends a binary workspace file: base64."""
     _mock_markdown_files(page, session, {path: ""})
-    base_url, session_id = session
-    environment_url = f"{base_url}/v1/sessions/{session_id}/resources/environments/default"
     session.contract.route(
-        f"{environment_url}/filesystem/{path}",
+        re.compile(rf"/filesystem/{re.escape(path)}(?:\?.*)?$"),
         lambda route: route.fulfill(
             json={
                 "object": "session.environment.filesystem.file_content",

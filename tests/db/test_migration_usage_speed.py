@@ -38,6 +38,17 @@ def test_speed_migration_roundtrip(db_uri):
         script = ScriptDirectory.from_config(config)
         heads = script.get_heads()
         assert len(heads) == 1
+        head_down = script.get_revision(heads[0]).down_revision
+        sibling_heads = (
+            {
+                rev
+                for rev in head_down
+                if "a80c20261202"
+                not in {node.revision for node in script.iterate_revisions(rev, "base")}
+            }
+            if isinstance(head_down, tuple)
+            else set()
+        )
         lineage = {revision.revision for revision in script.iterate_revisions(heads[0], "base")}
         assert "a67c20261112" in lineage
         assert script.get_revision("a67c20261112").down_revision == "a65c20261112"
@@ -97,12 +108,11 @@ def test_speed_migration_roundtrip(db_uri):
                 sa.event.remove(engine, "before_cursor_execute", fail_rename)
             with engine.connect() as connection:
                 assert connection.execute(sa.select(migrated)).mappings().all() == [payload]
-                assert (
+                assert set(
                     connection.execute(
                         sa.text("SELECT version_num FROM alembic_version")
-                    ).scalar_one()
-                    == "a80c20261202"
-                )
+                    ).scalars()
+                ) - sibling_heads == {"a80c20261202"}
             assert "_usage_speed_points_new" not in sa.inspect(engine).get_table_names()
 
         with engine.begin() as connection:
@@ -117,7 +127,9 @@ def test_speed_migration_roundtrip(db_uri):
         )
         version = sa.Table("alembic_version", sa.MetaData(), autoload_with=engine)
         with engine.connect() as connection:
-            assert connection.execute(sa.select(version)).scalar_one() == "a80c20261202"
+            assert set(connection.execute(sa.select(version)).scalars()) - sibling_heads == {
+                "a80c20261202"
+            }
             assert (
                 connection.execute(sa.select(sa.func.count()).select_from(migrated)).scalar_one()
                 == 3

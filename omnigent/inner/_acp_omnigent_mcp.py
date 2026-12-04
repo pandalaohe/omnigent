@@ -177,6 +177,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
             "sys_journal_*",
             "sys_workflow_*",
             "sys_user_inbox_*",
+            "sys_space_*",
             "memory_*",
             "hindsight_*",
             "nimble_*",

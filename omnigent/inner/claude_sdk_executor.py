@@ -3319,8 +3319,12 @@ class ClaudeSDKExecutor(Executor):
                         raise RuntimeError("Claude SDK helper interpreter is unavailable")
                     settings["apiKeyHelper"] = helper
                     options.settings = json.dumps(settings, separators=(",", ":"))
-                client = sdk.ClaudeSDKClient(
-                    options, transport=compaction_transport(options, transcript)
+                client = (
+                    sdk.ClaudeSDKClient(
+                        options, transport=compaction_transport(options, transcript)
+                    )
+                    if hasattr(options, "cli_path")
+                    else sdk.ClaudeSDKClient(options)
                 )
             except BaseException:
                 options.stderr = original_stderr
@@ -5542,26 +5546,6 @@ class ClaudeSDKExecutor(Executor):
         if hermetic:
             # Claude Code builds older than that setting honor only this knob.
             env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"
-        from omnigent.mcp_disabled_servers import apply_claude_settings
-
-        settings_payload = apply_claude_settings(
-            _claude_settings_payload(
-                None if brokered else api_key_helper,
-                model_overrides,
-                fast_mode=CLAUDE_FAST_MODE_SETTINGS.get(cfg.service_tier or ""),
-                disable_claude_ai_connectors=hermetic,
-            ),
-            executor="claude-sdk",
-            active_harnesses=self._mcp_active_harnesses,
-            cwd=self._cwd,
-            # The SDK starts the CLI with this process's environment plus *env*.
-            env={**os.environ, **env},
-            setting_sources=(
-                resolved.setting_sources
-                if resolved.setting_sources is not None
-                else ("user", "project")
-            ),
-        )
         # Capture stderr from the CLI subprocess for diagnostics
         stderr_lines: list[str] = []
 
@@ -5632,6 +5616,26 @@ class ClaudeSDKExecutor(Executor):
 
         env["OTEL_RESOURCE_ATTRIBUTES"] = managed_telemetry_attributes(
             env.get("OTEL_RESOURCE_ATTRIBUTES", os.environ.get("OTEL_RESOURCE_ATTRIBUTES", ""))
+        )
+        from omnigent.mcp_disabled_servers import apply_claude_settings
+
+        settings_payload = apply_claude_settings(
+            _claude_settings_payload(
+                None if brokered else api_key_helper,
+                model_overrides,
+                fast_mode=CLAUDE_FAST_MODE_SETTINGS.get(cfg.service_tier or ""),
+                disable_claude_ai_connectors=hermetic,
+            ),
+            executor="claude-sdk",
+            active_harnesses=self._mcp_active_harnesses,
+            cwd=self._cwd,
+            # The SDK starts the CLI with this process's environment plus *env*.
+            env={**os.environ, **env},
+            setting_sources=(
+                resolved.setting_sources
+                if resolved.setting_sources is not None
+                else ("user", "project")
+            ),
         )
         options_kwargs: dict[str, Any] = {  # type: ignore[explicit-any]  # ClaudeAgentOptions accepts mixed-typed kwargs (str / list / dict / callable / etc.)
             "tools": base_tools,
@@ -5872,9 +5876,6 @@ class ClaudeSDKExecutor(Executor):
                 )
                 return
 
-        transcript = client_state.transcript
-        compaction_generation = transcript.generation
-
         notice_messages = messages
         if resume_session:
             notice_messages = []
@@ -5884,18 +5885,12 @@ class ClaudeSDKExecutor(Executor):
                 notice_messages.insert(0, message)
                 if is_interruption_marker(message):
                     break
-        self._pending_framework_context[session_key] = "\n\n".join(
-            notice
-            for message in notice_messages
-            if message.get("role") == "user"
-            for notice in framework_notices(message.get("content"))
-        )
-        if client_state is not None:
-            client_state.interrupted = False
+
         # The outer run_turn keeps another real turn from sharing this stream;
         # this busy mark retains the query-stage timing used by peer delivery.
         slot = self._query_slot(session_key)
         slot.busy += 1
+        was_maintenance = slot.maintenance
         replacement_admitted = False
         try:
             if slot.maintenance:
@@ -5919,31 +5914,35 @@ class ClaudeSDKExecutor(Executor):
                     slot.maintenance = False
                     slot.tool_attempted = False
                     await self._close_live_client(session_key)
-            # Revalidate regardless of maintenance: a ping may have retired
-            # the client this turn captured (before or while it yielded the
-            # slot). Take the live one and, because a replacement has no
-            # prior session state, replay full history.
+            # Revalidate when keep-warm was active or the client was evicted: a ping
+            # may have retired the client this turn captured (before or while it
+            # yielded the slot), whereas an external replacement leaves the turn on
+            # the retired client it already prepared.
             live_state = self._clients.get(session_key)
-            if live_state is None or live_state.client is not client:
+            if live_state is None or (was_maintenance and live_state.client is not client):
                 if not replacement_admitted:
                     await claim_startup_boundary("executor_prepare")
-                client = await self._get_or_create_client(
+                client_state = await self._get_or_create_client_state(
                     sdk,
                     session_key=session_key,
                     options=options,
                     model=model,
                 )
+                client = client_state.client
+                runtime_connection = client_state.runtime_connection
                 prompt = self._build_prompt(messages, resume_session=False)
                 notice_messages = messages
+
+            transcript = client_state.transcript
+            compaction_generation = transcript.generation
             self._pending_framework_context[session_key] = "\n\n".join(
                 notice
                 for message in notice_messages
                 if message.get("role") == "user"
                 for notice in framework_notices(message.get("content"))
             )
-            resident_owner = self._clients.get(session_key)
-            if resident_owner is not None:
-                resident_owner.interrupted = False
+            client_state.interrupted = False
+            resident_owner = client_state
             try:
                 sdk_prompt: str | AsyncIterator[_JsonObject]
                 if isinstance(prompt, list):

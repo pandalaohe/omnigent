@@ -1945,29 +1945,18 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     or (check_generation and task.account_generation != generation)
                 ):
                     continue
-                runs = (
-                    select(
-                        SqlScheduledTaskRun.id,
-                        SqlScheduledTaskRun.status,
-                        SqlScheduledTaskRun.conversation_id,
-                        SqlScheduledTaskRun.scheduled_at,
-                        SqlScheduledTaskRun.finished_at,
-                        SqlScheduledTaskRun.error_code,
-                    )
-                    .where(
-                        SqlScheduledTaskRun.workspace_id == current_workspace_id(),
-                        SqlScheduledTaskRun.scheduled_task_id == task.id,
-                        # A superseded claim cannot hide the failure that paused the task.
-                        SqlScheduledTaskRun.error_code.is_distinct_from(
-                            _STALE_ARCHIVED_TARGET_CODE
-                        ),
-                    )
-                    .order_by(
-                        SqlScheduledTaskRun.scheduled_at.desc(), SqlScheduledTaskRun.id.desc()
-                    )
-                    .limit(1)
-                )
-                run = session.execute(runs).first()
+                run = _latest_run(session, current_workspace_id(), task.id)
+                if run is not None and run.error_code == _STALE_ARCHIVED_TARGET_CODE:
+                    # A superseded claim cannot hide the failure that paused the task.
+                    run = session.execute(
+                        _newest_run(
+                            current_workspace_id(),
+                            task.id,
+                            SqlScheduledTaskRun.error_code.is_distinct_from(
+                                _STALE_ARCHIVED_TARGET_CODE
+                            ),
+                        )
+                    ).first()
                 if (
                     run is not None
                     and task.state == encode_scheduled_task_state("paused")
@@ -1979,7 +1968,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 ):
                     # Work queued before the pause must not hide its notice.
                     pause = session.execute(
-                        runs.where(
+                        _newest_run(
+                            current_workspace_id(),
+                            task.id,
+                            SqlScheduledTaskRun.error_code.is_distinct_from(
+                                _STALE_ARCHIVED_TARGET_CODE
+                            ),
                             SqlScheduledTaskRun.status.not_in(
                                 _UNFINISHED_CLAIM_STATUSES
                                 | {encode_scheduled_task_run_status("scheduled")}

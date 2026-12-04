@@ -4052,6 +4052,9 @@ function ComposerImpl(
   >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
   const dechipFileRef = useRef<(file: File) => void>(() => {});
+  // Track files placed directly as `@filename` chips in CodeMirror so `onAccepted`
+  // doesn't also stamp `[image N]` / `[file N]` tokens over them.
+  const pastedChipFilesRef = useRef<Set<File>>(new Set());
   // Attachments — same hook as the landing composer; the live composer's
   // own side effects (dirty tracking, desktop refocus) stay in the
   // callbacks so the hook never learns about sessions or focus.
@@ -4071,12 +4074,15 @@ function ComposerImpl(
     onAccepted: (accepted) => {
       // Fork mod: the hook calls this before it commits the append, so
       // filesRef still holds the prior list — label the batch against it and
-      // drop one `[image N]` / `[file N]` token per file into the active field.
-      assignLabels(accepted, filesRef.current);
-      commitFieldEdit(
-        activeTextId,
-        insertTokenFiles(activeField(), value, accepted, focusedFieldRef.current),
-      );
+      // drop one `[image N]` / `[file N]` token per non-chip file into the active field.
+      const trayAccepted = accepted.filter((file) => !pastedChipFilesRef.current.delete(file));
+      if (trayAccepted.length > 0 && composerEngine !== "codemirror") {
+        assignLabels(trayAccepted, filesRef.current);
+        commitFieldEdit(
+          activeTextId,
+          insertTokenFiles(activeField(), value, trayAccepted, focusedFieldRef.current),
+        );
+      }
       dirtyRef.current = true;
       // Return focus to the composer so the user can keep typing right
       // after attaching (the file picker / paperclip button steals it).
@@ -4089,7 +4095,11 @@ function ComposerImpl(
     },
     onPasteChips:
       composerEngine === "codemirror"
-        ? (pasted, target, trayFiles) => attachPastedFilesRef.current(pasted, target, trayFiles)
+        ? (pasted, target, trayFiles) => {
+            const result = attachPastedFilesRef.current(pasted, target, trayFiles);
+            for (const file of result.placed) pastedChipFilesRef.current.add(file);
+            return result;
+          }
         : undefined,
     chipTokens: () => chipTokensRef.current(),
   });

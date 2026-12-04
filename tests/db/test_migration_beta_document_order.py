@@ -14,8 +14,10 @@ from sqlalchemy.exc import OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.db.db_models import SqlProjectTicketSession
-from omnigent.db.utils import _get_current_db_revision
-from tests.db.test_migration_beta_events_purge_index import _migrate
+from tests.db.test_migration_beta_events_purge_index import (
+    _migrate,
+    _upstream_revision,
+)
 from tests.db.test_migration_beta_events_purge_index import engine as engine
 
 _PREVIOUS = "46dcd45ae38a"
@@ -73,8 +75,13 @@ def test_postgres_rebuilds_an_invalid_oldest_index(
             ),
             {"name": index_name},
         )
+        # Rewind only the upstream branch in alembic_version so joined lineage stays stamped.
+        connection.execute(sa.text("DELETE FROM alembic_version"))
         connection.execute(
-            sa.text("UPDATE alembic_version SET version_num = :revision"), {"revision": previous}
+            sa.text(
+                "INSERT INTO alembic_version (version_num) VALUES (:previous), ('a81c20261204')"
+            ),
+            {"previous": previous},
         )
     _migrate(db_uri, engine, command.upgrade, revision)
     indexes = {index["name"]: index for index in sa.inspect(engine).get_indexes(docs.name)}
@@ -111,9 +118,9 @@ def test_oldest_index_retries_unstamped_ddl_without_losing_documents(
         )
         with pytest.raises(OperationalError):
             _migrate(db_uri, engine, step, target)
-    assert _get_current_db_revision(engine) == start
+    assert _upstream_revision(engine) == start
     _migrate(db_uri, engine, step, target)
-    assert _get_current_db_revision(engine) == target
+    assert _upstream_revision(engine) == target
     assert sa.inspect(engine).has_index(docs.name, index_name) is upgrading
     if docs.name == "beta_factory_docs":
         assert sa.inspect(engine).has_index(docs.name, "ix_beta_factory_docs_expiry")

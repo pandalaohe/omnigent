@@ -262,6 +262,7 @@ def test_episode_pairing_across_pages_and_out_of_order_arrival(db_uri):
     assert page2["events"][0]["episode"] == {
         "recovered_at": now,
         "recover_event_id": "recover",
+        "duration_s": 60,
     }
     assert page2["events"][0]["time"] == now - 60
     store.insert_events(
@@ -320,6 +321,7 @@ def test_episode_types_preserve_case_and_matching_type_pairs_across_pages(db_uri
     assert page2["events"][0]["episode"] == {
         "recovered_at": now,
         "recover_event_id": "matching-recovery",
+        "duration_s": 60,
     }
 
 

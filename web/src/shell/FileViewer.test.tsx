@@ -306,7 +306,8 @@ vi.mock("@/store/chatStore", () => ({
     selector({ boundAgentId: null, status: "idle" }),
   ),
 }));
-vi.mock("@/lib/agentLabels", () => ({
+vi.mock("@/lib/agentLabels", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useFileMentionHarnesses: vi.fn(() => new Set()),
 }));
 vi.mock("./monacoSetup", () => ({

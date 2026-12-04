@@ -24,11 +24,52 @@ def pages_url(appearance_url: str, browser_contract: BrowserContract) -> str:
             "accounts_enabled": False,
             "single_user": True,
             "task_board_enabled": True,
-            "features": {"usage_page": True, "canvas": True, "automations_v2": True},
+            "features": {
+                "usage_page": True,
+                "canvas": True,
+                "automations_v2": True,
+                "workflows": True,
+                "spaces": True,
+            },
         },
     )
     browser_contract.json("/v1/usage", {"daily_costs": [], "sessions": [], "total_cost_usd": 0})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json("/v1/workflows", {"data": [], "has_more": False, "last_id": None})
+    browser_contract.json("/v1/workflows/shared", {"data": [], "next_cursor": None})
+    browser_contract.json(
+        "/v1/workflows/layout-example",
+        {
+            "id": "layout-example",
+            "name": "Example workflow",
+            "description": "",
+            "steps": [],
+        },
+    )
+    browser_contract.json(
+        "/v1/workflows/layout-example/runs",
+        {"data": [], "next_cursor": None},
+    )
+    browser_contract.json("/v1/spaces", {"items": [], "next_cursor": None})
+    browser_contract.json("/v1/spaces/shared", {"items": [], "next_cursor": None})
+    browser_contract.json(
+        "/v1/spaces/shelf", {"pinned": [], "has_owned": False, "next_cursor": None}
+    )
+    browser_contract.json("/v1/spaces/templates", {"items": [], "next_cursor": None})
+    browser_contract.json(
+        "/v1/spaces/templates/layout-example",
+        {
+            "template_id": "layout-example",
+            "name": "Example template",
+            "owner_email": "alice@example.com",
+            "revision": {
+                "capabilities": [],
+                "collections": {},
+                "default_records": {},
+                "guide": None,
+            },
+        },
+    )
     browser_contract.json(
         "/v1/system/status",
         {
@@ -464,6 +505,11 @@ _PAGE_SCROLL_CALLERS = [
     ("/settings/policies", "Global Policies", "PoliciesPage.tsx"),
     ("/settings/members", "Members", "MembersPage.tsx"),
     ("/settings/sharing", "Session sharing", "SharingPage.tsx"),
+    ("/workflows", "Workflows", "WorkflowsPage.tsx"),
+    ("/workflows/layout-example", "Example workflow", "WorkflowDetailPage.tsx"),
+    ("/space", "Spaces", "SpaceListPage.tsx"),
+    ("/space/new", "New space", "SpaceStart.tsx"),
+    ("/space/template/layout-example", "Example template", "SpaceTemplatePage.tsx"),
 ]
 
 
@@ -478,11 +524,14 @@ def test_page_clearance_uses_shared_threshold(
     request: pytest.FixtureRequest,
 ) -> None:
     # Keep the browser sweep complete when a new routed caller is introduced.
+    # ProjectHomePage renders a fixed overflow-hidden board container (no heading),
+    # and SpaceOpenPage only uses PageScroll for its fallback error notice.
     source = Path(__file__).resolve().parents[2] / "web/src"
     callers = {
         path.name
         for path in source.rglob("*.tsx")
-        if "<PageScroll" in path.read_text() and path.name != "PageScroll.tsx"
+        if "<PageScroll" in path.read_text()
+        and path.name not in {"PageScroll.tsx", "ProjectHomePage.tsx", "SpaceOpenPage.tsx"}
     }
     swept = {values[2] for values in _PAGE_SCROLL_CALLERS}
     assert callers == swept, "Add every new PageScroll caller to the layout sweep"
@@ -726,7 +775,7 @@ def test_touch_landscape_chat_and_host_terminals_clear_header_and_controls(
             {"terminals": [{"terminal_id": "term_host_1", "elevated": False}]},
         )
         contract.websocket(
-            f"**/v1/hosts/{chat.host_id}/terminals/term_host_1/attach",
+            f"**/v1/hosts/{chat.host_id}/terminals/term_host_1/attach*",
             lambda ws: None,
         )
         page.goto(f"{contract.base_url}/hosts/{chat.host_id}/terminals")

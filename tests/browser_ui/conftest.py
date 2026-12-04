@@ -293,6 +293,10 @@ def browser_contract(
             {"external": False, "share_code_set": False, "allow_comments": True},
         ),
         (
+            "/v1/model-connections",
+            {"connections": [], "can_manage": False},
+        ),
+        (
             re.compile(
                 rf"^{re.escape(browser_base_url)}/v1/hosts/[^/]+/codex-rate-limits(?:\?.*)?$"
             ),

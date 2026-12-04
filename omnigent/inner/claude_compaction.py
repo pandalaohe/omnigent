@@ -171,12 +171,13 @@ def compaction_transport(
 
     # The SDK sets this on its default transport when can_use_tool is supplied.
     transport_options = copy(options)
-    if transport_options.can_use_tool:
+    if getattr(transport_options, "can_use_tool", None):
         transport_options.permission_prompt_tool_name = "stdio"
 
     def on_stderr(line: str) -> None:
-        if options.stderr is not None:
-            options.stderr(line)
+        stderr = getattr(options, "stderr", None)
+        if stderr is not None:
+            stderr(line)
 
     transport_options.stderr = on_stderr
     return CapturingTransport(prompt=streaming_prompt(), options=transport_options)

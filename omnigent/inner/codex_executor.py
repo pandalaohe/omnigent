@@ -7633,7 +7633,6 @@ class CodexExecutor(Executor):
         cfg = config or ExecutorConfig()
         session_key = _session_key(messages)
         state = self._session_states.get(session_key) or _CodexSessionState()
-        self._session_states[session_key] = state
         cold_admitted = False
         if state.codex_path is None:
             await claim_startup_boundary("executor_prepare")

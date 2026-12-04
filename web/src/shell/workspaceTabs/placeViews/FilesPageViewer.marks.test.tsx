@@ -16,7 +16,8 @@ import { FilesPageViewer } from "./FilesPageViewer";
 
 // What the host holds, as the editor reads it back before a save.
 const host = vi.hoisted(() => ({ content: "" }));
-vi.mock("@/hooks/useFileContent", () => ({
+vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useFileContent: vi.fn(),
   downloadWorkspaceFile: vi.fn(),
   fetchFileContent: vi.fn(async (_conversationId: string, path: string) => ({

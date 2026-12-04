@@ -13,7 +13,7 @@ import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
 
@@ -931,7 +931,9 @@ async def test_standalone_mode_preserves_special_environment_lifetimes(
     monkeypatch.setattr(environment._helper, "standalone_shell", standalone)
     try:
         assert await environment.shell("true", timeout=7) == {"stdout": "legacy", "exit_code": 0}
-        legacy.assert_called_once_with({"op": "shell", "command": "true", "timeout": 7})
+        legacy.assert_called_once_with(
+            {"op": "shell", "command": "true", "timeout": 7}, cancel_event=ANY
+        )
         standalone.assert_not_called()
     finally:
         environment.close()

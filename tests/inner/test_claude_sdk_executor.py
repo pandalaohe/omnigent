@@ -2370,7 +2370,7 @@ class TestConstructor(unittest.TestCase):
                 captured["options"] = options
                 raise RuntimeError("stop before CLI launch")
 
-            with patch.object(executor, "_get_or_create_client", side_effect=capture):
+            with patch.object(executor, "_get_or_create_client_state", side_effect=capture):
                 with pytest.raises(RuntimeError, match="stop before CLI launch"):
                     async for _ in executor.run_turn(
                         [{"role": "user", "content": "hi"}],
@@ -2405,7 +2405,9 @@ class TestConstructor(unittest.TestCase):
                 captured["options"] = options
                 raise RuntimeError("stop before CLI launch")
 
-            with patch.object(executor, "_get_or_create_client", side_effect=stop_before_launch):
+            with patch.object(
+                executor, "_get_or_create_client_state", side_effect=stop_before_launch
+            ):
                 with pytest.raises(RuntimeError, match="stop before CLI launch"):
                     async for _ in executor.run_turn(
                         [{"role": "user", "content": "hi", "session_id": "session"}], [], ""
@@ -2413,7 +2415,11 @@ class TestConstructor(unittest.TestCase):
                         pass
             options = captured["options"]
             assert isinstance(options, ClaudeAgentOptions)
-            assert options.extra_args == ({} if enabled else {"no-session-persistence": None})
+            assert options.extra_args == (
+                {"replay-user-messages": None}
+                if enabled
+                else {"no-session-persistence": None, "replay-user-messages": None}
+            )
 
         with patch.dict(os.environ, {"OMNIGENT_USAGE_EXPORT_CAPTURE": "1"}):
             _run(inspect_options(True))
@@ -4051,7 +4057,7 @@ async def test_subagent_messages_do_not_contaminate_parent_turn(monkeypatch, str
         "output_tokens": 2,
         "total_tokens": 12,
         "cache_read_input_tokens": 5,
-        "context_tokens": 15,
+        "context_tokens": 15 if streaming else 17,
         "model": "claude-sonnet-4-6",
     }
 
@@ -7585,7 +7591,7 @@ async def test_result_message_usage_populates_turn_complete_usage(
                 await executor._get_or_create_client(
                     _FakeSDK,
                     session_key="default",
-                    options=SDKClaudeAgentOptions(),
+                    options=SDKClaudeAgentOptions(permission_mode=executor._permission_mode),
                     model="before",
                 )
 
@@ -9399,7 +9405,7 @@ class TestToolCallPolicyGate(unittest.TestCase):
 
             with patch.object(
                 executor,
-                "_get_or_create_client",
+                "_get_or_create_client_state",
                 side_effect=fake_get_or_create_client,
             ):
                 with self.assertRaises(RuntimeError):
@@ -9985,7 +9991,7 @@ async def _capture_turn_options(executor, fake_sdk):
 
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
         with patch.object(
-            executor, "_get_or_create_client", side_effect=fake_get_or_create_client
+            executor, "_get_or_create_client_state", side_effect=fake_get_or_create_client
         ):
             with pytest.raises(RuntimeError):
                 async for _ in executor.run_turn([{"role": "user", "content": "hi"}], [], ""):
@@ -10262,7 +10268,7 @@ async def test_keep_warm_maintenance_hook_installed_without_collaborators() -> N
 
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
         with patch.object(
-            executor, "_get_or_create_client", side_effect=fake_get_or_create_client
+            executor, "_get_or_create_client_state", side_effect=fake_get_or_create_client
         ):
             with pytest.raises(RuntimeError):
                 async for _ in executor.run_turn([{"role": "user", "content": "hi"}], [], ""):
@@ -10323,7 +10329,7 @@ async def test_keep_warm_tool_attempt_through_configured_hook_reports_tool_attem
 
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
         with patch.object(
-            executor, "_get_or_create_client", side_effect=fake_get_or_create_client
+            executor, "_get_or_create_client_state", side_effect=fake_get_or_create_client
         ):
             with pytest.raises(RuntimeError):
                 async for _ in executor.run_turn([{"role": "user", "content": "hi"}], [], ""):
@@ -10525,8 +10531,9 @@ async def test_keep_warm_ping_is_preempted_by_a_real_turn() -> None:
         )
 
     class _TurnClient:
-        def __init__(self, options):
+        def __init__(self, options, transport=None):
             self.options = options
+            self.transport = transport
             self._query = None
             self._transport = _make_transport_with_process(None)
             self.events: list[tuple[str, str | None]] = []
@@ -10642,8 +10649,9 @@ async def test_abandoned_turn_does_not_block_the_next_turn_and_ping_answers_busy
         )
 
     class _Client:
-        def __init__(self, options=None):
+        def __init__(self, options=None, transport=None):
             self.options = options
+            self.transport = transport
             self.prompts = []
             self.calls = 0
             self._transport = _make_transport_with_process(None)
@@ -10933,8 +10941,9 @@ async def test_keep_warm_fallback_replays_full_history_on_the_replacement_client
     class _FreshClient:
         created: list["_FreshClient"] = []
 
-        def __init__(self, options):
+        def __init__(self, options, transport=None):
             self.options = options
+            self.transport = transport
             self.prompts = []
             self.disconnects = 0
             self._transport = _make_transport_with_process(None)
@@ -11070,8 +11079,9 @@ async def test_turn_revalidates_client_retired_while_awaiting_policy() -> None:
     class _FreshClient:
         created: list["_FreshClient"] = []
 
-        def __init__(self, options):
+        def __init__(self, options, transport=None):
             self.options = options
+            self.transport = transport
             self.prompts = []
             self.disconnects = 0
             self._transport = _make_transport_with_process(None)

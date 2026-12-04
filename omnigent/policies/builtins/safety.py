@@ -1398,6 +1398,14 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "params_schema": None,
     },
     {
+        "handler": "omnigent.policies.builtins.safety.ask_on_session_choice_update",
+        "kind": "callable",
+        "name": "Session Choice Table Update Approval",
+        "description": "Asks before changing the session choice table or lifting quota lines. "
+        "Enabled by default. A deployment admin can disable it in default policy settings.",
+        "params_schema": None,
+    },
+    {
         "handler": "omnigent.policies.builtins.safety.ask_on_keep_warm_update",
         "kind": "callable",
         "name": "Keep-Warm Preferences Update Approval",

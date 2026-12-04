@@ -43,6 +43,14 @@ def _migrate(db_uri: str, engine: Engine, step: Step, target: str) -> None:
     _migrate_on_one_connection(engine, target, downgrade=step is command.downgrade)
 
 
+def _upstream_revision(engine: Engine) -> str | tuple[str, ...] | None:
+    revision = _get_current_db_revision(engine)
+    if isinstance(revision, tuple):
+        remaining = tuple(head for head in revision if head != "a81c20261204")
+        return remaining[0] if len(remaining) == 1 else remaining
+    return revision
+
+
 def _hide_old_index(engine: Engine) -> None:
     dialect = engine.dialect.name
     if dialect not in {"mysql", "cockroachdb"}:
@@ -113,11 +121,11 @@ def test_upgrade_stages_the_index_and_downgrade_restores_visibility(
     _hide_old_index(engine)
     _migrate(db_uri, engine, command.downgrade, _PREVIOUS)
     _assert_schema(engine, upgraded=False)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _upstream_revision(engine) == _PREVIOUS
     _hide_old_index(engine)
     _migrate(db_uri, engine, command.upgrade, _REVISION)
     _assert_schema(engine, upgraded=True)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _upstream_revision(engine) == _REVISION
     with engine.connect() as connection:
         assert [dict(found._mapping) for found in connection.execute(sa.select(events))] == [row]
 
@@ -141,7 +149,7 @@ def test_retry_after_version_stamp_failure(
         patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
         with pytest.raises(OperationalError):
             _migrate(db_uri, engine, step, target)
-    assert _get_current_db_revision(engine) == start
+    assert _upstream_revision(engine) == start
     # PostgreSQL's ordinary downgrade drop rolls back with the failed stamp.
     drop_rolled_back = engine.dialect.name == "postgresql" and not upgrading
     _assert_schema(engine, upgraded=upgrading or drop_rolled_back)
@@ -167,7 +175,7 @@ def test_retry_after_version_stamp_failure(
             drop.assert_not_called()
         execute.assert_not_called()
     _assert_schema(engine, upgraded=upgrading)
-    assert _get_current_db_revision(engine) == target
+    assert _upstream_revision(engine) == target
 
 
 @pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
@@ -217,12 +225,12 @@ def test_retry_after_failure_between_steps(
     finally:
         if cockroach and upgrading:
             sa.event.remove(engine, "before_cursor_execute", fail_after_commit)
-    assert _get_current_db_revision(engine) == start
+    assert _upstream_revision(engine) == start
     _assert_schema(engine, upgraded=True, visible=True)
 
     _migrate(db_uri, engine, step, target)
     _assert_schema(engine, upgraded=upgrading)
-    assert _get_current_db_revision(engine) == target
+    assert _upstream_revision(engine) == target
 
 
 def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engine) -> None:
@@ -312,7 +320,10 @@ def test_postgres_recovery_and_downgrade_preserve_a_shadow_index(
             {"name": f"public.{index}"},
         )
         connection.execute(
-            sa.text("UPDATE alembic_version SET version_num = :revision"), {"revision": previous}
+            sa.text(
+                "UPDATE alembic_version SET version_num = :previous WHERE version_num = :revision"
+            ),
+            {"previous": previous, "revision": revision},
         )
     shadow_engine = sa.create_engine(
         engine.url, connect_args={"options": "-csearch_path=migration_shadow,public"}

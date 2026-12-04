@@ -7,6 +7,7 @@ import {
 } from "@/lib/sessionCreations";
 
 import { getCurrentUserId } from "@/lib/identity";
+import { trackRefreshedSessionRead } from "@/hooks/useSession";
 import {
   clearSessionDrafts,
   getSessionDraft,
@@ -97,7 +98,7 @@ describe("chatStore — send (first-send ordering)", () => {
     expect(calls[0]).toEqual({ url: "/v1/sessions", method: "POST" });
     expect(calls[1]).toEqual({ url: "/v1/runners", method: "GET" });
     expect(calls[2]).toEqual({ url: "/v1/sessions/conv_new", method: "PATCH" });
-    expect(calls[3]?.url).toBe("/v1/sessions/conv_new/stream");
+    expect(calls[3]?.url.split("?")[0]).toBe("/v1/sessions/conv_new/stream");
     const metadataIndex = calls.findIndex(
       (call) => call.url.split("?")[0] === "/v1/sessions/conv_new" && call.method === "GET",
     );
@@ -543,7 +544,7 @@ describe("chatStore — send (first-send ordering)", () => {
     // Order: open stream → metadata/items hydration → POST event.
     // Asserting position (not just presence) is the proof that the
     // rebind happened BEFORE the POST.
-    expect(calls[0]?.url).toBe("/v1/sessions/conv_existing/stream");
+    expect(calls[0]?.url.split("?")[0]).toBe("/v1/sessions/conv_existing/stream");
     const metadataIndex = calls.findIndex(
       (call) => call.url.split("?")[0] === "/v1/sessions/conv_existing" && call.method === "GET",
     );
@@ -572,7 +573,7 @@ describe("chatStore — send (first-send ordering)", () => {
     const openedStreams: AbortSignal[] = [];
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_two_subs/stream") {
+      if (url.split("?")[0] === "/v1/sessions/conv_two_subs/stream") {
         if (init?.signal) openedStreams.push(init.signal);
         return mockResponse(null, { bodyStream: pushableStream().stream });
       }
@@ -732,7 +733,8 @@ describe("chatStore — send (first-send ordering)", () => {
       // Another caller's read of the same session, which the server never answers.
       void client.fetchQuery({
         queryKey: ["session", "conv_stuck_join"],
-        queryFn: () => new Promise(() => {}),
+        queryFn: ({ signal }) =>
+          trackRefreshedSessionRead(client, "conv_stuck_join", () => new Promise(() => {}), signal),
       });
       // The first direct read after the timeout gets a temporary 503; later reads succeed.
       let directReads = 0;
@@ -764,7 +766,13 @@ describe("chatStore — send (first-send ordering)", () => {
       seedSession("conv_shared_read", []);
       void client.fetchQuery({
         queryKey: ["session", "conv_shared_read"],
-        queryFn: () => getSessionSlim("conv_shared_read", { refreshState: true }),
+        queryFn: ({ signal }) =>
+          trackRefreshedSessionRead(
+            client,
+            "conv_shared_read",
+            () => getSessionSlim("conv_shared_read", { refreshState: true, signal }),
+            signal,
+          ),
       });
 
       void useChatStore.getState().switchTo("conv_shared_read");
@@ -958,7 +966,7 @@ describe("chatStore — send (first-send ordering)", () => {
     // and the message reaches the server even without a live stream.
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/stream")) {
+      if (url.split("?")[0].endsWith("/v1/sessions/conv_existing/stream")) {
         return mockResponse({}, { ok: false, status: 500 });
       }
       return defaultFetchHandler(input, init);
@@ -1634,7 +1642,7 @@ describe("chatStore — send (first-send ordering)", () => {
     });
 
     const streamOpens = fetchMock.mock.calls.filter(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_new/stream"),
+      String(u).split("?")[0].endsWith("/v1/sessions/conv_new/stream"),
     );
     expect(streamOpens).toHaveLength(1);
   });
@@ -1758,9 +1766,9 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
         ([u, init]) => String(u).endsWith("/events") && init?.method === "POST",
       );
       expect(posts).toHaveLength(0);
-      expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/conv_real/stream"))).toBe(
-        true,
-      );
+      expect(
+        fetchMock.mock.calls.some(([u]) => String(u).split("?")[0].endsWith("/conv_real/stream")),
+      ).toBe(true);
       expect(useChatStore.getState().pendingUserMessages).toEqual([
         expect.objectContaining({ posted: true, initialDraft: undefined }),
       ]);
@@ -2151,7 +2159,9 @@ describe("chatStore — cancel first message during session creation", () => {
 
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
     expect(
-      fetchMock.mock.calls.filter(([url]) => String(url) === "/v1/sessions/conv_cancelled/stream"),
+      fetchMock.mock.calls.filter(
+        ([url]) => String(url).split("?")[0] === "/v1/sessions/conv_cancelled/stream",
+      ),
     ).toHaveLength(1);
     expect(navigate).toHaveBeenCalledWith("/c/conv_cancelled", { replace: true });
     expect(useChatStore.getState()).toMatchObject({
@@ -3873,7 +3883,7 @@ describe("chatStore — first message during native model startup", () => {
    */
   async function beginInBackground(): Promise<void> {
     vi.useFakeTimers();
-    parkRequests((url) => url === `/v1/sessions/${sessionId}/stream`);
+    parkRequests((url) => url.split("?")[0] === `/v1/sessions/${sessionId}/stream`);
     begin();
     await vi.advanceTimersByTimeAsync(0);
     seedSession("conv_other");
@@ -4114,15 +4124,18 @@ describe("chatStore — sending during a model switch", () => {
 
     expect(useChatStore.getState()).toMatchObject({
       status: "idle",
-      sessionStatus: "idle",
       pendingUserMessages: [],
-      activeResponse: { responseId: "response_active", state: "cancelled" },
       failedSendDraft: {
         conversationId: sessionId,
         text: "unfinished steering instructions",
         files: [],
       },
     });
+    // Fork mod: no optimistic idle/cancel — the stream and lifecycle state stay
+    // live until the runner confirms the interrupt, so Stop cannot look
+    // successful while the vendor process keeps generating.
+    expect(useChatStore.getState().sessionStatus).toBe("running");
+    expect(useChatStore.getState().activeResponse?.state).toBe("streaming");
     await confirmModel();
     await tick();
     expect(eventBodies()).toEqual([expect.objectContaining({ type: "interrupt" })]);

@@ -3468,7 +3468,14 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         tool
         for tool in full_tools
         if not tool["name"].startswith(
-            ("browser_", "sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_")
+            (
+                "browser_",
+                "sys_journal_",
+                "sys_workflow_",
+                "memory_",
+                "sys_user_inbox_",
+                "sys_space_",
+            )
         )
         and tool["name"]
         not in (
@@ -3548,7 +3555,7 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
             tool
             for tool in full_tools
             if not tool["name"].startswith(
-                ("sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_")
+                ("sys_journal_", "sys_workflow_", "memory_", "sys_user_inbox_", "sys_space_")
             )
             and tool["name"]
             not in (

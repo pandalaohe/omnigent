@@ -8,7 +8,8 @@ from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 
 from omnigent.db.db_models import SqlProjectIdentity, Uuid16
-from omnigent.db.utils import _get_current_db_revision, get_or_create_engine
+from omnigent.db.utils import get_or_create_engine
+from tests.db.test_migration_beta_events_purge_index import _upstream_revision
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "130b0e8d0e13"
@@ -110,9 +111,9 @@ def test_retry_after_failed_version_stamp(
                 connection.execute(sa.select(SqlProjectIdentity.__table__.c.agent_id)).scalar_one()
                 == "c" * 32
             )
-    assert _get_current_db_revision(engine) == start
+    assert _upstream_revision(engine) == start
     _migrate_on_one_connection(engine, target, downgrade=not upgrading)
-    assert _get_current_db_revision(engine) == target
+    assert _upstream_revision(engine) == target
     assert (
         any(column["name"] == "agent_id" for column in sa.inspect(engine).get_columns(_TABLE))
         == upgrading
@@ -125,7 +126,7 @@ def test_retry_after_failed_version_stamp(
             {"start": start, "target": target},
         )
     _migrate_on_one_connection(engine, target, downgrade=not upgrading)
-    assert _get_current_db_revision(engine) == target
+    assert _upstream_revision(engine) == target
     columns = SqlProjectIdentity.__table__.c
     with engine.connect() as connection:
         assert connection.execute(

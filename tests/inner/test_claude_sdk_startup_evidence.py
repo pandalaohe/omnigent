@@ -144,6 +144,9 @@ async def test_claude_executor_claims_before_connect_and_ignores_enqueue_only(
 
     class FakeOptions:
         def __init__(self, **kwargs):
+            from claude_agent_sdk import ClaudeAgentOptions
+
+            self.__dict__.update(ClaudeAgentOptions().__dict__)
             self.__dict__.update(kwargs)
 
     class FakeSDK:
@@ -163,8 +166,9 @@ async def test_claude_executor_claims_before_connect_and_ignores_enqueue_only(
             return type("Matcher", (), {"hooks": hooks})()
 
         class ClaudeSDKClient:
-            def __init__(self, options):
+            def __init__(self, options, transport=None):
                 self.options = options
+                self.transport = transport
 
             async def connect(self):
                 order.append("connect")

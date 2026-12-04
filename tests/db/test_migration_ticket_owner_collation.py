@@ -14,8 +14,9 @@ from alembic.runtime.migration import HeadMaintainer
 from sqlalchemy.engine import Engine
 
 from omnigent.db.db_models import SqlProjectTicket
-from omnigent.db.utils import _build_alembic_config, _get_current_db_revision, get_or_create_engine
+from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 from tests._helpers.statements import recorded_statements
+from tests.db.test_migration_beta_events_purge_index import _upstream_revision
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "7a1d9c4e82b6"
@@ -207,7 +208,7 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
             _migrate_on_one_connection(engine, _REVISION)
         assert _ddl(statements) == []
         assert _shape(engine) == before
-        assert _get_current_db_revision(engine) == _REVISION
+        assert _upstream_revision(engine) == _REVISION
         return
 
     # Before the revision, the table's default collation merges each pair.
@@ -220,7 +221,7 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
     with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
     assert _ddl(statements) == [_ALTER_EXACT]
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _upstream_revision(engine) == _REVISION
     assert _collations(engine) == (_EXACT, table_collation)
     owner_id = next(column for column in _columns(engine, _TABLE) if column[0] == "owner_id")
     assert owner_id == ("owner_id", "varchar(256)", "utf8mb4", _EXACT, "YES", None, "")
@@ -245,7 +246,7 @@ def test_upgrade_makes_owner_ids_exact_on_mysql_and_changes_nothing_elsewhere(
     with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
     assert _ddl(statements) == []
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _upstream_revision(engine) == _REVISION
     assert _collations(engine) == (_EXACT, table_collation)
 
 
@@ -279,7 +280,7 @@ def test_upgrade_succeeds_on_retry_after_a_failure_that_follows_the_alter(
             pytest.raises(RuntimeError, match="injected"),
         ):
             _migrate_on_one_connection(engine, _REVISION)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _upstream_revision(engine) == _PREVIOUS
     if engine.dialect.name == "mysql":
         # MySQL commits DDL at once, so the ALTER stays applied without a stamp.
         assert _ddl(statements) == [_ALTER_EXACT]
@@ -291,7 +292,7 @@ def test_upgrade_succeeds_on_retry_after_a_failure_that_follows_the_alter(
     with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _REVISION)
     assert _ddl(statements) == []
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _upstream_revision(engine) == _REVISION
     if engine.dialect.name == "mysql":
         assert _collations(engine)[0] == _EXACT
         assert _matches(engine, project, "pat@example.com") == ["pat@example.com"]
@@ -315,7 +316,7 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
             pytest.raises(RuntimeError, match="injected"),
         ):
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _upstream_revision(engine) == _REVISION
     if engine.dialect.name == "mysql":
         assert _ddl(statements) == [_ALTER_DEFAULT]
         assert _collations(engine) == original_collations
@@ -325,7 +326,7 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
     with recorded_statements(engines=[engine]) as statements:
         _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
     assert _ddl(statements) == []
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _upstream_revision(engine) == _PREVIOUS
     assert _shape(engine) == before
     if engine.dialect.name == "mysql":
         assert _collations(engine) == original_collations
@@ -338,6 +339,6 @@ def test_downgrade_restores_the_default_collation_and_succeeds_on_retry(
 
     # The upgrade works again after a downgrade.
     _migrate_on_one_connection(engine, _REVISION)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _upstream_revision(engine) == _REVISION
     if engine.dialect.name == "mysql":
         assert _matches(engine, project, "pat@example.com") == ["pat@example.com"]

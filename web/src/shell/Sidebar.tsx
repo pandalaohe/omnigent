@@ -337,7 +337,11 @@ import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
 import { isInClosedSidebar, registerSidebarRename } from "./sidebarRename";
 import { hasSessionDraft, useHasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { getConversationForegroundStatus, type SessionState } from "@/hooks/useSessionState";
+import {
+  getConversationForegroundStatus,
+  withUnreadState,
+  type SessionState,
+} from "@/hooks/useSessionState";
 import { useLatestSessionErrors, useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { rowMark } from "@/lib/rowMark";
 import { useSoundAlertPreferences } from "@/hooks/useSoundAlertPreferences";
@@ -412,6 +416,7 @@ import { useViewerId } from "@/hooks/useViewerId";
 import { useSidebarLayout } from "@/hooks/useSidebarLayout";
 import { useRecentSessions, RecentSessionsUnavailableError } from "@/hooks/useRecentSessions";
 import {
+  DEFAULT_OTHER_PROJECTS_SECTION_ID,
   favoritesRows,
   insertSection,
   moveSection,
@@ -814,12 +819,7 @@ function useActiveNavItem(): {
   newSessionProjectName: string | null;
   projectHomeName: string | null;
 } {
-  const { conversationId: activeConversationId, gridId } = useParams<{
-    conversationId: string;
-    gridId: string;
-  }>();
   const location = useLocation();
-  const serverInfo = useServerInfo();
   const rebasePath = useRebasePath();
   const extensions = useExtensions();
   const segments = location.pathname.split("/").filter(Boolean);
@@ -848,16 +848,7 @@ function useActiveNavItem(): {
   const projectHomeName =
     !isExtensionRoute && projectKanban ? projectNameFromHomePath(location.pathname) : null;
   const isNewSessionRoute =
-    activeConversationId == null &&
-    projectHomeName == null &&
-    (gridId == null || !isFeatureEnabled(serverInfo, "grid_sessions_display_ui")) &&
-    !isInboxPage &&
-    !isCanvasPage &&
-    !isTasksPage &&
-    !isWorkflowsPage &&
-    !isSpacePage &&
-    !isUsagePage &&
-    !isExtensionRoute;
+    location.pathname.replace(/\/+$/, "") === rebasePath("/").replace(/\/+$/, "");
   const searchParams = new URLSearchParams(location.search);
   const requestedProject = isNewSessionRoute ? searchParams.get("project") : null;
   const newSessionProjectName = requestedProject || null;
@@ -908,7 +899,7 @@ function SystemStatusPrimaryNavLink({
 }) {
   const { data } = useSystemStatusSummary();
   const level = data?.level ?? "ok";
-  const count = data?.findings.length ?? 0;
+  const count = data?.findings?.length ?? 0;
   return (
     <PrimaryNavLink
       to="/system"
@@ -2432,13 +2423,13 @@ function ProjectFolder({
   /** Per-row identity for a copy whose rows aren't canonical (favorites). */
   rowMeta?: (conversation: Conversation) => ConversationRowMeta;
 }) {
-  const { registerFolder, sortBy, customOrder, applyLocalResolutions, pinned } = useSidebarData();
+  const { registerFolder, sortBy, customOrder, applyLocalResolutions, pinned, viewerId } =
+    useSidebarData();
   const pinsAuthoritative = pinned.data?.filterHonored === true;
   const query = useProjectSessions(name, expanded && !placeholder, sortBy, archived);
   const hidePinnedHomeCopies =
     useSidebarLayoutContext()?.layout.sections.some((section) => section.kind === "favorites") ===
     true;
-  const viewerId = useViewerId();
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
     [query.data],
@@ -5429,7 +5420,10 @@ function ConversationList({
     () => sections.projectGroups.map((group) => group.name),
     [sections.projectGroups],
   );
-  const projectsSectionCollapsed = effectiveCollapsedSections.includes("Projects");
+  const otherProjectsSectionId =
+    layout.sections.find((section) => section.kind === "other_projects")?.id ??
+    DEFAULT_OTHER_PROJECTS_SECTION_ID;
+  const projectsSectionCollapsed = effectiveCollapsedSections.includes(otherProjectsSectionId);
   const projectControls = useMemo(
     () =>
       projectListControls({
@@ -5559,17 +5553,9 @@ function ConversationList({
               New session
             </TooltipContent>
           </Tooltip>
-          {selectEntry.sessionsHeaderButton && selectSessionsButton}
         </div>
       ) : undefined,
-    [
-      selectionMode,
-      onActiveTabChange,
-      onRowClick,
-      selectEntry.sessionsHeaderButton,
-      selectSessionsButton,
-      newSessionShortcut.keys,
-    ],
+    [selectionMode, onActiveTabChange, onRowClick, newSessionShortcut.keys],
   );
 
   // Archived sessions are surfaced on the Settings page, not here, so they
@@ -6113,6 +6099,28 @@ function ConversationList({
                                                               )}
                                                               conversation={conversation}
                                                               familyIndented={memberIndex > 0}
+                                                              familyNestedCount={
+                                                                memberIndex === 0 &&
+                                                                members.length > 1
+                                                                  ? members.filter(
+                                                                      (member, idx) =>
+                                                                        idx > 0 &&
+                                                                        !member.nested_draft_source_id,
+                                                                    ).length || undefined
+                                                                  : undefined
+                                                              }
+                                                              familyParentTitle={
+                                                                memberIndex > 0 && members[0]
+                                                                  ? conversationDisplayLabel(
+                                                                      members[0],
+                                                                    )
+                                                                  : undefined
+                                                              }
+                                                              familyParentId={
+                                                                memberIndex > 0 && members[0]
+                                                                  ? members[0].id
+                                                                  : undefined
+                                                              }
                                                               familyExpanded={
                                                                 memberIndex === 0 &&
                                                                 members.length > 1
@@ -6831,6 +6839,7 @@ function projectMarkerState(
   let awaiting = 0;
   let terminalReason: string | undefined;
   let running = false;
+  let background = false;
   let backgroundActivityCount = 0;
   let starting = false;
   let error = false;
@@ -6838,7 +6847,13 @@ function projectMarkerState(
   let unseen = false;
   for (const [i, c] of conversations.entries()) {
     backgroundActivityCount += c.background_activity_count ?? 0;
-    const state = states[i];
+    const unread =
+      !(showGoalSessionMarkers && c.goal_state === "active") &&
+      showsUnreadFor(
+        c,
+        isConversationUnseen(c.id, c.updated_at, getConversationForegroundStatus(c)),
+      );
+    const state = withUnreadState(states[i] ?? null, unread);
     if (state?.kind === "awaiting") {
       awaiting += state.count;
       terminalReason ??= state.terminalReason;
@@ -6847,18 +6862,12 @@ function projectMarkerState(
     } else if (c.id === startingConversationId) {
       starting = true;
     } else if (state?.kind === "running") {
-      continue;
+      background = true;
     } else if (state?.kind === "error") {
       error = true;
     } else if (state?.kind === "disconnected") {
       disconnected = true;
-    } else if (
-      !(showGoalSessionMarkers && c.goal_state === "active") &&
-      showsUnreadFor(
-        c,
-        isConversationUnseen(c.id, c.updated_at, getConversationForegroundStatus(c)),
-      )
-    ) {
+    } else if (state?.kind === "unseen") {
       unseen = true;
     }
   }
@@ -6871,13 +6880,15 @@ function projectMarkerState(
           ? { kind: "running" }
           : starting
             ? { kind: "starting" }
-            : error
-              ? { kind: "error" }
-              : disconnected
-                ? { kind: "disconnected" }
-                : unseen
-                  ? { kind: "unseen" }
-                  : null;
+            : background
+              ? { kind: "running", background: true }
+              : error
+                ? { kind: "error" }
+                : disconnected
+                  ? { kind: "disconnected" }
+                  : unseen
+                    ? { kind: "unseen" }
+                    : null;
   return { state, backgroundActivityCount };
 }
 
@@ -9088,6 +9099,11 @@ function SessionTooltipContent({
 // Browsers pair clicks within ~500ms; the margin absorbs event-loop delay.
 const DOUBLE_CLICK_PAIR_WINDOW_MS = 750;
 
+function SidebarWorktreeStatusMark({ sessionId }: { sessionId: string }) {
+  const enabled = useContext(SidebarWorktreeStatusEnabledContext);
+  return <WorktreeStatusMark sessionId={sessionId} enabled={enabled} />;
+}
+
 function ConversationRowImpl({
   conversation,
   instanceKey,
@@ -9172,7 +9188,6 @@ function ConversationRowImpl({
 }) {
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
-  const worktreeStatusEnabled = useContext(SidebarWorktreeStatusEnabledContext);
   const layoutContext = useSidebarLayoutContext();
   const resolvedInstanceKey = instanceKey ?? conversation.id;
   const isCanonical = canonical ?? true;
@@ -9390,11 +9405,15 @@ function ConversationRowImpl({
   const isStartingUp = useChatStore(
     (s) => s.conversationId === conversation.id && (s.status === "streaming" || s.terminalPending),
   );
+  const foregroundActive = useChatStore(
+    (s) => s.conversationId === conversation.id && s.sessionStatus === "running",
+  );
   const mark = rowMark(conversation, {
     unseen: showsUnreadFor(conversation, isLogicallyUnread),
     latestError,
     showGoalMarkers: showGoalSessionMarkers,
     starting: isStartingUp,
+    foregroundActive,
   });
   const goalState = mark.goal === "none" ? null : mark.goal;
   // A session already framed by an active goal marker advertises the goal
@@ -9405,7 +9424,9 @@ function ConversationRowImpl({
     mark.state === "awaiting"
       ? { kind: "awaiting", count: mark.awaitingCount }
       : mark.state === "running"
-        ? { kind: "running" }
+        ? mark.backgroundWork
+          ? { kind: "running", background: true }
+          : { kind: "running" }
         : mark.state === "starting"
           ? { kind: "starting" }
           : mark.state === "error"
@@ -9690,7 +9711,7 @@ function ConversationRowImpl({
             null
           }
         />
-        <WorktreeStatusMark sessionId={conversation.id} enabled={worktreeStatusEnabled} />
+        <SidebarWorktreeStatusMark sessionId={conversation.id} />
         <span
           className={cn(
             "relative min-w-0 truncate",

@@ -166,9 +166,9 @@ def test_conversation_store_names_create_and_get_queries(
         # Read ancestry, lock root-first, then refresh to reject moved parents.
         # The routing snapshot is read before that write transaction opens.
         assert query_names == [
+            "omnigent.conversation_store.select_conversation_metadata_by_id",
             "omnigent.conversation_store.select_parent_conversation",
             "omnigent.conversation_store.select_conversation_labels",
-            "omnigent.conversation_store.select_conversation_metadata_by_id",
             "omnigent.conversation_store.insert_conversation_project_admission",
             "omnigent.conversation_store.select_parent_conversation",
             "omnigent.conversation_store.select_parent_conversation",

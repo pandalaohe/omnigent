@@ -3038,14 +3038,13 @@ class SqlAlchemyConversationStore(ConversationStore):
     def publish_runner_permission_readback(
         self, expected: Conversation, encoded: str, publish: Callable[[], None]
     ) -> bool:
-        operation = "publish_runner_permission_readback"
         key = CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY
         # Publishing schedules a stream frame synchronously. Do not retry that side effect.
-        with self._session_immediate(operation) as session:
+        with self._session_immediate("publish_runner_permission_readback") as session:
             if self._lock_permission_readback_binding(session, expected) is None:
                 return False
             with self._profile_label_session(
-                session, read_only=True, operation=operation
+                session, read_only=True, operation="publish_runner_permission_readback"
             ) as labels_session:
                 if _fetch_labels(labels_session, expected.id, keys=(key,)).get(key) == encoded:
                     publish()

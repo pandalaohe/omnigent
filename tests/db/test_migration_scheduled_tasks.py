@@ -1183,7 +1183,9 @@ class _RollbackDatabase:
         command.downgrade(config, crdb_target or revision)
         return engine
 
-    def _migrate_to(self, revision: str, *, crdb_target: str | None = None) -> None:
+    def _migrate_to(
+        self, revision: str | tuple[str, ...], *, crdb_target: str | None = None
+    ) -> None:
         """Downgrade when ``revision`` is below every current head, otherwise upgrade."""
         assert self._engine is not None
         config = _build_alembic_config(self._uri)
@@ -1194,11 +1196,46 @@ class _RollbackDatabase:
         script = ScriptDirectory.from_config(config)
         with self._engine.connect() as conn:
             heads = MigrationContext.configure(conn).get_current_heads()
-        below_every_head = all(
+        below_every_head = bool(heads) and all(
             revision in {ancestor.revision for ancestor in script.iterate_revisions(head, "base")}
             for head in heads
         )
-        (command.downgrade if below_every_head else command.upgrade)(config, revision)
+        targets = (revision,) if isinstance(revision, str) else tuple(revision)
+        target_revs = {target.split("@", 1)[-1] for target in targets}
+        target_ancestors = {
+            ancestor.revision
+            for target in target_revs
+            for ancestor in script.iterate_revisions(target, "base")
+        }
+        if not heads:
+            command.downgrade(config, revision)
+            return
+        if below_every_head:
+            visited = [rev for head in heads for rev in script.iterate_revisions(head, revision)]
+            visited_ids = {rev.revision for rev in visited}
+            strands_branch = any(
+                parent not in visited_ids and parent not in target_ancestors
+                for rev in visited
+                for parent in (
+                    rev.down_revision
+                    if isinstance(rev.down_revision, tuple)
+                    else (rev.down_revision,)
+                    if rev.down_revision is not None
+                    else ()
+                )
+            )
+            if strands_branch:
+                raise ValueError(
+                    f"Downgrading {heads!r} to {revision!r} would strand a sibling branch"
+                )
+            command.downgrade(config, revision)
+            return
+        if all(head in target_ancestors for head in heads):
+            command.upgrade(config, revision)
+        else:
+            raise ValueError(
+                f"Cannot migrate directly across sibling branches {heads!r} -> {revision!r}"
+            )
 
 
 def test_rollback_database_close_disposes_admin_when_drop_fails(
@@ -1240,7 +1277,7 @@ def test_rollback_database_does_not_retry_failed_fresh_build(
             database.lend(_DISPATCH_REVISION)
 
         assert caught.value is error
-        build.assert_called_once_with(_DISPATCH_REVISION)
+        build.assert_called_once_with(_DISPATCH_REVISION, crdb_target=None)
         assert database._engine is None
         assert not database._sqlite_path.exists()
     finally:

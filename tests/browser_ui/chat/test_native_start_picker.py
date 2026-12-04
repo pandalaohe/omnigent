@@ -163,7 +163,7 @@ def test_permission_menu_offers_full_and_restricted_tiers(
         ("ask", "Ask every time"),
         ("plan", "Plan"),
         ("accept-edits", "Accept edits"),
-        ("auto", "Auto"),
+        ("auto", "Omni auto"),
         ("full", "Full access"),
     ):
         option = page.get_by_test_id(f"composer-permission-option-{value}")

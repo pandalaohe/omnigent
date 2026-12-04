@@ -81,11 +81,15 @@ vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
   authorizeRegistryService: vi.fn(),
 }));
+const resolveOrCreateProjectId = vi.hoisted(() => vi.fn());
+const setConversationMuted = vi.hoisted(() => vi.fn());
+
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof UseConversationsModule>()),
   useProjects: vi.fn(),
   useProjectsWithArchived: () => useProjects(),
   useResolveOrCreateProjectId: () => resolveOrCreateProjectId,
+  useSetConversationMuted: () => ({ mutateAsync: setConversationMuted }),
 }));
 vi.mock("@/hooks/useSandboxModelOptions", async (original) => ({
   ...(await original<typeof sandboxModelsHook>()),
@@ -111,12 +115,9 @@ const PROJECTS = [
 const projectsQuery = vi.hoisted(() => ({
   current: { data: undefined as unknown, isPending: false, isSuccess: false, isError: false },
 }));
-const resolveOrCreateProjectId = vi.hoisted(() => vi.fn());
-const setConversationMuted = vi.hoisted(() => vi.fn());
-vi.mock("@/hooks/useConversations", () => ({
-  useProjects: () => projectsQuery.current,
-  useResolveOrCreateProjectId: () => resolveOrCreateProjectId,
-  useSetConversationMuted: () => ({ mutateAsync: setConversationMuted }),
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
 // Saved library Agents: keep the real `customAgentForPicker` row mapping and

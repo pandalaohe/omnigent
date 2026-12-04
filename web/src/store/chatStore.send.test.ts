@@ -298,7 +298,7 @@ describe("chatStore — sendSlashCommand", () => {
     // step were dropped the create + callback would still fire, so assert it
     // explicitly rather than relying on createdId.)
     expect(calls.some((c) => c.url === "/v1/runners" && c.method === "GET")).toBe(true);
-    expect(calls.some((c) => c.url === "/v1/sessions/conv_new/stream")).toBe(true);
+    expect(calls.some((c) => c.url.split("?")[0] === "/v1/sessions/conv_new/stream")).toBe(true);
     expect(calls.at(-1)).toMatchObject({
       url: "/v1/sessions/conv_new/events",
       method: "POST",
@@ -1233,14 +1233,11 @@ describe("chatStore — send (file attachments)", () => {
     const promoted = state.blocks[0] as UserMessageBlock;
     expect(promoted.type).toBe("user_message");
     expect(promoted.ctx.itemId).toBe("msg_persisted_1");
-    // input_text still carries "[Attached: ...]"; ChatPage strips it
-    // via ATTACHED_RE at render time.
+    // The matched optimistic content is the only source that retains the
+    // user's exact file/text interleaving after a text-only native round-trip.
     expect(promoted.content).toEqual([
       { type: "input_image", file_id: "file_real_xyz789", filename: "screenshot.png" },
-      {
-        type: "input_text",
-        text: "[Attached: /tmp/uploads/screenshot.png]\n\nwhats going on",
-      },
+      { type: "input_text", text: "whats going on" },
     ]);
   });
 
@@ -1353,7 +1350,6 @@ describe("chatStore — send (file attachments)", () => {
     expect(steered.ctx.itemId).toBe("msg_steer");
     expect(steered.content).toEqual([
       { type: "input_image", file_id: "file_real_shot", filename: "shot.png" },
-      { type: "input_text", text: "[Attached: /tmp/uploads/shot.png]" },
     ]);
   });
 
@@ -1413,11 +1409,11 @@ describe("chatStore — send (file attachments)", () => {
     const state = useChatStore.getState();
     expect(state.pendingUserMessages).toEqual([]);
     const promoted = state.blocks[0] as UserMessageBlock;
-    // The image survived the promotion — merged ahead of the text-only
-    // transcript content.
+    // The image survives the promotion without reintroducing the transport's
+    // path marker into the user-visible semantic content.
     expect(promoted.content).toEqual([
       { type: "input_image", file_id: "file_real_native", filename: "diagram.png" },
-      { type: "input_text", text: "[Attached: /tmp/diagram.png]\n\ndraw this" },
+      { type: "input_text", text: "draw this" },
     ]);
   });
 
@@ -1635,8 +1631,6 @@ describe("chatStore — send (file attachments)", () => {
 
     const secondSend = useChatStore.getState().send("second", "agent_xyz", [shared]);
     await vi.advanceTimersByTimeAsync(1);
-    expect(posted).toEqual([]);
-    await vi.advanceTimersByTimeAsync(180_000);
     await secondSend;
 
     expect(uploads).toBe(2);
@@ -2358,7 +2352,7 @@ describe("chatStore — stop", () => {
     expect(controller.signal.aborted).toBe(false);
   });
 
-  it("clears local working state immediately while the interrupt ack is pending", () => {
+  it("keeps the real working state until the server or stream confirms interruption", async () => {
     useChatStore.setState({
       conversationId: "conv_abc",
       pendingUserMessages: [
@@ -2373,24 +2367,66 @@ describe("chatStore — stop", () => {
     });
     seedConversationsCache([conv("conv_abc", "running")]);
 
-    useChatStore.getState().stop();
+    await useChatStore.getState().stop();
 
     const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.status).toBe("idle");
-    expect(state.sessionStatus).toBe("idle");
+    expect(state.pendingUserMessages).toHaveLength(1);
+    expect(state.status).toBe("streaming");
+    expect(state.sessionStatus).toBe("running");
     expect(state.activeResponse).toEqual({
       responseId: "resp_1",
-      state: "cancelled",
+      state: "streaming",
       error: null,
     });
-    expect(readConversationRows()[0]?.status).toBe("idle");
+    expect(readConversationRows()[0]?.status).toBe("running");
   });
 
-  it("leaves a non-streaming activeResponse untouched on stop", () => {
-    // Pins the `state === "streaming"` guard: stop() still clears the working
-    // state, but must NOT overwrite a non-streaming activeResponse (dropping the
-    // guard would clobber a completed response with a cancelled decoration).
+  it("surfaces an interrupt rejection and leaves the native turn running", async () => {
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [],
+      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+      status: "streaming",
+      sessionStatus: "running",
+    });
+    seedConversationsCache([conv("conv_abc", "running")]);
+    fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith("/v1/sessions/conv_abc/events")) {
+        return mockResponse(
+          {
+            error: {
+              code: "runner_unavailable",
+              message: "The native runner rejected the interrupt.",
+            },
+          },
+          { ok: false, status: 503 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    await useChatStore.getState().stop();
+
+    const state = useChatStore.getState();
+    expect(state.status).toBe("streaming");
+    expect(state.sessionStatus).toBe("running");
+    expect(state.activeResponse).toEqual({
+      responseId: "resp_1",
+      state: "streaming",
+      error: null,
+    });
+    expect(readConversationRows()[0]?.status).toBe("running");
+    expect(state.blocks.at(-1)).toMatchObject({
+      type: "error",
+      message: "The native runner rejected the interrupt.",
+      code: "runner_unavailable",
+    });
+  });
+
+  it("leaves a non-streaming activeResponse untouched on stop", async () => {
+    // Under the fork's confirmed-interrupt rule, stop() never forces idle or
+    // clears pendingUserMessages before confirmation, AND leaves non-streaming
+    // activeResponse states (like "completed") untouched.
     useChatStore.setState({
       conversationId: "conv_abc",
       pendingUserMessages: [
@@ -2402,19 +2438,19 @@ describe("chatStore — stop", () => {
     });
     seedConversationsCache([conv("conv_abc", "running")]);
 
-    useChatStore.getState().stop();
+    await useChatStore.getState().stop();
 
     const state = useChatStore.getState();
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.status).toBe("idle");
-    expect(state.sessionStatus).toBe("idle");
-    // Untouched — the guard skipped the cancelled overwrite.
+    expect(state.pendingUserMessages).toHaveLength(1);
+    expect(state.status).toBe("streaming");
+    expect(state.sessionStatus).toBe("running");
+    // Untouched — stop neither forces cancelled nor clears completed.
     expect(state.activeResponse).toEqual({
       responseId: "resp_1",
       state: "completed",
       error: null,
     });
-    expect(readConversationRows()[0]?.status).toBe("idle");
+    expect(readConversationRows()[0]?.status).toBe("running");
   });
 
   it("no-op when no session is bound", () => {

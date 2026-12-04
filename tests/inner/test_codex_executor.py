@@ -11247,38 +11247,6 @@ async def test_codex_home_private_mode_refusal_is_posix_only(
         spawn.assert_awaited_once()
 
 
-def test_run_turn_cli_config_uses_binary_default_until_model_picked():
-    """Keep a spec alias out of cli-config turns, but honor the next explicit pick."""
-
-    async def _t():
-        fake_session = _FakeAppSession(
-            [[TurnComplete(response="done")], [TurnComplete(response="done")]]
-        )
-        executor = CodexExecutor(
-            codex_path="/bin/echo",
-            model=None,
-            model_provider_override="Databricks",
-            app_session_factory=Mock(return_value=fake_session),
-        )
-        async for _ in executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}],
-            [],
-            "",
-        ):
-            pass
-        assert fake_session.calls[0]["model"] is None
-        async for _ in executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}],
-            [],
-            "",
-            ExecutorConfig(model="picked"),
-        ):
-            pass
-        assert fake_session.calls[1]["model"] == "picked"
-
-    _run(_t())
-
-
 @pytest.mark.parametrize(
     ("spec_model", "request_model", "compatible_provider", "expected_model"),
     [

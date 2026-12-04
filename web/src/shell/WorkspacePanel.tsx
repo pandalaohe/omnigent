@@ -3084,7 +3084,7 @@ function WorkspacePanelImpl({
                 // slot to position the native view over it.
                 <BrowserPane
                   key={browsers.viewId}
-                  conversationId={conversationId}
+                  conversationId={browsers.viewId!}
                   active={open && browserActive}
                   focus={browserFocus?.viewId === browsers.viewId ? browserFocus.target : null}
                   onFocused={clearBrowserFocus}

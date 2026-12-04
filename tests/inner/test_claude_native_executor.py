@@ -1949,6 +1949,7 @@ async def test_run_turn_preserves_the_live_pane_after_prompt_timeout(
             raise ClaudePromptTimeout("terminal did not become ready")
         delivered.append(content)
 
+    monkeypatch.setattr(claude_bridge, "_claude_turn_running", lambda *_: True)
     monkeypatch.setattr(claude_native_executor, "inject_user_message", inject)
     monkeypatch.setattr(
         claude_native_executor,

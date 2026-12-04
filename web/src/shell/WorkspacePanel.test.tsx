@@ -781,12 +781,9 @@ describe("WorkspacePanel surface presentation", () => {
       expect(close).toHaveBeenCalledWith("space:g1");
       spaceRailTabs.state = { tabs: [], canClose: true, close };
       rerender({ openFiles: [], selectedFilePath: null });
-      expect(onRightRailTabChange).toHaveBeenCalledWith("files", {
-        explicit: false,
-        fixed: true,
-      });
+      expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
 
-      // A lone gadget closed with its X keeps the rail and returns to Files too.
+      // A lone space closed with its close button keeps the rail and returns to Files too.
       onRightRailTabChange.mockClear();
       close.mockClear();
       spaceRailTabs.state = { tabs, canClose: true, close, selected: "space:g1" };

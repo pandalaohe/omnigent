@@ -3988,7 +3988,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
       const callerHandlesError = heldForHost || opts?.onError !== undefined;
       // An external send hears of the failure below, once it's known. A user Cancel stops it here instead of re-queueing.
-      if (!heldForHost && !opts?.external && !cancelled) opts?.onError?.(message);
+      if (!heldForHost && !opts?.external) opts?.onError?.(message);
       if (!posting) opts?.onUploadNotPosted?.();
       // Hand the failed message back to the composer so the user can retry it —
       // a failed send has no server-side record, so nothing else would restore
@@ -4014,7 +4014,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const draftState =
         draftSessionId === null ? get() : (setterForState(draftSessionId) ?? get());
       const owned =
-        (!cancelled && opts?.onError !== undefined) ||
+        opts?.onError !== undefined ||
         heldForHost ||
         opts?.external === true ||
         (initialDraft !== undefined && !initialDispatched);

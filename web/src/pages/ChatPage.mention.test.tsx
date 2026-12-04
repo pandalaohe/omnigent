@@ -173,6 +173,10 @@ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   }),
   useFileMentionHarnesses: () => declaredMentions.harnesses,
 }));
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
 
 import { RoutedComposer as Composer } from "@/test/composerTestHelpers";
 import { detectMentionAt, mentionMarkerFor } from "./ChatPage";
@@ -1564,9 +1568,10 @@ describe("Composer pasted chips", () => {
   async function renderCodeMirrorComposer(
     onSend = vi.fn(),
     overrides: Partial<Parameters<typeof Composer>[0]> = {},
+    info: typeof codeMirrorInfo = codeMirrorInfo,
   ) {
     render(
-      <CapabilitiesProvider info={codeMirrorInfo}>
+      <CapabilitiesProvider info={info}>
         <TooltipProvider>
           <Composer {...composerProps({ onSend, ...overrides })} />
         </TooltipProvider>
@@ -1651,7 +1656,8 @@ describe("Composer pasted chips", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove shot.png" }));
     expect(valueOf()).toBe("Look @shot.png and @plan.png ");
     expect(tokens()).toEqual([]);
-    expect(screen.queryByRole("img")).toBeNull();
+    expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(screen.queryByAltText("plan.png")).toBeNull();
     fireEvent.submit(composerInput().closest("form")!);
     expect(onSend).toHaveBeenCalledWith("Look @shot.png and @plan.png", undefined);
   });
@@ -1754,7 +1760,14 @@ describe("Composer pasted chips", () => {
   });
 
   it("inserts nothing for a rejected file and shows the rejection", async () => {
-    await renderCodeMirrorComposer();
+    await renderCodeMirrorComposer(
+      undefined,
+      {},
+      {
+        ...codeMirrorInfo,
+        filesystem_attachments: { all_types: false, extensions: [] },
+      },
+    );
     paste({ files: [new File(["x"], "setup.exe", { type: "application/x-msdownload" })] });
     expect(valueOf()).toBe("");
     expect(tokens()).toEqual([]);

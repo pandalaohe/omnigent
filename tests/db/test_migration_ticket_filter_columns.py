@@ -343,10 +343,10 @@ def test_downgrade_retries_after_lost_stamp(
     assert _ticket_schema_and_rows(engine) == upgraded
     _migrate(engine, "downgrade", _PREVIOUS)
     with engine.connect() as conn:
-        assert (
-            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _PREVIOUS
-        )
+        # Downgrading across the merge revision after _run_migrations leaves the fork branch head.
+        assert set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()) - {
+            "a81c20261204"
+        } == {_PREVIOUS}
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
     assert _ticket_schema_and_rows(engine) == upgraded
     with workspace_scope(0):
@@ -588,9 +588,9 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
     assert _ticket_schema_and_rows(engine) == upgraded
     with engine.connect() as conn:
-        assert (
-            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _PREVIOUS
-        )
+        # Downgrading across the merge revision after _run_migrations leaves the fork branch head.
+        assert set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()) - {
+            "a81c20261204"
+        } == {_PREVIOUS}
     _migrate(engine, "upgrade", _REVISION)
     assert _ticket_schema_and_rows(engine) == upgraded

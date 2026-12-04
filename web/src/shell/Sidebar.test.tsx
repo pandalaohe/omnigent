@@ -2512,7 +2512,7 @@ describe("Sidebar failed session indicator", () => {
     expect(within(background).queryByTestId("running-dot")).toBeNull();
 
     act(() => useChatStore.setState({ conversationId: session.id, sessionStatus: "running" }));
-    expect(within(row).getByRole("img", { name: "Session running" })).toContainElement(
+    expect(within(row).getByRole("img", { name: "Working" })).toContainElement(
       within(row).getByTestId("running-dot"),
     );
 
@@ -4802,7 +4802,7 @@ describe("Sidebar collapsed project marker", () => {
       ]);
       renderSidebar();
       const header = screen.getByRole("button", { name: /^Example project/ });
-      const marker = within(header).queryByTestId("session-state-badge");
+      const marker = within(projectMarkers("Example project")).queryByTestId("session-state-badge");
       if (unreadSibling) expect(marker).toHaveAttribute("data-state", "unseen");
       else expect(marker).toBeNull();
       fireEvent.click(header);
@@ -4839,7 +4839,7 @@ describe("Sidebar collapsed project marker", () => {
       renderSidebar();
       const expected = seen ? "running" : "unseen";
       const header = screen.getByRole("button", { name: /^Customer X/ });
-      const headerMarker = within(header).getByTestId("session-state-badge");
+      const headerMarker = within(projectMarkers("Customer X")).getByTestId("session-state-badge");
       expect(headerMarker).toHaveAttribute("data-state", expected);
       // Background work alone never shows the busy-turn spinner.
       expect(within(headerMarker).queryByTestId("running-dot")).toBeNull();
@@ -4873,8 +4873,8 @@ describe("Sidebar collapsed project marker", () => {
     ]);
     renderSidebar();
 
-    const marker = within(screen.getByRole("button", { name: /^Customer X/ })).getByRole("img", {
-      name: "Session running",
+    const marker = within(projectMarkers("Customer X")).getByRole("img", {
+      name: "Working",
     });
     expect(within(marker).getByTestId("running-dot")).toBeInTheDocument();
   });
@@ -6183,7 +6183,7 @@ describe("Sidebar view options", () => {
 
     // Default grouping: a pin has left its folder, so it names the project; folder rows don't.
     expect(meta("conv_pinned")).toHaveTextContent(/^🧪Alpha$/);
-    fireEvent.click(screen.getByRole("button", { name: /^🧪Alpha/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Alpha/ }));
     expect(meta("conv_alpha")).toBeNull();
 
     // Grouped by Updated there are no folders, so every filed row names its project.

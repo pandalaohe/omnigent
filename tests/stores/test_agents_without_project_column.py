@@ -46,8 +46,9 @@ from tests._helpers.migrations import scratch_migration_engine
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
-# The down_revision of b6331f2646e7, which adds ``agents.project_id``.
-_REVISION_WITHOUT_COLUMN = "84d572255c16"
+# Stop just below b6331f2646e7 (``agents.project_id``) while still creating
+# the sibling fork branch's ``provider_usage_limits`` table.
+_REVISION_WITHOUT_COLUMN = ("84d572255c16", "a81c20261204")
 # A statement that reads or writes the ``agents`` table itself.
 _ON_AGENTS = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+[`\"]?agents\b", re.IGNORECASE)
 _ALICE = {"X-Forwarded-Email": "alice@example.com"}
