@@ -175,7 +175,7 @@ it("reads models for the selected account and remembered range, with a tokens sw
                   configuration: { label: "CLI config", name: "Gateway" },
                 },
               ],
-              pricing: { input_per_token: 2e-6, output_per_token: 6e-6 },
+              pricing: { input_per_million: 2, output_per_million: 6 },
               usage: { cost_usd: 3, tokens: 1500000, unpriced: 0 },
             },
           ],
