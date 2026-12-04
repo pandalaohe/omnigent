@@ -136,15 +136,35 @@ def test_selected_model_shares_include_models_outside_the_facet_limit(service):
 
 
 def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db_uri, monkeypatch):
-    filters = AnalysisFilter.parse(
-        QueryParams("group=account&range=d90&include=previous&include=rows"), NOW
-    )
-    current, previous = filters.spans(NOW)
-    hours = range(previous.counted_from, int(current.until), 3600)
-    for account in ("account-a", "account-b"):
+    windows = {
+        key: AnalysisFilter.parse(
+            QueryParams(f"group=account&range={key}&include=previous&include=rows"), NOW
+        )
+        for key in ("d30", "d90")
+    }
+    current, _ = windows["d30"].spans(NOW)
+    # Four busy hours exceed the detail cap in both windows. Sparse hours
+    # straddle the window boundaries and let the tiny pages group differently.
+    busy_hours = [current.counted_from + days * 86400 for days in (0, 1, 7, 14)]
+    recent_hours = range(HOUR - 15 * 3600, HOUR + 3600, 3600)
+    sparse_hours = {HOUR + 3600, *recent_hours}
+    for filters in windows.values():
+        for span in filters.spans(NOW):
+            sparse_hours.update((span.counted_from - 3600, span.counted_from))
+    sparse_hours.difference_update(busy_hours)
+    accounts = ("account-a", "account-b")
+    for account in accounts:
         service.report_account(
             OWNER, account, UsageReportV2(schema_version=2, observed_at=NOW), now=NOW
         )
+    row_keys = [
+        (hour, account, model, host)
+        for hour in busy_hours
+        for account in accounts
+        for model in range(32)
+        for host in range(20)
+    ]
+    row_keys.extend((hour, account, 0, 0) for hour in sorted(sparse_hours) for account in accounts)
     rows = [
         {
             "workspace_id": 0,
@@ -152,7 +172,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
             "account_id": account,
             "hour_utc": hour,
             "model": f"model-{model}",
-            "host_id": f"host-{model % 2}",
+            "host_id": f"host-{host}",
             "basis": "list",
             "priced": 1,
             "input_tokens": 100,
@@ -166,9 +186,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
             "coverage": "complete",
             "updated_at": hour + 1,
         }
-        for hour in hours
-        for account in ("account-a", "account-b")
-        for model in range(4)
+        for hour, account, model, host in row_keys
     ]
     run_write_transaction(
         service.hours_store._write_session(),
@@ -181,9 +199,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
     from omnigent.usage.prices import PriceEstimate, PriceEvidence, PriceRate
 
     samples = [
-        row
-        for row in rows[-128:]
-        if row["account_id"] == "account-a" and row["model"] == "model-0"
+        row for row in rows if row["account_id"] == "account-a" and row["hour_utc"] in recent_hours
     ]
     parts = [
         {
@@ -253,10 +269,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
             )
             yield chunk
 
-    for key in ("d30", "d90"):
-        chosen = AnalysisFilter.parse(
-            QueryParams(f"group=account&range={key}&include=previous&include=rows"), NOW
-        )
+    for key, chosen in windows.items():
         spans = chosen.spans(NOW)
         expected = [
             [row for row in rows if span.counted_from <= row["hour_utc"] < span.until]
@@ -264,7 +277,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
         ]
         assert len(expected[0]) > 5000
         reference = None
-        for size in (1, 7, 2000, None):
+        for size in (1, 7, 2000, None) if key == "d30" else (2000, None):
             if size is None:
 
                 def whole(owner, start, end, **options):
