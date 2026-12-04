@@ -13,7 +13,7 @@
 import type { Conversation } from "@/hooks/useConversations";
 import { getConversationForegroundStatus } from "@/hooks/useSessionState";
 import { RUNNER_LOG_RUNAWAY_LABEL_KEY } from "@/lib/runnerLogRunaway";
-import { isConversationMuted } from "@/lib/sessionMute";
+import { isConversationMuted, showsUnreadFor } from "@/lib/sessionMute";
 
 // Statuses that mean "the agent stopped working and is waiting on the
 // user" — the moment worth surfacing. "running" is excluded (still
@@ -126,8 +126,9 @@ export function detectNewRunnerLogRunaways(
  * flags as needing attention, including sessions that finished while this
  * window wasn't open.
  *
- * Muted sessions never count. Otherwise a session counts as unread when it is
- * NOT actively viewed (the window is
+ * Muted sessions never count, and output held for background work (see
+ * `showsUnreadFor`) counts once that work ends. Otherwise a session counts
+ * as unread when it is NOT actively viewed (the window is
  * focused AND it's the open conversation — the one suppression rule; a
  * blurred window means even the open conversation counts) AND either:
  *
@@ -158,14 +159,12 @@ export function computeUnreadBadgeIds(
     if (conversation.archived || isConversationMuted(conversation)) continue;
     if (windowFocused && conversation.id === activeId) continue;
     const awaiting = (conversation.pending_elicitations_count ?? 0) > 0;
-    if (
-      awaiting ||
-      isUnseen(
-        conversation.id,
-        conversation.updated_at,
-        getConversationForegroundStatus(conversation),
-      )
-    ) {
+    const unseen = isUnseen(
+      conversation.id,
+      conversation.updated_at,
+      getConversationForegroundStatus(conversation),
+    );
+    if (awaiting || showsUnreadFor(conversation, unseen)) {
       unread.add(conversation.id);
     }
   }

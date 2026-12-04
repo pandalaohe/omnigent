@@ -32,6 +32,7 @@ import { CONTEXT_INDICATOR_STORAGE_KEY } from "@/lib/contextIndicatorPreferences
 import { FILE_BROWSER_STORAGE_KEY, readViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { interfaceText } from "@/lib/interfaceText";
 import { OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY } from "@/lib/subagentPanelPreferences";
+import { HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY } from "@/lib/backgroundWorkNotifications";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
 import { fetchDatabricksStatus } from "@/lib/databricksIntegration";
 import { fetchGithubStatus } from "@/lib/githubIntegration";
@@ -121,6 +122,7 @@ const mocks = vi.hoisted(() => ({
   usageBoardEnabled: true,
   taskBoardEnabled: false,
   sessionCollabEnabled: false,
+  archiveFails: false,
 }));
 
 vi.mock("next-themes", () => ({
@@ -251,12 +253,14 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
     useDeleteProject: actual.useDeleteProject,
     invalidateProjectArchiveQueries: actual.invalidateProjectArchiveQueries,
     useLeaveSession: () => ({ mutate: vi.fn(), isPending: false }),
-    // Mirrors react-query's mutate: per-call `onSuccess` runs once the
-    // mutation settles, which is what drives the post-unarchive navigation.
+    // Only mutateAsync: per-call mutate callbacks never run in the app, because the
+    // unarchived row unmounts before the request settles.
     useArchiveConversation: () => ({
-      mutate: (vars: { id: string; archived: boolean }, opts?: { onSuccess?: () => void }) => {
-        mocks.archiveMutate(vars, opts);
-        opts?.onSuccess?.();
+      mutateAsync: async (vars: { id: string; archived: boolean }) => {
+        mocks.archiveMutate(vars);
+        await mocks.archiveGate;
+        if (mocks.archiveFails) throw new Error("PATCH failed");
+        return { id: vars.id, archived: vars.archived, updated_at: 1 };
       },
       isPending: false,
     }),
@@ -445,6 +449,7 @@ function renderPage(path = "/settings", navigation?: ReactNode) {
             <LocationProbe />
             {navigation}
             <AdminViewSearchProbe />
+            {extra}
           </MemoryRouter>
         </Embed>
       </TooltipProvider>
@@ -528,6 +533,7 @@ beforeEach(() => {
   mocks.agentNames = [];
   mocks.hosts = [];
   mocks.archivedFilters = undefined;
+  mocks.archiveFails = false;
   mocks.authenticatedFetch.mockReset();
   // Default: `/v1/me` reports no worktree location preference, so sections
   // that don't opt into a fixture still mount the control in its ready state.
@@ -807,6 +813,7 @@ describe("SettingsPage", () => {
   beforeEach(() => {
     localStorage.removeItem(BACKGROUND_SESSION_TITLES_STORAGE_KEY);
     localStorage.removeItem(OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY);
+    localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
   });
 
   it("groups General settings into titled outlined cards without a restating subtitle", () => {
@@ -818,6 +825,7 @@ describe("SettingsPage", () => {
     for (const testId of [
       "settings-group-composer",
       "settings-group-sessions",
+      "settings-group-notifications",
       "settings-group-terminal",
     ]) {
       const group = screen.getByTestId(testId);
@@ -1091,6 +1099,36 @@ describe("SettingsPage", () => {
     const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
     fireEvent.click(toggle);
     expect(toggle).not.toBeChecked();
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies for every finished turn by default and persists waiting for background work", () => {
+    const firstVisit = renderPage("/settings/general");
+    const toggleOf = () => screen.getByTestId("hold-notifications-for-background-work-toggle");
+    expect(screen.getByTestId("settings-group-notifications")).toContainElement(toggleOf());
+    expect(toggleOf()).toHaveAccessibleName("Wait for background work before notifying");
+    expect(screen.getByText(/Approvals and questions still notify/)).toBeInTheDocument();
+    expect(toggleOf()).not.toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBe("true");
+
+    // A later visit reads the saved choice.
+    firstVisit.unmount();
+    renderPage("/settings/general");
+    expect(toggleOf()).toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBeNull();
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+    const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
     expect(toastError).toHaveBeenCalledTimes(1);
   });
 
@@ -2940,6 +2978,7 @@ describe("SettingsPage", () => {
       "always-steer",
       "background-session-titles",
       "open-subagents-in-panel",
+      "hold-notifications-for-background-work",
     ]) {
       expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
     }
@@ -2996,11 +3035,9 @@ describe("SettingsPage", () => {
     ).toContain("Databricks status is unavailable.");
   });
 
-  it("lists archived sessions and unarchives on click", () => {
-    mocks.conversations = [
-      conv("conv_active"),
-      conv("conv_archived", { archived: true, title: "Old chat" }),
-    ];
+  it("stays on Archived when unarchiving fails", async () => {
+    mocks.archiveFails = true;
+    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
     renderPage("/settings/archived");
 
     const rows = screen.getAllByTestId("archived-row");

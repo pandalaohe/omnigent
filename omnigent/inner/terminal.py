@@ -3332,15 +3332,7 @@ class TerminalInstance:
             )
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
-        try:
-            _, stderr = await proc.communicate()
-        except BaseException:
-            if proc.returncode is None:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(TimeoutError, OSError):
-                    await asyncio.wait_for(proc.wait(), timeout=1)
-            raise
+        _, stderr = await _communicate_or_kill(proc)
         if proc.returncode != 0:
             raise _tmux_command_failed_error(cmd, proc.returncode, stderr)
 

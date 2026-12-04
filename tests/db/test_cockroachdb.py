@@ -12,6 +12,8 @@ from sqlalchemy import Engine, inspect, text
 from omnigent.db.cockroachdb import (
     _CRDB_BOOTSTRAP_MARKER_TABLE,
     _CRDB_BOOTSTRAP_MARKER_TOKEN,
+    CRDB_BASELINE_REVISION,
+    _crdb_revision_is_supported,
     _crdb_server_version,
     _prepare_crdb_schema_transaction,
 )
@@ -24,6 +26,20 @@ from omnigent.db.utils import (
     get_or_create_engine,
     is_cockroachdb,
 )
+
+
+@pytest.mark.parametrize(
+    ("branches", "supported"),
+    [
+        (("086cb9e32408", "8e1a06fad781"), True),
+        (("8a4f1e9c2b07", "8e1a06fad781"), False),
+    ],
+)
+def test_cockroachdb_requires_every_branch_above_its_baseline(
+    branches: tuple[str, ...], supported: bool
+) -> None:
+    uri = "sqlite://"
+    assert _crdb_revision_is_supported(uri, branches, _get_head_db_revision(uri)) is supported
 
 
 def _crdb_engine(db_uri: str) -> Engine:
@@ -72,6 +88,7 @@ def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:
 
 def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
     engine = _crdb_engine(db_uri)
+    version = _crdb_server_version(engine)
     head = _get_head_db_revision(db_uri)
     # The first custom join after the CRDB baseline retains both schema lineages.
     baseline = "a11c20260912"
@@ -81,9 +98,9 @@ def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
     config = _build_alembic_config(db_uri)
     try:
         with engine.connect() as connection:
-            _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+            _prepare_crdb_schema_transaction(connection, version)
             config.attributes["connection"] = connection
-            command.downgrade(config, baseline)
+            command.downgrade(config, CRDB_BASELINE_REVISION)
             connection.commit()
 
         # Upstream's lineage stays at its own head, which the current head joins.
@@ -91,6 +108,15 @@ def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
     finally:
         _initialize_or_verify_schema(engine, db_uri)
 
+    assert _get_current_db_revision(engine) == head
+
+    with engine.connect() as connection:
+        _prepare_crdb_schema_transaction(connection, version)
+        config.attributes["connection"] = connection
+        command.downgrade(config, "086cb9e32408")
+        connection.commit()
+    assert _get_current_db_revision(engine) == ("086cb9e32408", "8e1a06fad781")
+    _initialize_or_verify_schema(engine, db_uri)
     assert _get_current_db_revision(engine) == head
 
 

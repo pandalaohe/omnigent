@@ -73,6 +73,15 @@ export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   keywords: ["sessions", "sub-agents", "subagents", "workspace", "panel", "side by side"],
 });
 
+export const HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY = settingsEntry({
+  id: "hold-notifications-for-background-work",
+  section: "general",
+  label: "Wait for background work before notifying",
+  description:
+    "Don't notify about a finished turn, or mark the session unread, while its background tasks, sub-agents or MCP tasks are still running. Approvals and questions still notify.",
+  keywords: ["notifications", "unread", "badge", "background tasks", "sub-agents", "mcp", "quiet"],
+});
+
 export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
   id: "terminal-clipboard",
   section: "general",
@@ -299,6 +308,7 @@ export const GENERAL_SETTINGS = [
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
   SESSION_CHOICE_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   ADMIN_VIEW_ENTRY,

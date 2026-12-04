@@ -30,6 +30,7 @@ import contextlib
 import json
 import threading
 import time
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -62,6 +63,7 @@ from omnigent.server.user_preferences_store import ApprovalTimeout
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import create_test_agent, start_session_stream_collector
 
@@ -95,6 +97,34 @@ def _reset_approval_grants() -> None:
     approval_grants.clear()
     yield
     approval_grants.clear()
+
+
+@pytest.fixture
+async def held_repark_grace(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[asyncio.Event]:
+    """Hold deferred cleanup until the gap-verdict scenario has finished."""
+    from omnigent.server.routes._sessions import orchestration
+
+    grace_started = asyncio.Event()
+    release_grace = asyncio.Event()
+
+    async def wait_for_grace(delay: float) -> None:
+        if delay == sessions_route._HARNESS_ELICITATION_REPARK_GRACE_S:
+            grace_started.set()
+            await release_grace.wait()
+        else:
+            await asyncio.sleep(delay)
+
+    monkeypatch.setattr(
+        orchestration,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "sleep": wait_for_grace}),
+    )
+    try:
+        yield grace_started
+    finally:
+        release_grace.set()
+        for task in set(sessions_route._deferred_elicitation_clear_tasks):
+            await asyncio.wait_for(task, timeout=budget(5.0))
 
 
 async def _drain_until_elicitation(
@@ -3089,6 +3119,7 @@ async def test_permission_hook_repark_within_grace_keeps_card_pending(
 async def test_permission_hook_verdict_during_gap_honored_on_repark(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    held_repark_grace: asyncio.Event,
 ) -> None:
     """
     A web verdict that lands between a severed long-poll and its retry
@@ -3106,17 +3137,12 @@ async def test_permission_hook_verdict_during_gap_honored_on_repark(
         :param _request: Ignored FastAPI request.
         :returns: None.
         """
-        await asyncio.sleep(0.01)
+        return
 
     monkeypatch.setattr(
         sessions_route,
         "_poll_request_disconnect",
         _disconnect_immediately,
-    )
-    monkeypatch.setattr(
-        sessions_route,
-        "_HARNESS_ELICITATION_REPARK_GRACE_S",
-        0.25,
     )
     pending_elicitations.reset_for_tests()
     agent = await create_test_agent(client, "test-permission-gap-verdict")
@@ -3132,6 +3158,9 @@ async def test_permission_hook_verdict_during_gap_honored_on_repark(
     )
     assert first.status_code == 200, first.text
     assert first.content == b""
+    await asyncio.wait_for(held_repark_grace.wait(), timeout=budget(5.0))
+    assert pending_elicitations.count_for(session_id) == 1
+    assert _REATTACH_ELICITATION_ID not in sessions_route._harness_elicitation_registry
 
     # Verdict arrives while NO wait is parked (the gap).
     verdict = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept")
@@ -3151,10 +3180,6 @@ async def test_permission_hook_verdict_during_gap_honored_on_repark(
     # "allow" proves the gap verdict was honored; an empty body here
     # would mean the tombstone was dropped and the click lost.
     assert body["hookSpecificOutput"]["decision"]["behavior"] == "allow"
-    # Drain the severed poll's deferred clear so it doesn't outlive the
-    # test's event loop (it no-ops the index either way).
-    for task in set(sessions_route._deferred_elicitation_clear_tasks):
-        await asyncio.wait_for(task, timeout=5.0)
     pending_elicitations.reset_for_tests()
 
 
@@ -5789,6 +5814,7 @@ async def test_harness_hook_repark_after_disconnect_keeps_card_pending(
 async def test_codex_hook_gap_verdict_returned_on_repost(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    held_repark_grace: asyncio.Event,
 ) -> None:
     """
     A verdict landing between a severed codex poll and its retry is
@@ -5799,17 +5825,6 @@ async def test_codex_hook_gap_verdict_returned_on_repost(
     later — the click dropped, the codex sub-agent still blocked.
     """
     from omnigent.runtime import pending_elicitations
-    from omnigent.server.routes._sessions import orchestration
-
-    grace_started = asyncio.Event()
-    release_grace = asyncio.Event()
-
-    async def _wait_for_grace(delay: float) -> None:
-        if delay == sessions_route._HARNESS_ELICITATION_REPARK_GRACE_S:
-            grace_started.set()
-            await release_grace.wait()
-        else:
-            await asyncio.sleep(delay)
 
     # Fork mod (s28): deferred clear waits on ``parked.resolved_elsewhere`` via wait_for.
     real_wait_for = asyncio.wait_for
@@ -5862,7 +5877,7 @@ async def test_codex_hook_gap_verdict_returned_on_repost(
         assert first.content == b""
         event = await collector.next_event()
         assert event["type"] == "response.elicitation_request"
-        await asyncio.wait_for(grace_started.wait(), timeout=5.0)
+        await asyncio.wait_for(held_repark_grace.wait(), timeout=budget(5.0))
         assert pending_elicitations.count_for(session_id) == 1
         assert event["elicitation_id"] not in sessions_route._harness_elicitation_registry
 
@@ -5885,9 +5900,6 @@ async def test_codex_hook_gap_verdict_returned_on_repost(
         assert second.status_code == 200, second.text
         assert second.json() == {"action": "accept", "content": {"ok": "go"}, "_meta": None}
     finally:
-        release_grace.set()
-        for task in set(sessions_route._deferred_elicitation_clear_tasks):
-            await asyncio.wait_for(task, timeout=5.0)
         await collector.stop()
         pending_elicitations.reset_for_tests()
 

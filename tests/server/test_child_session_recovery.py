@@ -23,6 +23,7 @@ from omnigent.server.child_session_recovery import (
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.budgets import budget
 
 
 @pytest.mark.asyncio
@@ -1033,11 +1034,11 @@ async def test_mirror_changed_while_recovery_waits_is_not_attached(
     ) as client:
         task = asyncio.create_task(restore_active_children(parent, client, store, initializer))
         try:
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), budget(5))
             if phase == "ancestor":
                 change_mirror()
             release.set()
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, budget(5))
         finally:
             release.set()
             task.cancel()
@@ -1175,7 +1176,9 @@ async def test_store_fanout_is_bounded_without_blocking_on_hung_initializations(
     ) as client:
         task = asyncio.create_task(restore_active_children(parent, client, store, initializer))
         try:
-            await asyncio.wait_for(asyncio.gather(restored.wait(), all_requested.wait()), 5)
+            await asyncio.wait_for(
+                asyncio.gather(restored.wait(), all_requested.wait()), budget(5)
+            )
             assert requested == {row.id for row in rows}
             assert 1 < peak_reads <= RECOVERY_STORE_CONCURRENCY
             assert not task.done(), "hung initialization must not occupy a store slot"

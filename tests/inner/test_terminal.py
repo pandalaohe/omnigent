@@ -1334,6 +1334,53 @@ async def test_tmux_reaps_client_when_communication_stops(
     assert client.returncode == -9
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_tmux", "_tmux_output"])
+async def test_cancelled_tmux_command_reaps_its_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """Cancelling terminal I/O must not leave a blocked tmux client behind."""
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+    )
+    spawned: asyncio.Future[asyncio.subprocess.Process] = (
+        asyncio.get_running_loop().create_future()
+    )
+    create_subprocess = asyncio.create_subprocess_exec
+
+    async def spawn(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
+        process = await create_subprocess(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+        )
+        spawned.set_result(process)
+        return process
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(create_subprocess_exec=spawn, subprocess=asyncio.subprocess),
+    )
+    task = asyncio.create_task(getattr(instance, method)("wait-for", "blocked"))
+    process = await asyncio.wait_for(asyncio.shield(spawned), timeout=5)
+    try:
+        assert process.returncode is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert process.returncode is not None
+    finally:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
 @pytest.mark.parametrize(
     "error_number",
     [errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOMEM, errno.EMFILE, errno.ENFILE],

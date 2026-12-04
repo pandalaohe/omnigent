@@ -155,6 +155,7 @@ import {
   ADMIN_VIEW_ENTRY,
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
@@ -442,6 +443,10 @@ import {
   readOpenSubagentsInPanel,
   writeOpenSubagentsInPanel,
 } from "@/lib/subagentPanelPreferences";
+import {
+  useHoldNotificationsForBackgroundWork,
+  writeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
 import {
   useProjectKanbanBoardPreference,
   writeProjectKanbanBoard,
@@ -2605,6 +2610,33 @@ function OpenSubagentsInPanelControl() {
   );
 }
 
+function HoldNotificationsForBackgroundWorkControl() {
+  const enabled = useHoldNotificationsForBackgroundWork();
+
+  const toggle = useCallback((next: boolean) => {
+    if (!writeHoldNotificationsForBackgroundWork(next)) {
+      toast.error("Couldn't save this setting. Check that your browser allows site storage.");
+    }
+  }, []);
+
+  return (
+    <SettingsItem
+      entry={HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY)}
+        checked={enabled}
+        onCheckedChange={toggle}
+        data-testid="hold-notifications-for-background-work-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.hold_notifications_for_background_work"
+      />
+    </SettingsItem>
+  );
+}
+
 function TerminalClipboardControl() {
   const canRemember = canRememberTerminalClipboardPreference();
   const [preference, setPreference] = useState<TerminalClipboardPreference>(
@@ -2845,6 +2877,12 @@ function GeneralSection() {
               <ContextUsageSettings />
             </div>
           </ExpandableSettings>
+        </SettingsGroup>
+        <SettingsGroup title="Notifications" testId="settings-group-notifications">
+          <HoldNotificationsForBackgroundWorkControl />
+        </SettingsGroup>
+        <SettingsGroup title="Terminal" testId="settings-group-terminal">
+          <TerminalClipboardControl />
         </SettingsGroup>
         {/* The Usage board module's whole settings surface, present only where
             the deployment allows the module. Its user switch lives inside, so

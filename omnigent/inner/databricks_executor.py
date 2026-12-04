@@ -34,6 +34,7 @@ import httpx
 
 from omnigent.models import model_catalog
 from omnigent.startup_protocol import ContextEvidenceV2, unknown_context_evidence_v2
+from omnigent.util.threaded_auth import ThreadedAuth
 
 if TYPE_CHECKING:
     import configparser
@@ -588,7 +589,7 @@ class _UnknownConfigFile(enum.Enum):
 _ConfigFileVersion: TypeAlias = tuple[int, int, int, int] | _UnknownConfigFile | None
 
 
-class _DatabricksBearerAuth(httpx.Auth):
+class _DatabricksBearerAuth(ThreadedAuth):
     """httpx Auth that calls ``Config.authenticate()`` on every HTTP request.
 
     Unlike the snapshot approach (read a token once, set ``api_key``),

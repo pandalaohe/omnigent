@@ -178,6 +178,7 @@ import {
 } from "@/hooks/useTerminals";
 import { useWorkspaceResources } from "./useWorkspaceResources";
 import { relativizeToWorkspace } from "@/hooks/useWorkspaceChangedFiles";
+import { isShareableWorkspacePath } from "./fileCommands/model";
 import { useUiOpenFile } from "@/hooks/useUiOpenFile";
 import { citedFilePosition } from "./filePositionState";
 import { fileLinkOpenOptions, useArrivedFileLink } from "./arrivedFileLink";
@@ -3827,12 +3828,7 @@ function AppShellImpl() {
   const workspaceRoot = environmentQuery.data?.root ?? null;
   const workspaceHome = environmentQuery.data?.home ?? null;
   const relativeFilePath = relativizeToWorkspace(selectedFilePath, workspaceRoot);
-  const shareableFilePath =
-    relativeFilePath &&
-    !/^(?:[/\\~]|[a-z]:)/i.test(relativeFilePath) &&
-    !relativeFilePath.split(/[/\\]/).includes("..")
-      ? relativeFilePath
-      : null;
+  const shareableFilePath = isShareableWorkspacePath(relativeFilePath) ? relativeFilePath : null;
   const shareFile = useMemo(
     () =>
       canShare && shareableFilePath
@@ -4642,6 +4638,9 @@ function AppShellImpl() {
                         // Until the session's labels load, its agent's own terminal can pass for a shell.
                         terminalKeys={
                           activeConv != null || activeSession != null ? openTerminals : null
+                        }
+                        appPaneAgentKey={
+                          terminalFirst && agentTerminal ? terminalTabKey(agentTerminal) : null
                         }
                         autoFocusTerminalKey={
                           autoFocusTerminalRef.current?.conversationId === conversationId
