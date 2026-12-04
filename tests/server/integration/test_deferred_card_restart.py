@@ -834,11 +834,13 @@ async def test_answer_order_precedes_ancestor_cleanup(
     to_thread = asyncio.to_thread
     callback = hooks_routes._detached_card_callback
 
+    from omnigent.server import child_approvals as approvals
+
     async def _gate_cleanup(write: Any, *args: Any, **kwargs: Any) -> Any:
         if (
             write is orchestration._publish_elicitation_resolved_to_ancestors
             and args[2] == old_id
-            and asyncio.current_task() in orchestration._detached_elicitation_tasks
+            and asyncio.current_task() in approvals._mirror_tasks
         ):
             old_blocked.set()
             await release_old.wait()

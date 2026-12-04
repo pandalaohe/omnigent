@@ -2718,12 +2718,12 @@ async def prepare_offer(
 async def publish_request(
     session_id: str, event: dict[str, Any], store: ConversationStore
 ) -> None:
-    """Stamp, hide and arm deadline under lock, then mirror and persist outside it."""
+    """Stamp, hide and arm deadline under lock, persist outside it, and schedule mirror."""
     elicitation_id = event["elicitation_id"]
     async with card_lock(session_id, elicitation_id):
         await publish_request_locked(session_id, event, store)
     await persist_changed_triage_unlocked(store, session_id, event)
-    await _mirror_to_ancestors(store, session_id, event)
+    _schedule_mirror_to_ancestors(store, session_id, event)
 
 
 async def persist_changed_triage_unlocked(
