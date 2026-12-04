@@ -358,11 +358,12 @@ export interface Conversation {
    * into this parent's badge because children have no sidebar row.
    */
   child_pending_elicitations_count?: number;
+  /** Indexed prompts the user can open from this row, including actionable child cards. */
+  pending_approval_ids?: string[];
   /**
-   * Opaque key of the prompts counted in this row's Needs response state
-   * (own and live direct children). Changes when a new prompt appears and
-   * is stable otherwise, so the sound-alert id de-dupes per prompt rather
-   * than per row update. `null`/absent when none are indexed.
+   * Opaque key for the set of actionable prompts on this row. An approval
+   * can be replaced at the same count, so use this key to notice a change
+   * while the session timestamp stays the same. Null or absent when empty.
    */
   pending_elicitation_key?: string | null;
   /**

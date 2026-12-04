@@ -16685,6 +16685,21 @@
             ],
             "title": "Parent Session Id"
           },
+          "pending_approval_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unique ids of indexed prompts the user can open from this row, including actionable child cards.",
+            "title": "Pending Approval Ids"
+          },
           "pending_elicitation_key": {
             "anyOf": [
               {
@@ -16694,7 +16709,7 @@
                 "type": "null"
               }
             ],
-            "description": "Opaque key of the outstanding prompts counted in this row's Needs response state (own and live direct children); changes when a new prompt appears, stable otherwise. `None` when the in-memory index holds none.",
+            "description": "Opaque key of those actionable prompts. `None` when the in-memory index holds none.",
             "title": "Pending Elicitation Key"
           },
           "pending_elicitations_count": {

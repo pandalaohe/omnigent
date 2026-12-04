@@ -4540,9 +4540,9 @@ class SessionListItem(BaseModel):
         prompts on live direct child sessions. Lets the sidebar light a
         parent row's "needs attention" badge when only a sub-agent is
         blocked on the user.
-    :param pending_elicitation_key: Opaque key of the outstanding prompts
-        counted in this row's Needs response state (own and live direct
-        children); changes when a new prompt appears, stable otherwise.
+    :param pending_approval_ids: Unique ids of indexed prompts the user can
+        open from this row, including actionable child cards.
+    :param pending_elicitation_key: Opaque key of those actionable prompts.
         ``None`` when the in-memory index holds none.
     :param background_work_running: ``True`` while work outlives the
         session's ended turn, such as a background shell or a Codex goal that
@@ -4648,6 +4648,7 @@ class SessionListItem(BaseModel):
     shared_with_others: bool | None = None
     pending_elicitations_count: int = 0
     child_pending_elicitations_count: int = 0
+    pending_approval_ids: list[str] | None = None
     pending_elicitation_key: str | None = None
     background_work_running: bool = False
     blocked_on: str | None = None

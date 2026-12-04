@@ -616,7 +616,7 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
         ``"9f86d081..."``.
     """
     canonical = json.dumps(
-        params.model_dump(mode="json", exclude={"triage"}),
+        params.model_dump(mode="json", exclude={"triage", "approval_owner_reason"}),
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -2935,7 +2935,6 @@ def _build_session_list_item(
     permissions_enabled: bool,
     pending_count: int,
     child_pending_count: int = 0,
-    pending_key: str | None = None,
     child_session_ids: list[str],
     comments_fingerprint: CommentsFingerprint | None,
     activity_unverified_child_ids: set[str] | None = None,
@@ -2982,10 +2981,6 @@ def _build_session_list_item(
         this conversation's live direct children, summed per child with
         the same persisted-row fallback as ``pending_count`` and
         filtered to live child runners by the caller.
-    :param pending_key: Opaque key identifying this row's outstanding
-        prompts (own plus counted live children), from
-        :func:`_pending_elicitation_key`. ``None`` when none are
-        indexed.
     :param child_session_ids: Direct sub-agent children for this
         conversation, as returned by
         ``conversation_store.list_child_conversation_ids_by_parent()``.
@@ -3111,7 +3106,6 @@ def _build_session_list_item(
             ),
         ),
         child_pending_elicitations_count=child_pending_count,
-        pending_elicitation_key=pending_key,
         background_work_running=conv.background_work_running is True,
         blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
         workspace=conv.workspace,

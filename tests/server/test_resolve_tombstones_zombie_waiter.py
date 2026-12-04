@@ -248,3 +248,11 @@ async def test_resolve_with_invalid_payload_tombstones_nothing():
         S._harness_elicitation_registry.pop(eid, None)
         S._harness_elicitation_owners.pop(eid, None)
         S._harness_pre_resolved_elicitations.pop(eid, None)
+
+
+def test_approval_display_owner_does_not_change_request_fingerprint():
+    request = _params("Which check should run?")
+    displayed = request.model_copy(update={"approval_owner_reason": "user_only"})
+    assert S._harness_elicitation_request_fingerprint(displayed) == (
+        S._harness_elicitation_request_fingerprint(request)
+    )

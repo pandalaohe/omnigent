@@ -98,6 +98,7 @@ import {
   collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
+  pendingApprovalCount,
   type CommentInboxItem,
   type InboxItem,
   type InboxSource,
@@ -318,22 +319,37 @@ export function InboxPage() {
   const preventsKeyboardSubmit = isMobileViewport;
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
-  const rows = allRows.filter((c) => (c.pending_elicitations_count ?? 0) > 0);
+  const rows = allRows.filter((row) => pendingApprovalCount(row) > 0);
 
   // One snapshot fetch per session that reports pending prompts. The
-  // count rides in the query key, so the WS count patch (new prompt,
-  // resolved-elsewhere prompt) naturally triggers a refetch; a row
+  // count and prompt key ride in the query key, so replacing a prompt
+  // triggers a refetch even if the count stays the same. A row
   // dropping to zero falls out of `rows` and its query is dropped.
   // `retry: 1` absorbs a transient blip without hammering a down
   // server; persistent failures surface in the error banner below.
   const snapshotQueries = useQueries({
     queries: rows.map((row) => ({
-      queryKey: ["inbox-elicitations", row.id, row.pending_elicitations_count, row.updated_at],
+      queryKey: [
+        "inbox-elicitations",
+        row.id,
+        pendingApprovalCount(row),
+        row.updated_at,
+        ...(row.pending_elicitation_key ? [row.pending_elicitation_key] : []),
+      ],
       queryFn: () => getSession(row.id),
       retry: 1,
       // The count and snapshot can disagree briefly while a native request re-parks.
       refetchInterval: (query: Query<Session>) =>
         query.state.data?.pendingElicitations?.length === 0 ||
+        (query.state.data &&
+          row.pending_approval_ids?.some(
+            (id) =>
+              !query.state.data?.pendingElicitations?.some((event) => {
+                const params = event.params as Record<string, unknown> | undefined;
+                const triage = params?.triage as { state?: unknown } | undefined;
+                return event.elicitation_id === id && triage?.state !== "offered";
+              }),
+          )) ||
         query.state.data?.pendingElicitations?.some((event) => {
           const params = event.params as Record<string, unknown> | undefined;
           return params?.native_delivery !== undefined;
