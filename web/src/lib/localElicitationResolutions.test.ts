@@ -62,6 +62,30 @@ describe("local elicitation resolutions", () => {
     expect(currentResolutions().answeredElicitationIds.has("elicit_a")).toBe(true);
   });
 
+  it("subtracts a held child answer from the parent's actionable rollup", () => {
+    const parent = { ...row("parent", 0), pending_approval_ids: ["child-approval"] };
+    observeSessionPendingCounts([parent]);
+    beginLocalElicitationResolution("child-approval", ["parent"], { nativeDelivery: false });
+    expect(applyLocalElicitationResolutions([parent], currentResolutions())[0]).toMatchObject({
+      pending_elicitations_count: 0,
+      pending_approval_ids: [],
+    });
+    observeSessionPendingCounts([{ ...parent, pending_approval_ids: [] }]);
+    expect(currentResolutions().answeredElicitationIds.has("child-approval")).toBe(false);
+  });
+
+  it("keeps the hold for A when a different client settles B", () => {
+    const rowBefore = { ...row("parent", 2), pending_approval_ids: ["a", "b"] };
+    observeSessionPendingCounts([rowBefore]);
+    beginLocalElicitationResolution("a", ["parent"], { nativeDelivery: false });
+    const remaining = { ...rowBefore, pending_approval_ids: ["a"], pending_elicitations_count: 1 };
+    observeSessionPendingCounts([remaining]);
+    expect(currentResolutions().answeredElicitationIds.has("a")).toBe(true);
+    expect(applyLocalElicitationResolutions([remaining], currentResolutions())[0]).toMatchObject({
+      pending_approval_ids: [],
+    });
+  });
+
   it("does not subtract an answer the server already counted out before the drop is observed", () => {
     observeSessionPendingCounts([row("sess_1", 2)]);
     beginLocalElicitationResolution("elicit_a", ["sess_1"], { nativeDelivery: false });

@@ -40,6 +40,8 @@ Limitations:
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import threading
 from collections.abc import Callable
 from typing import Any, Literal
@@ -270,15 +272,19 @@ def count_for(conversation_id: str) -> int:
         return len(ids) if ids is not None else 0
 
 
+def _is_parent_owned(event: dict[str, Any]) -> bool:
+    return (
+        isinstance(params := event.get("params"), dict)
+        and isinstance(triage := params.get("triage"), dict)
+        and triage.get("state") == "offered"
+    )
+
+
 def quiet_count_for(conversation_id: str) -> int:
     """Count indexed cards awaiting their parent's answer, including ancestor mirrors."""
     with _lock:
         return sum(
-            1
-            for event in _pending.get(conversation_id, {}).values()
-            if isinstance(params := event.get("params"), dict)
-            and isinstance(triage := params.get("triage"), dict)
-            and triage.get("state") == "offered"
+            1 for event in _pending.get(conversation_id, {}).values() if _is_parent_owned(event)
         )
 
 
@@ -306,6 +312,58 @@ def counts_for(conversation_ids: list[str]) -> dict[str, int]:
             conv_id: len(_pending[conv_id]) if conv_id in _pending else 0
             for conv_id in conversation_ids
         }
+
+
+def actionable_prompts_for(
+    conversation_ids: list[str],
+    *,
+    is_private: Callable[[dict[str, Any]], bool] | None = None,
+) -> dict[str, dict[str, tuple[str, str]]]:
+    """Map actionable ids to (origin session, request revision) for each row."""
+    with _lock:
+        entries = {
+            conversation_id: {
+                elicitation_id: event.get("params")
+                for elicitation_id, event in _pending.get(conversation_id, {}).items()
+                if not _is_parent_owned(event)
+                and (
+                    is_private is None
+                    or not isinstance(params := event.get("params"), dict)
+                    or not is_private(params)
+                )
+            }
+            for conversation_id in conversation_ids
+        }
+    prompts: dict[str, dict[str, tuple[str, str]]] = {}
+    for conversation_id, events in entries.items():
+        row = prompts[conversation_id] = {}
+        for elicitation_id, raw_params in events.items():
+            params = raw_params if isinstance(raw_params, dict) else {}
+            target = params.get("target_session_id")
+            request = {
+                key: value
+                for key, value in params.items()
+                if key
+                not in {
+                    "target_session_id",
+                    "source",
+                    "triage",
+                    "approval_owner_reason",
+                    "native_delivery",
+                }
+            }
+            revision = (
+                hashlib.sha256(
+                    json.dumps(request, sort_keys=True, default=str).encode()
+                ).hexdigest()
+                if request
+                else ""
+            )
+            row[elicitation_id] = (
+                target if isinstance(target, str) else conversation_id,
+                revision,
+            )
+    return prompts
 
 
 def latest_ids_for(conversation_ids: list[str]) -> dict[str, str]:

@@ -45,6 +45,14 @@ function makeRawElicitation(
 }
 
 describe("collectInboxItems", () => {
+  it("keeps only IDs the row still reports as actionable", () => {
+    const row = makeRow({ id: "parent", pending_approval_ids: ["current"] });
+    const items = collectInboxItems([
+      { row, pendingElicitations: [makeRawElicitation("stale"), makeRawElicitation("current")] },
+    ]);
+    expect(items.map((item) => item.elicitation.elicitationId)).toEqual(["current"]);
+  });
+
   it("omits an offered card and includes the same card after handoff or deadline", () => {
     const row = makeRow({ id: "child" });
     for (const state of ["offered", "passed", "unanswered"]) {
@@ -286,6 +294,25 @@ describe("collectCommentInboxItems", () => {
 });
 
 describe("sumPendingApprovals", () => {
+  it("includes child-only prompts without counting a mirrored prompt twice", () => {
+    expect(
+      sumPendingApprovals([
+        makeRow({
+          id: "child-only",
+          child_pending_elicitations_count: 1,
+          pending_approval_ids: ["one"],
+        }),
+        makeRow({
+          id: "mirrored",
+          pending_elicitations_count: 1,
+          child_pending_elicitations_count: 1,
+          pending_approval_ids: ["two"],
+        }),
+        makeRow({ id: "child", pending_approval_ids: ["two"] }),
+      ]),
+    ).toBe(2);
+  });
+
   it("sums counts across rows, skipping archived rows and absent counts", () => {
     const rows = [
       makeRow({ id: "a", pending_elicitations_count: 2 }),

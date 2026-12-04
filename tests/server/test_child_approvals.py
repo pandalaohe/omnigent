@@ -3461,9 +3461,27 @@ async def test_user_only_cards_remain_immediately_shown_without_deadline(tree):
     ask_params = pending_elicitations.lookup("elicit_ask_user", conversation_id=tree.child_id)[1][
         "params"
     ]
+    assert ask_params["approval_owner_reason"] == "user_only"
     assert "triage" not in ask_params
+    assert await _answer(tree, elicitation_id="elicit_ask_user") == {
+        "status": "refused",
+        "code": "not_offered",
+    }
     assert (tree.child_id, "elicit_ask_user") not in approvals._deadlines
     tree.offer.assert_not_awaited()
+
+
+@pytest.mark.parametrize("blocking", [False, True])
+async def test_codex_user_input_keeps_private_question_scope(tree, blocking):
+    params = {
+        "codex_method": "item/tool/requestUserInput",
+        "ask_user_question": {"questions": [{"question": "Which check?"}]},
+        "is_blocking": blocking,
+    }
+    ticket = await approvals.prepare_offer(tree.child_id, "elicit_codex_input", params, tree.store)
+    assert ticket is None
+    assert "triage" not in params
+    assert params.get("approval_owner_reason") == ("user_only" if blocking else None)
 
 
 async def test_offer_falls_back_when_parent_is_succeeded(tree, monkeypatch):

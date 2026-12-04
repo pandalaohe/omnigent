@@ -244,6 +244,7 @@ from omnigent.server.routes._sessions.helpers import (
     _agent_forks_opencode_native_session,
     _announce_session_added,
     _apply_liveness_to_items,
+    _apply_pending_approval_attention,
     _authorize_bundled_parent_and_inherit_runner,
     _child_pending_elicitations_by_parent,
     _codex_plan_mode_enabled,
@@ -270,7 +271,6 @@ from omnigent.server.routes._sessions.helpers import (
     _notify_runner_of_bundled_child,
     _owns_host_runner,
     _parse_session_create_metadata,
-    _pending_elicitation_key,
     _permission_level_from_grants,
     _persist_web_codex_permission_observation,
     _pin_claude_permission_launch_args,
@@ -6084,7 +6084,7 @@ def register_core_routes(
                 _session_agent_metadata, list_batch, batch.agents_by_id
             )
             pending_counts = pending_elicitations.counts_for(conv_ids)
-            own_pending_ids = pending_elicitations.latest_ids_for(conv_ids)
+            own_pending_ids = pending_elicitations.actionable_prompts_for(conv_ids)
             pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
             # Preview excerpts ride one batched message read capped by the page
             # size; per-row ``list_items`` would be N+1 traffic. The child rail
@@ -6145,10 +6145,6 @@ def register_core_routes(
                     permissions_enabled=permission_store is not None,
                     pending_count=pending_counts.get(conv.id, 0),
                     child_pending_count=child_pending.counts.get(conv.id, 0),
-                    pending_key=_pending_elicitation_key(
-                        own_pending_ids.get(conv.id),
-                        child_pending.latest_ids_by_parent.get(conv.id, []),
-                    ),
                     child_session_ids=child_ids_by_parent[conv.id],
                     comments_fingerprint=comments_fingerprints.get(conv.id),
                     pull_request=pull_requests.get(conv.id, (None, None))[0],
@@ -6163,6 +6159,12 @@ def register_core_routes(
                 for conv in list_batch
                 if conv.agent_id is not None
             ]
+            await _apply_pending_approval_attention(
+                batch_items,
+                own_pending_ids,
+                child_pending.actionable_ids_by_parent,
+                liveness_lookup,
+            )
             items.extend(batch_items)
         for item in items:
             item.family = family_info.get(item.id)
@@ -6822,7 +6824,7 @@ def register_core_routes(
         )
         agent_names_by_id, harnesses_by_id = agent_metadata
         pending_counts = pending_elicitations.counts_for(conv_ids)
-        own_pending_ids = pending_elicitations.latest_ids_for(conv_ids)
+        own_pending_ids = pending_elicitations.actionable_prompts_for(conv_ids)
         all_child_ids = {child_id for ids in child_ids_by_parent.values() for child_id in ids}
         child_rows = (
             await asyncio.to_thread(
@@ -6857,10 +6859,6 @@ def register_core_routes(
                 permissions_enabled=permission_store is not None,
                 pending_count=pending_counts.get(conv.id, 0),
                 child_pending_count=child_pending.counts.get(conv.id, 0),
-                pending_key=_pending_elicitation_key(
-                    own_pending_ids.get(conv.id),
-                    child_pending.latest_ids_by_parent.get(conv.id, []),
-                ),
                 child_session_ids=child_ids_by_parent[conv.id],
                 comments_fingerprint=comments_fingerprints.get(conv.id),
                 activity_unverified_child_ids=activity_unverified_child_ids,
@@ -6876,6 +6874,9 @@ def register_core_routes(
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
         await _apply_liveness_to_items(items, liveness_lookup)
+        await _apply_pending_approval_attention(
+            items, own_pending_ids, child_pending.actionable_ids_by_parent, liveness_lookup
+        )
         # Full-row dumps (every field, nulls included) — NOT exclude_none. The
         # stream is a diff source: the client overlays these onto its cached
         # rows, so a field that cleared to null must arrive as an explicit null

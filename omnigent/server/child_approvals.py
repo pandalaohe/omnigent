@@ -2649,6 +2649,14 @@ async def prepare_offer(
     session_id: str, elicitation_id: str, params: dict[str, Any], store: ConversationStore
 ) -> OfferTicket | None:
     """Caller holds card_lock until the stamped event's first publish and mirrors."""
+    from omnigent.server.routes._codex_elicitation import is_session_private_question
+
+    params.pop("approval_owner_reason", None)
+    if floor(params) == "user_only" or (
+        params.get("ask_user_question") and not is_session_private_question(params)
+    ):
+        # Ownership copy stays independent of the parent-offer protocol.
+        params["approval_owner_reason"] = "user_only"
     if params.get("target_session_id") not in (None, session_id):
         return None
     entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)

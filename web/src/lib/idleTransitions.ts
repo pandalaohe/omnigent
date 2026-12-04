@@ -12,6 +12,7 @@
 
 import type { Conversation } from "@/hooks/useConversations";
 import { getConversationForegroundStatus } from "@/hooks/useSessionState";
+import { pendingApprovalCount } from "@/lib/inbox";
 import { RUNNER_LOG_RUNAWAY_LABEL_KEY } from "@/lib/runnerLogRunaway";
 import { isConversationMuted } from "@/lib/sessionMute";
 
@@ -21,6 +22,29 @@ import { isConversationMuted } from "@/lib/sessionMute";
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["idle", "failed"]);
 
 export type ConversationStatus = NonNullable<Conversation["status"]>;
+
+export interface ElicitationAttention {
+  count: number;
+  ids?: readonly string[];
+  key?: string | null;
+}
+
+export function hasNewActionableApproval(
+  previous: ElicitationAttention,
+  next: ElicitationAttention,
+  seen = new Set(previous.ids),
+): boolean {
+  if (!previous.ids || !next.ids) return next.count > previous.count;
+  return (
+    next.ids.some((id) => !seen.has(id)) ||
+    (next.ids.length > 0 &&
+      next.ids.length === previous.ids.length &&
+      next.ids.every((id) => previous.ids?.includes(id)) &&
+      !!previous.key &&
+      !!next.key &&
+      next.key !== previous.key)
+  );
+}
 
 /** Snapshot of each conversation's last-known status, keyed by id. */
 export function buildStatusMap(conversations: Conversation[]): Map<string, ConversationStatus> {
@@ -53,18 +77,23 @@ export function detectIdleTransitions(
 }
 
 /** Snapshot of each conversation's pending-elicitation count, keyed by id. */
-export function buildElicitationMap(conversations: Conversation[]): Map<string, number> {
-  const map = new Map<string, number>();
+export function buildElicitationMap(
+  conversations: Conversation[],
+): Map<string, ElicitationAttention> {
+  const map = new Map<string, ElicitationAttention>();
   for (const conversation of conversations) {
-    map.set(conversation.id, conversation.pending_elicitations_count ?? 0);
+    map.set(conversation.id, {
+      count: pendingApprovalCount(conversation),
+      ids: conversation.pending_approval_ids,
+      key: conversation.pending_elicitation_key,
+    });
   }
   return map;
 }
 
 /**
- * Conversations whose pending-elicitation count *increased* between the
- * previous snapshot and the current list — i.e. the agent just raised a
- * new prompt asking the user for input.
+ * Conversations with newly actionable prompt ids. Older servers provide
+ * only counts, so count increases remain the fallback for those rows.
  *
  * Requiring a previous entry (\`previous.has(id)\`) means a fresh page load
  * with already-pending elicitations fires nothing; only a genuine increase
@@ -72,14 +101,26 @@ export function buildElicitationMap(conversations: Conversation[]): Map<string, 
  * a steady count or a decrease (the user answered) does not.
  */
 export function detectNewElicitations(
-  previous: Map<string, number>,
+  previous: Map<string, ElicitationAttention>,
   conversations: Conversation[],
 ): Conversation[] {
+  const seen = new Set([...previous.values()].flatMap((attention) => attention.ids ?? []));
+  const emittedKeys = new Set<string>();
   return conversations.filter((conversation) => {
     if (conversation.archived || isConversationMuted(conversation)) return false;
-    const current = conversation.pending_elicitations_count ?? 0;
     const prior = previous.get(conversation.id);
-    return prior !== undefined && current > prior;
+    if (prior === undefined) return false;
+    const ids = conversation.pending_approval_ids;
+    const key = conversation.pending_elicitation_key;
+    if (key && emittedKeys.has(key)) return false;
+    const hasNew = hasNewActionableApproval(
+      prior,
+      { ids, key, count: pendingApprovalCount(conversation) },
+      seen,
+    );
+    for (const id of ids ?? []) seen.add(id);
+    if (hasNew && key) emittedKeys.add(key);
+    return hasNew;
   });
 }
 
@@ -157,7 +198,7 @@ export function computeUnreadBadgeIds(
   for (const conversation of conversations) {
     if (conversation.archived || isConversationMuted(conversation)) continue;
     if (windowFocused && conversation.id === activeId) continue;
-    const awaiting = (conversation.pending_elicitations_count ?? 0) > 0;
+    const awaiting = pendingApprovalCount(conversation) > 0;
     if (
       awaiting ||
       isUnseen(
