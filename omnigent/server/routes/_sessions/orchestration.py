@@ -839,25 +839,17 @@ def _delivery_reference(text: str) -> str | None:
     return f"#{match.group(1)}" if match is not None else None
 
 
-async def _persist_answer_delivery_notice(
-    session_id: str,
-    text: str,
-    conversation_store: ConversationStore,
-    *,
-    status: Literal["waiting", "delivered", "expired", "undelivered", "delivery_uncertain"],
-) -> None:
-    """
-    Persist + publish one deduplicated delivery status for a card answer.
+_AnswerDeliveryStatus = Literal[
+    "waiting",
+    "delivered",
+    "expired",
+    "undelivered",
+    "delivery_uncertain",
+    "attachment_unavailable",
+]
 
-    Uses the same stable-id dedupe as
-    :func:`_persist_approval_timeout_notice` so repeated retry windows
-    cannot append the same status twice.
 
-    :param session_id: Session/conversation identifier.
-    :param text: The ``[System: …]`` message, used for correlation.
-    :param conversation_store: Store for the durable append.
-    :param status: Delivery progress or the final outcome.
-    """
+def _answer_delivery_notice_item(text: str, status: _AnswerDeliveryStatus) -> NewConversationItem:
     reference = _delivery_reference(text)
     subject = f"Answer to {reference}" if reference is not None else "An answer"
     code = f"answer_{status}"
@@ -869,25 +861,46 @@ async def _persist_answer_delivery_notice(
         ),
         "undelivered": f"{subject} could not be delivered; re-ask.",
         "delivery_uncertain": f"{subject} may have arrived. Check the terminal before resending.",
+        "attachment_unavailable": (
+            f"{subject} has attachments that could not be loaded. Send them again in chat."
+        ),
     }[status]
-    item = NewConversationItem(
+    return NewConversationItem(
         type="error",
         response_id=generate_task_id(),
         data=ErrorData(
             source="harness",
             code=code,
             message=message,
-            level="info",
+            level="warning" if status == "attachment_unavailable" else "info",
+            title="Question attachment could not be loaded"
+            if status == "attachment_unavailable"
+            else None,
         ),
         stable_id=_answer_delivery_notice_id(text, status),
     )
+
+
+async def _persist_answer_delivery_notice(
+    session_id: str,
+    text: str,
+    conversation_store: ConversationStore,
+    *,
+    status: _AnswerDeliveryStatus,
+) -> None:
+    """Persist and publish a deduplicated card-answer delivery status."""
+    item = _answer_delivery_notice_item(text, status)
     try:
         persisted = await asyncio.to_thread(
             conversation_store.append,
             session_id,
             [item],
         )
-    except Exception:  # noqa: BLE001
+    except Exception:
+        if status == "attachment_unavailable":
+            # Keep the answer owed until the warning is durable. The caller
+            # retries before sending any input to the runner.
+            raise
         _logger.warning(
             "Failed to persist answer-delivery notice for session %s",
             session_id,
@@ -4966,21 +4979,76 @@ def _question_card_attachment_blocks(
     session_id: str,
     file_store: FileStore | None,
 ) -> list[dict[str, Any]]:
-    """Build ``input_image`` / ``input_file`` blocks for validated question attachments."""
-    get_file = getattr(file_store, "get", None)
+    """Build typed references for validated question attachments."""
     blocks: list[dict[str, Any]] = []
     for file_id in file_ids:
-        stored = get_file(file_id, session_id=session_id) if callable(get_file) else None
-        content_type = getattr(stored, "content_type", None) if stored is not None else None
-        if stored is None or (isinstance(content_type, str) and content_type.startswith("image/")):
+        stored = file_store.get(file_id, session_id=session_id) if file_store is not None else None
+        if stored is None or (stored.content_type or "").startswith("image/"):
             blocks.append({"type": "input_image", "file_id": file_id})
             continue
         block: dict[str, Any] = {"type": "input_file", "file_id": file_id}
-        filename = getattr(stored, "filename", None)
-        if isinstance(filename, str) and filename:
-            block["filename"] = filename
+        if stored.filename:
+            block["filename"] = stored.filename
         blocks.append(block)
     return blocks
+
+
+def _prepare_question_answer_content(
+    content: list[dict[str, Any]],
+    file_store: FileStore,
+    artifact_store: ArtifactStore,
+    session_id: str,
+    *,
+    text_only: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Keep file IDs in history, but read each attachment once for the forwarded answer."""
+    from omnigent.inner.native_attachments import (
+        is_by_path,
+        is_purged,
+        unresolved_attachment_marker,
+    )
+    from omnigent.runtime.content_resolver import _resolve_message_content
+
+    history: list[dict[str, Any]] = []
+    forwarded: list[dict[str, Any]] = []
+    failed = False
+    for block in content:
+        file_id = block.get("file_id")
+        if block.get("type") not in ("input_image", "input_file") or not isinstance(file_id, str):
+            history.append(block)
+            forwarded.append(block)
+            continue
+        stored = file_store.get(file_id, session_id=session_id)
+        try:
+            if stored is None or is_purged(stored.source_metadata) or text_only:
+                raise KeyError(file_id)
+            if is_by_path(stored.filename, stored.source_metadata) and not artifact_store.exists(
+                stored.blob_key or file_id
+            ):
+                raise KeyError(file_id)
+            forwarded.extend(
+                _resolve_message_content(
+                    [block],
+                    file_store,
+                    artifact_store,
+                    session_id=session_id,
+                    defer_filesystem_files=True,
+                )
+            )
+        except (FileNotFoundError, KeyError, ValueError):
+            block = {
+                "type": "input_text",
+                "text": unresolved_attachment_marker(
+                    {
+                        "filename": stored.filename if stored is not None else None,
+                        "file_id": file_id,
+                    }
+                ),
+            }
+            forwarded.append(block)
+            failed = True
+        history.append(block)
+    return history, forwarded, failed
 
 
 def _validate_question_card_attachments(
@@ -6309,6 +6377,7 @@ async def _persist_external_conversation_item_unlocked(
     drained: pending_inputs.DrainedInput | None = None
     match_method: str | None = None
     delivery_confirmed = False
+    failed_card_attachment_answer: str | None = None
     source_less_successors: frozenset[str] = frozenset()
     # Every drain below holds its entries in place (``hold=True``): they keep
     # their slot until the append settles, so a failed append restores the
@@ -6458,6 +6527,23 @@ async def _persist_external_conversation_item_unlocked(
                 item = item.model_copy(
                     update={"data": item.data.model_copy(update={"runtime_notice": True})}
                 )
+            if (
+                delivery_confirmed
+                and drained.notice_item
+                and any(
+                    block.get("type") in ("input_image", "input_file") for block in drained.content
+                )
+            ):
+                # The pending upload blocks replace the native echo on the web.
+                # Preserve new card-attachment failure markers as a warning.
+                from omnigent.inner.native_attachments import UNRESOLVED_ATTACHMENT_MARKER_PATTERN
+
+                answer_text = _message_text(drained.content) or ""
+                pattern = rf"(?m)^{UNRESOLVED_ATTACHMENT_MARKER_PATTERN}$"
+                if answer_text.startswith("[System: answers to your question card #") and len(
+                    re.findall(pattern, text)
+                ) > len(re.findall(pattern, answer_text)):
+                    failed_card_attachment_answer = answer_text
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -6564,9 +6650,16 @@ async def _persist_external_conversation_item_unlocked(
     # most ``2 * cap + 1`` rows whatever state a rolled-back drain left the
     # queue in. A concurrent retry that slipped past the probe above comes
     # back deduplicated and its queue entries are unheld.
+    attachment_warning = (
+        _answer_delivery_notice_item(failed_card_attachment_answer, "attachment_unavailable")
+        if failed_card_attachment_answer is not None
+        else None
+    )
     try:
         skipped_new_items = _build_skipped_native_items(session_id, conv, skipped_pending)
         batch = [*skipped_new_items, item, *claude_subagent_completion_markers(item)]
+        if attachment_warning is not None:
+            batch.append(attachment_warning)
         pending_background_title = prepare_background_session_title(
             coordinator=background_title_coordinator,
             conversation=conv,
@@ -6709,6 +6802,8 @@ async def _persist_external_conversation_item_unlocked(
         cleared_pending_id=cleared_pending_id,
         delivery_confirmed=cleared_pending_id is None or delivery_confirmed,
     )
+    if attachment_warning is not None and not persisted_items[-1].deduplicated:
+        _publish_external_conversation_item(session_id, persisted_items[-1])
     if drains_pending_inputs and isinstance(persisted.data, MessageData):
         log_input_event(
             _logger,
@@ -11168,6 +11263,7 @@ async def _forward_native_terminal_message(
     native_shell_authorized: bool = False,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     delivery_outcome_out: list[str] | None = None,
+    resolved_question_content: list[dict[str, Any]] | None = None,
 ) -> bool:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -11237,7 +11333,9 @@ async def _forward_native_terminal_message(
         event.get("model_override"),
         extra={"session_id": session_id},
     )
-    if (
+    if resolved_question_content is not None:
+        event["content"] = resolved_question_content
+    elif (
         file_store is not None
         and artifact_store is not None
         and isinstance(event.get("content"), list)
@@ -11920,6 +12018,7 @@ async def _forward_event_to_runner(
     delivery_outcome_out: list[str] | None = None,
     allow_terminals: bool | None = None,
     notice_input_delivery: Mapping[str, object] | None = None,
+    resolved_question_content: list[dict[str, Any]] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -12083,7 +12182,9 @@ async def _forward_event_to_runner(
     carried_cancel_gen = parse_cancel_generation_stamp(forwarded_data)
     forwarded_data.pop("_cancel_generation", None)
     cancel_stamp = carried_cancel_gen if carried_cancel_gen is not None else conv.cancel_generation
-    if (
+    if resolved_question_content is not None:
+        forwarded_data["content"] = resolved_question_content
+    elif (
         file_store is not None
         and artifact_store is not None
         and "content" in forwarded_data
@@ -13291,6 +13392,7 @@ async def _dispatch_session_event_to_runner_impl(
     startup_input: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     allow_terminals: bool | None = None,
+    resolved_question_content: list[dict[str, Any]] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13443,6 +13545,11 @@ async def _dispatch_session_event_to_runner_impl(
                 "awaiting_approval",
                 "Session is waiting on an approval or prompt and cannot be steered.",
             )
+    resolved_options = (
+        {"resolved_question_content": resolved_question_content}
+        if resolved_question_content is not None
+        else {}
+    )
     if body.type == "message" and _codex_side_chat_thread_id(conv) is not None:
         # Codex /side follow-up: drive the child on its own Codex thread via the
         # parent's runner/bridge; do not persist AP-side (the forwarder mirrors
@@ -13785,6 +13892,10 @@ async def _dispatch_session_event_to_runner_impl(
                         }
                     }
                 )
+                if resolved_question_content is not None:
+                    resolved_options["resolved_question_content"] = shell_notes.prepend(
+                        resolved_question_content, taken_notes.prefix
+                    )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             native_delivery_outcomes: list[str] = []
@@ -13807,6 +13918,7 @@ async def _dispatch_session_event_to_runner_impl(
                 native_shell_authorized=native_shell_authorized,
                 before_forward=before_forward,
                 delivery_outcome_out=native_delivery_outcomes,
+                **resolved_options,
             )
             forwarded = True
             if pending_id is not None:
@@ -14001,6 +14113,7 @@ async def _dispatch_session_event_to_runner_impl(
                 delivery_outcome_out=sdk_delivery_outcomes,
                 allow_terminals=resolved_allow_terminals,
                 notice_input_delivery=notice_input_delivery or None,
+                **resolved_options,
             )
             sdk_notice_forwarded = True
             if notice_pending_id is not None:
@@ -16944,6 +17057,9 @@ async def _post_system_message(
         conversation_store,
         conversation=conv,
     )
+    message_content = [{"type": "input_text", "text": text}]
+    resolved_question_content = None
+    failed_attachment = False
     if image_ids:
         from omnigent.runtime import get_artifact_store, get_file_store
 
@@ -16957,18 +17073,26 @@ async def _post_system_message(
             session_id=session_id,
             file_store=file_store,
         )
+        message_content, resolved_question_content, failed_attachment = await asyncio.to_thread(
+            _prepare_question_answer_content,
+            [*message_content, *attachment_blocks],
+            file_store,
+            artifact_store,
+            session_id,
+            text_only=_codex_side_chat_thread_id(conv) is not None,
+        )
     else:
         file_store = None
         artifact_store = None
-        attachment_blocks = []
+    if failed_attachment:
+        await _persist_answer_delivery_notice(
+            session_id, text, conversation_store, status="attachment_unavailable"
+        )
     body = SessionEventInput(
         type="message",
         data={
             "role": "user",
-            "content": [
-                {"type": "input_text", "text": text},
-                *attachment_blocks,
-            ],
+            "content": message_content,
             "runtime_notice": True,
         },
     )
@@ -16999,7 +17123,11 @@ async def _post_system_message(
         )
         marked_for_forward = True
 
-    forward_options = {"before_forward": mark_for_forward} if card_answer_wake is not None else {}
+    forward_options: dict[str, Any] = {}
+    if card_answer_wake is not None:
+        forward_options["before_forward"] = mark_for_forward
+    if resolved_question_content is not None:
+        forward_options["resolved_question_content"] = resolved_question_content
     try:
         # None args: a system notice carries no agent/files/artifacts; the runner
         # recomputes has_mcp_servers from the session's cached spec.

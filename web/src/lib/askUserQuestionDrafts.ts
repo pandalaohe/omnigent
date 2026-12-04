@@ -1,6 +1,12 @@
 import type { ClaudeQuestion } from "./askUserQuestion";
 import type { SessionMention } from "./composerMentions";
 
+export interface StagedCommentBlock {
+  text: string;
+  files: File[];
+  ids: string[];
+}
+
 /** Unsent answers on a pending AskUserQuestion card. */
 export interface AskUserQuestionDraft {
   currentIndex: number;
@@ -9,6 +15,11 @@ export interface AskUserQuestionDraft {
   customInputs: Record<string, string>;
   /** Session tags per question id, for the custom answers whose tokens are still in the text. */
   sessionMentions?: Record<string, SessionMention[]>;
+  attachments?: {
+    sessionId: string;
+    files: Record<string, File[]>;
+    comments: Record<string, StagedCommentBlock[]>;
+  };
 }
 
 const MAX_DRAFTS = 20;
@@ -41,7 +52,11 @@ export function getAskUserQuestionDraft(
   signature: string,
 ): AskUserQuestionDraft | undefined {
   const entry = drafts.get(elicitationId);
-  return entry?.signature === signature ? structuredClone(entry.draft) : undefined;
+  if (entry?.signature !== signature) return undefined;
+  const { attachments, ...answers } = entry.draft;
+  // Reuse the immutable File objects so composer tokens keep their labels.
+  const clone = structuredClone(answers);
+  return attachments ? { ...clone, attachments } : clone;
 }
 
 /** Remember a card's unsent answers; only the most recent drafts are kept. */
