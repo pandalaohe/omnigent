@@ -17,6 +17,7 @@ export interface UsageWindowView {
   window_minutes: number | null;
   resets_at: number | null;
   time_left_s: number | null;
+  elapsed_pct?: number | null;
   pace_pct: number | null;
   state: string;
   ahead_pts: number | null;
@@ -30,6 +31,8 @@ export interface UsageHostView {
   host_id: string;
   name: string;
   read_at: number | null;
+  observed_at?: number | null;
+  freshness?: "fresh" | "old" | "none" | null;
   windows: UsageWindowView[];
 }
 
@@ -92,12 +95,22 @@ export interface UsageBalance {
   expires_at?: number | null;
 }
 
+export interface UsageAttention {
+  account_id: string;
+  severity: "critical" | "warning";
+  reasons: ("over_90" | "over_70" | "fast_pace" | "stale_report" | "rejected")[];
+  window_id: string | null;
+  used_pct: number | null;
+  reset_at: number | null;
+}
+
 export interface UsageOverview {
   schema_version: number;
   generated_at: number;
   tiers: { tight_below_pct?: number; low_below_pct?: number; floor_pct?: number | null };
   accounts: UsageAccountView[];
   agents: Record<string, Record<string, unknown>>;
+  attention?: UsageAttention[];
 }
 
 /** One in-flight poll interval; the page refetches only while visible. */

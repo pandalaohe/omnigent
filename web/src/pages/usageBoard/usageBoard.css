@@ -3,96 +3,35 @@
    other categories use one five-colour series set. Type steps follow the app's
    UI size. Numbers use tabular figures. */
 :is(.usage-scroll, .usage-palette) {
-  --usage-background: #f5f6f8;
-  --usage-ink: #0f141c;
-  --usage-ink-2: #3a4454;
-  --usage-ink-3: #566073;
-  --usage-tile: #ffffff;
-  --usage-line: #d3d9e3;
-  --usage-band: #dde2ea;
-  --usage-sunk: #e9ecf1;
-  --usage-track: #e1e5ec;
-  --usage-track-2: #d3d9e4;
-  --usage-time: #2459d6;
-  --usage-accent-soft: #dce6fb;
-  --usage-on-accent: #ffffff;
-  /* Light green and amber run slightly darker than the source board so used
-     arcs keep 3:1 on white, inset and amber-tinted surfaces. */
-  --usage-ok: #1c9961;
-  --usage-warn: #b87700;
-  --usage-crit: #d83a3a;
-  --usage-warn-text: #845300;
-  --usage-crit-text: #b1241c;
-  --usage-ok-text: #12744a;
-  --usage-warn-bg: #fff3d9;
-  --usage-crit-bg: #ffe8e6;
-  --usage-grid: #e6e9ef;
+  --info: var(--keep-cold);
+  --usage-background: var(--background);
+  --usage-ink: var(--foreground);
+  --usage-ink-2: color-mix(in srgb, var(--foreground) 78%, var(--background));
+  --usage-ink-3: var(--muted-foreground);
+  --usage-tile: var(--card-solid, var(--card));
+  --usage-line: var(--border);
+  --usage-band: color-mix(in srgb, var(--muted) 75%, var(--background));
+  --usage-sunk: color-mix(in srgb, var(--foreground) 5%, var(--background));
+  --usage-track: color-mix(in srgb, var(--foreground) 12%, var(--background));
+  --usage-track-2: var(--border);
+  --usage-time: var(--info);
+  --usage-accent-soft: color-mix(in srgb, var(--info) 16%, var(--background));
+  --usage-on-accent: var(--background);
+  --usage-ok: var(--success);
+  --usage-warn: var(--warning);
+  --usage-crit: var(--destructive);
+  --usage-warn-text: var(--warning);
+  --usage-crit-text: var(--destructive);
+  --usage-ok-text: var(--success);
+  --usage-warn-bg: color-mix(in srgb, var(--warning) 14%, var(--background));
+  --usage-crit-bg: color-mix(in srgb, var(--destructive) 14%, var(--background));
+  --usage-grid: color-mix(in srgb, var(--border) 68%, transparent);
   --usage-bar: color-mix(in srgb, var(--usage-time) 62%, var(--usage-track));
-  --usage-series-1: #2a78d6;
-  --usage-series-2: #eb6834;
-  --usage-series-3: #9085e9;
-  --usage-series-4: #e87ba4;
-  --usage-series-5: #4a3aa7;
-}
-.dark :is(.usage-scroll:not([data-usage-theme="light"]), .usage-palette),
-.usage-scroll[data-usage-theme="dark"] {
-  --usage-background: #10141b;
-  --usage-ink: #eaeef4;
-  --usage-ink-2: #b6becc;
-  --usage-ink-3: #8e97a8;
-  --usage-tile: #171b22;
-  --usage-line: #232a34;
-  --usage-band: #10141b;
-  --usage-sunk: #0a0d12;
-  --usage-track: #272e39;
-  --usage-track-2: #232a34;
-  --usage-time: #7eaeff;
-  --usage-accent-soft: #1b2740;
-  --usage-on-accent: #07101f;
-  --usage-ok: #4cc38a;
-  --usage-warn: #f0b429;
-  --usage-crit: #f25f5c;
-  --usage-warn-text: #f6c655;
-  --usage-crit-text: #ff8d89;
-  --usage-ok-text: #4cc38a;
-  --usage-warn-bg: #261e0d;
-  --usage-crit-bg: #2a1517;
-  --usage-grid: #222833;
-  --usage-series-1: #3987e5;
-  --usage-series-2: #d95926;
-  --usage-series-3: #8e81ea;
-  --usage-series-4: #d55181;
-  --usage-series-5: #5243cc;
-}
-.usage-scroll {
-  background-color: var(--usage-background);
-}
-/* Keep the scroll viewport below the shell overlay so its controls can receive clicks. */
-main[data-shell-header="visible"] .usage-scroll {
-  margin-top: calc(var(--omnigent-header-height) + var(--omnigent-inset-top));
-}
-.usage-scroll[data-usage-theme="light"] {
-  color-scheme: light;
-}
-.usage-scroll[data-usage-theme="dark"] {
-  color-scheme: dark;
-}
-.usage-surface {
-  /* Shared app roles follow the board palette inside the board. */
-  --foreground: var(--usage-ink);
-  --background: var(--usage-background);
-  --muted-foreground: var(--usage-ink-3);
-  --card: var(--usage-tile);
-  --border: var(--usage-line);
-  --muted: var(--usage-band);
-  --accent: var(--usage-accent-soft);
-  --info: var(--usage-time);
-  --success: var(--usage-ok-text);
-  --warning: var(--usage-warn-text);
-  --destructive: var(--usage-crit-text);
-  --ring: var(--usage-time);
-  --card-surface-bg: var(--usage-tile);
-  --menu-surface-border: var(--usage-line);
+  --usage-series-1: var(--chart-1);
+  --usage-series-2: var(--chart-2);
+  --usage-series-3: var(--chart-3);
+  --usage-series-4: var(--chart-4);
+  --usage-series-5: var(--chart-5);
   --usage-caption: var(--usage-ink-2);
   --usage-series: var(--usage-time);
   --usage-inset: var(--usage-sunk);
@@ -102,8 +41,24 @@ main[data-shell-header="visible"] .usage-scroll {
   --usage-fs-m: calc(var(--text-ui) + 1px);
   --usage-fs-count: calc(var(--text-ui) + 3px);
   --usage-fs-l: calc(var(--text-ui) + 8px);
-  --usage-fs-xl: calc(var(--text-ui) + 14px);
   --usage-figure-cap: var(--usage-fs-l);
+  --usage-fs-xl: calc(var(--text-ui) + 14px);
+}
+.usage-scroll {
+  color: var(--usage-ink);
+  background-color: var(--usage-background);
+}
+/* Keep the scroll viewport below the shell overlay so its controls can receive clicks. */
+main[data-shell-header="visible"] .usage-scroll {
+  margin-top: calc(var(--omnigent-header-height) + var(--omnigent-inset-top));
+}
+.usage-scroll.light {
+  color-scheme: light;
+}
+.usage-scroll.dark {
+  color-scheme: dark;
+}
+.usage-surface {
   width: 100%;
   flex-shrink: 0;
   max-width: 1440px;
@@ -321,6 +276,36 @@ main[data-shell-header="visible"] .usage-scroll {
 }
 
 /* Bands and tiles */
+.usage-pool-signal {
+  display: flex;
+  min-height: 44px;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  border-radius: 6px;
+  padding: 4px 8px;
+  text-align: start;
+  font-size: var(--usage-fs-xs);
+  overflow-wrap: anywhere;
+}
+.usage-pool-signal:hover {
+  background: var(--usage-band);
+}
+.usage-pool-signal:focus-visible {
+  outline: 2px solid var(--ring);
+}
+.usage-attention-label {
+  border-radius: 4px;
+  padding: 1px 4px;
+  background: var(--usage-warn-bg);
+  color: var(--usage-warn);
+  font-size: var(--usage-fs-xs);
+}
+.usage-attention-label[data-severity="critical"] {
+  background: var(--usage-crit-bg);
+  color: var(--usage-crit);
+}
 .usage-bands {
   display: flex;
   flex-direction: column;
@@ -330,6 +315,7 @@ main[data-shell-header="visible"] .usage-scroll {
   min-width: 0;
 }
 .usage-band-head {
+  position: relative;
   display: flex;
   min-width: 0;
   min-height: 28px;
@@ -355,6 +341,28 @@ main[data-shell-header="visible"] .usage-scroll {
   font-weight: 400;
   color: var(--usage-ink-3);
 }
+.usage-pool-grip {
+  display: inline-grid;
+  min-width: 44px;
+  min-height: 44px;
+  place-items: center;
+  cursor: grab;
+  touch-action: none;
+}
+.usage-pool-grip:active {
+  cursor: grabbing;
+}
+.usage-band-head[data-drag-over],
+.usage-tile[data-drag-over] {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+@media (min-width: 768px) {
+  .usage-pool-grip {
+    min-width: 28px;
+    min-height: 28px;
+  }
+}
 .usage-tiles {
   container: usage-tiles / inline-size;
   display: grid;
@@ -364,14 +372,6 @@ main[data-shell-header="visible"] .usage-scroll {
 }
 .usage-tile[data-span="2"] {
   grid-column: span 2;
-}
-.usage-tile[data-span="3"] {
-  grid-column: span 3;
-}
-@container usage-tiles (width < 508px) {
-  .usage-tile[data-span="3"] {
-    grid-column: span 2;
-  }
 }
 @container usage-tiles (width < 336px) {
   .usage-tile[data-span] {
@@ -805,6 +805,86 @@ main[data-shell-header="visible"] .usage-scroll {
   border: 1px solid var(--usage-line);
   border-radius: 16px;
 }
+
+.usage-pool-signals,
+.usage-pool-spend {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.usage-pools {
+  container: usage-pools / inline-size;
+}
+
+.usage-pool-signals {
+  align-items: start;
+}
+
+.usage-pool-spend {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.usage-pool-spend-card {
+  position: relative;
+  min-width: 0;
+  padding: 0;
+}
+
+.usage-pool-spend-link {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  height: 100%;
+  padding: 0.75rem;
+  border-radius: inherit;
+}
+
+.usage-pool-spend-link:hover {
+  background: var(--muted);
+}
+
+.usage-pool-spend-link:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.usage-pool-spend-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+
+.usage-pool-spend-amount {
+  margin-top: auto;
+  font-size: 1.25rem;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.usage-pool-spend-card:has(.usage-pool-spend-tip) .usage-pool-spend-label {
+  padding-inline-end: 1.5rem;
+}
+
+.usage-pool-spend-tip {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0.25rem;
+}
+
+@container usage-pools (min-width: 760px) {
+  .usage-pool-signals {
+    grid-template-columns: minmax(0, 4fr) minmax(0, 1fr);
+  }
+
+  .usage-pool-spend {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
 .usage-card-head {
   display: flex;
   align-items: baseline;
@@ -1173,8 +1253,70 @@ main[data-shell-header="visible"] .usage-scroll {
   .usage-overview {
     grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.06fr);
   }
+}
 
-  .usage-overview-meta {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 0.75fr);
+.usage-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 49;
+  background: rgb(0 0 0 / 35%);
+}
+
+.usage-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  width: min(480px, 100vw);
+  max-width: 100vw;
+  background: var(--usage-tile);
+  color: var(--usage-ink);
+  border-left: 1px solid var(--usage-line);
+  box-shadow: var(--shadow-xl);
+  padding-top: var(--omnigent-inset-top);
+  padding-bottom: var(--omnigent-inset-bottom);
+}
+
+@media (max-width: 640px) {
+  .usage-drawer {
+    left: 0;
+    width: 100vw;
+    border-left: 0;
   }
+}
+
+.usage-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--usage-line);
+  touch-action: pan-y;
+}
+
+.usage-drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.usage-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--usage-line);
+}
+
+.usage-settings-section:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
 }

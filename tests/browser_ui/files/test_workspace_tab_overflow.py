@@ -19,12 +19,31 @@ from tests.browser_ui.files.test_file_line_navigation import (
 seeded_session = seeded_session_fixture
 
 
+def _wait_for_settled_tabs(page: Page) -> None:
+    """Wait for tab strip CSS width transitions to settle before sampling geometry."""
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('[data-workspace-tab]')].every((el) =>
+            el.getAnimations().every((anim) => anim.playState !== 'running')
+        )"""
+    )
+
+
+def _mock_file_probes(session: BrowserSession, files: dict[str, str]) -> None:
+    filesystem = f"/v1/sessions/{session.session_id}/resources/environments/default/filesystem"
+    for path in files:
+        session.contract.route(
+            f"{session.contract.base_url}{filesystem}/{path}?download=true&wake=false",
+            lambda route: route.fulfill(status=503),
+        )
+
+
 def _open_file_tabs(
     page: Page, seeded_session: BrowserSession, files: dict[str, str], width: int
 ) -> Locator:
     """Open every file as a tab in a rail *width* pixels wide; return the tab toolbar."""
     paths = list(files)
     _mock_markdown_files(page, seeded_session, files)
+    _mock_file_probes(seeded_session, files)
     environment_url = (
         f"{seeded_session.contract.base_url}/v1/sessions/{seeded_session.session_id}"
         "/resources/environments/default"
@@ -32,6 +51,10 @@ def _open_file_tabs(
     seeded_session.contract.route(
         f"{environment_url}/filesystem/missing.md",
         lambda route: route.fulfill(status=404, json={"error": "File not found"}),
+    )
+    seeded_session.contract.route(
+        f"{environment_url}/filesystem/workspace/{paths[0]}?download=true&wake=false&base=host",
+        lambda route: route.fulfill(status=503),
     )
     seeded_session.contract.route(
         f"{environment_url}/filesystem/workspace/{paths[0]}?base=host",
@@ -61,11 +84,11 @@ def _open_file_tabs(
     encoded_state = json.dumps(json.dumps(state))
     page.add_init_script(
         f"localStorage.setItem('omnigent:session-workspace-state', {encoded_state});"
-        "localStorage.setItem('omnigent:workspace-panel-widen-for-content', '0');"
         "localStorage.setItem('omnigent:panel-size-preferences', "
-        f"JSON.stringify({{inlinePanelWidthPx: {width}}}));"
+        "JSON.stringify({sidebarWidthPx: 320, rememberWidePanelDrag: true, "
+        f"widePanelDragWidthPx: {width}}}));"
     )
-    page.set_viewport_size({"width": 1800, "height": 1000})
+    page.set_viewport_size({"width": 2300, "height": 1000})
     page.goto(f"{seeded_session.contract.base_url}/c/{seeded_session.session_id}")
     toolbar = page.get_by_role("toolbar", name="Workspace tabs")
     expect(toolbar.locator("[data-workspace-tabs-viewport]")).to_be_visible(timeout=30_000)
@@ -75,20 +98,21 @@ def _open_file_tabs(
 def test_workspace_tabs_shrink_before_showing_icons(
     page: Page, seeded_session: BrowserSession
 ) -> None:
-    # Too wide together at full width, but they fit at the 64px floor.
-    files = {f"src/shrinking-workspace-tab-{index}.md": f"# Tab {index}" for index in range(6)}
+    # Full-width tabs that fit comfortably stay expanded without priority collapse.
+    files = {f"src/shrinking-workspace-tab-{index}.md": f"# Tab {index}" for index in range(4)}
     toolbar = _open_file_tabs(page, seeded_session, files, 900)
     viewport = toolbar.locator("[data-workspace-tabs-viewport]")
     tabs = viewport.locator('[role="button"][aria-current]')
     expect(tabs).to_have_count(len(files))
 
     # The tabs keep their labels, truncated to fit, and the strip doesn't scroll.
-    expect(viewport.locator("[data-compact]")).to_have_count(0)
+    expect(viewport.locator("[data-collapsed-chip]")).to_have_count(0)
+    _wait_for_settled_tabs(page)
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     assert tabs.evaluate_all("""tabs => tabs.every((tab) => {
         const label = tab.querySelector('span.truncate');
         const width = tab.getBoundingClientRect().width;
-        return label && label.scrollWidth > label.clientWidth && width >= 63.5;
+        return label && label.scrollWidth > label.clientWidth && width >= 120;
     })""")
 
 
@@ -102,15 +126,32 @@ def test_workspace_tab_overflow(
     toolbar = _open_file_tabs(page, seeded_session, files, width)
     viewport = toolbar.locator("[data-workspace-tabs-viewport]")
     expect(viewport).to_be_visible(timeout=30_000)
-    # Tabs fit the strip; the picker holds tabs beyond the minimum usable width.
+    # Inactive tabs collapse to 24px icon chips; active tab stays compact and never overflows.
+    _wait_for_settled_tabs(page)
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     visible_tabs = viewport.locator("[data-workspace-tab]:visible")
-    assert 0 < visible_tabs.count() < len(paths)
+    visible_count = visible_tabs.count()
+    assert 0 < visible_count <= len(paths)
+    if width < 900:
+        assert visible_count < len(paths)
     assert visible_tabs.evaluate_all("""tabs => tabs.every(tab => {
-        const close = tab.querySelector('button[aria-label^="Close "]');
         const box = tab.getBoundingClientRect();
-        const x = close.getBoundingClientRect();
-        return box.width >= 64 && x.left >= box.left && x.right <= box.right;
+        const active = tab.getAttribute('aria-current') === 'true';
+        if (!active) {
+            return (
+                tab.getAttribute('data-collapsed-chip') === 'true' &&
+                Math.abs(box.width - 24) < 1
+            );
+        }
+        const close = tab.querySelector('button[aria-label^="Close "]');
+        const x = close && close.getBoundingClientRect();
+        return (
+            box.width >= 103.5 &&
+            box.width <= 180.5 &&
+            x &&
+            x.left >= box.left &&
+            x.right <= box.right
+        );
     })""")
     assert (
         abs(page.get_by_role("complementary", name="Workspace").bounding_box()["width"] - width)
@@ -168,9 +209,10 @@ def test_workspace_tab_overflow(
         viewport.get_by_role("button", name=f"Close {path.split('/')[-1]}", exact=True).click()
     # With only two files left, both close controls fit without scrolling.
     expect(viewport.locator("[data-workspace-tab]:visible")).to_have_count(2)
+    _wait_for_settled_tabs(page)
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=Path(output_path) / f"two-tabs-{width}.png")
-    viewport.locator(f'[data-workspace-tab][title="{paths[0]}"]').click()
+    viewport.locator(f'[data-workspace-tab][data-tab-title="{paths[0]}"]').click()
     page.get_by_role("button", name=f"Edit file path: {paths[0]}").click()
     address = page.get_by_role("textbox", name="File path", exact=True)
     expect(address).to_have_value(f"/workspace/{paths[0]}")
@@ -195,9 +237,9 @@ def test_workspace_tab_overflow(
     ).to_be_visible()
     first_close = f"Close {paths[0].split('/')[-1]}"
     expect(
-        viewport.locator(f'[data-workspace-tab][title="{paths[0]}"]').get_by_role(
-            "button", name=first_close, exact=True
-        )
+        viewport.locator(
+            f'[data-workspace-tab][data-tab-title="/workspace/{paths[0]}"]'
+        ).get_by_role("button", name=first_close, exact=True)
     ).to_be_in_viewport()
     if width == 472:
         # A lone tab fits the full slot but not the slot minus two arrows.
@@ -210,12 +252,14 @@ def test_workspace_tab_overflow(
     expect(toolbar.get_by_role("button", name="Scroll tabs left")).to_have_count(0)
 
 
-@pytest.mark.parametrize("widen", [False, True], ids=["normal-width", "file-width"])
-def test_workspace_file_width_respects_content_preference(
-    page: Page, seeded_session: BrowserSession, widen: bool
+@pytest.mark.parametrize("expected", [360, 760], ids=["normal-width", "file-width"])
+def test_workspace_file_width_recalls_and_updates_the_saved_wide_width(
+    page: Page, seeded_session: BrowserSession, expected: int
 ) -> None:
     path = "src/panel.md"
-    _mock_markdown_files(page, seeded_session, {path: "# File width"})
+    files = {path: "# File width"}
+    _mock_markdown_files(page, seeded_session, files)
+    _mock_file_probes(seeded_session, files)
     state = [
         {
             "id": seeded_session.session_id,
@@ -230,21 +274,19 @@ def test_workspace_file_width_respects_content_preference(
     page.add_init_script(
         "localStorage.setItem('omnigent:session-workspace-state', "
         f"{json.dumps(json.dumps(state))});"
-        "localStorage.setItem('omnigent:workspace-panel-widen-for-content', "
-        f"{json.dumps('1' if widen else '0')});"
         "localStorage.setItem('omnigent:panel-size-preferences', "
-        "JSON.stringify({inlinePanelWidthPx: 360, inlinePanelWideWidthPx: 760}));"
+        "JSON.stringify({sidebarWidthPx: 320, inlinePanelWidthPx: 360, "
+        f"rememberWidePanelDrag: true, widePanelDragWidthPx: {expected}}}));"
     )
-    page.set_viewport_size({"width": 1800, "height": 1000})
+    page.set_viewport_size({"width": 2300, "height": 1000})
     page.goto(f"{seeded_session.contract.base_url}/c/{seeded_session.session_id}")
     expect(page.locator('[data-testid="file-viewer"]:visible')).to_contain_text("File width")
     panel = page.get_by_role("complementary", name="Workspace")
-    expected = 760 if widen else 360
     expect(panel).to_have_css("width", f"{expected}px")
     page.get_by_role("separator", name="Resize panel", exact=True).press("ArrowLeft")
     expect(panel).to_have_css("width", f"{expected + 20}px")
     preferences = page.evaluate(
         "JSON.parse(localStorage.getItem('omnigent:panel-size-preferences'))"
     )
-    assert preferences["inlinePanelWidthPx"] == (360 if widen else 380)
-    assert preferences["inlinePanelWideWidthPx"] == (780 if widen else 760)
+    assert preferences["inlinePanelWidthPx"] == 360
+    assert preferences["widePanelDragWidthPx"] == expected + 20

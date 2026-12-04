@@ -182,6 +182,108 @@ async def test_multiple_slow_roots_recover_independently_with_descendants(
     assert not app.state.runner_session_initializer.invalidate_runner(_RUNNER_ID)
 
 
+async def test_reconnect_restores_children_after_host_admission_lease_clears(
+    app: FastAPI,
+    agent: Agent,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from omnigent.server import child_session_recovery
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.stores.host_store import HostStore
+
+    store = app.state.runner_router._conversation_store
+    hosts = HostStore(db_uri)
+    host_id = "b" * 32
+    parent = _create_session(app, agent.id, host_id=host_id, workspace="/opt/work/fixture")
+    child = _create_session(
+        app,
+        agent.id,
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        host_id=host_id,
+        workspace="/opt/work/fixture",
+    )
+    descendant = _create_session(app, agent.id, kind="sub_agent", parent_conversation_id=child.id)
+    store.replace_runner_id(child.id, "old")
+    store.replace_runner_id(descendant.id, "old")
+    hosts.upsert_on_connect(host_id, "recovery-host", RESERVED_USER_LOCAL)
+    lease = hosts.acquire_worktree_admission(host_id, required=True)
+    assert lease is not None
+    requests: list[str] = []
+    elapsed = 0.0
+    slow_delays: list[float] = []
+    released = False
+
+    async def advance(delay: float) -> None:
+        nonlocal elapsed, released
+        elapsed += delay
+        if delay >= 5.0:
+            slow_delays.append(delay)
+        if elapsed >= 30.0 and not released:
+            assert requests == [parent.id]
+            await asyncio.to_thread(hosts.release_cli_retention, host_id, lease)
+            released = True
+        await asyncio.sleep(0)
+
+    class RecoveryClock(_AsyncioProxy):
+        sleep = staticmethod(advance)
+
+    monkeypatch.setattr(child_session_recovery, "asyncio", RecoveryClock(asyncio.to_thread))
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content)["session_id"])
+        return httpx.Response(201)
+
+    try:
+        async with _recover(app, monkeypatch, respond) as (relays, finished):
+            await asyncio.wait_for(finished.wait(), budget(15))
+            assert requests == [parent.id, child.id, descendant.id]
+            assert relays == requests
+    finally:
+        if not released:
+            hosts.release_cli_retention(host_id, lease)
+
+    assert released
+    assert slow_delays and all(5.0 <= delay <= 10.0 for delay in slow_delays)
+    assert (
+        sum(
+            f"Deferred restoring child session {child.id}" in record.getMessage()
+            for record in caplog.records
+        )
+        == 1
+    )
+
+
+async def test_reconnect_reads_pending_work_off_the_event_loop(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = app.state.runner_router._conversation_store
+    loop_thread = threading.get_ident()
+    scans: list[tuple[str, int]] = []
+
+    def archive_roots(**_: Any) -> list:
+        scans.append(("archive", threading.get_ident()))
+        return []
+
+    def cancellations(**_: Any) -> list:
+        scans.append(("cancel", threading.get_ident()))
+        return []
+
+    monkeypatch.setattr(store, "list_pending_archive_closes", archive_roots)
+    monkeypatch.setattr(store, "list_active_subtree_cancel_ops", cancellations)
+
+    async def respond(_: httpx.Request) -> httpx.Response:
+        pytest.fail("No sessions should be restored")
+
+    async with _recover(app, monkeypatch, respond) as (_, finished):
+        await asyncio.wait_for(finished.wait(), budget(5))
+
+    assert {name for name, _ in scans} == {"archive", "cancel"}
+    assert all(thread != loop_thread for _, thread in scans)
+
+
 @pytest.mark.parametrize("cleanup_stage", ["route", "initializer"])
 async def test_replaced_tunnel_cleanup_cannot_settle_a_newer_outage_as_idle(
     app: FastAPI,

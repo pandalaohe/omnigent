@@ -342,6 +342,87 @@ class TerminalKeyboardConflictError(UserPreferencesValidationError):
         self.change_index = change_index
 
 
+class UsageBoardBandsConflictError(UserPreferencesValidationError):
+    def __init__(self, bands: list[Any]) -> None:
+        super().__init__("Usage pool groups changed before the edit was saved")
+        self.bands = bands
+
+
+def _usage_board_state(value: object) -> dict[str, Any]:
+    board = value.get("board") if isinstance(value, dict) else None
+    return board if isinstance(board, dict) else {}
+
+
+def _merge_usage_context(
+    existing: object,
+    value: dict[str, Any],
+    arrangement: dict[str, Any] | None,
+    live_usage_pools: set[str] | None,
+) -> dict[str, Any]:
+    current = existing if isinstance(existing, dict) else {}
+    merged = {**current, **value}
+    previous_board = _usage_board_state(existing)
+    board_patch = value.get("board")
+    if not isinstance(board_patch, dict) and arrangement is None:
+        if "board" in value:
+            protected = {
+                key: previous_board[key] for key in ("bands", "hidden") if key in previous_board
+            }
+            if protected:
+                merged["board"] = protected
+        return merged
+    board = dict(previous_board)
+    for key, patch in (board_patch if isinstance(board_patch, dict) else {}).items():
+        if key == "bands":
+            continue  # Groups are replaced only by a checked arrangement write.
+        if key == "hidden":
+            if not isinstance(patch, dict):
+                continue  # Older tabs send a stale replacement array.
+            if len(patch) > 64 or any(
+                not pool or len(pool) > 128 or not isinstance(shown, bool)
+                for pool, shown in patch.items()
+            ):
+                raise UserPreferencesValidationError("Invalid usage pool visibility edit")
+            stored = board.get("hidden")
+            hidden = (
+                dict.fromkeys(pool for pool in stored if isinstance(pool, str))
+                if isinstance(stored, list)
+                else {}
+            )
+            for pool, shown in patch.items():
+                if shown:
+                    hidden.pop(pool, None)
+                else:
+                    hidden[pool] = None
+            board["hidden"] = list(hidden)
+        elif isinstance(patch, dict) and key in {"windows", "renewals", "fees"}:
+            current_fields = board.get(key)
+            fields = {**(current_fields if isinstance(current_fields, dict) else {}), **patch}
+            board[key] = {name: item for name, item in fields.items() if item is not None}
+        elif patch is None:
+            board.pop(key, None)
+        else:
+            board[key] = patch
+    if arrangement is not None:
+        stored = board.get("bands", [])
+        if not isinstance(stored, list):
+            stored = []
+        if stored != arrangement["expected"]:
+            raise UsageBoardBandsConflictError(stored)
+        bands = arrangement["next"]
+        if live_usage_pools is not None:
+            bands = [
+                {
+                    **band,
+                    "accounts": [pool for pool in band["accounts"] if pool in live_usage_pools],
+                }
+                for band in bands
+            ]
+        board["bands"] = bands
+    merged["board"] = board
+    return merged
+
+
 class UserPreferencesUserNotFoundError(LookupError):
     """The authenticated account no longer has a backing user row."""
 
@@ -2530,6 +2611,22 @@ def _prune_stale_model_failures(
         doc.pop("failures", None)
 
 
+def _strip_inbound_model_failures(doc: dict[str, Any]) -> None:
+    failures = doc.get("failures")
+    if not isinstance(failures, dict):
+        return
+    for harness, entries in list(failures.items()):
+        if not isinstance(entries, dict):
+            continue
+        for entry in list(entries):
+            if isinstance(entry, str) and entry.startswith("model:"):
+                entries.pop(entry)
+        if not entries:
+            failures.pop(harness)
+    if not failures:
+        doc.pop("failures", None)
+
+
 class SqlAlchemyUserPreferencesStore:
     """SQLAlchemy repository for current-user preferences.
 
@@ -2617,6 +2714,7 @@ class SqlAlchemyUserPreferencesStore:
         host: str,
         message: str,
         date_str: str | None = None,
+        expected_model_target: str | None = None,
     ) -> None:
         """Record a launch/switch failure mark for a customised agent-control row."""
         from datetime import UTC, datetime
@@ -2641,6 +2739,18 @@ class SqlAlchemyUserPreferencesStore:
             if AGENT_CONTROLS_NAMESPACE in unreadable:
                 return
             current, _ = parse_agent_controls_lenient(settings.get(AGENT_CONTROLS_NAMESPACE))
+            if entry_id.startswith("model:"):
+                raw = settings.get(AGENT_CONTROLS_NAMESPACE)
+                agents = raw.get("agents") if isinstance(raw, Mapping) else None
+                agent = agents.get(harness) if isinstance(agents, Mapping) else None
+                model = agent.get("model") if isinstance(agent, Mapping) else None
+                model_map = model.get("map") if isinstance(model, Mapping) else None
+                if (
+                    expected_model_target is None
+                    or not isinstance(model_map, Mapping)
+                    or model_map.get(entry_id[6:]) != expected_model_target
+                ):
+                    return
             failures = dict(current.get("failures", {}))
             harness_failures = dict(failures.get(harness, {}))
             harness_failures[entry_id] = {
@@ -2790,7 +2900,7 @@ class SqlAlchemyUserPreferencesStore:
                 )
             except ValueError as exc:
                 raise UserPreferencesValidationError(str(exc)) from exc
-            _prune_stale_model_failures(controls_value)
+            _strip_inbound_model_failures(controls_value)
             validated["settings"]["agent_controls"] = controls_value
 
         def write(session: Session) -> PreferencesEnvelope:
@@ -2835,6 +2945,8 @@ class SqlAlchemyUserPreferencesStore:
         value: Any | None,
         *,
         terminal_keyboard: dict[str, Any] | None = None,
+        usage_board_bands: dict[str, Any] | None = None,
+        live_usage_pools: set[str] | None = None,
         create_if_missing: bool = True,
     ) -> PreferencesEnvelope:
         """Atomically update one namespace, or delete it with NULL."""
@@ -2846,6 +2958,30 @@ class SqlAlchemyUserPreferencesStore:
                     "Terminal keyboard updates require mobile_assistant"
                 )
             _validate_json(terminal_keyboard)
+        if usage_board_bands is not None:
+            _validate_json(usage_board_bands)
+            expected, bands = usage_board_bands.get("expected"), usage_board_bands.get("next")
+            if (
+                namespace != "usage_context"
+                or not isinstance(value, dict)
+                or not isinstance(expected, list)
+                or not isinstance(bands, list)
+                or len(bands) > 24
+                or any(
+                    not isinstance(band, dict)
+                    or not isinstance(band.get("id"), str)
+                    or not 0 < len(band["id"]) <= 32
+                    or not isinstance(band.get("name"), str)
+                    or len(band["name"]) > 40
+                    or not isinstance(band.get("open"), bool)
+                    or not isinstance(band.get("accounts"), list)
+                    or len(band["accounts"]) > 64
+                    or not all(isinstance(account, str) for account in band["accounts"])
+                    for band in bands
+                )
+                or len({band["id"] for band in bands}) != len(bands)
+            ):
+                raise UserPreferencesValidationError("Invalid usage pool group edit")
         if namespace == SESSION_COLLAB_NAMESPACE:
             value = _approval_preference(value)
             if isinstance(value, dict):
@@ -2898,7 +3034,14 @@ class SqlAlchemyUserPreferencesStore:
             if namespace == KEEP_WARM_NAMESPACE:
                 validate_keep_warm_patch(value, existing=existing)
             if value is None:
-                if (
+                if namespace == "usage_context":
+                    board = _usage_board_state(existing)
+                    protected = {key: board[key] for key in ("bands", "hidden") if key in board}
+                    if protected:
+                        settings[namespace] = {"board": protected}
+                    else:
+                        settings.pop(namespace, None)
+                elif (
                     namespace == SESSION_COLLAB_NAMESPACE
                     and isinstance(existing, dict)
                     and "sessionChoice" in existing
@@ -2916,6 +3059,10 @@ class SqlAlchemyUserPreferencesStore:
                     }
                 else:
                     settings.pop(namespace, None)
+            elif namespace == "usage_context" and isinstance(value, dict):
+                settings[namespace] = _merge_usage_context(
+                    existing, value, usage_board_bands, live_usage_pools
+                )
             else:
                 if (
                     namespace not in {WORKTREE_ARCHIVE_NAMESPACE, "agent_controls"}
@@ -2928,11 +3075,12 @@ class SqlAlchemyUserPreferencesStore:
                         settings[namespace] = {**existing, **deepcopy(value)}
                 else:
                     merged_value = deepcopy(validated_value)
+                    if namespace == "agent_controls" and isinstance(merged_value, dict):
+                        _strip_inbound_model_failures(merged_value)
                     if (
                         namespace == "agent_controls"
                         and isinstance(existing, dict)
                         and isinstance(merged_value, dict)
-                        and isinstance(existing.get("failures"), dict)
                     ):
                         # Preserve server failures for entries whose config did not change.
                         preserved_failures: dict[str, dict[str, Any]] = {}
@@ -2951,7 +3099,12 @@ class SqlAlchemyUserPreferencesStore:
                             if isinstance(merged_value.get("failures"), dict)
                             else {}
                         )
-                        for f_harness, f_map in existing["failures"].items():
+                        locked_failures = (
+                            existing.get("failures")
+                            if isinstance(existing.get("failures"), dict)
+                            else {}
+                        )
+                        for f_harness, f_map in locked_failures.items():
                             if not isinstance(f_map, dict):
                                 continue
                             old_agent = existing_agents.get(f_harness, {})
@@ -2981,20 +3134,35 @@ class SqlAlchemyUserPreferencesStore:
                                 else {}
                             )
                             for f_entry, f_info in f_map.items():
-                                if f_entry in explicit_failures.get(f_harness, {}):
-                                    continue
                                 if isinstance(f_entry, str) and f_entry.startswith("model:"):
+                                    # A carried ``model:<A>`` marker survives only
+                                    # while A's rule is untouched. Comparing the
+                                    # incoming document to itself would restore a
+                                    # marker two stale clients each round-trip, so
+                                    # the LOCKED row's rule is the reference: a
+                                    # retargeted or deleted rule drops the marker
+                                    # even when a client carries it back.
+                                    #
+                                    # An unchanged rule keeps the LOCKED marker
+                                    # (its date, host and message), so a client
+                                    # carrying the entry cannot rewrite what the
+                                    # server observed.
                                     model_key = f_entry[len("model:") :]
-                                    if (
+                                    unchanged = (
                                         isinstance(old_model_map, dict)
-                                        and isinstance(new_model_map, dict)
                                         and model_key in old_model_map
-                                        and new_model_map.get(model_key)
-                                        == old_model_map.get(model_key)
-                                    ):
-                                        preserved_failures.setdefault(f_harness, {})[f_entry] = (
-                                            f_info
+                                        and (
+                                            not isinstance(new_model_map, dict)
+                                            or new_model_map.get(model_key)
+                                            == old_model_map.get(model_key)
                                         )
+                                    )
+                                    if unchanged:
+                                        preserved_failures.setdefault(f_harness, {})[f_entry] = (
+                                            deepcopy(f_info)
+                                        )
+                                    continue
+                                if f_entry in explicit_failures.get(f_harness, {}):
                                     continue
                                 if (
                                     isinstance(old_entries, dict)

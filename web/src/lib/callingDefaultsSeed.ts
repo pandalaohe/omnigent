@@ -61,6 +61,12 @@ export interface CallingSeedInput {
   projectId: string;
   /** `null` on a hostless target (a managed sandbox): project layers only. */
   hostId: string | null;
+  /**
+   * The managed provider a hostless target launches on. With `hostId === null`
+   * it makes the server resolve Default against that provider's catalog, which
+   * is the model create actually starts.
+   */
+  sandboxProvider?: string | null;
   hostLabel: string;
   current: CallingSeedCurrent;
   touched: CallingSeedTouched;
@@ -157,7 +163,8 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
   // A hostless target has no `calling_last` entry to prefer and no catalog to
   // judge against; resolve alone seeds it.
   const carry = hostId === null ? null : input.carry;
-  const base = await resolveCallingDefaults({ projectId, hostId });
+  const sandboxProvider = hostId === null ? (input.sandboxProvider ?? null) : null;
+  const base = await resolveCallingDefaults({ projectId, hostId, sandboxProvider });
   const notices: string[] = [];
 
   let agentId: string | null;
@@ -194,6 +201,7 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
       projectId,
       hostId,
       agentId,
+      sandboxProvider,
       ...(harnessOverride ? { harness: harnessOverride } : {}),
     });
   }

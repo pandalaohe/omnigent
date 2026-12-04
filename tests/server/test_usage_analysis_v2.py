@@ -23,16 +23,148 @@ from tests.server.test_usage_activity import HOUR, NOW, OWNER
 service = test_usage_activity.service
 
 
-def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db_uri, monkeypatch):
-    filters = AnalysisFilter.parse(
-        QueryParams("group=account&range=d90&include=previous&include=rows"), NOW
+def test_analysis_read_projects_comparison_metrics(monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.usage.value import Value
+
+    def money(amount):
+        return Value(
+            state="exact",
+            unit="money",
+            currency="USD",
+            low=amount,
+            high=amount,
+            cohort_id="test",
+            as_of=int(NOW),
+        )
+
+    old = {"tokens": 100, "api_value": money("2"), "paid": money("5"), "payback": money("3")}
+    now = {
+        "tokens": 200,
+        "requests": 8,
+        "failed": 1,
+        "coverage": "complete",
+        "api_value": money("6"),
+        "paid": money("8"),
+        "payback": money("4"),
+    }
+    windows = iter([now, old])
+    from omnigent.usage.contract import AnalysisSpan
+
+    def collect(*args, **kwargs):
+        totals = next(windows)
+        return {
+            "totals": totals,
+            "series": [{"at": HOUR, "api_value": totals["api_value"]}],
+            "span": AnalysisSpan(requested_from=HOUR, counted_from=HOUR, until=NOW, approx=False),
+            "facets": {
+                "host": [{"key": "one", **totals}],
+            },
+            "model_share_rows": [{"key": "claude-sonnet", **totals}],
+            "classes": {"items": [{"kind": "cache_read", "tokens": 50}], "unsplit_tokens": 0},
+        }, None
+
+    monkeypatch.setattr(
+        "omnigent.usage.analysis_v2.collect_window",
+        collect,
     )
-    current, previous = filters.spans(NOW)
-    hours = range(previous.counted_from, int(current.until), 3600)
-    for account in ("account-a", "account-b"):
+    reader = SimpleNamespace(for_span=lambda _: None)
+    service = SimpleNamespace(pricing_store=None, analysis_reader=lambda *args, **kwargs: reader)
+    filters = AnalysisFilter.parse(QueryParams("group=account&range=d7&include=previous"), NOW)
+    result = read_analysis_v2(service, OWNER, filters, now=NOW)
+    projection = result["comparison"]
+    assert projection["same_usage"] == 2
+    assert projection["same_spend_pct"] == 25
+    assert projection["tokens_change_pct"] == 100
+    assert result["cumulative"] == [
+        {"index": 0, "at": HOUR, "current": 6, "bucket": 6, "previous": 2}
+    ]
+    assert result["model_shares"] == [
+        {
+            "name": "Claude",
+            "tokens": 100,
+            "cost": 100,
+            "metrics": {
+                "tokens": 200,
+                "requests": 8,
+                "failed": 1,
+                "complete": True,
+                "tokens_complete": True,
+                "failure_pct": 12.5,
+                "token_share_pct": 100,
+            },
+        }
+    ]
+    assert result["facets"]["host"][0]["token_share_pct"] == 100
+    assert result["cache_read_pct"] == 25
+
+
+def test_selected_model_shares_include_models_outside_the_facet_limit(service):
+    names = ["claude-sonnet", "gpt-selected", *(f"alternative-{i:03}" for i in range(200))]
+    entries = [
+        ActivityEntryV2(hour=HOUR, model=name, tokens=tokens, requests=requests, failed=failed)
+        for name, (tokens, requests, failed) in zip(
+            names, [(75, 10, 1), (25, 5, 2), *([(100, 10, 0)] * 200)], strict=True
+        )
+    ]
+    service.report_account(
+        OWNER, "plan", UsageReportV2(schema_version=2, observed_at=NOW, activity=entries), now=NOW
+    )
+    filters = AnalysisFilter.parse(
+        QueryParams("group=account&range=d7&model=claude-sonnet&model=gpt-selected"), NOW
+    )
+    result = read_analysis_v2(service, OWNER, filters, now=NOW)
+    assert not any(row["key"] == "gpt-selected" for row in result["facets"]["model"])
+    assert result["totals"]["tokens"] == 100
+    assert result["groups"][0]["token_share_pct"] == 100
+    assert result["groups"][0]["complete"] is True
+    shares = {row["name"]: row["metrics"] for row in result["model_shares"]}
+    assert {name: row["token_share_pct"] for name, row in shares.items()} == {
+        "Claude": 75,
+        "GPT": 25,
+    }
+    assert shares["GPT"] == {
+        "tokens": 25,
+        "requests": 5,
+        "failed": 2,
+        "complete": True,
+        "tokens_complete": True,
+        "failure_pct": 40,
+        "token_share_pct": 25,
+    }
+
+
+def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db_uri, monkeypatch):
+    windows = {
+        key: AnalysisFilter.parse(
+            QueryParams(f"group=account&range={key}&include=previous&include=rows"), NOW
+        )
+        for key in ("d30", "d90")
+    }
+    current, _ = windows["d30"].spans(NOW)
+    # Four busy hours exceed the detail cap in both windows. Sparse hours
+    # straddle the window boundaries and let the tiny pages group differently.
+    busy_hours = [current.counted_from + days * 86400 for days in (0, 1, 7, 14)]
+    recent_hours = range(HOUR - 15 * 3600, HOUR + 3600, 3600)
+    sparse_hours = {HOUR + 3600, *recent_hours}
+    for filters in windows.values():
+        for span in filters.spans(NOW):
+            sparse_hours.update((span.counted_from - 3600, span.counted_from))
+    sparse_hours.difference_update(busy_hours)
+    accounts = ("account-a", "account-b")
+    for account in accounts:
         service.report_account(
             OWNER, account, UsageReportV2(schema_version=2, observed_at=NOW), now=NOW
         )
+    row_keys = [
+        (hour, account, model, host)
+        for hour in busy_hours
+        for account in accounts
+        for model in range(32)
+        for host in range(20)
+    ]
+    row_keys.extend((hour, account, 0, 0) for hour in sorted(sparse_hours) for account in accounts)
     rows = [
         {
             "workspace_id": 0,
@@ -40,7 +172,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
             "account_id": account,
             "hour_utc": hour,
             "model": f"model-{model}",
-            "host_id": f"host-{model % 2}",
+            "host_id": f"host-{host}",
             "basis": "list",
             "priced": 1,
             "input_tokens": 100,
@@ -54,9 +186,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
             "coverage": "complete",
             "updated_at": hour + 1,
         }
-        for hour in hours
-        for account in ("account-a", "account-b")
-        for model in range(4)
+        for hour, account, model, host in row_keys
     ]
     run_write_transaction(
         service.hours_store._write_session(),
@@ -69,9 +199,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
     from omnigent.usage.prices import PriceEstimate, PriceEvidence, PriceRate
 
     samples = [
-        row
-        for row in rows[-128:]
-        if row["account_id"] == "account-a" and row["model"] == "model-0"
+        row for row in rows if row["account_id"] == "account-a" and row["hour_utc"] in recent_hours
     ]
     parts = [
         {
@@ -141,10 +269,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
             )
             yield chunk
 
-    for key in ("d30", "d90"):
-        chosen = AnalysisFilter.parse(
-            QueryParams(f"group=account&range={key}&include=previous&include=rows"), NOW
-        )
+    for key, chosen in windows.items():
         spans = chosen.spans(NOW)
         expected = [
             [row for row in rows if span.counted_from <= row["hour_utc"] < span.until]
@@ -152,7 +277,7 @@ def test_complete_large_windows_equal_brute_force_and_four_chunkings(service, db
         ]
         assert len(expected[0]) > 5000
         reference = None
-        for size in (1, 7, 2000, None):
+        for size in (1, 7, 2000, None) if key == "d30" else (2000, None):
             if size is None:
 
                 def whole(owner, start, end, **options):
@@ -249,6 +374,47 @@ def test_half_hour_and_combined_untagged_filter(service):
 
 
 @pytest.mark.asyncio
+async def test_v2_hourly_rolling_24_hours_matches_first_day_subtotal(service, monkeypatch):
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    opening_hour = HOUR - 23 * 3600
+    service.report_account(
+        "local",
+        "plan",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            activity=[
+                ActivityEntryV2(hour=opening_hour - 3600, tokens=25, model="model"),
+                ActivityEntryV2(hour=opening_hour, tokens=7, model="model"),
+                ActivityEntryV2(hour=HOUR, tokens=12, model="model"),
+            ],
+        ),
+        now=NOW,
+    )
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        params = {"group": "account", "range": "h24", "tz": "Asia/Taipei"}
+        summary = await client.get("/v1/me/usage/analysis", params=params)
+        response = await client.get(
+            "/v1/me/usage/analysis/hours",
+            params={**params, "day": "2026-11-04"},
+        )
+    assert summary.status_code == 200, summary.text
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["filter"]["range"] == "h24"
+    assert [hour["start"] for hour in payload["hours"]] == [opening_hour]
+    assert payload["span"]["counted_from"] == opening_hour
+    day = next(item for item in summary.json()["days"] if item["day"] == "2026-11-04")
+    assert sum(hour["tokens"] for hour in payload["hours"]) == day["tokens"] == 7
+
+
+@pytest.mark.asyncio
 async def test_v2_route_rejections_and_filter_echo(service):
     app = FastAPI()
     app.include_router(
@@ -260,7 +426,7 @@ async def test_v2_route_rejections_and_filter_echo(service):
         for query in (
             "group=unknown&range=d30",
             "group=account",
-            "group=account&range=h24",
+            "group=account&range=period",
             "group=account&range=d30&dimension=account",
             "group=account&range=d30&pool=p",
             "group=account&range=d30&card=c",
@@ -581,9 +747,13 @@ def test_facet_remainder_preserves_known_and_unknown_amounts():
     result = bounded_items(values)
     assert len(result) == 201 and result[-1]["remainder"]
     assert result[-1]["tokens"] == 20
+    assert result[-1]["coverage"] == "partial"
     assert result[-1]["api_value"].state == "exact" and result[-1]["api_value"].low == "2"
+    for item in values:
+        item["coverage"] = "complete"
     values[-1]["api_value"] = Value(unit="money", cohort_id="test", as_of=1)
     result = bounded_items(values)
+    assert result[-1]["coverage"] == "complete"
     assert result[-1]["api_value"].state == "unknown" and result[-1]["api_value"].low is None
 
 

@@ -50,8 +50,13 @@ class CountsFold:
                     self.sums[name] += value
 
     def result(self):
+        counts = {
+            name: None if name in self.missing else value for name, value in self.sums.items()
+        }
+        requests, failed = counts["requests"], counts["failed"]
         return {
-            **{name: None if name in self.missing else value for name, value in self.sums.items()},
+            **counts,
+            "failure_pct": failed * 100 / requests if requests and failed is not None else None,
             "last_at": self.last_at,
             "coverage": "partial" if self.coverage or self.missing else "complete",
         }
@@ -111,6 +116,7 @@ class ClassesFold:
                     self.unsplit_unknown = True
 
     def result(self):
+        unpriced = sum(self.unpriced.values())
         return {
             "items": [
                 {
@@ -119,15 +125,20 @@ class ClassesFold:
                     "cost_low_usd": endpoint(self.low[kind]),
                     "cost_high_usd": endpoint(self.high[kind]),
                     "unpriced_tokens": self.unpriced[kind],
+                    "priced_tokens": max(0, self.tokens[kind] - self.unpriced[kind]),
                 }
                 for kind in KINDS
             ],
             "unpriced_tokens": dict(self.unpriced),
             "unsplit_tokens": self.unsplit,
+            "unknown_tokens": unpriced + self.unsplit,
             "unsplit_cost": {
                 "low": endpoint(self.unsplit_low),
                 "high": None if self.unsplit_unknown else endpoint(self.unsplit_high),
             },
+            "unknown_cost_high_usd": None
+            if unpriced or self.unsplit_unknown
+            else endpoint(self.unsplit_high),
             "basis": "price_table_estimate",
         }
 
@@ -203,7 +214,9 @@ class ScopeFold:
             "payback": priced["payback"],
         }
         if self.card_ids is not None:
-            result.update(tokens=None, requests=None, failed=None, coverage="partial")
+            result.update(
+                tokens=None, requests=None, failed=None, failure_pct=None, coverage="partial"
+            )
         if not payment:
             for name in ("paid", "payback"):
                 result[name] = Value(
@@ -502,12 +515,13 @@ class AnalysisFold:
                     ],
                 }
             )
-        facets = {
-            dimension: bounded_items(
-                [{"key": key, **value.result(payment=False)} for key, value in entries.items()]
-            )
-            for dimension, entries in self.facets.items()
-        }
+        facets = {}
+        model_share_rows = []
+        for dimension, entries in self.facets.items():
+            items = [{"key": key, **value.result(payment=False)} for key, value in entries.items()]
+            if dimension == "model":
+                model_share_rows = items
+            facets[dimension] = bounded_items(items)
         days = []
         for key, value in sorted(self.days.items(), reverse=True):
             hours = []
@@ -562,6 +576,7 @@ class AnalysisFold:
             ],
             "groups": bounded_items(groups),
             "facets": facets,
+            "model_share_rows": model_share_rows,
             "heat": [{"slot": key, **value.result()} for key, value in self.heat.items()],
             "days": days,
             "classes": self.classes.result(),
@@ -605,17 +620,23 @@ def bounded_items(items):
             "cohort_id": values[0].cohort_id + ":remainder",
         }
     )
+    counts = {
+        name: None
+        if any(item[name] is None for item in remainder)
+        else sum(item[name] for item in remainder)
+        for name in ("tokens", "requests", "failed")
+    }
+    requests, failed = counts["requests"], counts["failed"]
     return [
         *ordered[:200],
         {
             "key": None,
             "remainder": True,
             "api_value": value,
-            **{
-                name: None
-                if any(item[name] is None for item in remainder)
-                else sum(item[name] for item in remainder)
-                for name in ("tokens", "requests", "failed")
-            },
+            **counts,
+            "failure_pct": failed * 100 / requests if requests and failed is not None else None,
+            "coverage": "complete"
+            if all(item.get("coverage") == "complete" for item in remainder)
+            else "partial",
         },
     ]

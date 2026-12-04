@@ -13,6 +13,7 @@ from omnigent.server.routes.agent_quota import create_agent_quota_router
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.usage_hours_store import HourRow, UsageHoursStore
+from omnigent.stores.usage_pool_store import UsagePoolStore
 from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
 from omnigent.usage.activity import MarkSettings, attributed_rows, error_mark, summarize
 from omnigent.usage.contract import ActivityEntryV2, UsagePeriodView, UsageReport, UsageReportV2
@@ -1199,3 +1200,364 @@ def test_ten_reads_without_reports_keep_cost_receipt_time(service):
         for accounts in readings
     ]
     assert stamps == [int(NOW)] * 10
+
+
+@pytest.mark.asyncio
+async def test_activity_chart_is_optional_and_projects_both_units(service, monkeypatch):
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW)
+    service.report_account(
+        "local",
+        "gateway",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            windows=[
+                {
+                    "id": "week",
+                    "kind": "weekly",
+                    "window_minutes": 10080,
+                    "resets_at": HOUR + 6 * 86400,
+                    "percent_used": 10,
+                }
+            ],
+            activity=[
+                ActivityEntryV2(hour=HOUR - 3600, model="m", tokens=20, cost_usd=1.25),
+                ActivityEntryV2(hour=HOUR, model="m", tokens=30),
+                ActivityEntryV2(hour=HOUR - 86400, model="m", tokens=40, cost_usd=2),
+            ],
+        ),
+        now=NOW,
+    )
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        read = {"account": "gateway", "range": "today"}
+        plain = await client.get("/v1/me/usage/activity", params=read)
+        projected = await client.get("/v1/me/usage/activity", params={**read, "chart": "true"})
+        period = await client.get(
+            "/v1/me/usage/activity", params={**read, "range": "period", "chart": "true"}
+        )
+        unscoped = await client.get("/v1/me/usage/activity", params={"chart": "true"})
+    assert plain.status_code == projected.status_code == 200
+    item = projected.json()["accounts"][0]
+    chart = item.pop("chart")
+    assert item == plain.json()["accounts"][0]
+    assert chart["bucket_unit"] == "hour"
+    assert chart["mark"] == "≥"
+    assert chart["money"][-1] == {"at": HOUR, "now": 1.25, "previous": 2, "bucket": None}
+    assert chart["tokens"][-1] == {"at": HOUR, "now": 50, "previous": 40, "bucket": 30}
+    assert unscoped.status_code == 422
+    assert period.status_code == 200
+    own_period = period.json()["accounts"][0]
+    assert own_period["span"]["requested_from"] == HOUR - 86400
+    assert own_period["chart"]["bucket_unit"] == "day"
+    assert own_period["chart"]["tokens"][-1]["now"] == 90
+    assert item["hosts"][0]["share_pct"] == 100
+    schema = app.openapi()
+    issues = schema["paths"]["/v1/me/usage/issues"]["get"]
+    assert issues["operationId"] == "read_activity_v1_me_usage_issues_get"
+    assert "chart" not in {parameter["name"] for parameter in issues["parameters"]}
+    assert (
+        schema["paths"]["/v1/me/usage/activity"]["get"]["responses"]["200"]["content"][
+            "application/json"
+        ]["schema"]["$ref"]
+        == "#/components/schemas/UsageActivityView"
+    )
+
+
+@pytest.mark.asyncio
+async def test_board_activity_returns_selected_totals_and_host_shares(service, monkeypatch):
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW)
+    east, west = "east", "west"
+    first = [
+        ActivityEntryV2(
+            hour=HOUR - 3600,
+            model="model-a",
+            host=east,
+            tokens=1_000_000,
+            cost_usd=4,
+            requests=10,
+            failed=1,
+        ),
+        ActivityEntryV2(hour=HOUR, host=east, tokens=0, cost_usd=6, coverage="partial"),
+        ActivityEntryV2(hour=HOUR - 86400, host=east, tokens=400, cost_usd=1),
+    ]
+    second = [
+        ActivityEntryV2(
+            hour=HOUR,
+            model="model-a",
+            host=east,
+            tokens=1_000_000,
+            cost_usd=0,
+            requests=30,
+            failed=3,
+        ),
+        ActivityEntryV2(
+            hour=HOUR,
+            model="model-b",
+            host=west,
+            tokens=1_000_000,
+            cost_usd=90,
+            cost_basis="list",
+            requests=10,
+            failed=0,
+        ),
+        ActivityEntryV2(hour=HOUR - 86400, host=west, tokens=300, cost_usd=2),
+    ]
+    excluded = [ActivityEntryV2(hour=HOUR, host=east, tokens=20_000_000, cost_usd=99)]
+    for owner, key, rows in [
+        ("local", "first", first),
+        ("local", "second", second),
+        ("local", "hidden", excluded),
+        ("another-owner", "foreign", excluded),
+    ]:
+        service.report_account(
+            owner, key, UsageReportV2(schema_version=2, observed_at=NOW, activity=rows), now=NOW
+        )
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        params = {"range": "today", "board_account": ["first", "second", "foreign"]}
+        response = await client.get("/v1/me/usage/activity", params={**params, "chart": "true"})
+        assert response.status_code == 200
+        conflict = await client.get("/v1/me/usage/activity", params={**params, "account": "first"})
+        assert conflict.status_code == 422
+        own = await client.get(
+            "/v1/me/usage/activity", params={"range": "today", "account": "first"}
+        )
+        assert own.status_code == 200
+    result = response.json()
+    assert {item["account"] for item in result["accounts"]} == {"first", "second"}
+    board = result["board"]
+    assert board["totals"]["tokens"] == 3_000_000
+    assert board["totals"]["cost_usd"] == 100
+    assert board["totals"]["failure_pct"] == 8
+    metered = board["totals"]["metered"]
+    assert metered["cost_usd"] == 10
+    assert metered["tokens"] == 2_000_000
+    assert metered["covered_cost_usd"] == 4
+    assert metered["per_million"] == 2
+    assert metered["cost_coverage_pct"] == 40
+    assert metered["partial_rows"] == 1
+    assert (metered["requests"], metered["failed"], metered["failure_pct"]) == (40, 4, 10)
+    assert {host["host_id"]: (host["tokens"], host["share_pct"]) for host in board["hosts"]} == {
+        east: (2_000_000, 67),
+        west: (1_000_000, 33),
+    }
+    assert board["chart"]["money"][-1]["now"] == 10
+    assert board["chart"]["money"][-1]["previous"] == 3
+    assert board["chart"]["tokens"][-1]["now"] == 3_000_000
+    assert board["chart"]["tokens"][-1]["previous"] == 700
+    host = own.json()["accounts"][0]["hosts"][0]
+    assert (host["tokens"], host["share_pct"]) == (1_000_000, 100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unset_meter", [False, True], ids=["no-link", "unset-meter"])
+async def test_pool_spend_uses_visible_accounts_and_four_local_windows(
+    service, db_uri, monkeypatch, unset_meter
+):
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW)
+    monkeypatch.setattr("omnigent.usage.analysis_v2.time.time", lambda: NOW)
+
+    service.pool_store = UsagePoolStore(db_uri)
+    settings = {"codexRoutePools": {"gateway-route": "codex", "other-route": "native:codex"}}
+    if unset_meter:
+        monkeypatch.setattr(
+            "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+            lambda *args, **kwargs: "codex-native",
+        )
+        settings["presets"] = [
+            {
+                "id": "native",
+                "name": "Native",
+                "links": [{"agent": "native-agent", "model": "native-model", "meter": None}],
+            }
+        ]
+    service.preferences.replace_session_choice(
+        "local",
+        settings,
+        service.preferences.session_choice("local")["revision"],
+    )
+    if unset_meter:
+        assert service._activity_meters("local") == {("codex", "native-model"): {None}}
+    service.hours_store.add_turn(
+        "local",
+        "native:codex",
+        HOUR,
+        "native-model",
+        "native-host",
+        "metered",
+        True,
+        10,
+        0,
+        0,
+        2,
+        12,
+        4,
+    )
+
+    def entry(hour, price, *, coverage="complete", model="example-model"):
+        return ActivityEntryV2(
+            hour=hour,
+            model=model,
+            tokens=100,
+            cost_basis="list",
+            cost_usd=price,
+            coverage=coverage,
+        )
+
+    for owner, account, rows in [
+        (
+            "local",
+            "visible",
+            [
+                entry(HOUR, 2, coverage="partial"),
+                entry(HOUR - 23 * 3600, 3),
+                entry(HOUR - 24 * 3600, 7),
+                entry(HOUR - 5 * 86400, 11),
+                entry(HOUR - 8 * 86400, 13),
+                entry(HOUR - 31 * 86400, 17),
+            ],
+        ),
+        ("local", "hidden", [entry(HOUR, 99)]),
+        ("another-owner", "visible", [entry(HOUR, 99)]),
+    ]:
+        service.report_account(
+            owner,
+            account,
+            UsageReportV2(schema_version=2, observed_at=NOW, activity=rows),
+            now=NOW,
+        )
+    app = FastAPI()
+    service.report_account(
+        "local",
+        "codex",
+        UsageReportV2(
+            schema_version=2, observed_at=NOW, product="codex", activity=[entry(HOUR, 99)]
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        "local",
+        "hidden-linked",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "pool_relation": {
+                    "parent_account_id": "visible",
+                    "pool_id": "example:linked",
+                    "channel": "usage",
+                    "effective_from_hour": HOUR,
+                },
+                "activity": [entry(HOUR, 99, model="linked-model")],
+            }
+        ),
+        now=NOW,
+    )
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v1/me/usage/activity/spend",
+            params={"tz": "Asia/Taipei", "board_account": ["visible", "native:codex:2"]},
+        )
+        assert response.status_code == 200
+        amounts = response.json()
+        assert {key: amount["formatted"]["low"] for key, amount in amounts.items()} == {
+            "today": "6.00",
+            "h24": "9.00",
+            "d7": "27.00",
+            "d30": "40.00",
+        }
+        assert all(amount["state"] == "partial" for amount in amounts.values())
+        analysis = await client.get(
+            "/v1/me/usage/analysis",
+            params={"tz": "Asia/Taipei", "range": "h24", "group": "account"},
+        )
+        assert analysis.status_code == 200
+        payload = analysis.json()
+        assert payload["filter"]["range"] == "h24"
+        assert {item["key"] for item in payload["groups"]} >= {"visible", "hidden"}
+
+
+@pytest.mark.asyncio
+async def test_pool_spend_preserves_known_subtotal_when_tokens_are_missing(service, monkeypatch):
+    monkeypatch.setattr("omnigent.usage.analysis_v2.time.time", lambda: NOW)
+    service.report_account(
+        "local",
+        "plan",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            activity=[
+                ActivityEntryV2(
+                    hour=HOUR, model="priced", tokens=100, cost_basis="list", cost_usd=2
+                ),
+                ActivityEntryV2(
+                    hour=HOUR,
+                    model="incomplete",
+                    coverage="partial",
+                    cost_basis="list",
+                    cost_usd=2,
+                ),
+            ],
+        ),
+        now=NOW,
+    )
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None), prefix="/v1"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            "/v1/me/usage/activity/spend", params={"board_account": "plan"}
+        )
+        assert response.status_code == 200
+        assert response.json()["today"] == {
+            "state": "partial",
+            "currency": "USD",
+            "formatted": {"low": "4.00", "high": None},
+        }
+        analysis = await client.get(
+            "/v1/me/usage/analysis",
+            params={"group": "account", "range": "today", "account": "plan"},
+        )
+        assert analysis.status_code == 200
+        assert analysis.json()["totals"]["api_value"]["state"] == "unknown"
+
+
+def test_activity_returns_fee_and_metered_efficiency_for_the_owner(service):
+    service.preferences.patch_namespace(OWNER, "usage_context", {"board": {"fees": {"fee": 20}}})
+    service.report_account(
+        OWNER,
+        "fee",
+        UsageReportV2(
+            schema_version=2,
+            observed_at=NOW,
+            activity=[
+                ActivityEntryV2(
+                    hour=HOUR, model="m", tokens=2_000_000, cost_usd=8, requests=10, failed=3
+                )
+            ],
+        ),
+        now=NOW,
+    )
+    (amount,) = service.activity(OWNER, range_key="d30", account="fee", now=NOW)["accounts"]
+    assert amount["fee_per_million"] == 10
+    assert amount["totals"]["failure_pct"] == 30
+    assert amount["totals"]["metered"]["per_million"] == 4

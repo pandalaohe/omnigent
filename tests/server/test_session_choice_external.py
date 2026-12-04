@@ -7,11 +7,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import count
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.session_choice import (
     CHOICE_LABEL,
@@ -236,6 +239,81 @@ async def test_failed_child_excludes_only_its_host_and_preserves_real_expiry(
     await env.client.post(f"/v1/sessions/{first['id']}/events", json=event)
     request = await context_request(env.app, RESERVED_USER_LOCAL, HOST, settings, env.parent)
     assert request.link_exclusions == {env.agents[0]["id"]: now + 600}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ["failure_detail", "output"])
+@pytest.mark.parametrize(
+    ("code", "expected_pool"),
+    [
+        ("stop", "pool-0"),
+        ("follow_rejected", "pool-0"),
+        ("reviewer_unavailable", "pool-0"),
+        ("nothing_admits", "pool-1"),
+    ],
+    ids=["stop", "follow_rejected", "reviewer_unavailable", "nothing_admits"],
+)
+async def test_only_nothing_admits_excludes_the_external_link(
+    quota_runner, monkeypatch, code, expected_pool, payload
+):
+    env = quota_runner
+    rule = save_external(env, exhaustionCode="nothing_admits")
+    first = await create(
+        env, **({"harness_override": "codex-native"} if payload == "output" else {})
+    )
+    assert first.status_code == 201, first.text
+    child = first.json()
+    assert child["session_choice"]["pool"] == "pool-0"
+    child_id = child["id"]
+    refusal = f"[{rule['refusalPrefix']}:{code} clears_at=-]"
+    if payload == "output":
+        from omnigent.harnesses.codex_native.forwarder import _post_status
+
+        assert env.store.get_conversation(child_id).harness_override == "codex-native"
+        binding = "test-codex-route-runner"
+        env.store.clear_runner_id(child_id)
+        assert env.store.set_runner_id(child_id, token_bound_runner_id(binding))
+        with monkeypatch.context() as patch:
+            patch.setitem(env.client.headers, RUNNER_TUNNEL_TOKEN_HEADER, binding)
+            turn = {
+                "response_id": "refused-turn",
+                "input_id": "refused-input",
+                "native_generation": 1,
+            }
+            assert await _post_status(env.client, child_id, "running", **turn)
+            observer = AsyncMock(wraps=observe_external_admission)
+            patch.setattr(
+                "omnigent.server.session_choice_runtime.observe_external_admission", observer
+            )
+            assert await _post_status(env.client, child_id, "failed", output=refusal, **turn)
+            observer.assert_awaited_once()
+            observed = observer.await_args
+            assert observed is not None
+            assert observed.args[1].id == child_id
+            assert observed.args[2] == refusal and observed.kwargs["status"] == "failed"
+            assert observed.kwargs["from_runner"] is True
+    else:
+        response = await env.client.post(
+            f"/v1/sessions/{child_id}/events",
+            json={
+                "type": "external_session_status",
+                "data": {
+                    "status": "failed",
+                    "response_id": "refused-turn",
+                    "failure_detail": refusal,
+                },
+            },
+        )
+        assert response.status_code == 202, response.text
+    env.store.set_session_live_status(child_id, "idle")
+
+    next_child = await create(env)
+    assert next_child.status_code == 201, next_child.text
+    choice = next_child.json()["session_choice"]
+    assert choice["pool"] == expected_pool
+    assert [entry["why"] for entry in choice["skipped"]] == (
+        ["excluded"] if code == "nothing_admits" else []
+    )
 
 
 @pytest.mark.asyncio
@@ -469,16 +547,36 @@ async def test_external_stop_exemption_shared_paths_and_running_attribution(
     assert tile_of_session(conv, settings, readings, {}) is None
     assert stopped_line(env.app, conv) is None
     refuse_if_stopped(env.app, conv)
-    post = AsyncMock(return_value={"queued": False})
-    monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
-    await enforce_stop_lines(env.app)
-    post.assert_not_awaited()
     running = running_pools(
         env.app, RESERVED_USER_LOCAL, settings, session_products(env.app, settings), env.now
     )
     identity = next(row for row in running.identities if row.session_id == conv.id)
     assert identity.pool == "account-a"
     assert running["account-a"] == (conv.id,)
+
+    control_agent = await create_test_agent(
+        client,
+        name="locally-admitted",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    control = env.store.create_conversation(
+        agent_id=control_agent["id"],
+        host_id=HOST,
+        workspace="/opt/work/omnigent/fork/session-choice",
+        labels={CHOICE_LABEL: json.dumps({"pool": "account-a"})},
+    )
+    env.store.set_runner_id(control.id, "c" * 32)
+    env.store.touch_runner_liveness(["c" * 32], int(env.now))
+    env.store.set_session_live_status(control.id, "running")
+    control_line = stopped_line(env.app, env.store.get_conversation(control.id))
+    assert control_line is not None and control_line.state == "stop"
+    post = AsyncMock(return_value={"queued": False})
+    monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
+    await enforce_stop_lines(env.app)
+    assert [(call.args[1], call.args[2].type) for call in post.await_args_list] == [
+        (control.id, "stop_session")
+    ]
+
     # Another host and a disabled rule retain the previous enforcing tile.
     assert (
         tile_of_session(replace(conv, host_id="other-host"), settings, readings, {}) == "account-a"
@@ -489,34 +587,79 @@ async def test_external_stop_exemption_shared_paths_and_running_attribution(
     assert tile_of_session(conv, disabled, readings, {}) == "account-a"
 
 
-@pytest.mark.asyncio
-async def test_native_hook_and_event_start_use_external_exemption(stop_env, client):
-    env = stop_env
+@pytest.fixture
+async def external_stop_session(stop_env, client):
+    """Bind the same session for the stopped control and delegated request."""
     agent = await create_test_agent(
         client,
         name="external-gate",
         executor={"type": "omnigent", "config": {"harness": "codex-native"}},
     )
-    bind_session_to_agent(env, agent["id"])
-    env.value["externalAdmission"] = [{**RULE, "agent": agent["id"]}]
+    bind_session_to_agent(stop_env, agent["id"])
+    return stop_env
+
+
+def delegate_stop_to_external_router(env):
+    env.value["externalAdmission"] = [{**RULE, "agent": env.conv.agent_id}]
     env.prefs.replace_session_choice(
         RESERVED_USER_LOCAL, env.value, env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
     )
-    response = await client.post(
-        f"/v1/sessions/{env.conv.id}/policies/evaluate",
-        json={"event": {"type": "PHASE_REQUEST", "data": {}}},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json().get("reason") != "quota_stopped"
-    for event in ("message", "compact"):
-        response = await client.post(
-            f"/v1/sessions/{env.conv.id}/events",
-            json={
-                "type": event,
-                "data": {"role": "user", "content": [{"type": "input_text", "text": "work"}]},
-            },
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["message", "compact"], ids=["turn-start", "compaction"])
+async def test_event_uses_external_stop_exemption(
+    external_stop_session, client, monkeypatch, event
+):
+    from omnigent.server.routes._sessions.orchestration import _SessionEventDispatchResult
+    from omnigent.server.routes.sessions import routes_events
+
+    env = external_stop_session
+    if event == "message":
+        initialized = httpx.Response(
+            200, json={}, request=httpx.Request("POST", "https://runner.example.test/v1/sessions")
         )
-        assert "quota_stopped" not in response.text
+        runner = SimpleNamespace(post=AsyncMock(return_value=initialized))
+        monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=runner))
+        monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock())
+        dispatch = AsyncMock(
+            return_value=_SessionEventDispatchResult(item_id=None, pending_id=None)
+        )
+        monkeypatch.setattr(routes_events, "_dispatch_session_event_to_runner", dispatch)
+    else:
+        dispatch = AsyncMock(return_value=httpx.Response(200))
+        monkeypatch.setattr(routes_events, "_forward_session_change_to_runner", dispatch)
+    url = f"/v1/sessions/{env.conv.id}/events"
+    body = {
+        "type": event,
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "work"}]},
+    }
+    stopped = await client.post(url, json=body)
+    assert stopped.status_code == 409, stopped.text
+    assert stopped.json()["error"]["code"] == "quota_stopped"
+    dispatch.assert_not_awaited()
+
+    delegate_stop_to_external_router(env)
+    delegated = await client.post(url, json=body)
+    assert delegated.status_code == 202, delegated.text
+    dispatch.assert_awaited_once()
+    forwarded = dispatch.await_args
+    assert forwarded is not None and forwarded.args[0] == env.conv.id
+
+
+@pytest.mark.asyncio
+async def test_native_prompt_uses_external_stop_exemption(external_stop_session, client):
+    env = external_stop_session
+    url = f"/v1/sessions/{env.conv.id}/policies/evaluate"
+    body = {"event": {"type": "PHASE_REQUEST", "data": {}}}
+    stopped = await client.post(url, json=body)
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json() == {"result": "POLICY_ACTION_DENY", "reason": "quota_stopped"}
+
+    delegate_stop_to_external_router(env)
+    delegated = await client.post(url, json=body)
+    assert delegated.status_code == 200, delegated.text
+    assert delegated.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
 def test_scope_isolation_models_and_config_removal():

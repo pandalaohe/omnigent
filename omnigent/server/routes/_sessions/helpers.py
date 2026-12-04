@@ -5209,10 +5209,12 @@ def _publish_elicitation_resolved(
         mutually exclusive on the wire.
     :param answered_by: Parent session attribution and rationale for a verdict.
     """
+    from omnigent.server.child_approvals import cancel_deadline
     from omnigent.server.terminal_agent_access import release_terminal_access_request
 
     if answered_by is None:
         answered_by = _elicitation_answer_actor(session_id, elicitation_id)
+    cancel_deadline(session_id, elicitation_id)
     release_terminal_access_request(session_id, elicitation_id)
     payload: dict[str, Any] = {
         "type": "response.elicitation_resolved",
@@ -15096,6 +15098,7 @@ async def _member_snapshot_labels(
     project_config: dict | None = None,
     master: dict | None = None,
     model_groups: Mapping[str, frozenset[str]] | None = None,
+    model_controls: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """
     Resolve one session's member-snapshot labels, or ``{}`` for a 1-member agent.
@@ -15130,6 +15133,9 @@ async def _member_snapshot_labels(
         supplies unset member values. ``None`` skips the project layers.
     :param master: The owner's ``calling_defaults`` master table. ``None``
         skips the master layer.
+    :param model_controls: The owner's ``agent_controls`` document, so a
+        member's model gets the same rule the runner will apply at dispatch.
+        ``None`` resolves the saved ids unchanged.
     :returns: ``{label_key: value}``, including the session lock label;
         empty for a 1-member agent.
     :raises OmnigentError: 400 when a member's label key or value would
@@ -15263,7 +15269,7 @@ async def _member_snapshot_labels(
         catalogs = dict(zip(needed, results, strict=True))
 
     labels: dict[str, str] = {}
-    from omnigent.server.model_resolution import ResolutionContext
+    from omnigent.server.model_resolution import ResolutionContext, member_size_fallback_note
 
     model_notes = []
     for role, entry, reason in prepared:
@@ -15280,12 +15286,30 @@ async def _member_snapshot_labels(
                         _member_model_id(default_row) if default_row is not None else None
                     )
                 else:
+                    setting = f"member:{role}"
                     context = ResolutionContext(
-                        host, {harness: {"models": rows}}, model_groups or {}
+                        host,
+                        {harness: {"models": rows}},
+                        model_groups or {},
+                        controls=model_controls,
                     )
-                    evidence = context.resolve(harness, model, f"member:{role}")
-                    entry["model"] = evidence.model
-                    model_notes.extend(note.payload() for note in context.notes)
+                    evidence = context.resolve(harness, model, setting)
+                    mapped_model = evidence.model
+                    if (
+                        mapped_model != model
+                        and len(encode_member_entry({**entry, "model": mapped_model}))
+                        > MEMBER_LABEL_VALUE_MAX_CHARS
+                    ):
+                        # The label cap is a persistence boundary, not a reason to
+                        # break the joint launch: keep the saved model and record
+                        # the rule that could not fit.
+                        entry["model"] = model
+                        model_notes.append(
+                            member_size_fallback_note(setting, model, mapped_model, host).payload()
+                        )
+                    else:
+                        entry["model"] = evidence.model
+                        model_notes.extend(note.payload() for note in context.notes)
         if reason is not None:
             entry["unavailable"] = reason
         key = member_label_key(role)

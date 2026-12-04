@@ -10,6 +10,7 @@ import { testAgent } from "@/test/agentFixtures";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
 import { fetchSandboxProfiles, SANDBOX_PROFILES_QUERY_KEY } from "@/lib/sandboxProfilesApi";
 import type * as SandboxProfilesModule from "@/lib/sandboxProfilesApi";
+import type { CallingDefaultsResolution } from "@/lib/callingDefaultsApi";
 
 vi.mock("@/lib/sandboxProfilesApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SandboxProfilesModule>()),
@@ -10325,6 +10326,66 @@ describe("NewChatLandingScreen", () => {
     const [, init] = authenticatedFetchMock.mock.calls[0];
     const body = JSON.parse((init as RequestInit).body as string) as Record<string, unknown>;
     expect(body.host_type).toBe("managed");
+    expect(body.sandbox_provider).toBe("e2b");
+  });
+
+  it("re-resolves the seed when the sandbox provider changes and ignores the old response", async () => {
+    let finishModal!: (value: CallingDefaultsResolution) => void;
+    resolveCallingDefaultsMock.mockImplementation((options = {}) => {
+      if (options.sandboxProvider === "modal") {
+        return new Promise((resolve) => {
+          finishModal = resolve;
+        });
+      }
+      return Promise.resolve({
+        agent_id: "a2",
+        harness: "codex-native",
+        model: "model/A",
+        default_model: "model/C",
+        effort: null,
+        sources: {},
+        problems: [{ field: "model", setting: "default", message: "Current catalog notice" }],
+      });
+    });
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderLanding({
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "modal",
+      sandbox_providers: ["modal", "e2b"],
+    });
+    selectAgent("a2");
+    await waitFor(() => expect(finishModal).toBeDefined());
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option-e2b"));
+    await waitFor(() =>
+      expect(resolveCallingDefaultsMock).toHaveBeenCalledWith(
+        expect.objectContaining({ sandboxProvider: "e2b" }),
+      ),
+    );
+    const problems = await screen.findByTestId("new-chat-landing-calling-problems");
+    expect(problems).toHaveTextContent("Current catalog notice");
+    await act(async () =>
+      finishModal({
+        agent_id: "a2",
+        harness: "codex-native",
+        model: "model/old",
+        default_model: "model/old",
+        effort: null,
+        sources: {},
+        problems: [{ field: "model", setting: "default", message: "Old catalog notice" }],
+      }),
+    );
+    expect(problems).toHaveTextContent("Current catalog notice");
+    expect(problems).not.toHaveTextContent("Old catalog notice");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "build" } });
+    fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
+    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledTimes(1));
+    const body = JSON.parse(
+      (authenticatedFetchMock.mock.calls[0][1] as RequestInit).body as string,
+    );
     expect(body.sandbox_provider).toBe("e2b");
   });
 

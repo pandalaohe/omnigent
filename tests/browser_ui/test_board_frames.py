@@ -152,7 +152,7 @@ def test_signed_in_boards_and_ancestor_boundaries(browser: Browser, frame_origin
         page = context.new_page()
         for path, role, name in [
             ("/frame/task-board", "navigation", "Board views"),
-            ("/frame/usage/board", "heading", "Usage board"),
+            ("/frame/usage/board", "heading", "Usage"),
         ]:
             page.goto(parent + "/mount?url=" + board + path)
             frame = page.frame_locator("iframe")

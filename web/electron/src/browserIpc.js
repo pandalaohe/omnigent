@@ -323,6 +323,180 @@ async function measureWebContentsContentWidth(webContents) {
   }
 }
 
+const MAX_FAVICON_BYTES = 16 * 1024;
+const MAX_FAVICON_REDIRECTS = 5;
+const FAVICON_FETCH_TIMEOUT_MS = 5000;
+const viewFavicons = new WeakMap();
+
+const FAVICON_CREDENTIAL_PART = new RegExp(
+  [
+    "token|secret|passw|signature|credential|verifier|api[-_]?key|sess(ion)?[-_]?id",
+    "saml(request|response|art)",
+    "(access|auth(?:orization)?|oauth|login|pass|private|secure|signing)[-_.]?(code|key|pwd|sig|ticket)",
+  ].join("|"),
+  "i",
+);
+const FAVICON_CREDENTIAL_NAME = /^(auth|authorization|code|jwt|key|otp|pass|pwd|sid|sig|ticket)$/i;
+
+function decodeCredentialUrlPart(value) {
+  return value.replace(/%([0-7][0-9a-f])/gi, (_match, hex) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+}
+
+function faviconUrlCarriesCredential({ username, password, pathname, search, hash }) {
+  if (username !== "" || password !== "") return true;
+  const pathParams = decodeCredentialUrlPart(pathname)
+    .split("/")
+    .flatMap((segment) => segment.split(";").slice(1));
+  const fragmentQueries = decodeCredentialUrlPart(hash.slice(1))
+    .split(/[?;]/)
+    .filter((part) => part.includes("="));
+  const params = [search, ...fragmentQueries, ...pathParams].flatMap((query) => [
+    ...new URLSearchParams(query.replaceAll(";", "&")).keys(),
+  ]);
+  return params.some(
+    (name) => FAVICON_CREDENTIAL_PART.test(name) || FAVICON_CREDENTIAL_NAME.test(name),
+  );
+}
+
+/**
+ * Validate a candidate favicon declared by a page before selecting or fetching it.
+ *
+ * @param {unknown} value
+ * @returns {{ kind: "data", value: string } | { kind: "remote", url: string } | null}
+ */
+function parseFaviconCandidate(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(trimmed)) {
+    return Buffer.byteLength(trimmed, "utf8") <= MAX_FAVICON_BYTES
+      ? { kind: "data", value: trimmed }
+      : null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      !faviconUrlCarriesCredential(parsed)
+    ) {
+      return { kind: "remote", url: trimmed };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function readBoundedImageResponse(response) {
+  const cancelBody = () => {
+    void response?.body?.cancel?.().catch(() => {});
+  };
+  if (!response?.ok) {
+    cancelBody();
+    return null;
+  }
+  const rawType =
+    typeof response.headers?.get === "function" ? response.headers.get("content-type") : null;
+  const mime = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
+  if (!/^image\/[a-z0-9.+-]+$/.test(mime)) {
+    cancelBody();
+    return null;
+  }
+  const contentLength =
+    typeof response.headers?.get === "function"
+      ? Number(response.headers.get("content-length"))
+      : Number.NaN;
+  if (Number.isFinite(contentLength) && contentLength > MAX_FAVICON_BYTES) {
+    cancelBody();
+    return null;
+  }
+  let buf;
+  if (typeof response.body?.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    const readNextChunk = async () => {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, total);
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_FAVICON_BYTES) {
+          void reader.cancel?.().catch(() => {});
+          return null;
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+      return readNextChunk();
+    };
+    try {
+      buf = await readNextChunk();
+      if (!buf) return null;
+    } catch {
+      void reader.cancel?.().catch(() => {});
+      return null;
+    }
+  } else if (typeof response.arrayBuffer === "function") {
+    const ab = await response.arrayBuffer();
+    if (!ab || ab.byteLength > MAX_FAVICON_BYTES) {
+      cancelBody();
+      return null;
+    }
+    buf = Buffer.from(ab);
+  } else {
+    cancelBody();
+    return null;
+  }
+  const dataUrl = `data:${mime};base64,${buf.toString("base64")}`;
+  return Buffer.byteLength(dataUrl, "utf8") <= MAX_FAVICON_BYTES ? dataUrl : null;
+}
+
+/**
+ * Fetch a remote favicon strictly through the view's own guarded session, checking
+ * navigation policy and credential safety on every hop, returning <=16KiB data:image.
+ */
+async function fetchGuardedFaviconDataUrl({ url, webContents, checkNavigation, signal }) {
+  const sessionFetch = webContents.session?.fetch;
+  if (typeof sessionFetch !== "function") return null;
+  const fetchHop = async (hopUrl, remainingRedirects) => {
+    if (signal?.aborted || webContents.isDestroyed?.()) return null;
+    const candidate = parseFaviconCandidate(hopUrl);
+    if (!candidate || candidate.kind !== "remote") return null;
+    if (checkNavigation) {
+      const verdict = await checkNavigation(candidate.url);
+      if (signal?.aborted || webContents.isDestroyed?.() || !verdict?.ok) return null;
+    }
+    let response;
+    try {
+      response = await sessionFetch.call(webContents.session, candidate.url, {
+        redirect: "manual",
+        credentials: "omit",
+        signal,
+      });
+    } catch {
+      return null;
+    }
+    if (signal?.aborted || webContents.isDestroyed?.()) {
+      void response?.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    if (response && response.status >= 300 && response.status < 400) {
+      const location =
+        typeof response.headers?.get === "function" ? response.headers.get("location") : null;
+      void response.body?.cancel?.().catch(() => {});
+      if (!location || remainingRedirects <= 0) return null;
+      try {
+        return fetchHop(new URL(location, candidate.url).toString(), remainingRedirects - 1);
+      } catch {
+        return null;
+      }
+    }
+    return readBoundedImageResponse(response);
+  };
+  return fetchHop(url, MAX_FAVICON_REDIRECTS);
+}
+
 /**
  * Track URL, title and history changes for the owning renderer, including
  * detached views. Attached once at create time.
@@ -331,11 +505,28 @@ async function measureWebContentsContentWidth(webContents) {
  * @param {string} params.conversationId
  * @param {Electron.WebContents} params.webContents
  * @param {(channel: string, payload: unknown) => void} params.send  window-scoped sender
- * @param {() => { view?: { webContents?: Electron.WebContents }, agentContext?: { revoked?: boolean } } | null | undefined} [params.getEntry]
+ * @param {() => { view?: { webContents?: Electron.WebContents }, agentContext?: { revoked?: boolean }, navigationPolicyEnforced?: boolean } | null | undefined} [params.getEntry]
+ * @param {(url: string) => Promise<{ ok: boolean }>} [params.checkNavigation]
  */
-function attachNavListeners({ conversationId, webContents, send, getEntry }) {
+function attachNavListeners({ conversationId, webContents, send, getEntry, checkNavigation }) {
+  let navGeneration = 0;
+  let faviconFetchSeq = 0;
+  let faviconAbort = null;
+  const cancelFaviconFetch = () => {
+    faviconFetchSeq += 1;
+    if (faviconAbort) {
+      faviconAbort.abort();
+      faviconAbort = null;
+    }
+  };
   const emitPageMetadata = (url, title = webContents.getTitle()) => {
-    send("browser-url-changed", { conversationId, url, title });
+    const faviconUrl = viewFavicons.get(webContents);
+    send(
+      "browser-url-changed",
+      faviconUrl !== undefined
+        ? { conversationId, url, title, faviconUrl }
+        : { conversationId, url, title },
+    );
   };
   const emitUrl = (url) => {
     emitPageMetadata(url);
@@ -345,6 +536,9 @@ function attachNavListeners({ conversationId, webContents, send, getEntry }) {
   // Full main-frame navigation (loadURL, redirects, back/forward, reload).
   webContents.on("did-navigate", (_e, url) => {
     if (!url || url === "about:blank") firstContentWidths.delete(webContents);
+    navGeneration += 1;
+    cancelFaviconFetch();
+    viewFavicons.set(webContents, null);
     emitUrl(url);
   });
   // SPA route changes / hash links / history.pushState within the same doc.
@@ -353,6 +547,64 @@ function attachNavListeners({ conversationId, webContents, send, getEntry }) {
   });
   webContents.on("page-title-updated", (_e, title) => {
     emitPageMetadata(webContents.getURL(), title);
+  });
+  webContents.on("destroyed", cancelFaviconFetch);
+  webContents.on("page-favicon-updated", (_e, favicons) => {
+    cancelFaviconFetch();
+    const candidates = Array.isArray(favicons)
+      ? favicons.map(parseFaviconCandidate).filter(Boolean)
+      : [];
+    const currentUrl = webContents.getURL();
+    if (candidates.length === 0) {
+      viewFavicons.set(webContents, null);
+      if (currentUrl && currentUrl !== "about:blank") emitPageMetadata(currentUrl);
+      return;
+    }
+    if (candidates[0].kind === "data") {
+      viewFavicons.set(webContents, candidates[0].value);
+      if (currentUrl && currentUrl !== "about:blank") emitPageMetadata(currentUrl);
+      return;
+    }
+    const myGen = navGeneration;
+    const myFetchId = faviconFetchSeq;
+    const controller = new AbortController();
+    faviconAbort = controller;
+    const timer = setTimeout(() => controller.abort(), FAVICON_FETCH_TIMEOUT_MS);
+    const tryCandidate = async (index) => {
+      if (
+        index >= candidates.length ||
+        controller.signal.aborted ||
+        webContents.isDestroyed?.() ||
+        myGen !== navGeneration ||
+        myFetchId !== faviconFetchSeq
+      ) {
+        return null;
+      }
+      const candidate = candidates[index];
+      if (candidate.kind === "data") return candidate.value;
+      const fetched = await fetchGuardedFaviconDataUrl({
+        url: candidate.url,
+        webContents,
+        checkNavigation,
+        signal: controller.signal,
+      });
+      return fetched || tryCandidate(index + 1);
+    };
+    void (async () => {
+      let resolved = null;
+      try {
+        resolved = await tryCandidate(0);
+      } finally {
+        clearTimeout(timer);
+        if (faviconAbort === controller) faviconAbort = null;
+      }
+      if (myGen !== navGeneration || myFetchId !== faviconFetchSeq || webContents.isDestroyed?.()) {
+        return;
+      }
+      viewFavicons.set(webContents, resolved);
+      const urlAfter = webContents.getURL();
+      if (urlAfter && urlAfter !== "about:blank") emitPageMetadata(urlAfter);
+    })();
   });
   webContents.on("did-finish-load", () => {
     const url = webContents.getURL();
@@ -757,6 +1009,17 @@ function registerBrowserIpc({
           webContents: r.entry.view.webContents,
           send: g.send,
           getEntry: () => activeRegistry.get(conversationId),
+          checkNavigation: async (faviconUrl) => {
+            const entry = activeRegistry.get(conversationId);
+            if (!entry) return { ok: false };
+            if (!entry.navigationPolicyEnforced) return { ok: true };
+            if (typeof activeRegistry.checkAgentNavigation !== "function") return { ok: true };
+            return await activeRegistry.checkAgentNavigation(
+              conversationId,
+              faviconUrl,
+              entry.agentContext,
+            );
+          },
         });
       }
       // Strip the non-serializable `entry` before it crosses the IPC boundary.
@@ -1168,6 +1431,7 @@ function registerBrowserIpc({
       (webContents.isLoadingMainFrame?.() ?? webContents.isLoading?.() ?? false)
         ? entry.lastRequestedUrl
         : undefined;
+    const faviconUrl = viewFavicons.get(webContents);
     return {
       exists: true,
       hostIsThisMachine: entry.agentContext?.hostIsThisMachine === true,
@@ -1175,6 +1439,7 @@ function registerBrowserIpc({
       ...(entry.agentContext?.hostIsTrustedRemotePreview ? { trustedRemotePreviewHost: true } : {}),
       url,
       title: viewTitle(webContents), // "" once the page is gone
+      ...(faviconUrl !== undefined ? { faviconUrl } : {}),
       ...(pendingUrl ? { pendingUrl } : {}),
       ...readNavState(webContents),
     };

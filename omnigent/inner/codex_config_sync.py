@@ -21,7 +21,7 @@ import yaml
 from omnigent._platform import IS_WINDOWS
 from omnigent.config import load_global_config
 from omnigent.harnesses.codex_native.launch_args import absolute_codex_path
-from omnigent.util.codex_home_lock import ConfigChanged, config_writer, replace_config
+from omnigent.util.codex_home_lock import ConfigChanged, config_writer, had_config, replace_config
 
 _logger = logging.getLogger(__name__)
 _LEAF = "auto_review.extra_policy"
@@ -132,6 +132,22 @@ def _optional_snapshot(path: Path) -> tuple[tuple[int, ...], bytes] | None:
         return None
 
 
+def _target_snapshot(path: Path) -> tuple[tuple[int, ...], bytes]:
+    try:
+        return _snapshot(path)
+    except ValueError as exc:
+        if str(exc) == "CONCURRENT_CHANGE":
+            raise ConfigChanged from exc
+        raise
+
+
+def _optional_target_snapshot(path: Path) -> tuple[tuple[int, ...], bytes] | None:
+    try:
+        return _target_snapshot(path)
+    except FileNotFoundError:
+        return None
+
+
 def _log_conflict(exc: Exception) -> None:
     # Parser/I/O errors can contain provider values; expose only their type.
     reason = str(exc) if type(exc) is ValueError else type(exc).__name__
@@ -196,6 +212,7 @@ def sync_codex_config(
     minimal_config: bool,
     include_credentials: bool,
     locked_gateway: bool = False,
+    update_only: bool = False,
 ) -> SyncResult | None:
     """Refresh permission defaults and apply user-level policy digest pins.
 
@@ -212,7 +229,9 @@ def sync_codex_config(
         return None
     try:
         source_snapshot = _optional_snapshot(source)
-        target_snapshot = _optional_snapshot(target)
+        target_snapshot = _optional_target_snapshot(target)
+        if target_snapshot is None and (update_only or had_config(target)):
+            raise ValueError("CONCURRENT_TARGET_DELETE")
         if source_snapshot is None and target_snapshot is None:
             return None
         source_data = tomllib.loads(source_snapshot[1].decode("utf-8")) if source_snapshot else {}
@@ -258,11 +277,15 @@ def sync_codex_config(
                 raise ValueError("CONCURRENT_SOURCE_CHANGE")
             if target_snapshot is None:
                 # Unlike replace, link refuses a target created concurrently.
-                replace_config(temporary, target)
+                replace_config(temporary, target, expected=None)
             else:
-                if _snapshot(target) != target_snapshot:
+                try:
+                    current_target = _target_snapshot(target)
+                except FileNotFoundError:
+                    raise ConfigChanged from None
+                if current_target != target_snapshot:
                     raise ConfigChanged
-                replace_config(temporary, target)
+                replace_config(temporary, target, expected=target_snapshot[1])
             _logger.info(
                 "Codex config sync: %s", "created" if target_snapshot is None else "updated"
             )

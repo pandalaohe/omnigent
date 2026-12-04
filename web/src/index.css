@@ -134,6 +134,10 @@ select {
   color-scheme: dark;
 }
 
+.dark .light select {
+  color-scheme: light;
+}
+
 select option,
 select optgroup {
   color: var(--popover-foreground);
@@ -159,7 +163,7 @@ select optgroup {
   }
 }
 
-@custom-variant dark (&:is(.dark *));
+@custom-variant dark (&:is(.dark, .dark *):not(.dark .light, .dark .light *));
 /* Touch UI for the mobile layout, whatever the input device. */
 @custom-variant mobile-app {
   @variant max-md {
@@ -455,17 +459,22 @@ select optgroup {
   --status-yellow: var(--warning);
   --status-red: var(--destructive);
   --status-gray: #8e99a4;
-  --chart-1: #3b8ff5;
-  --chart-2: #2272b4;
-  --chart-3: #2ea65c;
-  --chart-4: #d4972a;
-  --chart-5: #8e99a4;
   --radius: 0.5rem;
   --radius-otto-button: 6px;
   --radius-otto-sm: 8px;
   --radius-otto-md: 12px;
   --ease-otto: cubic-bezier(0.34, 1.4, 0.64, 1);
   --duration-otto-fast: 180ms;
+}
+
+/* Light chart tokens apply on `:root` and inside `.dark .light` scoped views. */
+:root,
+.dark .light {
+  --chart-1: #3b8ff5;
+  --chart-2: #2272b4;
+  --chart-3: #2ea65c;
+  --chart-4: #d4972a;
+  --chart-5: #8e99a4;
 }
 
 .dark {
@@ -1201,6 +1210,11 @@ select optgroup {
   transition: none;
 }
 
+.workspace-panel-motion[data-resizing] [data-workspace-tab],
+[data-workspace-tabs-viewport][data-instant-reflow] [data-workspace-tab] {
+  transition-duration: 0s;
+}
+
 [data-workspace-panel-animate] .chat-header {
   transition: right 200ms ease-in-out;
 }
@@ -1921,9 +1935,21 @@ aside[aria-label="Workspace"][data-maximized] {
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-:root:not(.dark) .menu-surface {
+.dark .light [data-slot="popover-content"],
+.dark .light [data-slot="select-content"]:not(.menu-surface),
+.dark .light [role="menu"]:not(.menu-surface),
+.dark .light [data-radix-popper-content-wrapper] > :not(.menu-surface) {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  border-color: var(--border);
+}
+
+.menu-surface,
+.dark .light .menu-surface {
   background-color: #fff;
   border: 1px solid rgb(0 0 0 / 8%);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .dark .menu-surface {

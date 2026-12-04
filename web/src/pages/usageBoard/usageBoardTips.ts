@@ -15,6 +15,7 @@ import {
   windowName,
 } from "./usageBoardFormat";
 import type { UsageTipModel } from "./UsageTip";
+import { t } from "./usageText";
 
 /** The reading a window ring's card shows. */
 export function windowTip(
@@ -24,51 +25,57 @@ export function windowTip(
   options: { pinned: boolean; stale: boolean; auto: boolean },
 ): UsageTipModel {
   const rows: UsageTipModel["rows"] = [];
-  const elapsed =
-    window.window_minutes && window.time_left_s !== null
-      ? Math.max(0, Math.min(100, 100 - (100 * window.time_left_s) / (window.window_minutes * 60)))
-      : null;
+  const elapsed = window.elapsed_pct ?? null;
 
   if (window.percent_used !== null) {
     rows.push({
-      label: "Used",
+      label: t("tipUsed"),
       value: `${formatPercentReading(window.percent_used)}%`,
       bar: window.percent_used,
       tone: options.stale ? "mute" : undefined,
     });
     if (elapsed !== null) {
-      rows.push({ label: "Elapsed", value: `${Math.round(elapsed)}%`, bar: elapsed, tone: "ok" });
+      rows.push({
+        label: t("tipElapsed"),
+        value: `${Math.round(elapsed)}%`,
+        bar: elapsed,
+        tone: "ok",
+      });
     }
   }
   if (window.used_value !== null) {
     rows.push({
-      label: "Now",
+      label: t("tipNow"),
       value: formatUsageValue(window.used_value, window.unit),
     });
     if (window.limit_value !== null) {
       rows.push({
-        label: "Limit",
+        label: t("tipLimit"),
         value: formatUsageValue(window.limit_value, window.unit),
       });
     }
   }
   const dividerBefore = rows.length;
   if (window.resets_at !== null) {
-    rows.push({ label: "Resets", value: formatShortDate(window.resets_at) });
+    rows.push({ label: t("tipResets"), value: formatShortDate(window.resets_at) });
   } else if (window.window_minutes) {
-    rows.push({ label: "Length", value: formatWindowLength(window.window_minutes) });
+    rows.push({ label: t("tipLength"), value: formatWindowLength(window.window_minutes) });
   }
   if (window.time_left_s !== null && window.time_left_s > 0) {
-    rows.push({ label: "Left", value: formatTimeLeft(window.time_left_s) });
+    rows.push({ label: t("tipLeft"), value: formatTimeLeft(window.time_left_s) });
   }
   if (account.windows.filter((item) => item.percent_used !== null).length > 1) {
     rows.push({
-      label: "On the board",
-      value: options.pinned ? "You pinned it" : options.auto ? "Auto, most urgent" : "Auto",
+      label: t("tipOnBoard"),
+      value: options.pinned
+        ? t("tipYouPinned")
+        : options.auto
+          ? t("tipAutoMostUrgent")
+          : t("tipAuto"),
     });
   }
   if (options.stale && account.age_s !== null) {
-    rows.push({ label: "Last read", value: `${formatAge(account.age_s)} ago` });
+    rows.push({ label: t("tipLastRead"), value: t("tipAgo", { age: formatAge(account.age_s) }) });
   }
 
   return {
@@ -84,20 +91,20 @@ export function windowTip(
 export function readingTip(account: UsageAccountView): UsageTipModel {
   const rows: UsageTipModel["rows"] = [];
   if (account.age_s !== null) {
-    rows.push({ label: "Last read", value: `${formatAge(account.age_s)} ago` });
+    rows.push({ label: t("tipLastRead"), value: t("tipAgo", { age: formatAge(account.age_s) }) });
   }
   if (account.read_at !== null) {
-    rows.push({ label: "Read at", value: formatFullDate(account.read_at) });
+    rows.push({ label: t("tipReadAt"), value: formatFullDate(account.read_at) });
   }
   if (account.state === "unknown" || account.state === "stale") {
-    rows.push({ label: "Reason", value: account.reason ?? "No newer read" });
+    rows.push({ label: t("tipReason"), value: account.reason ?? t("tipNoNewerRead") });
   }
   return {
-    title: "Reading",
+    title: t("tipReadingTitle"),
     chip:
       account.freshness === "fresh"
-        ? { label: "Current", tone: "ok" }
-        : { label: "Not read", tone: "mute" },
+        ? { label: t("tipCurrentChip"), tone: "ok" }
+        : { label: t("tileNotRead"), tone: "mute" },
     rows,
   };
 }
@@ -106,11 +113,16 @@ export function readingTip(account: UsageAccountView): UsageTipModel {
 export function renewalTip(epochMs: number, official: boolean): UsageTipModel {
   const days = Math.max(0, Math.ceil((epochMs - Date.now()) / 86_400_000));
   return {
-    title: "Renewal",
-    chip: official ? { label: "From provider", tone: "ok" } : { label: "Set by you", tone: "mute" },
+    title: t("tipRenewalTitle"),
+    chip: official
+      ? { label: t("tipFromProvider"), tone: "ok" }
+      : { label: t("tipSetByYou"), tone: "mute" },
     rows: [
-      { label: "Date", value: formatShortDate(epochMs / 1000) },
-      { label: "In", value: days === 1 ? "1 day" : `${days} days` },
+      { label: t("tipDate"), value: formatShortDate(epochMs / 1000) },
+      {
+        label: t("tipIn"),
+        value: days === 1 ? t("oneDayShort") : t("daysCountShort", { count: days }),
+      },
     ],
   };
 }

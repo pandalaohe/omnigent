@@ -31,23 +31,37 @@ from omnigent.server.agent_quota import (
     UsageStorageUnavailableError,
     UsageWriterConflictError,
 )
-from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider, effective_admin
+from omnigent.server.auth import (
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+    bind_host_is_loopback,
+    effective_admin,
+)
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.server_config import UsageRequestSource, load_server_config
 from omnigent.server.usage_evidence import UsageEvidenceService
 from omnigent.server.usage_price_source import PriceSourceSelection, UsagePriceSource
 from omnigent.server.usage_requests import (
+    UsageRequestIngestResult,
     UsageRequestsError,
     UsageRequestsView,
     fetch_usage_requests,
+    ingest_usage_requests,
+    parse_usage_json_integer,
 )
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.usage_hours_store import UsageReadLimit
+from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.usage.contract import (
+    MAX_USAGE_REQUEST_CURSOR_LENGTH,
+    UsageActivityView,
     UsageAnalysisHoursView,
     UsageAnalysisV2View,
     UsageAnalysisView,
     UsageOverview,
+    UsagePoolSpendView,
     UsageReport,
     UsageReportV2,
     WriteOutcome,
@@ -62,6 +76,7 @@ _Period = Annotated[
     str, Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 ]
 _ACCOUNT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+_AccountKey = Annotated[str, Field(pattern=_ACCOUNT_ID.pattern)]
 _logger = logging.getLogger(__name__)
 _OTLP_CONTENT = {
     "application/x-protobuf": {"schema": {"type": "string", "format": "binary"}},
@@ -133,7 +148,7 @@ async def _usage_report_body(request: Request) -> tuple[Any, dict[str, Any] | No
 
 
 AnalysisGroup = Literal["account", "pool", "model", "card", "host", "agent"]
-AnalysisRange = Literal["today", "d7", "d30", "d90", "custom"]
+AnalysisRange = Literal["today", "h24", "d7", "d30", "d90", "custom"]
 AnalysisAccounts = Annotated[list[str] | None, Query(alias="account", max_length=64)]
 AnalysisModels = Annotated[list[str] | None, Query(alias="model", max_length=64)]
 AnalysisHosts = Annotated[list[str] | None, Query(alias="host", max_length=64)]
@@ -227,6 +242,10 @@ def create_agent_quota_router(
     evidence_service: UsageEvidenceService | None = None,
     evidence_max_body_bytes: int = 1024 * 1024,
     request_source: UsageRequestSource | None = None,
+    requests_store: UsageRequestsStore | None = None,
+    requests_retention_days: int = 90,
+    requests_max_rows: int = 5000,
+    requests_body_limit: int = 4 * 1024 * 1024,
 ) -> APIRouter:
     router = APIRouter()
     from omnigent.server.routes.usage_pricing import create_usage_pricing_router
@@ -532,6 +551,10 @@ def create_agent_quota_router(
         except ValueError:
             await reject_report(owner, account_id)
             raise HTTPException(422, "Invalid usage report") from None
+        retirement = body.quota_lockout_retirement if isinstance(body, UsageReportV2) else None
+        if retirement is not None and retirement.account_id != account_id:
+            await reject_report(owner, account_id)
+            raise HTTPException(422, "quota_lockout_retirement_account_mismatch")
         now = time.time()
         if not accept_snapshot(body.observed_at, now=now):
             await reject_report(owner, account_id)
@@ -580,8 +603,14 @@ def create_agent_quota_router(
             owner, {account.id: account for account in overview.accounts}, overview.generated_at
         )
         overview.accounts = list(effective.values())
+        from omnigent.usage.attention import usage_attention
+
+        overview.attention = usage_attention(overview.accounts) or None
         return JSONResponse(
-            overview.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"}
+            overview.model_dump(
+                mode="json", exclude={"attention"} if overview.attention is None else None
+            ),
+            headers={"Cache-Control": "private, no-store"},
         )
 
     @router.delete("/me/usage/accounts/{account_id}", status_code=204)
@@ -594,8 +623,7 @@ def create_agent_quota_router(
             raise HTTPException(404, "Usage account not found")
         return Response(status_code=204)
 
-    @router.get("/me/usage/activity")
-    @router.get("/me/usage/issues")
+    @router.get("/me/usage/activity", response_model=UsageActivityView)
     async def read_activity(
         request: Request,
         range_key: Annotated[RangeKey, Query(alias="range")] = "d7",
@@ -604,25 +632,96 @@ def create_agent_quota_router(
         tz: str = "UTC",
         account: str | None = None,
         include: Literal["models"] | None = None,
+        chart: bool = False,
+        board_account: Annotated[list[_AccountKey] | None, Query(max_length=256)] = None,
+    ) -> Response:
+        return await activity_or_issues(
+            request,
+            range_key,
+            from_date,
+            to_date,
+            tz,
+            account,
+            include == "models",
+            chart=chart,
+            board_accounts=set(board_account) if board_account else None,
+        )
+
+    @router.get("/me/usage/activity/spend", response_model=UsagePoolSpendView)
+    async def read_activity_spend(
+        request: Request,
+        board_account: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=64)]],
+            Query(min_length=1, max_length=256),
+        ],
+        tz: str = "UTC",
     ) -> Response:
         require_usage()
-        from fastapi.responses import JSONResponse
+        from omnigent.usage.analysis_v2 import read_pool_spend
 
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        issues = request.url.path.endswith("/issues")
+        try:
+            spend = await asyncio.to_thread(
+                read_pool_spend, service, owner, set(board_account), tz, evidence=evidence_service
+            )
+        except (ValueError, ZoneInfoNotFoundError):
+            raise HTTPException(422, "Invalid usage timezone") from None
+        except UsageReadLimit:
+            raise HTTPException(503, "Usage spend is unavailable for this selection") from None
+        return JSONResponse(spend.model_dump(), headers={"Cache-Control": "private, no-store"})
+
+    @router.get("/me/usage/issues", operation_id="read_activity_v1_me_usage_issues_get")
+    async def read_issues(
+        request: Request,
+        range_key: Annotated[RangeKey, Query(alias="range")] = "d7",
+        from_date: Annotated[date | None, Query(alias="from")] = None,
+        to_date: Annotated[date | None, Query(alias="to")] = None,
+        tz: str = "UTC",
+        account: str | None = None,
+        include: Literal["models"] | None = None,
+    ) -> Response:
+        return await activity_or_issues(
+            request, range_key, from_date, to_date, tz, account, include == "models", issues=True
+        )
+
+    async def activity_or_issues(
+        request: Request,
+        range_key: RangeKey,
+        from_date: date | None,
+        to_date: date | None,
+        tz: str,
+        account: str | None,
+        include_models: bool,
+        *,
+        chart: bool = False,
+        issues: bool = False,
+        board_accounts: set[str] | None = None,
+    ) -> Response:
+        require_usage()
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        if account and board_accounts is not None:
+            raise HTTPException(422, "Use account or board_account")
+        if chart and not account and not board_accounts:
+            raise HTTPException(422, "Usage chart requires selected accounts")
         options: dict[str, Any] = {
             "range_key": range_key,
             "from_date": from_date,
             "to_date": to_date,
             "tz": tz,
             "account": account,
-            "include_models": issues or include == "models",
+            "include_models": issues or include_models,
         }
         try:
             if issues:
                 payload = await asyncio.to_thread(service.issues, owner, **options)
             else:
-                payload = await asyncio.to_thread(service.activity, owner, **options)
+                payload = await asyncio.to_thread(
+                    service.activity,
+                    owner,
+                    include_chart=chart,
+                    board_accounts=board_accounts,
+                    **options,
+                )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range or timezone") from None
         if issues and price_source is not None and price_source.failures:
@@ -665,17 +764,110 @@ def create_agent_quota_router(
                     name: payload[name]
                     for name in ("filter", "span", "complete", "incomplete_reason", "approx")
                 } | {"hours": payload["hours"]}
-            payload["requests_configured"] = (
+            proxy_configured = (
                 request_source is not None
                 and owner in request_source.owners
                 and bool(request_source.account_ids.get(owner))
             )
+            payload["requests_configured"] = (
+                requests_store is not None and service.usage_enabled
+            ) or proxy_configured
             return JSONResponse(
                 jsonable_encoder(display_values(payload)),
                 headers={"Cache-Control": "private, no-store"},
             )
         except (ValueError, ZoneInfoNotFoundError) as exc:
             raise HTTPException(422, str(exc)) from None
+
+    def requests_owner(request: Request) -> str:
+        require_usage()
+        if auth_provider is not None:
+            user = auth_provider.get_user_id(request)
+            if user is None and getattr(request.state, "api_key_scope_denied", False):
+                raise HTTPException(403, "Usage scope required")
+            if user is not None:
+                return user
+        return require_user(request, auth_provider) or RESERVED_USER_LOCAL
+
+    @router.post(
+        "/me/usage/requests",
+        response_model=UsageRequestIngestResult,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": {"type": "object"}}},
+            }
+        },
+    )
+    async def ingest_requests(request: Request) -> Response:
+        owner = requests_owner(request)
+        if owner == RESERVED_USER_LOCAL and (
+            request.client is None
+            or not bind_host_is_loopback(request.client.host)
+            or any(
+                name in request.headers for name in ("forwarded", "x-forwarded-for", "x-real-ip")
+            )
+        ):
+            raise HTTPException(401, "Authentication required for usage push")
+        if requests_store is None:
+            raise HTTPException(503, "Usage storage unavailable; retry later")
+        media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media != "application/json":
+            raise HTTPException(415, "Expected application/json")
+        encoding = request.headers.get("content-encoding", "").strip().lower()
+        if encoding not in {"", "identity", "gzip"}:
+            raise HTTPException(415, "Expected identity or gzip encoding")
+        wire_bytes = 0
+        body = bytearray()
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+        try:
+            async for chunk in request.stream():
+                wire_bytes += len(chunk)
+                if wire_bytes > requests_body_limit:
+                    raise HTTPException(413, "Request body exceeds size limit")
+                decoded = (
+                    decoder.decompress(chunk, max(1, requests_body_limit + 1 - len(body)))
+                    if decoder is not None
+                    else chunk
+                )
+                body.extend(decoded)
+                if len(body) > requests_body_limit or (
+                    decoder is not None and decoder.unconsumed_tail
+                ):
+                    raise HTTPException(413, "Request body exceeds size limit")
+            if decoder is not None:
+                body.extend(decoder.flush(max(1, requests_body_limit + 1 - len(body))))
+                if len(body) > requests_body_limit or decoder.unconsumed_tail:
+                    raise HTTPException(413, "Request body exceeds size limit")
+                if not decoder.eof or decoder.unused_data:
+                    raise ValueError("Invalid gzip stream")
+            payload = json.loads(bytes(body), parse_int=parse_usage_json_integer)
+        except ClientDisconnect:
+            _logger.warning("Request usage push disconnected after %d bytes", wire_bytes)
+            raise HTTPException(499, "Usage upload disconnected") from None
+        except HTTPException:
+            raise
+        except (ValueError, UnicodeDecodeError, RecursionError, zlib.error):
+            raise HTTPException(422, "Malformed JSON or gzip payload") from None
+
+        try:
+            result = await asyncio.to_thread(
+                ingest_usage_requests,
+                requests_store,
+                owner,
+                payload,
+                now=time.time(),
+                retention_days=requests_retention_days,
+                max_rows=requests_max_rows,
+            )
+        except UsageRequestsError as exc:
+            raise HTTPException(exc.status_code, exc.detail) from None
+        except (SQLAlchemyError, RuntimeError):
+            raise HTTPException(503, "Usage storage unavailable; retry later") from None
+        return JSONResponse(
+            result.model_dump(mode="json"),
+            headers={"Cache-Control": "private, no-store"},
+        )
 
     @router.get("/me/usage/requests", response_model=UsageRequestsView)
     async def read_usage_requests(
@@ -686,11 +878,12 @@ def create_agent_quota_router(
         _model: AnalysisModels = None,
         _host: AnalysisHosts = None,
         _agent: AnalysisAgents = None,
-        _cursor: Annotated[str | None, Query(alias="cursor", max_length=512)] = None,
+        _cursor: Annotated[
+            str | None, Query(alias="cursor", max_length=MAX_USAGE_REQUEST_CURSOR_LENGTH)
+        ] = None,
         _limit: Annotated[int, Query(alias="limit", ge=1, le=50)] = 8,
     ) -> Response:
-        require_usage()
-        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        owner = requests_owner(request)
         try:
             view = await fetch_usage_requests(
                 service,
@@ -698,9 +891,13 @@ def create_agent_quota_router(
                 request.query_params,
                 request_source=request_source,
                 now=time.time(),
+                requests_store=requests_store,
+                requests_retention_days=requests_retention_days,
             )
         except UsageRequestsError as exc:
             raise HTTPException(exc.status_code, exc.detail) from None
+        except (SQLAlchemyError, RuntimeError):
+            raise HTTPException(503, "Usage storage unavailable; retry later") from None
         return JSONResponse(
             view.model_dump(mode="json"),
             headers={"Cache-Control": "private, no-store"},
@@ -735,8 +932,13 @@ def create_agent_quota_router(
         card: str | None = None,
         dimension: Literal["account", "pool", "model", "card"] | None = None,
         selection: Annotated[str | None, Query(max_length=131072)] = None,
+        share_model: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=512)]] | None, Query(max_length=64)
+        ] = None,
         exclude: Annotated[list[str] | None, Query(max_length=256)] = None,
         include_previous: bool = False,
+        chart_pool: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+        detail_pool: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
         group: AnalysisGroup | None = None,
         _day: Annotated[str | None, Query(alias="day")] = None,
         _slot: Annotated[str | None, Query(alias="slot")] = None,
@@ -754,6 +956,10 @@ def create_agent_quota_router(
         account = _account[-1] if _account else None
         model = _model[-1] if _model else None
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        if chart_pool is not None and not account:
+            raise HTTPException(422, "Pool usage chart requires an account")
+        if detail_pool is not None and not account:
+            raise HTTPException(422, "Pool usage details require an account")
         try:
             keys = json.loads(selection) if selection is not None else []
             if dimension is not None and any(
@@ -801,10 +1007,14 @@ def create_agent_quota_router(
                 tz=tz,
                 account=account,
                 account_ids=cohort,
+                **({"detail_pool": detail_pool} if detail_pool is not None else {}),
             )
             prior = None
             if range_key != "d90" and (
-                include_previous or baseline is not None or dimension is not None
+                include_previous
+                or baseline is not None
+                or dimension is not None
+                or chart_pool is not None
             ):
                 prior = await asyncio.to_thread(
                     service.analysis,
@@ -817,6 +1027,7 @@ def create_agent_quota_router(
                     account_ids=cohort,
                     now=view.generated_at,
                     previous=True,
+                    **({"detail_pool": detail_pool} if detail_pool is not None else {}),
                 )
             if include_previous:
                 view.previous = prior
@@ -879,13 +1090,20 @@ def create_agent_quota_router(
                         dimension=dimension,
                         keys=keys,
                         excluded=set(exclude or []),
+                        share_models=set(share_model) if share_model is not None else None,
                     )
                 )
         except (ValueError, ZoneInfoNotFoundError):
             raise HTTPException(422, "Invalid usage range, timezone or selection") from None
-        return JSONResponse(
-            view.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"}
+        omit = {"pool_chart", "pool_activity"} if detail_pool is None else {"pool_chart"}
+        payload = view.model_dump(
+            mode="json", exclude={**dict.fromkeys(omit, True), "previous": omit}
         )
+        if chart_pool is not None and account is not None:
+            from omnigent.usage.usage_chart import pool_usage_chart
+
+            payload["pool_chart"] = pool_usage_chart(view, prior, account, chart_pool)
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/me/usage/price-source", response_model=PriceSourceStatus)
     async def read_price_source(request: Request) -> dict[str, Any]:

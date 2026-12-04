@@ -7,19 +7,22 @@ import base64
 import json
 import logging
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import now_epoch
+from omnigent.errors import OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
 from omnigent.stores.usage_evidence_store import EVIDENCE_TABLES, UsageEvidenceStore
 from omnigent.stores.usage_hours_store import UsageHoursStore
+from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.usage.contract import UsageAnalysisView
 from omnigent.usage.evidence import EvidenceBody, Rejected, SourceEvent, SourceStatus
 from omnigent.usage.prices import PriceAliases, PriceEstimate, PriceEvidence, aggregate_prices
@@ -30,6 +33,30 @@ from omnigent.usage.speed import aggregate_speed
 logger = logging.getLogger(__name__)
 
 
+def run_usage_cleanup(**operations: Callable[[], object]) -> dict[str, object]:
+    """Attempt every cleanup, then retry failed operations once."""
+    results: dict[str, object] = {}
+    retry = {}
+    for name, operation in operations.items():
+        try:
+            results[name] = operation()
+        except (SQLAlchemyError, OmnigentError, RuntimeError) as exc:
+            retry[name] = exc
+
+    failures = []
+    for name, first_error in retry.items():
+        try:
+            results[name] = operations[name]()
+        except (SQLAlchemyError, OmnigentError, RuntimeError) as exc:
+            exc.add_note(f"Usage cleanup failed for {name}")
+            if exc is not first_error:
+                exc.__cause__ = first_error
+            failures.append(exc)
+    if failures:
+        raise ExceptionGroup("Usage cleanup failed", failures)
+    return results
+
+
 class UsageEvidenceService:
     def __init__(
         self,
@@ -37,10 +64,14 @@ class UsageEvidenceService:
         retention_days: int = 400,
         *,
         hours_store: UsageHoursStore | None = None,
+        requests_store: UsageRequestsStore | None = None,
+        requests_retention_days: int = 90,
     ) -> None:
         self.store = store
         self.retention_days = retention_days
         self.hours_store = hours_store
+        self.requests_store = requests_store
+        self.requests_retention_days = requests_retention_days
 
     def host_connection(self, conn: HostConnection, connected: bool) -> None:
         with workspace_scope(conn.workspace_id):
@@ -306,6 +337,7 @@ class UsageEvidenceService:
                     row["episode"] = {
                         "recovered_at": neighbor["time"],
                         "recover_event_id": neighbor["id"],
+                        "duration_s": max(0, neighbor["time"] - row["time"]),
                     }
             events.append(row)
         return {
@@ -320,10 +352,27 @@ class UsageEvidenceService:
     def prune(self) -> None:
         now = now_epoch()
         cutoff = now - self.retention_days * 86400
-        self.store.prune({table.__tablename__: cutoff for table in EVIDENCE_TABLES})
-        if self.hours_store is not None:
-            while self.hours_store.prune_hours(now):
+        requests_cutoff = now - self.requests_retention_days * 86400
+
+        def prune_hours() -> None:
+            while self.hours_store is not None and self.hours_store.prune_hours(now):
                 pass
+
+        def prune_requests() -> None:
+            while (
+                self.requests_store is not None
+                and self.requests_store.prune_requests(cutoff_epoch=requests_cutoff).selected
+            ):
+                # A full batch may have been refreshed between selection and deletion.
+                pass
+
+        run_usage_cleanup(
+            evidence=lambda: self.store.prune(
+                {table.__tablename__: cutoff for table in EVIDENCE_TABLES}
+            ),
+            hours=prune_hours,
+            requests=prune_requests,
+        )
 
     async def run_retention(self) -> None:
         while True:

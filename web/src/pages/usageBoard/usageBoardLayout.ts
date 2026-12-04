@@ -4,9 +4,10 @@
 
 import type { UsageAccountView } from "./usageBoardData";
 import type { UsageBoardBand, UsageBoardPreferences } from "@/lib/usageContextPreferences";
+import { arrayMove } from "@dnd-kit/sortable";
+import { t } from "./usageText";
 
 export const IMPLICIT_BAND_ID = "all";
-const IMPLICIT_BAND_NAME = "Accounts";
 
 export interface RenderedBand {
   id: string;
@@ -31,7 +32,7 @@ export function boardBands(
 ): RenderedBand[] {
   const live = onBoardAccounts(board, accounts);
   if (board.bands.length === 0) {
-    return [{ id: IMPLICIT_BAND_ID, name: IMPLICIT_BAND_NAME, open: true, accounts: live }];
+    return [{ id: IMPLICIT_BAND_ID, name: t("poolDefaultGroup"), open: true, accounts: live }];
   }
   const byId = new Map(live.map((account) => [account.id, account]));
   const placed = new Set<string>();
@@ -68,7 +69,7 @@ export function seedBands(
     return [
       {
         id: IMPLICIT_BAND_ID,
-        name: IMPLICIT_BAND_NAME,
+        name: t("poolDefaultGroup"),
         accounts: unplaced.map((account) => account.id),
         open: true,
       },
@@ -82,6 +83,45 @@ export function seedBands(
   );
 }
 
+/** Move a pool to a group's end or to a card's position. Preserve stored hidden members. */
+export function placePool(
+  bands: UsageBoardBand[],
+  accountId: string,
+  bandId: string,
+  targetId?: string,
+): UsageBoardBand[] {
+  const destination = bands.find((band) => band.id === bandId);
+  if (!destination || accountId === targetId) return bands;
+  const inBand = destination.accounts.indexOf(accountId);
+  const target = targetId === undefined ? -1 : destination.accounts.indexOf(targetId);
+  return bands.map((band) => {
+    if (band !== destination) {
+      return { ...band, accounts: band.accounts.filter((id) => id !== accountId) };
+    }
+    if (inBand !== -1 && target !== -1) {
+      return { ...band, accounts: arrayMove(band.accounts, inBand, target) };
+    }
+    const accounts = band.accounts.filter((id) => id !== accountId);
+    accounts.splice(target === -1 ? accounts.length : target, 0, accountId);
+    return { ...band, accounts };
+  });
+}
+
+export function removePoolGroup(bands: UsageBoardBand[], bandId: string): UsageBoardBand[] {
+  const removed = bands.find((band) => band.id === bandId);
+  if (!removed) return bands;
+  const remaining = bands.filter((band) => band.id !== bandId);
+  const destination = remaining.find((band) => band.id === IMPLICIT_BAND_ID) ?? remaining[0];
+  if (!destination) {
+    return [{ ...removed, id: IMPLICIT_BAND_ID, name: t("poolDefaultGroup"), open: true }];
+  }
+  return remaining.map((band) =>
+    band === destination
+      ? { ...band, accounts: [...new Set([...band.accounts, ...removed.accounts])], open: true }
+      : band,
+  );
+}
+
 /** Swap a tile with its neighbour in its own band, else hand it to the next band. */
 export function moveTile(
   bands: UsageBoardBand[],
@@ -91,22 +131,15 @@ export function moveTile(
   direction: -1 | 1,
 ): UsageBoardBand[] {
   const seeded = seedBands({ ...board, bands }, accounts);
-  const next = seeded.map((band) => ({ ...band, accounts: [...band.accounts] }));
-  const index = next.findIndex((band) => band.accounts.includes(accountId));
+  const index = seeded.findIndex((band) => band.accounts.includes(accountId));
   if (index === -1) return seeded;
-  const band = next[index];
-  const position = band.accounts.indexOf(accountId);
-  const target = position + direction;
-  if (target >= 0 && target < band.accounts.length) {
-    const neighbour = band.accounts[target];
-    band.accounts[target] = accountId;
-    band.accounts[position] = neighbour;
-    return next;
-  }
-  const other = next[index + direction];
-  if (!other) return seeded;
-  band.accounts.splice(position, 1);
-  if (direction > 0) other.accounts.unshift(accountId);
-  else other.accounts.push(accountId);
-  return next;
+  const visible = new Set(onBoardAccounts(board, accounts).map((account) => account.id));
+  const band = seeded[index];
+  const visibleMembers = band.accounts.filter((id) => visible.has(id));
+  const neighbour = visibleMembers[visibleMembers.indexOf(accountId) + direction];
+  if (neighbour !== undefined) return placePool(seeded, accountId, band.id, neighbour);
+  const other = seeded[index + direction];
+  return other
+    ? placePool(seeded, accountId, other.id, direction > 0 ? other.accounts[0] : undefined)
+    : seeded;
 }

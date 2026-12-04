@@ -17,8 +17,12 @@ import { AGENT_BADGE_STORAGE_KEY } from "./agentBadgePreferences";
 import { KEYBOARD_SHORTCUTS_STORAGE_KEY } from "./keyboardShortcutPreferences";
 import { MOBILE_ASSISTANT_STORAGE_KEY } from "./mobileAssistantPreferences";
 import { SESSION_NAVIGATION_STORAGE_KEY } from "./sessionNavigationPreferences";
-import { USAGE_CONTEXT_STORAGE_KEY } from "./usageContextPreferences";
-import { syncAllUserPreferencesFromLocal } from "./userPreferencesSync";
+import {
+  normalizeUsageContextPreferences,
+  readUsageContextPreferences,
+  USAGE_CONTEXT_STORAGE_KEY,
+} from "./usageContextPreferences";
+import { saveUsageBoardBands, syncAllUserPreferencesFromLocal } from "./userPreferencesSync";
 import { WORKTREE_DEFAULTS_STORAGE_KEY } from "./worktreeDefaultPreferences";
 import {
   FOLD_ASSISTANT_NARRATION_STORAGE_KEY,
@@ -186,8 +190,40 @@ export function readSettingsFile(file: File): Promise<ExportedSettings> {
  * first to ensure a true overwrite (not merge). Returns the number of keys
  * written.
  */
-export function applyImportedSettings(imported: ExportedSettings): number {
+export function applyImportedSettings(imported: ExportedSettings): number | Promise<number> {
   if (typeof window === "undefined") return 0;
+  const before = readUsageContextPreferences().board;
+  const raw = imported.settings[USAGE_CONTEXT_STORAGE_KEY];
+  let incoming: unknown;
+  try {
+    incoming = raw ? JSON.parse(raw) : undefined;
+  } catch {
+    incoming = undefined;
+  }
+  const preferences = normalizeUsageContextPreferences(incoming);
+  const next = preferences.board.bands;
+  const save = next.length || before.bands.length ? saveUsageBoardBands(next) : undefined;
+
+  function apply(bands: unknown[]) {
+    const hidden = readUsageContextPreferences().board.hidden;
+    if (incoming === undefined && !bands.length && !hidden.length)
+      return writeImportedSettings(imported);
+    return writeImportedSettings({
+      ...imported,
+      settings: {
+        ...imported.settings,
+        [USAGE_CONTEXT_STORAGE_KEY]: JSON.stringify({
+          ...preferences,
+          board: { ...preferences.board, bands, hidden },
+        }),
+      },
+    });
+  }
+
+  return save ? save.then(apply) : apply(next);
+}
+
+function writeImportedSettings(imported: ExportedSettings): number {
   const allowedKeys = new Set<string>(EXPORTABLE_KEYS);
   const previousPins = readPinnedWorkspaceTabs();
   const previousDefault = readDefaultWorkspaceTab();

@@ -1383,6 +1383,11 @@ async def _recover_retry_session(
         require_success=True,
         trigger="retry_session",
     )
+    # Initialization resolves the session's model and rewrites its resolution
+    # labels; report failures against the row it left behind.
+    refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if refreshed is not None:
+        conv = refreshed
 
     if await asyncio.to_thread(_is_native_terminal_session, conv):
         # A cached init response cannot prove that a connected runner's pane still exists.
@@ -1395,8 +1400,15 @@ async def _recover_retry_session(
                 runner_router=runner_router,
             )
             if terminal_outcome.error is not None:
+                from omnigent.server.model_resolution import annotate_mapped_model_error
+
                 raise OmnigentError(
-                    terminal_outcome.error.message,
+                    annotate_mapped_model_error(
+                        terminal_outcome.error.message,
+                        conv.labels,
+                        conv.model_override,
+                        code=terminal_outcome.error.code,
+                    ),
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
         await _ensure_runner_relay_ready(
@@ -2567,6 +2579,7 @@ def register_events_routes(
                 "_input_admission_required",
                 "_final_wake",
                 "_runtime_notice",
+                "_approval_notice",
                 "input_admission_deadline",
                 "workflow_answer_digest",
             ):
@@ -5227,9 +5240,16 @@ def register_events_routes(
                     # A retry can clear a temporary failure, so keep its retryable code.
                     if classified_code not in {"rate_limit_exceeded", "transient_upstream_error"}:
                         classified_code = CODEX_COMPACTION_MODEL_FAILED
+                from omnigent.server.model_resolution import annotate_mapped_model_error
+
                 status_error = ErrorDetail(
                     code=classified_code,
-                    message=turn_error_display_message(classified_code, output.strip()),
+                    message=annotate_mapped_model_error(
+                        turn_error_display_message(classified_code, output.strip()),
+                        conv.labels,
+                        conv.model_override,
+                        code=classified_code,
+                    ),
                     title=diagnosis.title if diagnosis else None,
                     cause=diagnosis.cause if diagnosis else None,
                     remediation=diagnosis.remediation if diagnosis else None,

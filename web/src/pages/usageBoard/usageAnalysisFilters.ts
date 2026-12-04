@@ -4,7 +4,7 @@ import type { AnalysisFilter } from "./usageAnalysisData";
 
 export const analysisPath = "/usage/board/analysis";
 export const analysisDimensions = ["account", "model", "host", "agent"] as const;
-export const analysisRanges = ["today", "d7", "d30", "d90"] as const;
+export const analysisRanges = ["today", "h24", "d7", "d30", "d90"] as const;
 export type FilterDimension = (typeof analysisDimensions)[number];
 export type AnalysisRange = (typeof analysisRanges)[number];
 export type PageFilter = Omit<AnalysisFilter, "tz" | "group" | "range"> & {
@@ -99,6 +99,7 @@ export function toQuery(filter: PageFilter, shell?: URLSearchParams, api = false
   for (const key of dateKeys) if (filter[key] !== null) query.set(key, filter[key]);
   const theme = shell && usageBoardTheme(shell);
   if (theme) query.set("theme", theme);
+  if (!api && shell?.get("settings") === "1") query.set("settings", "1");
   return query;
 }
 

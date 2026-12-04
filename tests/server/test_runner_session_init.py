@@ -830,6 +830,9 @@ async def test_session_init_readiness_is_explicit_and_backward_compatible(
     )
 
     class _Initializer:
+        def generation_for(self, _runner_id: str, runner_client: object) -> int:
+            return id(runner_client)
+
         async def initialize(self, *_args: Any, **_kwargs: Any) -> httpx.Response:
             return httpx.Response(
                 201,

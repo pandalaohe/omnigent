@@ -1032,15 +1032,22 @@ async def test_archive_intent_survives_failed_worker_and_new_coordinator(
     assert still_pending is not None
     assert still_pending.archive_close_completed_revision is None
 
+    recovered_router = _RunnerRouter(client, online=True)
+    monkeypatch.setattr(
+        recovered_router,
+        "client_for_session_control",
+        recovered_router.client_for_session_resources,
+        raising=False,
+    )
     second = ArchiveCloseCoordinator(
         conversation_store=conversations,
         host_store=None,
         host_registry=_Registry(),
-        runner_router=_RunnerRouter(client, online=True),
+        runner_router=recovered_router,
         intent_store=intents,
         scan_interval_seconds=3600,
     )
-    second.trigger_pending()
+    await second.trigger_pending()
     await second.wait_for_idle()
 
     completed = conversations.get_conversation(root.id)

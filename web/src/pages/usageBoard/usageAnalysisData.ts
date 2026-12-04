@@ -6,12 +6,13 @@ import { usageJson } from "./usagePriceSourceData";
 import { usageRangeQuery, type UsageRange } from "./UsageRangeControl";
 import { USAGE_BOARD_POLL_MS } from "./usageBoardData";
 import { formatRingPercent } from "./usageBoardFormat";
+import { t } from "./usageText";
 
 export type AnalysisDimension = "account" | "pool" | "model";
 export type AnalysisGroup = AnalysisDimension | "card" | "host" | "agent";
 export interface AnalysisFilter {
   group: AnalysisGroup;
-  range: "today" | "d7" | "d30" | "d90" | "custom";
+  range: "today" | "h24" | "d7" | "d30" | "d90" | "custom";
   tz: string;
   account: string[];
   model: string[];
@@ -29,6 +30,7 @@ export interface AnalysisCounts {
   failed: number | null;
   last_at: number | null;
   coverage: "complete" | "partial";
+  failure_pct?: number | null;
 }
 export interface AnalysisAmounts extends AnalysisCounts {
   api_value: AnalysisValue;
@@ -43,9 +45,12 @@ export interface AnalysisClasses {
     cost_low_usd: string;
     cost_high_usd: string;
     unpriced_tokens: number;
+    priced_tokens?: number;
   }[];
   unpriced_tokens: Record<string, number>;
   unsplit_tokens: number;
+  unknown_tokens?: number;
+  unknown_cost_high_usd?: string | null;
   unsplit_cost: { low: string; high: string | null };
 }
 export interface AnalysisHour extends AnalysisCounts {
@@ -84,12 +89,39 @@ export interface UsageAnalysisV2 {
     selected?: boolean;
     remainder?: boolean;
     trend?: (AnalysisCounts & { at: number | string })[];
+    complete?: boolean;
+    tokens_complete?: boolean;
+    token_share_pct?: number | null;
+    cost_share_pct?: number | null;
   })[];
   facets: Record<"account" | "model" | "host" | "agent", UsageAnalysisV2["groups"]>;
   heat: (AnalysisCounts & { slot: string })[];
   days: (AnalysisAmounts & { day: string; classes: AnalysisClasses; hours: AnalysisHour[] })[];
   classes: AnalysisClasses;
   cache_savings: CacheSavings;
+  comparison?: {
+    api_change_pct?: number | null;
+    paid_change_pct?: number | null;
+    tokens_change_pct?: number | null;
+    payback_change_pct?: number | null;
+    same_usage?: number | null;
+    same_usage_amount?: number | null;
+    same_spend_pct?: number | null;
+  };
+  cumulative?: {
+    index: number;
+    at: string | number;
+    current?: number;
+    previous?: number;
+    bucket?: number;
+  }[];
+  model_shares?: {
+    name: string | null;
+    tokens: number | null;
+    cost: number | null;
+    metrics?: AnalysisDisplayMetrics;
+  }[];
+  cache_read_pct?: number | null;
   previous?: Pick<UsageAnalysisV2, "span" | "totals" | "series">;
   rows: (AnalysisRow & { host_id: string; agent: string })[];
   rows_truncated: boolean;
@@ -144,6 +176,7 @@ export function useUsageAnalysis(
     keys: string[];
     hidden: string[];
     enabled: boolean;
+    shareModels?: readonly string[];
   },
   live = true,
 ) {
@@ -152,6 +185,7 @@ export function useUsageAnalysis(
     params.set("dimension", selection.dimension);
     params.set("selection", JSON.stringify(selection.keys));
     for (const id of selection.hidden) params.append("exclude", id);
+    for (const id of [...new Set(selection.shareModels)].sort()) params.append("share_model", id);
   }
   return useQuery({
     queryKey: ["usageBoard", "analysis", params.toString()],
@@ -282,6 +316,7 @@ export interface UsageRequestRow {
   model: string | null;
   model_requested: string | null;
   tokens: UsageRequestTokens;
+  total_tokens?: number | null;
   cost_usd: string | null;
   cost_basis: string | null;
   ttft_ms: number | null;
@@ -373,22 +408,14 @@ export function toggleAnalysisPick(current: string[] | null, key: string, all: s
       : [...live, key];
   return !next.length || next.length === all.length ? null : next;
 }
-export function analysisTotals(rows: AnalysisRow[], incomplete = false) {
-  const usage = rows.filter((row) => row.contributes_usage);
-  const complete = (key: "tokens" | "requests" | "failed") =>
-    !incomplete &&
-    usage.length > 0 &&
-    usage.every((row) => row[key] !== null && row.coverage !== "partial" && !row.reason);
-  const sum = (key: "tokens" | "requests" | "failed") =>
-    usage.reduce((n, row) => n + (row[key] ?? 0), 0);
-  const requests = complete("requests") ? sum("requests") : null;
-  const failed = complete("failed") ? sum("failed") : null;
-  return {
-    tokens: complete("tokens") ? sum("tokens") : null,
-    requests,
-    failed,
-    failure: requests && failed !== null ? (failed / requests) * 100 : null,
-  };
+export interface AnalysisDisplayMetrics {
+  tokens: number | null;
+  requests: number | null;
+  failed: number | null;
+  complete: boolean;
+  tokens_complete: boolean;
+  failure_pct: number | null;
+  token_share_pct: number | null;
 }
 
 export interface AnalysisProjection {
@@ -431,8 +458,28 @@ export interface AnalysisPresentation {
   partial?: boolean;
   rows: AnalysisRow[];
   projection: AnalysisProjection;
-  items: { key: string; projection: AnalysisProjection }[];
-  previous: { span: UsageAnalysis["span"]; rows: AnalysisRow[]; partial: boolean } | null;
+  metrics?: AnalysisDisplayMetrics;
+  model_metrics?: AnalysisDisplayMetrics;
+  model_groups?: { name: string; metrics: AnalysisDisplayMetrics }[];
+  token_chart?: {
+    at: number;
+    tokens: number | null;
+    previous: number | null;
+    payment: AnalysisValue | null;
+  }[];
+  heat_tokens?: number[] | null;
+  items: {
+    key: string;
+    projection: AnalysisProjection;
+    metrics?: AnalysisDisplayMetrics;
+    trend?: { at: number; tokens: number }[];
+  }[];
+  previous: {
+    span: UsageAnalysis["span"];
+    rows: AnalysisRow[];
+    partial: boolean;
+    metrics?: AnalysisDisplayMetrics;
+  } | null;
   comparison: {
     reason?: string;
     same_usage?: AnalysisValue;
@@ -454,10 +501,10 @@ export interface AnalysisPresentation {
   }[];
 }
 export function analysisValueText(
-  value: AnalysisValue | null | undefined,
+  value: (Partial<AnalysisValue> & Pick<AnalysisValue, "state" | "currency">) | null | undefined,
   unit: "money" | "ratio" | "percent" | "quota" | "number" = "money",
 ): string {
-  if (!value?.formatted?.low || value.state === "unknown") return "Unknown";
+  if (!value?.formatted?.low || value.state === "unknown") return t("overviewUnknown");
   const symbol =
     unit === "quota"
       ? "$"

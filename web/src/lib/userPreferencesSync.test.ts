@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { applyImportedSettings } from "./settingsPortability";
 
 import {
   collectLocalUserPreferences,
@@ -52,6 +53,12 @@ import {
   readMobileMenuPinsPreferences,
   toggleMobileMenuPin,
 } from "./mobileMenuPinPreferences";
+import {
+  DEFAULT_USAGE_CONTEXT_PREFERENCES,
+  editUsageBoardArrangement,
+  readUsageContextPreferences,
+  writeUsageContextPreferences,
+} from "./usageContextPreferences";
 
 const LEGACY_PREFERENCE_SYNC_SHA = "ac87ae93a8fc96a1fde0f89d15ba74de982f3c5a";
 
@@ -59,6 +66,113 @@ beforeEach(() => {
   localStorage.clear();
   resetUserPreferencesSyncForTests();
   vi.useRealTimers();
+});
+
+it("rebases a pool edit onto the latest arrangement and writes only the changed window", async () => {
+  vi.useFakeTimers();
+  const group = { id: "first", name: "First", accounts: ["codex"], open: true };
+  const concurrentGroup = { id: "second", name: "Second", accounts: ["claude"], open: true };
+  const currentBands = [group, concurrentGroup];
+  const movedBands = [
+    { ...concurrentGroup, accounts: ["claude", "codex"] },
+    { ...group, accounts: [] },
+  ];
+  const envelope = (bands: typeof currentBands, windows: Record<string, string> = {}) => ({
+    version: 1 as const,
+    settings: {
+      usage_context: {
+        ...DEFAULT_USAGE_CONTEXT_PREFERENCES,
+        board: { ...DEFAULT_USAGE_CONTEXT_PREFERENCES.board, bands, windows },
+      },
+    },
+  });
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ detail: { bands: currentBands } }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json(envelope(movedBands, { claude: "remote-window" })))
+    .mockResolvedValueOnce(
+      Response.json(envelope(movedBands, { claude: "remote-window", codex: "local-window" })),
+    );
+  await initializeUserPreferencesSync(envelope([group]), fetcher, "alice");
+  await expect(
+    editUsageBoardArrangement(({ bands }) => {
+      const destination = bands[1];
+      return destination
+        ? [
+            { ...destination, accounts: [...destination.accounts, "codex"] },
+            { ...bands[0], accounts: [] },
+          ]
+        : bands;
+    }),
+  ).resolves.toEqual(movedBands);
+  const preferences = readUsageContextPreferences();
+  writeUsageContextPreferences({
+    ...preferences,
+    board: {
+      ...preferences.board,
+      windows: { ...preferences.board.windows, codex: "local-window" },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher.mock.calls.map(([, request]) => JSON.parse(request.body))).toEqual([
+    { value: {}, usage_board_bands: { expected: [group], next: [group] } },
+    { value: {}, usage_board_bands: { expected: currentBands, next: movedBands } },
+    { value: { board: { windows: { codex: "local-window" } } } },
+  ]);
+  expect(readUsageContextPreferences().board).toMatchObject({
+    bands: movedBands,
+    windows: { claude: "remote-window", codex: "local-window" },
+  });
+});
+
+it("sends visibility intent for the edited pools only", async () => {
+  vi.useFakeTimers();
+  const fetcher = vi.fn().mockResolvedValue(Response.json({ version: 1, settings: {} }));
+  const preferences = DEFAULT_USAGE_CONTEXT_PREFERENCES;
+  await initializeUserPreferencesSync(
+    { version: 1, settings: { usage_context: preferences } },
+    fetcher,
+    "alice",
+  );
+  const change = (hidden: string[]) =>
+    writeUsageContextPreferences({ ...preferences, board: { ...preferences.board, hidden } });
+  change(["codex"]);
+  change(["codex", "claude"]);
+  change(["claude"]);
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({
+    value: { board: { hidden: { codex: true, claude: false } } },
+  });
+});
+
+it("surfaces a conflicting settings snapshot before replacing local settings", async () => {
+  const first = { id: "first", name: "First", accounts: ["codex"], open: true };
+  const deleted = { id: "deleted", name: "Deleted", accounts: [], open: true };
+  const preferences = DEFAULT_USAGE_CONTEXT_PREFERENCES;
+  const usage = { ...preferences, board: { ...preferences.board, bands: [first] } };
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ detail: { bands: [] } }, { status: 409 }));
+  await initializeUserPreferencesSync(
+    { version: 1, settings: { usage_context: usage } },
+    fetcher,
+    "alice",
+  );
+  localStorage.setItem("omnigent:ui-font-size", "16");
+  const imported = applyImportedSettings({
+    version: 1,
+    settings: {
+      "omnigent:ui-font-size": "18",
+      "omnigent:usage-context-preferences": JSON.stringify({
+        ...usage,
+        board: { ...usage.board, bands: [first, deleted] },
+      }),
+    },
+  });
+  await expect(Promise.resolve(imported)).rejects.toThrow(/groups changed/i);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(localStorage.getItem("omnigent:ui-font-size")).toBe("16");
 });
 
 describe("terminal bar preference synchronization", () => {

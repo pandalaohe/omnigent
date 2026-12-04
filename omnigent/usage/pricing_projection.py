@@ -64,6 +64,7 @@ def _value_usage_stream(
     valuation_cache: dict | None = None,
     payment_context=None,
     include_payment: bool = True,
+    allow_partial_api_value: bool = False,
 ) -> Generator[None, list[AnalysisRowView] | None, dict[str, Any]]:
     """Never split a shared purchase by model or infer pool activity from payment."""
     pools = {(parent, pool) for parent in view.account_spans} if pool is not None else pools
@@ -120,6 +121,7 @@ def _value_usage_stream(
     api_high: Fraction | None = Fraction(0)
     known_api_high: Fraction | None = Fraction(0)
     api_total = Fraction(0)
+    has_api_amount = False
     price_sources = []
     pricing_reasons = []
     known_api = Fraction(0)
@@ -362,6 +364,7 @@ def _value_usage_stream(
                     continue
                 amount = Fraction(valued.low)
                 api_total += amount
+                has_api_amount = True
                 api_high = (
                     None
                     if api_high is None or valued.high is None
@@ -418,10 +421,11 @@ def _value_usage_stream(
             elif include_payment:
                 missing_paid_accounts.add(row.parent_account_id)
             valued = value_row(row, recorded=listed)
-            if valued.low is not None and row.tokens is not None:
+            if valued.low is not None and (row.tokens is not None or allow_partial_api_value):
                 legacy_precision = legacy_precision or listed is not None
                 amount = Fraction(valued.low)
                 api_total += amount
+                has_api_amount = True
                 api_high = (
                     None
                     if api_high is None or valued.high is None
@@ -481,7 +485,7 @@ def _value_usage_stream(
     covered = units_complete and usage_units > 0 and priced_units * 2 >= usage_units
     api = (
         money(api_total, "USD", coverage)
-        if covered
+        if covered or (allow_partial_api_value and has_api_amount)
         else unknown(
             pricing_reasons[0]
             if len(pricing_reasons) == 1
@@ -492,7 +496,7 @@ def _value_usage_stream(
         upper = money(api_high, "USD", coverage)
         api = api.model_copy(update={"state": "range", "high": upper.high})
     api = api.model_copy(update={"price_sources": price_sources})
-    if api.low is not None and (api_partial or priced_units < usage_units):
+    if api.low is not None and (not covered or api_partial or priced_units < usage_units):
         api = api.model_copy(
             update={"state": "partial", "high": None, "reason": "incomplete_usage_or_pricing"}
         )

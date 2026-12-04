@@ -466,7 +466,7 @@ class UsageHoursStore:
         return outcome
 
     def delete_account(self, owner: str, account_id: str) -> None:
-        """Remove one account's hours."""
+        """Remove one account's hours and evidence."""
 
         def write(session: Session) -> None:
             from omnigent.stores.usage_evidence_store import UsageEvidenceStore

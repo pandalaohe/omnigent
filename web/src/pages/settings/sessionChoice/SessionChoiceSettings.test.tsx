@@ -49,9 +49,6 @@ vi.mock("./sessionChoiceData", async (original) => ({
     data: mocks.meters.current,
   }),
 }));
-vi.mock("./QuotaPreferencesSettings", () => ({
-  QuotaPreferencesSettings: () => <div>Quota display controls</div>,
-}));
 vi.mock("./ChoicePolicySettings", () => ({ ChoicePolicySettings: () => null }));
 vi.mock("@/hooks/useAvailableAgents", () => ({
   useAvailableAgents: (options?: { pinnedAgentIds?: string[] }) => mocks.availableAgents(options),
@@ -179,7 +176,7 @@ it("saves the switch and spending while retaining the table and revision", async
     hosts: { "host-a": { work: [[{ weight: 2 }]] } },
   });
   expect(await screen.findByText("Saved session choice.")).toHaveAttribute("role", "status");
-  expect(screen.queryByRole("link", { name: "Usage board" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Open Usage settings" })).not.toBeInTheDocument();
 });
 
 it("shows a host without a strategy and keeps an unsaved change after a conflict", async () => {

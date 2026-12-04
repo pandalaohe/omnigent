@@ -18,7 +18,8 @@ import type { ReactNode } from "react";
 
 import { cn } from "@/lib/utils";
 
-import type { UsageAccountView } from "./usageBoardData";
+import type { UsageAccountView, UsageAttention } from "./usageBoardData";
+import { attentionLabel } from "./UsagePoolSignals";
 import {
   accountTone,
   daysUntil,
@@ -47,6 +48,7 @@ import { t } from "./usageText";
 import { UsageName } from "./UsageName";
 import { UsageAccountMoney } from "./UsageAccountMoney";
 import { usePricingBaseline, accountCostClass } from "./usagePricingData";
+import { usePoolArrangementDrag } from "./usePoolArrangementDrag";
 
 /** Renewal urgency, as the footer colours it: late, or within three days. */
 function renewalTone(days: number): "crit" | "warn" | undefined {
@@ -59,14 +61,16 @@ interface UsageTileProps {
   /** The renewal the footer counts down to; the provider's wins. */
   renewal: { at: number; official: boolean } | null;
   density: "std" | "mini";
-  /** Arrange mode: the tile shows move handles instead of the footer. */
-  arrange?: boolean;
+  /** Arrange mode: the pool can be dragged or moved with the footer buttons. */
+  arrangement?: { bandId: string; back: boolean; forward: boolean };
+  selected?: boolean;
   onOpen: () => void;
   onOpenGroup?: (group: string) => void;
   onMove?: (direction: -1 | 1) => void;
   shownModel?: string;
   floorControl?: ReactNode;
   amount?: UsageAmount;
+  attention?: UsageAttention;
   tokens?: boolean;
 }
 
@@ -75,16 +79,23 @@ export function UsageTile({
   pinnedWindowId,
   renewal,
   density,
-  arrange = false,
+  arrangement,
+  selected,
   onOpen,
   onOpenGroup,
   onMove,
   shownModel,
   floorControl,
   amount,
+  attention,
   tokens = false,
 }: UsageTileProps) {
   const boardPath = useBoardPath();
+  const arrange = arrangement !== undefined;
+  const drag = usePoolArrangementDrag(
+    { bandId: arrangement?.bandId ?? "", accountId: account.id },
+    arrange,
+  );
 
   const pricing = usePricingBaseline();
   const free = pricing.data ? accountCostClass(pricing.data, account.id) === "free" : false;
@@ -190,18 +201,26 @@ export function UsageTile({
   const alert = tones.includes("crit") ? "crit" : tones.includes("warn") ? "warn" : null;
   return (
     <article
+      ref={drag.ref}
+      style={drag.style}
       className={cn("usage-tile", wideBoxes && "usage-tile-wide")}
-      data-span={Math.min(units, 3)}
+      data-drag-over={drag.over || undefined}
+      data-span={Math.min(units, 2)}
       data-tone={stopped ? "crit" : !wideBoxes ? displayTone(firstMain) : undefined}
       data-testid="usage-tile"
       data-account={account.id}
       onClick={(event) => {
-        if (!wideBoxes && !arrange && !(event.target as HTMLElement).closest("a, button"))
-          activate();
+        if (!arrange && !(event.target as HTMLElement).closest("a, button")) activate();
       }}
     >
       <div className="usage-tile-head">
-        <button type="button" className="usage-tile-title" onClick={activate}>
+        <button
+          type="button"
+          className="usage-tile-title"
+          aria-expanded={selected}
+          disabled={arrange}
+          onClick={activate}
+        >
           <UsageName>{name}</UsageName>
         </button>
         <span className="usage-tile-marks">
@@ -209,7 +228,7 @@ export function UsageTile({
             <TriangleAlertIcon
               className="usage-tile-alert"
               data-tone={alert}
-              aria-label={alert === "crit" ? "Nearly empty" : "Faster than time"}
+              aria-label={alert === "crit" ? t("tileAlertCrit") : t("tileAlertWarn")}
             />
           ) : null}
           <ReadingButton account={account} />
@@ -217,6 +236,11 @@ export function UsageTile({
         </span>
         <UsageName className="usage-tile-plan">{plan || "\u00a0"}</UsageName>
       </div>
+      {attention?.reasons[0] ? (
+        <span className="usage-attention-label self-start" data-severity={attention.severity}>
+          {attentionLabel(attention.reasons[0])}
+        </span>
+      ) : null}
       <div className="usage-units">
         {(picks.length
           ? picks
@@ -231,8 +255,11 @@ export function UsageTile({
               className={cn("usage-unit", wideBoxes && "usage-box")}
               data-tone={wideBoxes ? displayTone(main) : undefined}
               aria-label={`${name}${group.tag ? ` ${group.tag}` : ""}`}
+              aria-disabled={arrange || undefined}
+              tabIndex={arrange ? -1 : undefined}
               to={boardPath(usageAccountDetailPath(account.id, group.key))}
               onClick={(event) => {
+                if (arrange) return event.preventDefault();
                 if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
                 event.preventDefault();
                 if (group.key && onOpenGroup) onOpenGroup(group.key);
@@ -304,7 +331,10 @@ export function UsageTile({
             key={`balance:${balance.id}`}
             className={cn("usage-unit", wideBoxes && "usage-box")}
             aria-label={`${name} ${balance.label ?? balance.group ?? t("balance")}`}
+            aria-disabled={arrange || undefined}
+            tabIndex={arrange ? -1 : undefined}
             onClick={(event) => {
+              if (arrange) return event.preventDefault();
               if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
               event.preventDefault();
               if (onOpenGroup) onOpenGroup(balance.group ?? balance.id);
@@ -336,19 +366,31 @@ export function UsageTile({
       {!arrange ? <UsageAccountMoney accountId={account.id} compact /> : null}
       {arrange ? (
         <div className="usage-tile-footer">
-          <GripVerticalIcon className="size-3.5" />
           <button
             type="button"
-            aria-label={`Move ${name} back`}
+            {...drag.handle}
+            tabIndex={-1}
+            aria-label={t("poolDrag", { name })}
+            className="usage-pool-grip"
+          >
+            <GripVerticalIcon className="size-4" />
+          </button>
+          <button
+            type="button"
+            aria-label={t("tileMoveBack", { name })}
+            data-pool-move="back"
             className="min-h-11 min-w-11 md:min-h-7"
+            disabled={!arrangement.back}
             onClick={() => onMove?.(-1)}
           >
             <ChevronLeftIcon className="size-4" />
           </button>
           <button
             type="button"
-            aria-label={`Move ${name} forward`}
+            aria-label={t("tileMoveForward", { name })}
+            data-pool-move="forward"
             className="min-h-11 min-w-11 md:min-h-7"
+            disabled={!arrangement.forward}
             onClick={() => onMove?.(1)}
           >
             <ChevronRightIcon className="size-4" />
@@ -391,10 +433,13 @@ function ReadingButton({ account }: { account: UsageAccountView }) {
   const rejection = quotaSourceRejectionLabel(account);
   if (rejection) return <span className="usage-caption min-w-0 break-words">{rejection}</span>;
   if (account.freshness === "fresh") return null;
-  const label = account.age_s === null ? "Not read" : `Last read ${formatAge(account.age_s)} ago`;
+  const label =
+    account.age_s === null
+      ? t("tileNotRead")
+      : t("tileLastReadAgo", { age: formatAge(account.age_s) });
   return (
     <UsageTipButton model={readingTip(account)} label={label} className="shrink-0">
-      {account.age_s === null ? "Not read" : formatAge(account.age_s)}
+      {account.age_s === null ? t("tileNotRead") : formatAge(account.age_s)}
     </UsageTipButton>
   );
 }
@@ -407,11 +452,17 @@ function tileLabel(
   const rejection = quotaSourceRejectionLabel(account);
   if (rejection) return `${account.display_name}. ${rejection}`;
   const parts = picks.map(({ window }) => {
-    if (!window) return "no reading";
+    if (!window) return t("tileNoReading");
     if (window.percent_used !== null) {
-      return `${windowName(window)} ${Math.round(window.percent_used)} percent used, ${formatTimeLeft(window.time_left_s)} left`;
+      return t("tileWindowUsedPercentLeft", {
+        window: windowName(window),
+        percent: Math.round(window.percent_used),
+        left: formatTimeLeft(window.time_left_s),
+      });
     }
     return `${windowName(window)} ${window.used_value ?? ""}`;
   });
-  return [account.display_name, ...parts, stale ? "reading is old" : ""].filter(Boolean).join(". ");
+  return [account.display_name, ...parts, stale ? t("tileReadingIsOld") : ""]
+    .filter(Boolean)
+    .join(". ");
 }

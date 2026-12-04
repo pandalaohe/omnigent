@@ -1027,9 +1027,16 @@ async def context_request(
     sandbox_provider: str | None = None,
     refresh_catalogs: bool = True,
     prune_exclusions: bool = True,
+    inherited_snapshot: dict[str, Any] | None = None,
     **options: Any,
 ) -> ChoiceRequest:
-    """Verify missing candidate models against the host when its cache is stale."""
+    """Verify missing candidate models against the host when its cache is stale.
+
+    :param inherited_snapshot: The parent session's saved inference snapshot
+        when this create inherits one. The child keeps that binding, so it is
+        the destination its models must be judged against — not the provider's
+        current defaults, which the child never launches on.
+    """
     from omnigent.calling_defaults import load_master
     from omnigent.host.frames import CAP_CACHED_MODEL_OPTIONS
     from omnigent.server.routes._host_launch import resolve_host_owner
@@ -1046,10 +1053,15 @@ async def context_request(
         _context_request, app, owner, host, settings, caller, **options
     )
     managed_models: dict[str, frozenset[str] | None] | None = None
-    if managed and load_controls and _has_model_mappings(request.controls):
+    if (
+        (managed or inherited_snapshot is not None)
+        and load_controls
+        and _has_model_mappings(request.controls)
+    ):
         from omnigent.server.routes.sandbox_inference import (
             actual_harness,
-            resolve_sandbox_catalog,
+            model_destination_catalog,
+            model_destination_record,
         )
 
         agents = getattr(app.state, "agent_store", None)
@@ -1058,10 +1070,8 @@ async def context_request(
         override_agent = options.get("catalog_override_agent")
         managed_user_id = user_id if user_id is not None else owner
         managed_models = {}
-        catalog_by_key: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
+        catalog_by_key: dict[tuple[str, str | None, str | None], dict[str, Any] | None] = {}
         for agent_id, harness in request.harnesses.items():
-            if agent_id in request.unavailable:
-                continue
             agent = await asyncio.to_thread(agents.get, agent_id) if agents is not None else None
             spec = None
             if agent is not None and cache is not None:
@@ -1082,6 +1092,8 @@ async def context_request(
                 if spec is not None
                 else (agent_override or harness or "")
             )
+            if not managed_harness:
+                continue
             auth = spec.executor.auth if spec is not None else None
             profile = (
                 (spec.executor.config.get("profile") or spec.executor.profile)
@@ -1090,28 +1102,23 @@ async def context_request(
             )
             key = (managed_harness, auth, profile)
             if key not in catalog_by_key:
-                catalog_by_key[key] = await resolve_sandbox_catalog(
+                catalog_by_key[key] = await model_destination_catalog(
                     app.state,
+                    snapshot=inherited_snapshot,
+                    managed=managed,
                     provider=sandbox_provider,
                     harness=managed_harness,
                     user_id=managed_user_id,
                     spec=spec,
-                    auth=auth,
                 )
             cat = catalog_by_key[key]
-            record = (
-                {"models": cat.get("models", []), "error": None}
-                if cat.get("status") == "ready"
-                else {
-                    "models": [],
-                    "error": cat.get("error") or cat.get("status") or "unavailable",
-                }
+            if cat is not None:
+                managed_models[agent_id] = usable_catalog(model_destination_record(cat))
+        if managed_models:
+            options["managed_models"] = managed_models
+            request = await asyncio.to_thread(
+                _context_request, app, owner, host, settings, caller, **options
             )
-            managed_models[agent_id] = usable_catalog(record)
-        options["managed_models"] = managed_models
-        request = await asyncio.to_thread(
-            _context_request, app, owner, host, settings, caller, **options
-        )
     if not refresh_catalogs:
         return request
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
@@ -1133,6 +1140,7 @@ async def context_request(
             or link.model in request.models.get(link.agent_id, ())
             or (
                 managed_models is not None
+                and link.agent_id in managed_models
                 and link._model_resolution is not None
                 and link._model_resolution.target is not None
             )
@@ -1219,6 +1227,7 @@ def _context_request(
     default_models: dict[str, str | None] = {}
     default_agents = {link.agent_id for link in ordered_links(settings) if link.model is None}
     unavailable = set()
+    routing_host_unready = set()
     host_store = getattr(app.state, "host_store", None)
     host_row = host_store.get_host(host) if host_store is not None else None
     registry = getattr(app.state, "host_registry", None)
@@ -1248,7 +1257,10 @@ def _context_request(
                 probe, agent_store=agents, agent_cache=cache
             )
         if harness_launch_availability(harness, readiness)[0] is False:
-            unavailable.add(agent_id)
+            if managed_models and managed_models.get(agent_id):
+                routing_host_unready.add(agent_id)
+            else:
+                unavailable.add(agent_id)
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
     prefs_store = getattr(app.state, "user_preferences_store", None)
     controls_doc: Mapping[str, Any] | None = None
@@ -1392,6 +1404,7 @@ def _context_request(
         harnesses=catalog_harnesses,
         controls=controls_doc,
         managed_models=managed_models,
+        routing_host_unready=frozenset(routing_host_unready),
     )
     return replace(
         request,
@@ -2158,6 +2171,17 @@ async def admit_create(
         if catalog_harness and not is_acp_permission_harness(catalog_harness):
             catalog_harness = canonicalize_harness(catalog_harness) or catalog_harness
         block_host = None if body.host_type == "managed" else host
+        # A child of a parent with a saved inference binding inherits it at
+        # create; admission judges models against that same destination.
+        inherited_snapshot: dict[str, Any] | None = None
+        if body.parent_session_id:
+            from omnigent.server.routes.sandbox_inference import (
+                inherited_inference_snapshot,
+            )
+
+            inherited_snapshot = await inherited_inference_snapshot(
+                conversations, body.parent_session_id
+            )
         request = await context_request(
             app,
             owner,
@@ -2169,6 +2193,7 @@ async def admit_create(
             load_controls=True,
             managed=body.host_type == "managed",
             sandbox_provider=body.sandbox_provider,
+            inherited_snapshot=inherited_snapshot,
             block_host=block_host,
             use_block_host=True,
             additional_agents=(body.agent_id,)

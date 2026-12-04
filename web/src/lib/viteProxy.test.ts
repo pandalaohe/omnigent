@@ -47,6 +47,7 @@ it.each([
     }
     const proxies = (await result)?.config.server?.proxy;
     expect(Object.keys(proxies ?? {})).toEqual(["/v1", "/api", "/auth", "/health", "/.well-known"]);
+    expect(proxies?.["/v1"]).toMatchObject({ xfwd: true });
     for (const proxy of Object.values(proxies ?? {})) {
       expect(typeof proxy === "object" && proxy.headers).toEqual(expected);
     }

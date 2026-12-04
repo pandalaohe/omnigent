@@ -43,12 +43,15 @@ it("reads all four fixed ranges once without changing the selected analysis rang
     vi.fn(async (path: string) => {
       const params = new URL(path, "https://example.test").searchParams;
       requests.push(params.get("range")!);
-      return new Response(JSON.stringify(usageActivityFixture(params)));
+      expect(params.getAll("board_account")).toEqual(["litellm"]);
+      const activity = usageActivityFixture(params);
+      activity.board!.totals.metered!.cost_usd = 123.45;
+      return new Response(JSON.stringify(activity));
     }),
   );
   mount(<UsageSummary accountIds={["litellm"]} />);
   await waitFor(() =>
-    expect(screen.getByRole("region", { name: "Usage summary" }).textContent).toContain("$"),
+    expect(screen.getByRole("region", { name: "Usage summary" }).textContent).toContain("$123.45"),
   );
   expect(requests.sort()).toEqual(["d30", "d7", "h24", "today"]);
   expect(screen.getAllByRole("link")).toHaveLength(1);
@@ -74,7 +77,7 @@ it("keeps independent pool links inside a single account tile, with a main ring 
   );
   expect(screen.getAllByTestId("usage-tile")).toHaveLength(1);
   const pool = screen.getByRole("link", { name: "Codex Pool B" });
-  expect(pool).toHaveAttribute("href", "/usage/board?account=codex&view=details&focus=Pool+B");
+  expect(pool).toHaveAttribute("href", "/usage/board?pool=codex&focus=Pool+B");
   expect(within(pool).getAllByTestId("usage-ring")).toHaveLength(2);
   expect(pool.textContent).toContain("90.61%");
   fireEvent.click(pool);
@@ -108,7 +111,7 @@ it("keeps navigation and the tools outside the matched tile composition", () => 
   const name = "Long account name with multiple segments and meaningful suffix";
   mount(
     <UsageBoardFrame
-      title="Usage board"
+      title="Usage"
       back={{ to: "/usage/board/plan", label: name }}
       actions={
         <details>
@@ -121,7 +124,7 @@ it("keeps navigation and the tools outside the matched tile composition", () => 
     </UsageBoardFrame>,
   );
   expect(screen.getByRole("navigation", { name: "Usage pages" })).toBeTruthy();
-  expect(screen.getByRole("link", { name: "Usage" }).getAttribute("aria-current")).toBe("page");
+  expect(screen.getByRole("link", { name: "Pools" }).getAttribute("aria-current")).toBe("page");
   expect(screen.getByRole("link", { name: "Analysis" }).getAttribute("href")).toBe(
     "/usage/board/analysis",
   );

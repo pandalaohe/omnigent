@@ -7,6 +7,7 @@ import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { XIcon } from "lucide-react";
+import { usePortalContainer } from "./portalContainer";
 
 function Dialog({ ...props }: React.ComponentProps<typeof DialogPrimitive.Root>) {
   return <DialogPrimitive.Root data-slot="dialog" {...props} />;
@@ -16,11 +17,15 @@ function DialogTrigger({ ...props }: React.ComponentProps<typeof DialogPrimitive
   return <DialogPrimitive.Trigger data-slot="dialog-trigger" {...props} />;
 }
 
-function DialogPortal({ ...props }: React.ComponentProps<typeof DialogPrimitive.Portal>) {
+function DialogPortal({
+  container,
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Portal>) {
+  const scopedContainer = usePortalContainer();
   return (
     <DialogPrimitive.Portal
       data-slot="dialog-portal"
-      container={getEmbedRoot() ?? undefined}
+      container={container ?? scopedContainer ?? getEmbedRoot() ?? undefined}
       {...props}
     />
   );

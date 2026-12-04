@@ -17,52 +17,42 @@ import {
   analysisValueText,
   type AnalysisPresentation,
   type AnalysisValue,
-  type AnalysisRow,
+  type AnalysisDisplayMetrics,
 } from "./usageAnalysisData";
 
 afterEach(cleanup);
 it("keeps two decimals in Analysis table, failure bars and token shares", () => {
-  const row: AnalysisRow = {
-    account_id: "a",
-    parent_account_id: "a",
-    pool_id: null,
-    hour: 1794265200,
-    model: "claude-a",
-    basis: "metered",
-    tokens: 31,
+  const metrics: AnalysisDisplayMetrics = {
+    tokens: 100,
     requests: 100,
     failed: 31,
-    cost_usd: null,
-    contributes_usage: true,
-    contributes_money: false,
-    attributed: false,
-    coverage: "complete",
-    reason: null,
+    complete: true,
+    tokens_complete: true,
+    failure_pct: 27.25,
+    token_share_pct: 100,
   };
-  const rows = [row, { ...row, model: "gpt-a", tokens: 69, requests: 0, failed: 0 }];
-  const items = [{ key: "a", name: "Alpha", rows, projection: fixture().projection }];
+  const groups = [
+    { name: "Claude", metrics: { ...metrics, tokens: 31, token_share_pct: 35.5 } },
+    { name: "GPT", metrics: { ...metrics, tokens: 69, token_share_pct: 64.5 } },
+  ];
+  const items = [{ key: "a", name: "Alpha", metrics, projection: fixture().projection }];
   render(
     <>
-      <UsageAnalysisTable
-        items={items}
-        incomplete={false}
-        sort={{ key: "paid", direction: 1 }}
-        onSort={() => {}}
-      />
-      <UsageAnalysisFailures items={items} incomplete={false} />
-      <UsageAnalysisShares rows={rows} incomplete={false} />
+      <UsageAnalysisTable items={items} sort={{ key: "paid", direction: 1 }} onSort={() => {}} />
+      <UsageAnalysisFailures items={items} />
+      <UsageAnalysisShares groups={groups} total={metrics} />
     </>,
   );
   const table = screen.getByRole("table", { name: "Each item" });
-  expect(within(table).getByText("31.00%", { exact: true })).toHaveAttribute(
+  expect(within(table).getByText("27.25%", { exact: true })).toHaveAttribute(
     "data-label",
     "Failure rate",
   );
-  expect(screen.getByRole("button", { name: "Alpha failure rate 31.00%" })).toHaveTextContent(
-    "31.00%",
+  expect(screen.getByRole("button", { name: "Alpha failure rate 27.25%" })).toHaveTextContent(
+    "27.25%",
   );
-  expect(screen.getByRole("button", { name: "Claude token share 31.00%" })).toBeVisible();
-  expect(screen.getByText("31.00% / —", { exact: true })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Claude token share 35.50%" })).toBeVisible();
+  expect(screen.getByText("35.50% / —", { exact: true })).toBeVisible();
 });
 it("keeps two decimals and signed bounds in server-rounded Analysis percentages", () => {
   expect(analysisValueText(value("31", "31.00", null), "percent")).toBe("31.00%");
@@ -93,8 +83,7 @@ it.each([
   const paid = value("10", "10.00", currency);
   render(
     <UsageAnalysisTable
-      items={[{ key: "a", name: "Alpha", rows: [], projection: { ...fixture().projection, paid } }]}
-      incomplete={false}
+      items={[{ key: "a", name: "Alpha", projection: { ...fixture().projection, paid } }]}
       sort={{ key: "paid", direction: 1 }}
       onSort={() => {}}
     />,
@@ -127,8 +116,7 @@ it.each([
     const projection = { ...fixture().projection, show_money: money, show_payback: payback };
     render(
       <UsageAnalysisTable
-        items={[{ key: "a", name: "Alpha", rows: [], projection }]}
-        incomplete={false}
+        items={[{ key: "a", name: "Alpha", projection }]}
         sort={{ key: "paid", direction: 1 }}
         onSort={() => {}}
       />,
@@ -277,27 +265,12 @@ it("keeps quota-closing evidence independent of the payment display", () => {
   expect(screen.getByText("Alpha")).toBeVisible();
 });
 it("uses selected UTC hours for heatmap values and keeps partial data unknown", () => {
-  const row = {
-    account_id: "a",
-    parent_account_id: "a",
-    pool_id: null,
-    hour: Date.parse("2026-11-09T23:00:00Z") / 1000,
-    model: "Claude",
-    basis: "metered",
-    tokens: 100,
-    requests: 10,
-    failed: 0,
-    cost_usd: null,
-    contributes_usage: true,
-    contributes_money: false,
-    attributed: false,
-    coverage: "complete",
-    reason: null,
-  } satisfies AnalysisRow;
-  const result = render(<AnalysisHeatmap rows={[row]} partial={false} timezone="UTC" />);
+  const cells = Array<number>(168).fill(0);
+  cells[23] = 100;
+  const result = render(<AnalysisHeatmap cells={cells} timezone="UTC" />);
   expect(screen.getByRole("button", { name: "Mon 23:00 100 tokens" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Mon 22:00 0 tokens" })).toBeVisible();
-  result.rerender(<AnalysisHeatmap rows={[row]} partial timezone="UTC" />);
+  result.rerender(<AnalysisHeatmap cells={null} timezone="UTC" />);
   expect(screen.queryByRole("button", { name: "Mon 23:00 100 tokens" })).toBeNull();
   expect(screen.getByText("Incomplete selected token population")).toBeVisible();
 });

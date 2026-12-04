@@ -578,9 +578,14 @@ def runner_accepted_ids(conversation_id: str) -> set[str]:
             entry.pending_id
             for entry in _pending.get(conversation_id, {}).values()
             if entry.last_runner_renewal is not None
-            and entry.runner_claim_id is None
+            and (
+                (
+                    entry.runner_claim_id is None
+                    and entry.last_delivery_stage not in {"server_queued", "forward_requested"}
+                )
+                or (entry.runtime_notice and entry.native_harness is None)
+            )
             and not entry.interrupted
-            and entry.last_delivery_stage not in {"server_queued", "forward_requested"}
         }
 
 
@@ -805,6 +810,47 @@ def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None
             if entry.stable_id == stable_id:
                 return entry.pending_id
     return None
+
+
+def is_sdk_runtime_notice(conversation_id: str, pending_id: str) -> bool:
+    """Whether ``pending_id`` tracks an SDK runtime notice awaiting turn completion."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        return entry is not None and entry.runtime_notice and entry.native_harness is None
+
+
+def runtime_notice_is_queued(conversation_id: str, stable_id: str) -> bool:
+    """Whether an internal runtime notice with ``stable_id`` is still queued."""
+    with _lock:
+        _evict_stale_locked(conversation_id, _now())
+        for entry in _pending.get(conversation_id, {}).values():
+            if entry.stable_id == stable_id:
+                return entry.runtime_notice and not entry.interrupted and not entry.dismissed
+    return False
+
+
+def retire_runtime_notice(conversation_id: str, stable_id: str) -> bool:
+    """Drop an internal runtime notice from active queue and record it retired."""
+    with _lock:
+        entries = _pending.get(conversation_id)
+        if not entries:
+            return False
+        matching = [
+            entry.pending_id
+            for entry in entries.values()
+            if entry.runtime_notice
+            and entry.peer_message_id is None
+            and entry.stable_id == stable_id
+        ]
+        if not matching:
+            return False
+        for pending_id in matching:
+            entry = entries.pop(pending_id, None)
+            if entry is not None:
+                _record_retired_runtime_notice_locked(conversation_id, entry)
+        if not entries:
+            _pending.pop(conversation_id, None)
+        return True
 
 
 def oldest_admission_id(conversation_id: str) -> str | None:
@@ -1554,7 +1600,11 @@ def resolve_matching_text(
             and entry.auto_retry is None
             and not _is_late_claimed_entry(entry, now)
             and (not late_claim_echo or entry.runner_claim_id is not None)
-            and (entry.last_runner_renewal is None or entry.runner_claim_id is not None)
+            and (
+                entry.last_runner_renewal is None
+                or entry.runner_claim_id is not None
+                or (entry.runtime_notice and entry.native_harness != "claude-native")
+            )
             and not (
                 entry.runner_claim_id is not None
                 and entry.delivery_attempt_id is not None

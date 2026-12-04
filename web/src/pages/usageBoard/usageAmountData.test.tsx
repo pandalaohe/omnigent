@@ -13,8 +13,6 @@ import {
   usageAnalysisV2Fixture,
   usageIssuesFixture,
 } from "./usageActivityFixtures";
-import { boardAmount, sumUsage } from "./usageAmountData";
-import { usageChartPoints } from "./UsageCostChart";
 import { UsageCostCard, UsageErrorMark } from "./UsageAmounts";
 import { accountTone } from "./usageBoardSelect";
 
@@ -123,6 +121,28 @@ function mount(path = "/usage/board/analysis") {
 }
 
 describe("money projections", () => {
+  it("renders server fee, metered efficiency, and failure percentages", () => {
+    patchUsageBoardPreferences({ range: { key: "d30" } });
+    const item = usageActivityFixture().accounts[2];
+    const measured = {
+      ...item,
+      fee_per_million: 17,
+      totals: {
+        ...sampleTotals(20, 2_000_000, { requests: 10, failed: 2 }),
+        failure_pct: 24.2,
+        metered: { ...sampleTotals(10, 2_000_000), per_million: 8 },
+      },
+    };
+    render(
+      <MemoryRouter>
+        <UsageCostCard accounts={[measured]} account={usageBoardData().accounts[2]} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("button", { name: /Per 1M tokens/ })).toHaveTextContent("$8.00");
+    expect(screen.getByText(/24\.2%/)).toBeVisible();
+    expect(screen.getByText(/\$17\.00/)).toBeVisible();
+  });
+
   it.each([
     ["account", "money"],
     ["account", "tokens"],
@@ -144,7 +164,6 @@ describe("money projections", () => {
         <UsageCostCard
           accounts={[mixed]}
           account={surface === "account" ? usageBoardData().accounts[2] : undefined}
-          now={Date.now() / 1000}
         />
       </MemoryRouter>,
     );
@@ -154,142 +173,6 @@ describe("money projections", () => {
     fireEvent.click(efficiency);
     const tip = screen.getByTestId("usage-tip-card");
     expect(tip.textContent).toContain("$1,000");
-  });
-  it("weights only covered costs and tokens, including a zero-price row", () => {
-    const result = sumUsage([
-      sampleTotals(4, 1000000),
-      sampleTotals(0, 1000000),
-      sampleTotals(6, null),
-      sampleTotals(null, 1000000, { unpriced: 1 }),
-    ]);
-    expect(result.per_million).toBe(2);
-    expect(result.cost_coverage_pct).toBe(40);
-    expect(result.tokens).toBe(3000000);
-  });
-  it("excludes subscription estimates from money but includes their tokens", () => {
-    const accounts = usageActivityFixture().accounts;
-    expect(boardAmount(accounts)!.totals.cost_usd).toBeCloseTo(
-      accounts
-        .filter((item) => !["codex", "claude"].includes(item.account))
-        .reduce((sum, item) => sum + (item.totals.cost_usd ?? 0), 0),
-    );
-    expect(boardAmount(accounts)!.mark).toBe("~");
-    expect(boardAmount(accounts, false, true)!.totals.tokens).toBe(
-      accounts.reduce((sum, item) => sum + (item.totals.tokens ?? 0), 0),
-    );
-    expect(boardAmount(accounts.filter((item) => item.account === "litellm"))!.mark).toBe("≥");
-  });
-  it("fills silent buckets and aligns Previous separately for each reset span", () => {
-    const now = new Date(2026, 10, 5, 12).getTime() / 1000;
-    const accounts = usageActivityFixture(
-      new URLSearchParams({ range: "period" }),
-      now,
-    ).accounts.filter((item) => item.account !== "grok");
-    const points = usageChartPoints(accounts, false, true, true, now);
-    expect(points.length).toBeGreaterThan(25);
-    expect(points.at(-1)!.now).toBeCloseTo(boardAmount(accounts)!.totals.cost_usd!);
-    expect(points.at(-1)!.previous).toBeCloseTo(boardAmount(accounts, true)!.totals.cost_usd!);
-    const single = accounts.find((item) => item.account === "litellm")!;
-    const sparse = { ...single, series: [single.series[0]], previous: null };
-    const filled = usageChartPoints([sparse], false, false, false, now);
-    expect(filled.filter((item) => item.bucket === 0).length).toBeGreaterThan(20);
-    expect(filled.at(-1)!.previous).toBeUndefined();
-  });
-  it("keeps a partial first day when the server's Previous bucket starts before its cutoff", () => {
-    const until = new Date(2026, 10, 5, 12).getTime() / 1000;
-    const start = new Date(2026, 10, 2).getTime() / 1000;
-    const before = start - (until - start);
-    const previousDay = new Date(before * 1000);
-    previousDay.setHours(0, 0, 0, 0);
-    const account = usageActivityFixture().accounts[2];
-    const points = usageChartPoints(
-      [
-        {
-          ...account,
-          span: { requested_from: start, counted_from: start, until, approx: false },
-          series: [{ at: start, ...sampleTotals(1, 1000) }],
-          previous: {
-            span: { requested_from: before, counted_from: before, until: start, approx: false },
-            mark: null,
-            totals: sampleTotals(5, 1000),
-            series: [{ at: previousDay.getTime() / 1000, ...sampleTotals(5, 1000) }],
-          },
-        },
-      ],
-      false,
-      false,
-      false,
-      until,
-    );
-    expect(points.at(-1)!.previous).toBe(5);
-  });
-  it("keeps all thirteen Previous hours on the shorter New York spring-forward Today axis", () => {
-    const start = Date.parse("2026-03-08T00:00:00-05:00") / 1000;
-    const until = Date.parse("2026-03-08T12:40:00-04:00") / 1000;
-    const before = Date.parse("2026-03-07T00:00:00-05:00") / 1000;
-    const previousUntil = Date.parse("2026-03-07T12:40:00-05:00") / 1000;
-    const item = usageActivityFixture().accounts[2];
-    const points = usageChartPoints(
-      [
-        {
-          ...item,
-          span: { requested_from: start, counted_from: start, until, approx: false },
-          totals: sampleTotals(12, 12000),
-          series: Array.from({ length: 12 }, (_, index) => ({
-            at: start + index * 3600,
-            ...sampleTotals(1, 1000),
-          })),
-          previous: {
-            span: {
-              requested_from: before,
-              counted_from: before,
-              until: previousUntil,
-              approx: false,
-            },
-            mark: null,
-            totals: sampleTotals(13, 13000),
-            series: Array.from({ length: 13 }, (_, index) => ({
-              at: before + index * 3600,
-              ...sampleTotals(1, 1000),
-            })),
-          },
-        },
-      ],
-      false,
-      false,
-      false,
-      until,
-    );
-    expect(points).toHaveLength(12);
-    expect(points.at(-1)!.now).toBe(12);
-    expect(points.at(-1)!.previous).toBe(13);
-  });
-  it("carries a 31-day reset window's opening spend onto the 30-day total axis", () => {
-    const until = new Date(2026, 10, 5).getTime() / 1000;
-    const start = until - 31 * 86400;
-    const item = usageActivityFixture().accounts[2];
-    const points = usageChartPoints(
-      [
-        {
-          ...item,
-          span: { requested_from: start, counted_from: start, until, approx: false },
-          totals: sampleTotals(31, 31000),
-          previous: null,
-          series: Array.from({ length: 31 }, (_, index) => ({
-            at: start + index * 86400,
-            ...sampleTotals(1, 1000),
-          })),
-        },
-      ],
-      false,
-      true,
-      true,
-      until,
-    );
-    expect(points).toHaveLength(30);
-    expect(points.at(-1)!.now).toBe(31);
-    expect(points[0].now).toBe(2);
-    expect(points.reduce((sum, point) => sum + point.bucket, 0)).toBe(30);
   });
 });
 
@@ -327,24 +210,36 @@ it("shows empty Issues only after a successful empty read", async () => {
   expect(screen.getByText("No source issues in this range.")).toBeTruthy();
 });
 
-it("keeps hidden accounts out of the Analysis request and rows", async () => {
+it("includes pools hidden from the grid in Analysis and applies only the Analysis selection", async () => {
   patchUsageBoardPreferences({ hidden: ["litellm", "pi"] });
   mount();
   const list = await screen.findByRole("table", { name: "Each item" });
-  expect(within(list).queryByText("LiteLLM")).toBeNull();
+  expect(within(list).getByText("LiteLLM")).toBeTruthy();
   expect(
     fetchMock.mock.calls
       .filter(([path]) => path.includes("/analysis?"))
       .map(([path]) => new URL(path, "https://app.example.test").searchParams.getAll("account")),
-  ).toEqual([["claude", "codex", "grok"]]);
+  ).toEqual([[]]);
+  cleanup();
+  mount("/usage/board/analysis?account=litellm");
+  await screen.findByRole("table", { name: "Each item" });
+  expect(
+    fetchMock.mock.calls.some(([path]) => {
+      const url = new URL(path, "https://app.example.test");
+      return url.pathname.endsWith("/analysis") && url.searchParams.get("account") === "litellm";
+    }),
+  ).toBe(true);
 });
 
-it("opens Analysis from overview cost and reaches ranged Issues", async () => {
+it("opens Analysis from Pools and reaches ranged Issues", async () => {
+  patchUsageBoardPreferences({ hidden: ["litellm"] });
   mount("/usage/board");
-  const summary = await screen.findByRole("region", { name: "Cost" });
-  await waitFor(() => expect(summary.textContent).toContain("$"));
-  fireEvent.click(within(summary).getByRole("link", { name: "View in Analysis" }));
-  await screen.findByRole("heading", { name: "Usage board", level: 1 });
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Usage pages" })).getByRole("link", {
+      name: "Analysis",
+    }),
+  );
+  await screen.findByRole("heading", { name: "Usage", level: 1 });
   await screen.findByRole("table", { name: "Each item" });
   fireEvent.click(screen.getByText("Analysis tools"));
   fireEvent.click(screen.getByRole("link", { name: "Issues" }));
@@ -377,11 +272,7 @@ it("keeps missing usage, request counts and Previous absent instead of inventing
   const noUsage = usageActivityFixture().accounts.find((item) => item.account === "grok")!;
   render(
     <MemoryRouter>
-      <UsageCostCard
-        accounts={[noUsage]}
-        account={usageBoardData().accounts[3]}
-        now={Date.now() / 1000}
-      />
+      <UsageCostCard accounts={[noUsage]} account={usageBoardData().accounts[3]} />
     </MemoryRouter>,
   );
   expect(screen.queryByText(/^Previous/)).toBeNull();
@@ -390,7 +281,7 @@ it("keeps missing usage, request counts and Previous absent instead of inventing
   expect(screen.getByRole("button", { name: "—" })).toBeTruthy();
 });
 
-it("reports a failed activity read and does not fetch while the user switch is off", async () => {
+it("keeps /usage/board reachable and fetching even when the sidebar switch is off", async () => {
   fetchMock.mockImplementation(async (path: string) =>
     path.includes("/analysis")
       ? new Response(JSON.stringify({ detail: "Hours unavailable" }), { status: 503 })
@@ -402,12 +293,13 @@ it("reports a failed activity read and does not fetch while the user switch is o
   fetchMock.mockClear();
   patchUsageBoardPreferences({ enabled: false });
   mount();
-  expect(screen.getByText("Usage board is off")).toBeTruthy();
-  expect(fetchMock).not.toHaveBeenCalled();
+  expect(await screen.findByRole("heading", { name: "Usage", level: 1 })).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalled();
   cleanup();
+  fetchMock.mockClear();
   mount("/usage/board");
-  expect(screen.getByText("Usage board is off")).toBeTruthy();
-  expect(fetchMock).not.toHaveBeenCalled();
+  expect(await screen.findByRole("heading", { name: "Usage", level: 1 })).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalled();
 });
 
 it("loads Issues, account activity and account models while the board switch is off", async () => {
@@ -419,8 +311,8 @@ it("loads Issues, account activity and account models while the board switch is 
   );
   cleanup();
   mount("/usage/board/litellm/issues");
-  await screen.findByRole("heading", { name: "LiteLLM · Issues", level: 1 });
-  expect((await screen.findByRole("region", { name: "Failures" })).textContent).toContain(
+  const drawer = await screen.findByRole("dialog", { name: "LiteLLM" });
+  expect((await within(drawer).findByRole("region", { name: "Failures" })).textContent).toContain(
     "timeout",
   );
   cleanup();
@@ -434,33 +326,32 @@ it("loads Issues, account activity and account models while the board switch is 
   await screen.findByText("model-a");
 });
 
+it("shows the drawer host's supplied token count and share", async () => {
+  const respond = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://app.example.test");
+    if (!url.pathname.endsWith("/activity")) return respond(path);
+    const activity = usageActivityFixture(url.searchParams);
+    const account = activity.accounts.find((item) => item.account === "codex");
+    if (account) {
+      account.hosts = [{ host_id: "h1", ...sampleTotals(0, 1234), share_pct: 17 }];
+    }
+    return Response.json(activity);
+  });
+  mount("/usage/board?account=codex&view=details&reportHost=h1");
+  const host = (await screen.findByText("1.23K Token", { exact: true })).closest("li")!;
+  expect(within(host).getByText("17%", { exact: true })).toBeVisible();
+  expect(within(host).getByText("workstation")).toBeVisible();
+});
+
 it("does not compare a subset of account Previous against the selected total", async () => {
   const { UsageAnalysisChart } = await import("./UsageCostChart");
   const account = usageActivityFixture().accounts[0];
-  const rows = [account.account, "other"].map((id) => ({
-    account_id: id,
-    parent_account_id: id,
-    pool_id: null,
-    hour: account.span.counted_from,
-    model: "Claude",
-    basis: "metered",
-    tokens: 100,
-    requests: 10,
-    failed: 0,
-    cost_usd: null,
-    contributes_usage: true,
-    contributes_money: false,
-    attributed: false,
-    coverage: "complete",
-    reason: null,
-  }));
   render(
     <UsageAnalysisChart
-      rows={rows}
+      series={[{ at: account.span.counted_from, tokens: 200, previous: null, payment: null }]}
       span={account.span}
-      unknown={false}
       previousUnavailable
-      previousAccounts={[account]}
     />,
   );
   expect(screen.getByText("Previous selected hourly series not available yet")).toBeTruthy();

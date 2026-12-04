@@ -2,15 +2,18 @@ import { useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { usageJson } from "./usagePriceSourceData";
 import type { AnalysisValue } from "./usageAnalysisData";
+import { t } from "./usageText";
 
 export type Currency = "CNY" | "USD" | "HKD";
 export type CostClass = "subscription" | "prepaid" | "metered" | "free";
-export const COST_CLASSES: Record<CostClass, string> = {
-  subscription: "Subscription",
-  prepaid: "Prepaid card",
-  metered: "Pay as you go",
-  free: "Free",
-};
+export function costClasses(): Record<CostClass, string> {
+  return {
+    subscription: t("costClassSubscription"),
+    prepaid: t("costClassPrepaid"),
+    metered: t("costClassMetered"),
+    free: t("costClassFree"),
+  };
+}
 export const CURRENCIES: Currency[] = ["CNY", "USD", "HKD"];
 export const RATE_KEYS = ["read", "write", "cache_read", "cache_write"] as const;
 export type Rates = Record<(typeof RATE_KEYS)[number], string | null>;
@@ -73,7 +76,9 @@ export function usePricingBaseline() {
     queryKey: PRICING_QUERY_KEY,
     queryFn: async () => {
       const value = await usageJson<PricingBaseline>("pricing-baseline");
-      if (!value.defaults || !Array.isArray(value.cards)) throw new Error("Pricing is unavailable");
+      if (!value.defaults || !Array.isArray(value.cards)) {
+        throw new Error(t("pricingUnavailableError"));
+      }
       return value;
     },
     retry: false,
@@ -124,7 +129,7 @@ export async function savePricingBaseline(
     throw new PricingSaveError(
       typeof body?.detail === "string"
         ? body.detail
-        : `Pricing could not be saved (${response.status})`,
+        : t("pricingSaveFailedStatus", { status: response.status }),
       response.status,
       fields,
     );
@@ -161,7 +166,7 @@ export function multiplyDecimal(...values: string[]): string | null {
   return scale ? `${digits.slice(0, -scale)}.${digits.slice(-scale)}` : digits;
 }
 export function decimalDisplay(value: string | null, places = 2, trim = false): string {
-  if (value === null || !/^(0|[1-9]\d*)(\.\d+)?$/.test(value)) return "Unknown";
+  if (value === null || !/^(0|[1-9]\d*)(\.\d+)?$/.test(value)) return t("paceUnknown");
   const [whole, fraction = ""] = value.split(".");
   const kept = fraction.padEnd(places, "0").slice(0, places);
   let units = BigInt(whole + kept);
@@ -179,38 +184,36 @@ export function decimalDisplay(value: string | null, places = 2, trim = false): 
 export function validatePricing(value: PricingBaseline): Record<string, string> {
   const errors: Record<string, string> = {};
   const decimal = (path: string, text: string, positive = false, discount = false) => {
-    if (!validDecimal(text))
-      errors[path] = "Use a decimal: up to 20 whole and 18 fractional digits.";
-    else if (positive && !/[1-9]/.test(text)) errors[path] = "Must be greater than zero.";
+    if (!validDecimal(text)) errors[path] = t("pricingDecimalError");
+    else if (positive && !/[1-9]/.test(text)) errors[path] = t("pricingPositiveError");
     else if (discount && !/^0(?:\.\d+)?$|^1(?:\.0+)?$/.test(text))
-      errors[path] = "Use a discount from 0 to 1.";
+      errors[path] = t("pricingDiscountRangeError");
   };
   decimal("defaults.default_discount", value.defaults.default_discount, false, true);
   for (const [currency, rate] of Object.entries(value.defaults.fx_to_display))
     decimal(`defaults.fx_to_display.${currency}`, rate, true);
   for (const card of value.cards) {
     const prefix = `cards.${card.id}.`;
-    if (!card.name.trim()) errors[prefix + "name"] = "Enter a card name.";
-    if (!card.target_id) errors[prefix + "target_id"] = "Choose an account or pool.";
+    if (!card.name.trim()) errors[prefix + "name"] = t("pricingCardNameError");
+    if (!card.target_id) errors[prefix + "target_id"] = t("pricingTargetError");
     if (!/^\d{4}-\d{2}-\d{2}$/.test(card.starts_on) || !Number.isFinite(Date.parse(card.starts_on)))
-      errors[prefix + "starts_on"] = "Enter the purchase start date.";
+      errors[prefix + "starts_on"] = t("pricingStartsOnError");
     try {
       new Intl.DateTimeFormat("en", { timeZone: card.timezone }).resolvedOptions();
     } catch {
-      errors[prefix + "timezone"] = "Use an IANA timezone.";
+      errors[prefix + "timezone"] = t("pricingTimezoneError");
     }
     decimal(prefix + "retail_amount", card.retail_amount);
     if (card.allowance_usd !== null && card.allowance_usd !== "")
       decimal(prefix + "allowance_usd", card.allowance_usd, true);
-    else if (!card.repeats)
-      errors[prefix + "allowance_usd"] = "One-off cards require an allowance.";
+    else if (!card.repeats) errors[prefix + "allowance_usd"] = t("pricingAllowanceRequiredError");
     if (
       card.repeats &&
       accountCostClass(value, card.parent_account_id ?? card.target_id) !== "subscription"
     )
-      errors[prefix + "repeats"] = "Automatic renewal requires subscription class.";
+      errors[prefix + "repeats"] = t("pricingRepeatsSubError");
     if (card.ends_on && (!card.repeats || card.ends_on <= card.starts_on))
-      errors[prefix + "ends_on"] = "End date must follow the subscription start.";
+      errors[prefix + "ends_on"] = t("pricingEndsOnError");
     if (card.discount_override !== null && card.discount_override !== "")
       decimal(prefix + "discount_override", card.discount_override, false, true);
     if (card.rates_usd_per_million)
@@ -223,7 +226,7 @@ export function validatePricing(value: PricingBaseline): Record<string, string> 
     const prefix = `price_overrides.${row.account_id}.${row.model}.`;
     const key = accountPriceKey(row.account_id, row.model);
     if (!row.account_id || !row.model.trim() || row.model.length > 128 || seen.has(key))
-      errors[prefix + "model"] = "Choose an account and a unique model id (up to 128 characters).";
+      errors[prefix + "model"] = t("pricingModelOverrideError");
     seen.add(key);
     for (const field of RATE_KEYS)
       if (row[field] !== null && row[field] !== "") decimal(prefix + field, row[field]!);

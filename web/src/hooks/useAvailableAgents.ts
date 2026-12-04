@@ -314,6 +314,23 @@ function discoverSessionAgents(mineData: NonNullable<MineSessions["data"]>): Ava
   return [...agents.values()];
 }
 
+/** Discover agents from the first 30 owned sessions when a SidebarDataProvider is mounted. */
+function useOptionalSessionAgents(enabled = true) {
+  const mine = useOptionalMineSessions();
+  const data = useMemo(
+    () => (enabled && mine?.data ? discoverSessionAgents(mine.data) : undefined),
+    [enabled, mine?.data],
+  );
+  if (!mine) {
+    return {
+      data: enabled ? ([] as AvailableAgent[]) : undefined,
+      isError: false,
+      isPending: false,
+    };
+  }
+  return { ...mine, data };
+}
+
 /** Discover agents from the first 30 owned sessions already loaded by the sidebar. */
 export function useSessionAgents(enabled = true) {
   const { mine } = useSidebarData();
@@ -713,7 +730,7 @@ function applyAcpHarnessCatalog(
 
 export function useAvailableAgents(options: UseAvailableAgentsOptions = {}) {
   const enabled = options.enabled ?? true;
-  const sessionAgents = useSessionAgents(enabled);
+  const sessionAgents = useOptionalSessionAgents(enabled);
   const serverInfo = useServerInfo();
   const includeUserAgents = serverInfo !== "loading" && serverInfo.agent_install === true;
   // Normalized, order-stable pin key so equivalent pin sets share one cache

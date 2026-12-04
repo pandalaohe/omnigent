@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import { AnalysisPanel, AnalysisSection, AnalysisUnknown } from "./UsageAnalysisPanel";
 import { UsageTip } from "./UsageTip";
 import { UsageName } from "./UsageName";
@@ -19,38 +19,35 @@ import {
   YAxis,
   Tooltip,
 } from "recharts";
-import { analysisSections } from "./UsageAnalysisRail";
+import { getAnalysisSections } from "./UsageAnalysisRail";
+import { t } from "./usageText";
 import type { PageFilter } from "./usageAnalysisFilters";
 import type { UsageHostView } from "./usageBoardData";
 import {
-  analysisTotals,
   analysisValueText,
   useAnalysisVisible,
   useUsageAnalysis,
   useUsageAnalysisV2,
   type AnalysisCard,
   type AnalysisPresentation,
-  type AnalysisRow,
   type AnalysisValue,
   type UsageAnalysisV2,
 } from "./usageAnalysisData";
 
-export function AnalysisTrend({ rows }: { rows: AnalysisRow[] }) {
-  const points = new Map<number, number>();
-  for (const row of rows)
-    if (row.contributes_usage && row.tokens !== null)
-      points.set(row.hour, (points.get(row.hour) ?? 0) + row.tokens);
-  const ordered = [...points].sort(([a], [b]) => a - b);
-  const max = Math.max(1, ...ordered.map(([, value]) => value));
-  if (!ordered.length || analysisTotals(rows).tokens === null)
-    return <span data-unknown="">Unknown</span>;
+export function AnalysisTrend({
+  points,
+}: {
+  points: AnalysisPresentation["items"][number]["trend"];
+}) {
+  if (!points?.length) return <span data-unknown="">{t("overviewUnknown")}</span>;
+  const max = Math.max(1, ...points.map(({ tokens }) => tokens));
   return (
-    <svg className="ua-spark" viewBox="0 0 88 22" role="img" aria-label="Token trend">
+    <svg className="ua-spark" viewBox="0 0 88 22" role="img" aria-label={t("tokenTrendAria")}>
       <path
-        d={ordered
+        d={points
           .map(
-            ([, value], index) =>
-              `${index ? "L" : "M"}${ordered.length > 1 ? 1 + (86 * index) / (ordered.length - 1) : 44} ${20 - (18 * value) / max}`,
+            ({ tokens }, index) =>
+              `${index ? "L" : "M"}${points.length > 1 ? 1 + (86 * index) / (points.length - 1) : 44} ${20 - (18 * tokens) / max}`,
           )
           .join(" ")}
       />
@@ -75,43 +72,65 @@ export function AnalysisComparisons({
   ninety: boolean;
 }) {
   const reason = ninety
-    ? "90 days has no previous period"
+    ? t("ninetyDaysNoPrevPeriod")
     : data?.comparison.reason
-      ? "Missing compatible previous usage or payment"
-      : "No compatible previous usage or payment";
+      ? t("missingCompatPrevious")
+      : t("noCompatPrevious");
   return (
-    <AnalysisPanel title="Compared with previous" caption="Aggregate unit cost">
+    <AnalysisPanel title={t("compareWithPreviousTitle")} caption={t("aggregateUnitCostCaption")}>
       <div className="ua-comparisons">
         {[
-          ["Same usage", data?.comparison.same_usage_difference, "money"],
-          ["Same spend", data?.comparison.same_spend_percent, "percent"],
-        ].map(([label, value, unit]) => (
-          <div key={String(label)}>
-            <span>{String(label)}</span>
-            {value && !ninety ? (
-              <div className="ua-unknown">
-                <strong
-                  data-unknown={
-                    analysisValueText(value as AnalysisValue, unit as "money" | "percent") ===
-                      "Unknown" || undefined
-                  }
-                >
-                  {analysisValueText(value as AnalysisValue, unit as "money" | "percent") ===
-                  "Unknown"
-                    ? "Unknown"
-                    : `${label === "Same usage" ? ((value as AnalysisValue).low?.startsWith("-") ? "More spent" : "Less spent") : (value as AnalysisValue).low?.startsWith("-") ? "Less used" : "More used"} ${analysisValueText(value as AnalysisValue, unit as "money" | "percent").replace(/^-/, "")}`}
-                </strong>
-                <small>
-                  {label === "Same usage"
-                    ? `At previous unit cost: ${analysisValueText(data?.comparison.same_usage)}`
-                    : `Token difference: ${analysisValueText(data?.comparison.same_spend_difference, "number")}`}
-                </small>
-              </div>
-            ) : (
-              <AnalysisUnknown reason={reason} />
-            )}
-          </div>
-        ))}
+          {
+            key: "sameUsage",
+            label: t("sameUsageShort"),
+            value: data?.comparison.same_usage_difference,
+            unit: "money" as const,
+          },
+          {
+            key: "sameSpend",
+            label: t("sameSpendShort"),
+            value: data?.comparison.same_spend_percent,
+            unit: "percent" as const,
+          },
+        ].map(({ key, label, value, unit }) => {
+          const text = analysisValueText(value, unit);
+          const isUnknown = text === t("overviewUnknown");
+          const amount = text.replace(/^-/, "");
+          return (
+            <div key={key}>
+              <span>{label}</span>
+              {value && !ninety ? (
+                <div className="ua-unknown">
+                  <strong data-unknown={isUnknown || undefined}>
+                    {isUnknown
+                      ? t("overviewUnknown")
+                      : key === "sameUsage"
+                        ? t(value.low?.startsWith("-") ? "moreSpentDiff" : "lessSpentDiff", {
+                            amount,
+                          })
+                        : t(value.low?.startsWith("-") ? "lessUsedDiff" : "moreUsedDiff", {
+                            amount,
+                          })}
+                  </strong>
+                  <small>
+                    {key === "sameUsage"
+                      ? t("atPreviousUnitCost", {
+                          value: analysisValueText(data?.comparison.same_usage),
+                        })
+                      : t("tokenDifferenceValue", {
+                          value: analysisValueText(
+                            data?.comparison.same_spend_difference,
+                            "number",
+                          ),
+                        })}
+                  </small>
+                </div>
+              ) : (
+                <AnalysisUnknown reason={reason} />
+              )}
+            </div>
+          );
+        })}
       </div>
     </AnalysisPanel>
   );
@@ -143,38 +162,48 @@ export function AnalysisCards({
     <>
       <div className="ua-kpis">
         {[
-          ["Paid", data?.projection.paid, "money"],
-          ["Allowance", data?.allowance, "quota"],
-          ["Paid per USD 1.00 allowance", data?.paid_per_quota, "money"],
-          ["At API price", null, "money"],
-        ].map(([label, value, unit]) => (
-          <div className="ua-kpi" key={String(label)}>
-            <span>{String(label)}</span>
+          {
+            key: "paid",
+            label: t("paidLabel"),
+            value: data?.projection.paid,
+            unit: "money" as const,
+          },
+          {
+            key: "allowance",
+            label: t("allowanceLabel"),
+            value: data?.allowance,
+            unit: "quota" as const,
+          },
+          {
+            key: "per",
+            label: t("paidPerAllowanceFullLabel"),
+            value: data?.paid_per_quota,
+            unit: "money" as const,
+          },
+          { key: "api", label: t("atApiPrice"), value: null, unit: "money" as const },
+        ].map(({ key, label, value, unit }) => (
+          <div className="ua-kpi" key={key}>
+            <span>{label}</span>
             <strong
-              data-unknown={
-                analysisValueText(value as AnalysisValue, unit as "money" | "quota") ===
-                  "Unknown" || undefined
-              }
+              data-unknown={analysisValueText(value, unit) === t("overviewUnknown") || undefined}
             >
-              {analysisValueText(value as AnalysisValue, unit as "money" | "quota")}
+              {analysisValueText(value, unit)}
             </strong>
             <small>
-              {label === "At API price"
-                ? "Per-card usage is not attributable"
-                : "Purchased reset intervals · configured FX"}
+              {key === "api" ? t("perCardUsageUnattributable") : t("purchasedResetIntervalsFx")}
             </small>
           </div>
         ))}
       </div>
-      <AnalysisPanel title="Each item" caption="Cards · payments and allowance only">
-        <div className="ua-card-table" role="table" aria-label="Purchased cards">
+      <AnalysisPanel title={t("eachItem")} caption={t("cardsPaymentsAllowanceOnly")}>
+        <div className="ua-card-table" role="table" aria-label={t("purchasedCardsLabel")}>
           <div role="row" className="ua-card-head">
-            <span role="columnheader">Card</span>
+            <span role="columnheader">{t("cardColumn")}</span>
             {(
               [
-                ["paid", "Paid"],
-                ["quota", "Allowance"],
-                ["per", "Paid per USD 1.00"],
+                ["paid", t("paidLabel")],
+                ["quota", t("allowanceLabel")],
+                ["per", t("paidPerAllowanceLabel")],
               ] as const
             ).map(([key, label]) => (
               <span
@@ -196,31 +225,45 @@ export function AnalysisCards({
               <span role="cell">
                 <UsageName className="font-bold">{card.name}</UsageName>
                 <small>
-                  {card.original_paid ? `Original ${analysisValueText(card.original_paid)} · ` : ""}
-                  {card.reset_count} resets · {new Date(card.starts_at * 1000).toLocaleDateString()}
-                  –{new Date(card.ends_at * 1000).toLocaleDateString()}
+                  {card.original_paid
+                    ? t("originalPaidPrefix", { amount: analysisValueText(card.original_paid) })
+                    : ""}
+                  {t("resetsCountRange", {
+                    count: card.reset_count ?? 0,
+                    start: new Date(card.starts_at * 1000).toLocaleDateString(),
+                    end: new Date(card.ends_at * 1000).toLocaleDateString(),
+                  })}
                 </small>
               </span>
               {[
-                ["Paid", card.paid, "money"],
-                ["Allowance", card.allowance, "quota"],
-                ["Paid per USD 1.00", card.paid_per_quota, "money"],
-              ].map(([label, value, unit]) => (
+                { key: "paid", label: t("paidLabel"), value: card.paid, unit: "money" as const },
+                {
+                  key: "quota",
+                  label: t("allowanceLabel"),
+                  value: card.allowance,
+                  unit: "quota" as const,
+                },
+                {
+                  key: "per",
+                  label: t("paidPerAllowanceLabel"),
+                  value: card.paid_per_quota,
+                  unit: "money" as const,
+                },
+              ].map(({ key, label, value, unit }) => (
                 <span
                   role="cell"
-                  data-label={String(label)}
-                  key={String(label)}
+                  data-label={label}
+                  key={key}
                   data-unknown={
-                    analysisValueText(value as AnalysisValue, unit as "money" | "quota") ===
-                      "Unknown" || undefined
+                    analysisValueText(value, unit) === t("overviewUnknown") || undefined
                   }
                 >
-                  {analysisValueText(value as AnalysisValue, unit as "money" | "quota")}
+                  {analysisValueText(value, unit)}
                 </span>
               ))}
             </div>
           ))}
-          {!cards.length ? <AnalysisUnknown reason="No selected purchases in this range" /> : null}
+          {!cards.length ? <AnalysisUnknown reason={t("noSelectedPurchasesRange")} /> : null}
         </div>
       </AnalysisPanel>
     </>
@@ -249,12 +292,12 @@ export function AnalysisPayback({
               model={{
                 title: item.name,
                 rows: [
-                  { label: "Payback", value: analysisValueText(value, "ratio") },
+                  { label: t("paybackLabel"), value: analysisValueText(value, "ratio") },
                   {
-                    label: "Paid cohort",
+                    label: t("paidCohortLabel"),
                     value: value?.coverage
                       ? `${value.coverage.known_paid}/${value.coverage.total_items}`
-                      : "Unknown",
+                      : t("overviewUnknown"),
                   },
                 ],
               }}
@@ -270,7 +313,11 @@ export function AnalysisPayback({
                   <s style={{ left: "50%" }} />
                   {position === null ? null : <i style={{ left: `${position}%` }} />}
                 </span>
-                <b data-unknown={analysisValueText(value, "ratio") === "Unknown" || undefined}>
+                <b
+                  data-unknown={
+                    analysisValueText(value, "ratio") === t("overviewUnknown") || undefined
+                  }
+                >
                   {analysisValueText(value, "ratio")}
                 </b>
               </button>
@@ -278,15 +325,13 @@ export function AnalysisPayback({
           );
         })}
       </div>
-      <small className="text-xs text-muted-foreground">
-        0.01× — 1× — 100× · unknown stays unknown
-      </small>
+      <small className="text-xs text-muted-foreground">{t("paybackScaleLegend")}</small>
     </>
   );
   return embedded ? (
     content
   ) : (
-    <AnalysisPanel title="Subscription payback" caption="Matching known-paid cohort">
+    <AnalysisPanel title={t("subscriptionPayback")} caption={t("matchingKnownPaidCohort")}>
       {content}
     </AnalysisPanel>
   );
@@ -313,7 +358,7 @@ export function V2Payback({
         {query.error.message}
       </p>
     );
-  if (!result) return <p className="usage-caption">Reading subscription payback…</p>;
+  if (!result) return <p className="usage-caption">{t("readingSubPayback")}</p>;
   const items = result.groups.flatMap(({ key, payback }) =>
     typeof key === "string" && payback && (!filter.account.length || filter.account.includes(key))
       ? [{ key, name: names.get(key) ?? key, projection: { payback } }]
@@ -322,7 +367,7 @@ export function V2Payback({
   return result.complete && items.length ? (
     <AnalysisPayback items={items} embedded />
   ) : (
-    <AnalysisUnknown reason="No complete payback reading for the selected accounts" />
+    <AnalysisUnknown reason={t("noCompletePaybackSelection")} />
   );
 }
 export function AnalysisClosings({
@@ -351,11 +396,14 @@ export function AnalysisClosings({
             title: names.get(reading.account_id) ?? reading.account_id,
             rows: [
               {
-                label: "Observed",
+                label: t("observedLabel"),
                 value: new Date(reading.observed_at * 1000).toLocaleString(),
               },
-              { label: "Reset", value: new Date(reading.resets_at * 1000).toLocaleString() },
-              { label: "Window", value: reading.window_id },
+              {
+                label: t("resetLabel"),
+                value: new Date(reading.resets_at * 1000).toLocaleString(),
+              },
+              { label: t("windowLabel"), value: reading.window_id },
             ],
           }}
           tapOpens
@@ -364,10 +412,10 @@ export function AnalysisClosings({
             <UsageName>{names.get(reading.account_id) ?? reading.account_id}</UsageName>
             <b>
               {reading.remaining.state === "unknown"
-                ? "Unknown"
+                ? t("overviewUnknown")
                 : reading.remaining.formatted?.high
                   ? `≤${formatRingPercent(reading.remaining.formatted.high)}%`
-                  : "Unknown"}
+                  : t("overviewUnknown")}
             </b>
             <small>
               {new Date(reading.observed_at * 1000).toLocaleString(undefined, {
@@ -383,17 +431,13 @@ export function AnalysisClosings({
     </div>
   ) : (
     <AnalysisUnknown
-      reason={
-        model
-          ? "Quota cannot be attributed by model"
-          : "No eligible closing observation in this range"
-      }
+      reason={model ? t("quotaNotAttributableByModel") : t("noEligibleClosingObs")}
     />
   );
   return embedded ? (
     content
   ) : (
-    <AnalysisPanel title="Unused last period" caption="Measured closing observation">
+    <AnalysisPanel title={t("unusedLastPeriod")} caption={t("measuredClosingObs")}>
       {content}
     </AnalysisPanel>
   );
@@ -430,46 +474,33 @@ export function V2QuotaClosings({
       </p>
     );
   if (!keys.length || keys.length > 256)
-    return <AnalysisUnknown reason="No bounded account selection for closing observations" />;
-  if (query.isPending) return <p className="usage-caption">Reading closing observations…</p>;
+    return <AnalysisUnknown reason={t("noBoundedAccountClosing")} />;
+  if (query.isPending) return <p className="usage-caption">{t("readingClosingObs")}</p>;
   return <AnalysisClosings data={query.data?.presentation} names={names} model={false} embedded />;
 }
 export function AnalysisHeatmap({
-  rows,
-  partial,
+  cells,
   timezone,
 }: {
-  rows: AnalysisRow[];
-  partial: boolean;
+  cells: AnalysisPresentation["heat_tokens"];
   timezone: string;
 }) {
-  const cells = useMemo(() => {
-    const buckets = Array<number>(168).fill(0);
-    const format = new Intl.DateTimeFormat("en-US", {
-      weekday: "short",
-      hour: "numeric",
-      hourCycle: "h23",
-      timeZone: timezone,
-    });
-    for (const row of rows) {
-      if (!row.contributes_usage || row.tokens === null) continue;
-      const parts = format.formatToParts(new Date(row.hour * 1000));
-      const day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(
-        parts.find((part) => part.type === "weekday")?.value ?? "",
-      );
-      const hour = Number(parts.find((part) => part.type === "hour")?.value ?? 0);
-      if (day >= 0) buckets[day * 24 + hour] += row.tokens;
-    }
-    return buckets;
-  }, [rows, timezone]);
-  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-    max = Math.max(1, ...cells);
+  const days = [
+    t("weekdayMon"),
+    t("weekdayTue"),
+    t("weekdayWed"),
+    t("weekdayThu"),
+    t("weekdayFri"),
+    t("weekdaySat"),
+    t("weekdaySun"),
+  ];
+  const max = Math.max(1, ...(cells ?? []));
   return (
-    <AnalysisPanel title="When usage is highest" caption={`${timezone} · tokens`}>
-      {partial || analysisTotals(rows).tokens === null ? (
-        <AnalysisUnknown reason="Incomplete selected token population" />
+    <AnalysisPanel title={t("whenUsageIsHighest")} caption={t("tzTokensCaption", { timezone })}>
+      {!cells ? (
+        <AnalysisUnknown reason={t("incompleteSelectedTokens")} />
       ) : (
-        <div className="ua-heat" role="group" aria-label="Selected weekday and hour tokens">
+        <div className="ua-heat" role="group" aria-label={t("selectedWeekdayHourTokensAria")}>
           {days.map((day, d) => (
             <div key={day}>
               <span>{day}</span>
@@ -514,64 +545,24 @@ export function AnalysisHeatmap({
 export function V2Cumulative({ data }: { data: UsageAnalysisV2 }) {
   const currency = data.totals.api_value.currency;
   const money = (value: number) => formatUsageValue(value, currency);
-  const points = useMemo(() => {
-    const dayLabel = new Intl.DateTimeFormat("sv-SE", {
-      timeZone: data.tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    });
-    const ordinal = (at: string | number, span: UsageAnalysisV2["span"]) => {
-      if (typeof at === "number") return Math.round((at - span.counted_from) / 3600);
-      const start = dayLabel.format(new Date(span.requested_from * 1000));
-      return Math.round((Date.parse(at) - Date.parse(start)) / 86_400_000);
-    };
-    const rows = new Map<
-      number,
-      { index: number; current?: number; previous?: number; bucket?: number; label?: string }
-    >();
-    for (const [series, span, key] of [
-      [data.series, data.span, "current"],
-      [data.previous?.series ?? [], data.previous?.span ?? data.span, "previous"],
-    ] as const) {
-      if (
-        !series.every(
-          (point) => point.api_value.currency === currency && exactAmount(point.api_value) !== null,
-        )
-      )
-        continue;
-      let total = 0;
-      for (const point of series) {
-        const index = ordinal(point.at, span);
-        const row = rows.get(index) ?? { index };
-        const amount = exactAmount(point.api_value) ?? 0;
-        total += amount;
-        row[key] = total;
-        if (key === "current") row.bucket = amount;
-        if (key === "current" || row.label === undefined)
-          row.label =
-            typeof point.at === "string"
-              ? point.at
-              : new Date(point.at * 1000).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  timeZone: data.tz,
-                });
-        rows.set(index, row);
-      }
-    }
-    return [...rows.values()].sort((left, right) => left.index - right.index);
-  }, [currency, data]);
+  const points = (data.cumulative ?? []).map((point) => ({
+    ...point,
+    label:
+      typeof point.at === "string"
+        ? point.at
+        : new Date(point.at * 1000).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            timeZone: data.tz,
+          }),
+  }));
+  const sections = getAnalysisSections();
   return (
-    <AnalysisSection id="cumulative" title={analysisSections.cumulative}>
+    <AnalysisSection id="cumulative" title={sections.cumulative}>
       {data.complete && points.length ? (
         <>
-          <p className="usage-caption">At API price · Current period / Previous period</p>
-          <div
-            className="ua-v2-chart"
-            role="img"
-            aria-label="Current and previous cumulative API-priced usage"
-          >
+          <p className="usage-caption">{t("atApiPriceCurrentPrevious")}</p>
+          <div className="ua-v2-chart" role="img" aria-label={t("cumulativeApiUsageAria")}>
             <ResponsiveContainer width="100%" height="100%" minWidth={0}>
               <ComposedChart data={points} margin={{ top: 8, right: 14, bottom: 4, left: 0 }}>
                 <CartesianGrid vertical={false} stroke="var(--usage-line)" />
@@ -591,13 +582,13 @@ export function V2Cumulative({ data }: { data: UsageAnalysisV2 }) {
                 />
                 <Bar
                   dataKey="bucket"
-                  name="Usage in bucket"
+                  name={t("usageInBucket")}
                   fill="var(--usage-accent-soft)"
                   isAnimationActive={false}
                 />
                 <Line
                   dataKey="current"
-                  name="Current period"
+                  name={t("currentPeriodLabel")}
                   type="stepAfter"
                   stroke="var(--usage-time)"
                   dot={false}
@@ -606,7 +597,7 @@ export function V2Cumulative({ data }: { data: UsageAnalysisV2 }) {
                 />
                 <Line
                   dataKey="previous"
-                  name="Previous period"
+                  name={t("previousPeriodLabel")}
                   type="stepAfter"
                   stroke="var(--usage-ink-3)"
                   strokeDasharray="4 4"
@@ -619,13 +610,21 @@ export function V2Cumulative({ data }: { data: UsageAnalysisV2 }) {
           </div>
         </>
       ) : (
-        <AnalysisUnknown reason="No complete API price series" />
+        <AnalysisUnknown reason={t("noCompleteApiPriceSeries")} />
       )}
     </AnalysisSection>
   );
 }
 
-const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const weekdayKeys = [
+  "weekdayMon",
+  "weekdayTue",
+  "weekdayWed",
+  "weekdayThu",
+  "weekdayFri",
+  "weekdaySat",
+  "weekdaySun",
+] as const;
 export function V2Heatmap({
   data,
   selected,
@@ -635,10 +634,12 @@ export function V2Heatmap({
   selected: string | null;
   onSlot: (slot: string) => void;
 }) {
+  const sections = getAnalysisSections();
+  const weekdays = weekdayKeys.map((key) => t(key));
   const cells = new Map(data.heat.map((item) => [item.slot, item.tokens]));
   const max = Math.max(1, ...data.heat.map((cell) => cell.tokens ?? 0));
   return (
-    <AnalysisSection id="heat" title={analysisSections.heat} folded>
+    <AnalysisSection id="heat" title={sections.heat} folded>
       <div className="ua-v2-heat-scroll">
         <div className="ua-v2-heat">
           {weekdays.map((name, day) => (
@@ -648,7 +649,11 @@ export function V2Heatmap({
                 const time = `${String(hour).padStart(2, "0")}:00`;
                 const slot = `${day + 1}-${time.slice(0, 2)}`;
                 const value = cells.get(slot);
-                const text = `${name} ${time} · ${value == null ? "Unknown" : formatOverviewTokens(value)} tokens`;
+                const text = t("heatCellAria", {
+                  day: name,
+                  time,
+                  tokens: value == null ? t("overviewUnknown") : formatOverviewTokens(value),
+                });
                 return (
                   <button
                     type="button"
@@ -674,13 +679,8 @@ export function V2Heatmap({
   );
 }
 
-function exactAmount(value: AnalysisValue | undefined) {
-  return value?.state === "exact" && value.low !== null ? Number(value.low) : null;
-}
-function share(value: number | null | undefined, all: (number | null | undefined)[]) {
-  if (value == null || all.some((item) => item == null)) return "Unknown";
-  const total = all.reduce<number>((sum, item) => sum + (item ?? 0), 0);
-  return total > 0 ? `${formatRingPercent((value / total) * 100)}%` : "—";
+function share(value: number | null | undefined) {
+  return value == null ? t("overviewUnknown") : `${formatRingPercent(value)}%`;
 }
 
 export function V2Hosts({
@@ -694,20 +694,18 @@ export function V2Hosts({
   hosts: Map<string, UsageHostView>;
   onHost: (key: string) => void;
 }) {
+  const sections = getAnalysisSections();
   const [expanded, setExpanded] = useState<string | null>(null);
   const rows = data.facets.host;
-  const tokens = rows.map((row) => row.tokens);
-  const costs = rows.map((row) =>
-    row.api_value?.currency === data.totals.api_value.currency ? exactAmount(row.api_value) : null,
-  );
   return (
-    <AnalysisSection id="hosts" title={analysisSections.hosts}>
+    <AnalysisSection id="hosts" title={sections.hosts}>
       {rows.length ? (
         <div className="ua-v2-hosts">
-          {rows.map((row, index) => {
+          {rows.map((row) => {
             const key = typeof row.key === "string" ? row.key : null;
             const host = key === null ? undefined : hosts.get(key);
-            const title = key === null ? "Other hosts" : (host?.name ?? (key || "No host"));
+            const title =
+              key === null ? t("otherHostsLabel") : (host?.name ?? (key || t("noHostLabel")));
             const active = key !== null && filter.host.includes(key);
             return (
               <div
@@ -731,18 +729,23 @@ export function V2Hosts({
                   )}
                   <small>
                     {host?.read_at == null
-                      ? "No host reading"
-                      : `Read ${formatAge(Math.max(0, data.generated_at - host.read_at))} ago`}
+                      ? t("noHostReading")
+                      : t("readAgo", {
+                          age: formatAge(Math.max(0, data.generated_at - host.read_at)),
+                        })}
                   </small>
                 </div>
                 <div className="usage-caption">
-                  {analysisValueText(row.api_value)} ·{" "}
-                  {row.tokens == null ? "Unknown" : formatOverviewTokens(row.tokens)} tokens ·{" "}
-                  {row.requests?.toLocaleString() ?? "Unknown"} requests
+                  {t("hostTokensRequestsSummary", {
+                    api: analysisValueText(row.api_value),
+                    tokens:
+                      row.tokens == null ? t("overviewUnknown") : formatOverviewTokens(row.tokens),
+                    requests: row.requests?.toLocaleString() ?? t("overviewUnknown"),
+                  })}
                 </div>
                 <div className="usage-caption">
-                  Token share {data.complete ? share(row.tokens, tokens) : "Unknown"} · Cost share{" "}
-                  {data.complete ? share(costs[index], costs) : "Unknown"}
+                  {t("tokenShareLabel")} {share(row.token_share_pct)} · {t("costShareLabel")}{" "}
+                  {share(row.cost_share_pct)}
                 </div>
                 {key !== null ? (
                   <>
@@ -752,7 +755,7 @@ export function V2Hosts({
                       aria-expanded={expanded === key}
                       onClick={() => setExpanded(expanded === key ? null : key)}
                     >
-                      Top Agents
+                      {t("topAgentsLabel")}
                     </button>
                     {expanded === key ? <HostAgents filter={filter} host={key} /> : null}
                   </>
@@ -762,7 +765,7 @@ export function V2Hosts({
           })}
         </div>
       ) : (
-        <p className="usage-caption">No host usage in this range.</p>
+        <p className="usage-caption">{t("overviewNoHosts")}</p>
       )}
     </AnalysisSection>
   );
@@ -779,7 +782,7 @@ function HostAgents({ filter, host }: { filter: PageFilter; host: string }) {
         {query.error.message}
       </p>
     );
-  if (!query.data) return <p className="usage-caption">Reading Agents…</p>;
+  if (!query.data) return <p className="usage-caption">{t("readingAgents")}</p>;
   const selected = filter.agent;
   const agents = query.data.groups
     .filter(
@@ -799,57 +802,59 @@ function HostAgents({ filter, host }: { filter: PageFilter; host: string }) {
       ))}
     </ul>
   ) : (
-    <p className="usage-caption">No complete Agent breakdown.</p>
+    <p className="usage-caption">{t("noCompleteAgentBreakdown")}</p>
   );
 }
 
 export function V2Composition({ data }: { data: UsageAnalysisV2 }) {
+  const sections = getAnalysisSections();
   return (
-    <AnalysisSection id="composition" title={analysisSections.composition} folded>
+    <AnalysisSection id="composition" title={sections.composition} folded>
       <UsageClassComposition classes={data.classes} complete={data.complete} />
     </AnalysisSection>
   );
 }
 
 export function V2CacheSavings({ data }: { data: UsageAnalysisV2 }) {
+  const sections = getAnalysisSections();
   const savings = data.cache_savings;
   const amount = data.complete ? savings?.amount : null;
   const unknown = !amount || amount.state === "unknown";
   const cacheReads = data.classes.items.find((item) => item.kind === "cache_read")?.tokens;
-  const total = data.totals.tokens;
+  const cacheReadPct = data.cache_read_pct;
   const caption = !data.complete
-    ? "Analysis is incomplete."
+    ? t("analysisIncomplete")
     : unknown
-      ? "Savings bounds are unavailable for this selection."
+      ? t("savingsBoundsUnavailable")
       : savings.split_keys || savings.unbounded_keys
-        ? "Price evidence for covered usage"
-        : "From price evidence";
+        ? t("priceEvidenceCoveredUsage")
+        : t("fromPriceEvidence");
 
   return (
-    <AnalysisSection id="savings" title={analysisSections.savings} folded>
+    <AnalysisSection id="savings" title={sections.savings} folded>
       <div className="ua-unknown">
         <strong data-unknown={unknown ? "" : undefined}>{analysisValueText(amount)}</strong>
         <small>{caption}</small>
-        {data.complete &&
-          cacheReads !== undefined &&
-          total !== null &&
-          total > 0 &&
-          data.classes.unsplit_tokens === 0 && (
-            <small>
-              {formatOverviewTokens(cacheReads)} cache-read tokens ·{" "}
-              {formatRingPercent((cacheReads / total) * 100)}% of tokens
-            </small>
-          )}
+        {cacheReads !== undefined && cacheReadPct != null && (
+          <small>
+            {t("cacheReadTokensPct", {
+              tokens: formatOverviewTokens(cacheReads),
+              pct: formatRingPercent(cacheReadPct),
+            })}
+          </small>
+        )}
         {data.complete && !!savings?.split_keys && (
           <small>
-            {savings.split_tokens === null
-              ? "Some cache-read tokens"
-              : `${formatOverviewTokens(savings.split_tokens)} cache-read tokens`}{" "}
-            cannot be split by Host / Agent.
+            {t("cannotSplitHostAgent", {
+              subject:
+                savings.split_tokens === null
+                  ? t("someCacheReadTokens")
+                  : t("cacheReadTokens", { tokens: formatOverviewTokens(savings.split_tokens) }),
+            })}
           </small>
         )}
         {data.complete && !unknown && !!savings.unbounded_keys && (
-          <small>Savings bounds are missing for some usage.</small>
+          <small>{t("savingsBoundsMissing")}</small>
         )}
       </div>
     </AnalysisSection>

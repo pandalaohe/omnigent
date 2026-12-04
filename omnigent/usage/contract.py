@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import (
     BaseModel,
@@ -14,6 +14,7 @@ from pydantic import (
     PrivateAttr,
     StrictFloat,
     StrictInt,
+    computed_field,
     model_serializer,
     model_validator,
 )
@@ -310,6 +311,14 @@ class QuotaSourceRejection(BaseModel):
     )
 
 
+class QuotaLockoutRetirement(BaseModel):
+    """The publication order of an explicit recovery for one account window."""
+
+    account_id: _Id
+    window_id: _Id
+    published_at: Annotated[StrictFloat, Field(gt=0, allow_inf_nan=False)]
+
+
 class UsageReportV2(_ReportFields):
     schema_version: Literal[2]
     windows: Annotated[list[UsageWindow], Field(max_length=16)] = Field(default_factory=list)
@@ -320,6 +329,7 @@ class UsageReportV2(_ReportFields):
     # Optional: an older reporter omits it, which never erases a stored relation.
     pool_relation: PoolRelationClaim | None = None
     quota_source_rejection: QuotaSourceRejection | None = None
+    quota_lockout_retirement: QuotaLockoutRetirement | None = None
 
     @model_validator(mode="after")
     def validate_sections(self) -> UsageReportV2:
@@ -338,6 +348,18 @@ class UsageReportV2(_ReportFields):
         if "windows" in self.model_fields_set and self.pinned_window is not None:
             if self.pinned_window not in {item.id for item in self.windows}:
                 raise ValueError("pinned_window must name a reported window")
+        retirement = self.quota_lockout_retirement
+        if retirement is not None and (
+            self.status != "available"
+            or retirement.published_at < self.observed_at
+            or not any(
+                window.id == retirement.window_id
+                and window.percent_used is not None
+                and window.percent_used < 100
+                for window in self.windows
+            )
+        ):
+            raise ValueError("a quota lockout retirement requires an available measured recovery")
         return self
 
 
@@ -357,6 +379,7 @@ class UsageWindowView(BaseModel):
     window_minutes: int | None = None
     resets_at: float | None = None
     time_left_s: float | None = None
+    elapsed_pct: float | None = None
     pace_pct: float | None = None
     state: str
     ahead_pts: float | None = None
@@ -365,12 +388,16 @@ class UsageWindowView(BaseModel):
     unit: str | None = None
     note: str | None = None
     past_reset: bool = False
+    _read_at: float | None = PrivateAttr(default=None)
+    _is_fresh: bool | None = PrivateAttr(default=None)
 
 
 class UsageHostView(BaseModel):
     host_id: str
     name: str
     read_at: float | None = None
+    observed_at: float | None = None
+    freshness: Literal["fresh", "old", "none"] | None = None
     windows: list[UsageWindowView] = Field(default_factory=list)
 
 
@@ -412,12 +439,25 @@ class UsageAccountView(BaseModel):
     _pool_observations: tuple[bool, float | None] | None = PrivateAttr(default=None)
 
 
+UsageAttentionReason = Literal["over_90", "over_70", "fast_pace", "stale_report", "rejected"]
+
+
+class UsageAttention(BaseModel):
+    account_id: str
+    severity: Literal["critical", "warning"]
+    reasons: list[UsageAttentionReason]
+    window_id: str | None = None
+    used_pct: float | None = None
+    reset_at: float | None = None
+
+
 class UsageOverview(BaseModel):
     schema_version: Literal[1] = 1
     generated_at: float
     tiers: dict[str, float | None]
     accounts: list[UsageAccountView]
     agents: dict[str, dict[str, Any]]
+    attention: list[UsageAttention] | None = None
 
 
 class AnalysisSpan(BaseModel):
@@ -452,6 +492,90 @@ class AnalysisTotals(BaseModel):
     reasons: dict[str, int] = Field(default_factory=dict)
     last_at: int | None = None
     metered: AnalysisTotals | None = None
+
+
+BucketUnit = Literal["hour", "day"]
+
+
+class ChartPoint(TypedDict):
+    at: int
+    now: int | float | None
+    previous: int | float | None
+    bucket: int | float | None
+    now_incomplete: NotRequired[bool]
+    previous_incomplete: NotRequired[bool]
+    bucket_incomplete: NotRequired[bool]
+
+
+class UsageChart(TypedDict):
+    bucket_unit: BucketUnit
+    tz: str
+    mark: str | None
+    previous_mark: str | None
+    money: list[ChartPoint]
+    tokens: list[ChartPoint]
+
+
+class UsageActivityBucket(AnalysisTotals):
+    at: int
+
+
+class UsageActivityModel(AnalysisTotals):
+    model: str
+    cost_share_pct: float | None = None
+
+
+class UsageActivityHost(AnalysisTotals):
+    host_id: str
+    share_pct: int | None = None
+
+
+class UsageActivityAmount(BaseModel):
+    span: AnalysisSpan
+    mark: str | None
+    totals: AnalysisTotals
+    series: list[UsageActivityBucket]
+    fee_per_million: float | None = None
+
+
+class UsageActivityAccount(UsageActivityAmount):
+    account: str
+    previous: UsageActivityAmount | None = None
+    chart: UsageChart | None = None
+    models: list[UsageActivityModel] | None = None
+    hosts: list[UsageActivityHost] | None = None
+    error_mark: dict[str, Any] | None = None
+    chart_fee: float | None = None
+
+
+class UsageActivityBoard(BaseModel):
+    span: AnalysisSpan
+    mark: str | None
+    totals: AnalysisTotals
+    models: list[UsageActivityModel]
+    hosts: list[UsageActivityHost]
+    chart: UsageChart | None = None
+
+
+class UsageActivityView(BaseModel):
+    generated_at: float
+    range: str
+    tz: str
+    accounts: list[UsageActivityAccount]
+    board: UsageActivityBoard | None = None
+
+
+class UsagePoolSpendAmount(BaseModel):
+    state: Literal["exact", "range", "partial", "unknown"]
+    currency: str | None
+    formatted: dict[str, str | None]
+
+
+class UsagePoolSpendView(BaseModel):
+    d30: UsagePoolSpendAmount
+    today: UsagePoolSpendAmount
+    h24: UsagePoolSpendAmount
+    d7: UsagePoolSpendAmount
 
 
 class PoolCatalogEntry(BaseModel):
@@ -512,6 +636,7 @@ class AnalysisCountsV2(BaseModel):
     failed: int | None
     last_at: int | None
     coverage: Literal["complete", "partial"]
+    failure_pct: float | None = None
 
 
 class AnalysisAmountsV2(AnalysisCountsV2):
@@ -547,6 +672,23 @@ class UsageAnalysisHoursView(BaseModel):
     hours: list[AnalysisHourV2]
 
 
+class AnalysisDisplayMetrics(TypedDict):
+    tokens: int | None
+    requests: int | None
+    failed: int | None
+    complete: bool
+    tokens_complete: bool
+    failure_pct: float | None
+    token_share_pct: float | None
+
+
+class AnalysisModelShare(TypedDict):
+    name: str | None
+    tokens: float | None
+    cost: float | None
+    metrics: AnalysisDisplayMetrics
+
+
 class UsageAnalysisV2View(BaseModel):
     """Complete-window contract selected by the group query parameter."""
 
@@ -574,6 +716,10 @@ class UsageAnalysisV2View(BaseModel):
     days: list[dict[str, Any]]
     classes: dict[str, Any]
     cache_savings: dict[str, Any]
+    comparison: dict[str, float | None] = Field(default_factory=dict)
+    cumulative: list[dict[str, Any]] = Field(default_factory=list)
+    model_shares: list[AnalysisModelShare] = Field(default_factory=list)
+    cache_read_pct: float | None = None
     previous: dict[str, Any] | None = None
     rows: list[AnalysisRowView] = Field(default_factory=list)
     rows_truncated: bool = False
@@ -630,6 +776,8 @@ class UsageAnalysisView(BaseModel):
     presentation: dict[str, Any] | None = None
     quota_closings: list[dict[str, Any]] = Field(default_factory=list)
     previous: UsageAnalysisView | None = None
+    pool_chart: UsageChart | None = None
+    pool_activity: UsageActivityAccount | None = None
 
 
 AnalysisTotals.model_rebuild()
@@ -684,3 +832,90 @@ def next_mark(previous: Mapping[str, Any] | None, start: float, length: float) -
     if start >= old_start + length - 3600:
         return {"start": start, "moved_from": None}
     return {"start": start, "moved_from": old_start}
+
+
+# Base64 expansion of a JSON cursor with 192 four-byte key characters,
+# the 32-character ASCII account ID and room for the timestamp and scope.
+MAX_USAGE_REQUEST_CURSOR_LENGTH = 1280
+
+
+class UsageRequestsError(Exception):
+    """Structured HTTP error returned by per-request usage intake or reads."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class UsageRequestTokens(BaseModel):
+    input: int | None = None
+    cache_read: int | None = None
+    cache_write: int | None = None
+    output: int | None = None
+    reasoning: int | None = None
+
+
+class UsageRequestRow(BaseModel):
+    """Allowlisted per-request row fields; prompt text is never carried."""
+
+    id: str
+    source: str | None = None
+    at: str
+    host: str | None = None
+    agent: str | None = None
+    account: str | None = None
+    group: str | None = None
+    model: str | None = None
+    model_requested: str | None = None
+    tokens: UsageRequestTokens = Field(default_factory=UsageRequestTokens)
+    cost_usd: str | None = None
+    cost_basis: str | None = None
+    ttft_ms: int | float | None = None
+    duration_ms: int | float | None = None
+    tps: float | None = None
+    status: str = "ok"
+    http_status: int | None = None
+    error_class: str | None = None
+    fallback: bool | None = None
+
+    @computed_field
+    @property
+    def total_tokens(self) -> int | None:
+        """Total across separately attributed input, cache and output tokens."""
+        parts = (
+            self.tokens.input,
+            self.tokens.cache_read,
+            self.tokens.cache_write,
+            self.tokens.output,
+        )
+        known = [part for part in parts if part is not None]
+        return sum(known) if known else None
+
+
+class UsageRequestSection(BaseModel):
+    state: str
+    reason: str | None = None
+
+
+class UsageRequestsView(BaseModel):
+    hour: int
+    tz: str = "UTC"
+    state: Literal["ok", "expired", "partial"]
+    rows: list[UsageRequestRow] = Field(default_factory=list)
+    next_cursor: str | None = None
+    retained_from: int | None = None
+    sections: dict[str, UsageRequestSection] | None = None
+
+
+class UsageRequestRejectedItem(BaseModel):
+    index: int
+    code: str
+
+
+class UsageRequestIngestResult(BaseModel):
+    accepted: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    hours: int = 0
+    rejected: list[UsageRequestRejectedItem] = Field(default_factory=list)

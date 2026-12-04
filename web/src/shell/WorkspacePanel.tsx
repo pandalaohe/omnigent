@@ -4,7 +4,7 @@ import {
   ArchiveIcon,
   CheckIcon,
   ChevronDownIcon,
-  FileIcon,
+  EllipsisIcon,
   GlobeIcon,
   MaximizeIcon,
   MessagesSquareIcon,
@@ -27,6 +27,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -118,7 +119,13 @@ import {
 } from "@/hooks/useTerminals";
 import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
 import { ShellMenuEntry } from "./ShellMenuEntry";
-import { revealWorkspaceTab, WorkspaceTabsScroller } from "./WorkspaceTabsScroller";
+import { FileTypeIcon } from "./FileTypeIcon";
+import { sanitizeBrowserFaviconUrl } from "@/lib/sessionWorkspaceState";
+import {
+  revealWorkspaceTab,
+  WorkspaceTabsScroller,
+  type WorkspaceTabStripLayoutInfo,
+} from "./WorkspaceTabsScroller";
 import { FilesPanel } from "./FilesPanel";
 import { resolveWorkspaceActiveView } from "./workspaceActiveView";
 import { ContentSearchPanel } from "./ContentSearchPanel";
@@ -229,31 +236,42 @@ interface OpenTabCloseActions {
 
 const NO_CLOSING_TERMINALS: readonly string[] = [];
 
-/** Right-click commands for an open workspace tab. */
+/** Right-click commands for an open workspace tab, with optional tooltip on collapsed chips. */
 function OpenTabMenu({
   actions,
+  tooltip,
   children,
 }: {
   actions: OpenTabCloseActions;
+  tooltip?: string;
   children: ReactElement;
 }) {
   return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent onCloseAutoFocus={(event) => event.preventDefault()}>
-        <SuppressBrowserView />
-        <ContextMenuItem disabled={!actions.close} onSelect={actions.close}>
-          Close
-        </ContextMenuItem>
-        <ContextMenuSeparator />
-        <ContextMenuItem disabled={!actions.closeOthers} onSelect={actions.closeOthers}>
-          Close other tabs
-        </ContextMenuItem>
-        <ContextMenuItem disabled={!actions.closeAll} onSelect={actions.closeAll}>
-          Close all tabs
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
+    <Tooltip>
+      <ContextMenu>
+        <TooltipTrigger asChild>
+          <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+        </TooltipTrigger>
+        <ContextMenuContent onCloseAutoFocus={(event) => event.preventDefault()}>
+          <SuppressBrowserView />
+          <ContextMenuItem disabled={!actions.close} onSelect={actions.close}>
+            Close
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem disabled={!actions.closeOthers} onSelect={actions.closeOthers}>
+            Close other tabs
+          </ContextMenuItem>
+          <ContextMenuItem disabled={!actions.closeAll} onSelect={actions.closeAll}>
+            Close all tabs
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
+      {tooltip ? (
+        <TooltipContent side="bottom">
+          <span>{tooltip}</span>
+        </TooltipContent>
+      ) : null}
+    </Tooltip>
   );
 }
 
@@ -473,17 +491,215 @@ function NewTabMenu({
   );
 }
 
+/** Site favicon for a browser tab, allowing only safe bounded data:image URIs with globe fallback. */
+function BrowserTabFavicon({ url }: { url?: string }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const safeDataUrl = sanitizeBrowserFaviconUrl(url);
+  if (!safeDataUrl || failedUrl === safeDataUrl) {
+    return <GlobeIcon className="size-4 shrink-0" />;
+  }
+  return (
+    <img
+      src={safeDataUrl}
+      alt=""
+      aria-hidden
+      className="size-4 shrink-0 rounded-xs object-contain"
+      onError={() => setFailedUrl(safeDataUrl)}
+    />
+  );
+}
+
+/**
+ * Shared tab-strip item for all open workspace tabs. When `collapsed` is true,
+ * renders as a 24x24 square icon chip with a styled tooltip on hover/focus.
+ */
+function WorkspaceStripTab({
+  label,
+  tooltip,
+  icon,
+  active,
+  collapsed,
+  hidden = false,
+  showMoreAction,
+  closable,
+  closing = false,
+  mode,
+  tabRef,
+  closeActions,
+  onSelect,
+  onClose,
+}: {
+  label: string;
+  tooltip: string;
+  icon: ReactNode;
+  active: boolean;
+  collapsed: boolean;
+  hidden?: boolean;
+  showMoreAction: boolean;
+  closable: boolean;
+  closing?: boolean;
+  mode: "container-button" | "inner-tab";
+  tabRef?: RefObject<HTMLDivElement | null>;
+  closeActions: OpenTabCloseActions;
+  onSelect: () => void;
+  onClose?: () => void;
+}) {
+  const hasMenuActions = Boolean(
+    closeActions.close || closeActions.closeOthers || closeActions.closeAll,
+  );
+  const actions = !collapsed ? (
+    <span className="flex shrink-0 items-center gap-0.5">
+      {active && showMoreAction && hasMenuActions && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label={`More actions for ${label}`}
+              title="Tab actions"
+              className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-0 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <EllipsisIcon className="size-3.5" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <SuppressBrowserView />
+            <DropdownMenuItem disabled={!closeActions.close} onSelect={closeActions.close}>
+              Close
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              disabled={!closeActions.closeOthers}
+              onSelect={closeActions.closeOthers}
+            >
+              Close other tabs
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!closeActions.closeAll} onSelect={closeActions.closeAll}>
+              Close all tabs
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+      {closable && onClose && (
+        <button
+          type="button"
+          aria-label={`Close ${label}`}
+          className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-0 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+          onClick={(event) => {
+            event.stopPropagation();
+            onClose();
+          }}
+        >
+          <XIcon className={mode === "container-button" ? "size-4" : "size-3"} />
+        </button>
+      )}
+    </span>
+  ) : null;
+
+  const baseClass = cn(
+    "group/tab relative flex h-[24px] min-w-0 shrink-0 overflow-hidden items-center rounded-md text-ui font-medium leading-5",
+    "transition-[width,background-color,color,border-color] duration-180 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none",
+    collapsed
+      ? "w-6 justify-center gap-0 px-0 border border-border/50 bg-[color-mix(in_srgb,var(--foreground)_4%,transparent)] hover:border-border"
+      : cn("max-w-[320px] gap-[6px] px-2", mode === "container-button" && "justify-center"),
+    active
+      ? "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground"
+      : "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground",
+    closing ? "pointer-events-none opacity-50" : mode === "container-button" && "cursor-pointer",
+  );
+
+  const useStyledChipTooltip = collapsed && !hidden;
+  const element =
+    mode === "container-button" ? (
+      <div
+        data-workspace-tab
+        data-collapsed-chip={collapsed ? "true" : undefined}
+        data-tab-title={tooltip}
+        ref={tabRef}
+        role="button"
+        tabIndex={closing ? -1 : 0}
+        aria-current={active}
+        aria-busy={closing || undefined}
+        aria-label={collapsed ? label : undefined}
+        title={useStyledChipTooltip ? undefined : tooltip}
+        onClick={() => !closing && onSelect()}
+        onAuxClick={(event) => {
+          if (event.button === 1 && !closing && closable && onClose) {
+            event.preventDefault();
+            onClose();
+          }
+        }}
+        onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (!closing && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            onSelect();
+          }
+        }}
+        className={cn(
+          baseClass,
+          "focus-visible:outline-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+        )}
+      >
+        {icon}
+        <span className={cn("min-w-0 flex-1 truncate", collapsed && "sr-only")}>{label}</span>
+        {actions}
+      </div>
+    ) : (
+      <div
+        data-workspace-tab
+        data-collapsed-chip={collapsed ? "true" : undefined}
+        data-tab-title={tooltip}
+        ref={tabRef}
+        className={baseClass}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-label={label}
+          aria-selected={active}
+          title={useStyledChipTooltip ? undefined : tooltip}
+          className={cn(
+            "flex min-w-0 flex-1 items-center rounded-md focus-visible:outline-0 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            collapsed ? "h-full justify-center gap-0" : "gap-1",
+          )}
+          onAuxClick={(event) => {
+            if (event.button === 1 && closable && onClose) {
+              event.preventDefault();
+              onClose();
+            }
+          }}
+          onClick={onSelect}
+        >
+          {icon}
+          <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "sr-only")}>
+            {label}
+          </span>
+        </button>
+        {actions}
+      </div>
+    );
+
+  return (
+    <OpenTabMenu actions={closeActions} tooltip={useStyledChipTooltip ? tooltip : undefined}>
+      {element}
+    </OpenTabMenu>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // FileTabsStrip — open file tabs rendered in the top rail tab strip, as peers
-// of the fixed Files/Terminals/Agents tabs. Each tab is a cell with the
-// file's basename and an "x" close button. Clicking the cell activates the
-// tab (opening its viewer); clicking the x closes it. No own scroll container
-// or flex-1: the parent sizes each tab to fit the available strip.
+// of the fixed Files/Terminals/Agents tabs. Each tab shows its file-type icon,
+// filename, and actions when active or fitting comfortably.
 // ---------------------------------------------------------------------------
 
 function FileTabsStrip({
   openFiles,
   activeFilePath,
+  collapsedMode,
+  showMoreAction,
+  isHiddenIndex,
+  indexOffset,
   onFileSelect,
   onCloseFile,
   closeActionsFor,
@@ -492,6 +708,10 @@ function FileTabsStrip({
   openFiles: string[];
   /** Currently active file path, or null when a scope/other tab is active. */
   activeFilePath: string | null;
+  collapsedMode: boolean;
+  showMoreAction: boolean;
+  isHiddenIndex: (index: number) => boolean;
+  indexOffset: number;
   /** Activate a tab by path. */
   onFileSelect: (path: string) => void;
   /** Close a tab by path. */
@@ -510,59 +730,26 @@ function FileTabsStrip({
   if (openFiles.length === 0) return null;
   return (
     <div className="contents">
-      {openFiles.map((path) => {
+      {openFiles.map((path, index) => {
         const name = path.split("/").pop() ?? path;
         const active = path === activeFilePath;
         return (
-          <OpenTabMenu key={path} actions={closeActionsFor(`file:${path}`)}>
-            <div
-              data-workspace-tab
-              ref={active ? activeTabRef : undefined}
-              role="button"
-              tabIndex={0}
-              aria-current={active}
-              title={path}
-              onClick={() => onFileSelect(path)}
-              onAuxClick={(e) => {
-                // Middle click (button 1) closes the tab, matching browser /
-                // editor tab conventions.
-                if (e.button === 1) {
-                  e.preventDefault();
-                  onCloseFile(path);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.target !== e.currentTarget) return;
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onFileSelect(path);
-                }
-              }}
-              className={cn(
-                // Share the fixed panel pill metrics; reserve space for the close control.
-                "group/tab relative flex h-[24px] min-w-0 max-w-[320px] shrink-0 cursor-pointer items-center justify-center gap-[6px] overflow-hidden rounded-md px-2 text-ui font-medium leading-5 transition-colors",
-                active
-                  ? "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground"
-                  : "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground",
-              )}
-            >
-              <FileIcon className="size-4 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{name}</span>
-              <span className="flex shrink-0 items-center">
-                <button
-                  type="button"
-                  aria-label={`Close ${name}`}
-                  className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseFile(path);
-                  }}
-                >
-                  <XIcon className="size-4" />
-                </button>
-              </span>
-            </div>
-          </OpenTabMenu>
+          <WorkspaceStripTab
+            key={path}
+            tabRef={active ? activeTabRef : undefined}
+            label={name}
+            tooltip={path}
+            icon={<FileTypeIcon path={path} />}
+            active={active}
+            collapsed={collapsedMode && !active}
+            hidden={isHiddenIndex(indexOffset + index)}
+            showMoreAction={showMoreAction}
+            closable
+            mode="container-button"
+            closeActions={closeActionsFor(`file:${path}`)}
+            onSelect={() => onFileSelect(path)}
+            onClose={() => onCloseFile(path)}
+          />
         );
       })}
     </div>
@@ -571,11 +758,8 @@ function FileTabsStrip({
 
 // ---------------------------------------------------------------------------
 // TerminalTabsStrip — open shell tabs rendered in the top rail strip, as peers
-// of the open file tabs. Each tab is a cell with the shell's name and an "x"
-// close button, mirroring FileTabsStrip. Clicking the cell activates the tab
-// (surfacing its xterm in the content slot); clicking the x closes it. Keys are
-// ``terminalTabKey`` values; the label falls back to the raw key when the
-// terminal hasn't loaded into the query cache yet.
+// of the open file tabs. Keys are ``terminalTabKey`` values; the label falls
+// back to the raw key when the terminal hasn't loaded into the query cache yet.
 // ---------------------------------------------------------------------------
 
 function TerminalTabsStrip({
@@ -583,6 +767,10 @@ function TerminalTabsStrip({
   activeTerminalKey,
   closingKeys,
   canClose,
+  collapsedMode,
+  showMoreAction,
+  isHiddenIndex,
+  indexOffset,
   labelFor,
   onSelect,
   onClose,
@@ -597,6 +785,10 @@ function TerminalTabsStrip({
   /** Whether the viewer may close (kill) a shell. Closing is server-gated on
    *  edit access, so a read-only viewer gets no close affordance. */
   canClose: boolean;
+  collapsedMode: boolean;
+  showMoreAction: boolean;
+  isHiddenIndex: (index: number) => boolean;
+  indexOffset: number;
   /** Resolve a tab key to its display label (shell name / session). */
   labelFor: (key: string) => string;
   /** Activate a terminal tab by key. */
@@ -616,64 +808,28 @@ function TerminalTabsStrip({
   if (openTerminals.length === 0) return null;
   return (
     <div className="contents">
-      {openTerminals.map((key) => {
+      {openTerminals.map((key, index) => {
         const name = labelFor(key);
         const active = key === activeTerminalKey;
         const closing = closingKeys.includes(key);
         return (
-          <OpenTabMenu key={key} actions={closeActionsFor(key)}>
-            <div
-              data-workspace-tab
-              ref={active ? activeTabRef : undefined}
-              role="button"
-              tabIndex={closing ? -1 : 0}
-              aria-current={active}
-              aria-busy={closing}
-              title={name}
-              onClick={() => !closing && onSelect(key)}
-              onAuxClick={(e) => {
-                if (e.button === 1 && !closing && canClose) {
-                  e.preventDefault();
-                  onClose(key);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.target !== e.currentTarget) return;
-                if (!closing && (e.key === "Enter" || e.key === " ")) {
-                  e.preventDefault();
-                  onSelect(key);
-                }
-              }}
-              className={cn(
-                // Match FileTabsStrip's pill metrics (h-24 / px-8 / rounded-md)
-                // so shell and file tabs line up in the same strip.
-                "group/tab relative flex h-[24px] min-w-0 max-w-[320px] shrink-0 cursor-pointer items-center justify-center gap-[6px] overflow-hidden rounded-md px-2 text-ui font-medium leading-5 transition-colors",
-                active
-                  ? "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground"
-                  : "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground",
-                // Closing: kill is in flight — dim and freeze the tab until it goes.
-                closing && "pointer-events-none opacity-50",
-              )}
-            >
-              <TerminalIcon className="size-4 shrink-0" />
-              <span className="min-w-0 flex-1 truncate text-sm">{name}</span>
-              {canClose && (
-                <span className="flex shrink-0 items-center">
-                  <button
-                    type="button"
-                    aria-label={`Close ${name}`}
-                    className="flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onClose(key);
-                    }}
-                  >
-                    <XIcon className="size-4" />
-                  </button>
-                </span>
-              )}
-            </div>
-          </OpenTabMenu>
+          <WorkspaceStripTab
+            key={key}
+            tabRef={active ? activeTabRef : undefined}
+            label={name}
+            tooltip={name}
+            icon={<TerminalIcon className="size-4 shrink-0" />}
+            active={active}
+            collapsed={collapsedMode && !active}
+            hidden={isHiddenIndex(indexOffset + index)}
+            showMoreAction={showMoreAction}
+            closable={canClose}
+            closing={closing}
+            mode="container-button"
+            closeActions={closeActionsFor(key)}
+            onSelect={() => onSelect(key)}
+            onClose={() => onClose(key)}
+          />
         );
       })}
     </div>
@@ -1814,6 +1970,21 @@ function WorkspacePanelImpl({
     onFailed: (key) => closeIntentsRef.current.delete(key),
   });
   const closeTerminal = (key: string) => onCloseTerminal(key, shellCloseCallbacks([key]));
+  const [stripLayout, setStripLayout] = useState<WorkspaceTabStripLayoutInfo>({
+    mode: "full",
+    overflowCount: 0,
+    activeWidth: 240,
+    visible: [],
+  });
+  const collapsedMode = stripLayout.mode === "priority-collapse";
+  const showMoreAction = collapsedMode && stripLayout.activeWidth >= 104;
+  const visibleStripSet = useMemo(() => new Set(stripLayout.visible), [stripLayout.visible]);
+  const isHiddenStripIndex = (index: number) =>
+    stripLayout.overflowCount > 0 && !visibleStripSet.has(index);
+  const filesOffset = visibleOpenPanels.length;
+  const terminalsOffset = filesOffset + openFiles.length;
+  const browsersOffset = terminalsOffset + openTerminals.length;
+  const sideChatsOffset = browsersOffset + (showBrowserTab ? browsers.tabs.length : 0);
   const activePanelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     revealWorkspaceTab(activePanelRef.current);
@@ -2277,12 +2448,29 @@ function WorkspacePanelImpl({
     if (closesShownFile) leaveFileRef.current(null, commit);
     else commit();
   };
+  const singleCloseFor = new Map<string, () => void>([
+    ...visibleOpenPanels.map((tab) => [tab, () => closePanel(tab)] as const),
+    ...openFiles.map((path) => [`file:${path}`, () => closeFile(path)] as const),
+    ...(canCloseShells ? openTerminals : [])
+      .filter((key) => !closingTerminalKeys.includes(key))
+      .map((key) => [key, () => closeTerminal(key)] as const),
+    ...(showBrowserTab ? browsers.tabs : []).map(
+      (tabId) => [`browser:${tabId}`, () => void closeBrowserTab(tabId)] as const,
+    ),
+    ...sideChats.tabs.map(
+      (childId) => [`sidechat:${childId}`, () => void closeSideChat(childId)] as const,
+    ),
+  ]);
   const closeActionsFor = (key: string): OpenTabCloseActions => ({
+    close: singleCloseFor.get(key),
     closeOthers: bulkClosableTabs.some((tab) => tab.key !== key)
       ? () => closeTabsExcept(key)
       : undefined,
     closeAll: bulkClosableTabs.length > 0 ? () => closeTabsExcept(null) : undefined,
   });
+  const pickerOverflowDescId = useId();
+  const pickerSlotRef = useRef<HTMLSpanElement>(null);
+  const hasPickerOverflowBadge = showOpenTabs && stripLayout.overflowCount > 0;
   const activeTabKey = panelOptions.find((option) => option.active)?.key ?? null;
   // The session and what its rail shows, apart from the browser tab a reopen selects itself.
   const railView = [
@@ -2495,57 +2683,46 @@ function WorkspacePanelImpl({
           {!spaceFullScreen && showOpenTabs && (
             <>
               {/* Open tabs fill the space before the pinned trailing controls. */}
-              <WorkspaceTabsScroller>
-                {visibleOpenPanels.map((tab) => {
+              <WorkspaceTabsScroller
+                overflowReservePx={24}
+                hasOverflowBadge={hasPickerOverflowBadge}
+                trailingPickerRef={pickerSlotRef}
+                unbadgedPickerWidthPx={24}
+                badgedPickerWidthPx={48}
+                onLayoutChange={setStripLayout}
+              >
+                {visibleOpenPanels.map((tab, index) => {
                   const { label, icon: Icon } = WORKSPACE_PANEL_TABS[tab];
                   const active =
                     rightRailTab === tab &&
                     selectedFilePath === null &&
                     selectedTerminalKey === null;
                   return (
-                    <OpenTabMenu key={tab} actions={closeActionsFor(tab)}>
-                      <div
-                        ref={active ? activePanelRef : null}
-                        data-workspace-tab
-                        className={cn(
-                          "flex h-[24px] min-w-0 shrink-0 overflow-hidden items-center gap-[6px] rounded-md px-2 text-ui font-medium leading-5 transition-colors",
-                          active
-                            ? "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground"
-                            : "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground",
-                        )}
-                      >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-label={label}
-                          aria-selected={active}
-                          className="flex min-w-0 flex-1 items-center gap-1"
-                          onClick={() => selectPermanentTab(tab)}
-                          onAuxClick={(event) => {
-                            if (event.button === 1) {
-                              event.preventDefault();
-                              closePanel(tab);
-                            }
-                          }}
-                        >
-                          <Icon className="size-4 shrink-0" />
-                          <span className="truncate">{label}</span>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Close ${label}`}
-                          className="flex size-4 shrink-0 items-center justify-center rounded hover:bg-muted"
-                          onClick={() => closePanel(tab)}
-                        >
-                          <XIcon className="size-3" />
-                        </button>
-                      </div>
-                    </OpenTabMenu>
+                    <WorkspaceStripTab
+                      key={tab}
+                      tabRef={active ? activePanelRef : undefined}
+                      label={label}
+                      tooltip={label}
+                      icon={<Icon className="size-4 shrink-0" />}
+                      active={active}
+                      collapsed={collapsedMode && !active}
+                      hidden={isHiddenStripIndex(index)}
+                      showMoreAction={showMoreAction}
+                      closable
+                      mode="inner-tab"
+                      closeActions={closeActionsFor(tab)}
+                      onSelect={() => selectPermanentTab(tab)}
+                      onClose={() => closePanel(tab)}
+                    />
                   );
                 })}
                 <FileTabsStrip
                   openFiles={openFiles}
                   activeFilePath={selectedFilePath}
+                  collapsedMode={collapsedMode}
+                  showMoreAction={showMoreAction}
+                  isHiddenIndex={isHiddenStripIndex}
+                  indexOffset={filesOffset}
                   onFileSelect={openFileViewer}
                   onCloseFile={closeFile}
                   closeActionsFor={closeActionsFor}
@@ -2555,105 +2732,64 @@ function WorkspacePanelImpl({
                   activeTerminalKey={selectedTerminalKey}
                   closingKeys={closingTerminalKeys}
                   canClose={isEditorLevel(permissionLevel)}
+                  collapsedMode={collapsedMode}
+                  showMoreAction={showMoreAction}
+                  isHiddenIndex={isHiddenStripIndex}
+                  indexOffset={terminalsOffset}
                   labelFor={terminalLabelFor}
                   onSelect={openTerminalTab}
                   onClose={closeTerminal}
                   closeActionsFor={closeActionsFor}
                 />
                 {showBrowserTab &&
-                  browsers.tabs.map((tabId, index) => (
-                    <OpenTabMenu key={tabId} actions={closeActionsFor(`browser:${tabId}`)}>
-                      <div
-                        data-workspace-tab
-                        ref={
-                          browserSelected && browsers.selected === tabId ? activeBrowserRef : null
-                        }
-                        className={cn(
-                          "flex h-[24px] min-w-0 shrink-0 overflow-hidden items-center gap-[6px] rounded-md px-2 text-ui font-medium leading-5 transition-colors",
-                          browserSelected && browsers.selected === tabId
-                            ? "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground"
-                            : "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground",
-                        )}
-                      >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={browserSelected && browsers.selected === tabId}
-                          title={browsers.labelFor(tabId, index)}
-                          className="flex min-w-0 flex-1 items-center gap-1"
-                          onAuxClick={(event) => {
-                            if (event.button === 1) {
-                              event.preventDefault();
-                              void closeBrowserTab(tabId);
-                            }
-                          }}
-                          onClick={() => {
-                            browsers.select(tabId);
-                            onRightRailTabChange("browser");
-                          }}
-                        >
-                          <GlobeIcon className="size-4 shrink-0" />
-                          <span className="max-w-44 truncate">
-                            {browsers.labelFor(tabId, index)}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Close ${browsers.labelFor(tabId, index)}`}
-                          className="flex size-4 shrink-0 items-center justify-center rounded hover:bg-muted"
-                          onClick={() => void closeBrowserTab(tabId)}
-                        >
-                          <XIcon className="size-3" />
-                        </button>
-                      </div>
-                    </OpenTabMenu>
-                  ))}
-                {sideChats.tabs.map((childId) => {
+                  browsers.tabs.map((tabId, index) => {
+                    const active = browserSelected && browsers.selected === tabId;
+                    const label = browsers.labelFor(tabId, index);
+                    return (
+                      <WorkspaceStripTab
+                        key={tabId}
+                        tabRef={active ? activeBrowserRef : undefined}
+                        label={label}
+                        tooltip={label}
+                        icon={<BrowserTabFavicon url={browsers.faviconFor(tabId)} />}
+                        active={active}
+                        collapsed={collapsedMode && !active}
+                        hidden={isHiddenStripIndex(browsersOffset + index)}
+                        showMoreAction={showMoreAction}
+                        closable
+                        mode="inner-tab"
+                        closeActions={closeActionsFor(`browser:${tabId}`)}
+                        onSelect={() => {
+                          browsers.select(tabId);
+                          onRightRailTabChange("browser");
+                        }}
+                        onClose={() => void closeBrowserTab(tabId)}
+                      />
+                    );
+                  })}
+                {sideChats.tabs.map((childId, index) => {
                   const active = sideChatSelected && sideChats.selected === childId;
                   const label = chatTabLabels[childId] ?? childId;
                   return (
-                    <OpenTabMenu key={childId} actions={closeActionsFor(`sidechat:${childId}`)}>
-                      <div
-                        data-workspace-tab
-                        ref={active ? activeSideChatRef : null}
-                        className={cn(
-                          "flex h-[24px] min-w-0 shrink-0 overflow-hidden items-center gap-[6px] rounded-md px-2 text-ui font-medium leading-5 transition-colors",
-                          active
-                            ? "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground"
-                            : "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground",
-                        )}
-                      >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          className="flex min-w-0 flex-1 items-center gap-1"
-                          onAuxClick={(event) => {
-                            if (event.button === 1) {
-                              event.preventDefault();
-                              closeSideChat(childId);
-                            }
-                          }}
-                          onClick={() => {
-                            sideChats.select(childId);
-                            onRightRailTabChange("sidechat");
-                          }}
-                        >
-                          <MessagesSquareIcon className="size-4 shrink-0" />
-                          <span className="truncate" title={label}>
-                            {label}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Close ${label}`}
-                          className="flex size-4 shrink-0 items-center justify-center rounded hover:bg-muted"
-                          onClick={() => closeSideChat(childId)}
-                        >
-                          <XIcon className="size-3" />
-                        </button>
-                      </div>
-                    </OpenTabMenu>
+                    <WorkspaceStripTab
+                      key={childId}
+                      tabRef={active ? activeSideChatRef : undefined}
+                      label={label}
+                      tooltip={label}
+                      icon={<MessagesSquareIcon className="size-4 shrink-0" />}
+                      active={active}
+                      collapsed={collapsedMode && !active}
+                      hidden={isHiddenStripIndex(sideChatsOffset + index)}
+                      showMoreAction={showMoreAction}
+                      closable
+                      mode="inner-tab"
+                      closeActions={closeActionsFor(`sidechat:${childId}`)}
+                      onSelect={() => {
+                        sideChats.select(childId);
+                        onRightRailTabChange("sidechat");
+                      }}
+                      onClose={() => closeSideChat(childId)}
+                    />
                   );
                 })}
                 <SpaceRailTabStrip state={spaceStripState} active={spaceSelected} />
@@ -2675,76 +2811,93 @@ function WorkspacePanelImpl({
           <div className="ml-auto flex shrink-0 items-center gap-1 pl-1">
             {!spaceFullScreen && showOpenTabs && newTabMenu("end")}
             {!spaceFullScreen && panelOptions.length > 0 && (
-              <DropdownMenu
-                onOpenChange={(isOpen) => {
-                  if (isOpen) markPickerKeyboard();
-                }}
-              >
-                <WorkspaceTabTooltip label="Select panel">
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      className="size-6 shrink-0"
-                      aria-label="Select panel"
-                      disabled={pending}
-                    >
-                      <ChevronDownIcon className="size-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                </WorkspaceTabTooltip>
-                <DropdownMenuContent
-                  align="end"
-                  className="max-w-[min(32rem,calc(100vw-2rem))]"
-                  onPointerDown={markPickerPointer}
-                  // A press that began on the trigger selects on release, with no
-                  // pointerdown inside the menu.
-                  onPointerUp={markPickerPointer}
-                  onPointerDownOutside={markPickerPointer}
-                  onKeyDown={markPickerKeyboard}
-                  // Restoring focus after a mouse pick reopens the trigger's tooltip and
-                  // leaves it hanging; keyboard picks keep Radix's focus restore.
-                  onCloseAutoFocus={(event) => {
-                    if (pickerInputRef.current === "pointer") event.preventDefault();
+              <span ref={pickerSlotRef} className="inline-flex shrink-0">
+                <DropdownMenu
+                  onOpenChange={(isOpen) => {
+                    if (isOpen) markPickerKeyboard();
                   }}
                 >
-                  <SuppressBrowserView />
-                  <DropdownMenuLabel>Panels</DropdownMenuLabel>
-                  {panelOptions.map((option) => (
-                    <DropdownMenuItem
-                      key={option.key}
-                      onSelect={option.select}
-                      disabled={option.disabled}
-                      title={option.label}
-                      aria-current={option.active ? "true" : undefined}
-                    >
-                      <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                      {option.active && <CheckIcon className="size-4" aria-hidden />}
-                    </DropdownMenuItem>
-                  ))}
-                  {bulkClosableTabs.length > 0 && (
-                    <>
-                      <DropdownMenuSeparator />
-                      {/* With nothing shown there's no tab to keep, so "other" would mean all. */}
-                      <DropdownMenuItem
-                        disabled={
-                          activeTabKey === null ||
-                          !bulkClosableTabs.some((tab) => tab.key !== activeTabKey)
-                        }
-                        onSelect={() => {
-                          if (activeTabKey !== null) closeTabsExcept(activeTabKey);
-                        }}
+                  <WorkspaceTabTooltip label="Select panel">
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        className={cn(
+                          "shrink-0",
+                          hasPickerOverflowBadge
+                            ? "h-6 w-12 justify-center gap-0.5 px-1 text-xs font-medium tabular-nums"
+                            : "size-6",
+                        )}
+                        aria-label="Select panel"
+                        aria-describedby={hasPickerOverflowBadge ? pickerOverflowDescId : undefined}
+                        disabled={pending}
                       >
-                        Close other tabs
+                        {hasPickerOverflowBadge && (
+                          <>
+                            <span aria-hidden>+{stripLayout.overflowCount}</span>
+                            <span id={pickerOverflowDescId} className="sr-only">
+                              {stripLayout.overflowCount} hidden open{" "}
+                              {stripLayout.overflowCount === 1 ? "tab" : "tabs"}
+                            </span>
+                          </>
+                        )}
+                        <ChevronDownIcon className="size-3.5 shrink-0" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </WorkspaceTabTooltip>
+                  <DropdownMenuContent
+                    align="end"
+                    className="max-w-[min(32rem,calc(100vw-2rem))]"
+                    onPointerDown={markPickerPointer}
+                    // A press that began on the trigger selects on release, with no
+                    // pointerdown inside the menu.
+                    onPointerUp={markPickerPointer}
+                    onPointerDownOutside={markPickerPointer}
+                    onKeyDown={markPickerKeyboard}
+                    // Restoring focus after a mouse pick reopens the trigger's tooltip and
+                    // leaves it hanging; keyboard picks keep Radix's focus restore.
+                    onCloseAutoFocus={(event) => {
+                      if (pickerInputRef.current === "pointer") event.preventDefault();
+                    }}
+                  >
+                    <SuppressBrowserView />
+                    <DropdownMenuLabel>Panels</DropdownMenuLabel>
+                    {panelOptions.map((option) => (
+                      <DropdownMenuItem
+                        key={option.key}
+                        onSelect={option.select}
+                        disabled={option.disabled}
+                        title={option.label}
+                        aria-current={option.active ? "true" : undefined}
+                      >
+                        <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                        {option.active && <CheckIcon className="size-4" aria-hidden />}
                       </DropdownMenuItem>
-                      <DropdownMenuItem onSelect={() => closeTabsExcept(null)}>
-                        Close all tabs
-                      </DropdownMenuItem>
-                    </>
-                  )}
-                </DropdownMenuContent>
-              </DropdownMenu>
+                    ))}
+                    {bulkClosableTabs.length > 0 && (
+                      <>
+                        <DropdownMenuSeparator />
+                        {/* With nothing shown there's no tab to keep, so "other" would mean all. */}
+                        <DropdownMenuItem
+                          disabled={
+                            activeTabKey === null ||
+                            !bulkClosableTabs.some((tab) => tab.key !== activeTabKey)
+                          }
+                          onSelect={() => {
+                            if (activeTabKey !== null) closeTabsExcept(activeTabKey);
+                          }}
+                        >
+                          Close other tabs
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onSelect={() => closeTabsExcept(null)}>
+                          Close all tabs
+                        </DropdownMenuItem>
+                      </>
+                    )}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </span>
             )}
             {spaceFullScreen ? (
               // Leaving a full screen space shows its session, so the button shows the session's

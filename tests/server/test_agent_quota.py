@@ -12,7 +12,7 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.server.agent_quota import AgentQuotaService, QuotaContext, UsageAccountLimitError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.agent_quota import create_agent_quota_router
-from omnigent.server.session_choice import state_for
+from omnigent.server.session_choice import Reserve, TileLimits, state_for, tile_line
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -611,6 +611,43 @@ def account(overview, account_id):
     return next(item for item in overview.accounts if item.id == account_id)
 
 
+@pytest.mark.parametrize(
+    "reading",
+    [
+        {"windows": [{"id": "weekly", "percent_used": 5}]},
+        {"balances": [{"id": "credits", "remaining": 5, "unit": "USD"}]},
+    ],
+    ids=["windows", "balances"],
+)
+def test_older_report_keeps_accepted_host_and_freshness(service, reading):
+    for stamp, host in ((NOW, HOST), (NOW - 600, "b" * 32)):
+        service.report_account(
+            OWNER,
+            "reported-pool",
+            UsageReportV2(
+                schema_version=2,
+                observed_at=stamp,
+                host_id=host,
+                fresh_until=stamp + 60,
+                **reading,
+            ),
+            now=NOW,
+        )
+    hosts = account(service.overview(OWNER, now=NOW), "reported-pool").hosts
+    assert [(host.host_id, host.observed_at, host.freshness) for host in hosts] == [
+        (HOST, NOW, "fresh")
+    ]
+
+
+def test_attention_uses_short_freshness_window(service):
+    from omnigent.usage.attention import usage_attention
+
+    service.report_account(OWNER, "short-lived", usage_report(fresh_until=NOW + 60), now=NOW)
+    account_view = account(service.overview(OWNER, now=NOW + 120), "short-lived")
+    assert account_view.freshness == "old"
+    assert usage_attention([account_view])[0].reasons == ["stale_report"]
+
+
 def test_reported_models_are_account_display_suggestions(service):
     service.report_account(
         OWNER, "plan", usage_report(models=[{"id": "model-a"}, {"id": "model-b"}]), now=NOW
@@ -1125,6 +1162,302 @@ async def test_quota_source_rejection_route_requires_status_only_report(db_uri):
         assert tile["windows"] == [] and tile["read_at"] is None
 
 
+async def test_quota_lockout_retirement_put_replaces_legacy_block(db_uri):
+    app = FastAPI()
+    service = service_with_store(db_uri)
+    app.include_router(
+        create_agent_quota_router(service, auth_provider=None, host_store=None),
+        prefix="/v1",
+    )
+    now = time.time()
+    weekly = {
+        "id": "7d",
+        "kind": "weekly",
+        "percent_used": 14.14455,
+        "window_minutes": 10080,
+        "resets_at": int(now) + 604800,
+    }
+    sample = {
+        "schema_version": 2,
+        "source": "example-agent",
+        "observed_at": now - 120,
+        "fresh_until": now + 2580,
+        "pinned_window": "7d",
+        "windows": [weekly],
+        "quota_lockout_retirement": {
+            "account_id": "example",
+            "window_id": "7d",
+            "published_at": now - 30,
+        },
+    }
+    exhausted = sample | {
+        "schema_version": 1,
+        "observed_at": now - 60,
+        "windows": [weekly | {"percent_used": 100}],
+    }
+    del exhausted["quota_lockout_retirement"]
+    context = QuotaContext(RESERVED_USER_LOCAL, None)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        path = "/v1/me/usage/accounts/example"
+        assert (await client.put(path, json=exhausted)).status_code == 204
+        assert (await client.put(f"{path}-other", json=exhausted)).status_code == 204
+        assert service.pool_readings(context, now=now)["example"].state == "exhausted"
+        invalid = await client.put(f"{path}-other", json=sample)
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"].startswith("quota_lockout_retirement_account_mismatch")
+        response = await client.put(path, json=sample)
+        assert response.status_code == 200
+        assert response.json()["older_sections"] == []
+        accounts = (await client.get("/v1/me/usage")).json()["accounts"]
+        tiles = {tile["id"]: tile for tile in accounts}
+        assert tiles["example"]["windows"][0]["percent_used"] == 14.14455
+        assert tiles["example"]["read_at"] == now - 120
+        assert service.pool_readings(context, now=now)["example"].state != "exhausted"
+        assert service.pool_readings(context, now=now)["example"].freshness == "fresh"
+        assert service.pool_readings(context, now=now + 2581)["example"].freshness == "old"
+        assert tiles["example-other"]["state"] == "exhausted"
+        # A legacy producer can replay the same lockout at the fence.
+        replay = exhausted | {"observed_at": now - 30}
+        assert (await client.put(path, json=replay)).status_code == 204
+        reading = service.pool_readings(context, now=now)["example"]
+        assert reading.windows[0].percent_used == 14.14455
+        assert reading.read_at == now - 120
+
+
+def test_quota_lockout_retirement_orders_only_the_named_window_across_restart(db_uri):
+    service = service_with_store(db_uri)
+    week = {"id": "7d", "kind": "weekly", "resets_at": NOW + 3600, "percent_used": 100}
+    session = {"id": "5h", "kind": "session", "resets_at": NOW + 1800, "percent_used": 40}
+
+    def write(observed, windows, published=None, fresh_until=NOW + 600):
+        body = {
+            "schema_version": 2,
+            "observed_at": observed,
+            "windows": windows,
+            "pinned_window": "7d",
+            "product": "antigravity",
+            "fresh_until": fresh_until,
+        }
+        if published is not None:
+            body["quota_lockout_retirement"] = {
+                "account_id": "example",
+                "window_id": "7d",
+                "published_at": published,
+            }
+        report = UsageReportV2.model_validate(body)
+        return service.report_account(OWNER, "example", report, now=NOW)
+
+    def percentages():
+        view = service.pool_readings(QuotaContext(OWNER, None), now=NOW)["example"]
+        return {window.id: window.percent_used for window in view.windows}
+
+    measured = week | {"percent_used": 14}
+    write(NOW - 60, [week, session])
+    # Equal publication cannot replace the stored lockout even at equal observation time.
+    write(NOW - 60, [measured], published=NOW - 60)
+    assert percentages() == {"7d": 100, "5h": 40}
+    write(NOW - 90, [measured, session | {"percent_used": 5}], published=NOW - 30)
+    assert percentages() == {"7d": 14, "5h": 40}
+    context = QuotaContext(OWNER, None)
+    assert service.quotas(context, now=NOW)[1]["antigravity"].state != "exhausted"
+    service = service_with_store(db_uri)
+    # An equal-fence replay cannot resurrect 7d, but its newer 5h reading still applies.
+    write(NOW - 30, [week, session | {"percent_used": 60}])
+    assert percentages() == {"7d": 14, "5h": 60}
+    write(NOW - 90, [measured], published=NOW - 30)
+    assert percentages() == {"7d": 14, "5h": 60}
+    write(NOW - 29, [week, session | {"percent_used": 70}])
+    assert percentages() == {"7d": 100, "5h": 70}
+    write(NOW - 90, [measured], published=NOW - 30)
+    assert percentages() == {"7d": 100, "5h": 70}
+
+
+def _write_retirement_reading(
+    service, observed_at, windows, *, published_at=None, fresh_until=NOW + 120, pin="7d"
+):
+    body = {
+        "schema_version": 2,
+        "observed_at": observed_at,
+        "fresh_until": fresh_until,
+        "pinned_window": pin if any(window["id"] == pin for window in windows) else None,
+        "product": "antigravity",
+        "windows": windows,
+    }
+    if published_at is not None:
+        body["quota_lockout_retirement"] = {
+            "account_id": "example",
+            "window_id": "7d",
+            "published_at": published_at,
+        }
+    return service.report_account(OWNER, "example", UsageReportV2.model_validate(body), now=NOW)
+
+
+def _retirement_window(window_id, used, *, minutes=300):
+    return {
+        "id": window_id,
+        "percent_used": used,
+        "window_minutes": minutes,
+        "resets_at": NOW + minutes * 30,
+    }
+
+
+def test_quota_retirement_replay_preserves_each_windows_expiry(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 40)
+    _write_retirement_reading(service, NOW - 60, [week, session])
+    _write_retirement_reading(
+        service,
+        NOW - 90,
+        [week | {"percent_used": 14}],
+        published_at=NOW - 30,
+        fresh_until=NOW + 5,
+    )
+    _write_retirement_reading(service, NOW - 30, [week, session])
+    service = service_with_store(db_uri)
+    context = QuotaContext(OWNER, None)
+    current = service.pool_readings(context, now=NOW + 6)["example"]
+    assert current.read_at == NOW - 90
+    assert {window.id: window.state for window in current.windows} == {"7d": "stale", "5h": "ok"}
+    assert service.quotas(context, now=NOW + 6)[1]["antigravity"].state == "unknown"
+    limit = TileLimits(reserve=Reserve(mode="total", window="7d", pct=5.0))
+    line = tile_line(limit, current, None, NOW + 6)
+    assert (line.state, line.read_at) == ("unknown", NOW - 90)
+
+
+def test_quota_retirement_does_not_expire_an_unrelated_exhausted_window(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 100)
+    _write_retirement_reading(service, NOW - 60, [week, session], pin="5h")
+    _write_retirement_reading(
+        service,
+        NOW - 90,
+        [week | {"percent_used": 14}],
+        published_at=NOW - 30,
+        fresh_until=NOW + 5,
+    )
+    context = QuotaContext(OWNER, None)
+    current = service.pool_readings(context, now=NOW + 6)["example"]
+    line = tile_line(TileLimits(), current, None, NOW + 6)
+    assert line.state == "exhausted"
+    assert line.read_at == NOW - 60
+
+
+def test_quota_retirement_orders_later_lockout_by_its_own_window(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 40)
+    _write_retirement_reading(service, NOW - 60, [week])
+    _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 10}], published_at=NOW - 30
+    )
+    _write_retirement_reading(service, NOW - 10, [session], pin="5h")
+    outcome = _write_retirement_reading(service, NOW - 20, [week])
+    assert outcome is not None and outcome.older_sections == []
+    context = QuotaContext(OWNER, None)
+    reading = service.pool_readings(context, now=NOW)["example"]
+    assert {window.id: window.percent_used for window in reading.windows} == {"7d": 100, "5h": 40}
+    # A newer measurement of the same window still outranks a delayed block.
+    _write_retirement_reading(service, NOW - 5, [week | {"percent_used": 20}])
+    outcome = _write_retirement_reading(service, NOW - 15, [week])
+    assert outcome is not None and outcome.older_sections == ["windows"]
+
+
+def test_quota_retirement_projects_recovery_beyond_the_request_window_limit(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    _write_retirement_reading(service, NOW - 60, [week])
+    other_windows = [_retirement_window(f"other-{n}", 40) for n in range(16)]
+    # Keep all 16 in the current report, with room in reserve history for the older lockout.
+    other_windows[-1]["resets_at"] = NOW - 1
+    _write_retirement_reading(service, NOW - 45, other_windows)
+    outcome = _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 14}], published_at=NOW - 30
+    )
+    assert outcome is not None and outcome.older_sections == []
+    service = service_with_store(db_uri)
+    context = QuotaContext(OWNER, None)
+    reading = service.pool_readings(context, now=NOW)["example"]
+    assert len(reading.windows) == 17
+    assert next(window.percent_used for window in reading.windows if window.id == "7d") == 14
+    assert service.quotas(context, now=NOW)[1]["antigravity"].deciding_window == "7d"
+
+
+def test_quota_retirement_ranks_product_sources_by_fresh_windows(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 40)
+    _write_retirement_reading(service, NOW - 60, [week, session])
+    _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 14}], published_at=NOW - 10
+    )
+    # This refresh keeps the fenced 7d measurement but its own 5h reading soon expires.
+    _write_retirement_reading(service, NOW - 10, [week, session], fresh_until=NOW + 5)
+    host_quota = UsageReportV2.model_validate(
+        {
+            "schema_version": 2,
+            "observed_at": NOW - 20,
+            "product": "antigravity",
+            "host_id": HOST,
+            "pinned_window": "7d",
+            "windows": [week],
+        }
+    )
+    service.report_account(OWNER, "host-account", host_quota, now=NOW)
+    context = QuotaContext(OWNER, HOST)
+    assert service.quotas(context, now=NOW)[1]["antigravity"].state == "ok"
+    assert service.quotas(context, now=NOW + 6)[1]["antigravity"].state == "exhausted"
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_quota_retirement_keeps_unwritten_windows_withdrawn(db_uri, version):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 100)
+    _write_retirement_reading(service, NOW - 60, [week, session])
+    model = UsageReport if version == 1 else UsageReportV2
+    unavailable = model.model_validate(
+        {
+            "schema_version": version,
+            "observed_at": NOW - 40,
+            "status": "unavailable",
+            "windows": [],
+        }
+    )
+    service.report_account(OWNER, "example", unavailable, now=NOW)
+    _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 14}], published_at=NOW - 30
+    )
+    service.flush(force=True)
+    service = service_with_store(db_uri)
+    context = QuotaContext(OWNER, None)
+    reading = service.pool_readings(context, now=NOW)["example"]
+    assert tile_line(TileLimits(), reading, None, NOW).state == "ok"
+    assert {window.id: window.state for window in reading.windows} == {"7d": "ok", "5h": "stale"}
+
+
+def test_quota_retirement_orders_delayed_v1_lockout_by_its_own_window(db_uri):
+    service = service_with_store(db_uri)
+    week = _retirement_window("7d", 100, minutes=10080)
+    session = _retirement_window("5h", 40)
+    _write_retirement_reading(service, NOW - 60, [week])
+    _write_retirement_reading(
+        service, NOW - 90, [week | {"percent_used": 14}], published_at=NOW - 30
+    )
+    _write_retirement_reading(service, NOW - 10, [session], pin="5h")
+    delayed = usage_report(observed_at=NOW - 20, windows=[week])
+    service.report_account(OWNER, "example", delayed, now=NOW)
+    service.flush(force=True)
+    service = service_with_store(db_uri)
+    context = QuotaContext(OWNER, None)
+    reading = service.pool_readings(context, now=NOW)["example"]
+    assert tile_line(TileLimits(), reading, None, NOW).state == "exhausted"
+    assert {window.id: window.percent_used for window in reading.windows} == {"7d": 100, "5h": 40}
+
+
 def test_linked_account_restart_restores_routing_projection(db_uri):
     store = UsageSnapshotStore(db_uri)
     first = service_with_store(db_uri, store)
@@ -1328,6 +1661,69 @@ async def test_usage_routes_auth_isolation_validation_and_delete(request, db_uri
         assert "bad" not in str(stored)
         assert (await client.delete(path, headers=_headers(OWNER))).status_code == 204
         assert (await client.delete(path, headers=_headers(OWNER))).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_usage_overview_attention_and_host_observations_are_owner_scoped(request, db_uri):
+    app = request.getfixturevalue("auth_app")
+    service = app.state.agent_quota_service
+    service.usage_enabled = True
+    other = "other@example.test"
+    _make_user(db_uri, OWNER, is_admin=False)
+    _make_user(db_uri, other, is_admin=False)
+    service.host_store.upsert_on_connect(HOST, "Host", OWNER)
+    now = int(time.time())
+    old = now - 3700
+    window = {
+        "id": "weekly",
+        "kind": "weekly",
+        "percent_used": 94,
+        "window_minutes": 10080,
+        "resets_at": now + 4 * 86400,
+    }
+    for account_id, observed in (("fresh-pool", now), ("old-pool", old)):
+        service.report_account(
+            OWNER,
+            account_id,
+            usage_report(windows=[window], observed_at=observed, host_id=HOST),
+            now=observed,
+        )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/me/usage", headers=_headers(OWNER))
+        assert response.status_code == 200
+        payload = response.json()
+        foreign = await client.get("/v1/me/usage", headers=_headers(other))
+        assert foreign.status_code == 200
+        assert "attention" not in foreign.json()
+        assert "fresh-pool" not in {item["id"] for item in foreign.json()["accounts"]}
+    assert payload["attention"] == [
+        {
+            "account_id": "fresh-pool",
+            "severity": "critical",
+            "reasons": ["over_90", "fast_pace"],
+            "window_id": "weekly",
+            "used_pct": 94,
+            "reset_at": window["resets_at"],
+        },
+        {
+            "account_id": "old-pool",
+            "severity": "warning",
+            "reasons": ["stale_report"],
+            "window_id": None,
+            "used_pct": None,
+            "reset_at": None,
+        },
+    ]
+    accounts = {item["id"]: item for item in payload["accounts"]}
+    for account_id, observed, expected in (("fresh-pool", now, "fresh"), ("old-pool", old, "old")):
+        host = accounts[account_id]["hosts"][0]
+        assert (host["host_id"], host["observed_at"], host["freshness"]) == (
+            HOST,
+            observed,
+            expected,
+        )
 
 
 @pytest.mark.asyncio

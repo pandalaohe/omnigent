@@ -1,13 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
-import { usageAccountSubpagePath } from "@/lib/boardFrame";
-import { useParams, useSearchParams } from "@/lib/routing";
+import { useParams } from "@/lib/routing";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageUnitControl } from "./UsageAmounts";
-import { UsageBoardFrame } from "./UsageBoardFrame";
 import { UsageRangeControl, usageRangeQuery } from "./UsageRangeControl";
 import { usageJson } from "./usagePriceSourceData";
 import { formatMoney, formatShortDate } from "./usageBoardFormat";
 import { UsageName } from "./UsageName";
+import { t } from "./usageText";
 
 interface ModelSource {
   kind: "host" | "report";
@@ -25,14 +24,14 @@ export interface UsageModelsResponse {
   models: {
     id: string;
     sources: ModelSource[];
-    pricing: { input_per_token: number; output_per_token: number } | null;
+    pricing: { input_per_million: number; output_per_million: number } | null;
     usage: { cost_usd: number | null; tokens: number | null; unpriced: number } | null;
   }[];
 }
 
-export function UsageModelsPage() {
-  const { accountId = "" } = useParams();
-  const [search] = useSearchParams();
+export function UsageModelsPage({ accountId: selected }: { accountId?: string } = {}) {
+  const { accountId: routeAccountId } = useParams();
+  const accountId = selected ?? routeAccountId ?? "";
   const board = useUsageContextPreferences().board;
   const params = usageRangeQuery(board.range ?? { key: "d7" });
   params.set("account", accountId);
@@ -42,48 +41,44 @@ export function UsageModelsPage() {
     retry: false,
   });
   const tokens = board.unit === "tokens";
+  if (query.isPending || query.error) {
+    return (
+      <p className="usage-caption" role={query.error ? "alert" : "status"}>
+        {query.error ? query.error.message : t("readingUsage")}
+      </p>
+    );
+  }
+  const title = t("modelsPageTitle", { name: query.data?.display_name ?? t("accountLabel") });
   return (
-    <UsageBoardFrame
-      title={`${query.data?.display_name ?? "Account"} · Models`}
-      back={{
-        to: usageAccountSubpagePath(accountId, "settings", search.get("focus")),
-        label: "Account settings",
-      }}
-      loading={query.isPending}
-      error={query.error}
-      actions={<UsageRangeControl />}
-    >
+    <section aria-label={title}>
+      <h3 className="mb-2 text-sm font-semibold">{title}</h3>
+      <UsageRangeControl />
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs text-muted-foreground">
           {query.data?.span
             ? `${formatShortDate(query.data.span.counted_from)} – ${formatShortDate(query.data.span.until)}`
-            : "No usage in this range"}
+            : t("noUsageReadingDate")}
         </p>
         <UsageUnitControl />
       </div>
       {query.data?.models.length === 0 ? (
-        <p className="py-8 text-sm text-muted-foreground">
-          No model has been reported or used for this account yet.
-        </p>
+        <p className="py-8 text-sm text-muted-foreground">{t("noModelsForAccountYet")}</p>
       ) : (
         <div className="overflow-x-auto rounded-[11px] border border-border bg-card">
-          <table className="w-full table-fixed text-left text-sm">
-            <caption className="sr-only">
-              Available models, their sources, list prices per million tokens and use in the
-              selected range
-            </caption>
+          <table className="w-full min-w-[350px] table-fixed text-left text-sm">
+            <caption className="sr-only">{t("modelsCaption")}</caption>
             <thead className="border-b border-border text-xs text-muted-foreground">
               <tr>
                 <th scope="col" className="p-3 font-medium">
-                  Model / source
+                  {t("modelSourceHeader")}
                 </th>
                 <th scope="col" className="p-3 text-right font-medium">
-                  List price / 1M
+                  {t("listPriceHeader")}
                   <br />
-                  <span className="font-normal">Input · Output</span>
+                  <span className="font-normal">{t("inputOutputHeader")}</span>
                 </th>
                 <th scope="col" className="p-3 text-right font-medium">
-                  Use in range
+                  {t("useInRangeHeader")}
                 </th>
               </tr>
             </thead>
@@ -98,16 +93,16 @@ export function UsageModelsPage() {
                           key={`${source.kind}:${source.host_id ?? source.label}:${source.harness ?? ""}`}
                           className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
                         >
-                          {`${source.label}${source.stale ? " · old" : ""}${source.configuration?.label ? ` · ${source.configuration.label}` : ""}${source.configuration?.name ? `: ${source.configuration.name}` : ""}`}
+                          {`${source.label}${source.stale ? ` · ${t("oldSuffix")}` : ""}${source.configuration?.label ? ` · ${source.configuration.label}` : ""}${source.configuration?.name ? `: ${source.configuration.name}` : ""}`}
                         </UsageName>
                       ))}
                     </div>
                   </th>
                   <td className="whitespace-nowrap p-3 text-right tabular-nums">
                     {model.pricing ? (
-                      `${formatMoney(model.pricing.input_per_token * 1e6)} · ${formatMoney(model.pricing.output_per_token * 1e6)}`
+                      `${formatMoney(model.pricing.input_per_million)} · ${formatMoney(model.pricing.output_per_million)}`
                     ) : (
-                      <span className="text-muted-foreground">Unpriced</span>
+                      <span className="text-muted-foreground">{t("unpricedHeader")}</span>
                     )}
                   </td>
                   <td className="whitespace-nowrap p-3 text-right tabular-nums">
@@ -133,6 +128,6 @@ export function UsageModelsPage() {
           </table>
         </div>
       )}
-    </UsageBoardFrame>
+    </section>
   );
 }

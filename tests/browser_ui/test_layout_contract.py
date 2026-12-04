@@ -55,6 +55,105 @@ _SETTINGS = {
 }
 
 
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_usage_pool_spend_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    browser_contract.json("/v1/info", {"usage_board_enabled": True, "features": {}})
+    browser_contract.json("/v1/me/usage/activity", {"accounts": []})
+    browser_contract.json("/v1/me/usage/analysis", {"complete": True})
+    browser_contract.json("/v1/me/usage/pricing-baseline", {"defaults": {}, "cards": []})
+    browser_contract.json(
+        "/v1/me/usage/activity/spend",
+        {
+            key: {
+                "state": "partial" if key == "h24" else "exact",
+                "currency": "USD",
+                "formatted": {"low": amount, "high": None if key == "h24" else amount},
+            }
+            for key, amount in (
+                ("d30", "89.69"),
+                ("today", "2.40"),
+                ("h24", "3.16"),
+                ("d7", "15.20"),
+            )
+        },
+    )
+    browser_contract.json(
+        "/v1/me/usage",
+        {
+            "accounts": [
+                {
+                    "id": "gateway",
+                    "display_name": "API Gateway",
+                    "kind": "account",
+                    "windows": [],
+                    "freshness": "fresh",
+                    "state": "ok",
+                    "hosts": [
+                        {"host_id": "workstation", "name": "Workstation", "read_at": 1793000000}
+                    ],
+                }
+            ],
+            "attention": [
+                {
+                    "account_id": "gateway",
+                    "severity": "warn",
+                    "reasons": ["over_70"],
+                    "used_pct": 72,
+                }
+            ],
+        },
+    )
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script("localStorage.setItem('omnigent:ui-language', 'zh-CN')")
+    prefix = "/frame" if width == 390 else ""
+    page.goto(appearance_url + prefix + "/usage/board?theme=light")
+    spend = page.get_by_test_id("usage-pool-spend")
+    expect(spend.get_by_text("≥$3.16")).to_be_visible()
+    links = spend.get_by_role("link")
+    expect(links).to_have_count(4)
+    expect(links.nth(2)).to_have_attribute(
+        "href", prefix + "/usage/board/analysis?range=h24&theme=light"
+    )
+    rectangles = [link.bounding_box() for link in links.all()]
+    assert all(rect is not None for rect in rectangles)
+    first, second, third, fourth = rectangles
+    assert first and second and third and fourth
+    attention = page.get_by_text("要看", exact=False).first.bounding_box()
+    hosts = page.get_by_text("主机当前账号", exact=True).bounding_box()
+    assert attention and hosts and hosts["y"] > attention["y"]
+    if width == 390:
+        assert first["y"] == second["y"] < third["y"] == fourth["y"] < attention["y"]
+        assert first["x"] == third["x"] < second["x"] == fourth["x"]
+        board = page.locator(".usage-scroll")
+        assert board.evaluate("(board) => board.scrollWidth <= board.clientWidth")
+        bounds = board.evaluate("""board => {
+            const rect = board.getBoundingClientRect();
+            const x = rect.x + board.clientLeft, y = rect.y + board.clientTop;
+            return { x, y, right: x + board.clientWidth, bottom: y + board.clientHeight };
+        }""")
+        cards = spend.locator(".usage-pool-spend-card")
+        expect(cards).to_have_count(4)
+        for card in cards.all():
+            rect = card.bounding_box()
+            assert rect is not None
+            assert bounds["x"] <= rect["x"] and rect["x"] + rect["width"] <= bounds["right"]
+            assert bounds["y"] <= rect["y"] and rect["y"] + rect["height"] <= bounds["bottom"]
+    else:
+        assert first["y"] == second["y"] == third["y"] == fourth["y"]
+        assert first["x"] < second["x"] < third["x"] < fourth["x"] < attention["x"]
+    assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(shot_dir / f"pool-spend-{width}.png"))
+
+
 def test_settings_layout_covers_current_routes() -> None:
     nav = Path(__file__).resolve().parents[2] / "web/src/shell/settingsNav.tsx"
     section_list = nav.read_text().split("const SECTION_IDS:", 1)[1].split("];", 1)[0]

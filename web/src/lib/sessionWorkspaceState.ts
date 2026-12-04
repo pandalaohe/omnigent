@@ -72,6 +72,7 @@ export interface SessionWorkspaceState {
 export interface SavedBrowserPage {
   url: string;
   title?: string;
+  faviconUrl?: string;
   /** The signed-in user who visited it; only they may see or reopen it. */
   owner: string;
 }
@@ -89,6 +90,7 @@ const MAX_SESSIONS = 100;
 export const MAX_OPEN_TABS = 20;
 const MAX_BROWSER_URL_LENGTH = 8192;
 const MAX_BROWSER_TITLE_LENGTH = 512;
+export const MAX_BROWSER_FAVICON_URL_LENGTH = 16 * 1024;
 // Recognized credential names, including authentication compounds. Generic suffixes
 // such as country_code and sort_key are ordinary page state. This remains a heuristic.
 const CREDENTIAL_PARAM_PART = new RegExp(
@@ -199,15 +201,33 @@ export function isPersistableBrowserUrl(url: unknown): url is string {
   }
 }
 
+const utf8Encoder = new TextEncoder();
+
+/** Keep only <=16KiB-byte data:image/ URIs already resolved by the shell; never remote URLs. */
+export function sanitizeBrowserFaviconUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (
+    trimmed === "" ||
+    !/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(trimmed) ||
+    utf8Encoder.encode(trimmed).length > MAX_BROWSER_FAVICON_URL_LENGTH
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
 /** A saved page, or null without an owner or for an invalid URL or recognized credential. */
 export function sanitizeSavedBrowserPage(value: unknown): SavedBrowserPage | null {
   if (typeof value !== "object" || value === null) return null;
-  const { url, title, owner } = value as Record<string, unknown>;
+  const { url, title, faviconUrl, owner } = value as Record<string, unknown>;
   if (typeof owner !== "string" || owner === "" || !isPersistableBrowserUrl(url)) return null;
   const page: SavedBrowserPage = { url, owner };
   if (typeof title === "string" && title.trim() !== "") {
     page.title = title.slice(0, MAX_BROWSER_TITLE_LENGTH);
   }
+  const safeFavicon = sanitizeBrowserFaviconUrl(faviconUrl);
+  if (safeFavicon) page.faviconUrl = safeFavicon;
   return page;
 }
 

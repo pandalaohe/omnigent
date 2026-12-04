@@ -91,6 +91,7 @@ from omnigent.inner.executor import Executor, ExecutorConfig
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.inner.pi_executor import (
     PiExecutor,
+    PiLiveModelRejected,
     _pi_thinking_from_config,
 )
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -371,7 +372,10 @@ def create_app() -> FastAPI:
                 or adapter._in_flight
                 or adapter._keep_warm_active
             ):
-                return JSONResponse({"detail": "Pi is running a turn."}, status_code=409)
+                return JSONResponse(
+                    {"error": "session_busy", "detail": "Pi is running a turn."},
+                    status_code=409,
+                )
             executor = adapter._executor
             if executor is None:
                 return JSONResponse({"cleared": True})
@@ -405,6 +409,10 @@ def create_app() -> FastAPI:
                 return JSONResponse({"state": "deferred"}, status_code=202)
             try:
                 result = await executor.apply_live_pi_settings(adapter._session_key, changes)
+            except PiLiveModelRejected as exc:
+                return JSONResponse(
+                    {"error": "model_rejected", "detail": str(exc)}, status_code=400
+                )
             except ValueError as exc:
                 return JSONResponse({"detail": str(exc)}, status_code=400)
             except TimeoutError:

@@ -1,12 +1,17 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { patchUsageBoardPreferences } from "@/lib/usageContextPreferences";
-import { UsageBoardPage } from "./UsageBoardPage";
+import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
+import {
+  overviewRange,
+  UsageAccountCost,
+  UsageOverviewHosts,
+  useOverviewCostReads,
+} from "./UsageAccountCost";
 import { usageBoardData } from "./usageBoardFixtures";
-import { usageActivityFixture } from "./usageActivityFixtures";
-import { sumUsage } from "./usageAmountData";
+import { sumFixtureUsage, usageActivityFixture } from "./usageActivityFixtures";
 import { formatMoney, formatOverviewTokens } from "./usageBoardFormat";
 
 const { fetchMock } = vi.hoisted(() => ({ fetchMock: vi.fn() }));
@@ -21,10 +26,12 @@ const classes = {
       cost_low_usd: "0.25",
       cost_high_usd: "0.50",
       unpriced_tokens: 500,
+      priced_tokens: 1500,
     },
   ],
   unpriced_tokens: { input: 500 },
   unsplit_tokens: 1000,
+  unknown_tokens: 1500,
   unsplit_cost: { low: "0.10", high: "0.10" },
 };
 
@@ -48,25 +55,47 @@ beforeEach(() => {
 
 afterEach(cleanup);
 
+function OverviewCostFixture() {
+  const [search] = useSearchParams();
+  const { board } = useUsageContextPreferences();
+  const selected = search.get("account");
+  const visible = usageBoardData().accounts.filter((account) => !board.hidden.includes(account.id));
+  const account = visible.find((item) => item.id === selected);
+  const accounts = account ? [account] : visible;
+  const reads = useOverviewCostReads(
+    account?.id,
+    accounts.length > 0,
+    accounts.map(({ id }) => id),
+  );
+  const range = overviewRange(search.get("range"));
+  return (
+    <>
+      <UsageAccountCost account={account} accounts={accounts} reads={reads} />
+      <UsageOverviewHosts
+        account={account?.id}
+        accounts={accounts}
+        range={range}
+        query={reads[range]}
+      />
+    </>
+  );
+}
+
 function mountOverview(query = "") {
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter initialEntries={[`/usage/board${query}`]}>
-        <UsageBoardPage />
+        <OverviewCostFixture />
       </MemoryRouter>
     </QueryClientProvider>,
   );
 }
 
 it.each(["", "?account=codex"])(
-  "shows the overview, with matching cells and chart, at %s",
+  "keeps overview cost cells and chart values aligned at %s",
   async (query) => {
     const { container } = mountOverview(query);
-    await screen.findByTestId("usage-overview");
-    for (const label of ["Quota", "Cost", "Card pricing", "Used in", "Hosts", "Event history"])
-      expect(screen.getByRole("heading", { name: label })).toBeTruthy();
-    expect(container.querySelector(".usage-tiles, .usage-strip")).toBeNull();
-    const cells = screen.getByRole("group", { name: "Cost time range" });
+    const cells = await screen.findByRole("group", { name: "Cost time range" });
     expect(within(cells).getAllByRole("button")).toHaveLength(4);
     const week = within(cells).getByRole("button", { name: /Last 7 days/ });
     const current = await screen.findByTestId("usage-chart-now");
@@ -164,7 +193,7 @@ it.each(["today", "h24", "d7", "d30", "d90", "period", "custom"])(
         [account, hourly.accounts[i]],
         [account.previous, hourly.accounts[i].previous],
       ]) {
-        expect(sumUsage(rolled?.series ?? [])).toEqual(sumUsage(raw?.series ?? []));
+        expect(sumFixtureUsage(rolled?.series ?? [])).toEqual(sumFixtureUsage(raw?.series ?? []));
       }
     });
   },

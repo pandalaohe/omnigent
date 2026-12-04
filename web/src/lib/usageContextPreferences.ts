@@ -1,4 +1,5 @@
-import { queueUserPreferencePatch } from "./userPreferencesSync";
+import { queueUserPreferencePatch, saveUsageBoardBands } from "./userPreferencesSync";
+import { usagePreferenceDifference, usagePreferenceObject } from "./usagePreferencePatch";
 import {
   providerUsageLimitsFromStoredValue,
   type ProviderUsageLimitsSnapshot,
@@ -84,8 +85,6 @@ export interface UsageBoardBand {
 }
 
 export interface UsageBoardPreferences {
-  /** Installed page used for model-pool management. */
-  modelPoolsPage?: string;
   range?: {
     key: "today" | "h24" | "d7" | "period" | "d30" | "d90" | "custom";
     from?: string;
@@ -337,7 +336,6 @@ export function normalizeUsageBoardPreferences(value: unknown): UsageBoardPrefer
     range?: UsageBoardPreferences["range"];
     unit?: unknown;
     fees?: unknown;
-    modelPoolsPage?: unknown;
   };
   const bands: UsageBoardBand[] = [];
   const seenBands = new Set<string>();
@@ -367,10 +365,6 @@ export function normalizeUsageBoardPreferences(value: unknown): UsageBoardPrefer
     enabled: raw.enabled !== false,
     density: raw.density === "mini" ? "mini" : "std",
     bands,
-    ...(typeof raw.modelPoolsPage === "string" &&
-    /^\/extensions\/[a-z0-9.-]+\/[a-z0-9_-]+(?:#[^\s]+)?$/.test(raw.modelPoolsPage)
-      ? { modelPoolsPage: raw.modelPoolsPage }
-      : {}),
     windows: idMap(raw.windows),
     renewals: dateMap(raw.renewals),
     hidden: Array.isArray(raw.hidden)
@@ -417,7 +411,6 @@ export function isDefaultUsageBoardPreferences(board: UsageBoardPreferences): bo
     board.hidden.length === 0 &&
     (!board.range || board.range.key === "d7") &&
     board.unit !== "tokens" &&
-    !board.modelPoolsPage &&
     Object.keys(board.fees ?? {}).length === 0
   );
 }
@@ -762,16 +755,58 @@ export function writeUsageContextPreferences(preferences: UsageContextPreference
   if (typeof window === "undefined") return;
   const normalized = normalizeUsageContextPreferences(preferences);
   try {
-    if (isDefault(normalized)) {
-      window.localStorage.removeItem(USAGE_CONTEXT_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(USAGE_CONTEXT_STORAGE_KEY, JSON.stringify(normalized));
+    const previous = readUsageContextPreferences();
+    const patch = usagePreferenceDifference(previous, normalized, true);
+    const board = usagePreferenceObject(patch.board);
+    Reflect.deleteProperty(board, "bands");
+    if ("hidden" in board) {
+      const before = new Set(previous.board.hidden);
+      const after = new Set(normalized.board.hidden);
+      const changes = Object.fromEntries(
+        [...new Set([...before, ...after])]
+          .filter((id) => before.has(id) !== after.has(id))
+          .map((id) => [id, !after.has(id)]),
+      );
+      if (Object.keys(changes).length) board.hidden = changes;
+      else Reflect.deleteProperty(board, "hidden");
     }
-    window.dispatchEvent(new Event(USAGE_CONTEXT_CHANGED_EVENT));
-    queueUserPreferencePatch("usage_context", isDefault(normalized) ? null : normalized);
+    if (patch.board && Object.keys(board).length === 0) Reflect.deleteProperty(patch, "board");
+    writeUsageContextPreferencesLocally(normalized);
+    if (Object.keys(patch).length) queueUserPreferencePatch("usage_context", patch);
   } catch {
     // Display preferences must never break the composer.
   }
+}
+
+export function setUsagePoolShown(accountId: string, shown: boolean): void {
+  const preferences = readUsageContextPreferences();
+  const hidden = new Set(preferences.board.hidden);
+  if (shown) hidden.delete(accountId);
+  else hidden.add(accountId);
+  writeUsageContextPreferences({
+    ...preferences,
+    board: { ...preferences.board, hidden: [...hidden] },
+  });
+}
+
+export async function editUsageBoardArrangement(
+  edit: (board: UsageBoardPreferences) => UsageBoardBand[],
+): Promise<UsageBoardBand[]> {
+  const persisted = saveUsageBoardBands((bands) => {
+    const { board } = readUsageContextPreferences();
+    return edit(normalizeUsageBoardPreferences({ ...board, bands }));
+  });
+  if (persisted) {
+    const bands = await persisted;
+    return normalizeUsageBoardPreferences({ bands }).bands;
+  }
+  const preferences = readUsageContextPreferences();
+  const board = normalizeUsageBoardPreferences({
+    ...preferences.board,
+    bands: edit(preferences.board),
+  });
+  writeUsageContextPreferencesLocally({ ...preferences, board });
+  return board.bands;
 }
 
 function writeUsageContextPreferencesLocally(preferences: UsageContextPreferences): void {

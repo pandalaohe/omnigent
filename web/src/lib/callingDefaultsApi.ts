@@ -37,6 +37,9 @@ export interface CallingDefaultsResolution {
   harness: string | null;
   model: string | null;
   default_model?: string | null;
+  /** Where `default_model` came from: the host's own default or the managed
+   * provider's (`sandbox`). Absent from older servers. */
+  default_source?: "host" | "sandbox" | null;
   effort: string | null;
   speed?: string | null;
   permission?: string | null;
@@ -57,6 +60,12 @@ export interface CallingDefaultsResolveOptions {
   hostId?: string | null;
   agentId?: string;
   harness?: string;
+  /**
+   * The managed provider a hostless create would launch on. With no host it
+   * resolves `default_model` against that provider's catalog, which is the
+   * model a Default pick really starts.
+   */
+  sandboxProvider?: string | null;
 }
 
 async function readCatalogRows(res: Response): Promise<CallingDefaultsCatalogRow[]> {
@@ -98,6 +107,7 @@ export async function resolveCallingDefaults(
   if (options.hostId) params.set("host_id", options.hostId);
   if (options.agentId) params.set("agent_id", options.agentId);
   if (options.harness) params.set("harness", options.harness);
+  if (options.sandboxProvider) params.set("sandbox_provider", options.sandboxProvider);
   const query = params.toString();
   const res = await authenticatedFetch(`/v1/calling-defaults/resolve${query ? `?${query}` : ""}`);
   if (!res.ok) throw await apiErrorFromResponse(res);

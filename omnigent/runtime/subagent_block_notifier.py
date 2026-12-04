@@ -209,7 +209,8 @@ class SubagentBlockNotifier:
             return
         params = event.get("params")
         if event_type != _REQUEST_TYPE or (
-            isinstance(params, dict) and params.get("is_blocking") is False
+            isinstance(params, dict)
+            and (params.get("is_blocking") is False or params.get("triage") is not None)
         ):
             return
         with self._lock:

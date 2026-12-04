@@ -11,7 +11,7 @@ import tarfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractContextManager, asynccontextmanager, suppress
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
@@ -245,6 +245,7 @@ from omnigent.server.user_preferences_store import (
     KeepWarmIdentity,
     SqlAlchemyUserPreferencesStore,
     TerminalKeyboardConflictError,
+    UsageBoardBandsConflictError,
     UserPreferencesUserNotFoundError,
     UserPreferencesValidationError,
     read_keep_warm_settings,
@@ -2722,7 +2723,7 @@ def create_app(
         tunnel_registry=tunnel_registry,
     )
     from omnigent.server.admin_list import resolve_data_dir
-    from omnigent.server.agent_quota import AgentQuotaService
+    from omnigent.server.agent_quota import AgentQuotaService, UsageStorageUnavailableError
     from omnigent.server.routes.agent_quota import create_agent_quota_router
     from omnigent.server.server_config import (
         task_board_enabled,
@@ -2730,6 +2731,9 @@ def create_app(
         usage_evidence_retention_days,
         usage_import_body_limit,
         usage_request_source,
+        usage_requests_body_limit,
+        usage_requests_max_rows,
+        usage_requests_retention_days,
     )
     from omnigent.server.server_config import usage_enabled as usage_module_enabled
     from omnigent.server.usage_evidence import UsageEvidenceService
@@ -2743,6 +2747,7 @@ def create_app(
     from omnigent.stores.usage_pool_store import UsagePoolStore
     from omnigent.stores.usage_pricing_store import UsagePricingStore
     from omnigent.stores.usage_quota_closings import UsageQuotaClosingStore
+    from omnigent.stores.usage_requests_store import UsageRequestsStore
     from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
     from omnigent.usage.activity import MarkSettings
 
@@ -2753,11 +2758,17 @@ def create_app(
     except ValidationError:
         _logger.warning("Invalid usage.mark configuration; using defaults")
         usage_mark = MarkSettings()
+    usage_requests_retention = usage_requests_retention_days(resolved_server_config)
+    usage_requests_limit = usage_requests_max_rows(resolved_server_config)
+    usage_requests_bytes = usage_requests_body_limit(resolved_server_config)
     usage_hours_store = UsageHoursStore(conversation_store.storage_location)
+    usage_requests_store = UsageRequestsStore(conversation_store.storage_location)
     usage_evidence_service = UsageEvidenceService(
         UsageEvidenceStore(conversation_store.storage_location),
         usage_evidence_retention_days(resolved_server_config),
         hours_store=usage_hours_store,
+        requests_store=usage_requests_store,
+        requests_retention_days=usage_requests_retention,
     )
     host_registry.connection_observer = usage_evidence_service.host_connection
     usage_price_source = UsagePriceSource(
@@ -2774,6 +2785,7 @@ def create_app(
         UsageSnapshotStore(conversation_store.storage_location),
         usage_enabled=usage_module_enabled(resolved_server_config),
         hours_store=usage_hours_store,
+        requests_store=usage_requests_store,
         pool_store=UsagePoolStore(conversation_store.storage_location),
         pricing_store=UsagePricingStore(conversation_store.storage_location),
         quota_closing_store=UsageQuotaClosingStore(conversation_store.storage_location),
@@ -3784,6 +3796,10 @@ def create_app(
             evidence_service=usage_evidence_service,
             evidence_max_body_bytes=usage_evidence_body_limit(resolved_server_config),
             request_source=usage_request_source(resolved_server_config),
+            requests_store=usage_requests_store,
+            requests_retention_days=usage_requests_retention,
+            requests_max_rows=usage_requests_limit,
+            requests_body_limit=usage_requests_bytes,
         ),
         prefix="/v1",
     )
@@ -5821,7 +5837,18 @@ def create_app(
         "type": "object",
         "additionalProperties": False,
         "required": ["value"],
-        "properties": {"value": {}, "terminal_keyboard": {"type": "object"}},
+        "properties": {
+            "value": {},
+            "terminal_keyboard": {"type": "object"},
+            "usage_board_bands": {
+                "type": "object",
+                "required": ["expected", "next"],
+                "properties": {
+                    key: {"type": "array", "items": {"type": "object"}}
+                    for key in ("expected", "next")
+                },
+            },
+        },
     }
     _preferences_error_responses: dict[int | str, dict[str, Any]] = {
         400: {"description": "Invalid Content-Length header"},
@@ -5907,7 +5934,10 @@ def create_app(
         "/v1/me/preferences/{namespace}",
         response_model=UserPreferencesEnvelope,
         dependencies=[Depends(require_json_content_type)],
-        responses=_preferences_error_responses,
+        responses={
+            **_preferences_error_responses,
+            409: {"description": "The usage pool groups changed before the edit was saved"},
+        },
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -5930,15 +5960,28 @@ def create_app(
             invalid_detail="Invalid preference update",
         )
         assert isinstance(body, UserPreferenceNamespacePatchRequest)
-        try:
-            persisted = await asyncio.to_thread(
-                store.patch_namespace,
-                owner,
-                namespace,
-                body.value,
-                terminal_keyboard=body.terminal_keyboard,
-                create_if_missing=create_if_missing,
+
+        def write() -> dict[str, Any]:
+            pools = (
+                agent_quota_service.usage_board_pool_ids(owner)
+                if namespace == "usage_context" and body.usage_board_bands is not None
+                else nullcontext(None)
             )
+            with pools as live_pools:
+                return store.patch_namespace(
+                    owner,
+                    namespace,
+                    body.value,
+                    terminal_keyboard=body.terminal_keyboard,
+                    usage_board_bands=body.usage_board_bands,
+                    live_usage_pools=live_pools,
+                    create_if_missing=create_if_missing,
+                )
+
+        try:
+            persisted = await asyncio.to_thread(write)
+        except UsageStorageUnavailableError as exc:
+            raise StarletteHTTPException(status_code=503, detail=str(exc)) from exc
         except UserPreferencesUserNotFoundError as exc:
             raise StarletteHTTPException(
                 status_code=401,
@@ -5952,6 +5995,10 @@ def create_app(
                     "change_index": exc.change_index,
                     "message": str(exc),
                 },
+            ) from exc
+        except UsageBoardBandsConflictError as exc:
+            raise HTTPException(
+                status_code=409, detail={"code": "usage_board_bands_conflict", "bands": exc.bands}
             ) from exc
         except UserPreferencesValidationError as exc:
             raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc
@@ -7616,6 +7663,19 @@ def create_app(
             _logger.exception("Failed to classify child recovery for runner %s", runner_id)
             eager_root_ids.update(idle_root_ids)
 
+        async def recover_children(conv: Conversation, client: httpx.AsyncClient) -> None:
+            try:
+                await restore_active_children(
+                    conv,
+                    client,
+                    conversation_store,
+                    runner_session_initializer,
+                    connection=connection,
+                    store_slots=store_slots,
+                )
+            except Exception:
+                _logger.exception("Failed to restore children of %s", conv.id)
+
         async def recover_root(conv: Conversation, client: httpx.AsyncClient) -> None:
             with runner_log_scope(conv.id, runner_id):
                 try:
@@ -7717,13 +7777,8 @@ def create_app(
                             conv.id, conversation_store, require_disconnect_code=True
                         )
                     if initialize_runtime:
-                        await restore_active_children(
-                            conv,
-                            client,
-                            conversation_store,
-                            runner_session_initializer,
-                            generation=connection.generation,
-                            store_slots=store_slots,
+                        recoveries.create_task(
+                            recover_children(conv, client), name=f"restore-children-{conv.id}"
                         )
                 except Exception as exc:
                     if tunnel_registry.get(runner_id) is not connection:
@@ -7764,14 +7819,22 @@ def create_app(
                     else:
                         _logger.exception("Failed to re-assign session %s on reconnect", conv.id)
 
-        # A hung initialization delays only its own tree. All tasks are joined and
-        # cancelled with this connection; no detached recovery or shared deadline.
+        # A hung initialization delays only its own tree. Root and child tasks
+        # share the store budget and are cancelled with this connection.
         async with asyncio.TaskGroup() as recoveries:
-            for conv, client in roots:
+            root_tasks = [
                 recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
+                for conv, client in roots
+            ]
+            await asyncio.gather(*root_tasks)
+            # A child can wait on a lease held by an operation that needs this
+            # runner. Let pending work resume while child recovery waits.
+            await asyncio.gather(
+                archive_close_coordinator.trigger_pending(runner_id=runner_id),
+                subtree_cancel_coordinator.trigger_pending(runner_id=runner_id),
+            )
+            _schedule_succession_resume(runner_id)
 
-        archive_close_coordinator.trigger_pending(runner_id=runner_id)
-        subtree_cancel_coordinator.trigger_pending(runner_id=runner_id)
         if cli_retention_coordinator is not None and host_store is not None:
             for host_id in {conv.host_id for conv in convs if conv.host_id is not None}:
                 host = await asyncio.to_thread(host_store.get_host, host_id)
@@ -7798,11 +7861,6 @@ def create_app(
                     )
                 else:
                     cli_retention_coordinator.trigger(host_id)
-
-        # A succession whose successor was waiting for this runner (the
-        # ``target_not_ready`` gate) resumes now. Detached so the connect
-        # handshake never waits on a store scan.
-        _schedule_succession_resume(runner_id)
 
     def _mint_managed_runner_token(runner_id: str, ttl_seconds: int) -> str | None:
         assert runner_account_store is not None and auth_provider is not None
@@ -7992,8 +8050,10 @@ def create_app(
                 system_status.push_load_lines(host_registry, conn.workspace_id, conn.host_id)
             if cli_retention_coordinator is not None:
                 cli_retention_coordinator.trigger(host_id)
-            archive_close_coordinator.trigger_pending(host_id=host_id)
-            subtree_cancel_coordinator.trigger_pending(host_id=host_id)
+            await asyncio.gather(
+                archive_close_coordinator.trigger_pending(host_id=host_id),
+                subtree_cancel_coordinator.trigger_pending(host_id=host_id),
+            )
             pending = getattr(app.state, "pending_session_opens", None)
             if pending is not None and host_registry.get(host_id) is not None:
                 pending.trigger(host_id)

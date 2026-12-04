@@ -27,6 +27,51 @@ def _report(**changes):
     }
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "unavailable"},
+        {"windows": []},
+        {"windows": [_window("other")]},
+        {"windows": [_window(percent_used=100)]},
+        {"windows": [_window(percent_used=None, used_value=1)]},
+        {"windows": [_window(percent_used=float("inf"))]},
+        {"observed_at": 1_999_002},
+    ],
+)
+def test_v2_lockout_retirement_requires_a_measured_recovery(changes):
+    with pytest.raises(ValidationError):
+        UsageReportV2.model_validate(
+            _report(
+                schema_version=2,
+                quota_lockout_retirement={
+                    "account_id": "example",
+                    "window_id": "weekly",
+                    "published_at": 1_999_001,
+                },
+                **changes,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "published_at",
+    [0, -1, float("nan"), float("inf"), True, "1999001", pytest.param(10**400, id="overflow")],
+)
+def test_v2_lockout_retirement_requires_a_positive_finite_publication_time(published_at):
+    with pytest.raises(ValidationError):
+        UsageReportV2.model_validate(
+            _report(
+                schema_version=2,
+                quota_lockout_retirement={
+                    "account_id": "example",
+                    "window_id": "weekly",
+                    "published_at": published_at,
+                },
+            )
+        )
+
+
 def test_report_drops_unknown_fields_at_every_level():
     report = UsageReport.model_validate(
         _report(
