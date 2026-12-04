@@ -414,7 +414,6 @@ from omnigent.server.routes._sessions.helpers import (
     _provision_managed_sandbox,
     _prune_pre_resolved_harness_elicitations,
     _publish_child_status_to_parent,
-    _publish_elicitation_request_to_ancestors,
     _publish_elicitation_resolved,
     _publish_elicitation_resolved_to_ancestors,
     _publish_error_event,
@@ -1320,7 +1319,7 @@ async def _publish_and_wait_for_harness_elicitation(
         published_request = True
         if conversation_store is not None:
             from omnigent.server.child_approvals import (
-                _mirror_to_ancestors,
+                _schedule_mirror_to_ancestors,
                 persist_changed_triage_unlocked,
                 publish_request_locked,
             )
@@ -1328,7 +1327,7 @@ async def _publish_and_wait_for_harness_elicitation(
             await publish_request_locked(session_id, event_payload, conversation_store)
             mirror_event = event_payload
         else:
-            _mirror_to_ancestors = None
+            _schedule_mirror_to_ancestors = None
             persist_changed_triage_unlocked = None
             session_stream.publish(session_id, event_payload)
         publication_lock.release()
@@ -1338,11 +1337,11 @@ async def _publish_and_wait_for_harness_elicitation(
         if (
             mirror_event is not None
             and conversation_store is not None
-            and _mirror_to_ancestors is not None
+            and _schedule_mirror_to_ancestors is not None
             and persist_changed_triage_unlocked is not None
         ):
             await persist_changed_triage_unlocked(conversation_store, session_id, mirror_event)
-            await _mirror_to_ancestors(conversation_store, session_id, mirror_event)
+            _schedule_mirror_to_ancestors(conversation_store, session_id, mirror_event)
         disconnect_task: asyncio.Task[Any] | None = None
         if request is not None:
             disconnect_task = asyncio.create_task(
@@ -1511,13 +1510,15 @@ async def _publish_and_wait_for_harness_elicitation(
                         reason=settled_reason,
                     )
                     if conversation_store is not None:
-                        await asyncio.to_thread(
-                            _publish_elicitation_resolved_to_ancestors,
+                        _schedule_mirror_resolved_to_ancestors(
                             conversation_store,
                             session_id,
                             elicitation_id,
                             settled_action,
                             settled_reason,
+                            track_in_detached=(
+                                asyncio.current_task() in _detached_elicitation_tasks
+                            ),
                         )
 
 
@@ -1599,6 +1600,73 @@ def start_detached_elicitation(
     return elicitation_id
 
 
+async def _mirror_resolved_to_ancestors_best_effort(
+    conversation_store: ConversationStore,
+    session_id: str,
+    elicitation_id: str,
+    action: str | None = None,
+    reason: str | None = None,
+    *,
+    answered_by: dict[str, str] | None = None,
+) -> None:
+    """Mirror an elicitation resolution off the local wait/verdict path with a hang guard."""
+    from omnigent.server.child_approvals import _MIRROR_TIMEOUT_S
+
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                _publish_elicitation_resolved_to_ancestors,
+                conversation_store,
+                session_id,
+                elicitation_id,
+                action,
+                reason,
+                answered_by=answered_by,
+            ),
+            timeout=_MIRROR_TIMEOUT_S,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Failed to mirror elicitation resolution %s for %s to ancestors",
+            elicitation_id,
+            session_id,
+            exc_info=True,
+        )
+
+
+def _schedule_mirror_resolved_to_ancestors(
+    conversation_store: ConversationStore,
+    session_id: str,
+    elicitation_id: str,
+    action: str | None = None,
+    reason: str | None = None,
+    *,
+    answered_by: dict[str, str] | None = None,
+    track_in_detached: bool = False,
+) -> asyncio.Task[None]:
+    """Dispatch ancestor resolution mirroring without blocking local verdict delivery."""
+    from omnigent.server.child_approvals import _mirror_tasks
+
+    task = asyncio.create_task(
+        _mirror_resolved_to_ancestors_best_effort(
+            conversation_store,
+            session_id,
+            elicitation_id,
+            action,
+            reason,
+            answered_by=answered_by,
+        )
+    )
+    _mirror_tasks[task] = None
+    task.add_done_callback(lambda done: _mirror_tasks.pop(done, None))
+    if track_in_detached:
+        _detached_elicitation_tasks.add(task)
+        task.add_done_callback(_detached_elicitation_tasks.discard)
+    return task
+
+
 async def cancel_detached_elicitation_tasks() -> None:
     """
     Cancel and await every request-detached task.
@@ -1611,7 +1679,9 @@ async def cancel_detached_elicitation_tasks() -> None:
 
     :returns: None once every task has settled.
     """
-    tasks = list(_detached_elicitation_tasks)
+    from omnigent.server.child_approvals import _mirror_tasks
+
+    tasks = [*_detached_elicitation_tasks, *_mirror_tasks]
     if not tasks:
         return
     for task in tasks:
@@ -1741,8 +1811,7 @@ def _schedule_deferred_elicitation_clear(
             reason = None if resolved_in_terminal else "unanswered"
             _publish_elicitation_resolved(session_id, elicitation_id, reason=reason)
             if conversation_store is not None:
-                await asyncio.to_thread(
-                    _publish_elicitation_resolved_to_ancestors,
+                _schedule_mirror_resolved_to_ancestors(
                     conversation_store,
                     session_id,
                     elicitation_id,
@@ -5170,9 +5239,9 @@ async def _resolve_native_delivery(
     }
     session_stream.publish(session_id, waiting)
     if conversation_store is not None:
-        await asyncio.to_thread(
-            _publish_elicitation_request_to_ancestors, conversation_store, session_id, waiting
-        )
+        from omnigent.server.child_approvals import _schedule_mirror_to_ancestors
+
+        _schedule_mirror_to_ancestors(conversation_store, session_id, waiting)
     return True
 
 
@@ -5503,8 +5572,7 @@ async def _resolve_elicitation_locked(
             session_id, elicitation_id, action=data.get("action"), answered_by=answered_by
         )
         if conversation_store is not None:
-            await asyncio.to_thread(
-                _publish_elicitation_resolved_to_ancestors,
+            _schedule_mirror_resolved_to_ancestors(
                 conversation_store,
                 session_id,
                 elicitation_id,
@@ -7006,24 +7074,31 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         )
 
 
+_SDK_NOTICE_PERSIST_ATTEMPTS = 3
+_SDK_NOTICE_PERSIST_RETRY_DELAY_S = 0.05
+
+
 async def _persist_confirmed_sdk_approval_notice(
     conversation_store: ConversationStore | None,
     session_id: str,
     event: Mapping[str, Any],
-) -> None:
+) -> bool:
     """Persist an SDK approval offer only after its turn completes execution."""
     if conversation_store is None:
-        return
+        return True
     if event.get("type") != "response.completed" or event.get("input_execution_skipped") is True:
-        return
+        return True
     stable_id = input_attributes(event).get("input_stable_id")
     if not isinstance(stable_id, str) or not stable_id:
-        return
-    from omnigent.server.child_approvals import take_sdk_offer_notice_text
+        return True
+    from omnigent.server.child_approvals import (
+        clear_sdk_offer_notice_text,
+        get_sdk_offer_notice_text,
+    )
 
-    text = take_sdk_offer_notice_text(session_id, stable_id)
+    text = get_sdk_offer_notice_text(session_id, stable_id)
     if text is None:
-        return
+        return True
     raw_resp = event.get("response")
     resp_id = raw_resp.get("id") if isinstance(raw_resp, dict) else None
     response_id = resp_id if isinstance(resp_id, str) and resp_id else f"turn_{stable_id}"
@@ -7041,7 +7116,32 @@ async def _persist_confirmed_sdk_approval_notice(
             },
         ),
     )
-    await asyncio.to_thread(conversation_store.append, session_id, [item])
+    for attempt in range(_SDK_NOTICE_PERSIST_ATTEMPTS):
+        try:
+            persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
+        except Exception:  # noqa: BLE001
+            if attempt + 1 < _SDK_NOTICE_PERSIST_ATTEMPTS:
+                _logger.warning(
+                    "Relay: SDK approval notice persist retry %d/%d for session=%s",
+                    attempt + 1,
+                    _SDK_NOTICE_PERSIST_ATTEMPTS,
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+                await asyncio.sleep(_SDK_NOTICE_PERSIST_RETRY_DELAY_S * (attempt + 1))
+                continue
+            _logger.exception(
+                "Relay: failed to persist SDK approval notice for session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return False
+        if not persisted:
+            return False
+        clear_sdk_offer_notice_text(session_id, stable_id)
+        return True
+    return False
 
 
 async def _settle_undelivered_native_input(
@@ -13654,6 +13754,12 @@ async def _dispatch_session_event_to_runner_impl(
                 or lost_confirmation
                 or isinstance(exc, (_NativeDeliveryUncertain, _NativePeerBuffered))
             )
+            if (
+                pending_id is not None
+                and forwarded
+                and isinstance(exc, (_NativeForwardReplyLost, _NativeDeliveryUncertain))
+            ):
+                pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_ambiguous")
             log_input_event(
                 _logger,
                 "native_input_forward_finished",
@@ -13812,7 +13918,7 @@ async def _dispatch_session_event_to_runner_impl(
             if notice_pending_id is None:
                 raise
             sdk_notice_forwarded = True
-            pending_inputs.mark_delivery_stage(session_id, notice_pending_id, "forward_accepted")
+            pending_inputs.mark_delivery_stage(session_id, notice_pending_id, "forward_ambiguous")
             return _SessionEventDispatchResult(
                 item_id=None,
                 pending_id=notice_pending_id,
@@ -15757,8 +15863,8 @@ async def _relay_runner_stream_once(
                                     action=event.get("action"),
                                     reason=event.get("reason"),
                                 )
-                                await asyncio.to_thread(
-                                    _publish_elicitation_resolved_to_ancestors,
+                            if conversation_store is not None:
+                                _schedule_mirror_resolved_to_ancestors(
                                     conversation_store,
                                     session_id,
                                     elicitation_id,
@@ -16087,13 +16193,10 @@ async def _register_policy_elicitation(
             session_id, elicitation_id, tool_name, tool_input, conversation_store, ask_timeout_s
         )
     )
+    from omnigent.server.child_approvals import _schedule_mirror_to_ancestors
+
     session_stream.publish(session_id, _elicit_event)
-    await asyncio.to_thread(
-        _publish_elicitation_request_to_ancestors,
-        conversation_store,
-        session_id,
-        _elicit_event,
-    )
+    _schedule_mirror_to_ancestors(conversation_store, session_id, _elicit_event)
     return elicitation_id
 
 

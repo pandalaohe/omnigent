@@ -115,7 +115,13 @@ def mark_sdk_offer_notice(session_id: str, stable_id: str, *, text: str | None =
             _sdk_offer_texts[(session_id, stable_id)] = text
 
 
-def take_sdk_offer_notice_text(session_id: str, stable_id: str) -> str | None:
+def get_sdk_offer_notice_text(session_id: str, stable_id: str) -> str | None:
+    """Read cached offer text without dropping it before persistence succeeds."""
+    with _notice_lock:
+        return _sdk_offer_texts.get((session_id, stable_id))
+
+
+def clear_sdk_offer_notice_text(session_id: str, stable_id: str) -> str | None:
     """Pop stored offer text once SDK turn completion persists the delivered message."""
     with _notice_lock:
         return _sdk_offer_texts.pop((session_id, stable_id), None)
@@ -2164,8 +2170,6 @@ def _revoke_delivery_authority(
     if root_session_id is not None:
         pairs.extend((root_session_id, nid) for nid in notice_ids)
     for rid, nid in pairs:
-        with _notice_lock:
-            _sdk_offer_texts.pop((rid, nid), None)
         pending_inputs.retire_runtime_notice(rid, nid)
     if offer_id is None or current_offer == offer_id:
         _active_offer_ids.pop(key, None)

@@ -4344,3 +4344,372 @@ async def test_public_events_route_strips_client_approval_notice_marker(tree, mo
         saved = tree.store.list_items(tree.root_id, type="message").data
         assert len(saved) == 1
         assert saved[0].data.content[0]["text"] == "Normal user turn"
+
+
+async def test_sdk_notice_in_flight_forward_survives_empty_reconnect_heartbeat(tree, monkeypatch):
+    from uuid import uuid4
+
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="claude-sdk")
+
+    forward_entered = asyncio.Event()
+    forward_release = asyncio.Event()
+
+    async def slow_forward(*_args, **_kwargs):
+        forward_entered.set()
+        await forward_release.wait()
+        return
+
+    monkeypatch.setattr(orchestration, "_forward_event_to_runner", slow_forward)
+    monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=object()))
+
+    stable_id = uuid4().hex
+    send_task = asyncio.create_task(
+        tree.post_system_message(
+            tree.root_id,
+            "[System: approval offered.]",
+            conversation_store=tree.store,
+            runner_router=None,
+            approval_notice_id=stable_id,
+        )
+    )
+    try:
+        await asyncio.wait_for(forward_entered.wait(), timeout=2.0)
+        pending_id = pending_inputs.make_pending_id(tree.root_id, stable_id)
+        attempt_id = pending_inputs.delivery_attributes_for(tree.root_id, pending_id)[
+            "delivery_attempt_id"
+        ]
+
+        # Empty reconnect heartbeat arriving while the forward POST is still in flight
+        # must not retire the SDK notice before the runner can claim it.
+        hb_sse = (
+            'data: {"type": "session.heartbeat", "active_pending_ids": [], '
+            '"queued_pending_ids": []}\n\ndata: [DONE]\n\n'
+        )
+        relay_client = httpx.AsyncClient(
+            base_url="http://runner",
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, text=hb_sse, headers={"content-type": "text/event-stream"}
+                )
+            ),
+        )
+        async with relay_client:
+            await orchestration._relay_runner_stream_once(tree.root_id, relay_client, tree.store)
+
+        assert pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+        assert pending_inputs.claim_runner_input(
+            tree.root_id, pending_id, "claim-after-reconnect", expected_attempt_id=attempt_id
+        )
+
+        forward_release.set()
+        assert await asyncio.wait_for(send_task, timeout=2.0) is True
+
+        # Once accepted (and claimed), an empty reconnect heartbeat settles a stranded notice.
+        async with httpx.AsyncClient(
+            base_url="http://runner",
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, text=hb_sse, headers={"content-type": "text/event-stream"}
+                )
+            ),
+        ) as relay_client_after:
+            await orchestration._relay_runner_stream_once(
+                tree.root_id, relay_client_after, tree.store
+            )
+        assert not pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+    finally:
+        forward_release.set()
+        await asyncio.gather(send_task, return_exceptions=True)
+
+
+async def test_native_notice_lost_forward_reply_reconciles_on_empty_heartbeat(tree, monkeypatch):
+    from uuid import uuid4
+
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="codex-native")
+
+    async def lost_reply_post(url, **_kwargs):
+        if not url.endswith("/events"):
+            return httpx.Response(200, json={"status": "ready"})
+        raise httpx.ReadTimeout("reply lost")
+
+    stub_runner = SimpleNamespace(post=lost_reply_post)
+    monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=stub_runner))
+
+    stable_id = uuid4().hex
+    ok = await tree.post_system_message(
+        tree.root_id,
+        "[System: approval offered.]",
+        conversation_store=tree.store,
+        runner_router=None,
+        approval_notice_id=stable_id,
+    )
+    assert ok is True
+    pending_id = pending_inputs.make_pending_id(tree.root_id, stable_id)
+    assert (
+        pending_inputs.delivery_attributes_for(tree.root_id, pending_id)["last_delivery_stage"]
+        == "forward_ambiguous"
+    )
+    assert pending_id in pending_inputs.runner_accepted_ids(tree.root_id)
+
+    hb_sse = (
+        'data: {"type": "session.heartbeat", "active_pending_ids": [], '
+        '"queued_pending_ids": []}\n\ndata: [DONE]\n\n'
+    )
+    async with httpx.AsyncClient(
+        base_url="http://runner",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200, text=hb_sse, headers={"content-type": "text/event-stream"}
+            )
+        ),
+    ) as relay_client:
+        await orchestration._relay_runner_stream_once(tree.root_id, relay_client, tree.store)
+    assert not pending_inputs.runtime_notice_is_queued(tree.root_id, stable_id)
+
+
+async def test_sdk_notice_persists_when_parent_answers_before_response_completed(
+    tree, monkeypatch
+):
+    from tests.runner.conftest import _runner_client
+    from tests.runner.helpers import NullServerClient
+    from tests.runner.test_claude_pending_prompt_queue import _build_app
+
+    original_post = NullServerClient.post
+
+    async def server_post(self, url, **kwargs):
+        if "/pending-inputs/" in url and url.endswith("/claim"):
+            return await tree.client.post(url, params=kwargs["params"])
+        return await original_post(self, url, **kwargs)
+
+    monkeypatch.setattr(NullServerClient, "post", server_post)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    tree.store.update_conversation(tree.root_id, harness_override="claude-sdk")
+    root = tree.store.get_conversation(tree.root_id)
+    app, harness = _build_app("claude-sdk")
+    async with _runner_client(app) as runner:
+        assert (
+            await runner.post(
+                "/v1/sessions", json={"session_id": tree.root_id, "agent_id": root.agent_id}
+            )
+        ).status_code == 201
+        monkeypatch.setattr(orchestration, "_get_runner_client", AsyncMock(return_value=runner))
+        tree.offer.side_effect = tree.post_system_message
+
+        await hooks._open_detached_card(
+            tree.child_id,
+            _claude_params(),
+            elicitation_id="elicit_pi_dialog",
+            kind="approval",
+            payload={"aid": "a00001", "action": "Bash: echo ok"},
+            grant_key=None,
+            mirror=True,
+            conversation_store=tree.store,
+            runner_router=None,
+        )
+        await poll_until_async(lambda: len(harness.posted_bodies) == 1, timeout_s=3)
+        stable_id = next(iter(approvals._notices))
+
+        # Parent answers during the notice turn before response.completed arrives on the relay.
+        assert await _answer(tree, "approve") == {"status": "answered"}
+
+        from omnigent.runner import app as runner_app
+
+        runner_app._session_event_queues_ref[tree.root_id].put_nowait(None)
+        stream_resp = await runner.get(
+            f"/v1/sessions/{tree.root_id}/stream",
+            params={"accepts_input_only_failures": "true"},
+        )
+        assert stream_resp.status_code == 200
+
+        async with httpx.AsyncClient(
+            base_url="http://runner",
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, text=stream_resp.text, headers={"content-type": "text/event-stream"}
+                )
+            ),
+        ) as relay_client:
+            await orchestration._relay_runner_stream_once(tree.root_id, relay_client, tree.store)
+
+        persisted_msgs = tree.store.list_items(tree.root_id, type="message").data
+        assert len(persisted_msgs) == 1
+        assert persisted_msgs[0].id == stable_id
+        assert persisted_msgs[0].data.runtime_notice is True
+
+
+async def test_sdk_notice_persistence_survives_transient_store_failure_and_retries_by_stable_id(
+    tree, monkeypatch
+):
+    from uuid import uuid4
+
+    stable_id = uuid4().hex
+    approvals.mark_sdk_offer_notice(tree.root_id, stable_id, text="[System: approval offered.]")
+    completed_event = {
+        "type": "response.completed",
+        "response": {"id": "resp_sdk_notice"},
+        "input_stable_id": stable_id,
+    }
+
+    real_append = tree.store.append
+
+    def failing_append(*_args, **_kwargs):
+        raise RuntimeError("transient store outage")
+
+    monkeypatch.setattr(tree.store, "append", failing_append)
+    await orchestration._persist_confirmed_sdk_approval_notice(
+        tree.store, tree.root_id, completed_event
+    )
+    assert tree.store.list_items(tree.root_id, type="message").data == []
+    assert (tree.root_id, stable_id) in approvals._sdk_offer_texts
+
+    monkeypatch.setattr(tree.store, "append", real_append)
+    await orchestration._persist_confirmed_sdk_approval_notice(
+        tree.store, tree.root_id, completed_event
+    )
+    await orchestration._persist_confirmed_sdk_approval_notice(
+        tree.store, tree.root_id, completed_event
+    )
+    persisted_msgs = tree.store.list_items(tree.root_id, type="message").data
+    assert len(persisted_msgs) == 1
+    assert persisted_msgs[0].id == stable_id
+    assert persisted_msgs[0].data.runtime_notice is True
+    assert (tree.root_id, stable_id) not in approvals._sdk_offer_texts
+
+    # A single transient store error recovers within the same completion call.
+    retry_id = uuid4().hex
+    approvals.mark_sdk_offer_notice(tree.root_id, retry_id, text="[System: approval retry.]")
+    retry_attempts = 0
+
+    def fail_once_then_append(*args, **kwargs):
+        nonlocal retry_attempts
+        retry_attempts += 1
+        if retry_attempts == 1:
+            raise RuntimeError("transient single failure")
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(tree.store, "append", fail_once_then_append)
+    assert (
+        await orchestration._persist_confirmed_sdk_approval_notice(
+            tree.store,
+            tree.root_id,
+            {
+                "type": "response.completed",
+                "response": {"id": "resp_sdk_retry"},
+                "input_stable_id": retry_id,
+            },
+        )
+        is True
+    )
+    assert retry_attempts == 2
+    assert tree.store.get_item(tree.root_id, retry_id) is not None
+    assert (tree.root_id, retry_id) not in approvals._sdk_offer_texts
+
+
+async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_stalls(
+    tree, monkeypatch
+):
+    from omnigent.server.routes._sessions import helpers as session_helpers
+    from omnigent.stores.conversation_store import DetachedCard
+
+    request_entered = threading.Event()
+    resolved_entered = threading.Event()
+    mirror_release = threading.Event()
+    real_req_mirror = session_helpers._publish_elicitation_request_to_ancestors
+    real_res_mirror = session_helpers._publish_elicitation_resolved_to_ancestors
+
+    def stalled_request_mirror(store, session_id, event):
+        if session_id == tree.child_id:
+            request_entered.set()
+            assert mirror_release.wait(15)
+        return real_req_mirror(store, session_id, event)
+
+    def stalled_resolved_mirror(store, session_id, elicitation_id, *args, **kwargs):
+        if session_id == tree.child_id:
+            resolved_entered.set()
+            assert mirror_release.wait(15)
+        return real_res_mirror(store, session_id, elicitation_id, *args, **kwargs)
+
+    monkeypatch.setattr(
+        session_helpers, "_publish_elicitation_request_to_ancestors", stalled_request_mirror
+    )
+    monkeypatch.setattr(
+        session_helpers, "_publish_elicitation_resolved_to_ancestors", stalled_resolved_mirror
+    )
+    monkeypatch.setattr(
+        orchestration, "_publish_elicitation_resolved_to_ancestors", stalled_resolved_mirror
+    )
+
+    delivered_posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def record_runner_post(url, **kwargs):
+        delivered_posts.append((url, dict(kwargs.get("json") or {})))
+        return httpx.Response(200, json={"status": "accepted"})
+
+    monkeypatch.setattr(orchestration, "_post_system_message", tree.post_system_message)
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *_, **__: None)
+    stub_runner_client = AsyncMock(return_value=SimpleNamespace(post=record_runner_post))
+    monkeypatch.setattr(orchestration, "_get_runner_client", stub_runner_client)
+    monkeypatch.setattr(session_helpers, "_get_runner_client", stub_runner_client)
+
+    eid = "elicit_restored_mirror_stall"
+    now = int(time.time())
+    tree.store.add_detached_card(
+        DetachedCard(
+            elicitation_id=eid,
+            session_id=tree.child_id,
+            kind="approval",
+            state="pending",
+            mirror=True,
+            params=_claude_params("echo restored").model_dump(mode="json"),
+            payload={
+                "aid": "a00099",
+                "action": "Bash: echo restored",
+                "triage": {
+                    "offer_id": "offer_before_restart",
+                    "root_session_id": tree.root_id,
+                    "mode": "answer",
+                    "state": "offered",
+                },
+            },
+            grant_key=None,
+            verdict=None,
+            delivery_text=None,
+            created_at=now,
+            expires_at=now + 600,
+        )
+    )
+
+    try:
+        await asyncio.wait_for(hooks.restore_detached_cards(tree.store, None), timeout=2.0)
+        assert await asyncio.to_thread(request_entered.wait, 2.0)
+        assert pending_elicitations.display_count(tree.child_id, 1) == 1
+
+        resolve_resp = await asyncio.wait_for(
+            tree.client.post(
+                f"/v1/sessions/{tree.child_id}/elicitations/{eid}/resolve",
+                json={"action": "accept"},
+            ),
+            timeout=2.0,
+        )
+        assert resolve_resp.status_code == 202
+        await poll_until_async(
+            lambda: any(
+                body.get("type") == "message" and "approval #a00099 granted" in str(body)
+                for _, body in delivered_posts
+            ),
+            timeout_s=2.0,
+        )
+        assert any(
+            body.get("type") == "approval" and body.get("data", {}).get("elicitation_id") == eid
+            for _, body in delivered_posts
+        )
+        assert resolved_entered.is_set()
+        assert not approvals.card_lock(tree.child_id, eid).locked()
+    finally:
+        mirror_release.set()
+        tasks = list(approvals._mirror_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+    assert pending_elicitations.count_for(tree.root_id) == 0
