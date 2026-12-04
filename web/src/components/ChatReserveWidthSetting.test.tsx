@@ -328,4 +328,121 @@ describe("Workspace layout width settings", () => {
       });
     }
   });
+
+  it("commits a dirty edit when tabbing onto Clear without activating Clear", () => {
+    writePanelKindWidth("subagents", 700);
+
+    render(<RememberedPanelWidthsSetting />);
+    fireEvent.click(screen.getByTestId("remembered-panel-widths-trigger"));
+
+    const agentsInput = screen.getByRole("spinbutton", { name: "Agents width in pixels" });
+    const clearAgents = screen.getByRole("button", { name: "Clear Agents width" });
+
+    agentsInput.focus();
+    fireEvent.change(agentsInput, { target: { value: "620" } });
+    // Tabbing from the input puts focus on the next tab stop (Clear) without pointer-down.
+    fireEvent.blur(agentsInput, { relatedTarget: clearAgents });
+
+    expect(readPanelKindWidth("subagents")).toBe(620);
+    expect(agentsInput).toHaveValue(620);
+  });
+
+  it("does not emit live edit notifications or drop open overrides when storage write fails", () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 2400,
+    });
+    try {
+      resetWidthStoreForTesting();
+      const { result: panelResult, rerender } = renderHook(
+        ({ session, openItemIds }) =>
+          useResizableInlinePanel(
+            session,
+            {
+              ownerId: session,
+              kind: "subagents",
+              itemId: `${session}:tab:subagents`,
+              openItemIds,
+            },
+            undefined,
+            320,
+            true,
+            undefined,
+            false,
+            session,
+            { smartWideEpisode: false },
+          ),
+        {
+          initialProps: {
+            session: "conv_fail_a",
+            openItemIds: ["conv_fail_a:tab:subagents"],
+          },
+        },
+      );
+
+      // Session A has manual override 900; session B writes 700 to storage.
+      act(() =>
+        panelResult.current.handleProps.onMouseDown({
+          clientX: 2400 - 600,
+          preventDefault: () => {},
+        } as React.MouseEvent),
+      );
+      act(() => {
+        window.dispatchEvent(new MouseEvent("mousemove", { clientX: 2400 - 900 }));
+        window.dispatchEvent(new MouseEvent("mouseup", { clientX: 2400 - 900 }));
+      });
+      rerender({
+        session: "conv_fail_b",
+        openItemIds: ["conv_fail_a:tab:subagents", "conv_fail_b:tab:subagents"],
+      });
+      act(() =>
+        panelResult.current.handleProps.onMouseDown({
+          clientX: 2400 - 900,
+          preventDefault: () => {},
+        } as React.MouseEvent),
+      );
+      act(() => {
+        window.dispatchEvent(new MouseEvent("mousemove", { clientX: 2400 - 700 }));
+        window.dispatchEvent(new MouseEvent("mouseup", { clientX: 2400 - 700 }));
+      });
+      rerender({
+        session: "conv_fail_a",
+        openItemIds: ["conv_fail_a:tab:subagents", "conv_fail_b:tab:subagents"],
+      });
+      expect(panelResult.current.panelWidth).toBe(900);
+      expect(readPanelKindWidth("subagents")).toBe(700);
+
+      render(<RememberedPanelWidthsSetting />);
+      fireEvent.click(screen.getByTestId("remembered-panel-widths-trigger"));
+      const agentsInput = screen.getByRole("spinbutton", { name: "Agents width in pixels" });
+
+      const editSpy = vi.fn();
+      window.addEventListener("omnigent:remembered-panel-width-edited", editSpy);
+      const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new Error("QuotaExceededError");
+      });
+      try {
+        fireEvent.change(agentsInput, { target: { value: "620" } });
+        fireEvent.keyDown(agentsInput, { key: "Enter" });
+      } finally {
+        setItemSpy.mockRestore();
+        window.removeEventListener("omnigent:remembered-panel-width-edited", editSpy);
+      }
+
+      expect(editSpy).not.toHaveBeenCalled();
+      expect(readPanelKindWidth("subagents")).toBe(700);
+      expect(panelResult.current.panelWidth).toBe(900);
+      expect(agentsInput).toHaveValue(700);
+      expect(screen.getByRole("alert")).toHaveTextContent(/could not save/i);
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        writable: true,
+        value: originalWidth,
+      });
+      resetWidthStoreForTesting();
+    }
+  });
 });

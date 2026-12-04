@@ -94,7 +94,7 @@ function RememberedWidthRow({
   inputRef: (el: HTMLInputElement | null) => void;
   onFocusRow: () => void;
   registerDirtyCancel: (id: string, fn: (() => boolean) | null) => void;
-  onCommit: (row: RememberedWidthRowItem, px: number) => void;
+  onCommit: (row: RememberedWidthRowItem, px: number) => boolean;
   onReject: (reason: string) => void;
   onClearError: () => void;
   onClear: (row: RememberedWidthRowItem) => void;
@@ -105,7 +105,6 @@ function RememberedWidthRow({
   const savedTextRef = useRef(savedText);
   draftRef.current = draft;
   savedTextRef.current = savedText;
-  const clearButtonRef = useRef<HTMLButtonElement>(null);
   const clearingPointerRef = useRef(false);
 
   useEffect(() => {
@@ -150,7 +149,10 @@ function RememberedWidthRow({
     }
     onClearError();
     if (parsed !== row.px) {
-      onCommit(row, parsed);
+      if (!onCommit(row, parsed)) {
+        draftRef.current = savedText;
+        setDraft(savedText);
+      }
     } else {
       draftRef.current = savedText;
       setDraft(savedText);
@@ -184,12 +186,10 @@ function RememberedWidthRow({
             commitDraft(draftRef.current);
           }
         }}
-        onBlur={(event) => {
-          const movingToClear =
-            clearingPointerRef.current ||
-            (clearButtonRef.current !== null && event.relatedTarget === clearButtonRef.current);
+        onBlur={() => {
+          const clearingWithPointer = clearingPointerRef.current;
           clearingPointerRef.current = false;
-          if (movingToClear) {
+          if (clearingWithPointer) {
             draftRef.current = savedText;
             setDraft(savedText);
             return;
@@ -200,7 +200,6 @@ function RememberedWidthRow({
       />
       <span className="shrink-0 text-muted-foreground">px</span>
       <Button
-        ref={clearButtonRef}
         type="button"
         variant="ghost"
         size="icon-sm"
@@ -212,6 +211,12 @@ function RememberedWidthRow({
         }}
         onMouseDown={() => {
           clearingPointerRef.current = true;
+        }}
+        onPointerCancel={() => {
+          clearingPointerRef.current = false;
+        }}
+        onPointerLeave={() => {
+          clearingPointerRef.current = false;
         }}
         onClick={() => {
           clearingPointerRef.current = false;
@@ -370,17 +375,32 @@ export function RememberedPanelWidthsSetting() {
                     }}
                     registerDirtyCancel={registerDirtyCancel}
                     onCommit={(target, px) => {
+                      const saved =
+                        target.kind !== null
+                          ? writePanelKindWidth(target.kind, px)
+                          : writePanelSizePreference("widePanelDragWidthPx", px);
+                      if (!saved) {
+                        setError(`Could not save width for ${target.label}. Kept ${target.px} px.`);
+                        return false;
+                      }
                       setError(null);
-                      if (target.kind !== null) writePanelKindWidth(target.kind, px);
-                      else writePanelSizePreference("widePanelDragWidthPx", px);
                       notifyRememberedPanelWidthEdit(target.kind ?? "widePanelDragWidthPx");
+                      return true;
                     }}
                     onReject={(reason) => setError(reason)}
                     onClearError={() => setError(null)}
                     onClear={(target) => {
+                      const saved =
+                        target.kind !== null
+                          ? writePanelKindWidth(target.kind, null)
+                          : writePanelSizePreference("widePanelDragWidthPx", null);
+                      if (!saved) {
+                        setError(
+                          `Could not clear width for ${target.label}. Kept ${target.px} px.`,
+                        );
+                        return;
+                      }
                       setError(null);
-                      if (target.kind !== null) writePanelKindWidth(target.kind, null);
-                      else writePanelSizePreference("widePanelDragWidthPx", null);
                       notifyRememberedPanelWidthEdit(target.kind ?? "widePanelDragWidthPx");
                     }}
                   />

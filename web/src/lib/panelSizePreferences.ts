@@ -191,14 +191,16 @@ export function readPanelSizePreference(key: PanelSizePreferenceKey): number | n
   return readPanelSizePreferences()[key] ?? null;
 }
 
-function writePanelSizePreferences(prefs: PanelSizePreferences): void {
-  if (typeof window === "undefined") return;
+function writePanelSizePreferences(prefs: PanelSizePreferences): boolean {
+  if (typeof window === "undefined") return false;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // Storage quota/access errors should not break resize interactions.
+    return false;
   }
   window.dispatchEvent(new Event(CHANGED_EVENT));
+  return true;
 }
 
 export function writeWideLayoutSetting(key: WideLayoutSetting, enabled: boolean): void {
@@ -239,9 +241,9 @@ export function readPanelKindWidth(kind: PanelKind): number | null {
 }
 
 /** Persist one content kind's remembered width; null clears only that kind. */
-export function writePanelKindWidth(kind: PanelKind, width: number | null): void {
-  if (!isPanelKind(kind)) return;
-  if (width !== null && !isValidWidth(width)) return;
+export function writePanelKindWidth(kind: PanelKind, width: number | null): boolean {
+  if (!isPanelKind(kind)) return false;
+  if (width !== null && !isValidWidth(width)) return false;
   const prefs = readPanelSizePreferences();
   const nextKinds: Partial<Record<PanelKind, number>> = {};
   for (const [k, v] of Object.entries(prefs.inlinePanelKindWidthsPx ?? {})) {
@@ -254,10 +256,9 @@ export function writePanelKindWidth(kind: PanelKind, width: number | null): void
   }
   if (Object.keys(nextKinds).length === 0) {
     const { inlinePanelKindWidthsPx: _removed, ...rest } = prefs;
-    writePanelSizePreferences(rest);
-    return;
+    return writePanelSizePreferences(rest);
   }
-  writePanelSizePreferences({ ...prefs, inlinePanelKindWidthsPx: nextKinds });
+  return writePanelSizePreferences({ ...prefs, inlinePanelKindWidthsPx: nextKinds });
 }
 
 /**
@@ -319,22 +320,26 @@ export function subscribeRememberedPanelWidthEdits(
  *
  * @param key Preference field to write, e.g. ``"pushPanelWidthPx"``.
  * @param width Pixel width to store. ``null`` removes that field.
+ * @returns ``true`` when persisted to storage, ``false`` on validation failure or storage error.
  */
-export function writePanelSizePreference(key: PanelSizePreferenceKey, width: number | null): void {
+export function writePanelSizePreference(
+  key: PanelSizePreferenceKey,
+  width: number | null,
+): boolean {
   if (key === "inlinePanelChatReserveWidthPx" && width !== null && !isValidChatReserve(width))
-    return;
-  if (key === "chatPreferredWidthPx" && width !== null && !isValidChatPreferred(width)) return;
+    return false;
+  if (key === "chatPreferredWidthPx" && width !== null && !isValidChatPreferred(width))
+    return false;
   const prefs = readPanelSizePreferences();
   if (width === null) {
     const { [key]: _removedPreference, ...remainingPreferences } = prefs;
-    writePanelSizePreferences(remainingPreferences);
-    return;
+    return writePanelSizePreferences(remainingPreferences);
   } else if (isValidWidth(width)) {
     prefs[key] = width;
   } else {
-    return;
+    return false;
   }
-  writePanelSizePreferences(prefs);
+  return writePanelSizePreferences(prefs);
 }
 
 /** One panel's remembered share of its container, or null when absent or invalid. */
