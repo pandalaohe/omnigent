@@ -428,7 +428,7 @@ def test_legacy_approval_handler_is_hidden_but_validated(caplog) -> None:
     assert validate_factory_params(old, {"unexpected": True}) is not None
 
 
-def test_is_registered_handler_false_for_injection_gadget() -> None:
+def test_is_registered_handler_false_for_injection_space() -> None:
     """An arbitrary importable callable is NOT registered.
 
     This is the core guard: ``subprocess.Popen`` is a real,

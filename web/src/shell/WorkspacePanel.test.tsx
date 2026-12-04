@@ -38,7 +38,7 @@ import type { InlinePanelContent } from "@/hooks/useResizableInlinePanel";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import type * as UsePermissionsModule from "@/hooks/usePermissions";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
-import type * as GadgetRailTabsModule from "@/gadgets/ui/GadgetRailTabs";
+import type * as SpaceRailTabsModule from "@/spaces/ui/SpaceRailTabs";
 import { useCreateTerminal, useTerminals } from "@/hooks/useTerminals";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
@@ -206,20 +206,20 @@ vi.mock("@/hooks/useAgents", () => ({
   useSessionAgent: vi.fn(() => ({ data: undefined })),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
-// Tabs the gadget rail reports, for the cases that keep a gadget open; null uses the real hook.
-const gadgetRailTabs = vi.hoisted(() => ({
+// Tabs the space rail reports, for the cases that keep a space open; null uses the real hook.
+const spaceRailTabs = vi.hoisted(() => ({
   value: null as { key: string; label: string }[] | null,
-  // More of the rail's state, for cases that pick which gadget is selected and shown.
-  state: null as Partial<GadgetRailTabsModule.GadgetRailTabState> | null,
+  // More of the rail's state, for cases that pick which space is selected and shown.
+  state: null as Partial<SpaceRailTabsModule.SpaceRailTabState> | null,
 }));
-vi.mock("@/gadgets/ui/GadgetRailTabs", async (importOriginal) => {
-  const actual = await importOriginal<typeof GadgetRailTabsModule>();
+vi.mock("@/spaces/ui/SpaceRailTabs", async (importOriginal) => {
+  const actual = await importOriginal<typeof SpaceRailTabsModule>();
   return {
     ...actual,
-    useGadgetRailTabState: (...args: Parameters<typeof actual.useGadgetRailTabState>) => {
-      const state = actual.useGadgetRailTabState(...args);
-      const tabs = gadgetRailTabs.value === null ? state.tabs : gadgetRailTabs.value;
-      return { ...state, tabs, ...gadgetRailTabs.state };
+    useSpaceRailTabState: (...args: Parameters<typeof actual.useSpaceRailTabState>) => {
+      const state = actual.useSpaceRailTabState(...args);
+      const tabs = spaceRailTabs.value === null ? state.tabs : spaceRailTabs.value;
+      return { ...state, tabs, ...spaceRailTabs.state };
     },
   };
 });
@@ -753,9 +753,9 @@ describe("WorkspacePanel surface presentation", () => {
     expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
   });
 
-  it("keeps the rail when the user closes the last file but a gadget is still open", () => {
+  it("keeps the rail when the user closes the last file but a space is still open", () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
-    gadgetRailTabs.value = [{ key: "gadget:g1", label: "Board" }];
+    spaceRailTabs.value = [{ key: "space:g1", label: "Board" }];
     try {
       const { rerender, onHide } = renderWorkspace({
         selectedFilePath: "README.md",
@@ -765,15 +765,15 @@ describe("WorkspacePanel surface presentation", () => {
       rerender({ openFiles: [], selectedFilePath: null });
       expect(onHide).not.toHaveBeenCalled();
     } finally {
-      gadgetRailTabs.value = null;
+      spaceRailTabs.value = null;
     }
   });
 
-  it("closes gadgets with Close all tabs, and keeps the rail open when the last gadget closes", async () => {
+  it("closes spaces with Close all tabs, and keeps the rail open when the last space closes", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     const close = vi.fn();
-    const tabs = [{ key: "gadget:g1", label: "Board" }];
-    gadgetRailTabs.state = { tabs, canClose: true, close };
+    const tabs = [{ key: "space:g1", label: "Board" }];
+    spaceRailTabs.state = { tabs, canClose: true, close };
     try {
       const { rerender, onHide, onRightRailTabChange } = renderWorkspace({
         selectedFilePath: "README.md",
@@ -781,8 +781,8 @@ describe("WorkspacePanel surface presentation", () => {
       });
       fireEvent.contextMenu(screen.getByTitle("README.md"));
       fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
-      expect(close).toHaveBeenCalledWith("gadget:g1");
-      gadgetRailTabs.state = { tabs: [], canClose: true, close };
+      expect(close).toHaveBeenCalledWith("space:g1");
+      spaceRailTabs.state = { tabs: [], canClose: true, close };
       rerender({ openFiles: [], selectedFilePath: null });
       expect(onHide).not.toHaveBeenCalled();
       expect(onRightRailTabChange).toHaveBeenCalledWith("files", {
@@ -794,11 +794,11 @@ describe("WorkspacePanel surface presentation", () => {
       onHide.mockClear();
       onRightRailTabChange.mockClear();
       close.mockClear();
-      gadgetRailTabs.state = { tabs, canClose: true, close, selected: "gadget:g1" };
-      rerender({ rightRailTab: "gadget" });
+      spaceRailTabs.state = { tabs, canClose: true, close, selected: "space:g1" };
+      rerender({ rightRailTab: "space" });
       fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
-      expect(close).toHaveBeenCalledWith("gadget:g1");
-      gadgetRailTabs.state = { tabs: [], canClose: true, close, selected: null };
+      expect(close).toHaveBeenCalledWith("space:g1");
+      spaceRailTabs.state = { tabs: [], canClose: true, close, selected: null };
       rerender({});
       expect(onHide).not.toHaveBeenCalled();
       expect(onRightRailTabChange).toHaveBeenCalledWith("files", {
@@ -806,32 +806,32 @@ describe("WorkspacePanel surface presentation", () => {
         fixed: true,
       });
     } finally {
-      gadgetRailTabs.state = null;
+      spaceRailTabs.state = null;
     }
   });
 
-  it("runs a gadget once: in the rail on a desktop, only in its drawer on a phone", () => {
+  it("runs a space once: in the rail on a desktop, only in its drawer on a phone", () => {
     let mounted = 0;
-    function CountedGadget() {
+    function CountedSpace() {
       useEffect(() => {
         mounted += 1;
         return () => {
           mounted -= 1;
         };
       }, []);
-      return <div data-testid="counted-gadget" />;
+      return <div data-testid="counted-space" />;
     }
     const rail = (mobileOpen: boolean) => ({
-      tabs: [{ key: "gadget:g1", label: "Board" }],
-      selected: "gadget:g1",
+      tabs: [{ key: "space:g1", label: "Board" }],
+      selected: "space:g1",
       loading: false,
       mobileOpen,
-      render: () => <CountedGadget />,
+      render: () => <CountedSpace />,
     });
-    gadgetRailTabs.state = rail(false);
+    spaceRailTabs.state = rail(false);
     try {
       const { rerender } = renderWorkspace({
-        rightRailTab: "gadget",
+        rightRailTab: "space",
         openFiles: [],
         selectedFilePath: null,
       });
@@ -841,19 +841,19 @@ describe("WorkspacePanel surface presentation", () => {
       isMobileMock.mockReturnValue(true);
       rerender({});
       expect(mounted).toBe(0);
-      gadgetRailTabs.state = rail(true);
+      spaceRailTabs.state = rail(true);
       rerender({});
       expect(mounted).toBe(1);
-      gadgetRailTabs.state = rail(false);
+      spaceRailTabs.state = rail(false);
       rerender({});
       expect(mounted).toBe(0);
 
-      // Back on a desktop, the selected gadget shows in the rail again.
+      // Back on a desktop, the selected space shows in the rail again.
       isMobileMock.mockReturnValue(false);
       rerender({});
       expect(mounted).toBe(1);
     } finally {
-      gadgetRailTabs.state = null;
+      spaceRailTabs.state = null;
     }
   });
 

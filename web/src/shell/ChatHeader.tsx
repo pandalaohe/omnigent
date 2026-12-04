@@ -163,8 +163,8 @@ interface MobileSessionMenuProps {
   showSideChats: boolean;
   /** Open the mobile side-chats drawer. */
   onOpenSideChats: () => void;
-  /** The gadgets shown beside the session; each opens over it. */
-  gadgets?: readonly { key: string; label: string; onSelect: () => void }[];
+  /** The spaces shown beside the session; each opens over it. */
+  spaces?: readonly { key: string; label: string; onSelect: () => void }[];
   /** Open the main execution-log push panel. */
   onOpenMainExecutionLog: () => void;
 }
@@ -598,14 +598,14 @@ export function ChatHeader({
               </span>
             </DropdownMenuItem>
           )),
-          ...(mobileMenu.gadgets ?? []).map((gadget) =>
-            menuRow(`gadget:${gadget.key}`, gadget.label, () => (
+          ...(mobileMenu.spaces ?? []).map((space) =>
+            menuRow(`space:${space.key}`, space.label, () => (
               <DropdownMenuItem
-                onSelect={gadget.onSelect}
+                onSelect={space.onSelect}
                 className="mobile-touch-target gap-2.5 px-2.5 py-2 text-ui"
               >
                 <PanelsTopLeftIcon className="size-4 shrink-0" />
-                <span className="min-w-0 truncate">{gadget.label}</span>
+                <span className="min-w-0 truncate">{space.label}</span>
               </DropdownMenuItem>
             )),
           ),
