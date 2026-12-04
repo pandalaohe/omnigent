@@ -91,6 +91,7 @@ const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry, persistentAgentPartition } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
+const { routeFindShortcut, composerFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { createBrowserExtensions } = require("./browserExtensions");
 const { createExtensionPackages } = require("./browserExtensionPackages");
@@ -2064,6 +2065,7 @@ let appQuitting = false;
 /** The floating panels' controller, built on first use. */
 function floatingComposer() {
   floatingComposerController ??= createFloatingComposerController({
+    getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
     createPanel: (serverUrl) => {
       const panel = createWindow(undefined, {
         role: "panel",
@@ -2098,6 +2100,7 @@ function floatingComposer() {
     present: (panel, show) =>
       fadeInFloatingComposer(panel, show, {
         reduceMotion: systemPreferences.getAnimationSettings?.().prefersReducedMotion === true,
+        focused: () => BrowserWindow.getFocusedWindow() === panel,
       }),
   });
   return floatingComposerController;
@@ -4447,7 +4450,15 @@ function buildMenu() {
         id: "find",
         label: "Find…",
         accelerator: "CmdOrCtrl+F",
-        click: () => {
+        click: async () => {
+          // The composer's own search wins while its editor has focus, in the main window or a panel.
+          const focused = BrowserWindow.getFocusedWindow();
+          const composerClaimed = focused
+            ? await focused.webContents
+                .executeJavaScript(composerFindScript(isMac))
+                .catch(() => false)
+            : false;
+          if (routeFindShortcut(composerClaimed) === "composer") return;
           const target = findTargetForShortcut();
           if (target) openFindBar(target);
         },

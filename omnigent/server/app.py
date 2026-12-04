@@ -38,6 +38,7 @@ from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError, current_workspace_id, workspace_scope
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -355,6 +356,7 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 class ServerInfoResponse(BaseModel):
     factory_available: bool = False
+    factory_ticket_cleanup: bool = True
     accounts_enabled: bool
     browser_approval_available: bool
     push_credentials_required: bool
@@ -369,6 +371,7 @@ class ServerInfoResponse(BaseModel):
     managed_sandboxes_enabled: bool
     factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
+    ticket_activity_push: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -4716,6 +4719,25 @@ def create_app(
             },
         )
 
+    @app.exception_handler(EnvelopeCipherUnavailableError)
+    @app.exception_handler(EnvelopeDecodeError)
+    async def _handle_envelope_error(
+        request: Request, exc: EnvelopeCipherUnavailableError | EnvelopeDecodeError
+    ) -> JSONResponse:
+        unavailable = isinstance(exc, EnvelopeCipherUnavailableError)
+        code = (
+            ErrorCode.STORAGE_UNAVAILABLE if unavailable else ErrorCode.STORED_CONTENT_UNREADABLE
+        )
+        message = (
+            "Stored content is temporarily unavailable."
+            if unavailable
+            else "Stored content could not be read."
+        )
+        response = await _handle_omnigent_error(request, OmnigentError(message, code=code))
+        if unavailable:
+            response.headers["Retry-After"] = "1"
+        return response
+
     @app.exception_handler(StatementError)
     async def _handle_statement_error(
         request: Request,
@@ -4736,6 +4758,8 @@ def create_app(
         :param exc: The SQLAlchemy statement error.
         :returns: 404 for a malformed id, otherwise a 500 JSON response.
         """
+        if isinstance(exc.orig, EnvelopeCipherUnavailableError | EnvelopeDecodeError):
+            return await _handle_envelope_error(request, exc.orig)
         if isinstance(exc.orig, InvalidUuidError):
             # A malformed id is caller-side input (a value no row can ever
             # address), not a human referencing a real-but-gone one.
@@ -5458,6 +5482,9 @@ def create_app(
                 "factory_ticket_events_newest_first": app.state.factory is not None
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
+                "ticket_activity_push": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,

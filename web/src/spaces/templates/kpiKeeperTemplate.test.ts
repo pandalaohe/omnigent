@@ -19,7 +19,7 @@ import {
   type TemplateListener,
   type TemplateDoc,
 } from "./templateTestKit";
-import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS } from "./templateKit";
+import { SPACE_INTERACTION_HELPERS, SPACE_KIT_HELPERS, SPACE_SERVICE_LIMITS } from "./templateKit";
 
 const COLLECTIONS = ["watches", "suggestions", "changes", "tasks", "series"] as const;
 type Records = Partial<Record<(typeof COLLECTIONS)[number], Record<string, unknown>>>;
@@ -1108,6 +1108,12 @@ describe("kpi keeper revision", () => {
     );
     expect(action).toMatch(/`resume`[^.]*setting the pass timer and stall check again/);
     expect(action).toMatch(/`stop`[^.]*cancel both timers/);
+    // A copied watch's timers belong to its source: adoption clears them without cancelling.
+    expect(guide).toMatch(/owner_session_id[^.]*owner_space_id[^.]*using `if_version`/);
+    expect(guide).toMatch(/never message the source loop/i);
+    expect(guide).toMatch(
+      /clear `series_timer_id` and `stall_timer_id` without calling sys_timer_cancel/,
+    );
     const measure = KPI_KEEPER_REVISION.actions?.find(
       (item) => item.name === "measure_now",
     )?.description;
@@ -1124,6 +1130,7 @@ describe("kpi keeper revision", () => {
     expect(guide).toMatch(/asks them in that same session, never through the page/);
     expect(guide).toMatch(/Before Go, the space session asks pre-start questions itself/);
     expect(guide).toMatch(/stops waiting for those answers/);
+    expect(guide).toMatch(/marks that change's unanswered, `todo` and `running` tasks `skipped`/);
     expect(guide).toMatch(/triage worker[^.]*so the loop keeps running its passes/);
     expect(guide).not.toMatch(/answer_id|asked_at|respond_to_task/);
   });
@@ -1151,7 +1158,8 @@ describe("kpi keeper revision", () => {
     expect(investigating).toMatch(/makes the caller the parent/);
     expect(investigating).toMatch(/sys_session_send reaches only direct children/);
     expect(investigating).toMatch(/investigate read-only/);
-    expect(investigating).toMatch(/A fix may be implemented and its pull request opened/);
+    expect(investigating).toMatch(/A fix may be implemented and pushed to its branch/);
+    expect(investigating).toMatch(/Opening its pull request needs the person's explicit approval/);
     expect(investigating).toMatch(
       /Merging, deploying, rolling back, changing a feature flag[^.]*`needs_approval`/,
     );
@@ -1177,8 +1185,31 @@ describe("kpi keeper revision", () => {
     expect(text).toMatch(
       /After the loop creates a task\s+linked to the change, re-read the change[^.]*retire the task/,
     );
-    expect(text).toMatch(/fix pull request is allowed/);
+    expect(text).toMatch(/Opening a fix pull request needs the person.s explicit approval/);
     expect(text).toMatch(/changing shared, staging or production systems need a/);
     expect(text).toMatch(/`needs_approval` task/);
+  });
+});
+
+describe("kpi keeper guide rules", () => {
+  const guide = KPI_KEEPER_REVISION.guide ?? "";
+  it("says what the pass timer does when it fires", () => {
+    expect(guide).toMatch(
+      /When the pass timer fires, the space session sends the loop a request for one pass/,
+    );
+    expect(guide).toMatch(/the space session runs that pass itself/);
+  });
+
+  it("caps tasks in the conventions and says which settled tasks to prune", () => {
+    const conventions = guide.slice(guide.indexOf("## Conventions"));
+    expect(conventions).toMatch(/`tasks` is capped at 100 records/);
+    expect(conventions).toMatch(/delete the oldest `done`, `failed` or `skipped` tasks/);
+    expect(conventions).toMatch(/Never delete a `todo`, `running`, `needs_input`/);
+  });
+
+  it("names the errors a write gets at the store and rule-guard limits", () => {
+    // The byte figures themselves are checked against the server limits by the shared contract test.
+    expect(guide).toContain(`value exceeds ${SPACE_SERVICE_LIMITS.documentBytes} bytes`);
+    expect(guide).toContain("This change is too large for a collection with rules");
   });
 });

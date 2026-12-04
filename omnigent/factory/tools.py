@@ -31,16 +31,18 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
-from omnigent.factory.identity_routes import (
-    REDACT_OWNER_SETTINGS_DESCRIPTION,
-    IdentityCreate,
-    IdentityEdit,
-)
+from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
-from omnigent.factory.ticket_routes import CommentCreate, SessionLink, TicketCreate, TicketEdit
+from omnigent.factory.ticket_routes import (
+    COMPLETED_SINCE_MAX,
+    CommentCreate,
+    SessionLink,
+    TicketCreate,
+    TicketEdit,
+)
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
 from omnigent.server.auth import LEVEL_READ
 from omnigent.stores.conversation_store import (
@@ -77,6 +79,10 @@ class _TicketPage(_Arguments):
     stage_id: str | None = Field(default=None, max_length=_ID_MAX_CHARS)
     after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
     limit: int = Field(default=_PAGE, ge=1, le=TICKET_PAGE_MAX)
+
+
+class _TicketList(_TicketPage):
+    completed_since: int | None = Field(default=None, ge=0, le=COMPLETED_SINCE_MAX)
 
 
 class _TicketSearch(_TicketPage):
@@ -119,22 +125,12 @@ class _SessionUnlink(_TicketRef):
     session_id: str = Id
 
 
-class _IdentityView(_Arguments):
-    redact_owner_settings: bool = Field(
-        default=False, description=REDACT_OWNER_SETTINGS_DESCRIPTION
-    )
-
-
-class _IdentityCreate(IdentityCreate, _IdentityView):
-    pass
-
-
-class _IdentityPage(_IdentityView):
+class _IdentityPage(_Arguments):
     after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
     limit: int = Field(default=_PAGE, ge=1, le=IDENTITY_PAGE_MAX)
 
 
-class _IdentityUpdate(IdentityEdit, _IdentityView):
+class _IdentityUpdate(IdentityEdit):
     identity_id: str = Id
 
 
@@ -264,8 +260,13 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "ticket_list",
         "List the project's tickets, newest first, optionally in one stage. Pass "
-        "next_cursor as after for the next page." + _SCOPE,
-        _TicketPage,
+        "next_cursor as after for the next page. With completed_since (Unix seconds), "
+        "list only tickets that finished at or after it, each with its completed_at: "
+        "when it entered the end stages it's in now (a stage made an end stage later "
+        "counts from when the ticket moved there), still newest filed first. That reads "
+        "a bounded window of the board, so a page can hold few or none while next_cursor "
+        "continues." + _SCOPE,
+        _TicketList,
         _in_thread(tickets.list_tickets),
     ),
     _Tool(
@@ -278,13 +279,16 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "ticket_summary",
-        "Count the tickets in each stage, up to a bound per stage." + _SCOPE,
+        "Count the tickets in each stage, up to a bound per stage, with each stage's "
+        "is_complete and outcome, and how many are in done end stages (delivered) and in "
+        "cancelled end stages. A ticket counts by the stage it's in now." + _SCOPE,
         _NoArguments,
         _in_thread(tickets.ticket_summary),
     ),
     _Tool(
         "ticket_get",
-        "Read one ticket, with its open ask." + _SCOPE,
+        "Read one ticket, with its open ask and completed_at: when it entered the end "
+        "stages it's in now, or null." + _SCOPE,
         _TicketRef,
         _in_thread(tickets.get_ticket, "ticket_id"),
     ),
@@ -310,7 +314,7 @@ TOOLS: tuple[_Tool, ...] = (
         "ticket_create",
         "File a ticket; only title is needed. It starts in the first stage; labels, "
         "related tickets or a later stage need Editor. Tickets outlive sessions and "
-        "can't be deleted." + _SCOPE,
+        "can't be deleted. Returns the ticket with completed_at, as ticket_get does." + _SCOPE,
         TicketCreate,
         _in_thread(tickets.create_ticket),
     ),
@@ -318,14 +322,15 @@ TOOLS: tuple[_Tool, ...] = (
         "ticket_update",
         "Edit, move, label and comment on a ticket at once (Editor). A sign-off needs its "
         "giver: product-ok, risk-ok and push-ok a Manager in person, owner-ok the owner in "
-        "person, and approved the owner or the project's Reviewer." + _SCOPE,
+        "person, and approved the owner or the project's Reviewer. Returns the ticket "
+        "with completed_at, as ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
     ),
     _Tool(
         "ticket_comment",
         "Comment on a ticket. A final update, for the human, needs Editor and a ticket in "
-        "one of its end stages." + _SCOPE,
+        "one of its end stages. Returns the ticket, with completed_at, and the comment." + _SCOPE,
         _TicketComment,
         _in_thread(tickets.comment_on_ticket, "ticket_id"),
     ),
@@ -346,7 +351,9 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_list",
         "List the project's identities, its Lead included, oldest first: each one's name, "
         "project-specific instructions, overrides and active session, and which receives "
-        "routed events. Read it before adding one, to reuse a suitable role." + _SCOPE,
+        "routed events. The overrides only the owner sets, and each identity's agent, are "
+        "shown only when the owner is the one asking; owner_set lists which are set. Read "
+        "it before adding one, to reuse a suitable role." + _SCOPE,
         _IdentityPage,
         _in_thread(identities.list_identities),
     ),
@@ -356,7 +363,7 @@ TOOLS: tuple[_Tool, ...] = (
         "instructions (Manager). Names are unique, and Lead and Orchestrator are "
         "reserved. Only the owner in person sets the agent reference and overrides that "
         "choose what runs as the owner." + _SCOPE,
-        _IdentityCreate,
+        IdentityCreate,
         _in_thread(identities.create_identity),
     ),
     _Tool(

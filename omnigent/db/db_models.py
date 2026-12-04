@@ -39,7 +39,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
-from omnigent.db.envelope import EnvelopedJSON, EnvelopedText
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopedJSON, EnvelopedText
 from omnigent.entities.comment import COMMENT_ANCHOR_MAX_STORED_BYTES
 from omnigent.util.uuid import InvalidUuidError as InvalidUuidError
 from omnigent.util.uuid import normalize_uuid as normalize_uuid
@@ -1449,20 +1449,27 @@ class SqlProjectTicket(OmnigentBase):
     project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     title: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_TICKET_TITLE_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(PROJECT_TICKET_TITLE_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     description: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     stage_id: Mapped[str] = mapped_column(String(64), nullable=False)
     labels: Mapped[list[dict[str, str]]] = mapped_column(
-        "tags", EnvelopedJSON(PROJECT_TICKET_LABELS_MAX_STORED_BYTES), nullable=False
+        "tags",
+        EnvelopedJSON(PROJECT_TICKET_LABELS_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     related_ids: Mapped[bytes | None] = mapped_column(
         BoundedBinary(PROJECT_TICKET_RELATED_IDS_MAX_STORED_BYTES), nullable=True
     )
     latest_update: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(
+            PROJECT_TICKET_LATEST_UPDATE_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
     )
     # Who asked for the work: a user ID, or another requester reference.
     requested_by: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -1472,8 +1479,7 @@ class SqlProjectTicket(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
-    # Future lane filters. Keep unset columns out of ordinary reads and inserts
-    # until the schema and the service that maintains these values are deployed.
+    # Maintained on ticket writes; ordinary reads defer these until filtered lanes ship.
     owner_id: Mapped[str | None] = mapped_column(
         String(256).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
@@ -1576,7 +1582,10 @@ class SqlProjectTicketEvent(OmnigentBase):
     session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     payload: Mapped[dict[str, Any]] = mapped_column(
-        EnvelopedJSON(PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES), nullable=False
+        EnvelopedJSON(
+            PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -1642,7 +1651,10 @@ class SqlProjectTicketSession(OmnigentBase):
     ticket_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     involvement: Mapped[str | None] = mapped_column(
-        EnvelopedText(PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES), nullable=True
+        EnvelopedText(
+            PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=True,
     )
     # Unix epoch seconds.
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -1693,10 +1705,14 @@ class SqlProjectIdentity(OmnigentBase):
     project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     name: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_IDENTITY_NAME_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(PROJECT_IDENTITY_NAME_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN),
+        nullable=False,
     )
     instructions: Mapped[str] = mapped_column(
-        EnvelopedText(PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES), nullable=False
+        EnvelopedText(
+            PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN
+        ),
+        nullable=False,
     )
     session_overrides: Mapped[str | None] = mapped_column(
         CompressedText(

@@ -28,7 +28,7 @@ class FakeWebSocket {
   onerror: (() => void) | null = null;
   onclose: (() => void) | null = null;
   closeCount = 0;
-  readonly sent: string[] = [];
+  readonly sent: unknown[] = [];
   readonly url: string;
 
   constructor(url: string) {
@@ -38,8 +38,8 @@ class FakeWebSocket {
     FakeWebSocket.instances.push(this);
   }
 
-  send(data: string): void {
-    this.sent.push(data);
+  send(message: string): void {
+    this.sent.push(JSON.parse(message));
   }
 
   close(): void {
@@ -82,6 +82,54 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.useRealTimers();
+  });
+
+  it("sends atomic session and ticket changes once and re-acknowledges ticket-only force", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.start();
+    const ws = latestWs();
+    ws.open();
+    const before = ws.sent.length;
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    expect(ws.sent.at(-1)).toEqual({ type: "watch", session_ids: ["session"], tickets: [ticket] });
+    socket.setWatched(["session"], { tickets: [ticket] });
+    expect(ws.sent).toHaveLength(before + 1);
+    socket.setWatched(["session"], { tickets: [ticket], forceTickets: true });
+    expect(ws.sent).toHaveLength(before + 2);
+    socket.stop();
+  });
+
+  it("retains ticket watches on sidebar changes and reconnect, and explicitly clears the last one", () => {
+    const socket = new SessionUpdatesSocket();
+    socket.start();
+    const first = latestWs();
+    first.open();
+    expect(first.sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    socket.setWatchedTickets([ticket]);
+    socket.setWatched(["session"]);
+    expect(first.sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [ticket],
+    });
+    first.close();
+    vi.advanceTimersByTime(1000);
+    latestWs().open();
+    expect(latestWs().sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [ticket],
+    });
+    socket.setWatchedTickets([]);
+    expect(latestWs().sent.at(-1)).toEqual({
+      type: "watch",
+      session_ids: ["session"],
+      tickets: [],
+    });
+    socket.stop();
   });
 
   it("routes an OSS WebSocket by the same host key after reconnecting", async () => {
@@ -468,7 +516,7 @@ describe("nextPushedSession", () => {
 
 /** Frame types of the raw JSON strings a fake socket sent, in order. */
 function sentTypes(ws: FakeWebSocket): string[] {
-  return ws.sent.map((raw) => (JSON.parse(raw) as { type: string }).type);
+  return ws.sent.map((frame) => (frame as { type: string }).type);
 }
 
 describe("sessionUpdatesSocket device hello and activity", () => {
@@ -498,7 +546,7 @@ describe("sessionUpdatesSocket device hello and activity", () => {
     // Hello first: the server must know this device before the watch-set
     // snapshot can trigger anything that claims an alert.
     expect(sentTypes(ws)).toEqual(["hello", "watch"]);
-    expect(JSON.parse(ws.sent[0])).toEqual({
+    expect(ws.sent[0]).toEqual({
       type: "hello",
       device_id: "dev_hello",
       device_label: "Test device",
@@ -524,7 +572,7 @@ describe("sessionUpdatesSocket device hello and activity", () => {
 
     expect(second).not.toBe(first);
     expect(sentTypes(second)).toEqual(["hello", "watch"]);
-    expect(JSON.parse(second.sent[0])).toMatchObject({
+    expect(second.sent[0]).toMatchObject({
       type: "hello",
       device_id: "dev_reconnect",
     });

@@ -1965,7 +1965,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     setContainerEl(el);
   }, []);
   // Typing in the conversation starts a message in the composer.
-  useTypeToComposer(() => composerRef.current?.focus(), conversationRef, !showTerminal);
+  useTypeToComposer(() => composerRef.current?.focus(), conversationRef, {
+    enabled: !showTerminal,
+  });
   const [terminalSurfaceEl, setTerminalSurfaceEl] = useState<HTMLElement | null>(null);
   // True only while the chat/terminal surface is the frontmost thing on screen.
   // Drives both native overlays so neither floats over an opened drawer.

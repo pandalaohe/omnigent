@@ -93,6 +93,11 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
+  **Workspace sidebar v2** also turns floating panes on or off where the server
+  reports both flags with equal values; unequal server values stand (**Pane
+  corners** still turns the floating off on a device). On touch devices, and for
+  **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
+  workspace API off, the picker says why the page won't show.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -506,7 +511,9 @@ the header menu), and each place is a separate entry point.
   sessions keep this side panel even when
   `workspace_sidebar_v2` is on, because space tabs and full screen live only in
   it. A space's toolbar renames it in place from its name, and has **Comments**
-  (where **Address all** sends the open comments to its session), **Share** (only where
+  (where **Address all** sends the open comments to its session; below the `md`
+  breakpoint the comments stack under the space, with a **Close comments** control
+  that returns focus to **Comments**), **Share** (only where
   the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
   **Space details**, **Create automation** (for viewers who can edit it: New automation
   opens over the space, filled in from the revision's `automation`, or a generic refresh,
@@ -555,7 +562,12 @@ the header menu), and each place is a separate entry point.
   survive both actions. Expanded panels at least 900 px wide show properties in
   a separately scrolling column; narrower panels and phones use one column.
   The **Board** breadcrumb returns to the board. Editors can **Reopen** a ticket
-  in the last stage to move it to the first stage.
+  in any end stage to move it to the first active stage; the stage picker lists
+  end stages under **Finish as**. A finished ticket's properties show when it
+  entered its end stages, and reopening clears that. Several end stages fold
+  into one **Finished** strip that opens them together, cards in a cancelled
+  stage are muted, and Editors change stages, end stages and their Done or
+  Cancelled outcomes from the project menu's **Edit stages**.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
@@ -740,6 +752,11 @@ Escape cancels, and the dialog remains the place to change its emoji. Delete pro
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
+For a Factory project with tickets, it also asks before permanently removing tickets
+and their activity. Both confirmations precede any session changes. After sessions
+are archived, ticket cleanup reports progress in bounded batches; an error keeps
+the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
+closing after a partial failure keeps the changes already completed.
 With `quick_pick_palette` on, open a session filed in a project, press
 Cmd/Ctrl+K and type "rename project" to open the same dialog for its project.
 Type "move project" there for the folder menu's Move choices (greyed at the

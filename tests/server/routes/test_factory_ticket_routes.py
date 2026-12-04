@@ -6,13 +6,17 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 
-from omnigent.factory import tickets
+from omnigent.db.db_models import SqlProjectTicketEvent
+from omnigent.factory import ticket_routes, tickets
+from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_routes import (
@@ -55,6 +59,32 @@ def _assignee(ticket: dict[str, Any]) -> dict[str, Any]:
 def _ok(response: Any) -> Any:
     assert response.status_code == 200, response.text
     return response.json()
+
+
+async def test_cursor_catch_up_reads_only_new_events(board: Any) -> None:
+    client, _project, board_url = board
+    created = _ok(await client.post(board_url, json={"title": "Slow page"}, headers=AS_ALICE))
+    url = f"{board_url}/{created['id']}"
+    initial = _ok(await client.get(f"{url}/events", headers=AS_ALICE))["data"]
+    for text in ("One", "Two", "Three"):
+        _ok(await client.post(f"{url}/comments", json={"text": text}, headers=AS_ALICE))
+    params = {"since_position": initial[-1]["position"], "limit": 2}
+    page = _ok(await client.get(f"{url}/events", params=params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in page["data"]] == ["One", "Two"]
+    params["after"] = page["next_cursor"]
+    final = _ok(await client.get(f"{url}/events", params=params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in final["data"]] == ["Three"]
+    assert final["next_cursor"] is None
+    reverse_params = {"since_position": 0, "newest_first": True, "limit": 2}
+    reverse = _ok(await client.get(f"{url}/events", params=reverse_params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in reverse["data"]] == ["Three", "Two"]
+    reverse_params["after"] = reverse["next_cursor"]
+    earlier = _ok(await client.get(f"{url}/events", params=reverse_params, headers=AS_ALICE))
+    assert [event["payload"]["text"] for event in earlier["data"]] == ["One"]
+    assert earlier["next_cursor"] is None
+    assert (
+        await client.get(f"{url}/events?since_position=-1", headers=AS_ALICE)
+    ).status_code == 422
 
 
 async def test_the_board_works_through_its_routes(board: Any, db_uri: str) -> None:
@@ -255,9 +285,178 @@ async def test_the_summary_counts_each_stage_up_to_a_bound(
     client, _project_id, board = board
     for index in range(3):
         _ok(await client.post(board, json={"title": f"t{index}"}, headers=AS_ALICE))
+    _ok(await client.post(board, json={"title": "shipped", "stage_id": "done"}, headers=AS_ALICE))
     monkeypatch.setattr(tickets, "SUMMARY_STAGE_COUNT_MAX", 2)
     with recorded_statements(db_uri) as statements:
-        summary = _ok(await client.get(f"{board}/summary", headers=AS_ALICE))["stages"]
-    assert summary[0] == {"id": "open", "name": "Open", "count": 2, "more": True}
+        summary = _ok(await client.get(f"{board}/summary", headers=AS_ALICE))
+    assert summary["stages"][0] == {
+        "id": "open",
+        "name": "Open",
+        "is_complete": False,
+        "outcome": None,
+        "count": 2,
+        "more": True,
+    }
+    # The default stages end in Done, which delivers.
+    assert (summary["delivered"], summary["cancelled"]) == (
+        {"count": 1, "more": False},
+        {"count": 0, "more": False},
+    )
     counted = [statement for statement in statements if "project_tickets" in statement]
     assert len(counted) == 4 and all("LIMIT" in statement.upper() for statement in counted)
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_storage_failures_distinguish_damage_from_retryable_outages(
+    board: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    unavailable: bool,
+    wrapped: bool,
+) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+
+    client, _, route = board
+    failure = EnvelopeCipherUnavailableError if unavailable else EnvelopeDecodeError
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        error = failure("private stored content and key-service details")
+        if wrapped:
+            raise StatementError("private parameters", "query", {"secret": "private"}, error)
+        raise error
+
+    monkeypatch.setattr(tickets, "list_tickets", fail)
+    response = await client.get(route, headers=AS_ALICE)
+    assert response.status_code == (503 if unavailable else 500)
+    assert response.json()["error"]["code"] == (
+        "storage_unavailable" if unavailable else "stored_content_unreadable"
+    )
+    assert response.headers.get("retry-after") == ("1" if unavailable else None)
+    assert "private" not in response.text and "private" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("history_rows", "timed", "interrupted", "expected_removed"),
+    [
+        pytest.param(400, False, False, 402, id="several-batches"),
+        pytest.param(5200, False, False, 5000, id="batch-cap"),
+        pytest.param(400, True, False, 400, id="time-budget"),
+        pytest.param(400, False, True, 200, id="second-batch-failure"),
+    ],
+)
+async def test_cleanup_commits_short_batches_with_request_limits(
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    history_rows: int,
+    timed: bool,
+    interrupted: bool,
+    expected_removed: int,
+) -> None:
+    client, project_id, board_url = board
+    ticket = _ok(await client.post(board_url, json={"title": "Large history"}, headers=AS_ALICE))
+    store = SqlAlchemyProjectTicketStore(db_uri)
+    with store._session("seed_cleanup_history") as session:
+        session.execute(
+            sa.insert(SqlProjectTicketEvent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project_id,
+                    "ticket_id": ticket["id"],
+                    "id": uuid.uuid4().hex,
+                    "position": index + 1,
+                    "kind": 2,
+                    "payload": {},
+                    "created_at": 0,
+                    "notification_state": 0,
+                }
+                for index in range(history_rows)
+            ],
+        )
+    cleanup_url = f"{board_url}:delete-all"
+    # Each completed batch advances the clock by a second, without sleeping.
+    elapsed = iter([0.0, 1.0, 2.0])
+    clock = SimpleNamespace(monotonic=lambda: next(elapsed) if timed else 0.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(ticket_routes, "time", clock, raising=False)
+        if interrupted:
+            delete_batch = SqlAlchemyProjectTicketStore.delete_project_ticket_batch
+            calls = 0
+
+            def fail_second_batch(self: Any, project: str) -> dict[str, int]:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("second batch failed")
+                return delete_batch(self, project)
+
+            patch.setattr(
+                SqlAlchemyProjectTicketStore, "delete_project_ticket_batch", fail_second_batch
+            )
+            with pytest.raises(RuntimeError, match="second batch failed"):
+                await client.post(cleanup_url, headers=AS_ALICE)
+        else:
+            progress = _ok(await client.post(cleanup_url, headers=AS_ALICE))
+            assert progress == {
+                "deleted": int(expected_removed == history_rows + 2),
+                "removed_rows": expected_removed,
+                "remaining": int(expected_removed < history_rows + 2),
+            }
+    # A separate session observes the earlier commits, including after an error.
+    with store._session("count_cleanup_history") as session:
+        remaining_events = session.scalar(
+            sa.select(sa.func.count())
+            .select_from(SqlProjectTicketEvent)
+            .where(SqlProjectTicketEvent.project_id == project_id)
+        )
+    assert remaining_events == max(0, history_rows + 1 - expected_removed)
+    remaining_rows = history_rows + 2 - expected_removed
+    assert _ok(await client.post(cleanup_url, headers=AS_ALICE)) == {
+        "deleted": int(remaining_rows > 0),
+        "removed_rows": remaining_rows,
+        "remaining": 0,
+    }
+
+
+async def test_legacy_client_clears_previous_row_capacity_in_500_requests(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _project_id, board_url = board
+    # Simulate a large history so this protocol test does not need millions of DB rows.
+    rows_left = 2_500_000
+    batch_calls = 0
+
+    def delete_batch(self: Any, project_id: str) -> dict[str, int]:
+        nonlocal rows_left, batch_calls
+        removed = min(200, rows_left)
+        rows_left -= removed
+        batch_calls += 1
+        return {
+            "deleted": int(rows_left == 0),
+            "removed_rows": removed,
+            "remaining": int(rows_left > 0),
+        }
+
+    monkeypatch.setattr(SqlAlchemyProjectTicketStore, "delete_project_ticket_batch", delete_batch)
+    monkeypatch.setattr(
+        ticket_routes, "time", SimpleNamespace(monotonic=lambda: 0.0), raising=False
+    )
+    removed_rows = 0
+    deleted = 0
+    for _ in range(500):
+        progress = _ok(await client.post(f"{board_url}:delete-all", headers=AS_ALICE))
+        assert progress["removed_rows"] == 5_000
+        removed_rows += progress["removed_rows"]
+        deleted += progress["deleted"]
+        if progress["remaining"] == 0:
+            break
+    else:
+        pytest.fail("A client limited to 500 requests could not clear the previous row capacity")
+    assert removed_rows == 2_500_000
+    assert rows_left == 0
+    assert deleted == 1
+    assert batch_calls == 12_500

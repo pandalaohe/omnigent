@@ -10,7 +10,9 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
+from omnigent.db.db_models import SqlProjectTicket
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import project_settings, ticket_store, tickets
@@ -145,15 +147,16 @@ def test_an_empty_update_answers_only_those_allowed(
     )
 
 
+@pytest.mark.parametrize("requester", [OWNER, "BuildBot", "none"])
 def test_tickets_start_in_the_initial_stage_and_move_only_to_the_projects_stages(
-    factory: FactoryRuntime, project: Project
+    factory: FactoryRuntime, project: Project, requester: str
 ) -> None:
-    owner = _as(project)
+    owner = FactoryCaller(requester, project, LEVEL_EDIT)
     created = tickets.create_ticket(factory, owner, title="  Fix the login  ")
     assert (created["title"], created["stage_id"], created["requested_by"]) == (
         "Fix the login",
         "open",
-        OWNER,
+        requester,
     )
     [event] = tickets.list_events(factory, owner, created["id"])["data"]
     assert event["kind"] == "created" and event["payload"]["stage"]["id"] == "open"
@@ -161,8 +164,18 @@ def test_tickets_start_in_the_initial_stage_and_move_only_to_the_projects_stages
         lambda: tickets.create_ticket(factory, owner, title="x", stage_id="nope"),
         ErrorCode.INVALID_INPUT,
     )
-    moved = tickets.update_ticket(factory, owner, created["id"], stage_id="review")
+    moved = tickets.update_ticket(
+        factory, _as(project, LEVEL_EDIT), created["id"], stage_id="review"
+    )
     assert (moved["stage_id"], moved["latest_update"]) == ("review", "Moved to Review")
+    assert moved["requested_by"] == requester
+    with factory.tickets._session("inspect_owner_projection") as session:
+        assert (
+            session.scalar(
+                select(SqlProjectTicket.owner_id).where(SqlProjectTicket.id == created["id"])
+            )
+            == requester
+        )
     move = tickets.list_events(factory, owner, created["id"])["data"][-1]["payload"]
     assert move["changes"] == {"stage_id": "review"}
     assert (move["stage"]["id"], move["previous_stage"]["id"]) == ("review", "open")
@@ -370,6 +383,239 @@ def test_a_ticket_finishes_in_a_done_or_cancelled_end_stage_and_can_be_reopened(
         ErrorCode.INVALID_INPUT,
     )
     assert "only for a ticket in an end stage" in refused.message
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_a_ticket_finished_when_it_entered_the_end_stages_it_is_in(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch, encrypted: bool
+) -> None:
+    if encrypted:
+        from omnigent.db import envelope
+        from tests.db.test_envelope import _BatchCipher
+
+        monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    # Two moves a page, so the latest run of moves into end stages spans pages.
+    monkeypatch.setattr(tickets, "COMPLETION_FIRST_PAGE", 2)
+    monkeypatch.setattr(tickets, "COMPLETION_PAGE", 2)
+    edited = _end_stage_project(factory, project)
+    owner = _as(edited)
+
+    def moved(ticket: str, *stages: str) -> int:
+        for stage in stages:
+            tickets.update_ticket(factory, owner, ticket, stage_id=stage)
+        latest = factory.tickets.latest_event(project.id, ticket, "updated")
+        assert latest is not None
+        return latest.created_at
+
+    def finished(ticket: str) -> int | None:
+        return tickets.get_ticket(factory, owner, ticket)["completed_at"]
+
+    def since(at: int) -> list[str]:
+        page = tickets.list_tickets(factory, owner, completed_since=at)
+        return [row["id"] for row in page["data"]]
+
+    ticket = _file(factory, edited)
+    moved(ticket, "review")
+    assert finished(ticket) is None
+    first = moved(ticket, "merged")
+    assert finished(ticket) == first
+    old = _file(factory, edited, "Old work")
+    old_finish = moved(old, "merged")
+    # Other edits, comments and moves between end stages keep the date.
+    tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "kind", "value": "fix"}])
+    tickets.comment_on_ticket(factory, owner, ticket, text="Shipped")
+    moved(ticket, "dropped", "merged", "dropped")
+    assert finished(ticket) == first
+    # Reopening clears it, and finishing again starts a new one.
+    moved(ticket, "open")
+    assert finished(ticket) is None
+    second = moved(ticket, "merged")
+    assert finished(ticket) == second > first
+    # Merged before then and cancelled since doesn't count as finishing since then.
+    moved(old, "dropped")
+    assert finished(old) == old_finish
+    created_done = tickets.create_ticket(factory, owner, title="Filed done", stage_id="merged")
+    assert created_done["completed_at"] is None
+    assert since(second) == [ticket]
+    assert since(old_finish) == [old, ticket]
+    assert since(second + 1) == []
+
+
+def _end_stage_project(factory: FactoryRuntime, project: Project) -> Project:
+    """*project* with Review, Merged (done) and Dropped (cancelled) after Open."""
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "review", "name": "Review"},
+                {"id": "merged", "name": "Merged", "is_complete": True, "outcome": "done"},
+                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+            ]
+        },
+        moves={},
+    )
+    edited = factory.project(project.id)
+    assert edited is not None
+    return edited
+
+
+def test_finished_since_pages_through_a_bounded_read_of_the_board(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    project = _end_stage_project(factory, project)
+    owner = _as(project)
+    finished = []
+    for index in range(6):
+        ticket = _file(factory, project, f"Ticket {index}")
+        if index % 2 == 0:
+            tickets.update_ticket(factory, owner, ticket, stage_id="merged")
+            finished.append(ticket)
+    # An activity budget of one read: each call still gets past one ticket, then stops.
+    monkeypatch.setattr(tickets, "COMPLETED_SINCE_EVENT_BUDGET", 1)
+    listed, sizes, cursor = [], [], None
+    while True:
+        page = tickets.list_tickets(factory, owner, completed_since=0, after=cursor, limit=10)
+        listed += [row["id"] for row in page["data"]]
+        sizes.append(len(page["data"]))
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert listed == finished[::-1]
+    # The budget lets each call finish one ticket before it stops.
+    assert max(sizes) == 1
+
+
+def test_finished_since_stops_reading_a_ticket_once_it_finished_too_early(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    project = _end_stage_project(factory, project)
+    owner = _as(project)
+    ticket = _file(factory, project)
+    tickets.update_ticket(factory, owner, ticket, stage_id="merged")
+    for index in range(30):
+        tickets.update_ticket(
+            factory, owner, ticket, add_labels=[{"key": "kind", "value": f"k{index}"}]
+        )
+    since = next(clock)
+    tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "kind", "value": "late"}])
+    read: list[int] = []
+    recent = factory.tickets.recent_events
+
+    def counted(*args: Any, **kwargs: Any) -> list[ticket_store.TicketEvent]:
+        events = recent(*args, **kwargs)
+        read.append(len(events))
+        return events
+
+    monkeypatch.setattr(factory.tickets, "recent_events", counted)
+    assert tickets.list_tickets(factory, owner, completed_since=since)["data"] == []
+    # Only the first page: an edit before *since* with no move yet settles it.
+    assert read == [tickets.COMPLETION_FIRST_PAGE]
+
+
+def test_a_finish_date_follows_stage_edits(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = iter(range(1_800_000_000, 1_800_100_000, 7))
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: next(clock))
+    project = _end_stage_project(factory, project)
+    owner = _as(project)
+    merged, reviewing = _file(factory, project, "Merged"), _file(factory, project, "Review")
+    tickets.update_ticket(factory, owner, merged, stage_id="merged")
+    merged_at = tickets.get_ticket(factory, owner, merged)["completed_at"]
+    tickets.update_ticket(factory, owner, reviewing, stage_id="review")
+    review_move = factory.tickets.latest_event(project.id, reviewing, "updated")
+    assert review_move is not None and merged_at is not None
+    # Removing Merged moves its tickets to Dropped, which keeps the date; making Review
+    # an end stage finishes its tickets when they moved there.
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "review", "name": "Review", "is_complete": True, "outcome": "done"},
+                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+            ]
+        },
+        moves={"merged": "dropped"},
+    )
+    edited = factory.project(project.id)
+    assert edited is not None
+    owner = _as(edited)
+    assert tickets.get_ticket(factory, owner, merged)["completed_at"] == merged_at
+    assert tickets.get_ticket(factory, owner, reviewing)["completed_at"] == review_move.created_at
+    listed = tickets.list_tickets(factory, owner, completed_since=0)["data"]
+    assert [row["id"] for row in listed] == [reviewing, merged]
+    # A ticket at its activity limit moves without an entry, and shows no date.
+    tickets.update_ticket(factory, owner, merged, stage_id="review")
+    full = factory.tickets.get_ticket(project.id, merged)
+    assert full is not None
+    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", full.next_event_position)
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+            ]
+        },
+        moves={"review": "dropped"},
+    )
+    edited = factory.project(project.id)
+    assert edited is not None
+    assert tickets.get_ticket(factory, _as(edited), merged)["completed_at"] is None
+
+
+def test_the_summary_counts_delivered_work_by_the_stage_each_ticket_is_in(
+    factory: FactoryRuntime, project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        document={
+            "stages": [
+                {"id": "open", "name": "Open"},
+                {"id": "merged", "name": "Merged", "is_complete": True, "outcome": "done"},
+                {"id": "shipped", "name": "Shipped", "is_complete": True, "outcome": "done"},
+                {"id": "dropped", "name": "Dropped", "is_complete": True, "outcome": "cancelled"},
+            ]
+        },
+        moves={},
+    )
+    edited = factory.project(project.id)
+    assert edited is not None
+    owner = _as(edited)
+    _file(factory, edited, "Still open")
+    for stage in ("merged", "merged", "shipped"):
+        tickets.update_ticket(factory, owner, _file(factory, edited), stage_id=stage)
+    # Done once and cancelled since: it counts where it is now.
+    regretted = _file(factory, edited, "Regretted")
+    tickets.update_ticket(factory, owner, regretted, stage_id="merged")
+    tickets.update_ticket(factory, owner, regretted, stage_id="dropped")
+    summary = tickets.ticket_summary(factory, owner)
+    assert [
+        (row["id"], row["is_complete"], row["outcome"], row["count"]) for row in summary["stages"]
+    ] == [
+        ("open", False, None, 1),
+        ("merged", True, "done", 2),
+        ("shipped", True, "done", 1),
+        ("dropped", True, "cancelled", 1),
+    ]
+    assert summary["delivered"] == {"count": 3, "more": False}
+    assert summary["cancelled"] == {"count": 1, "more": False}
+    # A total past a stage's bound says so, as the stage does.
+    monkeypatch.setattr(tickets, "SUMMARY_STAGE_COUNT_MAX", 1)
+    capped = tickets.ticket_summary(factory, owner)
+    assert capped["delivered"] == {"count": 2, "more": True}
 
 
 def test_assignees_store_the_role_id_and_show_its_current_name(
@@ -593,13 +839,13 @@ def test_search_reads_titles_and_descriptions_in_bounded_pages(
     )
 
     # Each call reads a bounded window; its cursor resumes the scan, even mid-page.
-    full_scan = tickets.SEARCH_SCAN_MAX
-    monkeypatch.setattr(tickets, "SEARCH_SCAN_MAX", 2)
+    full_scan = tickets.SCAN_MAX
+    monkeypatch.setattr(tickets, "SCAN_MAX", 2)
     first = tickets.search_tickets(factory, owner, "login")
     assert first["data"] == [] and first["next_cursor"] is not None
     second = tickets.search_tickets(factory, owner, "login", after=first["next_cursor"])
     assert [item["id"] for item in second["data"]] == [described, title_hit]
-    monkeypatch.setattr(tickets, "SEARCH_SCAN_MAX", full_scan)
+    monkeypatch.setattr(tickets, "SCAN_MAX", full_scan)
     one = tickets.search_tickets(factory, owner, "login", limit=1)
     assert [item["id"] for item in one["data"]] == [described]
     rest = tickets.search_tickets(factory, owner, "login", after=one["next_cursor"])
@@ -1029,3 +1275,232 @@ def test_redaction_preserves_the_recipient_at_the_question_length_limit(
     assert updated["ask"]["responders"] == [PEER]
     assert "token=x" not in _stored(factory, project, updated["id"])
     assert "token=[REDACTED]" in updated["ask"]["question"]
+
+
+def test_involvement_keeps_existing_limit_with_cipher_overhead(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _OverheadCipher
+
+    ticket = _file(factory, project)
+    session_id = uuid.uuid4().hex
+    caller = _as(project)
+    monkeypatch.setitem(envelope._ciphers, "factory", _OverheadCipher())
+    tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 500)
+    with pytest.raises(OmnigentError) as caught:
+        tickets.link_session(factory, caller, ticket, session_id, involvement="x" * 501)
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    assert tickets.list_sessions(factory, caller, ticket)["data"][0]["involvement"] == "x" * 500
+
+
+def test_ticket_views_batch_fields_role_names_and_latest_ask(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    role = factory.identities.create_identity(
+        project.id, name="Builder", actor_user_id=OWNER, instructions="private-role-instructions"
+    )
+    decrypted: list[bytes | envelope.EnvelopeDecodeError] = []
+    decrypt = cipher.decrypt_many
+
+    def record_decrypt(workspace, items):
+        result = decrypt(workspace, items)
+        decrypted.extend(result)
+        return result
+
+    def refuse_scalar(*_args):
+        pytest.fail("ticket views must not decrypt scalar fields")
+
+    monkeypatch.setattr(cipher, "decrypt_many", record_decrypt)
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory,
+        caller,
+        title="Assigned",
+        labels=[
+            {"key": "assignee", "value": role.name},
+            {"key": "needs-human", "value": "Proceed?"},
+        ],
+    )
+    for detail, read in enumerate(
+        (
+            lambda: tickets.get_ticket(factory, caller, filed["id"]),
+            lambda: tickets.list_tickets(factory, caller),
+        )
+    ):
+        cipher.calls.clear()
+        decrypted.clear()
+        with monkeypatch.context() as measured:
+            measured.setattr(cipher, "decrypt", refuse_scalar)
+            result = read()
+        view = result["data"][0] if "data" in result else result
+        assert any(label["value"] == "Builder" for label in view["labels"])
+        assert [(operation, workspace) for operation, workspace, _count in cipher.calls] == [
+            ("decrypt", 0)
+        ]
+        assert not any(
+            isinstance(value, bytes) and b"private-role-instructions" in value
+            for value in decrypted
+        )
+        if detail == 0:
+            assert view["ask"]["question"] == "Proceed?"
+            assert view["ask"]["position"] == filed["ask"]["position"]
+            assert view["ask"]["responders"] == filed["ask"]["responders"]
+
+    unassigned = tickets.create_ticket(factory, caller, title="Unassigned")
+    seen = []
+    cursor = None
+    for _ in range(2):
+        cipher.calls.clear()
+        with monkeypatch.context() as measured:
+            measured.setattr(cipher, "decrypt", refuse_scalar)
+            page = tickets.list_tickets(factory, caller, limit=1, after=cursor)
+        [view] = page["data"]
+        seen.append(view["id"])
+        expected_labels = filed["labels"] if view["id"] == filed["id"] else unassigned["labels"]
+        assert view["labels"] == expected_labels
+        assert [(operation, workspace) for operation, workspace, _ in cipher.calls] == [
+            ("decrypt", 0)
+        ]
+        cursor = page["next_cursor"]
+        assert (cursor is None) == (len(seen) == 2)
+    assert set(seen) == {filed["id"], unassigned["id"]}
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("malformed_json", [False, True])
+def test_damaged_ask_only_blocks_a_ticket_with_an_open_ask(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    resolved: bool,
+    malformed_json: bool,
+) -> None:
+    from sqlalchemy import LargeBinary, literal, update
+
+    from omnigent.db import envelope
+    from omnigent.db.db_models import (
+        PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        SqlProjectTicketEvent,
+    )
+    from tests.db.test_envelope import _BatchCipher
+
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory, caller, title="Question", labels=[{"key": "needs-human", "value": "Proceed?"}]
+    )
+    if resolved:
+        tickets.update_ticket(factory, caller, filed["id"], remove_labels=["needs-human"])
+    stored = (
+        envelope.seal_envelopes(
+            0,
+            ["not an object"],
+            max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+            domain="factory",
+        )[0]
+        if malformed_json
+        else b"invalid-envelope"
+    )
+    with factory.tickets._session("damage_ask_payload") as session:
+        result = session.execute(
+            update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.ticket_id == filed["id"],
+                SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["ask"],
+            )
+            .values(payload=literal(stored, type_=LargeBinary))
+        )
+        assert result.rowcount == 1
+    if resolved:
+        view = tickets.get_ticket(factory, caller, filed["id"])
+        assert view["title"] == "Question" and view["ask"] is None
+    else:
+        with pytest.raises(envelope.EnvelopeDecodeError):
+            tickets.get_ticket(factory, caller, filed["id"])
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+def test_damaged_role_name_only_blocks_views_that_need_roles(
+    factory: FactoryRuntime,
+    project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+    assigned: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sqlalchemy import LargeBinary, literal, update
+
+    from omnigent.db import envelope
+    from omnigent.db.db_models import SqlProjectIdentity
+    from omnigent.db.envelope_rows import UNREADABLE_ROWS
+    from tests.db.test_envelope import _BatchCipher
+
+    monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    role = factory.identities.create_identity(project.id, name="Builder", actor_user_id=OWNER)
+    caller = _as(project)
+    filed = tickets.create_ticket(
+        factory,
+        caller,
+        title="Readable ticket",
+        labels=[{"key": "assignee", "value": role.name}] if assigned else [],
+    )
+    with factory.tickets._session("damage_role_name") as session:
+        session.execute(
+            update(SqlProjectIdentity)
+            .where(
+                SqlProjectIdentity.project_id == project.id,
+                SqlProjectIdentity.id == role.id,
+            )
+            .values(name=literal(b"invalid-envelope", type_=LargeBinary))
+        )
+    before = UNREADABLE_ROWS[SqlProjectIdentity.__tablename__]
+    caplog.clear()
+    for read in (
+        lambda: tickets.get_ticket(factory, caller, filed["id"]),
+        lambda: tickets.list_tickets(factory, caller),
+    ):
+        if assigned:
+            with pytest.raises(envelope.EnvelopeDecodeError):
+                read()
+        else:
+            result = read()
+            view = result["data"][0] if "data" in result else result
+            assert view["title"] == "Readable ticket"
+
+    assert UNREADABLE_ROWS[SqlProjectIdentity.__tablename__] == before + (2 if assigned else 0)
+    assert ("Unreadable stored content in project_identities" in caplog.text) is assigned
+    assert role.name not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "kind", ["bug", "off_list_id", "private prose", "Bug", "a" * 65, "", " bug "]
+)
+def test_kind_labels_preserved_and_only_listed_ids_projected(
+    factory: FactoryRuntime, project: Project, kind: str
+) -> None:
+    caller = _as(project)
+    label = {"key": "kind", "value": kind}
+    created = tickets.create_ticket(factory, caller, title="Work", labels=[label])
+    assert created["labels"] == [label]
+    ticket = _file(factory, project)
+    result = tickets.update_ticket(factory, caller, ticket, add_labels=[label])
+    assert result["labels"] == [label]
+    result = tickets.update_ticket(factory, caller, ticket, title="Retitled")
+    assert result["labels"] == [label]
+    with factory.tickets._session("inspect_kind_projection") as session:
+        rows = session.execute(
+            select(SqlProjectTicket.id, SqlProjectTicket.kind).where(
+                SqlProjectTicket.project_id == project.id
+            )
+        )
+        expected = "bug" if kind == "bug" else None
+        assert dict(rows.all()) == {created["id"]: expected, ticket: expected}

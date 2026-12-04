@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { CheckIcon, Link2Icon, WandSparklesIcon } from "lucide-react";
+import { CheckIcon, Link2Icon, WandSparklesIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useResizableCommentsPanel } from "@/hooks/useResizableCommentsPanel";
@@ -86,6 +86,10 @@ export interface CommentsPanelProps {
   orphanIds?: ReadonlySet<string>;
   /** Fixed wall clock for deterministic embeds and tests. Defaults to now. */
   now?: Date;
+  /** Closes the panel. Shown in its header on small screens, where the toolbar toggle is out of reach. */
+  onClose?: () => void;
+  /** Extra classes for the panel's root, for a caller that sizes it differently. */
+  className?: string;
 }
 
 type Tab = "open" | "addressed";
@@ -122,6 +126,8 @@ export function CommentsPanel({
   orphanIds,
   onCopyCommentLink,
   now,
+  onClose,
+  className,
 }: CommentsPanelProps) {
   const currentTime = now ?? new Date();
   const [body, setBody] = useState("");
@@ -336,8 +342,12 @@ export function CommentsPanel({
   return (
     <div
       ref={containerRef}
+      data-testid="comments-panel"
       style={isDesktop && width != null ? { width } : undefined}
-      className="relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l"
+      className={cn(
+        "relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l",
+        className,
+      )}
     >
       {/* Resize handle — desktop only (mobile stacks the panel full-width below) */}
       {isDesktop && (
@@ -349,37 +359,51 @@ export function CommentsPanel({
       {/* Header — fixed height so layout doesn't shift when button is hidden */}
       <div className="flex h-11 shrink-0 items-center justify-between px-3 border-b border-border">
         <span className="text-sm font-semibold">Comments</span>
-        {tab === "open" && (
-          <TooltipProvider>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  className="rounded-full px-3 gap-1.5"
-                  disabled={!canAddress || addressCount === 0 || addressPending}
-                  onClick={onAddressAll}
-                >
-                  <WandSparklesIcon className="size-3.5" />
-                  {addressesOtherFiles ? (
-                    `Address All (${addressCount})`
-                  ) : (
-                    <>
-                      Address All
-                      {addressCount > 0 && (
-                        <span className="rounded-full bg-muted px-1.5 text-[10px] tabular-nums">
-                          {addressCount}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </Button>
-              </TooltipTrigger>
-              {addressesOtherFiles && <TooltipContent>{addressScope}</TooltipContent>}
-            </Tooltip>
-          </TooltipProvider>
-        )}
+        <div className="flex items-center gap-1">
+          {tab === "open" && (
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="rounded-full px-3 gap-1.5"
+                    disabled={!canAddress || addressCount === 0 || addressPending}
+                    onClick={onAddressAll}
+                  >
+                    <WandSparklesIcon className="size-3.5" />
+                    {addressesOtherFiles ? (
+                      `Address All (${addressCount})`
+                    ) : (
+                      <>
+                        Address All
+                        {addressCount > 0 && (
+                          <span className="rounded-full bg-muted px-1.5 text-[10px] tabular-nums">
+                            {addressCount}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </Button>
+                </TooltipTrigger>
+                {addressesOtherFiles && <TooltipContent>{addressScope}</TooltipContent>}
+              </Tooltip>
+            </TooltipProvider>
+          )}
+          {onClose && !isDesktop && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Close comments"
+              className="mobile-touch-target"
+              onClick={onClose}
+            >
+              <XIcon className="size-4" />
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* Tabs */}

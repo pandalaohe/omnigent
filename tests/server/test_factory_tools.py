@@ -154,6 +154,11 @@ async def test_tools_call_the_board_in_process_as_the_session(
     listed = await _rpc(client, agent, "tools/list")
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [
         "mandate_propose",
+        "memory_read",
+        "memory_write",
+        "memory_delete",
+        "memory_list",
+        "memory_search",
         *(tool.name for tool in TOOLS),
     ]
 
@@ -187,7 +192,17 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert (events["data"][0]["user_id"], events["data"][0]["session_id"]) == (ALICE, session_id)
     failed, problem = await _call(client, agent, "ticket_get", ticket_id=ticket["id"], extra=1)
     assert failed and problem.startswith("Invalid arguments"), problem
-    assert sent == [f"/v1/mcp/{FACTORY_MCP_SERVICE}"] * 5
+    # A finished ticket lists by when it finished.
+    failed, moved = await _call(
+        client, agent, "ticket_update", ticket_id=ticket["id"], stage_id="done"
+    )
+    assert not failed and isinstance(moved["completed_at"], int), moved
+    finished_at = moved["completed_at"]
+    failed, page = await _call(client, agent, "ticket_list", completed_since=finished_at)
+    assert not failed and [(row["id"], row["completed_at"]) for row in page["data"]] == [
+        (ticket["id"], finished_at)
+    ], page
+    assert sent == [f"/v1/mcp/{FACTORY_MCP_SERVICE}"] * 7
 
 
 async def test_each_tool_takes_the_level_its_service_requires(
@@ -417,37 +432,27 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
     store.update_identity(
         project_id, role["id"], actor_user_id=ALICE, session_overrides={"permission_mode": "plan"}
     )
+    failed, page = await _call(client, agent, "identity_list")
+    assert not failed, page
+    owned = next(item for item in page["data"] if item["id"] == role["id"])
+    assert owned["session_overrides"] == {"permission_mode": "plan"}
+    assert "agent_id" in owned and owned["owner_set"] == ["permission_mode"]
     _share(db_uri, project_id, LEVEL_MANAGE)
     _as(db_uri, agent, BOB)
-    for redact in (False, True):
-        option = {"redact_owner_settings": True} if redact else {}
-        failed, page = await _call(client, agent, "identity_list", **option)
-        assert not failed, page
-        viewed = next(item for item in page["data"] if item["id"] == role["id"])
-        assert viewed["session_overrides"] == ({} if redact else {"permission_mode": "plan"})
-        assert ("agent_id" in viewed) is not redact
-        assert viewed["owner_set"] == ["permission_mode"]
-        failed, edited = await _call(
-            client,
-            agent,
-            "identity_update",
-            identity_id=role["id"],
-            session_overrides={"model": "m1"},
-            **option,
-        )
-        assert not failed, edited
-        assert edited["session_overrides"] == (
-            {"model": "m1"} if redact else {"model": "m1", "permission_mode": "plan"}
-        )
-        store.update_identity(
-            project_id,
-            role["id"],
-            actor_user_id=ALICE,
-            session_overrides={"permission_mode": "plan"},
-        )
-    failed, created = await _call(
-        client, agent, "identity_create", name="Redacted", redact_owner_settings=True
+    failed, page = await _call(client, agent, "identity_list")
+    assert not failed, page
+    viewed = next(item for item in page["data"] if item["id"] == role["id"])
+    assert viewed["session_overrides"] == {} and "agent_id" not in viewed
+    assert viewed["owner_set"] == ["permission_mode"]
+    failed, edited = await _call(
+        client, agent, "identity_update", identity_id=role["id"], session_overrides={"model": "m1"}
     )
+    assert not failed, edited
+    assert edited["session_overrides"] == {"model": "m1"} and "agent_id" not in edited
+    stored = store.get_identity(project_id, role["id"])
+    assert stored is not None
+    assert stored.session_overrides == {"model": "m1", "permission_mode": "plan"}
+    failed, created = await _call(client, agent, "identity_create", name="Hidden")
     assert not failed and "agent_id" not in created, created
     _as(db_uri, agent, ALICE)
     for reference in (IDENTITY_AGENT_ID, None):

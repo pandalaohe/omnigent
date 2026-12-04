@@ -17,7 +17,11 @@
 
 import type { AttachmentLimits } from "./attachments";
 import { hostFetch } from "./host";
-import { effectiveQuickPickEnabled, readUiFeatureOverrides } from "./uiFeatureOverrides";
+import {
+  effectiveQuickPickEnabled,
+  followedUiFeatureOverride,
+  readUiFeatureOverrides,
+} from "./uiFeatureOverrides";
 
 /**
  * Server session-sharing policy (mirrors the backend ``SharingMode``):
@@ -107,6 +111,7 @@ export interface ServerInfo {
   telemetry?: TelemetryStatus;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
+  ticket_activity_push?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -777,7 +782,7 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   if (info.features && Object.hasOwn(info.features, feature)) {
     const overrides = readUiFeatureOverrides();
     if (feature === "quick_pick_palette" || effectiveQuickPickEnabled(info, overrides)) {
-      const override = overrides[feature];
+      const override = overrides[feature] ?? followedUiFeatureOverride(info, feature, overrides);
       if (override !== undefined) return override;
     }
   }
@@ -923,6 +928,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
       durable_initial_input: data.durable_initial_input === true,
       factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
+      ticket_activity_push: data.ticket_activity_push === true,
       sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
       sandbox_providers: Array.isArray(data.sandbox_providers)
         ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
@@ -956,6 +962,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       dictation_available: data.dictation_available === true,
       dictation_punctuation_available: data.dictation_punctuation_available === true,
       scheduled_task_worktrees: data.scheduled_task_worktrees === true,
+      scheduled_task_notifications: data.scheduled_task_notifications === true,
       archive_worktree_cleanup: data.archive_worktree_cleanup === true,
       worktree_status: data.worktree_status === true,
       automations_enabled: data.automations_enabled !== false,
@@ -998,6 +1005,9 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
         : [],
       session_claude_sdk_clear: data.session_claude_sdk_clear === true,
       session_rewind: data.session_rewind === true,
+      session_timers: data.session_timers === true,
+      session_loops: data.session_loops === true,
+      session_loop_creation: data.session_loop_creation === true,
       session_pull_requests: data.session_pull_requests === true,
       session_journal: data.session_journal === true,
       workflows: data.workflows === true,

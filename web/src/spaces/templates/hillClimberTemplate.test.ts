@@ -2208,6 +2208,12 @@ describe("hill climber revision", () => {
     });
     expect(actionText("control_climb")).toMatch(/Pause and stop cancel the stall check's timer/);
     expect(actionText("control_climb")).toMatch(/resume sets it again/);
+    // A session that doesn't own the climb starts no loop and changes no state or timer.
+    expect(actionText("control_climb")).toMatch(/owner_session_id/);
+    expect(actionText("control_climb")).toMatch(/must not start[^.]*loop/i);
+    expect(actionText("control_climb")).toMatch(
+      /not this session's child[^.]*do not change state or cancel timers/,
+    );
   });
 
   it("has the loop ship each kept change through review and rollout and measure it before calling it done", () => {
@@ -2238,5 +2244,66 @@ describe("hill climber revision", () => {
         max: 1,
       }),
     );
+  });
+});
+
+describe("hill climber page order and counts", () => {
+  it("tries the person's own idea before the agent's proposals", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      hypotheses: {
+        h1: { climb_id: "c1", title: "Agent first", status: "proposed", source: "agent", order: 1 },
+        h2: {
+          climb_id: "c1",
+          title: "Agent second",
+          status: "proposed",
+          source: "agent",
+          order: 2,
+        },
+        h4: { climb_id: "c1", title: "Agent queued", status: "queued", source: "agent", order: 3 },
+        h3: {
+          climb_id: "c1",
+          title: "Your idea",
+          status: "proposed",
+          source: "user",
+          order: 1700000000000,
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-omnigent-ref="hypotheses/h3"]')).not.toBeNull(),
+    );
+    const upNext = [...document.querySelectorAll('[data-omnigent-ref^="hypotheses/"]')].map(
+      (element) => element.getAttribute("data-omnigent-ref"),
+    );
+    expect(upNext).toEqual(["hypotheses/h3", "hypotheses/h4", "hypotheses/h1", "hypotheses/h2"]);
+  });
+
+  it("counts open suggestions only and lists saved ones apart", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      suggestions: {
+        g1: { ...SUGGESTION, status: "open" },
+        g2: { ...SUGGESTION, title: "Restored suggestion", status: "saved" },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Saved · 1"));
+    expect(document.body.textContent).toContain("Suggestions · 1");
+    expect(document.querySelector('[data-omnigent-ref="suggestions/g2"]')).not.toBeNull();
+  });
+
+  it("lists saved suggestions apart from open ones once a target exists", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      suggestions: { g2: { ...SUGGESTION, title: "Restored suggestion", status: "saved" } },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Saved (1)"));
+    expect(document.body.textContent).toContain("Other suggestions from the scan (0)");
+    expect(document.body.textContent).toContain("Restored suggestion");
   });
 });

@@ -10,6 +10,7 @@ current name.
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
+import time
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
@@ -17,13 +18,24 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from omnigent.factory import inbox, tickets
-from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
-from omnigent.factory.ticket_store import EVENT_PAGE_MAX, RELATED_IDS_MAX, TICKET_PAGE_MAX
+from omnigent.factory.ticket_store import (
+    DELETE_BATCH,
+    EVENT_PAGE_MAX,
+    RELATED_IDS_MAX,
+    TICKET_PAGE_MAX,
+)
 from omnigent.server.auth import LEVEL_EDIT
 
 #: Default page of the ticket and activity listings.
 TICKET_PAGE = 50
+#: Limit each cleanup request to 5,000 rows while transactions stay small.
+DELETE_BATCHES_PER_REQUEST = 25
+#: Yield between transactions after about two seconds so requests stay short.
+DELETE_REQUEST_SECONDS = 2.0
+#: Latest ``completed_since`` the ticket list takes, in Unix seconds (year 9999).
+COMPLETED_SINCE_MAX = 253_402_300_799
 _ID_MAX_CHARS = 64
 _CURSOR_MAX_CHARS = 200
 _QUERY_MAX_CHARS = 500
@@ -136,6 +148,54 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(action, factory, caller, *args, **kwargs)
 
+    @router.post(
+        tickets_path + ":delete-all",
+        description=(
+            "Preview or delete several short batches, for a human owner or Manager. "
+            "Repeat until remaining is zero before deleting a Factory project. "
+            f"Each transaction removes at most {DELETE_BATCH:,} rows; requests stop after "
+            f"{DELETE_BATCHES_PER_REQUEST} batches or about {DELETE_REQUEST_SECONDS:g} seconds. "
+            "dry_run never changes data."
+        ),
+    )
+    async def delete_all_tickets(
+        request: Request, project_id: str, dry_run: bool = False
+    ) -> dict[str, int]:
+        """Preview or delete several short batches, for a human owner or Manager.
+
+        Repeat until ``remaining`` is zero before DELETE of a Factory project.
+        Each transaction uses the ticket store's ``DELETE_BATCH`` row limit. Stop
+        after ``DELETE_BATCHES_PER_REQUEST`` batches or ``DELETE_REQUEST_SECONDS``
+        seconds, checked between transactions. Earlier batches stay committed if
+        a later one fails. ``dry_run`` never changes data.
+        """
+        caller = await require_project(request, project_id, access, cleanup=True)
+        factory = request.app.state.factory
+
+        def clear() -> dict[str, int]:
+            if "factory" not in caller.project.config:
+                return {"deleted": 0, "removed_rows": 0, "remaining": 0}
+            if dry_run:
+                return {
+                    "deleted": 0,
+                    "removed_rows": 0,
+                    "remaining": factory.tickets.count_project_tickets(project_id),
+                }
+            if caller.is_owner:
+                factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
+            started = time.monotonic()
+            progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
+            for _ in range(DELETE_BATCHES_PER_REQUEST):
+                batch = factory.tickets.delete_project_ticket_batch(project_id)
+                progress["deleted"] += batch["deleted"]
+                progress["removed_rows"] += batch["removed_rows"]
+                progress["remaining"] = batch["remaining"]
+                if batch["remaining"] == 0 or time.monotonic() - started >= DELETE_REQUEST_SECONDS:
+                    break
+            return progress
+
+        return await asyncio.to_thread(clear)
+
     @router.get(tickets_path)
     async def list_tickets(
         request: Request,
@@ -143,10 +203,18 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         stage_id: StageFilter = None,
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+        completed_since: int | None = Query(default=None, ge=0, le=COMPLETED_SINCE_MAX),
     ) -> dict[str, Any]:
-        """The project's tickets, newest first, optionally in one stage."""
+        """The project's tickets, newest first, optionally in one stage, or only those that
+        finished at or after *completed_since* (Unix seconds), a bounded scan at a time."""
         page = await run(
-            request, caller, tickets.list_tickets, stage_id=stage_id, after=after, limit=limit
+            request,
+            caller,
+            tickets.list_tickets,
+            stage_id=stage_id,
+            after=after,
+            limit=limit,
+            completed_since=completed_since,
         )
         return _listing(page)
 
@@ -185,7 +253,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(tickets_path + "/summary")
     async def ticket_summary(request: Request, caller: reader) -> dict[str, Any]:
-        """How many tickets each stage holds, counted up to a bound per stage."""
+        """How many tickets each stage holds, counted up to a bound per stage, with the
+        delivered and cancelled totals of the end stages."""
         return await run(request, caller, tickets.ticket_summary)
 
     @router.get(ticket_path)
@@ -222,6 +291,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         after: Cursor = None,
         newest_first: bool = False,
+        since_position: int | None = Query(default=None, ge=0, le=2**31 - 1),
         limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
     ) -> dict[str, Any]:
         """Activity in position order; *newest_first* pages backwards through older events."""
@@ -231,6 +301,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             tickets.list_events,
             ticket_id,
             after=after,
+            since_position=since_position,
             limit=limit,
             newest_first=newest_first,
         )

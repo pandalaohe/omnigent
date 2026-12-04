@@ -260,6 +260,8 @@ class ErrorCode:
     # refuses new turns until the domain is released.
     USAGE_CUTOVER_HOLD = "usage_cutover_hold"
     INTERNAL_ERROR = "internal_error"
+    STORAGE_UNAVAILABLE = "storage_unavailable"
+    STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
     TERMINAL_TRANSFER_OWNER_WRITE_FAILED = "terminal_transfer_owner_write_failed"
@@ -311,6 +313,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.PROJECT_ARCHIVE_BUSY: 409,
     ErrorCode.AGENT_BLOCKED_FOR_PROJECT: 409,
     ErrorCode.INTERNAL_ERROR: 500,
+    ErrorCode.STORAGE_UNAVAILABLE: 503,
+    ErrorCode.STORED_CONTENT_UNREADABLE: 500,
     # Harness protocol violations are server-side bugs in the
     # harness implementation — surface as 500 (no client action
     # can fix them; investigation needed in the harness wrap).
@@ -377,6 +381,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.AGENT_BLOCKED_FOR_PROJECT: ErrorCategory.USER,
     # Our fault, raised where the site knows it is ours.
     ErrorCode.INTERNAL_ERROR: ErrorCategory.SERVER,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorCategory.SERVER,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorCategory.SERVER,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorCategory.SERVER,
     # WRONG_REPLICA is a routing/sharding artifact we own. It is expected and
     # self-healing, so it must not page: keep alert severity a separate axis.
@@ -429,6 +435,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     # Nothing proceeds until the caller authenticates.
     ErrorCode.UNAUTHORIZED: ErrorImpact.BLOCKING,
     ErrorCode.INTERNAL_ERROR: ErrorImpact.BLOCKING,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorImpact.TRANSIENT,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorImpact.BLOCKING,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorImpact.BLOCKING,
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorImpact.BLOCKING,
@@ -506,6 +514,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.SESSION_AGENT_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorPhase.REQUEST,
     # Context-driven: a backing call can be cancelled or denied while serving
     # any stage.
     ErrorCode.UPSTREAM_CANCELLED: ErrorPhase.UNKNOWN,
