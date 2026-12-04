@@ -2965,6 +2965,7 @@ def _build_session_list_item(
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
+    pending_revision: int = 0,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -3004,6 +3005,10 @@ def _build_session_list_item(
         prompts (own plus counted live children), from
         :func:`_pending_elicitation_key`. ``None`` when none are
         indexed.
+    :param pending_revision: The conversation's pending revision, from
+        ``pending_elicitations.revisions_for()``. It changes on every park
+        and resolve, so a client can tell a re-asked prompt from the one it
+        already has even when the count reads the same.
     :param child_session_ids: Direct sub-agent children for this
         conversation, as returned by
         ``conversation_store.list_child_conversation_ids_by_parent()``.
@@ -3133,6 +3138,7 @@ def _build_session_list_item(
         ),
         child_pending_elicitations_count=child_pending_count,
         pending_elicitation_key=pending_key,
+        pending_elicitations_revision=pending_revision,
         background_work_running=conv.background_work_running is True,
         blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
         workspace=conv.workspace,

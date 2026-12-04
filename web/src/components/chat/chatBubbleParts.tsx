@@ -965,7 +965,7 @@ const WORKING_ROW_CLOSE: KeyframeAnimationOptions = {
  * The Working row, kept while it eases closed after the turn ends, so a
  * transcript scrolled to its end doesn't drop by the row's height in one frame.
  */
-export function WorkingIndicatorRow({ show }: { show: boolean }) {
+export const WorkingIndicatorRow = memo(function WorkingIndicatorRow({ show }: { show: boolean }) {
   const rowRef = useRef<HTMLDivElement>(null);
   const [shown, setShown] = useState(show);
   const [closing, setClosing] = useState(false);
@@ -1001,7 +1001,7 @@ export function WorkingIndicatorRow({ show }: { show: boolean }) {
       <WorkingIndicator />
     </div>
   );
-}
+});
 
 /**
  * Decide whether to render the main chat's "Working…" indicator.
@@ -1696,7 +1696,7 @@ function UserBubble({
           <PendingSendIndicator sinceMs={bubble.sendingSinceMs} />
         )}
         {visibilityToggle}
-        <div className="flex max-w-full flex-col items-end gap-1 pt-1 mobile-app:py-0">
+        <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
           {awaitingAgent && (
             <span
               tabIndex={!text && !isMobile ? 0 : undefined}
@@ -2177,7 +2177,7 @@ export function ScrollToBottomOnSessionOpen({
 /** Keep bottom-locked readers pinned before the frame paints when the viewport shrinks
  *  (the composer grows) or the content grows (a reply lands). `pinRef` receives the
  *  growth check so the transcript can run it when a mounted row grows. */
-export function KeepBottomOnResize({
+export const KeepBottomOnResize = memo(function KeepBottomOnResize({
   pinRef,
 }: {
   pinRef?: React.RefObject<(() => void) | null>;
@@ -2267,7 +2267,7 @@ export function KeepBottomOnResize({
   }, [contentRef, pinRef, scrollRef, scrollToBottom, state]);
 
   return null;
-}
+});
 
 export function HistoryLoadingIndicator() {
   return (
@@ -2334,7 +2334,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-export function HistoryAutoLoader({
+export const HistoryAutoLoader = memo(function HistoryAutoLoader({
   scrollElement,
   rowCount,
 }: {
@@ -2611,7 +2611,7 @@ export function HistoryAutoLoader({
 
   // No visible control — history loads purely on reader input.
   return null;
-}
+});
 
 /** Top inset for a pinned anchor: 16px beyond the fade's fully opaque edge. */
 const PINNED_ANCHOR_TOP_GAP_PX = 96;
@@ -2953,7 +2953,7 @@ export function ConversationScrollRefBridge({
  * @param scroller - Scroll container + lock controls (ConversationScrollRefBridge).
  * @param hasMoreHistory - Whether older messages exist before the loaded window.
  */
-export function JumpToTopButton({
+export const JumpToTopButton = memo(function JumpToTopButton({
   containerEl,
   scroller,
   hasMoreHistory,
@@ -3109,4 +3109,4 @@ export function JumpToTopButton({
       </Button>
     </div>
   );
-}
+});

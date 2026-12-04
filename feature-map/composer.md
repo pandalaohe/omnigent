@@ -188,8 +188,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   `slash_command` so it runs on an in-process harness. A built-in the session
   doesn't offer (e.g. `/compact` or `/model` where gated off) is not handled
   locally: a skill of the same name runs, otherwise the text is sent. `/side`
-  is the exception: outside Codex native it always opens a side chat. A native
-  terminal side chat shows no menu and sends slash text to the vendor TUI.
+  is the exception: outside Codex native it always opens a side chat. Where it is
+  offered, a bare `/side` opens an empty side-chat tab at once on every harness,
+  and its first question creates the side chat; `/side <question>` creates it
+  before the tab opens. A native terminal side chat shows no menu and sends slash text to the vendor TUI.
   Claude Code and Codex native sessions offer `/clear` only when `/v1/info`
   lists `clear` in `session_event_types`; claude-sdk sessions only when it
   reports `session_claude_sdk_clear`. Otherwise a typed `/clear` goes to the
@@ -454,10 +456,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`web/src/components/composer/useComposerAddPaletteCommands.test.tsx`).
 - `mobile-labels`: on narrow screens labels collapse to icons without
   overlapping the stop button.
-- `space-quotes`: selecting text inside a space offers **Reply**, **Ask in
-  side chat** and **Add comment**; the first two quote the selection, with where it
+- `space-quotes`: selecting text inside a space, with the mouse, the keyboard or
+  touch, offers **Reply**, **Ask in side chat** and **Add comment**; the first two
+  quote the selection, with where it
   is in the space, in the session's composer or a side chat, and the third saves a
-  comment on it in the space's Comments. New session opened from a full screen
+  comment on it in the space's Comments. Scrolling the space does not dismiss them;
+  Escape and a collapsing selection do. New session opened from a full screen
   space keeps the space full screen; its **Create session** menu holds the
   host, permission and harness pickers in one row and starts the session there.
   While a space fills the screen beside a session, **Reply** keeps it there:
@@ -1328,7 +1332,10 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   `tests/browser_ui/chat/test_composer_fast_toggle.py::test_fast_control_keeps_send_and_stop_inside_phone_composer`
   checks 375–430 px widths, hidden model/permission labels, send/stop geometry,
   and both the two-tier toggle and three-tier menu on both composer surfaces.
-- **`space-quotes`:** no browser test drives it.
+- **`space-quotes`:** `tests/e2e_ui/spaces/test_space_selection_actions.py` drives
+  keyboard selection to the actions, and touch only as a tap-focused, programmatic
+  selection; native long-press and selection-handle behavior is not verified. No
+  browser test drives the quote reaching the composer.
   `web/src/lib/spaceComposerQuotes.test.tsx` covers quotes reaching the session's
   composer once it can take them, `web/src/pages/ChatPage.composer.test.tsx` the
   composer accepting a queued quote, `web/src/components/chat/SelectionPopup.test.tsx`

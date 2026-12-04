@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, memo, Suspense } from "react";
 import { ReloadNotice } from "@/components/ReloadNotice";
 import { KeyboardShortcutsDialog } from "@/components/KeyboardShortcutsDialog";
 import { ImportReviewGate } from "@/components/onboarding/HostImportReview";
@@ -79,7 +79,7 @@ export interface AppShellOverlaysProps {
  * reference, host import prompts, the command palette, the recent-sessions
  * switcher and the toast stack.
  */
-export function AppShellOverlays({
+export const AppShellOverlays = memo(function AppShellOverlays({
   isEmbedded,
   serverInfo,
   sessionSearch,
@@ -181,7 +181,7 @@ export function AppShellOverlays({
       />
     </>
   );
-}
+});
 
 /** Reads the rows itself, so a row update re-renders the Link a PR picker but not the overlays. */
 function LoadedPullRequestLinkOverlays({ sessionId }: { sessionId: string | undefined }) {

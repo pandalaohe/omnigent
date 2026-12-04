@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   FolderIcon,
   LightbulbIcon,
@@ -42,7 +42,7 @@ function ActionText({ label, description }: { label: string; description: string
   );
 }
 
-export function ComposerAddMenu({
+export const ComposerAddMenu = memo(function ComposerAddMenu({
   disabled,
   onAttach,
   attachDisabled = false,
@@ -372,4 +372,4 @@ export function ComposerAddMenu({
       </PickerShell>
     </>
   );
-}
+});

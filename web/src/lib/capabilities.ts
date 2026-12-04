@@ -448,6 +448,11 @@ export interface ServerInfo {
    * ones they opened. Absent on older servers, which list them.
    */
   space_shared_listing?: boolean;
+  /**
+   * The server keeps an unsent build as a draft (`draft` on a space). Absent on older servers,
+   * where leaving New session removes the space it made.
+   */
+  space_drafts?: boolean;
   /** Spaces can be shared with the caller at all (Shared with you); absent on older servers. */
   space_shared_list?: boolean;
   /**
@@ -1017,6 +1022,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       space_templates: data.space_templates === true,
       space_template_links: data.space_template_links === true,
       space_shared_listing: data.space_shared_listing !== false,
+      space_drafts: data.space_drafts === true,
       space_shared_list: data.space_shared_list === true,
       session_title_instructions: data.session_title_instructions === true,
       admin_view: data.admin_view === true,

@@ -10,7 +10,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { CHANGED_SORT_OPTIONS } from "./fileTree/changedSortOptions";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "@/lib/routing";
 import { useSession } from "@/hooks/useSession";
 import { useSandboxStarting } from "@/hooks/useSessionReconnect";
@@ -277,7 +277,7 @@ function unreachableMessage(error: PathUnreachableError): string {
  * Uploaded/attached files are rendered inline in the message thread and are
  * intentionally not listed here.
  */
-export function FilesPanel({
+export const FilesPanel = memo(function FilesPanel({
   conversationId: sessionId,
   onFileSelect,
   flatView,
@@ -864,4 +864,4 @@ export function FilesPanel({
       </section>
     </div>
   );
-}
+});

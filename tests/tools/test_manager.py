@@ -424,6 +424,8 @@ def _make_spec(
     skills: list[SkillSpec] | None = None,
     mcp_servers: list[MCPServerConfig] | None = None,
     local_tools: list[LocalToolInfo] | None = None,
+    *,
+    spaces: bool = True,
 ) -> AgentSpec:
     """
     Create a minimal ``AgentSpec`` with the given skills,
@@ -435,6 +437,8 @@ def _make_spec(
         no MCP servers.
     :param local_tools: Local tool infos, or ``None`` for
         no local tools.
+    :param spaces: Whether the spaces tool group is on. Its framework skill
+        carries references, so tests that count resource readers turn it off.
     :returns: An ``AgentSpec`` with ``spec_version=1``.
     """
     return AgentSpec(
@@ -446,6 +450,7 @@ def _make_spec(
         # ~/.claude/skills and every .claude/skills above cwd, and these tests
         # assert on whatever the developer happens to have installed.
         skills_filter="none",
+        tool_groups=ToolGroupsConfig(spaces=spaces),
     )
 
 
@@ -544,7 +549,7 @@ def test_schemas_include_read_skill_file_with_resources(
     has bundled resource files.
     """
     mgr = ToolManager(
-        _make_spec([skill_with_resources]),
+        _make_spec([skill_with_resources], spaces=False),
     )
     schemas = mgr.get_tool_schemas()
     names = [s["function"]["name"] for s in schemas]
@@ -566,7 +571,7 @@ def test_schemas_exclude_read_skill_file_without_resources(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     mgr = ToolManager(
-        _make_spec([skill_no_resources]),
+        _make_spec([skill_no_resources], spaces=False),
     )
     schemas = mgr.get_tool_schemas()
     names = [s["function"]["name"] for s in schemas]
@@ -587,7 +592,7 @@ def test_schemas_empty_when_no_skills(
     # skills/resources to the check.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    mgr = ToolManager(_make_spec([]))
+    mgr = ToolManager(_make_spec([], spaces=False))
     assert _non_lifecycle_schemas(mgr) == []
 
 
@@ -1140,7 +1145,7 @@ def test_client_tools_registered_in_schemas(
     # extra tool schemas to the count below.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    spec = _make_spec()
+    spec = _make_spec(spaces=False)
     mgr = ToolManager(
         spec,
         client_tool_specs=[
@@ -1246,7 +1251,7 @@ def test_client_tools_none_equivalent_to_empty(
     # extra tool schemas to the empty-list check.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
-    spec = _make_spec()
+    spec = _make_spec(spaces=False)
     mgr_none = ToolManager(spec, client_tool_specs=None)
     mgr_empty = ToolManager(spec, client_tool_specs=[])
 
@@ -1567,7 +1572,7 @@ def test_local_tools_skipped_without_workdir(
         path="tools/python/some_tool.py",
         language="python",
     )
-    spec = _make_spec(local_tools=[info])
+    spec = _make_spec(local_tools=[info], spaces=False)
     # workdir=None (default) — should not raise.
     mgr = ToolManager(spec)
     # Excluding the always-present lifecycle tool

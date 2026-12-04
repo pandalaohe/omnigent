@@ -21,7 +21,7 @@ import { isElectronShell, startSystemDictation, supportsSystemDictation } from "
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { Loader2Icon, MicIcon, MicOffIcon, SquareIcon } from "lucide-react";
-import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
+import { type RefObject, memo, useCallback, useEffect, useRef, useState } from "react";
 
 // Local-only types; speech-input.tsx already augments Window globally.
 interface SpeechRecognitionLike {
@@ -164,7 +164,7 @@ const getUnavailableReason = ({
     : "This browser doesn't support speech recognition and server dictation is unavailable. Switch to a third-party provider in Settings › Voice input.";
 };
 
-export const ComposerMicButton = ({
+export const ComposerMicButton = memo(function ComposerMicButton({
   onTranscript,
   className,
   onInterim,
@@ -178,7 +178,7 @@ export const ComposerMicButton = ({
   inputRef,
   questionCard = false,
   onVoiceEnd,
-}: ComposerMicButtonProps) => {
+}: ComposerMicButtonProps) {
   // Server streaming is primary when configured (default: server-first); when
   // the server advertises no dictation engine, falls back to Web Speech or
   // macOS Dictation. Browser-first tries Web Speech (or macOS Dictation in
@@ -1293,4 +1293,4 @@ export const ComposerMicButton = ({
       </Button>
     </KeyboardShortcutTooltip>
   );
-};
+});

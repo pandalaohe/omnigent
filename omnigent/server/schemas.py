@@ -4572,6 +4572,10 @@ class SessionListItem(BaseModel):
         counted in this row's Needs response state (own and live direct
         children); changes when a new prompt appears, stable otherwise.
         ``None`` when the in-memory index holds none.
+    :param pending_elicitations_revision: Changes on every park and resolve
+        of this session's prompts, so a client sees a re-asked prompt even when
+        the count reads the same. Clients fall back to the count and
+        ``updated_at`` when a server omits it.
     :param background_work_running: ``True`` while work outlives the
         session's ended turn, such as a background shell or a Codex goal that
         keeps running between turns. The sidebar shows such a session as
@@ -4677,6 +4681,10 @@ class SessionListItem(BaseModel):
     pending_elicitations_count: int = 0
     child_pending_elicitations_count: int = 0
     pending_elicitation_key: str | None = None
+    # Changes on every park and resolve of this session's prompts, even when the
+    # count reads the same (a re-ask within one stream tick). Clients key their
+    # prompt snapshot on it. Absent from older servers.
+    pending_elicitations_revision: int = 0
     background_work_running: bool = False
     blocked_on: str | None = None
     workspace: str | None = None

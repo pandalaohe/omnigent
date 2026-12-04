@@ -2793,22 +2793,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             child ids. Parents with no direct sub-agent children, or ids
             that do not exist, map to an empty list.
         """
+        if not parent_conversation_ids:
+            return {}
+        with self._conv_session("list_child_conversation_ids_by_parent") as ap_sess:
+            return self._child_conversation_ids_by_parent(ap_sess, parent_conversation_ids)
+
+    def _child_conversation_ids_by_parent(
+        self, ap_sess: Session, parent_conversation_ids: list[str]
+    ) -> dict[str, list[str]]:
         unique_ids = list(dict.fromkeys(parent_conversation_ids))
         result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
         if not unique_ids:
             return result
-
-        with self._conv_session("list_child_conversation_ids_by_parent") as ap_sess:
-            rows = ap_sess.execute(
-                select(SqlConversation.parent_conversation_id, SqlConversation.id)
-                .where(SqlConversation.workspace_id == current_workspace_id())
-                .where(SqlConversation.parent_conversation_id.in_(unique_ids))
-                .order_by(
-                    SqlConversation.parent_conversation_id,
-                    desc(SqlConversation.created_at),
-                    desc(self._tiebreaker_col),
-                )
-            ).all()
+        rows = ap_sess.execute(
+            select(SqlConversation.parent_conversation_id, SqlConversation.id)
+            .where(SqlConversation.workspace_id == current_workspace_id())
+            .where(SqlConversation.parent_conversation_id.in_(unique_ids))
+            .order_by(
+                SqlConversation.parent_conversation_id,
+                desc(SqlConversation.created_at),
+                desc(self._tiebreaker_col),
+            )
+        ).all()
         for parent_id, child_id in rows:
             if parent_id is not None:
                 result[parent_id].append(child_id)
@@ -13458,27 +13464,26 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 
-        def subtree_ids_in(session: Session) -> list[str]:
-            cte = (
-                select(SqlConversation.id)
-                .where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id == conversation_id,
-                )
-                .cte(name="subtree", recursive=True)
-            )
-            cte = cte.union_all(
-                select(SqlConversation.id).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.parent_conversation_id == cte.c.id,
-                )
-            )
-            return [
-                cast(str, result[0]) for result in session.execute(select(cte.c.id)).fetchall()
-            ]
+        def _subtree_ids_in(ap_sess: Session) -> list[str]:
+            # One query per tree level, not a recursive CTE: MySQL 8.4 fails a recursive
+            # CTE with error 1146 when its temporary table has to be created on disk.
+            ids = [conversation_id]
+            seen_ids = {conversation_id}
+            level_ids = [conversation_id]
+            while level_ids:
+                children_by_parent = self._child_conversation_ids_by_parent(ap_sess, level_ids)
+                level_ids = [
+                    child_id
+                    for child_ids in children_by_parent.values()
+                    for child_id in child_ids
+                    if child_id not in seen_ids
+                ]
+                seen_ids.update(level_ids)
+                ids.extend(level_ids)
+            return ids
 
         with self._conv_session("delete_conversation_subtree") as session:
-            expected_ids = subtree_ids_in(session)
+            expected_ids = _subtree_ids_in(session)
         if not expected_ids:
             return False
         with self._session("delete_conversation_hosts") as session:
@@ -13495,12 +13500,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if host_id is not None
                 }
             )
-
         def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str]] | None:
             row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if not row:
                 return None
-            subtree_ids = subtree_ids_in(ap_sess)
+            subtree_ids = _subtree_ids_in(ap_sess)
             if set(subtree_ids) != set(expected_ids):
                 raise OmnigentError(
                     "Session tree changed during deletion; retry",
@@ -13533,7 +13537,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "Worktree removal is unresolved; retry deletion after host confirmation",
                     code=ErrorCode.CONFLICT,
                 )
-            origins = ap_sess.scalars(
+            # Keep origin capture in the same snapshot as the existing subtree deletion.
+            origin_task_ids = ap_sess.scalars(
                 select(SqlConversationLabel.value).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
                     SqlConversationLabel.conversation_id.in_(subtree_ids),
@@ -13542,7 +13547,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).all()
             retained_tasks = {
                 continued_sandbox_host_id(task_id, current_workspace_id()): task_id
-                for task_id in origins
+                for task_id in origin_task_ids
+                if task_id is not None
             }
             delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))
             ap_sess.execute(

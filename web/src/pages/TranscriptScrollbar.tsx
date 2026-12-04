@@ -10,7 +10,7 @@
 // range exists onto the whole track, so a 30px range sent it flying end to end
 // on a single wheel tick.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { pauseQuestionCardScroll } from "@/components/ai-elements/conversation";
 import { cn } from "@/lib/utils";
 
@@ -86,7 +86,7 @@ export function splitThumbMove(
   return { overshootPx: overshootPx + repaid, scrollPx: movedPx - repaid };
 }
 
-export function TranscriptScrollbar({
+export const TranscriptScrollbar = memo(function TranscriptScrollbar({
   scroller,
   // Top inset of the track. Defaults to clearing the floating ChatHeader; when
   // the Plan accordion is pinned above, the scroll container already starts
@@ -252,4 +252,4 @@ export function TranscriptScrollbar({
       />
     </div>
   );
-}
+});

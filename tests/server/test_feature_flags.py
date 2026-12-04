@@ -40,6 +40,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
             Feature.USER_INBOX,
+            Feature.WORKFLOWS,
             Feature.WORKSPACE_CONTENT_SEARCH,
         }
     )
@@ -60,7 +61,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": False,
         "chat_composer_codemirror": False,
-        "workflows": False,
+        "workflows": True,
         "session_overview": False,
         "project_kanban": True,
         "vega_lite_charts": False,
@@ -114,6 +115,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -141,6 +143,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     ],
 )
@@ -163,6 +166,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "sidebar_grouping_ui",
         "usage_page",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     } - {feature}
 
@@ -185,6 +189,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 
@@ -246,6 +251,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "sibling_sessions",
         "sidebar_grouping_ui",
         "user_inbox",
+        "workflows",
         "workspace_content_search",
     )
 

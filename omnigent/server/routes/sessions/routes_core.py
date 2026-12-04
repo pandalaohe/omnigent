@@ -6421,7 +6421,9 @@ def register_core_routes(
             agent_names_by_id, harnesses_by_id = await asyncio.to_thread(
                 _session_agent_metadata, list_batch, batch.agents_by_id
             )
-            pending_counts = pending_elicitations.counts_for(conv_ids)
+            pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(
+                conv_ids
+            )
             own_pending_ids = pending_elicitations.latest_ids_for(conv_ids)
             pull_requests = _pull_requests_from_summaries(batch.pull_request_summaries)
             # Preview excerpts ride one batched message read capped by the page
@@ -6482,6 +6484,7 @@ def register_core_routes(
                     user_is_admin=user_is_admin,
                     permissions_enabled=permission_store is not None,
                     pending_count=pending_counts.get(conv.id, 0),
+                    pending_revision=pending_revisions.get(conv.id, 0),
                     child_pending_count=child_pending.counts.get(conv.id, 0),
                     pending_key=_pending_elicitation_key(
                         own_pending_ids.get(conv.id),
@@ -7192,7 +7195,7 @@ def register_core_routes(
             _pull_requests_for(conv_ids),
         )
         agent_names_by_id, harnesses_by_id = agent_metadata
-        pending_counts = pending_elicitations.counts_for(conv_ids)
+        pending_counts, pending_revisions = pending_elicitations.counts_and_revisions_for(conv_ids)
         own_pending_ids = pending_elicitations.latest_ids_for(conv_ids)
         all_child_ids = {child_id for ids in child_ids_by_parent.values() for child_id in ids}
         child_rows = (
@@ -7233,6 +7236,7 @@ def register_core_routes(
                     own_pending_ids.get(conv.id),
                     child_pending.latest_ids_by_parent.get(conv.id, []),
                 ),
+                pending_revision=pending_revisions.get(conv.id, 0),
                 child_session_ids=child_ids_by_parent[conv.id],
                 comments_fingerprint=comments_fingerprints.get(conv.id),
                 activity_unverified_child_ids=activity_unverified_child_ids,

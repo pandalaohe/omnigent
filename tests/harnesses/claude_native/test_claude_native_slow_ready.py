@@ -45,8 +45,16 @@ if startup in {"dead", "dead-no-status"}:
     raise SystemExit(1)
 print("Starting Claude Code...", flush=True)
 time.sleep(1.0)
-draft = "\n".join(f"OLD {index}" for index in range(8)) if startup.startswith("stale-") else ""
-box = _InputBox("bash" if startup == "stale-shell-frame" else "prompt", draft)
+draft = (
+    "\n".join(f"OLD {index}" for index in range(8))
+    if startup.startswith("stale-") or startup == "late-capped-draft"
+    else ""
+)
+box = _InputBox(
+    "bash" if startup == "stale-shell-frame" else "prompt",
+    draft,
+    box_rows=3 if startup == "late-capped-draft" else None,
+)
 
 
 def render(*_args):
@@ -104,6 +112,7 @@ while True:
         "exit-after-ready",
         "stale-frame",
         "stale-shell-frame",
+        "late-capped-draft",
     ],
 )
 @pytest.mark.timeout(20)
@@ -196,7 +205,7 @@ def test_first_message_survives_slow_terminal_startup(
                 assert time.monotonic() - started_at[0] >= 1.0
                 assert json.loads(delivered.read_text()) == [["prompt", "FIRST_PROMPT_DELIVERED"]]
                 assert bridge._claude_pane_state(str(socket_path), "main").alive
-            elif startup.startswith("stale-"):
+            elif startup.startswith("stale-") or startup == "late-capped-draft":
                 # The injected budget now also covers draft clearing and submit verification.
                 bridge.inject_user_message(bridge_dir, content="ONLY_NEW_INPUT", timeout_s=8.0)
                 assert json.loads(delivered.read_text()) == [["prompt", "ONLY_NEW_INPUT"]]
@@ -212,7 +221,7 @@ def test_first_message_survives_slow_terminal_startup(
                     text=True,
                     timeout=5,
                 )
-                assert geometry.stdout.strip() == "6"
+                assert geometry.stdout.strip() == ("24" if startup == "late-capped-draft" else "6")
             elif startup == "exit-after-ready":
                 caplog.set_level(logging.WARNING)
                 with pytest.raises(RuntimeError, match="tmux command failed"):
