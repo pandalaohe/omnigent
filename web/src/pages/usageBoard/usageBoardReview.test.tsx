@@ -453,8 +453,7 @@ describe("Pools signals", () => {
     host.freshness = "old";
     mocks.overview.current = { ...LOADED, data };
     renderBoard();
-    const section = screen.getByText("Reported by host").closest("details")!;
-    section.open = true;
+    const section = screen.getByText("Current host accounts").closest("details")!;
     const entry = within(section).getByRole("button", {
       name: /workstation.*Codex.*Stale reading/,
     });

@@ -12,7 +12,7 @@ export type AnalysisDimension = "account" | "pool" | "model";
 export type AnalysisGroup = AnalysisDimension | "card" | "host" | "agent";
 export interface AnalysisFilter {
   group: AnalysisGroup;
-  range: "today" | "d7" | "d30" | "d90" | "custom";
+  range: "today" | "h24" | "d7" | "d30" | "d90" | "custom";
   tz: string;
   account: string[];
   model: string[];
@@ -501,7 +501,7 @@ export interface AnalysisPresentation {
   }[];
 }
 export function analysisValueText(
-  value: AnalysisValue | null | undefined,
+  value: (Partial<AnalysisValue> & Pick<AnalysisValue, "state" | "currency">) | null | undefined,
   unit: "money" | "ratio" | "percent" | "quota" | "number" = "money",
 ): string {
   if (!value?.formatted?.low || value.state === "unknown") return t("overviewUnknown");

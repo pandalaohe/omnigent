@@ -44,6 +44,7 @@ export function getAnalysisSections() {
 function getRangeLabels(): Record<AnalysisRange, string> {
   return {
     today: t("today"),
+    h24: t("hours24"),
     d7: t("overviewWeek"),
     d30: t("overviewMonth"),
     d90: t("days90"),

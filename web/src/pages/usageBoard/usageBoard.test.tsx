@@ -234,6 +234,49 @@ describe("board", () => {
     expect(await screen.findByRole("heading", { level: 2, name: "Codex" })).toBeTruthy();
   });
 
+  it("shows server spend in four ordered links and passes only visible accounts", async () => {
+    mocks.overview.current = { ...LOADED, data: usageBoardData() };
+    mocks.board.current = { ...mocks.board.current, hidden: ["codex"] };
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "https://example.test");
+      if (url.pathname.endsWith("/activity")) return Response.json({ accounts: [] });
+      if (!url.pathname.endsWith("/activity/spend")) return Response.json({}, { status: 404 });
+      expect(url.searchParams.getAll("board_account")).toEqual(
+        usageBoardData()
+          .accounts.map(({ id }) => id)
+          .filter((id) => id !== "codex")
+          .sort(),
+      );
+      return Response.json(
+        Object.fromEntries(
+          ["d30", "today", "h24", "d7"].map((range, index) => [
+            range,
+            {
+              currency: "USD",
+              state: index === 2 ? "partial" : "exact",
+              formatted: { low: `${index + 10}.00`, high: index === 2 ? null : `${index + 10}.00` },
+            },
+          ]),
+        ),
+      );
+    });
+    try {
+      renderRoute("/usage/board?theme=dark&focus=codex");
+      const spend = await screen.findByTestId("usage-pool-spend");
+      await within(spend).findByText("≥$12.00");
+      const links = within(spend).getAllByRole("link");
+      expect(links.map((link) => link.getAttribute("href"))).toEqual([
+        "/usage/board/analysis?theme=dark",
+        "/usage/board/analysis?range=today&theme=dark",
+        "/usage/board/analysis?range=h24&theme=dark",
+        "/usage/board/analysis?range=d7&theme=dark",
+      ]);
+      expect(links[0]).toHaveTextContent("$10.00");
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it("says an unknown account is gone rather than rendering an empty page", async () => {
     mocks.overview.current = { ...LOADED, data: usageBoardData() };
     renderRoute("/usage/board/nobody");

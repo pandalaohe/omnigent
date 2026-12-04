@@ -38,7 +38,7 @@ class AnalysisFilter:
         if any(name in query for name in ("dimension", "selection", "exclude", "pool", "card")):
             raise ValueError("Use one selection format")
         group, key, tz = one("group"), one("range"), one("tz", "UTC")
-        if group not in DIMENSIONS or key not in {"today", "d7", "d30", "d90", "custom"}:
+        if group not in DIMENSIONS or key not in {"today", "h24", "d7", "d30", "d90", "custom"}:
             raise ValueError("Use one selection format")
         assert isinstance(tz, str)
         today = datetime.fromtimestamp(now, ZoneInfo(tz)).date()

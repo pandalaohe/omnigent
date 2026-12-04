@@ -43,12 +43,14 @@ from omnigent.server.usage_requests import (
 )
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.usage_hours_store import UsageReadLimit
 from omnigent.usage.contract import (
     UsageActivityView,
     UsageAnalysisHoursView,
     UsageAnalysisV2View,
     UsageAnalysisView,
     UsageOverview,
+    UsagePoolSpendView,
     UsageReport,
     UsageReportV2,
     WriteOutcome,
@@ -625,6 +627,29 @@ def create_agent_quota_router(
             chart=chart,
             board_accounts=set(board_account) if board_account else None,
         )
+
+    @router.get("/me/usage/activity/spend", response_model=UsagePoolSpendView)
+    async def read_activity_spend(
+        request: Request,
+        board_account: Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=64)]],
+            Query(min_length=1, max_length=256),
+        ],
+        tz: str = "UTC",
+    ) -> Response:
+        require_usage()
+        from omnigent.usage.analysis_v2 import read_pool_spend
+
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        try:
+            spend = await asyncio.to_thread(
+                read_pool_spend, service, owner, set(board_account), tz, evidence=evidence_service
+            )
+        except (ValueError, ZoneInfoNotFoundError):
+            raise HTTPException(422, "Invalid usage timezone") from None
+        except UsageReadLimit:
+            raise HTTPException(503, "Usage spend is unavailable for this selection") from None
+        return JSONResponse(spend.model_dump(), headers={"Cache-Control": "private, no-store"})
 
     @router.get("/me/usage/issues", operation_id="read_activity_v1_me_usage_issues_get")
     async def read_issues(
