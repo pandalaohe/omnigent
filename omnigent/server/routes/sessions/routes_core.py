@@ -3151,8 +3151,8 @@ def register_core_routes(
         request: Request,
         session_id: str,
         *,
-        host_id: str,
-        workspace: str,
+        host_id: str | None,
+        workspace: str | None,
         git_branch: str | None,
         worktree: str | None,
         labels: dict[str, str] | None,
@@ -3160,6 +3160,9 @@ def register_core_routes(
     ) -> None:
         """
         Undo a refused sandbox move: old binding, then launch, then claim.
+
+        A refused attach had no host to restore: its first step only restores
+        labels, and the session ends with no host.
 
         Each step is best effort and runs even if an earlier one fails; the
         caller re-raises the refusal, which is the error to report. Whether this
@@ -3180,8 +3183,8 @@ def register_core_routes(
 
         :param request: The request whose move is being rolled back.
         :param session_id: The session the move unbound, e.g. ``"conv_abc123"``.
-        :param host_id: The host it was bound to before the move.
-        :param workspace: Its working directory on that host.
+        :param host_id: The host it was bound to before the move, or ``None`` for an attach.
+        :param workspace: Its working directory on that host, or ``None`` for an attach.
         :param git_branch: Its worktree branch there, or ``None``.
         :param worktree: Its worktree root when different from the working directory.
         :param labels: The sandbox labels the move removed, or ``None``.
@@ -3194,23 +3197,26 @@ def register_core_routes(
         holds_claim = current is not None and current.runner_id == claim
         if holds_claim:
             try:
-                try:
-                    await asyncio.to_thread(
-                        conversation_store.set_host_id,
-                        session_id,
-                        host_id,
-                        workspace,
-                        git_branch,
-                        worktree=worktree,
-                        expected_runner_id=claim,
-                    )
-                except ValueError:
-                    now = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-                    if now is None or now.runner_id != claim:
-                        # The claim is gone, which only an expired lease allows:
-                        # the session is another host's, and nothing here is this move's.
-                        holds_claim = False
-                    raise
+                if host_id is not None and workspace is not None:
+                    try:
+                        await asyncio.to_thread(
+                            conversation_store.set_host_id,
+                            session_id,
+                            host_id,
+                            workspace,
+                            git_branch,
+                            worktree=worktree,
+                            expected_runner_id=claim,
+                        )
+                    except ValueError:
+                        now = await asyncio.to_thread(
+                            conversation_store.get_conversation, session_id
+                        )
+                        if now is None or now.runner_id != claim:
+                            # The claim is gone, which only an expired lease allows:
+                            # the session is another host's, and nothing here is this move's.
+                            holds_claim = False
+                        raise
                 if labels is not None:
                     # A launch refused after writing its own sandbox labels leaves them.
                     restored = await asyncio.to_thread(
@@ -5520,6 +5526,14 @@ def register_core_routes(
         user_id = _require_user(request, auth_provider)
 
         def _list_union() -> list[SessionProjectSummary]:
+            source = (
+                request.app.state.agent_session_scope.source(request)
+                if agent_scope_enabled(request)
+                else None
+            )
+            project_ids = (
+                {project_id for _, project_id in source.sessions} if source is not None else None
+            )
             # First-class first so its id wins when a name exists in both.
             by_name: dict[str, SessionProjectSummary] = {}
             archived_names: set[str] = set()
@@ -5529,6 +5543,8 @@ def register_core_routes(
                     proj.name for proj in all_projects if proj.archived_at is not None
                 }
                 for proj in all_projects:
+                    if project_ids is not None and proj.id not in project_ids:
+                        continue
                     if archived and proj.archived_at is None:
                         continue
                     if not archived and not include_archived and proj.archived_at is not None:
@@ -5564,10 +5580,7 @@ def register_core_routes(
                     )
             # Legacy path: label-derived projects (id=None unless already first-class).
             legacy_names = (
-                []
-                if agent_scope_enabled(request)
-                and request.app.state.agent_session_scope.source(request) is not None
-                else conversation_store.list_projects(owned_by=user_id)
+                [] if source is not None else conversation_store.list_projects(owned_by=user_id)
             )
             for name in sorted(legacy_names):
                 if not archived and (include_archived or name not in archived_names):
@@ -11440,6 +11453,11 @@ def register_core_routes(
         a message sent meanwhile waits for the launch rather than relaunching
         on the old host.
 
+        A session with no host and no runner (an import, or one a failed move
+        left unbound) has nothing to move from, so the same request attaches a
+        sandbox instead: no old host is read or detached, and a failed launch
+        leaves the session without a host.
+
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session to move, e.g. ``"conv_abc123"``.
         :param body: The validated :class:`SessionManagedHostRequest`.
@@ -11448,9 +11466,9 @@ def register_core_routes(
         :raises OmnigentError: 403/404 unless the caller owns the session;
             400 for a sub-agent or side chat, a session with no agent, one
             already on a sandbox, or a sandbox this server has not configured;
-            409 while a runner is bound, for a session with no host (such as
-            one already moving), if the binding changed during the move, or
-            if ``body.host_id`` is taken.
+            409 while a runner is bound, while a sandbox is already starting
+            for a session with no host, if the binding changed during the
+            move, or if ``body.host_id`` is taken.
         """
         user_id = _get_user_id(request, auth_provider)
         await _require_access(
@@ -11476,7 +11494,11 @@ def register_core_routes(
                 'PATCH /v1/sessions/{session_id} and {"runner_id": ""}.',
                 code=ErrorCode.CONFLICT,
             )
-        if conv.host_id is None or conv.workspace is None:
+        # With no host or runner there is nothing to move from, so the request
+        # attaches a sandbox. A mid-move session also has no host but holds a
+        # runner claim, which the check above already refuses.
+        attach = conv.host_id is None
+        if not attach and conv.workspace is None:
             raise OmnigentError(
                 "This session has no host to move from: it is already moving to a "
                 "sandbox, or it needs resuming on a machine.",
@@ -11484,7 +11506,16 @@ def register_core_routes(
             )
         previous_host_id, previous_workspace = conv.host_id, conv.workspace
         host_store = getattr(request.app.state, "host_store", None)
-        if host_store is not None:
+        if attach:
+            managed_launches = getattr(request.app.state, "managed_launches", None)
+            in_flight = managed_launches.get(session_id) if managed_launches is not None else None
+            # Best effort: the tracker is per process, the claim below is the guard.
+            if in_flight is not None and not in_flight.settled.is_set():
+                raise OmnigentError(
+                    "A sandbox is already starting for this session.",
+                    code=ErrorCode.CONFLICT,
+                )
+        elif host_store is not None and previous_host_id is not None:
             current_host = await asyncio.to_thread(host_store.get_host, previous_host_id)
             # Nothing would tear the old sandbox down once the session leaves it.
             if current_host is not None and current_host.sandbox_provider is not None:
@@ -11493,15 +11524,32 @@ def register_core_routes(
                     "moving it to another sandbox is not supported.",
                     code=ErrorCode.INVALID_INPUT,
                 )
-        # A profiled sandbox binds its profile at session create, which
-        # a move doesn't have; refuse before the session is touched.
         sandbox_config = getattr(request.app.state, "sandbox_config", None)
-        target_config = (
-            sandbox_config.for_provider(body.sandbox_provider)
-            if sandbox_config is not None
-            else None
-        )
-        if target_config is not None and target_config.manages_profiles:
+        if attach:
+            # The launch resolves the provider's default profile for a session
+            # with none; a saved profile is immutable, so the provider must match it.
+            profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
+            saved_profile = (
+                await asyncio.to_thread(profile_catalog.get_session_snapshot, session_id)
+                if profile_catalog is not None
+                else None
+            )
+            requested_provider = body.sandbox_provider or (
+                sandbox_config.default.provider if sandbox_config is not None else None
+            )
+            if saved_profile is not None and saved_profile["provider"] != requested_provider:
+                raise OmnigentError(
+                    f"This session already has a sandbox profile for "
+                    f"'{saved_profile['provider']}'; attach a sandbox from that provider.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        elif (
+            sandbox_config is not None
+            and (target_config := sandbox_config.for_provider(body.sandbox_provider)) is not None
+            and target_config.manages_profiles
+        ):
+            # A profiled sandbox binds its profile at session create, which
+            # a move doesn't have; refuse before the session is touched.
             raise OmnigentError(
                 "This sandbox provider uses sandbox profiles, so a session can't be "
                 "moved onto it. Fork the session onto it instead.",
@@ -11592,7 +11640,7 @@ def register_core_routes(
                 workspaces=[body.workspace] if body.workspace is not None else [],
                 requested_host_id=body.host_id,
                 held_runner_id=claim,
-                before_start=detach_old_host,
+                before_start=None if attach else detach_old_host,
             )
         except BaseException as exc:
 

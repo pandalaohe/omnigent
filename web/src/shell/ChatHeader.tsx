@@ -775,8 +775,9 @@ export function ChatHeader({
           ? "h-12 border-b border-border/80 bg-background px-1.5 py-0"
           : "h-11 px-2.5 py-1",
         (conversationId || hasPageTitle) && !isMobile && "session-header-glass",
-        // On desktop a page title gets a taller header, with room above it for hover toolbars.
-        hasPageTitle && "md:h-26 md:pt-8 md:pb-0",
+        // On desktop a page title sits below the sidebar controls.
+        hasPageTitle &&
+          "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -794,10 +795,8 @@ export function ChatHeader({
           sidebar row — on a phone the sidebar is collapsed and the
           nesting is invisible, so this affordance is the only way
           out of a child session without opening the sidebar. */}
-      {/* With the sidebar closed this slot reaches the window corner,
-          where the macOS Electron shell's traffic lights float — drop
-          just this slot below them (the right action cluster stays up
-          in the title-bar strip). Inert outside the shell (index.css). */}
+      {/* Collapsed session titles clear the macOS title-bar controls horizontally.
+          Page titles already sit below that row (inert outside Electron shell). */}
       {isPhoneShell ? (
         <PhoneShellHeaderSlot
           sessionId={conversationId ?? null}
@@ -808,7 +807,7 @@ export function ChatHeader({
           className={cn(
             "flex min-w-0 items-center gap-1 md:gap-6",
             isMobile && "flex-1",
-            !sidebarOpen && !canvas && "traffic-light-clearance",
+            !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
           )}
         >
           {!sidebarOpen &&
@@ -831,11 +830,18 @@ export function ChatHeader({
                 </span>
               </MobileHeaderButtonGroup>
             ) : (
-              <SidebarOpenButton
-                onOpenSidebar={onOpenSidebar}
-                settingsMode={settingsMode}
-                componentId="chat.header.open_sidebar"
-              />
+              <div
+                className={cn(
+                  "contents",
+                  hasPageTitle && "md:absolute md:top-0 md:left-4 md:flex md:h-12 md:items-center",
+                )}
+              >
+                <SidebarOpenButton
+                  onOpenSidebar={onOpenSidebar}
+                  settingsMode={settingsMode}
+                  componentId="chat.header.open_sidebar"
+                />
+              </div>
             ))}
           {canvas?.compact && (
             <Button

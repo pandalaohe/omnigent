@@ -922,11 +922,11 @@ def _windows_process_alive(pid: int) -> bool | None:
 
 def process_alive(pid: int) -> bool:
     """
-    Whether ``pid`` names a live, non-zombie process.
+    Whether ``pid`` names a process that has not exited.
 
     Cross-platform replacement for the ``os.kill(pid, 0)`` liveness probe (which
-    behaves differently on Windows). A zombie/defunct process counts as not
-    alive — it has exited and is only awaiting reaping.
+    behaves differently on Windows). A process that has exited counts as not
+    alive, whether it is a zombie or in Linux's dead state during reaping.
 
     :param pid: The process id to probe.
     :returns: True if the process exists and has not exited.
@@ -938,7 +938,7 @@ def process_alive(pid: int) -> bool:
         if win_result is not None:
             return win_result
     try:
-        return bool(psutil.Process(pid).status() != psutil.STATUS_ZOMBIE)
+        return psutil.Process(pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
     except psutil.NoSuchProcess:
         # Includes psutil.ZombieProcess (a NoSuchProcess subclass).
         return False
