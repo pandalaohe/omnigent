@@ -156,7 +156,6 @@ export function CommentsPanel({
   const activeSelectionEnd = activeSelection?.end_index;
   const activeAnchorContent = activeSelection?.anchor_content ?? "";
   const activeCommentId = activeSelection?.comment_id;
-  const activeAnchor = activeSelection?.anchor_content;
   // Counts selections, so a save that finishes after the viewer moved on leaves the new text.
   const selectionGeneration = useRef(0);
   // While a save is in flight the draft is read-only, so its completion can't erase newer text.

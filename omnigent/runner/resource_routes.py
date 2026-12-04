@@ -88,7 +88,6 @@ from omnigent.runner.slow_io import run_provider_cli, run_slow_io
 from omnigent.runner.startup_admission import StartupAdmission
 from omnigent.spec.types import AgentSpec
 from omnigent.terminals.conpty_bridge import bridge_terminal_to_websocket
-from omnigent.terminals.control_bridge import bridge_tmux_control_to_websocket
 from omnigent.terminals.shell_inspection import (
     TERMINAL_SHELL_NOT_FOUND,
     ShellInspection,

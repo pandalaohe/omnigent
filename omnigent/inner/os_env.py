@@ -49,10 +49,9 @@ from omnigent.util.json_types import JsonValue
 
 from . import _proc
 from ._bounded_output import DEFAULT_OUTPUT_CHARS, CapturedOutput
-from ._proc import run_isolated
 from ._shell_request import ShellRequestResult, run_shell_worker
 from .agent_env import strip_desktop_session_env
-from .async_utils import run_sync_on_thread
+from .async_utils import run_sync_cleanup, run_sync_on_thread
 from .credential_proxy import (
     CredentialProxyRuntime,
     CredentialRewriteRule,

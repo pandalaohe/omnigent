@@ -1524,6 +1524,8 @@ def create_scheduled_tasks_router(
             harness_override=source.harness_override,
             preserve_source_permissions=True,
         )
+        from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY
+
         launch_args = (
             role_options[0]
             if role_options is not None
@@ -2937,7 +2939,6 @@ def create_scheduled_tasks_router(
                     )
                 # Runtime initialization checks attachment restoration for every harness.
                 await _source_history_carry(agent)
-                await _require_openable_attachments(existing.source_session_id, agent)
             if switching_to_managed and not keeps_session_sandbox:
                 # A sandbox has no pinned host; its workspace is a repository URL.
                 fields["host_id"] = None

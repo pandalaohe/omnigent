@@ -41,12 +41,13 @@ export const MOBILE_MENU_PIN_IDS = [
   "tasks",
   "side-chats",
   "shells",
+  "show-space",
   "logs",
   "resume",
   "stop",
 ] as const;
 
-export type MobileMenuPinId = (typeof MOBILE_MENU_PIN_IDS)[number];
+export type MobileMenuPinId = (typeof MOBILE_MENU_PIN_IDS)[number] | `space:${string}`;
 
 const KNOWN_PIN_IDS: ReadonlySet<string> = new Set(MOBILE_MENU_PIN_IDS);
 
@@ -57,7 +58,10 @@ const KNOWN_PIN_IDS: ReadonlySet<string> = new Set(MOBILE_MENU_PIN_IDS);
 export const DEFAULT_MOBILE_MENU_PINS: readonly MobileMenuPinId[] = ["shells"];
 
 export function isMobileMenuPinId(value: unknown): value is MobileMenuPinId {
-  return typeof value === "string" && KNOWN_PIN_IDS.has(value);
+  return (
+    typeof value === "string" &&
+    (KNOWN_PIN_IDS.has(value) || (value.startsWith("space:") && value.length > "space:".length))
+  );
 }
 
 /**

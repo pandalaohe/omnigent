@@ -58,7 +58,6 @@ import type {
 } from "@/lib/blocks";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
 import {
-  ATTACHMENT_UPLOAD_FAILED,
   isTerminalCommandInput,
   itemIdsShownBy,
   LIVE_ITEM_PREFIX,
@@ -211,13 +210,16 @@ import type {
   SessionStatus,
 } from "@/lib/types";
 import type { ProviderUsageLimitsSnapshot } from "@/lib/providerUsageLimits";
-import {
-  deleteSessionFile,
-  downloadSessionFile,
-  uploadFile,
-  type FileUploadProgress,
-} from "@/lib/filesApi";
+import { deleteSessionFile, downloadSessionFile, uploadFile } from "@/lib/filesApi";
 import { attachmentFilename, attachmentKey, classifyAttachment } from "@/lib/attachments";
+import {
+  beginUploadProgress,
+  endUploadProgress,
+  reportUploadProgress,
+  uploadProgressKey,
+  useUploadProgressStore,
+} from "./uploadProgress";
+import type { ActiveResponse, UploadFailure } from "./types";
 import { mentionItemPath, mentionMarkerFor } from "@/lib/composerMentions";
 import { insertIntoQuestionCard } from "@/lib/questionCardInput";
 import {
@@ -232,7 +234,6 @@ import {
   sendVerdictFromServer,
   snapshotRefusesSend,
 } from "@/lib/userInputDelivery";
-import type { ActiveResponse } from "./types";
 import { supportsEffortControl, supportsSdkEffortReset } from "@/lib/sessionCapabilities";
 import { fetchHarnessCatalog, isAcpHarness, type HarnessCatalog } from "@/lib/agentLabels";
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
@@ -315,8 +316,10 @@ export interface SendOptions {
   backgroundQueue?: boolean;
   /** A queue can advance after an upload settles without issuing a message POST. */
   onUploadNotPosted?: () => void;
-  /** A failed-upload card retries its own message without consuming the current draft. */
-  retryingUpload?: boolean;
+  /** True when retrying from a failed-upload bubble; keeps the composer's restored draft alone. */
+  retryOfParkedUpload?: boolean;
+  /** Uploads created by an earlier failed attempt of this send, reused ahead of the shared cache. */
+  inheritedUploads?: OwnedUpload[];
   /** Exact visual composer order. Omitted by legacy text/files callers. */
   composerParts?: ComposerDraftPart[];
   stableId?: string;
@@ -635,9 +638,7 @@ export function hasPendingLocalMessage(tempConvId: string): boolean {
 
 /** Whether a first message is still held for startup; nothing queued may overtake it. */
 export function holdsInitialDraft(state: Pick<ConversationState, "pendingUserMessages">): boolean {
-  return state.pendingUserMessages.some(
-    (message) => message.initialDraft !== undefined && !message.uploadProgress,
-  );
+  return state.pendingUserMessages.some((message) => message.initialDraft !== undefined);
 }
 
 /** Keep a conversation's queued messages from sending until the user retries each one. */
@@ -774,7 +775,6 @@ export function removeLocalConversation(tempConvId: string): boolean {
  * real id comes from the consumed event when we promote into `blocks`.
  */
 export interface PendingUserMessage {
-  stableId?: string;
   tempId: string;
   origin?: string;
   /** Client submission identity, available before the POST response. */
@@ -827,22 +827,10 @@ export interface PendingUserMessage {
   beforePost?: boolean;
   /** A standalone skill POST whose bubble is cleared by its slash-command receipt. */
   standaloneSkill?: true;
-  /** The attachment currently being uploaded for this pending bubble. */
-  uploadProgress?: PendingUploadProgress;
+  /** Set on a send whose upload failed before posting; see `failedUploads`. */
+  uploadFailure?: UploadFailure;
   /** Pre-marker authored payload when a `[Viewing: ...]` suffix was appended at send time. */
   viewingSource?: SentViewingSource;
-}
-
-/**
- * Live progress of the attachment upload for one pending bubble.
- */
-export interface PendingUploadProgress {
-  filename: string;
-  fileIndex: number;
-  fileCount: number;
-  loaded: number;
-  total: number | null;
-  fraction: number | null;
 }
 
 /**
@@ -957,6 +945,7 @@ export interface ConversationState {
    * later message's consumed event can never pair with one. Each shows its failed
    * attachment with Retry and Remove until the user picks one.
    */
+  failedUploads: PendingUserMessage[];
   /**
    * Recent shell mirrors and the bubbles they settled. Retaining both client
    * and server ids protects later inputs from duplicate or legacy receipts.
@@ -1623,8 +1612,6 @@ export interface ChatActions {
    * conversation has nothing queued or no agent to send to.
    */
   steerAllQueuedMessages: (conversationId: string) => void;
-  /** Cancel an attachment upload and restore that message into its composer. */
-  cancelUploadingSend: (tempId: string) => void;
   /**
    * Drop and return all queued messages for a conversation. Called when a
    * conversation is deleted so its queue can't linger in memory (it would never
@@ -2264,8 +2251,28 @@ function publishUploads(sessionId: string, uploads: readonly OwnedUpload[]): voi
   }
 }
 const uploadedFileBlockCache = new WeakMap<File, Map<string, UploadedFileBlock>>();
-const cancelPendingUploads = new Map<string, () => void>();
 const queuedHeadUploads = new Set<string>();
+/** The error a stopped upload's send reports; a parked one shows it in place of a server reason. */
+const UPLOAD_CANCELLED_MESSAGE = "Upload cancelled";
+
+/** The placeholder id an attachment carries until its upload returns the real one. */
+function pendingFileIdOf(file: File): string {
+  return `${PENDING_FILE_PREFIX}${attachmentKey(file)}`;
+}
+
+/** How a batch upload is observed and stopped: see `uploadFileBlocks`. */
+export interface UploadBatchGuard {
+  signal?: AbortSignal;
+  /** Told when each file's upload begins, so a failure can name the file. */
+  onFileStart?: (file: File) => void;
+  onProgress?: (file: File, loaded: number, total: number | null) => void;
+  /** Told of each resource this batch created; a reused cache hit is not reported. */
+  onUploaded?: (file: File, block: UploadedFileBlock) => void;
+  /** Uploads already created for these Files, reused before the shared cache is consulted. */
+  reuse?: Map<File, UploadedFileBlock>;
+  /** Keep the batch's uploads out of the shared cache; the caller publishes them once posted. */
+  deferPublish?: boolean;
+}
 
 /** Id-less receipts fall back to the order in which sends actually POST. */
 function pendingForPost(
@@ -2285,119 +2292,33 @@ function pendingForPost(
   return rest;
 }
 
-export function clearFailedAttachmentSend(conversationId: string, stableId: string): void {
-  setterFor(conversationId)((state) => ({
-    blocks: state.blocks.filter(
-      (block) =>
-        block.type !== "error" || !block.failedAttachmentSend || block.ctx.itemId !== stableId,
-    ),
-    ...(state.failedSendDraft?.attachmentRetryCardId === stableId ? { failedSendDraft: null } : {}),
-  }));
-}
-
-export async function retryFailedAttachmentSend(
-  conversationId: string,
-  stableId: string | null,
-): Promise<void> {
-  const state = setterForState(conversationId);
-  if (!state) throw new Error("Session is not available");
-  const card = state.blocks.find(
-    (block) =>
-      block.type === "error" && block.ctx.itemId === stableId && block.failedAttachmentSend,
-  );
-  if (card?.type !== "error" || !card.failedAttachmentSend || !stableId)
-    throw new Error("This upload is no longer available to retry");
-  if (holdsInitialDraft(state)) throw new Error("Wait for the session to start before retrying");
-  const {
-    agentId,
-    text,
-    parts,
-    composerParts,
-    replyDraft,
-    viewingEligible,
-    viewingTagsSessions,
-    viewingDismissed,
-    restoreToComposer,
-  } = card.failedAttachmentSend;
-  const files = composerAttachments(parts);
-  if (restoreToComposer) {
-    if (state.failedSendDraft) throw new Error("Wait for the previous draft to be restored");
-    setterFor(conversationId)({
-      failedSendDraft: {
-        conversationId,
-        text,
-        files,
-        composerParts: composerParts ?? parts,
-        replyDraft,
-        ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
-        replaceComposer: true,
-        attachmentRetryCardId: stableId,
-        onRestored: () => clearFailedAttachmentSend(conversationId, stableId),
-      },
-    });
-    return;
-  }
-  const retryAgent = state.boundAgentId ?? agentId;
-  if (!retryAgent) throw new Error("Wait for the session to load before retrying");
-  clearFailedAttachmentSend(conversationId, stableId);
-  const delivery = prepareViewingDelivery(
-    { text, files, composerParts, replyDraft },
-    conversationId,
-    {
-      viewingEligible,
-      viewingTagsSessions,
-      suppressed: viewingDismissed,
-    },
-  );
-  await useChatStore.getState().send(delivery.text, retryAgent, files, {
-    pinnedConversationId: conversationId,
-    retryingUpload: true,
-    stableId,
-    ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
-    replyDraft: delivery.replyDraft,
-    ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
-    ...(viewingEligible !== undefined ? { viewingEligible } : {}),
-    ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-    ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
-  });
-}
-
-function failedAttachmentCard(
-  error: unknown,
-  stableId: string,
-  draft: NonNullable<ErrorBlock["failedAttachmentSend"]>,
-): ErrorBlock {
-  const card = makeClientErrorBlock(describeSendFailure(error).message, ATTACHMENT_UPLOAD_FAILED);
-  return {
-    ...card,
-    ctx: { ...card.ctx, itemId: stableId },
-    title: "Attachment upload failed",
-    failedAttachmentSend: {
-      ...draft,
-      ...(error instanceof ApiError && (error.status === 413 || error.status === 415)
-        ? { restoreToComposer: true }
-        : {}),
-    },
-  };
-}
-
 /** Keep new uploads private to their batch until every file succeeds. */
 async function uploadFileBlock(
   sessionId: string,
   file: File,
   newUploads: Map<File, UploadedFileBlock>,
-  signal?: AbortSignal,
-  onProgress?: (progress: FileUploadProgress) => void,
+  guard: UploadBatchGuard,
 ): Promise<UploadedFileBlock> {
-  const cached = newUploads.get(file) ?? uploadedFileBlockCache.get(file)?.get(sessionId);
+  const cached =
+    newUploads.get(file) ??
+    guard.reuse?.get(file) ??
+    uploadedFileBlockCache.get(file)?.get(sessionId);
   if (cached !== undefined) return cached;
-  signal?.throwIfAborted();
-  const uploaded = await uploadFile(sessionId, file, onProgress, signal);
+  guard.signal?.throwIfAborted();
+  guard.onFileStart?.(file);
+  const { onProgress } = guard;
+  const uploaded = await uploadFile(
+    sessionId,
+    file,
+    onProgress && (({ loaded, total }) => onProgress(file, loaded, total)),
+    guard.signal,
+  );
   const block: UploadedFileBlock =
     classifyAttachment(file) === "image"
       ? { type: "input_image", file_id: uploaded.id, filename: uploaded.filename }
       : { type: "input_file", file_id: uploaded.id, filename: uploaded.filename };
   newUploads.set(file, block);
+  guard.onUploaded?.(file, block);
   return block;
 }
 
@@ -2447,17 +2368,14 @@ async function rewindAttachmentFiles(
 async function uploadAttachmentBatch(
   sessionId: string,
   build: (upload: (file: File) => Promise<UploadedFileBlock>) => Promise<ContentBlock[]>,
-  signal?: AbortSignal,
-  onProgressForFile?: (file: File) => (progress: FileUploadProgress) => void,
+  guard: UploadBatchGuard = {},
 ): Promise<ContentBlock[]> {
   const newUploads = new Map<File, UploadedFileBlock>();
   let blocks: ContentBlock[];
   try {
-    signal?.throwIfAborted();
-    blocks = await build((file) =>
-      uploadFileBlock(sessionId, file, newUploads, signal, onProgressForFile?.(file)),
-    );
-    signal?.throwIfAborted();
+    guard.signal?.throwIfAborted();
+    blocks = await build((file) => uploadFileBlock(sessionId, file, newUploads, guard));
+    guard.signal?.throwIfAborted();
   } catch (error) {
     await Promise.all(
       [...newUploads.values()].map(async (block) => {
@@ -2470,10 +2388,12 @@ async function uploadAttachmentBatch(
     );
     throw error;
   }
-  publishUploads(
-    sessionId,
-    [...newUploads].map(([file, block]) => ({ file, block })),
-  );
+  if (!guard.deferPublish) {
+    publishUploads(
+      sessionId,
+      [...newUploads].map(([file, block]) => ({ file, block })),
+    );
+  }
   return blocks;
 }
 
@@ -2481,28 +2401,31 @@ async function uploadAttachmentBatch(
 export function uploadFileBlocks(
   sessionId: string,
   files: readonly File[],
+  guard: UploadBatchGuard = {},
 ): Promise<ContentBlock[]> {
-  return uploadAttachmentBatch(sessionId, async (upload) => {
-    const blocks: ContentBlock[] = [];
-    for (const file of files) {
-      // oxlint-disable-next-line no-await-in-loop
-      blocks.push(await upload(file));
-    }
-    return blocks;
-  });
+  return uploadAttachmentBatch(
+    sessionId,
+    async (upload) => {
+      const blocks: ContentBlock[] = [];
+      for (const file of files) {
+        // oxlint-disable-next-line no-await-in-loop
+        blocks.push(await upload(file));
+      }
+      return blocks;
+    },
+    guard,
+  );
 }
 
 export function uploadComposerParts(
   sessionId: string,
   parts: readonly ComposerDraftPart[],
-  signal?: AbortSignal,
-  onProgressForFile?: (file: File) => (progress: FileUploadProgress) => void,
+  guard: UploadBatchGuard = {},
 ): Promise<ContentBlock[]> {
   return uploadAttachmentBatch(
     sessionId,
     (upload) => composerPartsToContentBlocks(parts, upload),
-    signal,
-    onProgressForFile,
+    guard,
   );
 }
 
@@ -2592,7 +2515,6 @@ export function initChatStore(client: QueryClient): void {
   // the next one (production calls this once at boot; tests call it per case).
   // The send latch is per-conversation state now, cleared with the registry above.
   sendChains.clear();
-  cancelPendingUploads.clear();
   queuedHeadUploads.clear();
   startupReads.clear();
   queryClient = client;
@@ -2889,6 +2811,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   blocks: [],
   loadedItemIds: [],
   pendingUserMessages: [],
+  failedUploads: [],
   settledShellInputs: [],
   settledCommandIds: [],
   btwSidechat: null,
@@ -3161,8 +3084,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  cancelUploadingSend: (tempId) => cancelPendingUploads.get(tempId)?.(),
-
   clearQueuedMessages: (conversationId) => {
     const removed = get().queuedMessages.filter((m) => m.conversationId === conversationId);
     if (removed.length === 0) return removed;
@@ -3393,31 +3314,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           });
         continue;
       }
-      let postChain = hasAttachments ? undefined : enterSendChain(conversationId);
+      const postChain = enterSendChain(conversationId);
       void (async () => {
         const stableId = head.stableId ?? randomUUID().replace(/-/g, "");
-        let content: ContentBlock[];
-        try {
-          content = await uploadComposerParts(conversationId, deliveryParts);
-        } catch (error) {
-          conversationRegistry.acquire(conversationId);
-          const baseParts = head.composerParts ?? legacyComposerParts(head.text, head.files ?? []);
-          const card = failedAttachmentCard(error, stableId, {
-            text: head.text,
-            parts: baseParts,
-            ...(head.composerParts ? { composerParts: head.composerParts } : {}),
-            replyDraft: head.replyDraft,
-            ...(head.viewingEligible !== undefined
-              ? { viewingEligible: head.viewingEligible }
-              : {}),
-            ...(head.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-            ...(head.viewingDismissed !== undefined
-              ? { viewingDismissed: head.viewingDismissed }
-              : {}),
-          });
-          setterFor(conversationId)((state) => ({ blocks: [...state.blocks, card] }));
-          return;
-        }
+        await postChain.waitForPrior();
+        const content = await uploadComposerParts(conversationId, deliveryParts);
         if (delivery.viewingBaseDraft) {
           recordSentViewingSource(
             conversationId,
@@ -3425,8 +3326,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             toSentViewingSource(delivery.viewingBaseDraft),
           );
         }
-        postChain ??= enterSendChain(conversationId);
-        await postChain.waitForPrior();
         await postConversationEvent(conversationId, {
           type: "message",
           data: {
@@ -3440,7 +3339,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         .catch(requeue)
         .finally(() => {
           backgroundFlushInFlight.delete(conversationId);
-          postChain?.releaseSend();
+          postChain.releaseSend();
         });
     }
   },
@@ -3503,14 +3402,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const consumesComposer =
       opts?.stableId === undefined &&
       !opts?.backgroundQueue &&
-      !opts?.retryingUpload &&
+      opts?.retryOfParkedUpload !== true &&
       !opts?.external;
     const retryId = consumesComposer ? (pinnedState?.pendingRetryStableId ?? null) : null;
     const restoredDraft = consumesComposer ? (pinnedState?.restoredSendDraft ?? null) : null;
     // Submitting consumes what the composer held, a restored failed send
     // included: drop its tracker too, or delivery evidence for that send could
     // later retract a NEW draft that merely repeats the same text.
-    if (retryId !== null || restoredDraft !== null) {
+    if ((retryId !== null || restoredDraft !== null) && opts?.retryOfParkedUpload !== true) {
       pinnedSetter({ pendingRetryStableId: null, restoredSendDraft: null });
     }
     const composerConversationId =
@@ -3568,8 +3467,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // their `/side` text never reaches `send`.
     const targetState = pinnedId === null ? get() : setterForState(pinnedId);
     const orderedParts = opts?.composerParts ?? legacyComposerParts(text, files ?? []);
-    const attachmentCount = orderedParts.filter((part) => part.type === "attachment").length;
-    const hasAttachments = attachmentCount > 0;
+    const hasAttachments = orderedParts.some((part) => part.type === "attachment");
     const opensSideChat =
       usesNativeSideChatFork(targetState?.sessionHarness) &&
       isSideChatCommand(composerPartsToText(orderedParts), hasAttachments);
@@ -3677,13 +3575,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
     const content = pendingComposerContent(text, files ?? [], orderedParts);
     const selfAuthor = getCurrentAuthorId();
-    if (reuseTempId !== null) {
-      pinnedSetter((s) => ({
-        pendingUserMessages: s.pendingUserMessages.map((pending) =>
-          pending.tempId === tempId ? { ...pending, beforePost: true } : pending,
-        ),
-      }));
-    } else {
+    if (reuseTempId === null) {
       pinnedSetter((s) => ({
         pendingUserMessages: skipPendingBubble
           ? s.pendingUserMessages
@@ -3693,7 +3585,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 tempId,
                 stableId,
                 content,
-                stableId,
                 ...(initialDraft ? { initialDraft } : {}),
                 createdAtS: Math.floor(Date.now() / 1000),
                 ...(selfAuthor !== null ? { author: selfAuthor } : {}),
@@ -3714,7 +3605,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     } else {
       pinnedSetter((s) => ({
         pendingUserMessages: s.pendingUserMessages.map((p) =>
-          p.tempId === tempId ? { ...p, stableId } : p,
+          p.tempId === tempId ? { ...p, stableId, beforePost: true } : p,
         ),
       }));
     }
@@ -3734,18 +3625,43 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // binding, then re-enter it only when their files are ready to POST.
     const { waitForPrior, rekey, releaseSend } = enterSendChain(submitConversationId);
     let releaseCurrentSend: (() => void) | undefined = releaseSend;
-    let uploadController: AbortController | undefined;
 
     // The session this send actually posts to, once resolved. Read in the
     // catch to decide whether a failure may touch the active session's UI.
     let postedSessionId: string | null = null;
     // Whether this attempt reached its POST: a failure before it can't have been delivered.
     let posting = false;
+    // A parked message keeps its reload-recovery record until Remove or Retry settles it.
+    let keepUnsentRecord = false;
     let initialDispatched = false;
     const initialSendPending = () => {
       const id = postedSessionId ?? submitConversationId;
       const state = id === null ? get() : setterForState(id);
       return state?.pendingUserMessages.some((p) => p.tempId === tempId && p.initialDraft);
+    };
+
+    // Composer sends only: Cancel stops the upload and, before the fence below, parks the message.
+    const interactive = !opts?.external;
+    const uploadAbort = new AbortController();
+    // Only a send that can park keeps its uploads private; an owner's retry must reuse them.
+    const deferPublish =
+      !opts?.external && opts?.onError === undefined && initialDraft === undefined;
+    const uploadFiles = files && files.length > 0 ? files : composerAttachments(orderedParts);
+    const uploads = {
+      uploading: false,
+      cancelled: false,
+      file: undefined as File | undefined,
+      /** Resources this attempt's batch created, which Remove may delete; reuses are not included. */
+      owned: [...(opts?.inheritedUploads ?? [])] as OwnedUpload[],
+    };
+    const uploadKeyOf = (file: File) => uploadProgressKey(tempId, pendingFileIdOf(file));
+    const cancelUpload = () => {
+      if (posting) return;
+      uploads.cancelled = true;
+      uploadAbort.abort();
+    };
+    const endProgress = () => {
+      for (const file of uploadFiles) endUploadProgress(uploadKeyOf(file));
     };
 
     inFlightSends.set(stableId, false);
@@ -3808,50 +3724,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
 
       let serverContent: ContentBlock[];
-      const needsUpload = orderedParts.some(
-        (part) =>
-          part.type === "attachment" && !uploadedFileBlockCache.get(part.file)?.has(sessionId),
-      );
-      if (needsUpload) {
+      if (hasAttachments) {
         const write: Setter = (patch) => setterFor(sessionId)(patch);
-        const updateProgress = (uploadProgress: PendingUploadProgress | undefined) =>
-          write((state) => ({
-            pendingUserMessages: state.pendingUserMessages.map((pending) =>
-              pending.tempId === tempId ? { ...pending, uploadProgress } : pending,
-            ),
-          }));
-        const controller = new AbortController();
-        uploadController = controller;
-        const uploadSignal = opts?.signal ?? controller.signal;
-        if (!opts?.external && !opts?.signal)
-          cancelPendingUploads.set(tempId, () => {
-            cancelPendingUploads.delete(tempId);
-            controller.abort();
-            forgetUnsentSend(sessionId, stableId);
-            forgetRestoredSend(sessionId);
-            write((state) => ({
-              restoredSendDraft: null,
-              pendingRetryStableId: null,
-              pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
-              failedSendDraft: {
-                conversationId: sessionId,
-                text: restoreDraft.text,
-                files: composerAttachments(orderedParts),
-                composerParts: restoreDraft.composerParts,
-                replyDraft: restoreDraft.replyDraft,
-                ...(viewingSource
-                  ? {
-                      sentText: text,
-                      ...(opts?.replyDraft ? { sentReplyDraft: opts.replyDraft } : {}),
-                    }
-                  : {}),
-                ...(opts?.viewingDismissed !== undefined
-                  ? { viewingDismissed: opts.viewingDismissed }
-                  : {}),
-                replaceComposer: true,
-              },
-            }));
-          });
         if (initialDraft && ownsTurnLatch) {
           // The startup hold still belongs to Stop until POST; it no longer
           // makes an idle conversation look busy once its upload begins.
@@ -3868,85 +3742,61 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         }
         releaseCurrentSend?.();
         releaseCurrentSend = undefined;
-        let fileIndex = 0;
-        try {
-          if (opts?.external) {
-            serverContent = await unlessAborted(
-              uploadComposerParts(sessionId, orderedParts, uploadSignal),
-              uploadSignal,
-            );
-          } else {
-            serverContent = await uploadComposerParts(
-              sessionId,
-              orderedParts,
-              uploadSignal,
-              (file) => {
-                fileIndex += 1;
-                const report = (progress: FileUploadProgress) => {
-                  if (uploadSignal.aborted) return;
-                  updateProgress({
-                    filename: attachmentFilename(file),
-                    fileIndex,
-                    fileCount: attachmentCount,
-                    ...progress,
-                  });
-                };
-                if (!uploadedFileBlockCache.get(file)?.has(sessionId)) {
-                  report({ loaded: 0, total: null, fraction: null });
-                }
-                return report;
-              },
-            );
+        if (interactive) {
+          for (const file of uploadFiles) {
+            beginUploadProgress(uploadKeyOf(file), {
+              name: attachmentFilename(file),
+              size: file.size,
+              cancel: cancelUpload,
+            });
           }
-          if (controller.signal.aborted) return false;
-        } catch (error) {
-          if (opts?.external || opts?.signal?.aborted) throw error;
-          if (controller.signal.aborted) return false;
-          // A failed first message returns to its composer and keeps the queued
-          // messages behind it until the user retries.
-          if (initialDraft) throw error;
-          opts?.onUploadNotPosted?.();
-          const baseParts =
-            restoreDraft.composerParts ?? legacyComposerParts(restoreDraft.text, files ?? []);
-          const card = failedAttachmentCard(error, stableId, {
-            agentId,
-            text: restoreDraft.text,
-            parts: baseParts,
-            ...(restoreDraft.composerParts ? { composerParts: restoreDraft.composerParts } : {}),
-            replyDraft: restoreDraft.replyDraft,
-            ...(opts?.viewingEligible !== undefined
-              ? { viewingEligible: opts.viewingEligible }
-              : {}),
-            ...(opts?.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
-            ...(opts?.viewingDismissed !== undefined
-              ? { viewingDismissed: opts.viewingDismissed }
-              : {}),
-          });
-          write((state) => ({
-            pendingUserMessages: state.pendingUserMessages.filter((p) => p.tempId !== tempId),
-            blocks: [...state.blocks, card],
-          }));
-          return false;
-        } finally {
-          cancelPendingUploads.delete(tempId);
-          if (!uploadSignal.aborted) updateProgress(undefined);
         }
+        uploads.uploading = true;
+        serverContent = await unlessAborted(
+          uploadComposerParts(sessionId, orderedParts, {
+            signal: uploadAbort.signal,
+            onFileStart: (file) => {
+              uploads.file = file;
+            },
+            onUploaded: (file, block) => {
+              uploads.owned.push({ file, block });
+            },
+            reuse: new Map(
+              (opts?.inheritedUploads ?? []).map((upload) => [upload.file, upload.block]),
+            ),
+            deferPublish,
+            onProgress: (file, loaded, total) =>
+              reportUploadProgress(uploadKeyOf(file), loaded, total),
+          }),
+          opts?.signal,
+        );
+        uploads.uploading = false;
+        // Only a failure, or a Cancel while an upload runs, names a file; later stops name the message.
+        uploads.file = undefined;
         if (initialDraft && !initialSendPending()) return false;
         const postChain = enterSendChain(sessionId);
         releaseCurrentSend = postChain.releaseSend;
         await postChain.waitForPrior();
         if (initialDraft && !initialSendPending()) return false;
       } else {
-        serverContent = await uploadComposerParts(sessionId, orderedParts, opts?.signal);
+        serverContent = await uploadComposerParts(sessionId, orderedParts, {
+          signal: opts?.signal,
+        });
       }
 
       opts?.signal?.throwIfAborted();
+      // A Cancel stops waiting on the hook, so the message can't stay stuck behind it.
       const heldBack = opts?.beforePost
-        ? await unlessAborted(opts.beforePost(), opts.signal)
+        ? await unlessAborted(opts.beforePost(), uploadAbort.signal)
         : null;
       opts?.signal?.throwIfAborted();
+      if (uploads.cancelled) throw new DOMException(UPLOAD_CANCELLED_MESSAGE, "AbortError");
       if (initialDraft && !initialSendPending()) return false;
       if (heldBack !== null) throw new Error(heldBack);
+      // The fence: no await since the cancel check above, so Cancel can't race the POST.
+      endProgress();
+      // Only a message that is going to the server publishes its uploads for reuse.
+      publishUploads(sessionId, uploads.owned);
 
       const postingState = setterForState(sessionId);
       const sentWhileRunning =
@@ -4076,10 +3926,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
       return accepted;
     } catch (err) {
-      if (uploadController?.signal.aborted) return false;
-      if (initialDraft && !initialDispatched && !uploadController && !initialSendPending())
-        return false;
+      if (initialDraft && !initialDispatched && !initialSendPending()) return false;
       const { message, code } = describeSendFailure(err);
+      endProgress();
+      // A stop counts only when the upload itself was aborted: a press during the cleanup of a
+      // real failure must not replace that failure's reason.
+      const cancelled =
+        uploads.cancelled && (err as { name?: unknown } | null)?.name === "AbortError";
+      // A failed batch removed what it created; what came from an earlier attempt stays owned.
+      if (uploads.uploading) uploads.owned = [...(opts?.inheritedUploads ?? [])];
       if (opts?.external && !posting) {
         // Never posted (held back, or its upload failed or was stopped): drop only this
         // attempt's bubble and latch. A turn seen starting since isn't this send's to end.
@@ -4132,8 +3987,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       }
       const callerHandlesError = heldForHost || opts?.onError !== undefined;
-      // An external send hears of the failure below, once it's known.
-      if (!heldForHost && !opts?.external) opts?.onError?.(message);
+      // An external send hears of the failure below, once it's known. A user Cancel stops it here instead of re-queueing.
+      if (!heldForHost && !opts?.external && !cancelled) opts?.onError?.(message);
+      if (!posting) opts?.onUploadNotPosted?.();
       // Hand the failed message back to the composer so the user can retry it —
       // a failed send has no server-side record, so nothing else would restore
       // it. Keyed by the session it was meant for, so it lands in the right
@@ -4157,6 +4013,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       let refusedThisAttempt = refusedByServer || !posting;
       const draftState =
         draftSessionId === null ? get() : (setterForState(draftSessionId) ?? get());
+      const owned =
+        (!cancelled && opts?.onError !== undefined) ||
+        heldForHost ||
+        opts?.external === true ||
+        (initialDraft !== undefined && !initialDispatched);
+      // Parking is the upload phase's owner only: once the POST starts, the ordinary send path owns it.
+      const parkable =
+        !owned &&
+        (cancelled || (uploads.uploading && opts?.signal?.aborted !== true)) &&
+        draftSessionId !== null &&
+        uploadFiles.length > 0;
+      const parkedEntry = parkable
+        ? (draftState.pendingUserMessages.find((p) => p.tempId === tempId) ?? {
+            tempId,
+            content,
+            createdAtS: Math.floor(Date.now() / 1000),
+          })
+        : undefined;
       // A live `session_input_consumed` for this very attempt proves the runner
       // took it, whatever became of the POST's answer.
       const ownBlocks =
@@ -4210,8 +4084,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (
         !callerHandlesError &&
         !deliveredDespiteFailure &&
+        !parkable &&
         draftSessionId !== null &&
-        (restoreDraft.text.trim() !== "" || (files?.length ?? 0) > 0)
+        (restoreDraft.text.trim() !== "" || uploadFiles.length > 0)
       ) {
         setterFor(draftSessionId)({
           failedSendDraft: {
@@ -4247,23 +4122,112 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const failSet = failTarget === null ? setActive : setterFor(failTarget);
       const failGet = (): ChatState =>
         failTarget === null ? get() : (setterForState(failTarget) ?? get());
+      let parked: PendingUserMessage | null = null;
+      if (parkable && parkedEntry !== undefined && failTarget !== null) {
+        keepUnsentRecord = true;
+        const parkedIn = failTarget;
+        // Retry and Remove each act once, whichever comes first.
+        let settled = false;
+        const failedFile = uploads.file;
+        const ownedUploads = [...uploads.owned];
+        parked = {
+          ...parkedEntry,
+          initialDraft: undefined,
+          uploadFailure: {
+            fileId: failedFile === undefined ? undefined : pendingFileIdOf(failedFile),
+            message: cancelled ? UPLOAD_CANCELLED_MESSAGE : message,
+            stableId,
+            retry: () => {
+              if (settled) return;
+              settled = true;
+              setterFor(parkedIn)((s) => ({
+                failedUploads: s.failedUploads.filter((p) => p.tempId !== tempId),
+              }));
+              const retryFiles =
+                files && files.length > 0 ? files : composerAttachments(orderedParts);
+              const delivery = prepareViewingDelivery(
+                {
+                  text: restoreDraft.text,
+                  files: retryFiles,
+                  composerParts: restoreDraft.composerParts,
+                  replyDraft: restoreDraft.replyDraft,
+                },
+                parkedIn,
+                {
+                  viewingEligible: opts?.viewingEligible,
+                  viewingTagsSessions: opts?.viewingTagsSessions,
+                  suppressed: opts?.viewingDismissed,
+                },
+              );
+              void get().send(delivery.text, agentId, retryFiles, {
+                stableId,
+                ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
+                replyDraft: delivery.replyDraft,
+                ...(delivery.viewingBaseDraft
+                  ? { viewingBaseDraft: delivery.viewingBaseDraft }
+                  : {}),
+                ...(opts?.viewingEligible !== undefined
+                  ? { viewingEligible: opts.viewingEligible }
+                  : {}),
+                ...(opts?.viewingTagsSessions ? { viewingTagsSessions: true } : {}),
+                ...(opts?.viewingDismissed !== undefined
+                  ? { viewingDismissed: opts.viewingDismissed }
+                  : {}),
+                pinnedConversationId: parkedIn,
+                retryOfParkedUpload: true,
+                inheritedUploads: ownedUploads,
+              });
+            },
+            remove: () => {
+              if (settled) return;
+              settled = true;
+              setterFor(parkedIn)((s) => ({
+                failedUploads: s.failedUploads.filter((p) => p.tempId !== tempId),
+              }));
+              forgetUnsentSend(parkedIn, stableId);
+              // Only uploads this attempt created privately: none is in the shared cache yet.
+              for (const { file, block } of ownedUploads) {
+                if (uploadedFileBlockCache.get(file)?.get(parkedIn)?.file_id === block.file_id) {
+                  uploadedFileBlockCache.get(file)?.delete(parkedIn);
+                }
+                deleteSessionFile(parkedIn, block.file_id).catch((error: unknown) =>
+                  console.warn("Couldn't remove a removed message's upload", error),
+                );
+              }
+            },
+          },
+        };
+      }
+      // A private upload that never reaches the POST, and isn't parked, is removed rather than orphaned.
+      if (deferPublish && !posting && parked === null && postedSessionId !== null) {
+        for (const { block } of uploads.owned) {
+          deleteSessionFile(postedSessionId, block.file_id).catch((error: unknown) =>
+            console.warn("Couldn't remove an unposted attachment upload", error),
+          );
+        }
+      }
+      // Roll back the optimistic bubble — no server idle will fire. A parked send moves to
+      // `failedUploads` instead, so the consumed-event FIFO never sees it.
       failSet((s) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+        ...(parked !== null ? { failedUploads: [...s.failedUploads, parked] } : {}),
       }));
       const native = failGet().isNativeTerminalSession;
       if (native && deliveredDespiteFailure) return true;
       // A delivered send needs no card. One the server never answered may still
-      // arrive, so its card names the send for the commit that retracts it.
+      // arrive, so its card names the send for the commit that retracts it. A cancel
+      // or a parked upload already says what happened, so it adds none.
       const sentText = native ? messageContentText(content) : "";
-      const failureCard: ErrorBlock | null = deliveredDespiteFailure
-        ? null
-        : {
-            ...makeClientErrorBlock(message, code),
-            ...(native && !serverRefused ? { title: "Message delivery is unconfirmed" } : {}),
-            ...(serverRefused
-              ? {}
-              : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
-          };
+      const failureCard: ErrorBlock | null =
+        deliveredDespiteFailure || parked !== null
+          ? null
+          : {
+              ...makeClientErrorBlock(message, code),
+              ...(native && !serverRefused ? { title: "Message delivery is unconfirmed" } : {}),
+              ...(serverRefused
+                ? {}
+                : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
+            };
       if (ownsTurnLatch) {
         if (!native && failGet().activeResponse !== null) {
           // A response bubble already exists (the turn started, then failed)
@@ -4298,13 +4262,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // The message never reached a runner.
       return false;
     } finally {
+      endProgress();
       inFlightSends.delete(stableId);
       inFlightSendSessions.delete(stableId);
-      if (postedSessionId !== null) forgetUnsentSend(postedSessionId, stableId);
+      if (postedSessionId !== null && !keepUnsentRecord)
+        forgetUnsentSend(postedSessionId, stableId);
       // Release the next queued send regardless of success/failure so one
       // failed POST can't stall the chain forever.
       releaseCurrentSend?.();
-      if (uploadController?.signal.aborted) opts?.onUploadNotPosted?.();
     }
   },
 
@@ -4469,21 +4434,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     if (initialPending && initialDraft && state) {
       // What was queued behind it must not go first; it waits for an explicit retry.
       suspendQueuedMessages(sessionId);
-      const cancelUpload = cancelPendingUploads.get(initialPending.tempId);
-      if (cancelUpload) {
-        cancelUpload();
-      } else {
-        const draft = getSessionDraft(sessionId) ?? initialDraft;
-        setSessionDraft(sessionId, draft);
-        setterFor(sessionId)((current) => ({
-          pendingUserMessages: current.pendingUserMessages.filter(
-            (p) => p.tempId !== initialPending.tempId,
-          ),
-          status: "idle",
-          sendLatchedAt: null,
-          failedSendDraft: { ...draft, conversationId: sessionId },
-        }));
-      }
+      const cancelUpload = Object.entries(useUploadProgressStore.getState().uploads).find(([key]) =>
+        key.startsWith(`${initialPending.tempId}/`),
+      )?.[1]?.cancel;
+      const draft = getSessionDraft(sessionId) ?? initialDraft;
+      setSessionDraft(sessionId, draft);
+      setterFor(sessionId)((current) => ({
+        pendingUserMessages: current.pendingUserMessages.filter(
+          (p) => p.tempId !== initialPending.tempId,
+        ),
+        status: "idle",
+        sendLatchedAt: null,
+        failedSendDraft: { ...draft, conversationId: sessionId },
+      }));
+      cancelUpload?.();
       // A local follow-up must not prevent Interrupt from stopping earlier work.
       if (
         state.activeResponse?.state !== "streaming" &&
@@ -6001,10 +5965,10 @@ export async function ensureConversationStreamed(id: string): Promise<void> {
 
 function localSendsForRebind(entry: ConversationEntry | undefined): Partial<ConversationState> {
   if (!entry) return {};
-  const { blocks, pendingUserMessages, failedSendDraft } = entry.getState();
+  const { pendingUserMessages, failedUploads, failedSendDraft } = entry.getState();
   return {
-    blocks: blocks.filter((block) => block.type === "error" && block.failedAttachmentSend),
     pendingUserMessages: pendingUserMessages.filter((message) => !message.posted),
+    failedUploads,
     ...(failedSendDraft?.replaceComposer ? { failedSendDraft } : {}),
   };
 }
@@ -10424,12 +10388,12 @@ export function takeFailedSendDraft(
  * @returns The state patch, empty when nothing matches.
  */
 function retractDeliveredSendDraft(
-  s: ChatState,
+  s: Partial<Pick<ChatState, "failedSendDraft" | "restoredSendDraft" | "pendingRetryStableId">>,
   committedItemIds: ReadonlySet<string>,
   proof: "consumed" | "persisted",
 ): Partial<ChatState> {
   const patch: Partial<ChatState> = {};
-  type Tracked = { stableId?: string; serverRefused?: boolean } | null;
+  type Tracked = { stableId?: string; serverRefused?: boolean } | null | undefined;
   const delivered = (draft: Tracked): boolean => {
     const stableId = draft?.stableId;
     if (stableId === undefined || !committedItemIds.has(stableId)) return false;
@@ -10440,6 +10404,7 @@ function retractDeliveredSendDraft(
   }
   if (
     s.restoredSendDraft !== null &&
+    s.restoredSendDraft !== undefined &&
     !s.restoredSendDraft.delivered &&
     delivered(s.restoredSendDraft)
   ) {
@@ -10447,7 +10412,7 @@ function retractDeliveredSendDraft(
   }
   // The retry id belongs to the restored draft it came from, so a refused
   // send keeps it: an untouched resend must still dedupe against the item.
-  const retryId = s.pendingRetryStableId;
+  const retryId = s.pendingRetryStableId ?? null;
   if (retryId !== null) {
     const owner =
       s.restoredSendDraft?.stableId === retryId ? s.restoredSendDraft : { stableId: retryId };
@@ -11078,7 +11043,7 @@ function isShellCommandBubble(
 
 /** Settle durable identities on both the live and history paths. */
 function settleShellInputs(
-  state: ChatState,
+  state: PendingInputState,
   inputs: Pick<TerminalCommandEvent, "itemId" | "submission" | "input">[],
   allowLegacy = false,
 ): Pick<ChatState, "pendingUserMessages" | "settledShellInputs"> & Partial<ChatState> {
@@ -11145,31 +11110,10 @@ function recoverShellInputs(state: ChatState, blocks: AnyBlock[]) {
 /** Bound replay protection to the server's maximum pending queue size. */
 const MAX_SETTLED_SHELL_INPUTS = 64;
 
-type PendingInputState = Pick<ConversationState, "pendingUserMessages" | "settledShellInputs">;
-
-function settledShellInputPatch(
-  s: PendingInputState,
-  itemId: string,
-  command: string,
-): Partial<PendingInputState> {
-  if (s.settledShellInputs.some((entry) => entry.itemId === itemId)) return {};
-  const at = s.pendingUserMessages.findIndex((p) => isShellCommandBubble(p, command));
-  const popped = s.pendingUserMessages[at];
-  return {
-    pendingUserMessages: popped
-      ? [...s.pendingUserMessages.slice(0, at), ...s.pendingUserMessages.slice(at + 1)]
-      : s.pendingUserMessages,
-    settledShellInputs: [
-      ...s.settledShellInputs,
-      {
-        itemId,
-        tempId: popped?.tempId,
-        pendingId: popped?.pendingId,
-        contentKey: popped ? contentKeyOf(popped.content) : undefined,
-      },
-    ].slice(-MAX_SETTLED_SHELL_INPUTS),
-  };
-}
+type PendingInputState = Pick<ConversationState, "pendingUserMessages" | "settledShellInputs"> &
+  Partial<
+    Pick<ConversationState, "failedSendDraft" | "restoredSendDraft" | "pendingRetryStableId">
+  >;
 
 function pendingInputsById(inputs: PendingInput[] | undefined): Map<string, PendingInput> {
   return new Map((inputs ?? []).map((input) => [input.pendingId, input]));
@@ -11287,7 +11231,8 @@ function recoveredPendingInputPatch(
       at = state.pendingUserMessages.findIndex(
         (p) => eligible(p) && block.ctx.itemId && (p.stableId ?? p.tempId) === block.ctx.itemId,
       );
-      } else if (
+      if (
+        at < 0 &&
         block.origin === undefined &&
         !state.settledShellInputs.some(
           (entry) => entry.contentKey === contentKeyOf(block.content),

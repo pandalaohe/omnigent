@@ -321,8 +321,8 @@ from omnigent.server.routes._sessions.helpers import (
     _set_read_state,
     _stamp_antigravity_permission_tier,
     _start_managed_launch_task,
-    _strip_succession_operation_labels,
     _stop_superseded_loops,
+    _strip_succession_operation_labels,
     _surface_model_change_forward_failure,
     _title_content_from_item,
     _validate_session_workspace,
@@ -4184,6 +4184,7 @@ def register_core_routes(
             body,
             source=source,
             orchestration_source=orchestration_source,
+            orchestrated_first_message=orchestrated_first_message,
             launching_task=launching_task,
         )
         if body.parent_session_id is not None:
@@ -4201,10 +4202,11 @@ def register_core_routes(
         *,
         source: Conversation | None,
         orchestration_source: str | None,
+        orchestrated_first_message: str | None = None,
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
-    ) -> SessionResponse:
+    ) -> SessionResponse | JSONResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
         When another start of the same project identity bound its session first, the
@@ -4382,7 +4384,11 @@ def register_core_routes(
             # synchronously.
             launch_host_id = resp.host_id
             try:
-                if hold is None and resolved_body.host_type == "managed" and resp.runner_id is None:
+                if (
+                    hold is None
+                    and resolved_body.host_type == "managed"
+                    and resp.runner_id is None
+                ):
                     await _schedule_managed_launch(
                         request,
                         session_id=resp.id,
@@ -4543,18 +4549,21 @@ def register_core_routes(
                 "Only a person's request can start this session", code=ErrorCode.FORBIDDEN
             )
         reject_proactive_agent_id(body.agent_id)
-        return await _finish_despite_cancellation(
-            _create_validated_session(
-                request,
-                user_id,
-                body,
-                source=None,
-                orchestration_source=None,
-                launching_task=None,
-                identity_source=identity_source,
-                propagate_identity_race=True,
+        return cast(
+            SessionResponse,
+            await _finish_despite_cancellation(
+                _create_validated_session(
+                    request,
+                    user_id,
+                    body,
+                    source=None,
+                    orchestration_source=None,
+                    launching_task=None,
+                    identity_source=identity_source,
+                    propagate_identity_race=True,
+                ),
+                name="create-session",
             ),
-            name="create-session",
         )
 
     if register_session_create is not None:
@@ -5331,6 +5340,7 @@ def register_core_routes(
             bound_branch: str | None = bound_branch,
         ) -> CreatedSessionResponse:
             created_worktree_path: str | None = None
+
             async def remove_created_worktree() -> None:
                 if (
                     created_worktree_path is not None
@@ -5403,6 +5413,11 @@ def register_core_routes(
                             source_repo = (
                                 project_resolution.worktree_checkout or parsed_metadata.workspace
                             )
+                            if parsed_metadata.host_id is None:
+                                raise OmnigentError(
+                                    "Creating a worktree requires a target host.",
+                                    code=ErrorCode.INVALID_INPUT,
+                                )
                             if source_repo != parsed_metadata.workspace:
                                 from omnigent.server.routes._session_create_validation import (
                                     validate_uploaded_bundle_host_workspace,
@@ -5512,7 +5527,11 @@ def register_core_routes(
                         result.session_id,
                         user_id=user_id,
                     )
-                await record_profile(request, result.session_id, sandbox_profile, conversation_store)
+                from omnigent.models.model_catalog import spec_harness
+
+                await record_profile(
+                    request, result.session_id, sandbox_profile, conversation_store
+                )
                 session_created(
                     result.session_id,
                     inherited_runner_id,
@@ -5548,7 +5567,9 @@ def register_core_routes(
                                 created_conversation, request
                             )
                     except Exception:
-                        _logger.warning("Could not build bundled session notification", exc_info=True)
+                        _logger.warning(
+                            "Could not build bundled session notification", exc_info=True
+                        )
                     await _notify_runner_of_bundled_child(
                         result.session_id,
                         result.agent_id,
@@ -5579,12 +5600,19 @@ def register_core_routes(
             # over its tunnel like any session-scoped agent, so no separate
             # bundle delivery is needed. A sub-agent child (inherited runner)
             # is never itself managed — it co-locates on the parent's runner.
-            if hold is None and parsed_metadata.host_type == "managed" and inherited_runner_id is None:
+            if (
+                hold is None
+                and parsed_metadata.host_type == "managed"
+                and inherited_runner_id is None
+            ):
                 await _schedule_managed_launch(
                     request,
                     session_id=result.session_id,
                     agent_id=result.agent_id,
-                    harness=spec_harness(spec),
+                    user_id=user_id,
+                    sandbox_provider=parsed_metadata.sandbox_provider,
+                    workspaces=parsed_metadata.managed_repo_workspaces(),
+                    requested_host_id=parsed_metadata.requested_host_id,
                 )
             # Caller-supplied external host: bind + launch a runner on it,
             # exactly like the JSON create form (same authorization, atomic
@@ -5592,9 +5620,12 @@ def register_core_routes(
             # grant above is what resolve_host_launch's session-owner check
             # sees). A sub-agent child (inherited runner) is never launched
             # here — it co-locates on the parent's runner.
-            if hold is None and parsed_metadata.host_id is not None and inherited_runner_id is None:
+            if (
+                hold is None
+                and parsed_metadata.host_id is not None
+                and inherited_runner_id is None
+            ):
                 from omnigent.harness_aliases import canonicalize_harness
-                from omnigent.models.model_catalog import spec_harness
 
                 raw_harness = spec_harness(spec)
                 with creation_stage("create_host_launch_ms"):
@@ -6282,7 +6313,7 @@ def register_core_routes(
         }
 
     async def _require_list_permission_protocol(
-        connection: WebSocket, conversations: list[Conversation]
+        connection: HTTPConnection, conversations: list[Conversation]
     ) -> None:
         from omnigent.server.permission_tiers import require_permission_protocol
 
@@ -6303,8 +6334,10 @@ def register_core_routes(
             try:
                 require_permission_protocol(connection, harness=harness)
             except HTTPException:
-                await connection.close(code=4406, reason="permission_tiers_refresh_required")
-                raise WebSocketDisconnect(code=4406) from None
+                if isinstance(connection, WebSocket):
+                    await connection.close(code=4406, reason="permission_tiers_refresh_required")
+                    raise WebSocketDisconnect(code=4406) from None
+                raise
 
     async def _session_list_page(
         request: Request,
@@ -6768,9 +6801,7 @@ def register_core_routes(
                 "sort_by='archived_at' requires an archived-only view",
                 code=ErrorCode.INVALID_INPUT,
             )
-        include_side_chats_resolved = kind == "any" and (
-            host_id is not None or include_side_chats
-        )
+        include_side_chats_resolved = kind == "any" and (host_id is not None or include_side_chats)
 
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
             return conversation_store.list_conversations(

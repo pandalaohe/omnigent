@@ -399,7 +399,6 @@ function renderWorkspace(
   const queryClient =
     initialOverrides.queryClient ??
     new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const onHide = vi.fn();
   const panel = () => (
     <TerminalFirstContextProvider
       value={{
@@ -443,7 +442,6 @@ function renderWorkspace(
           onBrowserTabOpened={onBrowserTabOpened}
           onTabShortcut={onTabShortcut}
           onReveal={onReveal}
-          onHide={overrides.withHide === false ? undefined : onHide}
           changedCount={overrides.changedCount ?? 0}
           subagentsWorking={0}
           agentCount={1}
@@ -757,13 +755,12 @@ describe("WorkspacePanel surface presentation", () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     spaceRailTabs.value = [{ key: "space:g1", label: "Board" }];
     try {
-      const { rerender, onHide } = renderWorkspace({
+      const { rerender } = renderWorkspace({
         selectedFilePath: "README.md",
         openFiles: ["README.md"],
       });
       fireEvent.click(screen.getByRole("button", { name: "Close README.md" }));
       rerender({ openFiles: [], selectedFilePath: null });
-      expect(onHide).not.toHaveBeenCalled();
     } finally {
       spaceRailTabs.value = null;
     }
@@ -775,7 +772,7 @@ describe("WorkspacePanel surface presentation", () => {
     const tabs = [{ key: "space:g1", label: "Board" }];
     spaceRailTabs.state = { tabs, canClose: true, close };
     try {
-      const { rerender, onHide, onRightRailTabChange } = renderWorkspace({
+      const { rerender, onRightRailTabChange } = renderWorkspace({
         selectedFilePath: "README.md",
         openFiles: ["README.md"],
       });
@@ -784,14 +781,12 @@ describe("WorkspacePanel surface presentation", () => {
       expect(close).toHaveBeenCalledWith("space:g1");
       spaceRailTabs.state = { tabs: [], canClose: true, close };
       rerender({ openFiles: [], selectedFilePath: null });
-      expect(onHide).not.toHaveBeenCalled();
       expect(onRightRailTabChange).toHaveBeenCalledWith("files", {
         explicit: false,
         fixed: true,
       });
 
       // A lone gadget closed with its X keeps the rail and returns to Files too.
-      onHide.mockClear();
       onRightRailTabChange.mockClear();
       close.mockClear();
       spaceRailTabs.state = { tabs, canClose: true, close, selected: "space:g1" };
@@ -800,7 +795,6 @@ describe("WorkspacePanel surface presentation", () => {
       expect(close).toHaveBeenCalledWith("space:g1");
       spaceRailTabs.state = { tabs: [], canClose: true, close, selected: null };
       rerender({});
-      expect(onHide).not.toHaveBeenCalled();
       expect(onRightRailTabChange).toHaveBeenCalledWith("files", {
         explicit: false,
         fixed: true,

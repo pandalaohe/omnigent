@@ -123,6 +123,7 @@ const mocks = vi.hoisted(() => ({
   taskBoardEnabled: false,
   sessionCollabEnabled: false,
   archiveFails: false,
+  archiveGate: null as Promise<void> | null,
 }));
 
 vi.mock("next-themes", () => ({
@@ -437,7 +438,7 @@ function FullLocationProbe() {
   );
 }
 
-function renderPage(path = "/settings", navigation?: ReactNode) {
+function renderPage(path = "/settings", navigation?: ReactNode, extra?: ReactNode) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const Embed = mocks.isEmbedded ? EmbeddedProvider : Fragment;
   const view = render(
@@ -534,6 +535,7 @@ beforeEach(() => {
   mocks.hosts = [];
   mocks.archivedFilters = undefined;
   mocks.archiveFails = false;
+  mocks.archiveGate = null;
   mocks.authenticatedFetch.mockReset();
   // Default: `/v1/me` reports no worktree location preference, so sections
   // that don't opt into a fixture still mount the control in its ready state.

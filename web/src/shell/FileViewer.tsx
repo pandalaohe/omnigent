@@ -145,7 +145,6 @@ import {
   WORKSPACE_SIDEBAR_LAYOUT,
   WORKSPACE_TOOLBAR_CLASS,
 } from "./workspaceTabs/WorkspaceSidebarLayout";
-import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -2767,7 +2766,9 @@ function FileViewerBody({
                         hideWhitespace={hideWhitespace}
                         wrapLines={wrapLines}
                         conversationId={conversationId}
-                        comments={openComments.filter((c) => !isRenderedTextAnchor(c.anchor_content))}
+                        comments={openComments.filter(
+                          (c) => !isRenderedTextAnchor(c.anchor_content),
+                        )}
                         activeSelection={
                           activeSelection && !isRenderedTextAnchor(activeSelection.anchor_content)
                             ? activeSelection

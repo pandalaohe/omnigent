@@ -260,9 +260,14 @@ export class ConversationRegistry {
       const missingPending = oldState.pendingUserMessages.filter(
         (item) => !existingPendingIds.has(item.tempId),
       );
-      if (missingPending.length > 0) {
+      const existingFailedIds = new Set(existingState.failedUploads.map((item) => item.tempId));
+      const missingFailed = oldState.failedUploads.filter(
+        (item) => !existingFailedIds.has(item.tempId),
+      );
+      if (missingPending.length > 0 || missingFailed.length > 0) {
         existing.setState({
           pendingUserMessages: [...missingPending, ...existingState.pendingUserMessages],
+          failedUploads: [...missingFailed, ...existingState.failedUploads],
         });
       }
       this.release(oldId);
@@ -369,13 +374,14 @@ export class ConversationRegistry {
  *   - a `failedSendDraft` — a send that failed AND rolled its bubble back, so
  *     the draft is the sole surviving copy of the user's text and files. It is
  *     held until the composer restores it on return; and
- *   - a failed attachment's Retry card, which holds that send's original input.
+ *   - a `failedUploads` entry — a send whose upload failed and whose bubble
+ *     waits for Retry or Remove; the entry is the only copy of the message.
  */
 function hasUnsentWork(state: ConversationState): boolean {
   return (
     state.pendingUserMessages.some((m) => m.posted !== true) ||
-    state.failedSendDraft !== null ||
-    state.blocks.some((block) => block.type === "error" && block.failedAttachmentSend)
+    state.failedUploads.length > 0 ||
+    state.failedSendDraft !== null
   );
 }
 

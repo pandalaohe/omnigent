@@ -14,7 +14,6 @@ import { isSessionSharedWithOthers } from "@/lib/permissionsApi";
 import {
   consumePendingInitialPrompt,
   isCompactControl,
-  isListeningForInitialPrompt,
   setPendingInitialPrompt,
   type PendingInitialPrompt,
 } from "@/store/chatStore";
@@ -1732,9 +1731,9 @@ describe("buildSlashCommandMap", () => {
 
 describe("buildSlashCommandWithArgsSet", () => {
   it("includes /loop only when the session offers it, so selecting it fills the interval", () => {
-    expect(buildSlashCommandWithArgsSet([], false, false, false, false, "/", true)).toEqual(
-      new Set(["/loop"]),
-    );
+    expect(
+      buildSlashCommandWithArgsSet([], false, false, false, false, "/", undefined, true),
+    ).toEqual(new Set(["/loop"]));
     expect(buildSlashCommandWithArgsSet([], false, false, false, false, "/").has("/loop")).toBe(
       false,
     );

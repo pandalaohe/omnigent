@@ -14044,6 +14044,8 @@ async def test_environment_files_index_offline_host_fallback(
     paths = [row["path"] for row in body["data"]]
     assert paths == ["src/AppShell.tsx"]
     assert body["degraded"] is False
+
+
 # ── Terminal shell inspection ────────────────────────────────────
 
 _SHELL_SESSION = "79b22ebd2309e48fdeb450c65611d51b"

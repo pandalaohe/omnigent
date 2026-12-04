@@ -1681,7 +1681,7 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
       null,
       noopNavigate,
       undefined,
-      project,
+      { project },
     );
 
     expect(readConversationRows()).toEqual([
@@ -1750,8 +1750,7 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
         null,
         noopNavigate,
         undefined,
-        undefined,
-        true,
+        { initialInputAccepted: true },
       );
       await settle();
 
@@ -2085,8 +2084,7 @@ describe("chatStore — cancel first message during session creation", () => {
       null,
       () => {},
       undefined,
-      undefined,
-      true,
+      { initialInputAccepted: true },
     );
     await tick();
     await tick();

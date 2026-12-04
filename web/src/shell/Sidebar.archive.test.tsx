@@ -505,7 +505,7 @@ describe("archiving the open session", () => {
     features: { quick_pick_palette: true },
   };
 
-  function LocationProbe() {
+  function ArchiveLocationProbe() {
     const { pathname, search } = useLocation();
     return <output data-testid="location">{pathname + search}</output>;
   }
@@ -531,7 +531,7 @@ describe("archiving the open session", () => {
                 <Routes>
                   <Route path="/c/:conversationId" element={<Sidebar open onClose={vi.fn()} />} />
                 </Routes>
-                <LocationProbe />
+                <ArchiveLocationProbe />
               </MemoryRouter>
             </TooltipProvider>
           </SidebarDataProvider>

@@ -7672,6 +7672,7 @@ async def _execute_session_create_impl(
                 timeout=_SESSION_CREATE_TIMEOUT,
             )
         else:
+
             async def post() -> httpx.Response:
                 return await server_client.post(
                     endpoint, json=body, headers=headers, timeout=_SESSION_CREATE_TIMEOUT
@@ -15107,20 +15108,28 @@ async def _execute_os_env_tool(
                     if resource_registry is not None and conversation_id is not None
                     else []
                 )
-                os_env_kwargs: dict[str, Any] = {
-                    "additional_read_roots": additional_read_roots,
-                    "model_access": model_access,
-                    "disposable_shell": tool_name == SysOsShellTool.name(),
-                }
+                disposable_shell = tool_name == SysOsShellTool.name()
                 if permission_tier is not None:
-                    os_env_kwargs["permission_tier"] = permission_tier
-                construction = asyncio.create_task(
-                    asyncio.to_thread(
-                        create_os_environment,
-                        effective_spec,
-                        **os_env_kwargs,
+                    construction = asyncio.create_task(
+                        asyncio.to_thread(
+                            create_os_environment,
+                            effective_spec,
+                            additional_read_roots=additional_read_roots,
+                            model_access=model_access,
+                            disposable_shell=disposable_shell,
+                            permission_tier=permission_tier,
+                        )
                     )
-                )
+                else:
+                    construction = asyncio.create_task(
+                        asyncio.to_thread(
+                            create_os_environment,
+                            effective_spec,
+                            additional_read_roots=additional_read_roots,
+                            model_access=model_access,
+                            disposable_shell=disposable_shell,
+                        )
+                    )
                 try:
                     os_env = await asyncio.shield(construction)
                 except BaseException:

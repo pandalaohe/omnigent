@@ -4199,7 +4199,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         resume_cost_usd: float | None = None,
         reference_boundary: str | None = None,
     ) -> Any:
-        """Record the resume id and cost and optionally provide the structured transcript result."""
+        """Record the resume id and cost and optionally return structured result."""
         assert not resume_copy
         assert reference_boundary is None
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)

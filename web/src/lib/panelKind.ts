@@ -133,5 +133,7 @@ export function classifyWorkspacePanelKind({
       return "content-search";
     case "files":
       return activeView.flat ? "changes" : "files";
+    case "space":
+      return null;
   }
 }

@@ -7,7 +7,7 @@ import {
   type FloatingLaunchOffer,
 } from "@/lib/nativeBridge";
 import { randomUUID } from "@/lib/randomUUID";
-import { ApiError, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
+import { fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { isMessageItem } from "@/lib/conversationItems";
 import { provesNotDelivered } from "@/lib/sendRefusal";
 import { postDeliveredInput, sendVerdictFromServer } from "@/lib/userInputDelivery";

@@ -135,6 +135,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, ProjectArchivedError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.sdk_permission_modes import ACP_SESSION_MODE_SELECTION_LABEL_KEY
 from omnigent.server.annotation_batch import (
     AnnotationBatch,
     AnnotationFailure,
@@ -13500,6 +13501,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if host_id is not None
                 }
             )
+
         def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str]] | None:
             row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if not row:

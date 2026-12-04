@@ -269,6 +269,9 @@ describe("TranscriptPaletteCommands in the transcript", () => {
               showsWorking={false}
               agentsError={null}
               sandboxLaunching={false}
+              conversationId="c1"
+              scrollToBottomOnSessionOpen={false}
+              openedConversationIdRef={{ current: "c1" }}
               spacerMeasureRef={{ current: null }}
             />
           </FlagOn>
@@ -382,6 +385,9 @@ function renderTranscript(quickPick: boolean) {
             showsWorking={false}
             agentsError={null}
             sandboxLaunching={false}
+            conversationId="c1"
+            scrollToBottomOnSessionOpen={false}
+            openedConversationIdRef={{ current: "c1" }}
             spacerMeasureRef={{ current: null }}
           />
         </Flag>

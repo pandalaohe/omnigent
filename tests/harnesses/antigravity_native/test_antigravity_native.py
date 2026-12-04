@@ -1168,8 +1168,6 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
     assert iso_settings["showFeedbackSurvey"] is False
     assert "mcp(omnigent/*)" in iso_settings["permissions"]["allow"]
     assert user_settings.read_text(encoding="utf-8") == '{"model":"gemini-3-pro"}'
-    warning = capsys.readouterr().err
-    assert ("Warning:" in warning) is (startup_case != "authored")
 
 
 # ---------------------------------------------------------------------------

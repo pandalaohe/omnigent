@@ -1108,12 +1108,7 @@ function AppShellImpl() {
     [conversationsData],
   );
   useSeedReadState(allConversations);
-  const headerConversationId = useWarmSwitchConversationId(conversationId);
-  const header = useHeaderConversation(
-    headerConversationId,
-    allConversations,
-    conversationsLoading,
-  );
+  const header = useHeaderConversation(headerConversationId, conversationsLoading);
   const activeConv = useLoadedConversation(serverConversationId) ?? null;
   const goalFrameState = showGoalSessionMarkers ? (activeConv?.goal_state ?? null) : null;
   // What ⌘K commands act on. The level is only authoritative once this route's snapshot loads.
@@ -1211,7 +1206,6 @@ function AppShellImpl() {
   // (embedded Omnigent REPL terminal) have NO wrapper label and must
   // keep regular chat behavior. See TerminalFirstContext.tsx.
   const isNativeWrapper = isNativeWrapperLabel(sessionLabels["omnigent.wrapper"]);
-  const isChildSession = activeSession?.parentSessionId != null;
   // A sub-agent runs in its parent's working directory but records no
   // host/workspace of its own (the parent owns the tmux pane), which would drop
   // the fork dialog into its no-directory mode. The parent's sidebar row backs
@@ -1249,7 +1243,6 @@ function AppShellImpl() {
     !conversationId &&
     projectHomeName === null &&
     !canvasMode;
-  const isKnownTopLevel = isKnownTopLevelConversation(conversationId, activeConv, activeSession);
   useToggleUnreadHotkey(activeConv);
   const { forkDisabledReason } = useSessionActionRestrictions(serverConversationId, activeConv);
   // Held-messages panel entry — gated on the server's feature flag; the panel
@@ -2980,6 +2973,7 @@ function AppShellImpl() {
         before?.tab &&
         before.tab !== "sidechat" &&
         before.tab !== "browser" &&
+        before.tab !== "space" &&
         railTabsAvailable[before.tab]
       ) {
         setRightRailTab(before.tab);
@@ -3842,14 +3836,14 @@ function AppShellImpl() {
   const shareableFilePath = isShareableWorkspacePath(relativeFilePath) ? relativeFilePath : null;
   const shareFile = useMemo(
     () =>
-      canShare && shareableFilePath
+      header.canShare && shareableFilePath
         ? () => {
             setSharedFilePath(shareableFilePath);
             setSharedConversationId(serverConversationId ?? null);
             setShareOpen(true);
           }
         : undefined,
-    [canShare, shareableFilePath, serverConversationId],
+    [header.canShare, shareableFilePath, serverConversationId],
   );
   const classicViewingSourceRef = useRef<symbol | null>(null);
   useLayoutEffect(() => {
@@ -4096,7 +4090,7 @@ function AppShellImpl() {
   const forkDialogContextValue = useMemo<ForkDialogContextValue>(
     () => ({
       currentSessionId: serverConversationId ?? null,
-      canFork: canClone,
+      canFork: header.canFork,
       disabledReason: forkDisabledReason,
       openForkDialog: (opts) => {
         const sourceSessionId =
@@ -4119,7 +4113,7 @@ function AppShellImpl() {
         setForkOpen(true);
       },
     }),
-    [canClone, forkDisabledReason, queryClient, serverConversationId],
+    [header.canFork, forkDisabledReason, queryClient, serverConversationId],
   );
   const workspacePanelVisible = Boolean(
     conversationId &&
@@ -4513,7 +4507,9 @@ function AppShellImpl() {
                       controlsWidth: railControlsWidth,
                     })}
                     pending={isTempConvId(headerConversationId)}
-                    archived={Boolean(header.activeSession?.archived || header.activeConv?.archived)}
+                    archived={Boolean(
+                      header.activeSession?.archived || header.activeConv?.archived,
+                    )}
                     startupHold={header.activeSession?.startupHold ?? null}
                     mobileMenu={{
                       fileViewerOpen,
@@ -4696,7 +4692,7 @@ function AppShellImpl() {
                   <WorkspacePanel
                     conversationId={conversationId}
                     pending={pendingConversation}
-                    archiveInitialProject={headerProjectName}
+                    archiveInitialProject={header.projectName}
                     archiveInitialHostId={livenessRow?.host_id}
                     browserActive={browserActive}
                     width={inlinePanelWidth}
@@ -4734,7 +4730,7 @@ function AppShellImpl() {
                     onCommentsOpenChange={setFileViewerCommentsOpen}
                     fileMinimumWidth={fileMinimumWidth}
                     onShareFile={shareFile}
-                    shareDisabledReason={shareDisabledReason}
+                    shareDisabledReason={header.shareDisabledReason}
                     openTerminalTab={openTerminalTab}
                     openTerminals={openTerminals}
                     selectedTerminalKey={selectedTerminalKey}

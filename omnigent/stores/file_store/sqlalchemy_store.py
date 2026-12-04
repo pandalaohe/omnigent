@@ -6,7 +6,7 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import ColumnElement, Engine, and_, asc, desc, func, or_, select
+from sqlalchemy import ColumnElement, Engine, asc, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid

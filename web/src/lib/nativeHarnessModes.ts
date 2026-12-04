@@ -118,6 +118,28 @@ export function permissionModeConcept(
   );
 }
 
+// Antigravity (agy) permission control. agy exposes exactly ONE pre-emptive
+// knob — `--dangerously-skip-permissions`, an all-or-nothing bypass — with no
+// per-tool equivalent of acceptEdits/plan, so this is a two-value toggle rather
+// than Claude's graded selector. "default" sends no flags and leaves agy's own
+// request-review prompt in place. Keep in sync with `agy --help`.
+export const AGY_NATIVE_DEFAULT_SKIP_MODE = "default";
+export const AGY_NATIVE_SKIP_VALUE = "skip";
+export const AGY_NATIVE_SKIP_MODES: NativeHarnessMode[] = [
+  {
+    value: "default",
+    label: "Ask every time",
+    description: "Prompts before each tool runs",
+    args: [],
+  },
+  {
+    value: "skip",
+    label: "Skip permissions",
+    description: "Runs everything; no prompts or safety checks",
+    args: ["--dangerously-skip-permissions"],
+  },
+];
+
 // The server owns tier launch flags; create sends the tier label instead.
 export const AGY_NATIVE_PERMISSION_TIER_LABEL_KEY = "omnigent.antigravity_native.permission_tier";
 export const AGY_NATIVE_DEFAULT_PERMISSION_TIER = "auto";

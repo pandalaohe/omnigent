@@ -1,4 +1,7 @@
-import { isComposerTextarea, type ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import {
+  isComposerTextarea,
+  type ComposerTextTarget,
+} from "@/components/composer/engine/composerInput";
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   cleanupDictation,
@@ -135,7 +138,7 @@ export function useComposerVoiceCleanup(
       const start = current.start + offset;
       const matchEnd = start + original.length;
       const next = current.expected.slice(0, start) + text + current.expected.slice(matchEnd);
-      if (isComposerTextarea(current.field)) {
+      if (current.field !== null && isComposerTextarea(current.field)) {
         replaceDictatedText(current.field, current.expected, start, matchEnd, text);
       }
       const nextCaret =
@@ -177,6 +180,7 @@ export function useComposerVoiceCleanup(
         return value;
       if (
         normalized?.replaceEnd !== undefined &&
+        current.field !== null &&
         isComposerTextarea(current.field)
       ) {
         replaceDictatedText(

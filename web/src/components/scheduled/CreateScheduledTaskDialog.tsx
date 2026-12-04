@@ -123,6 +123,7 @@ import {
   useProjects,
   useProjectsWithArchived,
   useResolveOrCreateProjectId,
+  useSetConversationMuted,
 } from "@/hooks/useConversations";
 import { customAgentForPicker, useCustomAgents } from "@/lib/customAgentsApi";
 import { useHostWorktrees } from "@/hooks/useHostWorktrees";

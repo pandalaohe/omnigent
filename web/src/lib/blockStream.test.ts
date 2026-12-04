@@ -23,7 +23,6 @@ import type { StreamEvent } from "./events";
 import { itemsToBlocks } from "./itemsToBlocks";
 import { buildBubbles, createBubbleCache } from "./renderItems";
 import { parseEvent } from "./sse";
-import { itemsToBlocks } from "./itemsToBlocks";
 import type { Response } from "./types";
 
 function makeResponse(opts?: {

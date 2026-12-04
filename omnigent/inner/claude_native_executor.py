@@ -717,7 +717,6 @@ class ClaudeNativeExecutor(Executor):
             return delivery_claimed
 
         cleanup_error = None
-        preserve_timed_out_pane = False
         try:
             with (
                 telemetry.span("claude_native.inject"),

@@ -25,12 +25,7 @@ import {
   useEditSentMessage,
   type SentMessage,
 } from "@/components/chat/editSentMessage";
-import {
-  useLoadedConversation,
-  useLoadedConversations,
-  useLoadedConversationsSelector,
-} from "@/hooks/useSidebarData";
-import { SelectionPopup } from "@/components/chat/SelectionPopup";
+import { useLoadedConversation, useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { useConversationRedirect } from "@/hooks/useConversationRedirect";
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation, isCanvasPathname } from "@/canvas/canvasNavigation";
@@ -3375,8 +3370,8 @@ function ComposerImpl(
   // Only a final is an undo step, so undo takes back a whole utterance and never shows a partial.
   const writeDictation = (
     next: string,
-    change: { from: number; to: number; insert: string },
-    final: boolean,
+    change?: { from: number; to: number; insert: string },
+    final = false,
   ) => {
     const target = textareaRef.current;
     if (replyDocument === null) return setValue(next);
@@ -3388,9 +3383,10 @@ function ComposerImpl(
     }
     const take = voiceTakeRef.current;
     if (take && target.value !== take.last) take.clean = false;
+    const span = change ?? { from: 0, to: target.value.length, insert: next };
     writingDictationRef.current = true;
     try {
-      target.insertText(change.insert, change.from, change.to, { history: final });
+      target.insertText(span.insert, span.from, span.to, { history: final });
     } finally {
       writingDictationRef.current = false;
     }
@@ -4578,10 +4574,7 @@ function ComposerImpl(
     sendContext: { ...sendContext, quotes: draft.quotes },
   });
   const hasDraft =
-    fullText.trim().length > 0 ||
-    attachedFiles.length > 0 ||
-    hasMentions ||
-    localReviewComments.length > 0;
+    fullText.trim().length > 0 || files.length > 0 || hasMentions || localReviewComments.length > 0;
   useEffect(() => {
     if (settledConversationId === conversationId && !hasDraft)
       queuedViewingDismissed.current = undefined;
@@ -5720,7 +5713,7 @@ function ComposerImpl(
     // Gate `[Viewing: ...]` on the built base payload's routing class (native `!`,
     // `/side`, `/btw`, `/goal`, `/compact`, `/clear`/`/new`, or a known slash
     // command/skill without context) and keep any choice carried by this draft.
-    const hasContext = carriesMessageContext(draft, attachedFiles, sendContext);
+    const hasContext = carriesMessageContext(draft, files, sendContext);
     const tagsSessions = sendContext.mentions.some((m) => m.marker.startsWith("[Session: "));
     const base = buildOutgoingMessage(
       draft,
@@ -6380,9 +6373,13 @@ function ComposerImpl(
                       className="flex items-center gap-0 empty:hidden"
                     >
                       {/* Phone shows background tasks in the header pill. */}
-                      {!isMobile && <BackgroundTaskIndicator className="gap-0.5 px-1.5 md:px-1.5" />}
+                      {!isMobile && (
+                        <BackgroundTaskIndicator className="gap-0.5 px-1.5 md:px-1.5" />
+                      )}
                       <SubagentTaskIndicator conversationId={conversationId} />
-                      {goal && <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />}
+                      {goal && (
+                        <GoalStatusPill goal={goal} onOpen={() => setGoalDialogOpen(true)} />
+                      )}
                       <RunnerLogRunawayIndicator
                         key={conversationId}
                         labels={runnerLogLabels}

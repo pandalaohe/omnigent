@@ -1248,7 +1248,6 @@ class _ClaudeClientState:
     settings_file: pathlib.Path | None = None
     loop: asyncio.AbstractEventLoop | None = None
     task: asyncio.Task[None] | None = None
-    effort: str | None = None
     transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
     # Host-reported account state of each Claude MCP server when last checked.
     mcp_auth: dict[str, str] = field(default_factory=dict)
@@ -3405,6 +3404,7 @@ class ClaudeSDKExecutor(Executor):
                         env_stack.enter_context(
                             _unset_env_var("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
                         )
+
                     async def _connect_client() -> None:
                         with _windows_no_window_anyio_spawn():
                             await client.connect()

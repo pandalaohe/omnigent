@@ -243,7 +243,7 @@ def build_runner_session_init_payload(
         excluded_snapshot_fields.add("project_code")
     if allow_terminals is None:
         excluded_snapshot_fields.add("allow_terminals")
-    excluded_fields: dict[str, object] = {"session_instructions": True}
+    excluded_fields: dict[str, bool | set[str]] = {"session_instructions": True}
     if excluded_snapshot_fields:
         excluded_fields["snapshot"] = excluded_snapshot_fields
     return {

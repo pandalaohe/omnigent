@@ -42,6 +42,7 @@ const MAC_ENV: ShortcutEnvironment = {
   mac: true,
   native: false,
   desktopMenu: false,
+  goMenu: false,
   submitWithModEnter: false,
 };
 
@@ -58,6 +59,7 @@ const CONTEXT: ShortcutPageContext = {
   splitTerminal: true,
   siblingSessions: true,
   desktopCommands: false,
+  quickPick: false,
   alwaysSteer: false,
 };
 
@@ -219,6 +221,7 @@ describe("mergedShortcuts", () => {
       mac: true,
       native: true,
       desktopMenu: true,
+      goMenu: false,
       submitWithModEnter: false,
     };
     const desktopContext: ShortcutPageContext = {

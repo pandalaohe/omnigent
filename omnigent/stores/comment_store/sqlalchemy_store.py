@@ -19,7 +19,6 @@ from omnigent.db.utils import (
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import PullRequestCommentAnchor
 from omnigent.stores.comment_store import (
-    COMMENT_STATUS_DRAFT,
     MAX_COMMENT_PAGE_SIZE,
     CommentStore,
     serialize_comment_anchor,
@@ -176,9 +175,6 @@ class SqlAlchemyCommentStore(CommentStore):
                 body=body,
                 start_index=start_index,
                 end_index=end_index,
-                status=encode_comment_status(COMMENT_STATUS_DRAFT),
-                created_at=created_us // 1_000_000,
-                updated_at=created_us,
                 anchor_content=anchor_content,
                 created_by=created_by,
                 serialized_anchor=serialized_anchor,

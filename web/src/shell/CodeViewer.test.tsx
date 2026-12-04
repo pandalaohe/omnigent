@@ -1930,7 +1930,7 @@ describe("large Markdown source fallback", () => {
 
 it("reuses a large document's rendered preview across remounts", async () => {
   const big = (title: string) => `# ${title}\n\n${"word ".repeat(15_000)}`;
-  const parsesOnMount = async (content: string, opts: ViewerOptions = {}) => {
+  const parsesOnMount = async (content: string, opts: RenderViewerOpts = {}) => {
     slugRuns.count = 0;
     const view = renderViewer(content, true, "big.md", { viewMode: "preview", ...opts });
     await screen.findByRole("heading");

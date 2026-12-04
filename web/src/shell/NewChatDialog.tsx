@@ -393,7 +393,6 @@ import {
   DEVIN_NATIVE_PERMISSION_MODES,
 } from "@/lib/nativeHarnessModes";
 import {
-  fetchHosts,
   fetchHostsNow,
   refreshHostModelOptions,
   useHostModelOptions,
@@ -4228,7 +4227,6 @@ function NewChatLandingContent({
     if (!prefillSettled) return;
     // The panel waits to learn which host is this Mac before it picks any place.
     if (floating && panel.pending) return;
-    const allowed = (hostId: string) => !floating || hostId === panelHostId;
     if (configProjectId !== null && projectHostRoots?.default_host_reason !== "none") return;
     if (!onboardingHostSettled.current) {
       if (onboardingHost.pending) return;
@@ -7684,13 +7682,6 @@ function NewChatLandingContent({
     }
     if (floating && panel.pending)
       return { field: "other", message: "Finding where this can run…" };
-    if (floating && !sandboxSelected && !panelAllowsHost(panel, selectedHostId)) {
-      const thisMac = localMachineLabel(navigator.userAgent);
-      return {
-        field: "other",
-        message: panel.sandboxes ? `Choose ${thisMac} or a new sandbox` : `Choose ${thisMac}`,
-      };
-    }
     if (sandboxSelected && effectiveAgentId?.startsWith("ca_"))
       return { field: "other", message: "Custom agents require a connected computer" };
     if (sandboxSelected) {
@@ -8336,7 +8327,7 @@ function NewChatLandingContent({
       // from the marker; no upload happens. Folders carry a trailing "/".
       // Computed BEFORE the create so `smart_routing_message` classifies the
       // prompt the agent actually receives, not the raw textarea value.
-      const bound = bindDraft({ quotes: [], text: message }, attachedFiles, (d) => d.text, {
+      const bound = bindDraft({ quotes: [], text: message }, files, (d) => d.text, {
         transformText: (text) => expandMentionTokens(text, taggedMentions),
       });
       const submittedFiles = bound.files;

@@ -712,7 +712,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 row.config = encoded
                 row.updated_at = now_epoch()
             session.flush()
-            return _to_entity(row)
+            return project_entity(row)
 
         return run_write_transaction(
             self._session_immediate, "patch_project_calling_defaults", write
@@ -746,7 +746,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 validate_project_calling_defaults(updated["calling_defaults"])
             row.config = _encode_config(updated)
             row.updated_at = now_epoch()
-            return _to_entity(row)
+            return project_entity(row)
 
         return run_write_transaction(self._session_immediate, "transform_project_config", write)
 

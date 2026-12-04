@@ -34,7 +34,6 @@ vi.mock("@/store/chatStore", () => ({
 import { ApiError, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { sendVerdictFromServer } from "@/lib/userInputDelivery";
 import {
-  isListeningForInitialPrompt,
   setPendingInitialPrompt,
   showHandedOffPrompt,
   uploadComposerParts,

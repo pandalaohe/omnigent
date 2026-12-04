@@ -64,6 +64,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { ApprovalCard, type SubmitApprovalFn } from "@/components/blocks/ApprovalCard";
+import { usePendingApprovalItems } from "@/components/approvals/pendingApprovals";
 import { AgentNameTag } from "@/components/AgentNameTag";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
@@ -107,6 +108,13 @@ import {
   writeInboxFilter,
   type InboxFilter,
 } from "@/lib/inboxFilterPreferences";
+import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
+import {
+  acknowledgeLocalElicitationResolution,
+  affectedSessionIds,
+  beginLocalElicitationResolution,
+  cancelLocalElicitationResolution,
+} from "@/lib/localElicitationResolutions";
 import {
   isComposerAltNewlineKey,
   isComposerSendKey,
@@ -134,7 +142,14 @@ import {
 import { relativeTime } from "@/lib/relativeTime";
 import { Link, useNavigate } from "@/lib/routing";
 import { useOmnigentAnalytics } from "@/lib/analytics";
-import { ApiError, HOST_OFFLINE_CODE, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
+import {
+  ApiError,
+  HOST_OFFLINE_CODE,
+  approve,
+  fetchSessionItemsPage,
+  postEvent,
+} from "@/lib/sessionsApi";
+import type { Session } from "@/lib/types";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
@@ -293,6 +308,7 @@ export function InboxPage() {
   }, [proactiveInbox.enabled]);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
+  const [responded, setResponded] = useState<RespondedMap>({});
   const pendingSubmissions = useRef(
     new Map<string, { verdict: RespondedMap[string]; holdToken: number }>(),
   );

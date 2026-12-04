@@ -137,71 +137,6 @@ it.each(["en-US", "zh-CN", "zh-TW"])(
   },
 );
 
-it("renders a compact pending upload row with truncation, progress, and Cancel", () => {
-  const cancelUploadingSend = vi.fn();
-  useChatStore.setState({ cancelUploadingSend });
-  render(
-    <BubbleView
-      bubble={{
-        kind: "user",
-        itemId: "pending_upload",
-        pending: true,
-        content: [{ type: "input_text", text: "look" }],
-        uploadProgress: {
-          filename: "an-extremely-long-attachment-name-that-must-truncate.png",
-          fileIndex: 2,
-          fileCount: 3,
-          loaded: 512,
-          total: 1024,
-          fraction: 0.5,
-        },
-      }}
-      isLastAssistant={false}
-    />,
-  );
-
-  const row = screen.getByTestId("pending-upload-row");
-  expect(row).toHaveTextContent("2/3");
-  expect(row.querySelector(".truncate")).toHaveAttribute(
-    "title",
-    "an-extremely-long-attachment-name-that-must-truncate.png",
-  );
-  expect(screen.getByRole("progressbar", { name: /Uploading an-extremely-long/ })).toHaveAttribute(
-    "aria-valuenow",
-    "50",
-  );
-  fireEvent.click(
-    screen.getByRole("button", {
-      name: "Cancel upload of an-extremely-long-attachment-name-that-must-truncate.png",
-    }),
-  );
-  expect(cancelUploadingSend).toHaveBeenCalledWith("pending_upload");
-});
-
-it("shows bytes instead of a progress bar when the upload total is unknown", () => {
-  render(
-    <BubbleView
-      bubble={{
-        kind: "user",
-        itemId: "pending_bytes",
-        pending: true,
-        content: [{ type: "input_text", text: "upload" }],
-        uploadProgress: {
-          filename: "clip.mp4",
-          fileIndex: 1,
-          fileCount: 1,
-          loaded: 1_258_291,
-          total: null,
-          fraction: null,
-        },
-      }}
-      isLastAssistant={false}
-    />,
-  );
-  expect(screen.getByTestId("pending-upload-row")).toHaveTextContent("1.2 MB");
-  expect(screen.queryByRole("progressbar")).toBeNull();
-});
-
 describe("Mermaid diagram width", () => {
   it("uses the full chat column for a Mermaid fence", () => {
     const items = [
@@ -1883,8 +1818,37 @@ describe("ConversationScrollRefBridge", () => {
   });
 });
 
-describe("withUncommittedUserBubbles", () => {
-  it("keeps the order of pending sends in submission order", () => {
+describe("withUncommittedUserBubbles with failed uploads", () => {
+  it("places a failed upload's bubble in send order, carrying its Retry and Remove", () => {
+    const failed = {
+      tempId: "pend_1",
+      content: [{ type: "input_file" as const, file_id: "pending:a.zip", filename: "a.zip" }],
+      createdAtS: 100,
+      uploadFailure: {
+        fileId: "pending:a.zip",
+        message: "Too big",
+        retry: vi.fn(),
+        stableId: "stable",
+        remove: vi.fn(),
+      },
+    };
+    const later = {
+      tempId: "pend_2",
+      content: [{ type: "input_text" as const, text: "later" }],
+      createdAtS: 200,
+    };
+
+    const bubbles = withUncommittedUserBubbles([], [later], [], null, [failed]);
+
+    expect(bubbles.map((bubble) => (bubble.kind === "user" ? bubble.itemId : null))).toEqual([
+      "pend_1",
+      "pend_2",
+    ]);
+    expect(bubbles[0]).toMatchObject({ pending: true, uploadFailure: failed.uploadFailure });
+    expect(bubbles[1]).not.toHaveProperty("uploadFailure");
+  });
+
+  it("keeps the order of pending sends that have no parked upload", () => {
     const earlier = {
       tempId: "pend_10",
       content: [{ type: "input_text" as const, text: "first" }],
@@ -1896,11 +1860,100 @@ describe("withUncommittedUserBubbles", () => {
       createdAtS: 100,
     };
 
-    const bubbles = withUncommittedUserBubbles([], [earlier, later], [], null);
+    const bubbles = withUncommittedUserBubbles([], [earlier, later], [], null, []);
 
     expect(bubbles.map((bubble) => (bubble.kind === "user" ? bubble.itemId : null))).toEqual([
       "pend_10",
       "pend_9",
     ]);
+  });
+
+  it("keeps send order when a failed upload and a later message share a second", () => {
+    const failed = {
+      tempId: "pend_9",
+      content: [{ type: "input_file" as const, file_id: "pending:big.zip", filename: "big.zip" }],
+      createdAtS: 100,
+      uploadFailure: {
+        fileId: "pending:big.zip",
+        message: "Too big",
+        retry: vi.fn(),
+        stableId: "stable",
+        remove: vi.fn(),
+      },
+    };
+    const later = {
+      tempId: "pend_10",
+      content: [{ type: "input_text" as const, text: "later" }],
+      createdAtS: 100,
+    };
+
+    const bubbles = withUncommittedUserBubbles([], [later], [], null, [failed]);
+
+    expect(bubbles.map((bubble) => (bubble.kind === "user" ? bubble.itemId : null))).toEqual([
+      "pend_9",
+      "pend_10",
+    ]);
+  });
+
+  it("names the whole message when its failure names no attachment", () => {
+    const failure = {
+      message: "Upload cancelled",
+      retry: vi.fn(),
+      stableId: "stable",
+      remove: vi.fn(),
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView
+          bubble={{
+            kind: "user",
+            itemId: "pend_4",
+            pending: true,
+            uploadFailure: failure,
+            content: [{ type: "input_text", text: "read this" }],
+          }}
+          isLastAssistant={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText("Upload cancelled")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Retry upload of this message" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Remove failed upload of this message" }),
+    ).toBeInTheDocument();
+  });
+
+  it("gives a sibling of a failed upload a settled placeholder, not a spinner", () => {
+    const failure = {
+      fileId: "pending:a.png",
+      message: "Too big",
+      retry: vi.fn(),
+      stableId: "stable",
+      remove: vi.fn(),
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView
+          bubble={{
+            kind: "user",
+            itemId: "pend_3",
+            pending: true,
+            uploadFailure: failure,
+            content: [
+              { type: "input_image", file_id: "pending:a.png", filename: "a.png" },
+              { type: "input_image", file_id: "pending:b.png", filename: "b.png" },
+            ],
+          }}
+          isLastAssistant={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "Retry upload of a.png" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "b.png" })).toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Uploading image: b.png" })).toBeNull();
   });
 });

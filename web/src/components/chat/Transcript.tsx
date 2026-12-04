@@ -164,10 +164,6 @@ function bubbleHasMarker(bubble: Bubble, markerId: string): boolean {
   return bubble.items.some((item) => item.kind === "subagent_activity" && matches(item.data));
 }
 
-function isSessionMessageBubble(bubble: Bubble): boolean {
-  return bubble.kind === "user" && userMessageOrigin(bubble.content) !== null;
-}
-
 function isUserTurnBubble(
   bubble: Bubble,
   hideSessionMessages: boolean,
@@ -387,6 +383,7 @@ function TranscriptImpl({
   const loadedItemIds = useChatStore((s) => s.loadedItemIds);
   const pendingUserMessages = useChatStore((s) => s.pendingUserMessages);
   const failedInputs = useChatStore((s) => s.failedInputs);
+  const failedUploads = useChatStore((s) => s.failedUploads);
   const activeResponse = useChatStore((s) => s.activeResponse);
   const interruptedResponseIds = useChatStore((s) => s.interruptedResponseIds);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -462,6 +459,7 @@ function TranscriptImpl({
     interruptedResponseIds,
     pendingUserMessages,
     failedInputs,
+    failedUploads,
     subagentRoutingOverride,
     sessionStatus,
   ]);
@@ -1410,7 +1408,6 @@ export function VirtualBubbleList({
   useLayoutEffect(() => {
     previousLoadingMoreHistoryRef.current = loadingMoreHistory;
   }, [conversationId, loadingMoreHistory]);
-
 
   // An assistant bubble is keyed by its first item, so a history page that
   // continues the top turn renames it. Keep rendering it under the key its row

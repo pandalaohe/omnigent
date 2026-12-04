@@ -167,6 +167,7 @@ import { listProjects, ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import {
   canFlagUnread,
+  isConversationMuted,
   isInMutedProject,
   isSessionMuted,
   showsUnreadFor,
@@ -348,6 +349,7 @@ import {
   markConversationsSeen,
   markConversationRead,
   markConversationUnread,
+  useConversationReadState,
   useReadStateSnapshot,
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
@@ -811,7 +813,12 @@ function useActiveNavItem(): {
   newSessionProjectName: string | null;
   projectHomeName: string | null;
 } {
+  const { conversationId: activeConversationId, gridId } = useParams<{
+    conversationId: string;
+    gridId: string;
+  }>();
   const location = useLocation();
+  const serverInfo = useServerInfo();
   const rebasePath = useRebasePath();
   const extensions = useExtensions();
   const segments = location.pathname.split("/").filter(Boolean);
@@ -3269,7 +3276,6 @@ function ConversationList({
   }, []);
   // Row-invariant values resolved once here and shared with rows via context
   // (see IsMobileContext etc.), so each row doesn't run its own copy.
-  const viewerId = useViewerId();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const isMobile = useIsMobileViewport();
@@ -4998,7 +5004,7 @@ function ConversationList({
       loadedSections.sessions,
       ...loadedSections.projectGroups.map((group) => [
         ...group.conversations,
-        ...(folderConversations.get(group.name)?.conversations ?? []),
+        ...(folderConversations.get(group.name) ?? []),
       ]),
     ];
     const forkSources = takeListedForkSources((forkId) =>
@@ -5296,7 +5302,7 @@ function ConversationList({
             .map((c) => c.id),
     [sections.pinned, collapsedSectionIds, favoritesSectionId],
   );
-  usePinnedSessionHotkeys(pinnedSessionIds, activeId);
+  usePinnedSessionHotkeys(pinnedSessionIds);
   // With quick_pick_palette, ⌘K's Next and Previous session step through the same rows.
   const publishesSessionOrder = useQuickPickPaletteEnabled();
   const listedSessionIds = useMemo(
@@ -5515,12 +5521,55 @@ function ConversationList({
             <ListChecksIcon className="size-3.5" />
           </Button>
         </TooltipTrigger>
-        <TooltipContent side="bottom" shortcut={newSessionShortcut.keys}>
-          New session
-        </TooltipContent>
+        <TooltipContent side="bottom">{SELECT_SESSIONS.menuLabel}</TooltipContent>
       </Tooltip>
-    </div>
-  ) : undefined;
+    ),
+    [onEnterSelectionMode],
+  );
+  // A unified selection puts "Select sessions" on the Projects header instead.
+  const sessionsHeaderActions = useMemo(
+    () =>
+      !selectionMode ? (
+        <div className="flex items-center gap-0.5">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                asChild
+                variant="ghost"
+                size="icon-xs"
+                aria-label="New session"
+                data-testid="sessions-new-session"
+                className="text-muted-foreground mobile-touch-target"
+              >
+                <Link
+                  to="/"
+                  componentId="sidebar.sessions_new_chat"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onActiveTabChange("mine");
+                    onRowClick(event);
+                  }}
+                >
+                  <MessageCirclePlusIcon className="size-3.5" />
+                </Link>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" shortcut={newSessionShortcut.keys}>
+              New session
+            </TooltipContent>
+          </Tooltip>
+          {selectEntry.sessionsHeaderButton && selectSessionsButton}
+        </div>
+      ) : undefined,
+    [
+      selectionMode,
+      onActiveTabChange,
+      onRowClick,
+      selectEntry.sessionsHeaderButton,
+      selectSessionsButton,
+      newSessionShortcut.keys,
+    ],
+  );
 
   // Archived sessions are surfaced on the Settings page, not here, so they
   // don't count toward the sidebar's empty-state threshold. Each project
@@ -6172,10 +6221,10 @@ function ConversationList({
                                     </PinOrderContext.Provider>
                                   </PinDropZone>
                                 )}
-                                </SidebarSection>
-                              );
-                            }
-                            case "projects": {
+                              </SidebarSection>
+                            );
+                          }
+                          case "projects": {
                             return (
                               <SidebarSection
                                 key={section.id}
@@ -6296,33 +6345,12 @@ function ConversationList({
                                             hostId={defaultProjectHostId}
                                             hosts={hosts}
                                             hostsLoading={hostsLoading}
-                                            onOrderChange={(manual) => {
-                                              const ranks = new Map(
-                                                projectOrder.data?.ordered_project_ids?.map(
-                                                  (id, index) => [id, index],
-                                                ),
-                                              );
-                                              const restored = [...projects].sort(
-                                                (a, b) =>
-                                                  (ranks.get(a.id ?? "") ?? Infinity) -
-                                                  (ranks.get(b.id ?? "") ?? Infinity),
-                                              );
-                                              saveOrder.mutate(manual ? restored : null);
-                                            }}
-                                            manualOrder={projectOrder.data?.sort_mode === "manual"}
-                                            orderDisabled={
-                                              saveOrder.isPending || !projectOrder.data
-                                            }
-                                            projectNames={unclaimedProjectGroups.map(
-                                              (group) => group.name,
-                                            )}
-                                            collapsed={sectionCollapsed}
-                                            expandedProjects={expandedProjects}
-                                            hasProjectSessions={
-                                              !unifiedSelection && projectSessionPool.length > 0
-                                            }
-                                            onExpandAll={expandAllProjects}
-                                            onCollapseAll={collapseAllProjects}
+                                            menuShown={projectControls.menuShown}
+                                            sortChoices={projectControls.sort}
+                                            onSortChange={changeProjectSort}
+                                            expansion={projectControls.expansion}
+                                            onExpansion={runProjectExpansion}
+                                            selectProjectSessions={selectEntry.projectMenuItem}
                                             onProjectCreated={expandProject}
                                             onEnterSelectionMode={() =>
                                               onEnterSelectionMode("projects")
@@ -7080,7 +7108,8 @@ function SectionHeader({
                 : clusterRestMargin,
             // Dots/spinners and the mute bell use a w-6 box (centered 16px from the edge, like rows);
             // the "awaiting" pill keeps its natural width so its label isn't clipped.
-            (!showsMarker || (isDotMarker(marker ?? null) && backgroundActivityCount === 0)) && "w-6",
+            (!showsMarker || (isDotMarker(marker ?? null) && backgroundActivityCount === 0)) &&
+              "w-6",
             // Fade out so the revealed kebab takes the marker's place,
             // mirroring a row's time/marker slot.
             hasAction && cn(showsMarker ? markerFade : muteBellFade, actionFocusFade),

@@ -79,7 +79,6 @@ import { parsePeerMessage } from "@/lib/peerMessage";
 import { parseAnnotationMessage } from "@/lib/annotationMessage";
 import { AnnotationCards } from "@/components/chat/AnnotationCards";
 import { Button } from "@/components/ui/button";
-import { Progress } from "@/components/ui/progress";
 import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
 import { formatMessageTimestamp } from "@/lib/relativeTime";
@@ -99,7 +98,6 @@ import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
 import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
-  ATTACHMENT_UPLOAD_FAILED,
   answeredElicitationItemId,
   attachmentLabel,
   ELICITATION_RESPONSE_PREFIX,
@@ -107,7 +105,6 @@ import {
   imagePreview,
   isPendingBlockingElicitation,
   isTextBlock,
-  keyedAttachments,
   PENDING_FILE_PREFIX,
   slashCommandEchoItemId,
 } from "@/lib/blocks";
@@ -122,11 +119,11 @@ import { ApiError, continueFailedTurn, postEvent, retrySession } from "@/lib/ses
 import { McpAppSendContext } from "@/components/blocks/McpAppCard";
 import {
   dismissNativePendingInput,
-  retryFailedAttachmentSend,
   useChatStore,
   withoutFailedInputs,
   type PendingUserMessage,
 } from "@/store/chatStore";
+import { FailedAttachment, PendingAttachment } from "./PendingAttachment";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { supersedePlanStop } from "@/store/planStops";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
@@ -145,7 +142,6 @@ import { isSessionScopedDecision, showsRoutingDecisionChip } from "@/lib/routing
 import { useWorkingLabelTick } from "@/hooks/useWorkingLabelTick";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
-import { formatBytes } from "@/shell/fileStatusUtils";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { ImageAttachmentPlaceholder, InlineImage, SessionImage } from "@/components/SessionImage";
 import { UndeliveredMessageNotice } from "@/components/chat/UndeliveredMessageNotice";
@@ -332,57 +328,6 @@ export function containsMermaidDiagram(items: RenderItem[]): boolean {
   return items.some((item) => item.kind === "text" && MERMAID_FENCE_RE.test(item.text));
 }
 
-function PendingUploadRow({
-  progress,
-  tempId,
-}: {
-  progress: NonNullable<Extract<Bubble, { kind: "user" }>["uploadProgress"]>;
-  tempId: string;
-}) {
-  const cancelUploadingSend = useChatStore((state) => state.cancelUploadingSend);
-  const percent = progress.fraction === null ? null : Math.round(progress.fraction * 100);
-  return (
-    <div
-      className="flex w-full min-w-0 max-w-full items-center gap-2 rounded-md border border-border/70 bg-background/45 px-2 py-1 text-xs text-muted-foreground"
-      data-testid="pending-upload-row"
-    >
-      <span className="min-w-0 flex-1 truncate" title={progress.filename}>
-        {progress.filename}
-      </span>
-      {progress.fileCount > 1 && (
-        <span className="shrink-0 tabular-nums">
-          {progress.fileIndex}/{progress.fileCount}
-        </span>
-      )}
-      {percent === null ? (
-        <span className="shrink-0 whitespace-nowrap">{formatBytes(progress.loaded)}</span>
-      ) : (
-        <div className="flex w-20 shrink-0 items-center gap-1.5">
-          <Progress
-            value={percent}
-            aria-label={`Uploading ${progress.filename}`}
-            className="min-w-0 flex-1 bg-foreground/15"
-          />
-          <span className="shrink-0 tabular-nums">{percent}%</span>
-        </div>
-      )}
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        className="ml-auto"
-        aria-label={`Cancel upload of ${progress.filename}`}
-        onClick={(event) => {
-          event.stopPropagation();
-          cancelUploadingSend(tempId);
-        }}
-      >
-        Cancel
-      </Button>
-    </div>
-  );
-}
-
 /**
  * Build optimistic user bubbles from the pending-send queue.
  *
@@ -413,7 +358,7 @@ export function buildPendingBubbles(
         : {}),
       ...(p.stillSending && p.posted !== true && !p.received ? { stillSending: true } : {}),
       ...(sendingSinceMs === undefined ? {} : { sendingSinceMs }),
-      ...(p.uploadProgress ? { uploadProgress: p.uploadProgress } : {}),
+      ...(p.uploadFailure !== undefined ? { uploadFailure: p.uploadFailure } : {}),
       ...(p.posted === true ? { accepted: true } : {}),
       ...(p.stableId ? { stableId: p.stableId } : {}),
       ...(p.viewingSource ? { viewingSource: p.viewingSource } : {}),
@@ -570,6 +515,18 @@ export function placeUndeliveredBubbles(
   return result;
 }
 
+/** Submission order within one second: the optimistic bubble's sequence number from its temp id. */
+function sendSequence(message: PendingUserMessage): number {
+  const match = /_(\d+)$/.exec(message.tempId);
+  return match ? Number(match[1]) : 0;
+}
+
+/** Whether `later` was submitted after `earlier`: send time first, then the sequence within a second. */
+function sendsAfter(earlier: PendingUserMessage, later: PendingUserMessage): boolean {
+  const byTime = (later.createdAtS ?? 0) - (earlier.createdAtS ?? 0);
+  return byTime > 0 || (byTime === 0 && sendSequence(later) > sendSequence(earlier));
+}
+
 /**
  * Add a conversation's uncommitted user messages to its committed bubbles: the
  * undelivered startup messages, and the optimistic sends they don't replace.
@@ -595,7 +552,12 @@ export function withUncommittedUserBubbles(
     selfAuthor,
     loadedItemIds,
   );
-  const uncommitted = withoutFailedInputs(pendingUserMessages, failedInputs);
+  // Pending sends keep their own order; each parked upload goes where its send time falls.
+  const uncommitted = [...withoutFailedInputs(pendingUserMessages, failedInputs)];
+  for (const failed of failedUploads) {
+    const at = uncommitted.findIndex((p) => sendsAfter(failed, p));
+    uncommitted.splice(at === -1 ? uncommitted.length : at, 0, failed);
+  }
   if (uncommitted.length === 0) return withUndelivered;
   return mergePendingBubbles(withUndelivered, buildPendingBubbles(uncommitted, selfAuthor));
 }
@@ -1642,19 +1604,49 @@ function UserBubble({
                           variant="userAttachment"
                           className="rounded-md object-contain"
                         />
+                      ) : preview.kind === "pending" ? (
+                        <PendingAttachment
+                          messageId={bubble.itemId}
+                          fileId={block.file_id ?? ""}
+                          name={preview.label}
+                          image
+                          failure={bubble.uploadFailure}
+                          fallback={
+                            <ImageAttachmentPlaceholder
+                              label={preview.label}
+                              pending={
+                                bubble.pending === true && bubble.uploadFailure === undefined
+                              }
+                            />
+                          }
+                        />
                       ) : (
                         <ImageAttachmentPlaceholder
                           label={preview.label}
-                          pending={bubble.pending === true}
+                          pending={bubble.pending === true && bubble.uploadFailure === undefined}
                         />
                       )}
                     </div>
                   );
                 }
                 if (block.type === "input_file") {
+                  const chip = (
+                    <AttachmentChip icon={FileTextIcon} label={attachmentLabel(block)} />
+                  );
                   return (
                     <div key={key} className="my-1.5 flex flex-wrap gap-1.5">
-                      <AttachmentChip icon={FileTextIcon} label={attachmentLabel(block)} />
+                      {typeof block.file_id === "string" &&
+                      block.file_id.startsWith(PENDING_FILE_PREFIX) ? (
+                        <PendingAttachment
+                          messageId={bubble.itemId}
+                          fileId={block.file_id}
+                          name={attachmentLabel(block)}
+                          failure={bubble.uploadFailure}
+                          fallback={chip}
+                        />
+                      ) : (
+                        chip
+                      )}
                     </div>
                   );
                 }
@@ -1684,11 +1676,13 @@ function UserBubble({
                 </>
               );
             })()}
-            {bubble.uploadProgress && (
-              <PendingUploadRow progress={bubble.uploadProgress} tempId={bubble.itemId} />
-            )}
           </MessageContent>
         </div>
+        {bubble.uploadFailure !== undefined && bubble.uploadFailure.fileId === undefined && (
+          <div className="flex justify-end pt-1">
+            <FailedAttachment name="this message" failure={bubble.uploadFailure} image={false} />
+          </div>
+        )}
         {bubble.undelivered && (
           <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
         )}
@@ -1879,10 +1873,6 @@ function AssistantBubble({
   const handleRetryError = useCallback(
     async (item: Extract<RenderItem, { kind: "error" }>) => {
       if (!conversationId) throw new Error("Session is not available");
-      if (item.code === ATTACHMENT_UPLOAD_FAILED) {
-        await retryFailedAttachmentSend(conversationId, item.itemId);
-        return;
-      }
       if (CONTINUE_TURN_ERROR_CODES.has(item.code)) {
         // Read a FRESH snapshot of the target conversation at click time: the
         // scoped child's own entry in a side chat, else the root store. The

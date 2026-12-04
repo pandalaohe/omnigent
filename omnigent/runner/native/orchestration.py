@@ -8785,7 +8785,6 @@ async def _auto_create_antigravity_terminal(
         replace_agy_tier_launch_args,
         resolve_agy_permission_tier,
         seed_isolated_agy_home,
-        write_agent_instructions,
         write_bridge_state,
         write_mcp_config,
         write_tmux_target,

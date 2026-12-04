@@ -12,7 +12,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import type { OpenFileOptions } from "./FileViewerContext";
-import { cn } from "@/lib/utils";
 import { useTextSearchFocus } from "@/store/fileFinder";
 
 import {

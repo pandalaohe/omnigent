@@ -1811,37 +1811,6 @@ def test_mcp_services_migration_keeps_existing_tasks_and_round_trips(
         assert conn.execute(sa.select(tasks.c.mcp_services)).scalars().all() == [None, None]
 
 
-@pytest.mark.parametrize("dispatch_migration_engine", [_MCP_SERVICES_PREVIOUS], indirect=True)
-@pytest.mark.parametrize(
-    "starting_revision",
-    [_MCP_SERVICES_PREVIOUS, _MCP_SERVICES_REVISION, _COMMENT_ANCHOR_REVISION],
-    ids=["before-both", "mcp-services-branch", "comment-anchor-branch"],
-)
-def test_merge_reconciles_mcp_services_and_comment_anchor_branches(
-    dispatch_migration_engine: Engine, starting_revision: str
-) -> None:
-    """A database on either branch, or neither, gains both columns and one head."""
-    engine = dispatch_migration_engine
-    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    command.upgrade(config, starting_revision)
-    command.upgrade(config, _MCP_SERVICES_MERGE_REVISION)
-
-    inspector = sa.inspect(engine)
-    assert "mcp_services" in {c["name"] for c in inspector.get_columns("scheduled_tasks")}
-    assert "anchor_metadata" in {c["name"] for c in inspector.get_columns("comments")}
-    with engine.connect() as conn:
-        assert conn.execute(
-            sa.text("SELECT version_num FROM alembic_version")
-        ).scalars().all() == [_MCP_SERVICES_MERGE_REVISION]
-
-    command.downgrade(config, _MCP_SERVICES_REVISION)
-    with engine.connect() as conn:
-        assert set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()) == {
-            _MCP_SERVICES_REVISION,
-            _COMMENT_ANCHOR_REVISION,
-        }
-
-
 @pytest.mark.parametrize("dispatch_migration_engine", [_KIND_PREVIOUS], indirect=True)
 def test_kind_migration_makes_existing_tasks_automations_and_round_trips(
     dispatch_migration_engine: Engine,
@@ -2134,6 +2103,8 @@ def test_merge_reconciles_mcp_services_and_comment_anchor_branches(
             _MCP_SERVICES_REVISION,
             _COMMENT_ANCHOR_REVISION,
         }
+
+
 def test_timer_kind_downgrade_requires_live_connection() -> None:
     config = _build_alembic_config("postgresql://")
     config.output_buffer = StringIO()

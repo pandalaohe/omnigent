@@ -3626,6 +3626,7 @@ def create_app(
     )
     app.state.agent_session_scope = agent_scope
     from omnigent.runtime import telemetry
+
     app.add_middleware(UsageTelemetryMiddleware, telemetry=usage_telemetry)
     app.state.telemetry_enabled_at_start = resolved_boot_telemetry
     if resolved_boot_telemetry:

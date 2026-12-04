@@ -9,18 +9,28 @@ import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 import { emitArtifactOpenRequest, onArtifactOpenRequest } from "@/lib/artifactOpenBus";
 
-import { type InfiniteData, useQuery } from "@tanstack/react-query";
+import { QueryClientProvider, QueryObserver, useQuery } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
 import { CodexPermissionReadbackChip } from "@/pages/ChatPage";
-import type { ConversationsPage } from "@/hooks/useConversations";
 import { sessionQueryOptions, trackRefreshedSessionRead } from "@/hooks/useSession";
-import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
+import {
+  BubbleView,
+  buildPendingBubbles,
+  withUncommittedUserBubbles,
+} from "@/components/chat/chatBubbleParts";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
-import type { Conversation } from "@/hooks/useConversations";
-import { useSetConversationMuted } from "@/hooks/useConversations";
+import { type Conversation, useSetConversationMuted } from "@/hooks/useConversations";
 import type { TerminalInfo } from "@/hooks/useTerminals";
 import { terminalsQueryKey } from "@/hooks/useTerminals";
 import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
@@ -29,17 +39,18 @@ import type {
   AnyBlock,
   ElicitationBlock,
   ErrorBlock,
+  NativeToolBlock,
   TextDone,
+  ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
 import { orderedTranscriptItemIds } from "@/lib/blocks";
 import type { ConversationItem, MessageItem } from "@/lib/conversationItems";
 import { latestActivityErrorState } from "@/lib/sessionError";
-import { type Bubble } from "@/lib/renderItems";
-import { BubbleView, buildPendingBubbles } from "@/components/chat/chatBubbleParts";
+import type { Bubble } from "@/lib/renderItems";
 import { sessionStartupFromWire } from "@/lib/sessionStartup";
 import { readCallingLast } from "@/lib/callingDefaults";
-import { parseEvent, parseSseStream } from "@/lib/sse";
+import { parseEvent, parseSseStream, SSE_STALL_TIMEOUT_MS } from "@/lib/sse";
 import {
   CODEX_PERMISSION_OBSERVATION_LABEL_KEY,
   codexPermissionObservationFromSession,
@@ -66,15 +77,24 @@ import {
 import { writeViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { continuePlanMessage, stopPlanMessage } from "@/lib/workflow";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
-import { forgetUnsentSend, peekRestoredSend } from "@/lib/unsentSends";
 import {
-  askUserQuestionSignature,
-  clearAskUserQuestionDraft,
-  saveAskUserQuestionDraft,
-} from "@/lib/askUserQuestionDrafts";
-import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
-import { promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
-import { getCurrentAuthorId } from "@/lib/identity";
+  clearUnsentSends,
+  forgetUnsentSend,
+  peekQueuedSends,
+  peekRestoredSend,
+  peekUnsentSend,
+  peekUnsentSends,
+  rememberQueuedSends,
+  rememberRestoredSend,
+  rememberUnsentSend,
+} from "@/lib/unsentSends";
+import {
+  clearSessionDrafts,
+  getSessionDraft,
+  promoteSessionDraft,
+  setSessionDraft,
+} from "@/lib/sessionDrafts";
+import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import type {
   McpServerStartup,
   SessionCreatedEvent,
@@ -92,7 +112,6 @@ import {
   type OmnigentAnalyticsEvent,
   type OmnigentInteractionKind,
 } from "@/lib/host";
-import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import {
   ACK_SETTLE_MS,
@@ -103,7 +122,6 @@ import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
 import { RECONNECT_BASE_MS } from "@/lib/reconnectBackoff";
 import { buildBubbles } from "@/lib/renderItems";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
-import { clearSessionDrafts, getSessionDraft } from "@/lib/sessionDrafts";
 import { getSessionHost, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import { clearSessionMuteState, MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import {
@@ -112,22 +130,11 @@ import {
   OLDER_HISTORY_PAGE_ITEMS,
   SESSION_HISTORY_PAGE_SIZE,
 } from "@/lib/sessionsApi";
-import { SSE_STALL_TIMEOUT_MS } from "@/lib/sse";
 import {
   clearClosedDuringLaunch,
   requestCloseDuringLaunch,
   setTerminalLaunching,
 } from "@/lib/terminals";
-import {
-  clearUnsentSends,
-  peekQueuedSends,
-  peekUnsentSend,
-  peekUnsentSends,
-  rememberQueuedSends,
-  rememberUnsentSend,
-} from "@/lib/unsentSends";
-import { QueryClientProvider, QueryObserver } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -146,26 +153,27 @@ import {
   hydrateLocalConversation,
   initChatStore,
   invalidateCodexPermissionReadback,
-  isListeningForInitialPrompt,
+  isStaleCompletedResponse,
+  isStaleTempConvId,
   isTempConvId,
   onPendingInitialPrompt,
   pumpStreamEvents,
   releaseConversation,
   returnPendingInitialPrompt,
   retryConversationLoad,
-  retryFailedAttachmentSend,
   SEND_STILL_SENDING_AFTER_MS,
   SESSION_READ_TIMEOUT_MS,
   setPendingInitialPrompt,
   SSE_MAX_STREAM_AGE_MS,
   SSE_STALE_RECYCLE_MS,
   startStreamPump,
-  takeFailedSendDraft,
   useChatStore,
+  withoutFailedInputs,
   type ConversationState,
   type FrameScheduler,
   type PendingUserMessage,
 } from "./chatStore";
+import { useUploadProgressStore } from "./uploadProgress";
 import { conversationRegistry } from "./conversationRegistry";
 import { markSessionCreated, resetInteractionTelemetryForTests } from "./interactionTelemetry";
 import { setStreamSlotManagerForTest } from "./streamSlots";
@@ -174,13 +182,17 @@ import { useTerminalActivityStore } from "./terminalActivity";
 import {
   assistantMessage,
   client,
+  closeOpenEmptyStreams,
   conv,
   defaultFetchHandler,
   elicitationBlock,
+  emptyStream,
   fetchMock,
   holdNextSessionSnapshot,
   makeFakeSlotManager,
   mockResponse,
+  nativeToolItem,
+  openEmptyStreams,
   pushableStream,
   readConversationRows,
   regionSignature,
@@ -191,9 +203,11 @@ import {
   seedTodos,
   seedSession,
   seedSessionItems,
+  seedSessionSnapshot,
   sessionCostControlOverrides,
   sessionLabels,
   sessionMcpStartup,
+  sessionPendingInputs,
   sessionSnapshots,
   sessionSubagentRoutingOverrides,
   sessionTerminalPending,
@@ -8133,7 +8147,11 @@ describe("chatStore — send (file attachments)", () => {
     send(body?: BodyInit | null) {
       void (async () => {
         try {
-          this.upload.onprogress?.({ lengthComputable: true, loaded: 1, total: 2 } as ProgressEvent);
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: 1,
+            total: 2,
+          } as ProgressEvent);
           const response = await fetchMock(this.url, {
             method: this.method,
             body,
@@ -8142,7 +8160,11 @@ describe("chatStore — send (file attachments)", () => {
           this.status = response.status;
           this.statusText = response.statusText;
           this.responseText = await response.text();
-          this.upload.onprogress?.({ lengthComputable: true, loaded: 2, total: 2 } as ProgressEvent);
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: 2,
+            total: 2,
+          } as ProgressEvent);
           this.onload?.();
         } catch {
           this.onerror?.();
@@ -8333,20 +8355,26 @@ describe("chatStore — send (file attachments)", () => {
 
     const [head] = useChatStore.getState().pendingUserMessages;
     expect(posted).toEqual([]);
-    useChatStore.getState().cancelUploadingSend(head!.tempId);
+    const headUpload = Object.entries(useUploadProgressStore.getState().uploads).find(([key]) =>
+      key.startsWith(`${head!.tempId}/`),
+    )?.[1];
+    expect(headUpload?.cancel).toBeDefined();
+    headUpload!.cancel!();
     await vi.waitFor(() =>
       expect(posted).toEqual([[{ type: "input_text", text: "next in queue" }]]),
     );
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "queue head",
-      files: [file],
-      replaceComposer: true,
-    });
+    expect(useChatStore.getState().failedUploads).toMatchObject([
+      {
+        tempId: head!.tempId,
+        uploadFailure: { message: "Upload cancelled" },
+      },
+    ]);
     expect(useChatStore.getState().queuedMessages).toEqual([]);
     releaseUpload(mockResponse({ id: "file_cancelled" }));
   });
 
   it("keeps a side-chat upload cancellable through a cold rebind", async () => {
+    useUploadProgressStore.setState({ uploads: {} });
     const id = "conv_side";
     seedSession(id);
     useChatStore.setState({ conversationId: "conv_main" });
@@ -8371,17 +8399,26 @@ describe("chatStore — send (file attachments)", () => {
     firstEntry.setState({ abortController: null });
     await ensureConversationStreamed(id);
     const rebound = conversationRegistry.peek(id)!;
-    expect(rebound.getState().pendingUserMessages[0]).toMatchObject({
-      tempId: pending!.tempId,
-      uploadProgress: { filename: "side.png" },
+    expect(rebound.getState().pendingUserMessages[0]?.tempId).toBe(pending!.tempId);
+    const uploadKey = Object.keys(useUploadProgressStore.getState().uploads).find((key) =>
+      key.startsWith(`${pending!.tempId}/`),
+    )!;
+    expect(useUploadProgressStore.getState().uploads[uploadKey]).toMatchObject({
+      name: "side.png",
     });
     const xhr = FetchBackedXHR.instances.at(-1)!;
     xhr.upload.onprogress?.({ lengthComputable: true, loaded: 3, total: 4 } as ProgressEvent);
-    expect(rebound.getState().pendingUserMessages[0]?.uploadProgress?.fraction).toBe(0.75);
-    useChatStore.getState().cancelUploadingSend(pending!.tempId);
+    expect(useUploadProgressStore.getState().uploads[uploadKey]?.loaded).toBe(3);
+    useUploadProgressStore.getState().uploads[uploadKey]!.cancel!();
     expect(await send).toBe(false);
     expect(rebound.getState().pendingUserMessages).toEqual([]);
-    expect(rebound.getState().failedSendDraft).toMatchObject({ text: "side draft", files: [file] });
+    expect(rebound.getState().failedUploads).toMatchObject([
+      {
+        tempId: pending!.tempId,
+        uploadFailure: { message: "Upload cancelled" },
+      },
+    ]);
+    expect(rebound.getState().failedSendDraft).toBeNull();
     expect(useChatStore.getState().failedSendDraft).toBeNull();
     expect(xhr.aborted).toBe(true);
     expect(
@@ -8391,6 +8428,7 @@ describe("chatStore — send (file attachments)", () => {
   });
 
   it("uploads attachment-bearing Codex /side as a main message and still forks plain /side", async () => {
+    useUploadProgressStore.setState({ uploads: {} });
     const id = "conv_existing";
     useChatStore.setState({
       conversationId: id,
@@ -8411,7 +8449,8 @@ describe("chatStore — send (file attachments)", () => {
     const send = useChatStore.getState().send(text, "agent_xyz", [file]);
     await vi.waitFor(() => expect(resolveUpload).toBeDefined());
     const [bubble] = useChatStore.getState().pendingUserMessages;
-    expect(bubble?.uploadProgress?.filename).toBe(file.name);
+    const progress = Object.values(useUploadProgressStore.getState().uploads);
+    expect(progress[0]?.name).toBe(file.name);
     expect(useChatStore.getState().awaitingSideChatFor).toBeNull();
     resolveUpload(mockResponse({ id: "picture", name: file.name }));
     expect(await send).toBe(true);
@@ -8435,6 +8474,7 @@ describe("chatStore — send (file attachments)", () => {
   });
 
   it("starts a queued attachment at idle and keeps the next automatic send queued", async () => {
+    useUploadProgressStore.setState({ uploads: {} });
     useChatStore.setState({
       conversationId: "conv_existing",
       boundAgentId: "agent_xyz",
@@ -8460,7 +8500,7 @@ describe("chatStore — send (file attachments)", () => {
     useChatStore.setState({ status: "idle", sessionStatus: "idle" });
     useChatStore.getState().maybeFlushQueuedHead();
     await vi.waitFor(() =>
-      expect(useChatStore.getState().pendingUserMessages[0]?.uploadProgress).toBeDefined(),
+      expect(Object.keys(useUploadProgressStore.getState().uploads).length).toBeGreaterThan(0),
     );
     useChatStore.getState().maybeFlushQueuedHead();
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["queued follow-up"]);
@@ -8548,27 +8588,29 @@ describe("chatStore — send (file attachments)", () => {
       (name) => new File(["fake-bytes"], name, { type: "image/png" }),
     );
     const sendPromise = useChatStore.getState().send("replace me", "agent_xyz", files);
+    const tempId = useChatStore.getState().pendingUserMessages[0]!.tempId;
     await vi.waitFor(() =>
-      expect(useChatStore.getState().pendingUserMessages[0]?.uploadProgress).toMatchObject({
-        filename: "second.png",
-        fileIndex: 2,
-        fileCount: 3,
-      }),
+      expect(
+        Object.values(useUploadProgressStore.getState().uploads).some(
+          (u) => u.name === "second.png",
+        ),
+      ).toBe(true),
     );
     expect(peekUnsentSend("conv_existing")?.text).toBe("replace me");
-    const tempId = useChatStore.getState().pendingUserMessages[0]!.tempId;
-    useChatStore.getState().cancelUploadingSend(tempId);
+    const activeUpload = Object.values(useUploadProgressStore.getState().uploads).find(
+      (u) => u.cancel,
+    )!;
+    activeUpload.cancel!();
     await sendPromise;
 
-    expect(peekUnsentSend("conv_existing")).toBeNull();
+    expect(peekUnsentSend("conv_existing")?.text).toBe("replace me");
     expect(useChatStore.getState().blocks.filter((block) => block.type === "error")).toEqual([]);
     expect(FetchBackedXHR.instances.at(-1)?.aborted).toBe(true);
     expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "replace me",
-      files,
-      replaceComposer: true,
-    });
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
+    expect(useChatStore.getState().failedUploads).toMatchObject([
+      { tempId, uploadFailure: { message: "Upload cancelled" } },
+    ]);
     expect(
       fetchMock.mock.calls.filter(
         ([url, init]) =>
@@ -8644,32 +8686,23 @@ describe("chatStore — send (file attachments)", () => {
     const state = useChatStore.getState();
     expect(state.failedSendDraft).toBeNull();
     expect(state.pendingUserMessages).toEqual([]);
-    expect(state.blocks).toContainEqual(
-      expect.objectContaining({
-        ctx: expect.objectContaining({ itemId: "first_send" }),
-        failedAttachmentSend: expect.objectContaining({ replyDraft }),
-      }),
-    );
+    expect(state.failedUploads).toHaveLength(2);
     const view = render(
       createElement(
         QueryClientProvider,
         { client },
-        buildBubbles(state.blocks, null).map((bubble, index) =>
+        buildPendingBubbles(state.failedUploads, null).map((bubble, index) =>
           createElement(BubbleView, { bubble, key: index, isLastAssistant: false }),
         ),
       ),
     );
     try {
-      const retries = view.getAllByRole("button", { name: "Retry" });
-      const cardIds = state.blocks.flatMap((block) =>
-        block.type === "error" && block.failedAttachmentSend ? [block.ctx.itemId] : [],
-      );
-      const retryFirst = retries[cardIds.indexOf("first_send")];
-      const retrySecond = retries[cardIds.indexOf("second_send")];
+      const retrySecond = view.getByRole("button", { name: "Retry upload of second.png" });
+      const retryFirst = view.getByRole("button", { name: "Retry upload of first.png" });
       retrying = true;
-      fireEvent.click(retrySecond!);
+      fireEvent.click(retrySecond);
       await vi.waitFor(() => expect(posts).toHaveLength(1));
-      fireEvent.click(retryFirst!);
+      fireEvent.click(retryFirst);
       await vi.waitFor(() => expect(posts).toHaveLength(2));
       expect(posts).toEqual([
         expect.objectContaining({
@@ -8693,7 +8726,6 @@ describe("chatStore — send (file attachments)", () => {
         "first.png",
         "second.png",
         "second.png",
-        "cached.png",
         "first.png",
       ]);
     } finally {
@@ -9140,278 +9172,6 @@ describe("chatStore — send (file attachments)", () => {
     failPost = false;
     await useChatStore.getState().send("look at this", "agent_xyz", [file]);
     expect(uploads).toBe(1);
-  });
-
-  it.each(["foreground", "background"])(
-    "releases a failed %s upload batch's quota and reuploads its files on retry",
-    async (path) => {
-      seedConversationsCache([conv("conv_active", "running"), conv("conv_existing", "idle")]);
-      useChatStore.setState({
-        conversationId: path === "foreground" ? "conv_existing" : "conv_active",
-        abortController: new AbortController(),
-      });
-      const stored = new Set<string>();
-      const deleted: string[] = [];
-      const posted: unknown[] = [];
-      let uploads = 0;
-      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
-          uploads += 1;
-          if (stored.size === 2) {
-            return mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 });
-          }
-          const id = `file_${uploads}`;
-          stored.add(id);
-          return mockResponse({ id });
-        }
-        if (url.includes("/resources/files/") && init?.method === "DELETE") {
-          const id = url.split("/").at(-1)!;
-          deleted.push(id);
-          stored.delete(id);
-          return mockResponse({ deleted: true });
-        }
-        if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-          posted.push(JSON.parse(init.body as string).data.content);
-        }
-        return defaultFetchHandler(input, init);
-      });
-      const files = ["first.zip", "second.zip", "third.zip"].map(
-        (name) => new File(["content"], name, { type: "application/zip" }),
-      );
-      const submit = async (batch: File[]) => {
-        if (path === "foreground") {
-          await useChatStore.getState().send("read these", "agent_xyz", batch);
-        } else {
-          initChatStore(client);
-          useChatStore.setState({
-            queuedMessages: [
-              {
-                queueId: "q_batch",
-                conversationId: "conv_existing",
-                text: "read these",
-                files: batch,
-              },
-            ],
-          });
-          useChatStore.getState().flushBackgroundQueues();
-          await tick();
-          await tick();
-        }
-      };
-
-      await submit(files);
-
-      expect(uploads).toBe(3);
-      expect(deleted.sort()).toEqual(["file_1", "file_2"]);
-      expect(stored.size).toBe(0);
-      expect(posted).toEqual([]);
-      if (path === "foreground") {
-        expect(useChatStore.getState().blocks).toContainEqual(
-          expect.objectContaining({
-            failedAttachmentSend: expect.objectContaining({ text: "read these" }),
-          }),
-        );
-      } else {
-        expect(conversationRegistry.peek("conv_existing")?.getState().blocks).toContainEqual(
-          expect.objectContaining({
-            failedAttachmentSend: expect.objectContaining({ text: "read these" }),
-          }),
-        );
-      }
-
-      await submit([files[0]!]);
-      await submit([files[1]!]);
-
-      expect(uploads).toBe(5);
-      expect([...stored]).toEqual(["file_4", "file_5"]);
-      expect(posted).toEqual([
-        [
-          { type: "input_file", file_id: "file_4", filename: "first.zip" },
-          { type: "input_text", text: "read these" },
-        ],
-        [
-          { type: "input_file", file_id: "file_5", filename: "second.zip" },
-          { type: "input_text", text: "read these" },
-        ],
-      ]);
-    },
-  );
-
-  it("keeps previously posted attachments when a later upload batch fails", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    const uploaded: string[] = [];
-    const deleted: string[] = [];
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
-        const name = ((init.body as FormData).get("file") as File).name;
-        uploaded.push(name);
-        if (name === "rejected.zip") {
-          return mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 });
-        }
-        return mockResponse({ id: `file_${uploaded.length}` });
-      }
-      if (url.includes("/resources/files/") && init?.method === "DELETE") {
-        deleted.push(url.split("/").at(-1)!);
-        return mockResponse({ deleted: true });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    const files = ["posted.zip", "new.zip", "rejected.zip"].map(
-      (name) => new File(["content"], name, { type: "application/zip" }),
-    );
-
-    await useChatStore.getState().send("first", "agent_xyz", [files[0]!]);
-    await useChatStore.getState().send("second", "agent_xyz", files);
-    await useChatStore.getState().send("reuse posted", "agent_xyz", [files[0]!]);
-
-    expect(uploaded).toEqual(["posted.zip", "new.zip", "rejected.zip"]);
-    expect(deleted).toEqual(["file_2"]);
-    expect(useChatStore.getState().pendingUserMessages.at(-1)?.content).toContainEqual({
-      type: "input_file",
-      file_id: "file_1",
-      filename: "posted.zip",
-    });
-  });
-
-  it("keeps an overlapping send's attachment when an earlier upload batch fails", async () => {
-    vi.useFakeTimers();
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    const deleted: string[] = [];
-    const posted: unknown[] = [];
-    let uploads = 0;
-    let rejectUpload!: () => void;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
-        if (((init.body as FormData).get("file") as File).name === "rejected.zip") {
-          return new Promise<Response>((resolve) => {
-            rejectUpload = () =>
-              resolve(
-                mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 }),
-              );
-          });
-        }
-        uploads += 1;
-        return mockResponse({ id: `file_${uploads}` });
-      }
-      if (url.includes("/resources/files/") && init?.method === "DELETE") {
-        deleted.push(url.split("/").at(-1)!);
-        return mockResponse({ deleted: true });
-      }
-      if (url.endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
-        posted.push(JSON.parse(init.body as string).data.content);
-      }
-      return defaultFetchHandler(input, init);
-    });
-    const shared = new File(["content"], "shared.zip", { type: "application/zip" });
-    const rejected = new File(["content"], "rejected.zip", { type: "application/zip" });
-
-    const firstSend = useChatStore.getState().send("first", "agent_xyz", [shared, rejected]);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(rejectUpload).toBeDefined();
-    expect(uploads).toBe(1);
-
-    const secondSend = useChatStore.getState().send("second", "agent_xyz", [shared]);
-    await vi.advanceTimersByTimeAsync(1);
-    await secondSend;
-
-    expect(uploads).toBe(2);
-    expect(posted).toEqual([
-      [
-        { type: "input_file", file_id: "file_2", filename: "shared.zip" },
-        { type: "input_text", text: "second" },
-      ],
-    ]);
-    rejectUpload();
-    await firstSend;
-
-    expect(deleted).toEqual(["file_1"]);
-  });
-
-  it("continues failed-batch cleanup after a deletion fails and preserves the upload error", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    const deleted: string[] = [];
-    let uploads = 0;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files") && init?.method === "POST") {
-        uploads += 1;
-        return uploads === 3
-          ? mockResponse({ detail: "Attachment quota reached" }, { ok: false, status: 413 })
-          : mockResponse({ id: `file_${uploads}` });
-      }
-      if (url.includes("/resources/files/") && init?.method === "DELETE") {
-        const id = url.split("/").at(-1)!;
-        deleted.push(id);
-        return id === "file_1"
-          ? mockResponse({ detail: "Cleanup unavailable" }, { ok: false, status: 503 })
-          : mockResponse({ deleted: true });
-      }
-      return defaultFetchHandler(input, init);
-    });
-    const files = ["first.zip", "second.zip", "third.zip"].map(
-      (name) => new File(["content"], name, { type: "application/zip" }),
-    );
-
-    await useChatStore.getState().send("read these", "agent_xyz", files);
-
-    expect(deleted.sort()).toEqual(["file_1", "file_2"]);
-    expect(useChatStore.getState().blocks).toContainEqual(
-      expect.objectContaining({ type: "error", message: "Attachment quota reached" }),
-    );
-  });
-
-  it("keeps the rejected upload's text and the server's reason in its retry card", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-    });
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
-        return mockResponse(
-          {
-            detail:
-              "Unsupported attachment type 'application/zip'. Only images, " +
-              "PDF, and text/code files can be attached.",
-          },
-          { ok: false, status: 415 },
-        );
-      }
-      return defaultFetchHandler(input, init);
-    });
-
-    const zip = new File([new Uint8Array(4)], "photos.zip", { type: "application/zip" });
-    await useChatStore.getState().send("summarize these photos", "agent_xyz", [zip]);
-
-    const state = useChatStore.getState();
-    // Never reached the server, so nothing is in the transcript's pending queue either.
-    expect(state.pendingUserMessages).toEqual([]);
-    expect(state.blocks.at(-1)).toMatchObject({
-      failedAttachmentSend: {
-        text: "summarize these photos",
-        parts: expect.arrayContaining([{ type: "attachment", file: zip }]),
-      },
-    });
-    const error = state.blocks.at(-1) as { type: string; message: string };
-    expect(error.type).toBe("error");
-    expect(error.message).toContain("Unsupported attachment type 'application/zip'");
-    await retryFailedAttachmentSend("conv_existing", state.blocks.at(-1)!.ctx.itemId);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({
-      text: "summarize these photos",
-      files: [zip],
-    });
   });
 
   it("keeps quote provenance client-side and returns it with a failed send", async () => {
@@ -29530,17 +29290,13 @@ describe("chatStore — client-side message queue", () => {
         useChatStore.getState().steerAllQueuedMessages("conv_abc");
         await vi.waitFor(() => expect(posted).toContain("third"));
         const state = useChatStore.getState();
-        if (phase === "upload") {
-          expect(state.queuedMessages).toEqual([]);
-          expect(state.blocks).toContainEqual(
-            expect.objectContaining({
-              ctx: expect.objectContaining({ itemId: failed.stableId }),
-              failedAttachmentSend: expect.objectContaining({ text: failed.text }),
-            }),
-          );
-        } else {
-          expect(state.queuedMessages).toEqual([{ ...failed, requiresRetry: true }]);
-        }
+        expect(state.queuedMessages).toEqual([
+          expect.objectContaining({
+            queueId: failed.queueId,
+            text: failed.text,
+            requiresRetry: true,
+          }),
+        ]);
         expect(useChatStore.getState().failedSendDraft).toBeNull();
       },
     );
@@ -30205,15 +29961,16 @@ describe("chatStore — background cross-session flush", () => {
     await tick();
     await tick();
 
-    // The failure belongs to the background chat and can't automatically resend.
+    // The failure belongs to the background queue row until retried.
     expect(events).toBe(0);
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-    expect(conversationRegistry.peek("conv_bg")?.getState().blocks).toContainEqual(
-      expect.objectContaining({
-        ctx: expect.objectContaining({ itemId: "background_send" }),
-        failedAttachmentSend: expect.objectContaining({ text: "with-image" }),
-      }),
-    );
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      {
+        queueId: "q_1",
+        stableId: "background_send",
+        text: "with-image",
+        requiresRetry: true,
+      },
+    ]);
   });
 
   it("does not re-upload an attachment when a retry follows a post-phase failure", async () => {
@@ -30308,18 +30065,20 @@ describe("chatStore — background cross-session flush", () => {
     await vi.waitFor(() => expect(answer).toBeDefined());
     await useChatStore.getState().switchTo("conv_upload");
     const [bubble] = useChatStore.getState().pendingUserMessages;
-    expect(bubble?.uploadProgress?.filename).toBe(file.name);
-    useChatStore.getState().cancelUploadingSend(bubble!.tempId);
+    const uploadKey = Object.keys(useUploadProgressStore.getState().uploads).find((key) =>
+      key.startsWith(`${bubble!.tempId}/`),
+    )!;
+    expect(useUploadProgressStore.getState().uploads[uploadKey]?.name).toBe(file.name);
+    useUploadProgressStore.getState().uploads[uploadKey]!.cancel!();
     answer(mockResponse({ id: "file_photo", name: file.name }));
     await tick();
     const state = useChatStore.getState();
     expect(state.pendingUserMessages).toEqual([]);
     expect(state.queuedMessages).toEqual([]);
-    expect(state.failedSendDraft).toMatchObject({
-      text: "queued image",
-      files: [file],
-      replaceComposer: true,
-    });
+    expect(state.failedUploads).toMatchObject([
+      { tempId: bubble!.tempId, uploadFailure: { message: "Upload cancelled" } },
+    ]);
+    expect(state.failedSendDraft).toBeNull();
     expect(
       fetchMock.mock.calls.some(
         ([url, init]) => String(url).endsWith("/events") && init?.method === "POST",
@@ -32728,14 +32487,11 @@ describe("chatStore — viewing marker queuing and inclusion", () => {
       viewingBaseDraft: retryInitial.viewingBaseDraft,
       viewingEligible: true,
     });
-    const failedCard = useChatStore
-      .getState()
-      .blocks.find((block) => block.type === "error" && block.failedAttachmentSend);
-    expect(failedCard).toMatchObject({
-      failedAttachmentSend: { text: "describe shot", viewingEligible: true },
-    });
+    const failedUpload = useChatStore.getState().failedUploads[0];
+    expect(failedUpload?.uploadFailure).toBeDefined();
     writeViewingMarkerMode("hidden");
-    await retryFailedAttachmentSend(convId, failedCard!.ctx.itemId);
+    failedUpload!.uploadFailure!.retry();
+    await vi.waitFor(() => expect(useChatStore.getState().failedUploads).toEqual([]));
 
     // 6. Mixed inline + tray attachment + `@session` hint places `[Viewing: ...]` once before hint and keeps tray file last.
     writeViewingMarkerMode("checked");

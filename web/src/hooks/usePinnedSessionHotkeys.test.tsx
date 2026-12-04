@@ -37,8 +37,8 @@ function press(
 }
 
 /** Render on macOS (⌘) by default; pass isMac=false for the Ctrl (Win/Linux) path. */
-function render(ids: readonly string[], activeId: string | undefined, isMac = true) {
-  return renderHook(() => usePinnedSessionHotkeys(ids, activeId, isMac));
+function render(ids: readonly string[], _activeId: string | undefined, isMac = true) {
+  return renderHook(() => usePinnedSessionHotkeys(ids, isMac));
 }
 
 beforeEach(() => {

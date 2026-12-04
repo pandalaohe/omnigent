@@ -12,7 +12,6 @@ import {
 } from "@/components/ai-elements/conversation";
 import { CodeBlockSendContext } from "@/components/ai-elements/message";
 import type { AnyBlock, BlockContext, ElicitationBlock } from "@/lib/blocks";
-import { MemoryRouter } from "react-router-dom";
 import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session, SessionStartupStatus } from "@/lib/types";
 import { useChatStore } from "@/store/chatStore";

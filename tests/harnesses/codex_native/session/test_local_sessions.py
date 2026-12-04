@@ -581,7 +581,7 @@ def test_run_with_remote_server_aligns_cwd_before_daemon_prepare(
 
         :returns: None.
         """
-        assert _kwargs["headers"] == {}
+        assert kwargs["headers"] == {}
         order.append("attach")
         headers = kwargs["headers"]
         await kwargs["recover"]()

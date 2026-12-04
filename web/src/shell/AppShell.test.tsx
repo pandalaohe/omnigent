@@ -53,7 +53,7 @@ import {
   resetSpaceRailRequests,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
-import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
+import { DESKTOP_VIEWPORT_QUERY, MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import { spaceFixture } from "@/spaces/ui/testUtils";
 import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
@@ -460,7 +460,6 @@ import {
   useSessionTasksActions,
 } from "@/store/sessionTasksActions";
 import { dispatchSelectWorkspaceTab } from "@/hooks/useWorkspaceTabHotkeys";
-import { DESKTOP_VIEWPORT_QUERY, MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ErrorBanner } from "@/components/blocks/StatusBlocks";
 

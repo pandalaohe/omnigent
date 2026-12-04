@@ -26,6 +26,7 @@ import {
   useState,
 } from "react";
 import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
+import { CompactShortcutKeys } from "@/components/KeyboardShortcut";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { Button } from "@/components/ui/button";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
@@ -177,6 +178,7 @@ function initialAnswers(questions: ClaudeQuestion[]): Omit<AskUserQuestionDraft,
 }
 
 /** In-card actions in the order a key event resolves against them. */
+const DIGIT_SHORTCUT_COUNT = 9;
 const CARD_ACTION_IDS: ShortcutActionId[] = [
   "questionCardPreviousOption",
   "questionCardNextOption",
@@ -277,6 +279,7 @@ function QuestionForm({
   const editorInputRef = useRef<ComposerTextTarget | null>(null);
   const radioArrowKeyRef = useRef(false);
   const isMobileViewport = useIsMobileViewport();
+  const showKeyHints = !isMobileViewport;
   const textareaHandoffRef = useRef<{
     key: string;
     focused: boolean;
@@ -1184,11 +1187,7 @@ function QuestionForm({
             const checked = sel === opt.label && !customSelected[currentKey];
             return (
               <div key={opt.label} className="flex items-start gap-2">
-                <label
-                  htmlFor={inputId}
-                  data-highlighted={rowHighlighted}
-                  className={rowClassName}
-                >
+                <label htmlFor={inputId} data-highlighted={rowHighlighted} className={rowClassName}>
                   <input
                     type="radio"
                     id={inputId}

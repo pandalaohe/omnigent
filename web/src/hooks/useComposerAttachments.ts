@@ -227,9 +227,7 @@ export function useComposerAttachments({
           policyRef.current,
           limitsRef.current,
         );
-        const refused =
-          accepted.length > 0 ? insertChips(accepted, e.currentTarget, filesRef.current) : [];
-        if (refused.length > 0) addFiles(refused);
+        if (accepted.length > 0) insertChipsAndAttach(insertChips, accepted, e.currentTarget);
         setAttachmentError(errors.length > 0 ? errors.join("\n") : null);
         return;
       }

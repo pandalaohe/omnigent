@@ -37,7 +37,9 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_host_binding_store import ProjectHostBindingStore
 from omnigent.stores.project_store.sqlalchemy_store import _decode_config, _encode_config
-from omnigent.stores.project_store.sqlalchemy_store import _to_entity as _project_to_entity
+from omnigent.stores.project_store.sqlalchemy_store import (
+    project_entity as _project_to_entity,
+)
 
 
 def _to_entity(row: SqlProjectHostBinding) -> ProjectHostBinding:

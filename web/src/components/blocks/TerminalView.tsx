@@ -919,7 +919,7 @@ export function TerminalView({
           notifyActivity,
           // Typing makes an earlier "is this shell idle?" reading of this shell out of date.
           () => {
-            noteTerminalInput(sessionId, terminalId);
+            if (sessionId) noteTerminalInput(sessionId, terminalId);
             notifyInput();
           },
           !readOnly && activeRef.current,

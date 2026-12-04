@@ -1,6 +1,5 @@
-import { useLayoutEffect } from "react";
+import { StrictMode, useLayoutEffect } from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PanelKind } from "@/lib/panelKind";
 import {

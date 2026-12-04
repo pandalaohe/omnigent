@@ -81,7 +81,6 @@ import { SidebarOpenButton } from "./SidebarOpenButton";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { ReceiveAnnotationsButton } from "@/components/ReceiveAnnotationsButton";
-import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AutoRotationChip } from "@/components/AutoRotationChip";
 import { StandingApprovalChip } from "@/components/StandingApprovalChip";
 import { SessionChoiceCard } from "@/pages/settings/sessionChoice/SessionChoiceCard";

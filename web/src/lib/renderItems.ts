@@ -1,5 +1,4 @@
 import type { SentViewingSource } from "./activeViewingTarget";
-import type { PendingUploadProgress } from "@/store/chatStore";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { TerminalAccessRequest } from "./terminalAccess";
@@ -51,7 +50,7 @@ import type {
   FileEditRequest,
   RememberScope,
 } from "./types";
-import type { ActiveResponse } from "@/store/types";
+import type { ActiveResponse, UploadFailure } from "@/store/types";
 
 /**
  * UI states for a tool card. The first three line up with values in
@@ -222,7 +221,7 @@ export type Bubble =
       stillSending?: boolean;
       sendingSinceMs?: number;
       /** Attachment upload progress for this pending user bubble. */
-      uploadProgress?: PendingUploadProgress;
+      uploadFailure?: UploadFailure;
       /** Pending input the server accepted (its send request succeeded). */
       accepted?: boolean;
       /** Saved startup message the server never delivered (the launch failed). */
@@ -2192,7 +2191,8 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.dismissiblePendingId !== b.dismissiblePendingId ||
       Boolean(a.stillSending) !== Boolean(b.stillSending) ||
       a.sendingSinceMs !== b.sendingSinceMs ||
-      a.uploadProgress !== b.uploadProgress ||
+      a.uploadFailure?.fileId !== b.uploadFailure?.fileId ||
+      a.uploadFailure?.message !== b.uploadFailure?.message ||
       Boolean(a.accepted) !== Boolean(b.accepted) ||
       Boolean(a.undelivered) !== Boolean(b.undelivered) ||
       a.createdBy !== b.createdBy ||

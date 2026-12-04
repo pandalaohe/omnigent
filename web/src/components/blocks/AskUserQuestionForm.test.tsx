@@ -4,9 +4,12 @@
 // crashing on `options.map`.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { EmbeddedProvider } from "@/lib/embedded";
 import { useFocusQuestionCardHotkey } from "@/hooks/useQuestionCardHotkeys";
 import { type ClaudeQuestion, castAskUserQuestionPayload } from "@/lib/askUserQuestion";
 import { type ShortcutActionId, writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
@@ -23,7 +26,9 @@ import { askUserQuestionSignature, getAskUserQuestionDraft } from "@/lib/askUser
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
+import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { insertComposerText } from "@/lib/composerText";
+import { setEmbedRoot } from "@/lib/host";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionForm } from "./AskUserQuestionForm";
 
@@ -43,7 +48,7 @@ beforeEach(() => {
   openFile.mockClear();
 });
 
-function renderForm(questions: ClaudeQuestion[], context?: string) {
+function renderAsyncForm(questions: ClaudeQuestion[], context?: string) {
   const onSubmit = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   render(
@@ -70,7 +75,7 @@ describe("AskUserQuestionForm — async card", () => {
       context: "[r](/abs/report.html)",
     });
     if (payload === null) throw new Error("expected a payload");
-    renderForm(payload.questions, payload.context);
+    renderAsyncForm(payload.questions, payload.context);
 
     // A rule under the context separates the recap from the question.
     expect(screen.getByTestId("ask-user-question-context")).toHaveClass(
@@ -96,7 +101,7 @@ describe("AskUserQuestionForm — async card", () => {
     expect(payload.questions[0]!.header).toBe("");
     expect(payload.questions[0]!.multiSelect).toBe(false);
 
-    const onSubmit = renderForm(payload.questions);
+    const onSubmit = renderAsyncForm(payload.questions);
 
     // No option inputs; only the custom row's toggle.
     expect(screen.queryAllByRole("radio")).toHaveLength(1);
@@ -1148,6 +1153,66 @@ function stubMedia(matches: (query: string) => boolean) {
     matches: matches(query),
   }));
 }
+
+/** Renders the form; `beside` is rendered after it, outside the form's root. */
+function renderForm(
+  questions: ClaudeQuestion[],
+  options: { keyboardActive?: boolean; beside?: ReactNode; codeMirror?: boolean } = {},
+) {
+  const onSubmit = vi.fn();
+  const onReject = vi.fn();
+  const form = (
+    <AskUserQuestionForm
+      elicitationId={nextElicitationId()}
+      questions={questions}
+      onSubmit={onSubmit}
+      onReject={onReject}
+      keyboardActive={options.keyboardActive ?? true}
+    />
+  );
+  render(
+    <>
+      {options.codeMirror ? (
+        <CapabilitiesProvider info={codeMirrorInfo}>{form}</CapabilitiesProvider>
+      ) : (
+        form
+      )}
+      {options.beside}
+    </>,
+  );
+  return { onSubmit, onReject };
+}
+
+/** A composer card shaped like the chat composer; `sideChat` marks the side-chat composer. */
+function composerCard({
+  text = "",
+  hasDraft = false,
+  sideChat = false,
+  suggestionsOpen = false,
+}: {
+  text?: string;
+  hasDraft?: boolean;
+  sideChat?: boolean;
+  suggestionsOpen?: boolean;
+} = {}) {
+  return (
+    <div
+      data-composer-card=""
+      data-side-chat={sideChat ? "true" : undefined}
+      data-suggestions-open={suggestionsOpen ? "true" : undefined}
+    >
+      <textarea
+        aria-label="Message the agent"
+        data-composer-input=""
+        defaultValue={text}
+        data-has-draft={hasDraft ? "true" : undefined}
+      />
+    </div>
+  );
+}
+
+const pressOnPage = (init: KeyboardEventInit) => fireEvent.keyDown(document.body, init);
+const keyHints = () => document.querySelectorAll('[data-slot="shortcut-keys"]');
 
 const submitFromEditor = (editor: HTMLElement) =>
   fireEvent.keyDown(editor, { key: "Enter", code: "Enter", ctrlKey: true });

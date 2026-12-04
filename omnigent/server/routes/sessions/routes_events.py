@@ -6899,6 +6899,7 @@ def register_events_routes(
         acting_user_id: Any = _ACTING_USER_ID_UNSET,
         require_init_success: bool = False,
         trusted_peer: bool = False,
+        scope_checked: bool = False,
     ) -> dict[str, bool | str | None]:
         service = getattr(request.app.state, "subagent_retry_admission", None)
         control_id = None
@@ -6937,6 +6938,7 @@ def register_events_routes(
                         acting_user_id=acting_user_id,
                         require_init_success=require_init_success,
                         trusted_peer=trusted_peer,
+                        scope_checked=scope_checked,
                     )
             except asyncio.CancelledError:
                 # An interrupted waiter cannot prove an in-flight control failed.
@@ -7889,6 +7891,10 @@ def register_events_routes(
                         "Conversation not found",
                         code=ErrorCode.NOT_FOUND,
                     )
+        if agent_scope_enabled(request):
+            await asyncio.to_thread(
+                request.app.state.agent_session_scope.require_subtree, request, session_id
+            )
         return await _delete_session_authorized(
             session_id,
             state=request.app.state,
@@ -7949,14 +7955,6 @@ def register_events_routes(
                 "Worktree removal is unresolved; retry deletion after host confirmation",
                 code=ErrorCode.CONFLICT,
             )
-        if agent_scope_enabled(request):
-            try:
-                await delete_lease.to_thread(
-                    request.app.state.agent_session_scope.require_subtree, request, session_id
-                )
-            except Exception:
-                await delete_lease.release()
-                raise
         await delete_lease.run(_best_effort_stop(session_id, conversation_store, runner_router))
         # Runner-side resource cleanup is best-effort: if the bound
         # runner is offline or unbound, the session must still be

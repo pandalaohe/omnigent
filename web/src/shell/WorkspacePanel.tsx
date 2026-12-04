@@ -19,7 +19,6 @@ import {
   type KeyboardEvent,
   type ReactElement,
   type ReactNode,
-  type Ref,
   type RefObject,
   lazy,
   memo,
@@ -1205,8 +1204,6 @@ function WorkspacePanelImpl({
   // Shells the user confirmed closing, by strip key, so a slow kill isn't requested again.
   // Entries go once their tab leaves or the kill fails.
   const closeIntentsRef = useRef(new Set<string>());
-  // The latest returnFrom, so a close that finishes later uses the tabs open by then.
-  const returnFromRef = useRef<(point: ReturnPoint) => void>(() => {});
   // Bumped when the session changes or this rail unmounts, so late work can tell it left.
   const sessionVisitRef = useRef(0);
   // A return point belongs to its session: leaving the session, or this rail unmounting,
@@ -2934,6 +2931,7 @@ function WorkspacePanelImpl({
                 // slot to position the native view over it.
                 <BrowserPane
                   key={browsers.viewId}
+                  conversationId={conversationId}
                   active={open && browserActive}
                   focus={browserFocus?.viewId === browsers.viewId ? browserFocus.target : null}
                   onFocused={clearBrowserFocus}

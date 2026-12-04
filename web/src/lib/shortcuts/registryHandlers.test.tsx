@@ -369,7 +369,11 @@ const HANDLERS: Partial<Record<ShortcutId, HandlerCase>> = {
         return true;
       },
     };
-    renderHook(() => useWorkspaceTabHotkeys(select));
+    renderHook(() =>
+      useWorkspaceTabHotkeys(() => {
+        select.current();
+      }, true),
+    );
   }),
   "terminal.new": spyCase((spy) => renderHook(() => useNewShellHotkey(spy))),
   "model.picker": spyCase((spy) => renderHook(() => useModelPickerHotkey(spy))),

@@ -6421,9 +6421,7 @@ async def _persist_external_conversation_item_unlocked(
                     item_updates["runtime_notice"] = True
                 if drained.origin is not None and item.data.origin is None:
                     item_updates["origin"] = drained.origin
-                item = item.model_copy(
-                    update={"data": item.data.model_copy(update=item_updates)}
-                )
+                item = item.model_copy(update={"data": item.data.model_copy(update=item_updates)})
             # A web client that sends stable_id gets store-level idempotency:
             # use it directly as the item id so the append is a no-op on retry.
             # source_id from the forwarder takes precedence when both are set.
@@ -10557,7 +10555,9 @@ async def _ensure_runner_session_initialized(
                 json=await with_session_instructions(
                     build_runner_session_init_payload(
                         conv,
-                        usage_storage_location=getattr(conversation_store, "storage_location", None),
+                        usage_storage_location=getattr(
+                            conversation_store, "storage_location", None
+                        ),
                         server_version=VERSION,
                         suppress_recovery_turn=suppress_recovery_turn,
                         archive_states=archive_states,
@@ -19981,7 +19981,6 @@ async def _create_session_from_existing_agent_impl(
     initial_labels.update(inherited_mcp_labels or mcp_selection.labels)
     if mute_launched_session:
         initial_labels.update(muted_labels(user_id))
-    initial_labels.update(registry_labels)
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)
     if defer_host_preparation and inherited_runner_id is None:
@@ -20635,12 +20634,7 @@ async def _create_session_from_existing_agent_impl(
             await deliver_initial_items(winner, body.initial_items)
         raise IdentitySessionTaken(taken_by)
 
-    if (
-        body.initial_items
-        and not defer_initial_items
-        and not host_load_hold
-        and not choice_held
-    ):
+    if body.initial_items and not defer_initial_items and not host_load_hold and not choice_held:
         await deliver_initial_items(conv, body.initial_items)
         with creation_stage("create_persistence_ms"):
             refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)

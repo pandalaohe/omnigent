@@ -618,7 +618,11 @@ async def resolve_project_session_create(
             and getattr(body, "host_type", None) == "managed"
             and getattr(body, "parent_session_id", None) is None
         )
-        if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
+        if (
+            identity_id is not None
+            and factory is not None
+            and factory.enabled_for(project.user_id)
+        ):
             if getattr(body, "parent_session_id", None) is not None:
                 raise OmnigentError(
                     "An identity session cannot have a parent session",

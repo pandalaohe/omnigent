@@ -106,6 +106,7 @@ async def held_repark_grace(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[as
 
     grace_started = asyncio.Event()
     release_grace = asyncio.Event()
+    real_wait_for = asyncio.wait_for
 
     async def wait_for_grace(delay: float) -> None:
         if delay == sessions_route._HARNESS_ELICITATION_REPARK_GRACE_S:
@@ -114,10 +115,28 @@ async def held_repark_grace(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[as
         else:
             await asyncio.sleep(delay)
 
+    async def wait_for_grace_event(aw: Any, timeout: float | None = None) -> Any:
+        if (
+            timeout == sessions_route._HARNESS_ELICITATION_REPARK_GRACE_S
+            and getattr(aw, "__qualname__", "") == "Event.wait"
+        ):
+            grace_started.set()
+            inner = asyncio.ensure_future(aw)
+            release = asyncio.ensure_future(release_grace.wait())
+            done, _ = await asyncio.wait({inner, release}, return_when=asyncio.FIRST_COMPLETED)
+            if inner in done:
+                release.cancel()
+                return inner.result()
+            inner.cancel()
+            raise TimeoutError
+        return await real_wait_for(aw, timeout)
+
     monkeypatch.setattr(
         orchestration,
         "asyncio",
-        SimpleNamespace(**{**vars(asyncio), "sleep": wait_for_grace}),
+        SimpleNamespace(
+            **{**vars(asyncio), "sleep": wait_for_grace, "wait_for": wait_for_grace_event}
+        ),
     )
     try:
         yield grace_started
@@ -5826,25 +5845,6 @@ async def test_codex_hook_gap_verdict_returned_on_repost(
     """
     from omnigent.runtime import pending_elicitations
 
-    # Fork mod (s28): deferred clear waits on ``parked.resolved_elsewhere`` via wait_for.
-    real_wait_for = asyncio.wait_for
-
-    async def _wait_for_grace_event(aw: Any, timeout: float | None = None) -> Any:
-        if (
-            timeout == sessions_route._HARNESS_ELICITATION_REPARK_GRACE_S
-            and getattr(aw, "__qualname__", "") == "Event.wait"
-        ):
-            grace_started.set()
-            inner = asyncio.ensure_future(aw)
-            release = asyncio.ensure_future(release_grace.wait())
-            done, _ = await asyncio.wait({inner, release}, return_when=asyncio.FIRST_COMPLETED)
-            if inner in done:
-                release.cancel()
-                return inner.result()
-            inner.cancel()
-            raise TimeoutError
-        return await real_wait_for(aw, timeout)
-
     async def _disconnect_immediately(_request: Any) -> None:
         """Sever each hook poll without a timing dependency."""
         return
@@ -5853,15 +5853,6 @@ async def test_codex_hook_gap_verdict_returned_on_repost(
         sessions_route,
         "_poll_request_disconnect",
         _disconnect_immediately,
-    )
-    # Hold the real deferred cleanup until the gap verdict has been consumed.
-    # Replace only this module's asyncio binding, leaving other sleeps intact.
-    monkeypatch.setattr(
-        orchestration,
-        "asyncio",
-        SimpleNamespace(
-            **{**vars(asyncio), "sleep": _wait_for_grace, "wait_for": _wait_for_grace_event}
-        ),
     )
     pending_elicitations.reset_for_tests()
     agent = await create_test_agent(client, "test-codex-gap-verdict")

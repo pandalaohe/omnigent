@@ -197,6 +197,8 @@ class _PendingTitleRefinement:
     @property
     def key(self) -> tuple[int, str]:
         return (self.workspace_id, self.request.session_id)
+
+
 def _with_language_rule(instructions: str) -> str:
     if not instructions:
         return FOLLOW_USER_LANGUAGE_TITLE_INSTRUCTION

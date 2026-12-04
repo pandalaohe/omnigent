@@ -1,6 +1,7 @@
 // The workspace sidebar's tab strip and the selected place's content.
 
 import { WorkspacePlaceView } from "./placeViews/WorkspacePlaceView";
+import type { TabId, WorkspacePlace } from "./workspacePlace";
 import type { InlinePanelContent } from "@/hooks/useResizableInlinePanel";
 import { classifyFilePanelKind, type PanelKind } from "@/lib/panelKind";
 import { TerminalTabStatus } from "./TerminalTabStatus";
@@ -179,7 +180,6 @@ import { shellLabelList } from "./useTabsShellClose";
 import { FileTypeIcon } from "@/shell/FileTypeIcon";
 import { WorkspaceHistoryChevrons } from "./WorkspaceHistoryChevrons";
 import { LOCAL_CHANGES_LABEL, type PlaceIcon, placeTitle, truncateMiddle } from "./placeTitle";
-import type { TabId } from "./workspacePlace";
 import { isUnknownTab, type WorkspaceTab, type WorkspaceTabRecord } from "./workspaceTab";
 import { isOnlyEmptyNewTab, LAST_NEW_TAB_REASON, type RecentPlace } from "./workspaceTabsStore";
 import {

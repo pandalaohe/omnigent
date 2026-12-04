@@ -20,7 +20,6 @@ import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack
 import { BrowserRouter, MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
-import { copyText } from "@/lib/clipboard";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
@@ -2807,6 +2806,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
 
     // A plain open keeps the stored source preference...
@@ -2830,6 +2830,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     vi.mocked(useWorkspaceChangedFiles).mockReturnValue({
       data: {
@@ -2914,6 +2915,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
 
     // The agent opens report.html in preview; consuming the request strips it
@@ -2946,6 +2948,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     let guard: FileNavigationGuard | undefined;
     const registerNavigationGuard = vi.fn((next: FileNavigationGuard) => {
@@ -2990,6 +2993,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "editor",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     let guard: FileNavigationGuard | undefined;
     const registerNavigationGuard = vi.fn((next: FileNavigationGuard) => {
@@ -3033,6 +3037,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "preview",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     vi.mocked(useWorkspaceChangedFiles).mockReturnValue({
       data: {

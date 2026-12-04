@@ -384,7 +384,7 @@ def test_nested_agent_runs_unattended_like_its_creator(
                     if harness == "pi":
                         report_outputs = [
                             block.get("content")
-                            for request in requests_mentioning('"report"')
+                            for request in get_mock_requests(mock)
                             for message in request.get("messages", [])
                             if isinstance(message.get("content"), list)
                             for block in message["content"]

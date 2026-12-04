@@ -106,7 +106,6 @@ import {
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import { composerPartsToText, type ComposerDraftPart } from "@/lib/composerContent";
 import { ApiError } from "@/lib/sessionsApi";
-import * as sessionsApi from "@/lib/sessionsApi";
 import * as sessionTimersApi from "@/lib/sessionTimersApi";
 import * as filesApi from "@/lib/filesApi";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
@@ -1362,14 +1361,6 @@ describe("Composer starting-session cancellation", () => {
           content: [{ type: "input_text", text: "first message" }],
           initialDraft: { text: "first message", files: [] },
           beforePost: true,
-          uploadProgress: {
-            filename: "photo.png",
-            fileIndex: 1,
-            fileCount: 1,
-            loaded: 1,
-            total: 2,
-            fraction: 0.5,
-          },
         },
       ],
     });

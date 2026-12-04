@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type CSSProperties, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronRightIcon,
@@ -32,7 +32,6 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ProjectIconPicker } from "@/components/ProjectIconPicker";
 import { useCreateProject, useProjects } from "@/hooks/useConversations";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/lib/sessionsApi";
 import { listProjects } from "@/lib/projectsApi";
 import { restoreProjectWithNotice } from "@/components/ArchiveProjectDialog";
@@ -264,7 +263,6 @@ export const NewProjectButton = memo(function NewProjectButton({
       : [];
   const { data: projects = [] } = useProjects();
   const createProject = useCreateProject();
-  const queryClient = useQueryClient();
   const archivedName =
     createProject.error instanceof ApiError && createProject.error.code === "project_name_archived";
   const archivedProjects = useQuery({

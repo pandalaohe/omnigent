@@ -470,6 +470,7 @@ def _plugin_bundle_warnings_relevant(warnings: str, paths: list[Path]) -> bool:
         return False
     if sys.platform != "darwin":
         return True
+    devices: set[int] = set()
     try:
         devices = {path.stat().st_dev & 0xFFFFFFFF for path in paths}
     except OSError:
