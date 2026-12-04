@@ -38,15 +38,12 @@ export function useReplyDraft(initialSingleDocument = false) {
   const replyDocument = typeof state === "string" ? state : null;
   // The document has no quote inputs, so none is ever active in it.
   const activeTextId = replyDocument === null ? focusedId : null;
-  const focusText = useCallback(
-    (next: SetStateAction<string | null>) => {
-      const id = typeof next === "function" ? next(activeTextIdRef.current) : next;
-      if (id !== activeTextIdRef.current) draftRevision.current++;
-      activeTextIdRef.current = id;
-      setFocusedId(id);
-    },
-    [],
-  );
+  const focusText = useCallback((next: SetStateAction<string | null>) => {
+    const id = typeof next === "function" ? next(activeTextIdRef.current) : next;
+    if (id !== activeTextIdRef.current) draftRevision.current++;
+    activeTextIdRef.current = id;
+    setFocusedId(id);
+  }, []);
   const value = draft.quotes.find((quote) => quote.id === activeTextId)?.before ?? draft.text;
 
   const editText = useCallback((id: string | null, next: SetStateAction<string>) => {

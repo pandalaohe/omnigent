@@ -928,34 +928,34 @@ export const MessageResponse = memo(
             <LocalReviewCommentRendererContext.Provider value={renderLocalReviewComment}>
               <StreamingTextContext.Provider value={isStreaming}>
                 <ChartFenceContext.Provider value={renderCharts}>
-                {/* Streamdown is memoized and its comparator ignores the mermaid prop,
+                  {/* Streamdown is memoized and its comparator ignores the mermaid prop,
               so remount on theme change to recolor already-rendered diagrams. */}
-                <Streamdown
-                  key={themeMode}
-                  // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
-                  className={cn(
-                    "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
-                    className,
-                  )}
-                  plugins={STREAMDOWN_PLUGINS}
-                  // Let links open on a plain click (and cmd/ctrl-click in a new tab)
-                  // instead of Streamdown's default "Open external link?" modal.
-                  linkSafety={CHAT_LINK_SAFETY}
-                  {...props}
-                  BlockComponent={StreamingTextBlock}
-                  components={messageComponents}
-                  controls={messageControls}
-                  mermaid={mermaidOptions}
-                  remarkPlugins={remarkPlugins}
-                  // Block remote image fetches that can exfiltrate data through URLs.
-                  rehypePlugins={rehypePlugins}
-                />
-              </ChartFenceContext.Provider>
-            </StreamingTextContext.Provider>
-          </LocalReviewCommentRendererContext.Provider>
-        </ShellCommandContext.Provider>
-      </MarkdownErrorBoundary>
-    </CodeBlockSendContext.Provider>
+                  <Streamdown
+                    key={themeMode}
+                    // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
+                    className={cn(
+                      "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                      className,
+                    )}
+                    plugins={STREAMDOWN_PLUGINS}
+                    // Let links open on a plain click (and cmd/ctrl-click in a new tab)
+                    // instead of Streamdown's default "Open external link?" modal.
+                    linkSafety={CHAT_LINK_SAFETY}
+                    {...props}
+                    BlockComponent={StreamingTextBlock}
+                    components={messageComponents}
+                    controls={messageControls}
+                    mermaid={mermaidOptions}
+                    remarkPlugins={remarkPlugins}
+                    // Block remote image fetches that can exfiltrate data through URLs.
+                    rehypePlugins={rehypePlugins}
+                  />
+                </ChartFenceContext.Provider>
+              </StreamingTextContext.Provider>
+            </LocalReviewCommentRendererContext.Provider>
+          </ShellCommandContext.Provider>
+        </MarkdownErrorBoundary>
+      </CodeBlockSendContext.Provider>
     );
   },
 );

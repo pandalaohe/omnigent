@@ -951,7 +951,14 @@ export function CodeViewer({
     // Skip in Monaco mode (Monaco owns Cmd+F), LargeTextViewer (owns its own
     // find bar), OfficeViewer (owns its own in-document find), chart previews
     // (no text to find), and markdown editor mode (handled above with its own find bar).
-    if (!panelOpen || isMarkdownEditor || showMonaco || largeText || isOfficePreview || isChartPreview)
+    if (
+      !panelOpen ||
+      isMarkdownEditor ||
+      showMonaco ||
+      largeText ||
+      isOfficePreview ||
+      isChartPreview
+    )
       return;
     const handler = (e: KeyboardEvent) => {
       if (

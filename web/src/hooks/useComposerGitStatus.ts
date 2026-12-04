@@ -194,13 +194,7 @@ export interface ComposerGitStatusArgs {
 }
 
 export function useComposerGitStatus(
-  {
-    sessionId,
-    hostId,
-    workspace,
-    worktree = null,
-    creationBranch = null,
-  }: ComposerGitStatusArgs,
+  { sessionId, hostId, workspace, worktree = null, creationBranch = null }: ComposerGitStatusArgs,
   reads: SessionPullRequestReads = CLASSIC_SESSION_PULL_REQUEST_READS,
 ): ComposerGitStatus {
   const gitRoot = effectiveWorktree({ worktree, workspace });

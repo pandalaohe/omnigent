@@ -632,7 +632,9 @@ export function HeaderConversationMenu({
                     onSelect={() => void revealSpace(space)}
                   >
                     <span className="min-w-0 truncate">{space.name}</span>
-                    {!space.shown && <span className="ml-auto pl-4 text-muted-foreground">Hidden</span>}
+                    {!space.shown && (
+                      <span className="ml-auto pl-4 text-muted-foreground">Hidden</span>
+                    )}
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuSubContent>
