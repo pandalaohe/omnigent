@@ -12546,6 +12546,49 @@ describe("Composer viewing marker", () => {
     return { onSend, props, mount, ...mount() };
   }
 
+  it.each([false, true])(
+    "keeps Viewing checked after switching from session A to B and back (read fails: %s)",
+    (readFails) => {
+      const sessionA = "conv_viewing_a";
+      const sessionB = "conv_viewing_b";
+      const { unmount, mount } = renderViewingComposer(sessionA);
+      act(() => {
+        publishActiveViewingTarget(sessionA, { kind: "workspace", path: "src/a.ts" });
+        publishActiveViewingTarget(sessionB, { kind: "workspace", path: "src/b.ts" });
+      });
+      const viewingA = () => screen.getByRole("checkbox", { name: "Include Viewing: src/a.ts" });
+      expect(viewingA()).not.toBeChecked();
+      fireEvent.click(viewingA());
+      expect(viewingA()).toBeChecked();
+
+      unmount();
+      setComposerState({ conversationId: sessionB });
+      const second = mount();
+      expect(screen.getByRole("checkbox", { name: "Include Viewing: src/b.ts" })).not.toBeChecked();
+
+      second.unmount();
+      setComposerState({ conversationId: sessionA });
+      const getItem = Storage.prototype.getItem;
+      const choiceKey = `omnigent.viewingIncluded:${sessionA}`;
+      const storage = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+        this: Storage,
+        key,
+      ) {
+        if (readFails && this === localStorage && key === choiceKey) {
+          throw new DOMException("Temporary read failure", "SecurityError");
+        }
+        return getItem.call(this, key);
+      });
+      try {
+        mount();
+        expect(viewingA()).toBeChecked();
+      } finally {
+        storage.mockRestore();
+      }
+      expect(localStorage.getItem(choiceKey)).toBe("true");
+    },
+  );
+
   it("keeps the recalled Viewing exclusion when the composer remounts", () => {
     const id = "conv_viewing_recalled_remount";
     const { onSend, unmount, mount } = renderViewingComposer(id);

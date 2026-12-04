@@ -21,6 +21,7 @@ import {
   type TaggedMentions,
 } from "@/lib/composerMentions";
 import { planComposerSend, restoreRecordDraft } from "@/lib/composerTokens";
+import { readAvailableViewingMarkerMode } from "@/lib/fileBrowserPreferences";
 import { isCodexHarness } from "@/lib/harnessSetup";
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import {
@@ -252,6 +253,9 @@ export function applyViewingMarkerToOutgoing(
 ): { outgoing: OutgoingMessagePayload; viewingBaseDraft?: ViewingBaseDraft } {
   const viewingMarker = formatViewingMarker(viewingTarget);
   if (!viewingMarker) return { outgoing: base };
+  // An immediate send may still hold a target from before the preference became unreadable.
+  const mode = readAvailableViewingMarkerMode();
+  if (mode === null || mode === "hidden") return { outgoing: base };
 
   const tagsSessions = hasTaggedSessionHint(base.text, base.replyDraft, options.tagsSessions);
   const currentDraft = restoreReplyDraft(base.text, base.replyDraft);
