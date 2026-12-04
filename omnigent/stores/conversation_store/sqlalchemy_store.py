@@ -171,6 +171,9 @@ from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    LOOP_TIMER_LABEL_KEY,
+    LOOP_TIMER_LABEL_PREFIX,
+    LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MAX_PENDING_INPUTS,
     MAX_SESSION_FAMILY_MEMBERS,
     MUTED_LABEL_KEY,
@@ -208,6 +211,7 @@ from omnigent.stores.conversation_store import (
     DeletionClaimResult,
     DetachedCard,
     LabelGroupChange,
+    LoopSessionSupersededError,
     NativeRecoveryItemSkipped,
     NativeReplayConflictError,
     NativeSubagentReconcileFingerprint,
@@ -2389,7 +2393,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         ):
             pass
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Fetch a conversation by its unique ID.
 
@@ -2403,6 +2409,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
+        :param label_keys: Exact label keys to load; ``None`` loads all labels.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
@@ -2411,7 +2418,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             if row is None:
                 return None
             meta = self._get_meta(conversation_id)
-            return _to_conversation(row, meta, _fetch_labels(session, conversation_id))
+            return _to_conversation(
+                row, meta, _fetch_labels(session, conversation_id, keys=label_keys)
+            )
 
     def find_conversation_by_external_session_id(
         self,
@@ -2625,7 +2634,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         return activity
 
-    def get_conversations(self, conversation_ids: list[str]) -> dict[str, Conversation]:
+    def get_conversations(
+        self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, Conversation]:
         """
         Bulk variant of :meth:`get_conversation` — one ``SELECT ... WHERE
         id IN (...)`` for the rows plus one batched label query, so the
@@ -2635,6 +2646,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_ids: Conversation ids to fetch,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated; empty input returns ``{}`` without a query.
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: Mapping ``{conversation_id: Conversation}`` for the
             ids that resolved to a row.
         """
@@ -2657,7 +2669,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # get_conversation incurs. Build the entities inside the session
             # too — _to_conversation reads ORM columns, which would raise
             # DetachedInstanceError once the session closes.
-            labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows])
+            labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows], keys=label_keys)
         meta_rows: list[SqlConversationMetadata] = []
         if rows:
             row_ids = [r.id for r in rows]
@@ -2895,12 +2907,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 owner = None
 
         def write(session: Session) -> None:
-            from omnigent.sdk_permission_modes import ACP_SESSION_MODE_SELECTION_LABEL_KEY
-
             if project_name and self._conv_engine is self._engine:
                 assert_project_name_admits(session, project_name, user_id=owner)
+            closing = stable_updates.get(CLOSED_LABEL_KEY) == "true"
             if (
-                CLOSED_LABEL_KEY in stable_updates
+                closing
+                or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
                 or ACP_SESSION_MODE_SELECTION_LABEL_KEY in stable_updates
                 or any(
                     key.startswith(("omnigent.interrupted_turn.", "omnigent.startup"))
@@ -2908,7 +2920,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             ):
                 self._lock_conversation(session, conversation_id)
-            if stable_updates.get(CLOSED_LABEL_KEY) == "true":
+            if closing:
                 recovery = _read_session_recovery(session, conversation_id)
                 if recovery is not None:
                     _write_session_recovery(
@@ -7956,6 +7968,28 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._conv_session_immediate, "delete_label", write)
 
+    def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        """Select only the named label rows. See base class for contract."""
+        if not keys:
+            return {}
+        with self._conv_session("read_labels_by_key") as session:
+            return _fetch_labels(session, conversation_id, keys=keys)
+
+    def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
+        key = LOOP_TIMER_LABEL_KEY
+
+        def write(session: Session) -> str | None:
+            self._lock_conversation(session, conversation_id)
+            labels = _fetch_labels(
+                session, conversation_id, keys=(key, LOOP_TIMER_SUPERSEDED_LABEL_KEY)
+            )
+            if LOOP_TIMER_SUPERSEDED_LABEL_KEY in labels:
+                raise LoopSessionSupersededError
+            _upsert_labels(session, conversation_id, {key: timer_id}, now_epoch())
+            return labels.get(key)
+
+        return run_write_transaction(self._conv_session_immediate, "arm_loop", write)
+
     def replace_label_if(
         self,
         conversation_id: str,
@@ -7976,6 +8010,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         if expected is None:
 
             def insert_absent(session: Session) -> None:
+                if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+                    self._lock_conversation(session, conversation_id)
                 session.execute(
                     insert(SqlConversationLabel).values(
                         workspace_id=current_workspace_id(),
@@ -8002,6 +8038,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
         def write(session: Session) -> bool:
+            if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+                self._lock_conversation(session, conversation_id)
             statement = (
                 delete(SqlConversationLabel).where(*match)
                 if value is None
@@ -11654,6 +11692,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         runner_id: str,
         *,
         limit: int | None = None,
+        label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
         """
         Return the conversations bound to the given ``runner_id``.
@@ -11662,6 +11701,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``"runner_token_a1b2c3d4..."``.
         :param limit: The maximum number of conversations to return, taking the first
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities.
         """
         query = select(SqlConversationMetadata).where(
@@ -11693,7 +11733,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # conversations here. Without this the envelope ships empty labels,
             # so fork directives (carry-history / source transcript) never reach
             # the runner and a forked native session launches without history.
-            labels_by_conv = _fetch_labels_bulk(ap_sess, conv_ids)
+            labels_by_conv = _fetch_labels_bulk(ap_sess, conv_ids, keys=label_keys)
         if limit is not None:
             position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
             ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
@@ -12885,6 +12925,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(f"{TOUCHED_LABEL_KEY}.")
                 and not key.startswith(f"{MUTED_LABEL_KEY}.")
                 and not key.startswith(FAMILY_PIN_LABEL_PREFIX)
+                # A loop's timer stays with its session; the fork has none.
+                and not key.startswith(LOOP_TIMER_LABEL_PREFIX)
                 and not key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX)
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
                 and not key.startswith(f"{ARCHIVE_CASCADE_LABEL_KEY}.")

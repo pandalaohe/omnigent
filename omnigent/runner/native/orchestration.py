@@ -2020,7 +2020,7 @@ _LAUNCH_CONFIG_FETCH_ATTEMPTS = 3
 _LAUNCH_CONFIG_FETCH_BACKOFF_BASE_S = 0.5
 _LAUNCH_CONFIG_FETCH_BACKOFF_CAP_S = 4.0
 _LAUNCH_CONFIG_RETRY_MAX_DELAY_S = 10.0
-_LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+_LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
 def _launch_config_fetch_is_transient(exc: httpx.HTTPError) -> bool:
@@ -2070,7 +2070,7 @@ async def _fetch_native_launch_snapshot(
 
     Reads ``GET /v1/sessions/<id>`` and returns the parsed snapshot object.
     A transient runner->server condition (a read/connect timeout, or a
-    ``429``/``502``/``503``/``504``) is retried with bounded exponential
+    ``429``/``500``/``502``/``503``/``504``) is retried with bounded exponential
     backoff and jitter, honoring bounded ``Retry-After`` hints, so one blip
     under load does not tear through native terminal
     launch, ensure, and the next turn. A persistent transient failure, a 5xx,
@@ -11025,6 +11025,8 @@ class _ClaudeSessionLaunchMetadata:
     #: The session is a child (sub-agent, worker or side chat) whose replies its
     #: parent receives, so one-time user offers are left to top-level sessions.
     has_parent: bool = False
+    #: A side chat resumes its parent's transcript, which is reference context only.
+    side_chat: bool = False
 
 
 def _claude_launch_metadata_from_envelope(
@@ -11035,6 +11037,7 @@ def _claude_launch_metadata_from_envelope(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
     )
 
     snapshot = session_init.snapshot
@@ -11061,6 +11064,7 @@ def _claude_launch_metadata_from_envelope(
         labels=dict(snapshot.labels),
         resume_cost_usd=snapshot.own_cost_usd,
         has_parent=bool(snapshot.parent_session_id),
+        side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
 
 
@@ -11074,6 +11078,7 @@ async def _load_legacy_claude_launch_metadata(
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+        SIDE_CHAT_LABEL_KEY,
     )
 
     try:
@@ -11136,6 +11141,7 @@ async def _load_legacy_claude_launch_metadata(
         labels={str(key): str(value) for key, value in labels.items()},
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
+        side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -11613,6 +11619,10 @@ async def _auto_create_claude_terminal(
     # ``stat`` taken later routinely skips the freshly-injected message.
     resume_prefix_bytes: int | None = None
     resume_state_prepared = False
+    from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+
+    # A side chat's copied parent history is reference context only.
+    reference_boundary = SIDE_REFERENCE_ONLY_INSTRUCTIONS if launch_metadata.side_chat else None
     if server_client is not None and session_external_id is not None:
         from omnigent.harnesses.claude_native.main import (
             _claude_resume_session_id,
@@ -11621,37 +11631,47 @@ async def _auto_create_claude_terminal(
             record_cold_resume_transcript_outcome,
         )
 
-        resume_session_id = _claude_resume_session_id(session_external_id, session_id=session_id)
-        resolution = await _ensure_local_claude_resume_transcript(
-            server_client,
-            session_id=session_id,
-            external_session_id=resume_session_id,
-            resume_copy=resume_session_id != session_external_id,
-            resume_cost_usd=launch_metadata.resume_cost_usd,
-            workspace=Path(workspace).resolve(),
-            bridge_dir=bridge_dir,
-        )
-        if resolution.path is not None:
-            resume_external_session_id = resume_session_id
-            degraded_sync = _prepare_cold_resume_forward_state(
-                bridge_dir=bridge_dir,
-                resolution=resolution,
-                session_id=session_id,
+        try:
+            resume_session_id = _claude_resume_session_id(
+                session_external_id, session_id=session_id
             )
-            await record_cold_resume_transcript_outcome(
+            resolution = await _ensure_local_claude_resume_transcript(
                 server_client,
                 session_id=session_id,
-                resolution=resolution,
-                labels=launch_metadata.labels,
+                external_session_id=resume_session_id,
+                resume_copy=resume_session_id != session_external_id,
+                resume_cost_usd=launch_metadata.resume_cost_usd,
+                workspace=Path(workspace).resolve(),
+                bridge_dir=bridge_dir,
+                reference_boundary=reference_boundary,
             )
-            if degraded_sync:
-                await _post_claude_degraded_sync_notice(
+            if resolution.path is not None:
+                resume_external_session_id = resume_session_id
+                degraded_sync = _prepare_cold_resume_forward_state(
+                    bridge_dir=bridge_dir,
+                    resolution=resolution,
                     session_id=session_id,
-                    server_client=server_client,
                 )
-            resume_state_prepared = True
-            if resolution.synthesized:
-                resume_prefix_bytes = _measured_prefix_bytes(resolution.path)
+                await record_cold_resume_transcript_outcome(
+                    server_client,
+                    session_id=session_id,
+                    resolution=resolution,
+                    labels=launch_metadata.labels,
+                )
+                if degraded_sync:
+                    await _post_claude_degraded_sync_notice(
+                        session_id=session_id,
+                        server_client=server_client,
+                    )
+                resume_state_prepared = True
+                if resolution.synthesized:
+                    resume_prefix_bytes = _measured_prefix_bytes(resolution.path)
+        except Exception:  # best-effort; launch fresh on failure
+            _logger.warning(
+                "Could not synthesize Claude resume transcript for %s; launching without --resume",
+                session_id,
+                exc_info=True,
+            )
     elif session_external_id is None and fork_source_external_id is not None:
         # Forked clone with no native session yet: clone the SOURCE's
         # local Claude transcript into the clone's OWN project dir under a
@@ -11663,7 +11683,10 @@ async def _auto_create_claude_terminal(
         # dir/worktree. Only viable when the source transcript exists on
         # THIS host; otherwise the stored-item fallback below rebuilds it.
         # See designs/FORK_SESSION_UX.md.
-        from omnigent.harnesses.claude_native.main import _clone_claude_transcript
+        from omnigent.harnesses.claude_native.main import (
+            _clone_claude_transcript,
+            _SideChatCloneBoundary,
+        )
 
         our_uuid = str(uuid.uuid4())
         _clone_workspace = Path(workspace).resolve()
@@ -11672,6 +11695,19 @@ async def _auto_create_claude_terminal(
                 source_external_session_id=fork_source_external_id,
                 target_external_session_id=our_uuid,
                 clone_workspace=_clone_workspace,
+                # The clone carries the boundary record itself, written before
+                # the file is published. When it cannot be placed the clone is
+                # not written, so the item-history rebuild below takes over and
+                # inherited history is never resumed unfenced.
+                side_chat_boundary=(
+                    _SideChatCloneBoundary(
+                        omnigent_session_id=session_id,
+                        text=reference_boundary,
+                        bridge_dir=bridge_dir,
+                    )
+                    if reference_boundary
+                    else None
+                ),
             )
         except Exception:
             _cloned = None
@@ -11694,6 +11730,8 @@ async def _auto_create_claude_terminal(
         if _cloned is not None:
             # Resume our OWN clone (plain --resume, no --fork-session).
             resume_external_session_id = our_uuid
+            # Measured with the boundary already inside the clone, so the
+            # forwarder starts past it and never posts it back as a new item.
             resume_prefix_bytes = _measured_prefix_bytes(_cloned)
             from omnigent.usage_export.runtime import baseline_claude_transcripts
 
@@ -11737,6 +11775,7 @@ async def _auto_create_claude_terminal(
                 external_session_id=our_uuid,
                 workspace=_clone_workspace,
                 bridge_dir=bridge_dir,
+                reference_boundary=reference_boundary,
             )
             _built = _built_resolution.path
         except Exception:

@@ -577,7 +577,8 @@ async def resolve_project_session_create(
     updates: dict[str, Any] = {}
     bindings: Any = []
     entries: Any = []
-    if project is not None:
+    # Scope-derived filing must not opt into saved project launch/placement defaults.
+    if project is not None and "project_id" in fields_set:
         config = {} if getattr(body, "sibling_source_id", None) else project.config
         managed_target = (
             placement_defaults
@@ -694,11 +695,14 @@ async def resolve_project_session_create(
                     **(getattr(body, "labels", None) or {}),
                     **resolution_labels(resolution.notes),
                 }
-    elif project is None:
+    elif project_id is None:
         if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
             raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
         return ProjectCreateResolution(body=body)
-
+    elif "project_id" not in fields_set:
+        if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
+            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+        return ProjectCreateResolution(body=body, project_id=project_id)
     resolved_data = body.model_dump()
     resolved_data.update(updates)
     # Re-validate project hints because config is intentionally stored as

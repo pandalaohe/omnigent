@@ -757,16 +757,12 @@ class ClaudeNativeExecutor(Executor):
                             submit_confirmed = await self._inject_turn(
                                 text, notices, wanted_model, wanted_model_arg
                             )
-                        except ClaudePromptTimeout as exc:
-                            # The bridge classifies post-paste failures before they reach cleanup.
-                            exited = isinstance(exc, ClaudeTerminalExited)
-                            preserve_timed_out_pane = not exited and await asyncio.to_thread(
-                                has_running_turn, self._bridge_dir, unknown_is_busy=True
-                            )
-                            if not preserve_timed_out_pane:
-                                cleanup_error = await self._reap_before_unlock(
-                                    owner, expected_close=not exited
-                                )
+                        except ClaudeTerminalExited:
+                            await self._reap_before_unlock(owner, expected_close=False)
+                            raise
+                        except ClaudePromptTimeout:
+                            # Missing composer evidence does not prove the terminal died. A
+                            # follow-up must not kill an existing turn or its queued inputs.
                             raise
                         finally:
                             self._inject_lock.release()
@@ -831,11 +827,10 @@ class ClaudeNativeExecutor(Executor):
                 "claude-native: prompt delivery to harness timed out",
                 extra={"session_id": self._request_session_id},
             )
-            message = describe_exception(exc)
-            if cleanup_error is not None:
-                message = f"{message} Cleanup also failed: {cleanup_error}"
+            # Missing composer evidence does not prove the terminal died. A
+            # follow-up must not kill an existing turn or its queued inputs.
             yield ExecutorError(
-                message=message, undelivered=True, preserve_session=preserve_timed_out_pane
+                message=describe_exception(exc), undelivered=True, preserve_session=True
             )
             return
         except ClaudeSignInPending as exc:
@@ -980,11 +975,9 @@ class ClaudeNativeExecutor(Executor):
             raise
 
     def _reap_failed_turn(
-        self, owner: ClaudeDeliveryOwner | None, *, expected_close: bool = False
+        self, owner: ClaudeDeliveryOwner | None = None, *, expected_close: bool = False
     ) -> str | None:
-        """Kill the Claude pane before a delivery timeout becomes ``failed``."""
-        if owner is None:
-            return None
+        """Clean up a terminal that exited or whose delivery was cancelled."""
         try:
             kill_session(
                 self._bridge_dir,

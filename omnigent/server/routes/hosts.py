@@ -78,6 +78,7 @@ from omnigent.onboarding.harness_install import (
 )
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.cli_retention import (
     CliRetentionHostLeaseBusy,
@@ -1894,6 +1895,8 @@ def create_hosts_router(
         # unauthenticated caller slipping through as None could launch
         # a runner on another user's host. 401 instead.
         user_id = require_user(request, auth_provider)
+
+        await require_session_scope(request, body.session_id)
 
         return await _execute_host_launch(request, host_id, body, user_id)
 

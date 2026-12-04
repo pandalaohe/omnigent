@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from fastapi import (
     APIRouter,
@@ -25,6 +26,11 @@ from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
+)
+from omnigent.server.agent_session_scope import (
+    SESSION_SCOPE_LABEL_KEYS,
+    agent_scope_enabled,
+    visible_sessions,
 )
 from omnigent.server.auth import (
     LEVEL_OWNER,
@@ -260,6 +266,7 @@ def register_items_routes(
         await _settle_orphaned_running_rows(
             rows,
             conversation_store=conversation_store,
+            request=request,
             liveness_lookup=liveness_lookup,
             host_store=getattr(request.app.state, "host_store", None),
             host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
@@ -583,7 +590,26 @@ def register_items_routes(
                 raise StaleCursorError(after)
             # Subtree totals need the whole tree, so an oversized one reports none.
             return AgentCostList()
-        costs = _agent_costs(tree.data, conv.id)
+        rows = tree.data
+        visible_ids: set[str] | None = None
+        if agent_scope_enabled(request):
+            conversations = await asyncio.to_thread(
+                conversation_store.get_conversations,
+                [row.id for row in rows],
+                label_keys=SESSION_SCOPE_LABEL_KEYS,
+            )
+            visible_ids = {
+                row.id for row in await visible_sessions(request, list(conversations.values()))
+            }
+            # Keep ancestry for visible grandchildren, but exclude hidden usage from totals.
+            rows = [
+                row if row.id in visible_ids else replace(row, session_usage={}) for row in rows
+            ]
+        costs = [
+            cost
+            for cost in _agent_costs(rows, conv.id)
+            if visible_ids is None or cost.id in visible_ids
+        ]
         start = 0
         if after is not None:
             position = next((i for i, cost in enumerate(costs) if cost.id == after), None)
@@ -763,9 +789,10 @@ def register_items_routes(
             page = await _lazy_reconcile_native_children(
                 session_id, parent, page, limit, order, conversation_store
             )
-        await _settle_children(request, page.data, may_settle)
+        visible = await visible_sessions(request, page.data)
+        await _settle_children(request, visible, may_settle)
         data = await _child_session_summaries_from_conversations(
-            page.data,
+            visible,
             session_id,
             conversation_store,
             request.app.state,
@@ -848,15 +875,16 @@ def register_items_routes(
                 raise StaleCursorError(after)
             start = position + 1
         window = ordered[start : start + limit]
-        await _settle_children(request, window, may_settle)
+        visible = await visible_sessions(request, window)
+        await _settle_children(request, visible, may_settle)
         summaries = await _child_session_summaries_from_conversations(
-            window, parent.id, conversation_store, parent_ids=parent_ids
+            visible, parent.id, conversation_store, parent_ids=parent_ids
         )
         data = [s.model_copy(update={"depth": depths[s.id]}) for s in summaries]
         return PaginatedList(
             data=data,
-            first_id=data[0].id if data else None,
-            last_id=data[-1].id if data else None,
+            first_id=window[0].id if window else None,
+            last_id=window[-1].id if window else None,
             has_more=start + limit < len(ordered),
         )
 

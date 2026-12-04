@@ -269,6 +269,8 @@ export interface UserMessageBlock {
   viewingSource?: SentViewingSource;
   /** The server marked this message as a runtime notice (`runtime_notice`). */
   runtimeNotice?: true;
+  /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+  origin?: string;
 }
 
 // ── Tool calls ───────────────────────────────────────────

@@ -764,6 +764,7 @@ export function removeLocalConversation(tempConvId: string): boolean {
 export interface PendingUserMessage {
   stableId?: string;
   tempId: string;
+  origin?: string;
   /** Client submission identity, available before the POST response. */
   stableId?: string;
   content: MessageContentBlock[];
@@ -955,6 +956,11 @@ export interface ConversationState {
     stableId?: string;
     contentKey?: string;
   }[];
+  /**
+   * Pending ids that command receipts named before any bubble here had adopted
+   * them: a send still posting settles when its reply returns one of these.
+   */
+  settledCommandIds: string[];
   /** Lifecycle of the most recent send. `null` when idle pre-send. */
   activeResponse: ActiveResponse | null;
   /**
@@ -2826,6 +2832,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   loadedItemIds: [],
   pendingUserMessages: [],
   settledShellInputs: [],
+  settledCommandIds: [],
   btwSidechat: null,
   queuedMessages: [],
   activeResponse: null,
@@ -3965,15 +3972,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // server can now replay it. The bubble keeps rendering until its
         // consumed event pops it.
         setterFor(sessionId)((s) => ({
-          pendingUserMessages: s.pendingUserMessages.map((p) =>
-            p.tempId === tempId
-              ? {
-                  ...p,
-                  posted: true,
-                  ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
-                }
-              : p,
-          ),
+          // A command whose receipt beat this reply is already in the transcript.
+          pendingUserMessages:
+            postResult.pendingId && s.settledCommandIds.includes(postResult.pendingId)
+              ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
+              : s.pendingUserMessages.map((p) =>
+                  p.tempId === tempId
+                    ? {
+                        ...p,
+                        posted: true,
+                        ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
+                      }
+                    : p,
+                ),
           settledShellInputs: s.settledShellInputs.map((entry) =>
             entry.tempId === tempId && postResult.pendingId
               ? { ...entry, pendingId: postResult.pendingId }
@@ -6927,6 +6938,7 @@ async function bindStream(
         ...(p.canDismiss ? { canDismiss: true } : {}),
         replayed: true,
         ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
+        ...(p.origin !== undefined ? { origin: p.origin } : {}),
       });
       const serverPending = pendingInputsById(session.pendingInputs);
       let snapshotPending: PendingUserMessage[];
@@ -8373,16 +8385,25 @@ async function reconcileOnReconnect(
       ...reconcileSendDraftWithSnapshot(s, snapshotItemIds, session, deliveryProof),
       ...shellSettlement,
     };
-    Object.assign(
-      patch,
-      recoveredPendingInputPatch(
-        { ...s, ...shellSettlement },
-        settlementBlocks.filter((b) => b.ctx.itemId && !seen.has(b.ctx.itemId)),
-        items,
-        pendingAtReconnectStart,
-        session.pendingInputs,
-      ),
+    const pendingPatch = recoveredPendingInputPatch(
+      { ...s, ...shellSettlement },
+      settlementBlocks.filter((b) => b.ctx.itemId && !seen.has(b.ctx.itemId)),
+      items,
+      pendingAtReconnectStart,
+      session.pendingInputs,
     );
+    // Native transcripts can rewrite text or prepend attachment markers. Only
+    // snapshot-replayed entries are owned by this snapshot, never live sends.
+    if (session.pendingInputs !== undefined) {
+      const queuedIds = new Set(session.pendingInputs.map((p) => p.pendingId));
+      const replayedBeforeFetch = new Set(
+        stateBeforeFetch.pendingUserMessages.filter((p) => p.replayed).map((p) => p.tempId),
+      );
+      pendingPatch.pendingUserMessages = pendingPatch.pendingUserMessages.filter(
+        (p) => !replayedBeforeFetch.has(p.tempId) || queuedIds.has(p.tempId),
+      );
+    }
+    Object.assign(patch, pendingPatch);
     let nextBlocks = reconciledBlocks;
     if (unseen.length > 0) {
       const rid = s.activeResponse?.state === "streaming" ? s.activeResponse.responseId : null;
@@ -10757,6 +10778,7 @@ function committedUserBlock(
   deliveryUnconfirmed = false,
   runtimeNotice = false,
   viewingSource?: SentViewingSource,
+  origin?: string,
 ): UserMessageBlock {
   return {
     type: "user_message",
@@ -10781,7 +10803,14 @@ function committedUserBlock(
     stableKey,
     ...(viewingSource !== undefined ? { viewingSource } : {}),
     ...(runtimeNotice ? { runtimeNotice: true as const } : {}),
+    ...(origin !== undefined ? { origin } : {}),
   };
+}
+
+/** The `origin` a consumed user message carries, e.g. `"loop"` for a /loop run. */
+function consumedMessageOrigin(event: SessionInputConsumedEvent): string | undefined {
+  const origin = event.data.origin;
+  return typeof origin === "string" ? origin : undefined;
 }
 
 function appendCorrelatedUserBlock(blocks: AnyBlock[], committed: UserMessageBlock): AnyBlock[] {
@@ -11165,8 +11194,8 @@ function recoveredPendingInputPatch(
       at = state.pendingUserMessages.findIndex(
         (p) => eligible(p) && block.ctx.itemId && (p.stableId ?? p.tempId) === block.ctx.itemId,
       );
-      if (
-        at < 0 &&
+      } else if (
+        block.origin === undefined &&
         !state.settledShellInputs.some(
           (entry) => entry.contentKey === contentKeyOf(block.content),
         ) &&
@@ -11176,16 +11205,17 @@ function recoveredPendingInputPatch(
       ) {
         // A named receipt can expose a later send the server has yet to see.
         // Require arrival evidence before matching that new head by content.
-        const head = state.pendingUserMessages[0];
+        const head = state.pendingUserMessages.find((p) => p.origin === undefined);
+        const isFirst = head !== undefined && head === state.pendingUserMessages[0];
         if (
-          head &&
+          isFirst &&
           eligible(head) &&
           (!namedReceiptSuccessors.has(head.tempId) ||
             head.pendingId !== undefined ||
             head.received) &&
           contentKeyOf(head.content) === contentKeyOf(block.content)
         )
-          at = 0;
+          at = state.pendingUserMessages.indexOf(head);
       }
     }
     if (at >= 0) {
@@ -12195,6 +12225,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         const eventContent = userContentFromEvent(event);
         const runtimeNotice = event.data.runtime_notice === true;
         const pendingHead = s.pendingUserMessages.find((p) => !p.standaloneSkill);
+        // A message no human typed (a /loop run) was never an optimistic bubble here, so
+        // it may only clear the entry the server names, never the FIFO head.
+        const origin = consumedMessageOrigin(event);
+        const ownsNoBubble = origin !== undefined;
         // Bare envelopes typed in the terminal must not consume unrelated web input.
         const unmatchedEnvelope =
           eventContent !== null &&
@@ -12258,6 +12292,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // and arrives with clearedPendingId unset; dropping the head would
           // steal a real queued message's bubble. Hold the head back for a marker.
           if (
+            ownsNoBubble ||
             unmatchedEnvelope ||
             (eventContent !== null && isSystemUserContent(eventContent, runtimeNotice))
           ) {
@@ -12324,6 +12359,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                   deliveryUnconfirmed,
                   runtimeNotice,
                   matched.viewingSource,
+                  origin,
                 ),
               ),
             };
@@ -12341,6 +12377,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         const head =
           settledShell ||
           alias ||
+          ownsNoBubble ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent, runtimeNotice)) ||
           pendingHead?.initialDraft ||
@@ -12394,6 +12431,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
               alias,
               deliveryUnconfirmed,
               runtimeNotice,
+              undefined,
+              origin,
             ),
           ),
         };
@@ -12412,7 +12451,19 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Surfaced built-ins keep their FIFO acknowledgement.
       applyToConversation((s) => {
         if (event.kind === "command" && hasCommittedItem(s.blocks, event.itemId)) return {};
-        if (event.kind === "skill") {
+        const receiptId = `item:${event.itemId}`;
+        if (s.settledCommandIds.includes(receiptId)) return {};
+        const named = event.clearedPendingId;
+        const settledCommandIds = [
+          ...s.settledCommandIds,
+          receiptId,
+          ...(named ? [named] : []),
+        ].slice(-MAX_SETTLED_SHELL_INPUTS);
+        let at =
+          named == null
+            ? -1
+            : s.pendingUserMessages.findIndex((p) => p.tempId === named || p.pendingId === named);
+        if (at < 0 && named === undefined && event.kind === "skill") {
           const posted = s.pendingUserMessages.filter((p) => !p.beforePost && !p.initialDraft);
           const command = normalizeMessageText(`/${event.name} ${event.arguments}`);
           // Claude's transcript qualifies plugin skills even when the composer used a short name.
@@ -12432,13 +12483,36 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             (shortCommand === null
               ? undefined
               : posted.find((p) => !p.standaloneSkill && matchesCommand(p, shortCommand)));
-          return skill
-            ? { pendingUserMessages: s.pendingUserMessages.filter((p) => p !== skill) }
-            : {};
+          if (skill !== undefined) at = s.pendingUserMessages.indexOf(skill);
+        } else if (at < 0 && named !== undefined) {
+          // Managed first inputs have no id; expired server entries lose theirs.
+          // Only a unique, accepted local command may use the text fallback.
+          const texts = [event.name, event.name.split(":").at(-1)!].map((name) =>
+            `/${name} ${event.arguments}`.replace(/\s+/g, " ").trim(),
+          );
+          const matches = s.pendingUserMessages.flatMap((p, i) =>
+            p.posted &&
+            !p.replayed &&
+            !p.initialDraft &&
+            (named === null || p.pendingId === undefined) &&
+            (event.createdBy === undefined || event.createdBy === p.author) &&
+            texts.includes(messageContentText(p.content))
+              ? [i]
+              : [],
+          );
+          if (matches.length === 1) at = matches[0]!;
+        } else if (named === undefined) {
+          const head = s.pendingUserMessages.find((p) => !p.standaloneSkill);
+          if (head && !head.initialDraft && !head.beforePost) {
+            at = s.pendingUserMessages.indexOf(head);
+          }
         }
-        const head = s.pendingUserMessages.find((p) => !p.standaloneSkill);
-        if (!head || head.initialDraft || head.beforePost) return {};
-        return { pendingUserMessages: s.pendingUserMessages.filter((p) => p !== head) };
+        return {
+          ...(at >= 0
+            ? { pendingUserMessages: s.pendingUserMessages.filter((_, i) => i !== at) }
+            : {}),
+          settledCommandIds,
+        };
       });
       return;
     case "terminal_command": {

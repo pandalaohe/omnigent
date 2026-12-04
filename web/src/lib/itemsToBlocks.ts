@@ -579,6 +579,7 @@ function userMessageToBlock(item: MessageItem): UserMessageBlock {
       > => c.type === "input_text" || c.type === "input_image" || c.type === "input_file",
     ),
     ...(item.runtime_notice === true ? { runtimeNotice: true as const } : {}),
+    ...(typeof item.origin === "string" ? { origin: item.origin } : {}),
   };
 }
 

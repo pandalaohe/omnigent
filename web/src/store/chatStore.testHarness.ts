@@ -474,6 +474,7 @@ beforeEach(() => {
     blocks: [],
     pendingUserMessages: [],
     settledShellInputs: [],
+    settledCommandIds: [],
     queuedMessages: [],
     activeResponse: null,
     status: "idle",
@@ -549,6 +550,7 @@ function seedPendingInputs(
     sending_since_ms?: number;
     received?: boolean;
     can_dismiss?: boolean;
+    origin?: string;
   }[],
 ): void {
   sessionPendingInputs.set(id, inputs);

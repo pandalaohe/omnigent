@@ -4822,6 +4822,8 @@ class SessionMessageItem(_SessionItemCommon):
         preserved user input; omitted when ``False``.
     :param runtime_notice: ``True`` for a notice the runtime posted on its
         own, rendered as a compact row; omitted when ``False``.
+    :param origin: What sent a user message no human typed, e.g. ``"loop"``
+        for a recurring prompt; omitted when unset.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
     :param interrupted: ``True`` for a partial assistant response from an
@@ -4842,6 +4844,7 @@ class SessionMessageItem(_SessionItemCommon):
     is_handover_note: bool = False
     user_authored: bool = False
     runtime_notice: bool = False
+    origin: str | None = None
     subagent_return_id: str | None = None
     peer_message_id: str | None = None
     auto_retry: AutoRetryMetadata | None = None
