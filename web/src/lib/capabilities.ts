@@ -88,7 +88,8 @@ export type FeatureKey =
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
-  | "shared_session_updates_socket";
+  | "shared_session_updates_socket"
+  | "factory";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -104,6 +105,8 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
   telemetry?: TelemetryStatus;
+  /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
+  factory_available?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -151,6 +154,8 @@ export interface ServerInfo {
   managed_sandboxes_enabled: boolean;
   /** The create request durably accepts managed sessions' first input. */
   durable_initial_input?: boolean;
+  /** The events API can page backwards with newest_first, including shared projects. */
+  factory_ticket_events_newest_first?: boolean;
   /**
    * Short name of the backing sandbox provider (e.g. ``"modal"``,
    * ``"lakebox"``) used to label the new-session sandbox option per
@@ -387,6 +392,18 @@ export interface ServerInfo {
   session_claude_sdk_clear?: boolean;
   /** True when `POST /v1/sessions/{id}/rewind` exists; absent on older servers (off). */
   session_rewind?: boolean;
+  /**
+   * True when the server saves session timers (`POST /v1/sessions/{id}/timers`),
+   * which the composer's `/loop` arms; absent on older servers (off).
+   */
+  session_timers?: boolean;
+  /**
+   * True when a `/loop` timer replaces the running loop in the session and
+   * `DELETE /v1/sessions/{id}/timers?origin=loop` stops it; absent on older servers (off).
+   */
+  session_loops?: boolean;
+  /** New loop creation is enabled; cancellation only needs `session_loops`. */
+  session_loop_creation?: boolean;
   /**
    * True when the server stores session PRs (``/v1/sessions/{id}/pull-requests``
    * and ``Conversation.pull_request``); absent on older servers (off).
@@ -880,6 +897,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
     const harnessInstallEnabled = data.harness_install_enabled === true;
     return {
       telemetry: parseTelemetryStatus(data.telemetry),
+      factory_available: data.factory_available === true,
       sibling_sessions: data.sibling_sessions === true,
       session_nest_moves: data.session_nest_moves === true,
       sibling_session_destinations: parseSiblingSessionDestinations(
@@ -904,6 +922,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       databricks_features: data.databricks_features === true,
       managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
       durable_initial_input: data.durable_initial_input === true,
+      factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
       sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
       sandbox_providers: Array.isArray(data.sandbox_providers)
         ? data.sandbox_providers.filter((p): p is string => typeof p === "string")

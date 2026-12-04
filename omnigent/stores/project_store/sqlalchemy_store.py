@@ -6,7 +6,7 @@ import builtins
 import json
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, Literal
 
@@ -42,6 +42,7 @@ from omnigent.stores.project_store import (
     ProjectStore,
     project_config_revision,
 )
+from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
 # Max serialized length of a project's config blob. The value is persisted
 # verbatim and reflected back on every read, so an unbounded blob is a mild
@@ -430,6 +431,19 @@ class SqlAlchemyProjectStore(ProjectStore):
                 return None
             return project_entity(row)
 
+    def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
+        """Up to ``MAX_LEVELS_BATCH`` projects by id, whoever owns them. See base class."""
+        if len(project_ids) > MAX_LEVELS_BATCH:
+            raise ValueError(f"at most {MAX_LEVELS_BATCH} project ids per call")
+        if not project_ids:
+            return {}
+        stmt = select(SqlProject).where(
+            SqlProject.workspace_id == current_workspace_id(),
+            SqlProject.id.in_(list(dict.fromkeys(project_ids))),
+        )
+        with self._session("select_projects_for_access") as session:
+            return {row.id: project_entity(row) for row in session.scalars(stmt)}
+
     def list(
         self,
         *,
@@ -739,14 +753,36 @@ class SqlAlchemyProjectStore(ProjectStore):
     def delete(self, project_id: str, *, user_id: str | None) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
-        def write(session: Session) -> bool:
-            row = session.get(SqlProject, (current_workspace_id(), project_id))
+        def write(session: Session) -> bool | None:
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
             if row is None or row.user_id != user_id:
                 return False
+            if FACTORY_CONFIG_KEY in decode_config(row.config):
+                from omnigent.factory.identity_store import delete_project_identities_batch
+                from omnigent.factory.share_provider import delete_project_shares_batch
+                from omnigent.factory.ticket_store import DELETE_BATCH
+
+                # Factory writers hold this same parent lock until their inserts commit.
+                if delete_project_identities_batch(session, project_id) == DELETE_BATCH:
+                    raise OmnigentError(
+                        "Project identity cleanup is incomplete; try deleting it again",
+                        code=ErrorCode.CONFLICT,
+                    )
+                if delete_project_shares_batch(session, project_id) == DELETE_BATCH:
+                    # Commit this batch even when an external provider left core SQL grants.
+                    return None
             session.delete(row)
             return True
 
-        return run_write_transaction(self._session_immediate, "delete_project", write)
+        deleted = run_write_transaction(self._session_immediate, "delete_project", write)
+        if deleted is None:
+            raise OmnigentError(
+                "Project share cleanup is incomplete; try deleting it again",
+                code=ErrorCode.CONFLICT,
+            )
+        return deleted
 
     def get_order(self, *, user_id: str | None) -> builtins.list[str] | None:
         """Return the active order used by project-list endpoints."""

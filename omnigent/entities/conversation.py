@@ -390,6 +390,8 @@ class StartupInputOptions(BaseModel):
     cancel_generation: SkipJsonSchema[int | None] = Field(default=None)
     # Set by the store when it claims a native send; never exposed as request options.
     receipt_deadline: SkipJsonSchema[float | None] = Field(default=None, exclude=True)
+    #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
+    automatic: str | None = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.

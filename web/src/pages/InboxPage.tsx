@@ -46,8 +46,6 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import type { Query } from "@tanstack/react-query";
-import type { Session } from "@/lib/types";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
@@ -96,12 +94,10 @@ import {
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
 import {
-  collectInboxItems,
   collectUnreadInboxItems,
   groupInboxEntries,
   type CommentInboxItem,
   type InboxItem,
-  type InboxSource,
   type UnreadInboxItem,
 } from "@/lib/inbox";
 import { useMutedProjects } from "@/lib/sessionMute";
@@ -111,7 +107,6 @@ import {
   writeInboxFilter,
   type InboxFilter,
 } from "@/lib/inboxFilterPreferences";
-import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
   isComposerAltNewlineKey,
   isComposerSendKey,
@@ -123,12 +118,6 @@ import { latestOutput } from "@/lib/lastAssistantText";
 import { isEditorLevel } from "@/lib/permissionsApi";
 import { randomUUID } from "@/lib/randomUUID";
 import { describeSendFailure } from "@/lib/sendFailure";
-import {
-  acknowledgeLocalElicitationResolution,
-  affectedSessionIds,
-  beginLocalElicitationResolution,
-  cancelLocalElicitationResolution,
-} from "@/lib/localElicitationResolutions";
 import { newSessionLocation } from "@/lib/newSessionHandoff";
 import {
   DISMISS_REASONS,
@@ -145,14 +134,7 @@ import {
 import { relativeTime } from "@/lib/relativeTime";
 import { Link, useNavigate } from "@/lib/routing";
 import { useOmnigentAnalytics } from "@/lib/analytics";
-import {
-  ApiError,
-  HOST_OFFLINE_CODE,
-  approve,
-  fetchSessionItemsPage,
-  getSession,
-  postEvent,
-} from "@/lib/sessionsApi";
+import { ApiError, HOST_OFFLINE_CODE, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { userColor, userInitials } from "@/lib/userBadge";
 import { cn } from "@/lib/utils";
 import { FileViewerContext } from "@/shell/FileViewerContext";
@@ -180,7 +162,6 @@ function approvalRequestKey(item: InboxItem): string {
     item.elicitation.codexCommand?.requestFingerprint,
   ]);
 }
-
 /**
  * Per-session reply state; absent means idle. `retryStableId` names the failed
  * attempt for an untouched retry; `outputKey` and `rowStatus` are the row's
@@ -310,7 +291,6 @@ export function InboxPage() {
   useEffect(() => {
     if (!proactiveInbox.enabled) setPinnedSuggestions({});
   }, [proactiveInbox.enabled]);
-  const [responded, setResponded] = useState<RespondedMap>({});
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
   const pendingSubmissions = useRef(
@@ -332,37 +312,9 @@ export function InboxPage() {
   const preventsKeyboardSubmit = isMobileViewport;
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
-  const rows = allRows.filter((c) => (c.pending_elicitations_count ?? 0) > 0);
-
-  // One snapshot fetch per session that reports pending prompts. The
-  // count rides in the query key, so the WS count patch (new prompt,
-  // resolved-elsewhere prompt) naturally triggers a refetch; a row
-  // dropping to zero falls out of `rows` and its query is dropped.
-  // `retry: 1` absorbs a transient blip without hammering a down
-  // server; persistent failures surface in the error banner below.
-  const snapshotQueries = useQueries({
-    queries: rows.map((row) => ({
-      queryKey: ["inbox-elicitations", row.id, row.pending_elicitations_count, row.updated_at],
-      queryFn: () => getSession(row.id),
-      retry: 1,
-      // The count and snapshot can disagree briefly while a native request re-parks.
-      refetchInterval: (query: Query<Session>) =>
-        query.state.data?.pendingElicitations?.length === 0 ||
-        query.state.data?.pendingElicitations?.some((event) => {
-          const params = event.params as Record<string, unknown> | undefined;
-          return params?.native_delivery !== undefined;
-        })
-          ? 1000
-          : false,
-    })),
-  });
-
-  const sources: InboxSource[] = [];
-  rows.forEach((row, i) => {
-    const snapshot = snapshotQueries[i]?.data;
-    if (snapshot) sources.push({ row, pendingElicitations: snapshot.pendingElicitations ?? [] });
-  });
-  const items = collectInboxItems(sources);
+  // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
+  // persistent failures surface in the error banner below.
+  const { items, snapshotQueries } = usePendingApprovalItems(allRows);
 
   // Subscribed to the read-state mirror so "Mark as read" (here or in the
   // sidebar) drops the row immediately instead of on the next list poll.
@@ -596,8 +548,6 @@ export function InboxPage() {
   ]);
   const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
 
-  // A newer delivery attempt supersedes optimistic sending, even if the
-  // old POST is still in flight. Other prompts retain their refresh behavior.
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
   const isFirstRender = useRef(true);
   useEffect(() => {
@@ -730,7 +680,6 @@ export function InboxPage() {
       }
     };
   };
-
   const chooseFilter = (value: InboxFilter) => {
     setFilter(value);
     writeInboxFilter(value);
@@ -993,11 +942,6 @@ export function InboxPage() {
             cwd={item.elicitation.cwd}
             agyPermission={item.elicitation.agyPermission}
             onSubmit={makeSubmit(item)}
-            requester={
-              item.resolveSessionId !== item.row.id
-                ? { sessionId: item.resolveSessionId, ancestorSessionId: item.row.id }
-                : null
-            }
             className="border-0 bg-transparent p-0"
           />
           <InboxActions>

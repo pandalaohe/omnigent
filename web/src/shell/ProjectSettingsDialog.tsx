@@ -64,6 +64,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
@@ -2894,6 +2895,7 @@ export function ProjectSettingsDialog({
               disabled={isLoading || saving}
             />
           )}
+          {projectId !== null && <FactoryOptInField projectId={projectId} />}
         </form>
         {projectId !== null && (
           <div

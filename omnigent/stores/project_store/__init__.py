@@ -16,7 +16,7 @@ import builtins
 import hashlib
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, TypeVar
 
@@ -235,6 +235,15 @@ class ProjectStore(ABC):
     ) -> ProjectOrderPreference:
         """Save owned IDs; unranked projects append. Null retains IDs in alphabetical mode."""
         raise NotImplementedError
+
+    def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
+        """Projects by id, whoever owns them, for deciding a caller's access.
+
+        Never return one to a caller before checking their access to it. This
+        default finds none, so a store without it shares no project.
+        """
+        del project_ids
+        return {}
 
 
 _T = TypeVar("_T")

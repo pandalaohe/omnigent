@@ -394,6 +394,7 @@ from omnigent.server.schemas import (
     SessionEventInput,
 )
 from omnigent.server.session_collab import AGENT_SESSION_HEADER, collab_owner_for
+from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
@@ -406,7 +407,7 @@ from omnigent.server.session_succession import (
     copy_succession_file,
     is_requested_claude_transfer,
 )
-from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext
+from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
     record_subagent_activity,
@@ -1366,7 +1367,7 @@ async def _recover_retry_session(
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
         runner_relaunched = conv.runner_id != original_runner_id
-    startup = getattr(request.app.state, "startup_inputs", None)
+    startup = session_inputs(request.app)
     saved_inputs = (
         await asyncio.to_thread(conversation_store.list_pending_inputs, session_id)
         if startup
@@ -3335,7 +3336,7 @@ def register_events_routes(
             if body.type == _RETRY_SESSION_TYPE:
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
         if body.type == _RETRY_SESSION_TYPE:
-            startup = getattr(request.app.state, "startup_inputs", None)
+            startup = session_inputs(request.app)
             result = await _retry_session_single_flight(
                 request=cast("Request", request),
                 session_id=session_id,
@@ -3349,8 +3350,7 @@ def register_events_routes(
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
             if startup is not None and await startup.retry(session_id):
-                if conv.host_id is not None:
-                    startup.host_changed(request.app, conv.host_id)
+                await startup.deliver_pending(request.app, session_id)
                 return {**result, "queued": True}
             return cast(dict[str, bool | str | None], result)
         # Refuse input the session's saved provider can't serve before saving it.
@@ -3361,7 +3361,7 @@ def register_events_routes(
 
             await validate_saved_selection(cast("Request", request), conv, conv.model_override)
 
-        startup = getattr(request.app.state, "startup_inputs", None)
+        startup = session_inputs(request.app)
         may_wait_for_startup = (
             not isinstance(request, (StartupInputContext, _RunnerEventContext))
             and startup is not None
@@ -3396,8 +3396,7 @@ def register_events_routes(
                 first=False,
                 held_runner_id=current.runner_id,
             )
-            if current.host_id is not None:
-                startup.host_changed(request.app, current.host_id)
+            await startup.deliver_pending(request.app, session_id, current)
             return {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
@@ -3723,7 +3722,7 @@ def register_events_routes(
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv)
-            startup = getattr(request.app.state, "startup_inputs", None)
+            startup = session_inputs(request.app)
             if startup is not None:
                 startup_cancelled_before_dispatch = await startup.cancel(session_id)
         stop_codex_side_chat = (
@@ -5395,6 +5394,14 @@ def register_events_routes(
                 # the parent in a freshly started Runner.
                 return {"queued": False}
             if status in {"idle", "completed", "failed", "stopped", "killed"}:
+                if status in {"idle", "failed"}:
+                    await notify_stored_turn_end(
+                        session_id,
+                        "completed" if status == "idle" else "failed",
+                        conversation_store,
+                        owner_id=user_id,
+                        before_position=conv.next_position,
+                    )
                 _tel_emit(
                     _TelTurnEndEvent(
                         installation_id=_get_installation_id(),
