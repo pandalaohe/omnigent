@@ -3560,6 +3560,7 @@ def test_list_session_wakes_filters_targets_kinds_and_due_window(
     assert store.initialize_next_run_at(due, due_by)
     assert store.initialize_next_run_at(distant, due_by + 1)
     timer = _timer(store, first_run_at=due_by + 50)
+    assert timer is not None
     matches = store.list_session_wakes(_uid("conv"), reminder_due_by=due_by)
     assert {task.id for task in matches} == {timer.id, due.id, legacy.id}
 
