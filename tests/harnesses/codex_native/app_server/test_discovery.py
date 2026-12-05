@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import json
 import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -1144,26 +1146,30 @@ async def test_codex_catalog_follows_current_route(
 
 
 @pytest.mark.parametrize("source_config", [True, False], ids=["source-config", "no-source-config"])
-def test_codex_probe_ignores_cached_rows_from_old_picker_version(
+async def test_codex_probe_ignores_cached_rows_from_old_picker_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_config: bool
 ) -> None:
-    import hashlib
-
     from omnigent.harnesses.codex_native import app_server
     from omnigent.models import model_catalog_store
 
     source = tmp_path / ".codex"
     source.mkdir()
     if source_config:
-        (source / "config.toml").write_text('model = "source-model"\n')
+        (source / "config.toml").write_text('openai_base_url = "https://source.example/v1"\n')
+    route = tmp_path / ".codex-route" / "current.toml"
+    route.parent.mkdir()
+    endpoint = "https://route.example/v1"
+    route.write_text(f'openai_base_url = "{endpoint}"\n')
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: source)
+    monkeypatch.setattr(app_server, "_configured_app_server_command", lambda: ())
     legacy_identity = (
         str(source.resolve()),
         model_catalog_store.binary_identity(str(source / "config.toml")),
         None,
         model_catalog_store.binary_identity(str(source / "auth.json")),
+        hashlib.sha256(route.read_bytes()).hexdigest(),
     )
     legacy_fingerprint = model_catalog_store.fingerprint_of(
         "codex-native",
@@ -1174,20 +1180,34 @@ def test_codex_probe_ignores_cached_rows_from_old_picker_version(
         (),
         model_catalog_store.binary_identity(sys.executable),
     )
-    model_catalog_store.write_catalog("codex-native", legacy_fingerprint, [{"id": "bare-model"}])
-    assert (
-        app_server.fresh_codex_launch_catalog(
-            launch=NativeCodexLaunch([], None, None), codex_path=sys.executable
-        )
-        is None
-    )
+    legacy_rows = [{"id": "bare-model"}]
+    model_catalog_store.write_catalog("codex-native", legacy_fingerprint, legacy_rows)
+    assert model_catalog_store.read_catalog("codex-native", legacy_fingerprint) == legacy_rows
 
-    home = app_server._probe_codex_home([])
-    assert home.name == hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
-    if source_config:
-        assert tomllib.loads((home / "config.toml").read_text()) == {"model": "source-model"}
-    else:
-        assert not (home / "config.toml").exists()
+    replacement_rows = [{"id": "gateway/replacement-model"}]
+    client = AsyncMock(spec=CodexAppServerClient)
+    client.request.side_effect = [
+        {"result": {"data": replacement_rows}},
+        {"result": {"config": {}}},
+    ]
+
+    @asynccontextmanager
+    async def discovery_client(*, cwd: Path, **_: object) -> AsyncIterator[CodexAppServerClient]:
+        config = tomllib.loads((cwd / "config.toml").read_text())
+        assert config["openai_base_url"] == endpoint
+        yield client
+
+    monkeypatch.setattr(app_server, "_discovery_app_server_client", discovery_client)
+    launch = NativeCodexLaunch([], None, None)
+    assert (
+        await app_server.codex_launch_catalog(launch=launch, codex_path=sys.executable)
+        == replacement_rows
+    )
+    client.request.assert_any_await("model/list", {"includeHidden": False})
+    assert (
+        app_server.fresh_codex_launch_catalog(launch=launch, codex_path=sys.executable)
+        == replacement_rows
+    )
 
 
 @pytest.mark.parametrize("code", [-32600, -32602])
