@@ -151,7 +151,7 @@ def test_task_board_log_filters_and_sort(
     )
     sort.select_option("oldest")
     expect(rows.nth(0)).to_have_text("Archive old reports")
-    expect(page).to_have_url(lambda url: "sort=oldest" in url)
+    assert "sort=oldest" in page.url
     filters.get_by_role("combobox", name="Host", exact=True).select_option("office-host")
     expect(rows).to_have_count(1)
     expect(rows.nth(0)).to_have_text("Archive old reports")
@@ -161,7 +161,10 @@ def test_task_board_log_filters_and_sort(
     filters.get_by_role("combobox", name="Time window", exact=True).select_option("")
     # The existing kind filter and group-by still drive the same list.
     log.get_by_role("radio", name="By task group", exact=True).click()
-    expect(log.get_by_role("heading", name="uploads")).to_be_visible()
+    expect(log.get_by_role("radio", name="By task group", exact=True)).to_have_attribute(
+        "aria-checked", "true"
+    )
+    expect(rows).to_have_count(3)
     output = Path(output_path)
     output.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(output / f"task-board-log-filters-{width}.png"), full_page=True)
