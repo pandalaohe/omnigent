@@ -135,48 +135,23 @@ it("keeps the newest row first by default and reverses the order when sort asks 
   expect(JSON.parse(screen.getByTestId("filters").textContent!)).toEqual({ sort: "oldest" });
 });
 
-it("filters rows by project source, and by a task state the log can name", () => {
+it("filters rows by a task state the log can name", () => {
   const { tasks, events } = fixture([
     { uid: "alpha", hoursAgo: 0.5 },
     { uid: "beta", hoursAgo: 1, progress: "completed" },
   ]);
-  // A second source arrives with its own task, so the project chips differ.
-  tasks.push({
-    uid: "gamma",
-    title: "gamma",
-    progress: "in-process",
-    "omnigent.ai:source": "handbook",
-    "omnigent.ai:sourceDisplay": {
-      version: 1,
-      identity: { key: "gamma", label: "gamma", groupId: "group-3", groupLabel: "Group three" },
-      events: [
-        {
-          id: "gamma-row",
-          at: iso(2),
-          kind: "open",
-          task: { source: "handbook", uid: "gamma" },
-          agentId: "codex",
-          host: "bench-host",
-        },
-      ],
-    },
-  });
-  events.push({
-    source: "handbook",
-    uid: "gamma",
-    id: "gamma-row",
-    time: iso(2),
-    kind: "open",
-  });
   const view = renderLog({ tasks, events });
-  expect(view.rows()).toEqual(["alpha", "beta", "gamma"]);
-  fireEvent.change(screen.getByRole("combobox", { name: "Project" }), {
-    target: { value: "handbook" },
-  });
-  expect(view.rows()).toEqual(["gamma"]);
-  fireEvent.change(screen.getByRole("combobox", { name: "Project" }), { target: { value: "" } });
+  expect(view.rows()).toEqual(["alpha", "beta"]);
   fireEvent.change(screen.getByRole("combobox", { name: "State" }), { target: { value: "done" } });
   expect(view.rows()).toEqual(["beta"]);
+  expect(JSON.parse(screen.getByTestId("filters").textContent!)).toEqual({ state: "done" });
+});
+
+it("offers no project chip, because log rows carry a source and a group", () => {
+  const { tasks, events } = fixture([{ uid: "alpha", hoursAgo: 0.5 }]);
+  renderLog({ tasks, events });
+  expect(screen.queryByRole("combobox", { name: "Project" })).toBeNull();
+  expect(screen.getByRole("combobox", { name: "Group" })).toBeTruthy();
 });
 
 it("filters rows by the shared group, host, agent, state and window filters", () => {
