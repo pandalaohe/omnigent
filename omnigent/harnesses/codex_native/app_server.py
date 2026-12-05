@@ -2486,34 +2486,34 @@ def _probe_codex_home(config_overrides: Sequence[str]) -> Path:
     key = hashlib.sha256("\n".join(key_parts).encode("utf-8")).hexdigest()[:12]
     home = Path.home() / ".omnigent" / "cache" / "codex-model-probe" / key
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _refresh_probe_codex_home(home, source_home, route_identity)
+    # On conflict, defer the probe rather than retrying a whole-file refresh
+    # over the competing edit.
+    with home_lock(home / "config.toml"):
+        _refresh_probe_codex_home(home, source_home, route_identity)
     return home
 
 
-@config_writer("home", home=True)
 def _refresh_probe_codex_home(home: Path, source_home: Path, route_identity: str | None) -> None:
-    # The bridge skips files that already exist, and config.toml is copied
-    # (not symlinked), so drop the copy to re-read an edited source config.
-    with contextlib.suppress(OSError):
-        remove_config(home / "config.toml")
+    config_path = home / "config.toml"
+    if not (source_home / "config.toml").is_file():
+        remove_config(config_path)
     # The probe drives the same native codex binary as a session launch, so
     # keep the full native effort ladder instead of clamping max/ultra.
     _populate_codex_home_config(
         home,
         source_home,
         minimal_config=True,
+        refresh_minimal_config=True,
         supported_efforts=CODEX_NATIVE_EFFORTS,
     )
     # A custom catalog replaces Codex's built-in choices, including visibility.
     picker_config = _codex_picker_config(source_home)
     if picker_config:
-        config_path = home / "config.toml"
         document = (
             tomlkit.parse(config_path.read_text()) if config_path.exists() else tomlkit.document()
         )
         document.update(picker_config)
         write_config(config_path, tomlkit.dumps(document))
-    config_path = home / "config.toml"
     if route_identity is not None and not config_path.exists():
         write_config(config_path, "")
     _apply_codex_current_route(config_path, picker_only=True, source_home=source_home)
