@@ -6,6 +6,7 @@ import { useBoardKeyboard } from "./boardKeyboard";
 import { t } from "./taskBoardText";
 
 export const BOARD_OPEN_ITEM_PARAM = "detail";
+export const BOARD_SIDE_PANEL_ID = "task-board-side-panel";
 
 export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>) {
   const [params, setParams] = useSearchParams();
@@ -75,7 +76,7 @@ export function SidePanel({
   );
   if (item === null) return null;
   return (
-    <aside className="tb-side-panel" aria-label={title}>
+    <aside id={BOARD_SIDE_PANEL_ID} className="tb-side-panel" aria-label={title}>
       <header>
         <h2>{title}</h2>
         <Button

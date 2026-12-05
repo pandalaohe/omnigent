@@ -4,6 +4,36 @@ import { sessionTree, type BoardSession } from "./taskBoardNative";
 import { DAY } from "./taskBoardRouteData";
 import type { SourceCache } from "./taskBoardSnapshotData";
 
+/** The list and prompt snapshots own liveness and indexed approvals. */
+export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSession): BoardSession {
+  if (!detail || (detail.updated_at ?? 0) < (list.updated_at ?? 0)) return list;
+  // SessionResponse supplies the server-resolved placement for children.
+  const effectiveHost = (detail as BoardSession & { effective_host_id?: string | null })
+    .effective_host_id;
+  return {
+    ...list,
+    ...detail,
+    ...(effectiveHost ? { host_id: effectiveHost } : {}),
+    runner_online: list.runner_online,
+    host_online: list.host_online,
+    pending_approval_ids: list.pending_approval_ids,
+    pending_elicitation_key: list.pending_elicitation_key,
+    pending_elicitations: list.pending_elicitations,
+  };
+}
+
+/** Follow native placement, including inherited hosts. */
+export function sessionHostId(session: BoardSession, rows: ReadonlyMap<string, BoardSession>) {
+  const seen = new Set<string>();
+  let current: BoardSession | undefined = session;
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    if (current.host_id) return current.host_id;
+    current = current.parent_session_id ? rows.get(current.parent_session_id) : undefined;
+  }
+  return undefined;
+}
+
 const colors = [
   "#ee352e",
   "#0091c8",

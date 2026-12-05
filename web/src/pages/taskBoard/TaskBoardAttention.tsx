@@ -9,7 +9,7 @@ import { FixedPane } from "./BoardPane";
 import { boardSessionLink, TaskBoardActions, taskActions } from "./TaskBoardActions";
 import { taskIdentity } from "./taskBoardData";
 import type { AttentionRow } from "./boardAttentionData";
-import type { useBoardSidePanel } from "./SidePanel";
+import { BOARD_SIDE_PANEL_ID, type useBoardSidePanel } from "./SidePanel";
 import { BoardStateGlyph, hostLabel, Tag } from "./boardTags";
 import { taskTitle } from "./TaskBoardDetail";
 import { useBoardPreferences } from "./taskBoardPreferences";
@@ -123,6 +123,8 @@ export function TaskBoardAttention({
                     <button
                       type="button"
                       title={row.text}
+                      aria-expanded={sidePanel.item === taskIdentity(task)}
+                      aria-controls={BOARD_SIDE_PANEL_ID}
                       onClick={(event) => {
                         if (sidePanel.item === taskIdentity(task)) sidePanel.close();
                         else sidePanel.open(taskIdentity(task), event.currentTarget);

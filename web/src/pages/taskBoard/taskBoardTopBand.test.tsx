@@ -492,3 +492,25 @@ it("keeps same-brand quota accounts distinct only when both occupy a visible slo
   expect(screen.getByRole("button", { name: /Claude Code.*Personal/ })).toBeTruthy();
   expect(screen.getByRole("button", { name: /Codex/ }).textContent).not.toContain("Work");
 });
+
+it("picks an online linked session over a later disconnected one for a waiting task", () => {
+  const task: BoardTask = {
+    uid: "task",
+    title: "Waiting work",
+    "omnigent.ai:source": "example",
+    "omnigent.ai:waiting": { on: "user" },
+    "omnigent.ai:workedBy": [
+      { session: "live", from: "" },
+      { session: "offline", from: "" },
+    ],
+  };
+  const result = boardAttention(
+    [task],
+    [
+      { id: "live", status: "idle", runner_online: true, host_online: true },
+      { id: "offline", status: "idle", runner_online: false, host_online: false },
+    ],
+    new Set(),
+  );
+  expect(result.waiting[0].native?.id).toBe("live");
+});

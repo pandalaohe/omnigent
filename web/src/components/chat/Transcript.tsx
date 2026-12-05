@@ -469,6 +469,22 @@ function TranscriptImpl({
     !!elicitationId &&
     display.pendingElicitations.some((item) => item.elicitationId === elicitationId);
 
+  // Once a request is found, keep the restoration override until this URL/session changes.
+  const [jumpedRequest, setJumpedRequest] = useState<string | null>(null);
+  const requestKey = JSON.stringify([conversationId, elicitationId]);
+  if (
+    pendingElicitationReady &&
+    display.conversationId === conversationId &&
+    jumpedRequest !== requestKey
+  )
+    setJumpedRequest(requestKey);
+  else if (jumpedRequest !== null && jumpedRequest !== requestKey) setJumpedRequest(null);
+  const requestOverride =
+    (pendingElicitationReady && display.conversationId === conversationId) ||
+    jumpedRequest === requestKey
+      ? elicitationId
+      : null;
+
   // Virtualizer-derived geometry (scroll handle, active turn, range nonce),
   // published by VirtualBubbleList. The rail reads the active turn and the
   // spacer the range nonce, all from the virtualizer's model rather than the
@@ -716,7 +732,7 @@ function TranscriptImpl({
                     conversationId={display.conversationId}
                     hasTasks={display.hasTasks}
                     disableVirtualization={disableVirtualization}
-                    messageId={messageId ?? (pendingElicitationReady ? elicitationId : null)}
+                    messageId={messageId ?? requestOverride}
                     onGeometryChange={onGeometryChange}
                     pinRef={bottomPinRef}
                   />

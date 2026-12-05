@@ -57,6 +57,7 @@ import { useBoardSessionDetails, type BoardSession } from "./taskBoardNative";
 import {
   archivedToday,
   boardSessionRows,
+  mergeBoardSessionDetail,
   recentSessionFacts,
   sessionGroups,
   type SessionRow,
@@ -476,9 +477,7 @@ export function TaskBoardSessionDetail({
   const live = details[0]?.data;
   const hydrated = live
     ? sessions.map((session) =>
-        session.id === live.id && (live.updated_at ?? 0) >= (session.updated_at ?? 0)
-          ? { ...session, ...live }
-          : session,
+        session.id === live.id ? mergeBoardSessionDetail(session, live) : session,
       )
     : sessions;
   const row = boardSessionRows(tasks, hydrated, sourceCaches).find(
@@ -558,9 +557,7 @@ export function TaskBoardSessions({
     asOf = new Date(now).toISOString();
   const hydrated = sessions.map((session) => {
     const detail = client.getQueryData<BoardSession>(["taskBoard", "session", session.id]);
-    return detail && (detail.updated_at ?? 0) >= (session.updated_at ?? 0)
-      ? { ...session, ...detail }
-      : session;
+    return mergeBoardSessionDetail(session, detail);
   });
   const rows = boardSessionRows(tasks, hydrated, sourceCaches);
   const groups = sessionGroups(rows, asOf);
@@ -575,6 +572,22 @@ export function TaskBoardSessions({
     (Array.isArray(projects) ? projects : []).map(({ id, name }) => [id, name]),
   );
   const [units, setUnits] = useState<Record<string, 1 | 2>>({});
+  const [paneUnits, setPaneUnits] = useState(maxUnits);
+  const tree = useRef<HTMLDivElement>(null);
+  const hasGroups = groups.length > 0;
+  useLayoutEffect(() => {
+    const pane = tree.current?.querySelector<HTMLElement>(".tb-fixed-pane-body");
+    if (!pane || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const unit = Number.parseFloat(getComputedStyle(pane).getPropertyValue("--tb-line-unit"));
+      if (unit > 0 && pane.clientHeight > 0)
+        setPaneUnits(Math.max(1, Math.min(maxUnits, Math.floor(pane.clientHeight / unit))));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, [maxUnits, hasGroups]);
   const onUnits = useCallback((id: string, value: 1 | 2) => {
     setUnits((previous) => (previous[id] === value ? previous : { ...previous, [id]: value }));
   }, []);
@@ -585,7 +598,7 @@ export function TaskBoardSessions({
     [...projectSections.values()].flat(),
     ({ root }) => root.session.id,
     ({ root }) => units[root.session.id] ?? 2,
-    { maxUnits, filterKey: "sessions", frozen },
+    { maxUnits: Math.min(maxUnits, paneUnits), filterKey: "sessions", frozen },
   );
   const groupsOnPage = pages[page] ?? [];
   const childPage = (group: (typeof groups)[number]) =>
@@ -593,10 +606,7 @@ export function TaskBoardSessions({
       childPages[group.root.session.id] ?? 0,
       Math.max(0, Math.ceil(group.children.length / 8) - 1),
     );
-  const nested = new Set(
-    groups.flatMap(({ children }) => children.map(({ row }) => row.session.id)),
-  );
-  const archived = archivedToday(rows, now).filter(({ session }) => !nested.has(session.id)),
+  const archived = archivedToday(rows, now),
     lastArchive = Math.max(0, Math.ceil(archived.length / 10) - 1),
     archiveCurrent = Math.min(archivePage, lastArchive);
   const visibleIds = groupsOnPage
@@ -710,28 +720,30 @@ export function TaskBoardSessions({
         <p className="tb-empty">{t("sessions.empty")}</p>
       )}
       {groups.length > 0 && (
-        <FixedPane
-          units={maxUnits}
-          label={t("sessions.projectTree")}
-          pager={
-            <PinnedPager
-              page={page}
-              pages={pages.length}
-              onChange={(index) => {
-                sidePanel.dismissUnpinned();
-                setPage(index);
-                setHover(null);
-              }}
-            />
-          }
-        >
-          {[...pageGroups].map(([projectId, projectGroups]) => (
-            <section key={projectId} className="tb-session-project">
-              <h3>{projectNames.get(projectId) ?? t("tag.noProject")}</h3>
-              {projectGroups.map(renderGroup)}
-            </section>
-          ))}
-        </FixedPane>
+        <div ref={tree} className="tb-session-tree">
+          <FixedPane
+            units={maxUnits}
+            label={t("sessions.projectTree")}
+            pager={
+              <PinnedPager
+                page={page}
+                pages={pages.length}
+                onChange={(index) => {
+                  sidePanel.dismissUnpinned();
+                  setPage(index);
+                  setHover(null);
+                }}
+              />
+            }
+          >
+            {[...pageGroups].map(([projectId, projectGroups]) => (
+              <section key={projectId} className="tb-session-project">
+                <h3>{projectNames.get(projectId) ?? t("tag.noProject")}</h3>
+                {projectGroups.map(renderGroup)}
+              </section>
+            ))}
+          </FixedPane>
+        </div>
       )}
       <button
         type="button"

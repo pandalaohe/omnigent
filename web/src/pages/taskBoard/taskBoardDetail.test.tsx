@@ -10,8 +10,14 @@ import { boardGroupColors, boardSessionRows } from "./taskBoardSessionData";
 import type { BoardSession } from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
 
-vi.mock("./taskBoardNative", () => ({ useBoardSessionDetails: () => [] }));
-afterEach(cleanup);
+const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
+vi.mock("./taskBoardNative", () => ({
+  useBoardSessionDetails: () => detailRows.rows.map((data) => ({ data })),
+}));
+afterEach(() => {
+  cleanup();
+  detailRows.rows = [];
+});
 it("uses readable task names and agent names in selected-session headings and timeline tooltips", () => {
   const internal = "abcdef0123456789abcdef0123456789";
   const current: BoardTask = {
@@ -118,17 +124,26 @@ function mount(
   selectedSessionId?: string,
   native: boolean | BoardSession[] = false,
   allTasks = [current, other],
+  inSidePanel = false,
 ) {
   const cache = {
     display: { version: 1, asOf, timeZone: "UTC", checkHosts: ["workstation", "other-host"] },
   } as SourceCache;
   const onSelect = vi.fn(),
     onClose = vi.fn();
+  const client = new QueryClient();
+  client.setQueryData(["taskBoard", "system"], {
+    hosts: [
+      { host_id: "station", name: "station.example.test" },
+      { host_id: "other", name: "other.example.test" },
+    ],
+  });
   const view = render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={client}>
       <MemoryRouter>
         <TaskBoardDetail
           task={current}
+          inSidePanel={inSidePanel}
           tasks={allTasks}
           sessions={
             Array.isArray(native)
@@ -501,4 +516,112 @@ it("offers file-panel navigation only on the matching linked session and copies 
   fireEvent.click(matching);
   await screen.findByText("Copied");
   expect(writeText).toHaveBeenCalledWith(`${host}:/workspace/notes.md`);
+});
+
+it("keeps the indexed mirrored request after loading detail and rejects file links on stale placement", () => {
+  const current = {
+    ...task,
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      sessions: [{ ...sessions[0], host: "station.example.test" }],
+      rows: [
+        {
+          id: "file",
+          label: "Notes",
+          value: "/workspace/a.md",
+          file: { host: "station.example.test" },
+        },
+        {
+          id: "other",
+          label: "Notes",
+          value: "/workspace/b.md",
+          file: { host: "other.example.test" },
+        },
+      ],
+    },
+  };
+  const list: BoardSession[] = [
+    {
+      id: "session-0",
+      status: "running",
+      host_id: "station",
+      runner_online: true,
+      host_online: true,
+      pending_approval_ids: ["question"],
+      pending_elicitations: [
+        {
+          elicitation_id: "question",
+          params: { message: "Continue?", target_session_id: "child" },
+        },
+      ],
+    },
+    {
+      id: "child",
+      status: "waiting",
+      parent_session_id: "session-0",
+      pending_approval_ids: ["question"],
+    },
+  ];
+  detailRows.rows = [
+    {
+      id: "session-0",
+      status: "running",
+      host_id: "other",
+      runner_online: null,
+      host_online: null,
+      pending_elicitations: [],
+    },
+  ];
+  mount(current, undefined, list, [current], true);
+  expect(screen.getByRole("link", { name: "Go to request" })).toHaveAttribute(
+    "href",
+    "/c/child?elicitation=question",
+  );
+  expect(screen.getByRole("link", { name: "Open file in panel" })).toHaveAttribute(
+    "href",
+    "/c/session-0?file=%2Fworkspace%2Fb.md",
+  );
+});
+it("does not open files via an explicitly disconnected session after fetching detail", () => {
+  const current = {
+    ...task,
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      sessions: [{ ...sessions[0], host: "station.example.test" }],
+      rows: [
+        {
+          id: "file",
+          label: "Notes",
+          value: "/workspace/a.md",
+          file: { host: "station.example.test" },
+        },
+      ],
+    },
+  };
+  detailRows.rows = [
+    {
+      id: "session-0",
+      status: "running",
+      host_id: "station",
+      runner_online: null,
+      host_online: null,
+    },
+  ];
+  mount(
+    current,
+    undefined,
+    [
+      {
+        id: "session-0",
+        status: "running",
+        host_id: "station",
+        runner_online: false,
+        host_online: false,
+      },
+    ],
+    [current],
+    true,
+  );
+  expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  expect(screen.getByTitle("station.example.test:/workspace/a.md")).toBeTruthy();
 });

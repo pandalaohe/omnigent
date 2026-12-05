@@ -246,7 +246,15 @@ export function boardAttention(
       linkedIds
         .reverse()
         .map((id) => supplied.get(id))
-        .find((session) => session && nativeById.has(session.id) && session.status !== "archived");
+        .find((session) => {
+          const linkedNative = session && nativeById.get(session.id);
+          return (
+            session?.status !== "archived" &&
+            linkedNative &&
+            linkedNative.runner_online !== false &&
+            linkedNative.host_online !== false
+          );
+        });
     const session = linkedSession && nativeById.get(linkedSession.id);
     const ancestors: string[] = [];
     const seen = new Set<string>();

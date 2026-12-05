@@ -15,6 +15,7 @@ import {
   SquareTerminalIcon,
 } from "lucide-react";
 import { Link } from "@/lib/routing";
+import { boardAttention } from "./boardAttentionData";
 import { useBoardCadence, useBoardPreferences } from "./taskBoardPreferences";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import {
@@ -28,7 +29,12 @@ import {
 import { useBoardSessionDetails, type BoardSession } from "./taskBoardNative";
 import { taskLocalTime, taskRelations } from "./taskBoardRouteData";
 import { displayCost, sessionObservation, type TaskDisplay } from "./taskBoardDisplay";
-import { boardSessionRows, boardGroupColors } from "./taskBoardSessionData";
+import {
+  boardSessionRows,
+  boardGroupColors,
+  mergeBoardSessionDetail,
+  sessionHostId,
+} from "./taskBoardSessionData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import { interfaceText } from "@/lib/interfaceText";
 import {
@@ -180,8 +186,10 @@ export function TaskBoardDetail({
   const details = useBoardSessionDetails(ids.filter((id) => sessions.some((s) => s.id === id)));
   const byId = new Map(sessions.map((s) => [s.id, s]));
   details.forEach((detail) => {
-    if (detail.data && (detail.data.updated_at ?? 0) >= (byId.get(detail.data.id)?.updated_at ?? 0))
-      byId.set(detail.data.id, detail.data);
+    if (detail.data) {
+      const list = byId.get(detail.data.id);
+      if (list) byId.set(detail.data.id, mergeBoardSessionDetail(list, detail.data));
+    }
   });
   const groupColor = boardGroupColors(tasks).get(taskIdentity(current));
   const rows = boardSessionRows([current], [...byId.values()]).filter(
@@ -323,15 +331,17 @@ export function TaskBoardDetail({
     : linked.filter((session) => session.id !== selectedSessionId).slice(0, 3);
   const namedSessions = linked.map((session) => {
     const native = byId.get(session.id);
-    const registered = hosts.find((host) => host.host_id === native?.host_id);
+    const currentHost =
+      native && hosts.find((host) => host.host_id === sessionHostId(native, byId))?.name;
     const host =
-      registered?.name ??
       (session.host !== native?.host_id ? session.host : undefined) ??
-      current["omnigent.ai:workedBy"]?.find((work) => work.session === session.id)?.host;
+      current["omnigent.ai:workedBy"]?.find((work) => work.session === session.id)?.host ??
+      currentHost;
     return {
       session,
       native,
       host,
+      currentHost,
       available:
         !!native &&
         session.status !== "archived" &&
@@ -342,14 +352,29 @@ export function TaskBoardDetail({
   const primary =
     namedSessions.find((entry) => entry.session.id === selectedSessionId && entry.available) ??
     namedSessions.find((entry) => entry.available);
-  const pending = primary?.native?.pending_approval_ids?.[0];
+  const pendingIds = new Set(
+    namedSessions.flatMap(({ native }) => native?.pending_approval_ids ?? []),
+  );
+  const pending = boardAttention(tasks, [...byId.values()], new Set()).waiting.find(
+    (row) =>
+      row.elicitationId &&
+      row.session &&
+      (pendingIds.has(row.elicitationId) || ids.includes(row.session.id)),
+  );
   const fallbackHost =
     namedSessions.find((entry) => entry.session.id === selectedSessionId)?.host ??
     primary?.host ??
     namedSessions.find((entry) => !!entry.host)?.host;
   const openSessions = new Map<string, string>();
-  for (const { session, host, available } of namedSessions) {
-    if (host && available && !openSessions.has(host)) openSessions.set(host, session.id);
+  for (const { session, native, currentHost, available } of namedSessions) {
+    if (
+      currentHost &&
+      available &&
+      native?.runner_online === true &&
+      native.host_online === true &&
+      !openSessions.has(currentHost)
+    )
+      openSessions.set(currentHost, session.id);
   }
   const sourceLink = safeSourceLink(
     Object.values(current.links ?? {}).find((l) => l.rel === "alternate")?.href,
@@ -636,8 +661,11 @@ export function TaskBoardDetail({
             />
           </div>
           <div className="tb-dc-actions">
-            {primary && pending && (
-              <BoardRequestLink sessionId={primary.session.id} elicitationId={pending} />
+            {pending?.session && pending.elicitationId && (
+              <BoardRequestLink
+                sessionId={pending.session.id}
+                elicitationId={pending.elicitationId}
+              />
             )}
             {primary && (
               <Link {...boardExitProps()} to={boardSessionLink(primary.session.id)}>

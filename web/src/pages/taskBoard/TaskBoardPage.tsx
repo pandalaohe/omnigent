@@ -39,7 +39,12 @@ import { TaskBoardHostsBand, TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { TaskBoardDetail, BoardDate, taskTitle } from "./TaskBoardDetail";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
 import { TaskBoardSearch } from "./TaskBoardSearch";
-import { sessionIdForPanel, TaskBoardSessionDetail, TaskBoardSessions } from "./TaskBoardSessions";
+import {
+  sessionPanelId,
+  sessionIdForPanel,
+  TaskBoardSessionDetail,
+  TaskBoardSessions,
+} from "./TaskBoardSessions";
 import { formatNumber, t } from "./taskBoardText";
 
 import { TaskBoardActivity } from "./TaskBoardActivity";
@@ -422,19 +427,31 @@ function TaskBoardContent({
       <SidePanel
         controller={sidePanel}
         title={t("sidePanel.title")}
-        onStep={
-          panelSessionId
-            ? undefined
-            : (direction) => {
-                const task = tasks[linkedIndex + direction];
-                if (task) sidePanel.open(taskIdentity(task));
-              }
-        }
+        onStep={(direction) => {
+          if (panelSessionId) {
+            const visible = [
+              ...new Set(
+                Array.from(
+                  detailReturnTarget.current?.querySelectorAll<HTMLElement>(
+                    ".tb-session-line[data-session-id]",
+                  ) ?? [],
+                  (row) => row.dataset.sessionId!,
+                ),
+              ),
+            ];
+            const index = visible.indexOf(panelSessionId);
+            const next = index >= 0 ? visible[index + direction] : undefined;
+            if (next) sidePanel.open(sessionPanelId(next));
+          } else {
+            const task = tasks[linkedIndex + direction];
+            if (task) sidePanel.open(taskIdentity(task));
+          }
+        }}
       >
         {panelSessionId ? (
           <TaskBoardSessionDetail
             sessionId={panelSessionId}
-            sessions={sessions}
+            sessions={prompts.sessions}
             tasks={tasks}
             sourceCaches={tasksQuery.data?.sourceCaches}
             sidePanel={sidePanel}
@@ -445,7 +462,7 @@ function TaskBoardContent({
             task={linkedTask}
             sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
             tasks={tasks}
-            sessions={sessions}
+            sessions={prompts.sessions}
             onSelect={(task) => sidePanel.open(taskIdentity(task))}
             onClose={sidePanel.close}
           />

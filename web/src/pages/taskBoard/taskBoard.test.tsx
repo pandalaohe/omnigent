@@ -493,7 +493,13 @@ it("joins task waits with native prompts and opens real session links", async ()
       .getByRole("link", { name: /Check retry behaviour/ })
       .getAttribute("href"),
   ).toBe("/c/child?elicitation=retry");
-  fireEvent.click(within(waiting).getByRole("button", { name: /Choose the retry budget/ }));
+  const trigger = within(waiting).getByRole("button", { name: /Choose the retry budget/ });
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(trigger);
+  expect(trigger).toHaveAttribute("aria-expanded", "true");
+  expect(document.getElementById(trigger.getAttribute("aria-controls")!)).toBe(
+    screen.getByRole("complementary", { name: "Selected item details" }),
+  );
   const detail = await screen.findByRole("region", { name: "Details: Choose the retry budget" });
   expect(within(detail).getByText("Approve a limit of three retries.")).toBeTruthy();
   expect(within(detail).getByText("Depends on")).toBeTruthy();
@@ -739,4 +745,20 @@ it("reveals a related task in the side panel and restores its opening row on clo
   fireEvent.click(within(target).getByRole("button", { name: "Close" }));
   expect(screen.queryByRole("region", { name: "Details: Recover interrupted uploads" })).toBeNull();
   expect(document.activeElement).toBe(row);
+});
+
+it("steps through the visible session rows with j and k", async () => {
+  enableBoard();
+  mocks.sessions = [
+    { id: "first", title: "First", status: "idle" },
+    { id: "second", title: "Second", status: "idle" },
+  ];
+  renderBoard();
+  fireEvent.click(await screen.findByRole("button", { name: "Session details: First" }));
+  const panel = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(within(panel).getByRole("region", { name: "Session details: First" })).toBeTruthy();
+  fireEvent.keyDown(window, { key: "j" });
+  expect(within(panel).getByRole("region", { name: "Session details: Second" })).toBeTruthy();
+  fireEvent.keyDown(window, { key: "k" });
+  expect(within(panel).getByRole("region", { name: "Session details: First" })).toBeTruthy();
 });

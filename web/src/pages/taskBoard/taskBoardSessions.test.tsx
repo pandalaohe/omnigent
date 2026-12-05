@@ -156,7 +156,7 @@ it("groups sessions by registered project and keeps recent archives under the pa
         title: "Recent check",
         status: "archived",
         parent_session_id: "parent",
-        archived_at: now / 1000 - 36 * 3600,
+        archived_at: now / 1000 - 60,
       },
       {
         id: "nested",
@@ -185,6 +185,12 @@ it("groups sessions by registered project and keeps recent archives under the pa
   ).toHaveClass("archived");
   const nested = within(project).getByRole("button", { name: "Session details: Nested check" });
   expect(nested.style.getPropertyValue("--tb-session-depth")).toBe("2");
+  fireEvent.click(screen.getByRole("button", { name: "1 archived today" }));
+  expect(
+    within(document.querySelector(".tb-session-archived")! as HTMLElement).getByRole("button", {
+      name: "Session details: Recent check",
+    }),
+  ).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Session details: Older check" })).toBeNull();
   expect(within(project).getByRole("link", { name: "Earlier archived sessions" })).toHaveAttribute(
     "href",
