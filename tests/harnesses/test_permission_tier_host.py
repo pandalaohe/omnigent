@@ -442,6 +442,78 @@ def test_pi_auto_approval_floor_allows_ordinary_shell_and_stops_destructive(
     assert result.action == expected, result.reason
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "command_key"),
+    [("sys_os_shell", "command"), ("run_command", "CommandLine")],
+)
+@pytest.mark.parametrize(
+    "command",
+    [
+        "schtasks /Run /TN example.task",
+        "schtasks /End /TN example.task",
+        "schtasks /Query /TN example.task",
+        "& schtasks.exe /Run /TN example.task",
+        "python -c \"import subprocess; subprocess.run(['schtasks', '/Run', '/TN', "
+        "'example.task'])\"",
+    ],
+)
+def test_pi_auto_floor_allows_starting_an_existing_scheduled_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    command_key: str,
+    command: str,
+) -> None:
+    """Starting a registered task leaves its definition intact, so it is not persistence."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    result = host.evaluate_host_tool(
+        snapshot(workspace),
+        tool_name,
+        {command_key: command},
+        control_paths=(str(tmp_path / "control"),),
+        auto_approval_floor="narrow",
+    )
+    assert result.action == Verdict.ALLOW, result.reason
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "command_key"),
+    [("sys_os_shell", "command"), ("run_command", "CommandLine")],
+)
+@pytest.mark.parametrize(
+    "command",
+    [
+        "schtasks /Create /TN x /TR calc.exe /SC ONLOGON",
+        "schtasks /Change /TN x /TR calc.exe",
+        "schtasks /Delete /TN x /F",
+        "Register-ScheduledTask -TaskName x -Action $action",
+        "schtasks /Run /TN a & schtasks /Delete /TN b",
+        "python -c \"import subprocess; subprocess.run(['schtasks', '/Delete', '/TN', "
+        "'example.task', '/F'])\"",
+    ],
+)
+def test_pi_auto_floor_keeps_asking_for_scheduled_task_definition_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    command_key: str,
+    command: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    result = host.evaluate_host_tool(
+        snapshot(workspace),
+        tool_name,
+        {command_key: command},
+        control_paths=(str(tmp_path / "control"),),
+        auto_approval_floor="narrow",
+    )
+    assert result.action == Verdict.ASK, result.reason
+
+
 def test_pi_auto_allows_and_logs_unclassifiable_ssh(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
