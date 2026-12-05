@@ -481,7 +481,7 @@ describe("CommandPalette — sessions", () => {
     });
     renderPalette({ sessionsOnly: true });
     expect(screen.getByText("Couldn't load more sessions.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry loading sessions" })).toBeTruthy();
     expect(screen.getByText(/Showing 50 of 60 matches\./)).toBeTruthy();
   });
 
@@ -636,7 +636,7 @@ describe("CommandPalette — sessions", () => {
     const rows = screen
       .getAllByRole("option")
       .map((option) => option.getAttribute("data-value"))
-      .filter((value) => !value?.startsWith("action:"));
+      .filter((value) => !value?.startsWith("action:") && !value?.startsWith("command:"));
     expect(rows).toEqual(["bumped", "middle", "older"]);
   });
 

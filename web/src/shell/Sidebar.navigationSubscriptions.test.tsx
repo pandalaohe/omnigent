@@ -41,7 +41,7 @@ it("does not render unchanged inactive rows when the open session changes", asyn
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
-  client.setQueryData(["hosts", { includeSandbox: true, sourceHostId: undefined }], []);
+  client.setQueryData(["hosts", { includeSandbox: true }], []);
   for (const row of rows) {
     client.setQueryData(["session", row.id], { id: row.id, parentSessionId: null });
   }

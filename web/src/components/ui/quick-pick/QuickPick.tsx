@@ -827,6 +827,7 @@ export function QuickPick<Value>({
       key: row.key,
       id: optionId(row),
       role: "option",
+      "data-value": item.id,
       "aria-selected": isActive,
       "aria-disabled": disabled || undefined,
       // The row's buttons sit outside the option, so it names the keys that run them.

@@ -172,7 +172,7 @@ describe("a collapsed project folder", () => {
     sessions = projectSessions({ pending_elicitations_count: 1 });
     await openAt("conv_coordinator");
 
-    const header = screen.getByRole("button", { name: /^Oncall/ });
+    const header = screen.getByRole("button", { name: /^Use Oncall for new sessions/ });
     expect(within(header).getByText("Needs response")).toBeInTheDocument();
     fireEvent.click(within(folder()).getByRole("button", { name: "Expand session family" }));
     expect(within(header).queryByText("Needs response")).toBeNull();

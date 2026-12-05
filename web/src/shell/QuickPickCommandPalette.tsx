@@ -5,6 +5,8 @@
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { XIcon } from "lucide-react";
+import { useProjects } from "@/hooks/useConversations";
+import { useNewSessionTarget } from "@/hooks/useNewSessionTarget";
 import { useNavigate } from "@/lib/routing";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
@@ -96,6 +98,8 @@ export function QuickPickCommandPalette({
   onGoToSession,
 }: CommandPaletteProps) {
   const navigate = useNavigate();
+  const { data: projects } = useProjects({ enabled: open && !sessionsOnly });
+  const newSession = useNewSessionTarget(projects);
   const isMobile = useIsMobileViewport();
   const childPage = useStore(paletteChildPageStore, (state) => state.page);
   // A verb-first row such as "Archive a Session…" lists sessions alone, searched as the root is:
@@ -121,6 +125,8 @@ export function QuickPickCommandPalette({
     onToggleLeftSidebar,
     onToggleRightSidebar,
     rightSidebarShortcutEnabled,
+    newSession,
+    projects,
   });
   const featureGroups = usePaletteCommandsStore((state) => state.groups);
   const context = useCommandContext();
@@ -376,7 +382,7 @@ export function QuickPickCommandPalette({
             disabled={search.retrying}
             onClick={search.retryLoad}
           >
-            Retry
+            Retry loading sessions
           </button>
         )}
       </p>

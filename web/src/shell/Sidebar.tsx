@@ -3214,6 +3214,9 @@ function useStartingConversationId(enabled: boolean): string | null {
   });
 }
 
+/** Empty host list fallback so ConversationList keeps a stable reference before query data loads. */
+const EMPTY_HOSTS: Host[] = [];
+
 /** What the sidebar publishes for Next and Previous session while QuickPick is off. */
 const NO_LISTED_SESSIONS: readonly string[] = [];
 
@@ -3274,7 +3277,7 @@ function ConversationList({
   const { layout, saveLayout } = useSidebarLayout();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
   // owner so ordinary rows do not each create their own polling observer.
-  const { data: hosts = [], isLoading: hostsLoading } = useHosts({ includeSandbox: true });
+  const { data: hosts = EMPTY_HOSTS, isLoading: hostsLoading } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map(hosts.map((host) => [host.host_id, host] as const)),
     [hosts],
@@ -3534,44 +3537,38 @@ function ConversationList({
   // A session add needs no ref (an unreferenced pin already appends in pin
   // order), so it only creates a favorites section when none exists; a remove
   // drops the ref only when one exists and the section is explicit.
-  const pinFavorite = useCallback(
-    (id: string) => {
-      pinAt({ id, pinned: true })
-        .then(() => saveLayout(ensureFavoritesSection))
-        .catch(() => {});
-    },
-    [pinAt, saveLayout],
-  );
-  const unpinFavorite = useCallback(
-    (id: string) => {
-      // Remember where the session's ref sat when the drop removes it, so an
-      // Undo can restore it among the section's project refs, not append it.
-      let removed: { ref: FavoriteRef; index: number } | null = null;
-      unpinWithUndo(
-        queryClient,
-        pinAt,
-        id,
-        pinnedConversations.find((c) => c.id === id),
-        () => {
-          saveLayout((current) => {
-            const favorites = current.sections.find((section) => section.kind === "favorites");
-            if (favorites === undefined || favorites.implicit === true) return current;
-            const items = favorites.items ?? [];
-            const index = items.findIndex((ref) => ref.type === "session" && ref.id === id);
-            if (index < 0) return current;
-            removed = { ref: items[index]!, index };
-            return removeFavorite(current, { type: "session", id });
-          });
-        },
-        () => {
-          if (removed === null) return;
-          const { ref, index } = removed;
-          saveLayout((current) => insertFavoriteRefAt(current, ref, index));
-        },
-      );
-    },
-    [pinAt, queryClient, pinnedConversations, saveLayout],
-  );
+  const pinFavorite = useStableCallback((id: string) => {
+    pinAt({ id, pinned: true })
+      .then(() => saveLayout(ensureFavoritesSection))
+      .catch(() => {});
+  });
+  const unpinFavorite = useStableCallback((id: string) => {
+    // Remember where the session's ref sat when the drop removes it, so an
+    // Undo can restore it among the section's project refs, not append it.
+    let removed: { ref: FavoriteRef; index: number } | null = null;
+    unpinWithUndo(
+      queryClient,
+      pinAt,
+      id,
+      pinnedConversations.find((c) => c.id === id),
+      () => {
+        saveLayout((current) => {
+          const favorites = current.sections.find((section) => section.kind === "favorites");
+          if (favorites === undefined || favorites.implicit === true) return current;
+          const items = favorites.items ?? [];
+          const index = items.findIndex((ref) => ref.type === "session" && ref.id === id);
+          if (index < 0) return current;
+          removed = { ref: items[index]!, index };
+          return removeFavorite(current, { type: "session", id });
+        });
+      },
+      () => {
+        if (removed === null) return;
+        const { ref, index } = removed;
+        saveLayout((current) => insertFavoriteRefAt(current, ref, index));
+      },
+    );
+  });
   const favoriteActions = useMemo(
     () => ({ add: pinFavorite, remove: unpinFavorite }),
     [pinFavorite, unpinFavorite],
@@ -3798,10 +3795,17 @@ function ConversationList({
     // rather than hiding it (matches the target sidebar layout).
 
     // Pinned rows keep their home position when Favorites is removed.
+    // Provisional / `temp:` rows are skipped by Favorites until created, so keep
+    // them visible in Sessions even if flagged pinned optimistically.
     const allOrdered = sortConversations(
       tabScoped.filter(
         (c) =>
-          !filedIds.has(c.id) && (!hidePinnedHomeCopies || c.archived === true || !isVisiblePin(c)),
+          !filedIds.has(c.id) &&
+          (!hidePinnedHomeCopies ||
+            c.archived === true ||
+            c.provisional === true ||
+            isTempConvId(c.id) ||
+            !isVisiblePin(c)),
       ),
       activeOverride,
       frozenKeys,
@@ -5400,8 +5404,7 @@ function ConversationList({
   );
   const projectsSectionShown = !grouped && !showShared;
   // A unified selection starts from the Projects header's own button.
-  const hasProjectSessions =
-    !unifiedSelection && sections.projectGroups.some((group) => group.conversations.length > 0);
+  const hasProjectSessions = !unifiedSelection && projectSessionPool.length > 0;
   // Pinned rows can't be selected, so they don't make a sessions selection worth starting.
   const hasLooseSessions = sections.shared.length + sections.sessions.length > 0;
   const selectEntry = useMemo(
@@ -5417,8 +5420,8 @@ function ConversationList({
   );
   const manualProjectOrder = projectOrder.data?.sort_mode === "manual";
   const projectNamesInList = useMemo(
-    () => sections.projectGroups.map((group) => group.name),
-    [sections.projectGroups],
+    () => unclaimedProjectGroups.map((group) => group.name),
+    [unclaimedProjectGroups],
   );
   const otherProjectsSectionId =
     layout.sections.find((section) => section.kind === "other_projects")?.id ??

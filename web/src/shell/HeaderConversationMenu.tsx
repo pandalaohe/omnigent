@@ -973,6 +973,7 @@ export function HeaderConversationMenu({
           <DropdownMenuSeparator />
         </>
       )}
+      {renderUnpinned(sessionRows.filter((row) => row.id === "add-nested-agent"))}
       {openSessionWindow && !isOwnSessionWindow(conversation.id, conversation.id) && (
         <DropdownMenuItem
           data-testid="header-open-session-window"
@@ -983,7 +984,7 @@ export function HeaderConversationMenu({
           Open in new window
         </DropdownMenuItem>
       )}
-      {renderUnpinned(sessionRows)}
+      {renderUnpinned(sessionRows.filter((row) => row.id !== "add-nested-agent"))}
       {workspaceRows.some((row) => !pinnedSet.has(row.id)) && (
         <>
           <DropdownMenuSeparator />

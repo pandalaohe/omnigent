@@ -1192,7 +1192,7 @@ async function fetchArchivedConversationsPage(
     if (probeResponse.status === 422) {
       archivedAtQuerySupported = false;
     } else if (!probeResponse.ok) {
-      throw new Error(`${probeResponse.status} ${probeResponse.statusText}`);
+      throw await apiErrorFromResponse(probeResponse);
     }
     archivedAtCapabilityConfirmed = true;
   }
@@ -1219,7 +1219,7 @@ async function fetchArchivedConversationsPage(
   } else if (res.ok && usesArchiveExtensions) {
     archivedAtCapabilityConfirmed = true;
   }
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw await apiErrorFromResponse(res);
   const page = applySessionTombstones((await res.json()) as ConversationsPage, readMarker);
   return {
     ...page,
@@ -1240,10 +1240,7 @@ export function useArchivedConversations(filters: ArchivedConversationFilters, a
     queryKey: [...ARCHIVED_CONVERSATIONS_KEY, filters, after ?? null],
     queryFn: ({ signal }) => fetchArchivedConversationsPage(filters, after, signal),
     staleTime: 30_000,
-    retry: (failureCount, error) =>
-      !isAbortTimeout(error) &&
-      !(error instanceof DOMException && error.name === "AbortError") &&
-      failureCount < 3,
+    retry: retryListFetch,
   });
 }
 

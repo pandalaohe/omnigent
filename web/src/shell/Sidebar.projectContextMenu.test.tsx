@@ -775,10 +775,7 @@ describe("project folder inline rename", () => {
 
   it("leaves the chevron's double-click to the collapse toggle", () => {
     renderSidebar();
-    const toggle = folderHeader().querySelector("[data-section-toggle]");
-    if (toggle === null) throw new Error("Folder header has no collapse toggle");
-
-    fireEvent.doubleClick(toggle);
+    fireEvent.doubleClick(folderToggle());
 
     expect(screen.queryByTestId("rename-project-inline-input")).toBeNull();
   });
@@ -834,7 +831,8 @@ describe("project mute", () => {
 
     // The badge's text joins the header button's text content, so match the
     // accessible name by prefix.
-    const header = () => screen.getByRole("button", { name: new RegExp(`^${PROJECT_NAME}`) });
+    const header = () =>
+      screen.getByRole("button", { name: new RegExp(`^Use ${PROJECT_NAME} for new sessions`) });
     expect(within(header()).getByText("Needs response")).toBeInTheDocument();
     expect(within(header()).queryByTestId("project-muted-icon")).toBeNull();
 

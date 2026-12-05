@@ -4819,6 +4819,20 @@ function ArchivedListPane({
 
         {listQuery.isLoading ? (
           <p className="px-3 py-4 text-ui text-muted-foreground">Loading…</p>
+        ) : listQuery.isError ? (
+          <div className="flex items-center gap-3 px-3 py-4">
+            <p className="text-ui text-muted-foreground">Couldn't load archived sessions.</p>
+            <Button
+              {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retry")}
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="archived-retry"
+              onClick={() => void listQuery.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
         ) : archived.length === 0 ? (
           <p className="px-3 py-4 text-ui text-muted-foreground">No archived sessions match.</p>
         ) : (

@@ -259,7 +259,7 @@ describe("Sidebar numbered-row shortcut hints", () => {
     pressCommand();
     await waitFor(() => expect(chord).toHaveClass("opacity-100"));
     fireEvent.keyDown(window, { key: "Shift", ...COMMAND_MODIFIER, shiftKey: true });
-    expect(hints()).toHaveLength(5);
+    expect(hints()).toHaveLength(3);
     expect(chord).toHaveClass("opacity-100");
     releaseCommand();
     expect(chord).not.toHaveClass("opacity-100");

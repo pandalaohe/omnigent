@@ -277,7 +277,7 @@ function renderBrowserSidebar(path = "/c/conv_a", basePath = "", embedPath = "")
 
 it.each([
   ["session", () => screen.getByText("conv_b"), "/c/conv_b"],
-  ["project", () => headerButton("My Project"), "/projects/My%20Project"],
+  ["project", () => headerButton("Open My Project board"), "/projects/My%20Project"],
   ["nav", () => screen.getByRole("link", { name: "Inbox" }), "/inbox"],
   ["removed", () => screen.getByText("conv_b"), null],
 ] as const)(
@@ -327,7 +327,7 @@ it("restores a canceled source click, ignores superseded clicks, and caps the la
 
 it("restores the browser when a replayed project header does not navigate", async () => {
   const { browserSetActive, acknowledgements } = renderBrowserSidebar("/projects/My%20Project/");
-  await act(async () => fireEvent.click(headerButton("My Project")));
+  await act(async () => fireEvent.click(headerButton("Open My Project board")));
   expect(browserSetActive).toHaveBeenCalledWith(null);
   await act(async () => acknowledgements[0]());
   expect(screen.getByTestId("navigation-path")).toHaveTextContent("/projects/My%20Project/");

@@ -57,12 +57,17 @@ export function useArchivePrompt(scope?: string): {
   const [pendingRunning, setPendingRunning] = useState<PendingRunningPrompt | null>(null);
   const serverInfo = useServerInfo();
   const supported = serverInfo !== "loading" && serverInfo.worktree_status === true;
+  const hasMountedRef = useRef(false);
   useEffect(() => {
     epoch.current++;
     mounted.current = true;
     checking.current = false;
-    setPending(null);
-    setPendingRunning(null);
+    // Skip redundant null resets on mount so memoized rows don't accumulate extra render work.
+    if (hasMountedRef.current) {
+      setPending(null);
+      setPendingRunning(null);
+    }
+    hasMountedRef.current = true;
     return () => {
       mounted.current = false;
       cancellation.current?.();

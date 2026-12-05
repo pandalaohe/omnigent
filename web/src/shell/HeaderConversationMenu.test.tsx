@@ -894,7 +894,7 @@ describe("HeaderConversationMenu", () => {
         useRecentSessionSwitchStore.setState({ history: [], readLiveSessionIds: null });
       });
 
-      it("opens the session visited before it once the recent sessions are live", () => {
+      it("opens the session visited before it once the recent sessions are live", async () => {
         // As quick_pick_palette's recent-session host records them.
         useRecentSessionSwitchStore.setState({
           history: ["conv-1", "conv-0"],
@@ -904,19 +904,21 @@ describe("HeaderConversationMenu", () => {
         });
         renderMenu();
         runCommand("Archive session");
-        fireEvent.click(screen.getByRole("button", { name: "No, archive only" }));
-        expect(mocks.archive).toHaveBeenCalledWith(
-          expect.objectContaining({ id: "conv-1", archived: true }),
+        await waitFor(() =>
+          expect(mocks.archive).toHaveBeenCalledWith(
+            expect.objectContaining({ id: "conv-1", archived: true }),
+          ),
         );
         expect(screen.getByTestId("location")).toHaveTextContent("/c/conv-0");
       });
 
-      it("goes home without them, as before", () => {
+      it("goes home without them, as before", async () => {
         renderMenu();
         runCommand("Archive session");
-        fireEvent.click(screen.getByRole("button", { name: "No, archive only" }));
-        expect(mocks.archive).toHaveBeenCalledWith(
-          expect.objectContaining({ id: "conv-1", archived: true }),
+        await waitFor(() =>
+          expect(mocks.archive).toHaveBeenCalledWith(
+            expect.objectContaining({ id: "conv-1", archived: true }),
+          ),
         );
         expect(screen.getByTestId("location").textContent).toBe("/");
       });
@@ -1316,7 +1318,7 @@ describe("HeaderConversationMenu", () => {
     openMenu();
 
     expect(screen.queryByTestId("pin-menu-item-shells")).toBeNull();
-    expect(menuItemLabels().slice(0, 2)).toEqual(["Add nested agent", "Pin"]);
+    expect(menuItemLabels().slice(0, 3)).toEqual(["Add nested agent", "Open in new window", "Pin"]);
     expect(menuItemLabels().indexOf("Shells")).toBeGreaterThan(menuItemLabels().indexOf("Files"));
   });
 

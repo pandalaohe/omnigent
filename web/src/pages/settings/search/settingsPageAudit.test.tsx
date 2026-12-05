@@ -936,9 +936,16 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "archived",
     scenario: "web › list failed",
     // A 400 isn't retried, so the failure shows at once.
+    setup: () => {
+      vi.spyOn(Date, "now").mockReturnValue(ARCHIVE_NOW);
+    },
     routes: [
       {
-        url: "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=archived&expand_families=true&include_archived=true",
+        url: ARCHIVE_FACETS,
+        body: { projects: [], host_ids: [], agent_names: [] },
+      },
+      {
+        url: ARCHIVE_LIST,
         status: 400,
         body: { detail: "Bad request" },
       },
