@@ -611,7 +611,7 @@ def test_task_board_display_switch_and_source_list(
             expect(navigation).to_have_css("background-color", "rgb(24, 31, 37)")
             navigation.get_by_role("radio", name="Sessions", exact=True).click()
             expect(page.get_by_role("region", name="Sessions", exact=True)).to_be_visible()
-    observed = datetime.now(UTC).isoformat()
+    observed = now.isoformat()
     ref = {"source": "example", "uid": "observations"}
     checks = [
         {"id": verdict, "host": f"host-{verdict}", "verdict": verdict, "count": 7, "at": observed}
@@ -713,7 +713,7 @@ def test_task_board_display_switch_and_source_list(
         page.get_by_role("button", name="2 archived today", exact=True).click()
         page.get_by_role("button", name="Session details: Source archive", exact=True).hover()
         expect(page.get_by_role("tooltip")).to_contain_text("Archived")
-        expect(page.get_by_role("tooltip")).to_contain_text(str(datetime.now(UTC).year))
+        expect(page.get_by_role("tooltip")).to_contain_text(str(now.year))
         expect(page.get_by_role("tooltip").locator(".tb-session-context b.hot")).to_have_count(0)
         failed.focus()
         expect(page.get_by_role("tooltip")).to_contain_text("Recovery owner")
@@ -728,9 +728,11 @@ def test_task_board_display_switch_and_source_list(
             {
                 "uid": f"nav-{index}",
                 "title": f"Navigation task {index + 1}",
-                "created": observed,
+                "created": (now - timedelta(minutes=count - index)).isoformat(),
                 "updated": observed,
                 "progress": "in-process",
+                # Routes requires live work to give a task running priority.
+                "omnigent.ai:workedBy": [{"session": f"worker-{index}", "from": observed}],
                 "omnigent.ai:source": f"source-{index}" if boundary == "source" else "example",
                 "omnigent.ai:group": {
                     "id": "shared" if boundary == "phone" else f"group-{index}",
@@ -790,19 +792,34 @@ def test_task_board_display_switch_and_source_list(
         if boundary == "focus":
             preferences["focus"] = [json.dumps(["example", "group-0"], separators=(",", ":"))]
         page.evaluate(
-            "value => localStorage.setItem('omnigent.taskBoard.display', JSON.stringify(value))",
+            """value => {
+              localStorage.setItem('omnigent.taskBoard.display', JSON.stringify(value));
+              localStorage.setItem(
+                'omnigent.taskBoard.routeView', JSON.stringify({scope:'unfinished'})
+              );
+            }""",
             preferences,
         )
         page.goto(appearance_url + "/task-board")
-        origin, target = (last, first) if boundary == "source" else (first, last)
-        trigger = page.locator(f'button[data-route-task="{origin["uid"]}"]')
+        routes = page.get_by_role("region", name="Routes", exact=True)
+        first_stop = routes.locator(f'button[data-route-task="{first["uid"]}"]')
+        last_stop = routes.locator(f'button[data-route-task="{last["uid"]}"]')
+        pager = routes.get_by_role("navigation", name="Pages", exact=True)
+        if boundary != "focus":
+            expect(pager).to_contain_text("1 / 2")
+        # Relation layout can put either endpoint on the first source or group page.
+        expect(first_stop.or_(last_stop)).to_have_count(1)
+        if first_stop.count():
+            origin, target, trigger, target_stop = first, last, first_stop, last_stop
+        else:
+            origin, target, trigger, target_stop = last, first, last_stop, first_stop
         expect(trigger).to_be_visible()
-        expect(page.locator(f'button[data-route-task="{target["uid"]}"]')).to_have_count(0)
+        expect(target_stop).to_have_count(0)
         trigger.click()
         current_detail = page.get_by_role("region", name=f"Details: {origin['title']}", exact=True)
         expect(current_detail).to_be_visible()
         anchor_top = current_detail.evaluate("el => el.closest('.rt-panel')?.style.top ?? null")
-        current_detail.get_by_role("button", name=re.compile(re.escape(target["title"]))).click()
+        current_detail.get_by_role("button", name=target["title"], exact=True).click()
         destination = page.get_by_role("region", name=f"Details: {target['title']}", exact=True)
         expect(destination).to_be_visible()
         if width == 390:
@@ -815,12 +832,17 @@ def test_task_board_display_switch_and_source_list(
         else:
             assert anchor_top != "0px"
             assert destination.evaluate("el => el.closest('.rt-panel').style.top") == anchor_top
-        expect(page.locator(f'button[data-route-task="{target["uid"]}"]')).to_have_count(0)
+        expect(target_stop).to_have_count(0)
         page.screenshot(
             path=str(output / f"route-related-{boundary}-{width}-{theme}.png"), full_page=True
         )
         destination.get_by_role("button", name="Close", exact=True).click()
         expect(trigger).to_be_focused()
+        if boundary != "focus":
+            pager.get_by_role("button", name="Next page", exact=True).click()
+            expect(pager).to_contain_text("2 / 2")
+            expect(target_stop).to_be_visible()
+            expect(trigger).to_have_count(0)
         navigation_checks.append(boundary)
     print("ROUTE_RELATED_NAVIGATION", width, theme, navigation_checks, flush=True)
     assert not errors
