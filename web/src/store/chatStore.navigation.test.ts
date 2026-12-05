@@ -568,7 +568,8 @@ describe("chatStore — lazy subtree usage", () => {
     }
 
     function streamOpenCount(): number {
-      return fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/stream")).length;
+      return fetchMock.mock.calls.filter(([input]) => /\/stream(?:\?.*)?$/.test(String(input)))
+        .length;
     }
 
     function metadataSnapshotCount(): number {
@@ -929,7 +930,7 @@ describe("chatStore — switchTo", () => {
     const base = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_native_revisit/stream") {
+      if (url.split("?")[0] === "/v1/sessions/conv_native_revisit/stream") {
         return mockResponse(null, { bodyStream: sink.stream });
       }
       return base(input, init);
@@ -986,7 +987,7 @@ describe("chatStore — switchTo", () => {
     const base = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_bgsend/stream")
+      if (url.split("?")[0] === "/v1/sessions/conv_bgsend/stream")
         return mockResponse(null, { bodyStream: sink.stream });
       return base(input, init);
     });
@@ -1044,7 +1045,7 @@ describe("chatStore — switchTo", () => {
     const base = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_dead/stream")
+      if (url.split("?")[0] === "/v1/sessions/conv_dead/stream")
         return mockResponse(null, { bodyStream: sink.stream });
       return base(input, init);
     });
@@ -1149,7 +1150,7 @@ describe("chatStore — switchTo", () => {
     const base = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/v1/sessions/conv_a/stream")
+      if (url.split("?")[0] === "/v1/sessions/conv_a/stream")
         return mockResponse(null, { bodyStream: sink.stream });
       return base(input, init);
     });
@@ -1561,7 +1562,7 @@ describe("chatStore — switchTo", () => {
     ]);
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.match(/\/v1\/sessions\/[^/]+\/stream$/)) {
+      if (url.match(/\/v1\/sessions\/[^/]+\/stream(?:\?.*)?$/)) {
         return new Promise<Response>((_, reject) => {
           init?.signal?.addEventListener(
             "abort",
@@ -2196,7 +2197,7 @@ describe("chatStore — switchTo", () => {
     await useChatStore.getState().switchTo("conv_abc");
 
     const streamCall = fetchMock.mock.calls.find(([u]) =>
-      String(u).endsWith("/v1/sessions/conv_abc/stream"),
+      String(u).startsWith("/v1/sessions/conv_abc/stream"),
     );
     expect(streamCall).toBeDefined();
   });

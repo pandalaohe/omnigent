@@ -8307,9 +8307,11 @@ describe("chatStore — send (file attachments)", () => {
       data: { role: "user", content: [{ type: "input_text", text: "later text" }] },
     });
     handleSessionEvent({ type: "session_status", conversationId: "conv_existing", status: "idle" });
-    expect(useChatStore.getState().pendingUserMessages).toMatchObject([
-      { uploadProgress: { filename: "photo.png" } },
-    ]);
+    expect(
+      Object.entries(useUploadProgressStore.getState().uploads).find(([key]) =>
+        key.startsWith(`${useChatStore.getState().pendingUserMessages[0]!.tempId}/`),
+      )?.[1],
+    ).toMatchObject({ name: "photo.png" });
 
     resolveUpload(mockResponse({ id: "file_photo", name: "photo.png" }));
     await Promise.all([attachmentSend, textSend]);
@@ -8721,11 +8723,13 @@ describe("chatStore — send (file attachments)", () => {
           ],
         }),
       ]);
+      // Partial batch uploads are cleaned up on failure (#14828), so Retry re-uploads cached.png too.
       expect(uploadNames).toEqual([
         "cached.png",
         "first.png",
         "second.png",
         "second.png",
+        "cached.png",
         "first.png",
       ]);
     } finally {
@@ -8842,24 +8846,19 @@ describe("chatStore — send (file attachments)", () => {
 
     await vi.waitFor(() =>
       expect(
-        buildPendingBubbles(useChatStore.getState().pendingUserMessages, null)[0],
+        Object.entries(useUploadProgressStore.getState().uploads).find(([key]) =>
+          key.startsWith(`${useChatStore.getState().pendingUserMessages[0]?.tempId}/`),
+        )?.[1],
       ).toMatchObject({
-        uploadProgress: {
-          filename: "clip.mp4",
-          fileIndex: 1,
-          fileCount: 1,
-          loaded: 1,
-          total: 2,
-          fraction: 0.5,
-        },
+        name: "clip.mp4",
+        loaded: 1,
+        total: 2,
       }),
     );
 
     releaseUpload();
     await sendPromise;
-    expect(
-      buildPendingBubbles(useChatStore.getState().pendingUserMessages, null)[0],
-    ).not.toHaveProperty("uploadProgress");
+    expect(useUploadProgressStore.getState().uploads).toEqual({});
   });
 
   it("gives same-named attachments distinct optimistic ids", async () => {
@@ -24704,13 +24703,15 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       submission: { pending_id: "pending_shell" },
       clears: true,
     },
-    { path: "legacy history", gapLength: 5, submission: undefined, clears: false },
+    // Fork MOD-shell-input-settlement intentionally settles legacy (`submission: undefined`) and
+    // outside-window shell records on reconnect, while direct-terminal records (`submission: {}`) stay unclaimed.
+    { path: "legacy history", gapLength: 5, submission: undefined, clears: true },
     { path: "direct terminal history", gapLength: 100, submission: {}, clears: false },
     {
       path: "an input before the fresh history window",
       gapLength: 101,
       submission: { pending_id: "pending_shell" },
-      clears: false,
+      clears: true,
       shellFirst: true,
     },
   ])(
@@ -24764,7 +24765,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       if (shellFirst) {
         await useChatStore.getState().loadMoreHistory();
         expect(useChatStore.getState().blocks.some((b) => b.ctx.itemId === shell.id)).toBe(true);
-        expect(useChatStore.getState().pendingUserMessages).toEqual(pending);
+        expect(useChatStore.getState().pendingUserMessages).toEqual(expected);
       }
       if (clears)
         handleSessionEvent({
@@ -25868,34 +25869,36 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         });
 
         const loop = startStreamPump(id, controller, setState, getState);
-        await drainAsync();
+        try {
+          await drainAsync();
 
-        // The run was delivered while this stream sat on the wrong replica.
-        const run = { ...userMessage("loop_gap", "[attachment]\ncheck\nCI"), origin: "loop" };
-        const committed = humanCommitted
-          ? [userMessage("human_gap", "[attachment]\ncheck\nCI")]
-          : [];
-        seedSessionItems(id, [before, run, ...committed]);
-        extras.set(id, {
-          host_id: "host_b",
-          pending_inputs: humanCommitted
-            ? []
-            : [{ pending_id: "pending_waiting", content: waiting.content }],
-        });
-        setSessionHost(id, "host_b");
-        await drainAsync(50);
+          // The run was delivered while this stream sat on the wrong replica.
+          const run = { ...userMessage("loop_gap", "[attachment]\ncheck\nCI"), origin: "loop" };
+          const committed = humanCommitted
+            ? [userMessage("human_gap", "[attachment]\ncheck\nCI")]
+            : [];
+          seedSessionItems(id, [before, run, ...committed]);
+          extras.set(id, {
+            host_id: "host_b",
+            pending_inputs: humanCommitted
+              ? []
+              : [{ pending_id: "pending_waiting", content: waiting.content }],
+          });
+          setSessionHost(id, "host_b");
+          await drainAsync(50);
 
-        // Each delivered input settles once; a later local send stays pending.
-        const state = useChatStore.getState();
-        expect(state.pendingUserMessages).toEqual(humanCommitted ? [mine] : [waiting, mine]);
-        expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([
-          before.id,
-          run.id,
-          ...committed.map((item) => item.id),
-        ]);
-
-        await teardown(controller, loop);
-        setSessionHost(id, null);
+          // Each delivered input settles once; a later local send stays pending.
+          const state = useChatStore.getState();
+          expect(state.pendingUserMessages).toEqual(humanCommitted ? [mine] : [waiting, mine]);
+          expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([
+            before.id,
+            run.id,
+            ...committed.map((item) => item.id),
+          ]);
+        } finally {
+          await teardown(controller, loop);
+          setSessionHost(id, null);
+        }
       },
     );
 
@@ -32492,6 +32495,7 @@ describe("chatStore — viewing marker queuing and inclusion", () => {
     writeViewingMarkerMode("hidden");
     failedUpload!.uploadFailure!.retry();
     await vi.waitFor(() => expect(useChatStore.getState().failedUploads).toEqual([]));
+    await vi.waitFor(() => expect(posted).toHaveLength(7));
 
     // 6. Mixed inline + tray attachment + `@session` hint places `[Viewing: ...]` once before hint and keeps tray file last.
     writeViewingMarkerMode("checked");

@@ -636,9 +636,16 @@ export function hasPendingLocalMessage(tempConvId: string): boolean {
   return state !== undefined && holdsInitialDraft(state);
 }
 
+function isUploadingTempId(tempId: string): boolean {
+  const uploads = useUploadProgressStore.getState().uploads;
+  return Object.keys(uploads).some((key) => key.startsWith(`${tempId}/`));
+}
+
 /** Whether a first message is still held for startup; nothing queued may overtake it. */
 export function holdsInitialDraft(state: Pick<ConversationState, "pendingUserMessages">): boolean {
-  return state.pendingUserMessages.some((message) => message.initialDraft !== undefined);
+  return state.pendingUserMessages.some(
+    (message) => message.initialDraft !== undefined && !isUploadingTempId(message.tempId),
+  );
 }
 
 /** Keep a conversation's queued messages from sending until the user retries each one. */
@@ -3259,15 +3266,17 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           .finally(() => backgroundFlushInFlight.delete(conversationId));
         continue;
       }
+      let uploadNotPosted = false;
       const requeue = () => {
         backgroundFlushCooldownUntil.set(conversationId, Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS);
+        const queuedEntry = uploadNotPosted ? { ...head, requiresRetry: true } : head;
         setActive((state) => {
           const index = state.queuedMessages.findIndex((m) => m.conversationId === conversationId);
           const at = index === -1 ? state.queuedMessages.length : index;
           return {
             queuedMessages: [
               ...state.queuedMessages.slice(0, at),
-              head,
+              queuedEntry,
               ...state.queuedMessages.slice(at),
             ],
           };
@@ -3282,7 +3291,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // Keep the bubble and its Cancel action available if the user returns
         // to this conversation before the queued upload completes.
         conversationRegistry.acquire(conversationId);
-        let uploadNotPosted = false;
         void s
           .send(delivery.text, uploadAgentId, head.files, {
             composerParts: delivery.composerParts,
@@ -3306,7 +3314,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           })
           .finally(() => {
             backgroundFlushInFlight.delete(conversationId);
-            if (uploadNotPosted) {
+            if (
+              uploadNotPosted &&
+              !get().queuedMessages.some(
+                (m) => m.conversationId === conversationId && m.requiresRetry,
+              )
+            ) {
               if (get().conversationId === conversationId || entryDrainedQueues.has(conversationId))
                 get().maybeFlushQueuedHead(conversationId);
               else get().flushBackgroundQueues();
@@ -3740,9 +3753,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           );
           ownsTurnLatch = false;
         }
-        releaseCurrentSend?.();
-        releaseCurrentSend = undefined;
-        if (interactive) {
+        const needsUpload = uploadFiles.some(
+          (file) =>
+            !opts?.inheritedUploads?.some((upload) => upload.file === file) &&
+            uploadedFileBlockCache.get(file)?.get(sessionId) === undefined,
+        );
+        if (needsUpload) {
+          releaseCurrentSend?.();
+          releaseCurrentSend = undefined;
+        }
+        if (interactive && needsUpload) {
           for (const file of uploadFiles) {
             beginUploadProgress(uploadKeyOf(file), {
               name: attachmentFilename(file),
@@ -3751,32 +3771,32 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             });
           }
         }
-        uploads.uploading = true;
-        serverContent = await unlessAborted(
-          uploadComposerParts(sessionId, orderedParts, {
-            signal: uploadAbort.signal,
-            onFileStart: (file) => {
-              uploads.file = file;
-            },
-            onUploaded: (file, block) => {
-              uploads.owned.push({ file, block });
-            },
-            reuse: new Map(
-              (opts?.inheritedUploads ?? []).map((upload) => [upload.file, upload.block]),
-            ),
-            deferPublish,
-            onProgress: (file, loaded, total) =>
-              reportUploadProgress(uploadKeyOf(file), loaded, total),
-          }),
-          opts?.signal,
-        );
+        uploads.uploading = needsUpload;
+        const uploadPromise = uploadComposerParts(sessionId, orderedParts, {
+          signal: uploadAbort.signal,
+          onFileStart: (file) => {
+            uploads.file = file;
+          },
+          onUploaded: (file, block) => {
+            uploads.owned.push({ file, block });
+          },
+          reuse: new Map(
+            (opts?.inheritedUploads ?? []).map((upload) => [upload.file, upload.block]),
+          ),
+          deferPublish,
+          onProgress: (file, loaded, total) =>
+            reportUploadProgress(uploadKeyOf(file), loaded, total),
+        });
+        serverContent = await unlessAborted(uploadPromise, opts?.signal);
         uploads.uploading = false;
         // Only a failure, or a Cancel while an upload runs, names a file; later stops name the message.
         uploads.file = undefined;
         if (initialDraft && !initialSendPending()) return false;
-        const postChain = enterSendChain(sessionId);
-        releaseCurrentSend = postChain.releaseSend;
-        await postChain.waitForPrior();
+        if (releaseCurrentSend === undefined) {
+          const postChain = enterSendChain(sessionId);
+          releaseCurrentSend = postChain.releaseSend;
+          await postChain.waitForPrior();
+        }
         if (initialDraft && !initialSendPending()) return false;
       } else {
         serverContent = await uploadComposerParts(sessionId, orderedParts, {
@@ -3986,10 +4006,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : {}),
         });
       }
-      const callerHandlesError = heldForHost || opts?.onError !== undefined;
-      // An external send hears of the failure below, once it's known. A user Cancel stops it here instead of re-queueing.
-      if (!heldForHost && !opts?.external) opts?.onError?.(message);
+      const cancelledQueuedUpload =
+        cancelled && (opts?.backgroundQueue === true || opts?.deliveryMode === "queue");
+      const callerHandlesError =
+        heldForHost || (opts?.onError !== undefined && !cancelledQueuedUpload);
+      // Mark upload-not-posted before notifying onError so requeue callbacks observe the right failure type.
       if (!posting) opts?.onUploadNotPosted?.();
+      // An external send hears of the failure below, once it's known. A user Cancel stops it here instead of re-queueing.
+      if (!heldForHost && !opts?.external && !cancelledQueuedUpload) opts?.onError?.(message);
       // Hand the failed message back to the composer so the user can retry it —
       // a failed send has no server-side record, so nothing else would restore
       // it. Keyed by the session it was meant for, so it lands in the right
@@ -4014,7 +4038,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const draftState =
         draftSessionId === null ? get() : (setterForState(draftSessionId) ?? get());
       const owned =
-        opts?.onError !== undefined ||
+        (opts?.onError !== undefined && !cancelledQueuedUpload) ||
         heldForHost ||
         opts?.external === true ||
         (initialDraft !== undefined && !initialDispatched);
@@ -6984,6 +7008,7 @@ async function bindStream(
       } else {
         const stableIds = new Set(Array.from(serverPending.values(), (p) => p.stableId));
         const committedIds = new Set(allBlocks.map((b) => b.ctx.itemId));
+        const committedUserTexts = committedUserTextsOf(allBlocks);
         const unknownToServer = state.pendingUserMessages.filter(
           (p) =>
             !serverPending.has(p.pendingId ?? p.tempId) &&
@@ -6994,7 +7019,14 @@ async function bindStream(
         snapshotPending = [
           ...Array.from(serverPending.values(), toPending),
           ...unknownToServer,
-        ].filter((p) => p.stableId === undefined || !committedIds.has(p.stableId));
+        ].filter((p) => {
+          if (p.stableId !== undefined && committedIds.has(p.stableId)) return false;
+          if (p.stableId === undefined && p.sendingSinceMs === undefined) {
+            const text = messageContentText(p.content);
+            if (text !== "" && committedUserTexts.some((c) => c.endsWith(text))) return false;
+          }
+          return true;
+        });
       }
       const snapshotError = session.lastTaskError;
       const hasSnapshotError = allBlocks.some(
@@ -8168,6 +8200,7 @@ async function rehydrateWindowOnReconnect(
       // Same persisted-item evidence as the reconnect path: a rehydrated item
       // can be a send whose POST died in the gap.
       ...reconcileSendDraftWithSnapshot(s, freshItemIds, session, deliveryProof),
+      ...pendingPatch,
       ...recoverShellInputs({ ...s, ...pendingPatch }, freshBlocks),
       blocks: reconcileDeliveryCards(
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
@@ -11244,14 +11277,16 @@ function recoveredPendingInputPatch(
         // A named receipt can expose a later send the server has yet to see.
         // Require arrival evidence before matching that new head by content.
         const head = state.pendingUserMessages.find((p) => p.origin === undefined);
-        const isFirst = head !== undefined && head === state.pendingUserMessages[0];
+        const committedText = messageContentText(block.content);
+        const pendingText = head ? messageContentText(head.content) : "";
         if (
-          isFirst &&
+          head &&
           eligible(head) &&
           (!namedReceiptSuccessors.has(head.tempId) ||
             head.pendingId !== undefined ||
             head.received) &&
-          contentKeyOf(head.content) === contentKeyOf(block.content)
+          (contentKeyOf(head.content) === contentKeyOf(block.content) ||
+            (pendingText !== "" && committedText.endsWith(pendingText)))
         )
           at = state.pendingUserMessages.indexOf(head);
       }
