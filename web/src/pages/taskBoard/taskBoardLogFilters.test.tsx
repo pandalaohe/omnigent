@@ -245,6 +245,13 @@ it("targets the control segments by the radiogroups it actually renders", () => 
     expect([...segment.children].every((child) => child.tagName === "BUTTON")).toBe(true);
 });
 
+it("focuses the log's first filter control on the slash shortcut", () => {
+  const { tasks, events } = fixture([{ uid: "alpha", hoursAgo: 0.5 }]);
+  renderLog({ tasks, events });
+  fireEvent.keyDown(document.body, { key: "/" });
+  expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Group" }));
+});
+
 it("writes filters into the shared state without a filter-aware parent", () => {
   const { tasks, events } = fixture([
     { uid: "alpha", hoursAgo: 0.5 },
