@@ -1877,6 +1877,7 @@ describe("prompt URL handoff", () => {
   });
 
   it("remembers which space's link its draft came from, through edits, until another link replaces it", () => {
+    getCurrentUserIdMock.mockReturnValue("viewer@example.test");
     renderLanding({}, "/?prompt=Start+note&space_start=app-1");
     // Right away, before any edit: a second Reply then adds to this draft.
     expect(newSessionHoldsSpaceDraft("app-1")).toBe(true);

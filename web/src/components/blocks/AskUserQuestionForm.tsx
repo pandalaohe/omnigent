@@ -26,7 +26,6 @@ import {
   useState,
 } from "react";
 import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
-import { CompactShortcutKeys } from "@/components/KeyboardShortcut";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { Button } from "@/components/ui/button";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
@@ -176,7 +175,6 @@ function initialAnswers(questions: ClaudeQuestion[]): Omit<AskUserQuestionDraft,
 }
 
 /** In-card actions in the order a key event resolves against them. */
-const DIGIT_SHORTCUT_COUNT = 9;
 const CARD_ACTION_IDS: ShortcutActionId[] = [
   "questionCardPreviousOption",
   "questionCardNextOption",
@@ -279,7 +277,6 @@ function QuestionForm({
   const editorInputRef = useRef<ComposerTextTarget | null>(null);
   const radioArrowKeyRef = useRef(false);
   const isMobileViewport = useIsMobileViewport();
-  const showKeyHints = !isMobileViewport;
   const textareaHandoffRef = useRef<{
     key: string;
     focused: boolean;
@@ -963,6 +960,14 @@ function QuestionForm({
 
     e.preventDefault();
     e.stopPropagation();
+    if (
+      e.nativeEvent.repeat &&
+      (actionId === "questionCardNextOrSubmit" ||
+        actionId === "questionCardNextQuestion" ||
+        actionId === "questionCardPreviousQuestion")
+    ) {
+      return;
+    }
 
     switch (actionId) {
       // Single-select: moving to a row selects it (custom row included).
@@ -1180,10 +1185,6 @@ function QuestionForm({
         <div className="flex flex-col gap-2">
           {current.options.map((opt, index) => {
             const inputId = `${groupName}-${opt.label}`;
-            const keyHint =
-              showKeyHints && index < DIGIT_SHORTCUT_COUNT ? (
-                <CompactShortcutKeys keys={[String(index + 1)]} className="mt-0.5" />
-              ) : null;
             const rowClassName =
               "flex flex-1 items-start gap-2 cursor-pointer mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center rounded-sm text-ui text-foreground data-[highlighted=true]:bg-muted data-[highlighted=true]:ring-1 data-[highlighted=true]:ring-ring/60";
             const rowHighlighted = keyboardActive && highlight === index ? true : undefined;
@@ -1213,7 +1214,6 @@ function QuestionForm({
                       )}
                     </span>
                   </label>
-                  {keyHint}
                 </div>
               );
             }
@@ -1238,7 +1238,6 @@ function QuestionForm({
                     )}
                   </span>
                 </label>
-                {keyHint}
               </div>
             );
           })}
@@ -1302,12 +1301,6 @@ function QuestionForm({
                       )
                     }
                   </AnswerMentionScope>
-                )}
-                {showKeyHints && current.options.length < DIGIT_SHORTCUT_COUNT && (
-                  <CompactShortcutKeys
-                    keys={[String(current.options.length + 1)]}
-                    className="mt-0.5"
-                  />
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2 pl-6">

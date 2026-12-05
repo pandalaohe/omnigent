@@ -3407,6 +3407,9 @@ function NewChatLandingContent({
   >(() => ({ placed: [], refused: [] }));
   const chipTokensRef = useRef<() => readonly string[]>(() => []);
   const dechipFileRef = useRef<(file: File) => void>(() => {});
+  // Track files placed directly as `@filename` chips in CodeMirror so `onAccepted`
+  // doesn't also stamp `[image N]` / `[file N]` tokens over them.
+  const pastedChipFilesRef = useRef<Set<File>>(new Set());
 
   // Attachments for the first message — same affordances as the in-session
   // composer (paperclip + paste); carried to ChatPage via the pending
@@ -3433,16 +3436,19 @@ function NewChatLandingContent({
     // visible token at the caret. Runs before the append commits, so `files`
     // is still the prior list the labels count from.
     onAccepted: (accepted) => {
-      assignLabels(accepted, files);
-      const outcome = insertTokenFiles(
-        textareaRef.current,
-        message,
-        accepted,
-        focusedFieldRef.current,
-      );
-      if (!outcome.applied) {
-        setMessage(outcome.text);
-        pendingCaretRef.current = { caret: outcome.caret };
+      const trayAccepted = accepted.filter((file) => !pastedChipFilesRef.current.delete(file));
+      if (trayAccepted.length > 0 && composerEngine !== "codemirror") {
+        assignLabels(trayAccepted, files);
+        const outcome = insertTokenFiles(
+          textareaRef.current,
+          message,
+          trayAccepted,
+          focusedFieldRef.current,
+        );
+        if (!outcome.applied) {
+          setMessage(outcome.text);
+          pendingCaretRef.current = { caret: outcome.caret };
+        }
       }
     },
     // A file leaving the tray turns its chips back into plain text.
@@ -3451,7 +3457,11 @@ function NewChatLandingContent({
     },
     onPasteChips:
       composerEngine === "codemirror"
-        ? (pasted, target, trayFiles) => attachPastedFilesRef.current(pasted, target, trayFiles)
+        ? (pasted, target, trayFiles) => {
+            const result = attachPastedFilesRef.current(pasted, target, trayFiles);
+            for (const file of result.placed) pastedChipFilesRef.current.add(file);
+            return result;
+          }
         : undefined,
     chipTokens: () => chipTokensRef.current(),
   });
@@ -6987,6 +6997,7 @@ function NewChatLandingContent({
     const seedKey = `${seedProjectId}|${seedHostId ?? "sandbox"}|${seedProvider ?? ""}|${agentPickGenerationRef.current}|${projectBlockedKey}|${agentControlsSeedKey}`;
     if (callingSeedAppliedRef.current === seedKey) return;
     let active = true;
+    let settled = false;
     // Claim the key before the fetch: a failure leaves today's generic
     // defaults in place instead of retrying on every render.
     callingSeedAppliedRef.current = seedKey;
@@ -7056,6 +7067,7 @@ function NewChatLandingContent({
       },
     }).then(
       (seed) => {
+        settled = true;
         // A newer seed (host switch or agent pick) claimed the key meanwhile.
         if (!active || callingSeedAppliedRef.current !== seedKey) return;
         setCallingAgentDefault({
@@ -7126,12 +7138,15 @@ function NewChatLandingContent({
         if (seedProjectId && seed.model !== null) setCostControlMode(null);
       },
       () => {
+        settled = true;
         // Resolve failure keeps today's generic / remembered defaults.
       },
     );
     return () => {
       active = false;
-      if (callingSeedAppliedRef.current === seedKey) callingSeedAppliedRef.current = null;
+      if (!settled && callingSeedAppliedRef.current === seedKey) {
+        callingSeedAppliedRef.current = null;
+      }
     };
     // Reads the live picks at resolve time; only host / project / agent picks
     // start a new seed (the applied key guards the rest).

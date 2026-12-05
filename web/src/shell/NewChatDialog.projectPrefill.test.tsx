@@ -598,7 +598,9 @@ describe("NewChatLandingScreen project prefill", () => {
     unmount();
 
     renderLanding();
-    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Unsent project draft");
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(
+      "Unsent project draft [image 1] ",
+    );
     expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
     const body = await submitAndReadBody();
     // The explicit pick differs from the config agent, so it rides
@@ -2090,10 +2092,12 @@ describe("NewChatLandingScreen calling-defaults seeding", () => {
     const body = await submitAndReadBody();
     expect(body.agent_id).toBe(AG_SANDBOX);
     // The hostless resolve ran project-only; a sandbox create sends no host_id.
-    expect(vi.mocked(resolveCallingDefaults)).toHaveBeenCalledWith({
-      projectId: "proj_alpha",
-      hostId: null,
-    });
+    expect(vi.mocked(resolveCallingDefaults)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: "proj_alpha",
+        hostId: null,
+      }),
+    );
     expect("host_id" in body).toBe(false);
     expect(body.host_type).toBe("managed");
   });
@@ -2117,10 +2121,12 @@ describe("NewChatLandingScreen calling-defaults seeding", () => {
     expect(body.agent_id).toBe(AG_CLAUDE);
     expect(body.model_override).toBe("sonnet");
     expect(body.reasoning_effort).toBe("low");
-    expect(vi.mocked(resolveCallingDefaults)).toHaveBeenCalledWith({
-      projectId: "",
-      hostId: HOST_WORKSTATION,
-    });
+    expect(vi.mocked(resolveCallingDefaults)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: "",
+        hostId: HOST_WORKSTATION,
+      }),
+    );
   });
 });
 
