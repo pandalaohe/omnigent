@@ -680,6 +680,8 @@ function errorDetails(block: ErrorBlock): RelatedRenderError {
 /** Errors are related only when the transcript gives them the same causal identity. */
 function errorsShareCausalBoundary(first: ErrorBlock, next: ErrorBlock): boolean {
   return (
+    !first.unansweredSend?.draft &&
+    !next.unansweredSend?.draft &&
     !first.deliveryAttemptId &&
     !next.deliveryAttemptId &&
     !isAnonymousRid(first.ctx.responseId) &&

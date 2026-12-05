@@ -170,6 +170,7 @@ import {
   rememberRestoredSend,
   rememberUnsentSend,
   type RestoredSend,
+  type UnsentSend,
 } from "@/lib/unsentSends";
 import {
   isSideChatCommand,
@@ -304,6 +305,8 @@ export interface SendOptions {
   /** Exact visual composer order. Omitted by legacy text/files callers. */
   composerParts?: ComposerDraftPart[];
   stableId?: string;
+  /** A deliberate resend of a native input whose delivery remains unknown. */
+  nativeResend?: true;
   reusePendingTempId?: string;
   pinnedConversationId?: string;
   /**
@@ -854,6 +857,7 @@ export interface QueuedMessage {
    * compatibility with serialized queue state that predates this field.
    */
   stableId?: string;
+  nativeResend?: true;
   /** A failed send stays queued until the user explicitly retries or edits it. */
   requiresRetry?: boolean;
   /** The session's host was offline; held until it reconnects, then sent. */
@@ -2074,6 +2078,12 @@ const interruptRequestsInFlight = new Set<string>();
  */
 const inFlightSends = new Map<string, boolean>();
 const inFlightSendSessions = new Map<string, string>();
+const waitingNativeResends = new Set<{
+  conversationId: string;
+  stableId: string;
+  delivered: boolean;
+  refused: boolean;
+}>();
 
 // Sends with no conversation id yet (brand-new chat) serialize together: the
 // session is created inside the chained work, so they can't key by id. A
@@ -2915,9 +2925,21 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
     queueSeq += 1;
     const queueId = `q_${queueSeq}`;
-    const stableId = randomUUID().replace(/-/g, "");
+    const restored = target.state.restoredSendDraft;
+    const nativeResend =
+      restored?.nativeDelivery === "unconfirmed" &&
+      !restored.senderUnconfirmed &&
+      restoredSendDraftUnchanged(restored, restored.stableId, text, files, replyDraft);
+    if (nativeResend && restored.delivered) {
+      target.write({ restoredSendDraft: null, pendingRetryStableId: null });
+      forgetRestoredSend(conversationId);
+      return;
+    }
+    const stableId = nativeResend ? restored.stableId : randomUUID().replace(/-/g, "");
     const offScreen = targetId !== undefined && targetId !== get().conversationId;
-    forgetRestoredSend(conversationId);
+    if (!restored?.nativeDelivery) {
+      forgetRestoredSend(conversationId);
+    }
     target.write((s) => ({
       // Queueing consumes the composer like a send does: a restored failed
       // send is no longer what the composer holds, and the queued message
@@ -2932,6 +2954,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           text,
           ...(isCompactControl(sessionHarness, text, files) ? { command: "compact" as const } : {}),
           stableId,
+          ...(nativeResend ? { nativeResend: true as const } : {}),
           conversationId,
           ...(boundAgentId !== null ? { agentId: boundAgentId } : {}),
           ...(files && files.length > 0 ? { files } : {}),
@@ -2943,6 +2966,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         },
       ],
     }));
+    if (
+      restored?.nativeDelivery &&
+      !nativeResend &&
+      peekQueuedSends(conversationId).some((send) => send.stableId === stableId)
+    ) {
+      forgetRestoredSend(conversationId);
+    }
     // A message queued while the agent is idle (a race where the send routed
     // to the queue but the turn had already ended) would otherwise wait for an
     // idle edge that never comes — flush now, unless it waits for the host.
@@ -2950,6 +2980,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   },
 
   dequeueMessage: (queueId) => {
+    const queued = get().queuedMessages.find((message) => message.queueId === queueId);
+    if (queued?.nativeResend && queued.stableId) {
+      forgetUnsentSend(queued.conversationId, queued.stableId);
+      if (peekRestoredSend(queued.conversationId)?.stableId === queued.stableId)
+        forgetRestoredSend(queued.conversationId);
+    }
     setActive((s) => ({
       queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId),
     }));
@@ -3227,10 +3263,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       setActive((st) => ({
         queuedMessages: st.queuedMessages.filter((m) => m.queueId !== head.queueId),
       }));
-      if (head.command === "compact") {
+      if (head.command === "compact" || head.nativeResend) {
+        if (!agentId) {
+          setActive((state) => ({ queuedMessages: [head, ...state.queuedMessages] }));
+          backgroundFlushInFlight.delete(conversationId);
+          continue;
+        }
         conversationRegistry.acquire(conversationId);
+        const delivery = prepareViewingDeliveryForQueued(head);
         void s
-          .send(head.text, agentId!, head.files, queuedSendOptions(head))
+          .send(delivery.text, agentId, head.files, queuedSendOptions(head, undefined, delivery))
           .finally(() => backgroundFlushInFlight.delete(conversationId));
         continue;
       }
@@ -3411,7 +3453,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
     const composerConversationId =
       restoredDraft?.conversationId ?? pinnedId ?? get().conversationId;
-    if (consumesComposer && composerConversationId !== null)
+    if (consumesComposer && composerConversationId !== null && !restoredDraft?.nativeDelivery)
       forgetRestoredSend(composerConversationId);
     const baseDraft = opts?.viewingBaseDraft;
     const viewingSource = toSentViewingSource(baseDraft);
@@ -3458,8 +3500,27 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       pinnedState?.isNativeTerminalSession &&
       retriesRefusedSend &&
       restoredDraft?.nativeDelivery !== "unconfirmed";
-    const stableId =
+    let stableId =
       opts?.stableId ?? (nativeRetry ? null : reusableRetryId) ?? randomUUID().replace(/-/g, "");
+    const nativeResendId =
+      opts?.nativeResend && opts.stableId
+        ? opts.stableId
+        : restoredDraft?.nativeDelivery === "unconfirmed" &&
+            !restoredDraft.senderUnconfirmed &&
+            restoredWireSendUnchanged(
+              restoredDraft,
+              restoredDraft.stableId,
+              text,
+              files,
+              opts?.replyDraft,
+            )
+          ? restoredDraft.stableId
+          : undefined;
+    if (nativeResendId && restoredDraft?.delivered) {
+      if (composerConversationId) forgetRestoredSend(composerConversationId);
+      return true;
+    }
+    if (nativeResendId) stableId = nativeResendId;
     // Sending while a response is already streaming is allowed — the
     // session API queues item-typed events and the server delivers them
     // into the running task's inbox. Keep `activeResponse` untouched in
@@ -3514,6 +3575,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               queueId: `q_${queueSeq}`,
               text: restoreDraft.text,
               stableId,
+              ...(nativeResendId ? { nativeResend: true as const } : {}),
               conversationId: target,
               agentId: queuedAgentId,
               ...(files && files.length > 0 ? { files } : {}),
@@ -3631,6 +3693,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // target afterward would leak the message into the now-active session.
     // An explicit pin (navigate-first background POST) wins over the visible id.
     const submitConversationId = pinnedId ?? get().conversationId;
+    const resendWait =
+      nativeResendId && submitConversationId
+        ? {
+            conversationId: submitConversationId,
+            stableId: nativeResendId,
+            delivered: false,
+            refused: peekUnsentSends(submitConversationId).some(
+              (record) => record.stableId === nativeResendId && record.deliveryRefused,
+            ),
+          }
+        : null;
+    if (resendWait) waitingNativeResends.add(resendWait);
     // The run's Stop in progress, which this message ends once the session takes it.
     const endPlanStop = supersedePlanStop(submitConversationId);
     // Only the composer on screen takes back a send cut off by a reload (see
@@ -3664,6 +3738,32 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       await waitForPrior();
       opts?.signal?.throwIfAborted();
       if (initialDraft && !initialSendPending()) return false;
+      if (
+        resendWait &&
+        (resendWait.delivered ||
+          mirrorNamesSend(
+            setterForState(resendWait.conversationId)?.blocks ?? [],
+            resendWait.stableId,
+          ))
+      ) {
+        cancelWaitingNativeResend(
+          resendWait.conversationId,
+          tempId,
+          resendWait.stableId,
+          ownedLatchAt,
+        );
+        return true;
+      }
+      if (resendWait && inFlightSends.has(resendWait.stableId) && !resendWait.refused) {
+        // The chain timed out but the original send still owns this ID.
+        // Preserve the draft and avoid a concurrent duplicate POST.
+        setterFor(resendWait.conversationId)((state) => ({
+          ...withNativeSendCard(state, tempId, resendWait.stableId, sendDraft, 0),
+          ...waitingNativeResendLatchPatch(state, ownedLatchAt),
+        }));
+        return false;
+      }
+      if (resendWait?.refused) stableId = randomUUID().replace(/-/g, "");
       // A manually restored unanswered send may reuse its id while the earlier
       // POST is still open. Begin tracking only after that earlier send releases it.
       inFlightSends.set(stableId, false);
@@ -3698,7 +3798,23 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 : {}),
             }
           : null;
-      if (savedSend && sentOnScreen) rememberUnsentSend(sessionId, savedSend);
+      if (savedSend && (sentOnScreen || restoredDraft?.nativeDelivery || resendWait)) {
+        rememberUnsentSend(sessionId, {
+          ...savedSend,
+          ...(resendWait && stableId === resendWait.stableId
+            ? { awaitingDelivery: true as const }
+            : {}),
+        });
+        const previous = peekRestoredSend(sessionId);
+        if (
+          previous &&
+          (previous.stableId === restoredDraft?.stableId ||
+            previous.stableId === resendWait?.stableId) &&
+          peekUnsentSends(sessionId).some((send) => send.stableId === stableId)
+        ) {
+          forgetRestoredSend(sessionId);
+        }
+      }
       if (initialDraft && !(await waitForInitialDispatch(sessionId, tempId))) return false;
 
       if (compacts) {
@@ -3851,6 +3967,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (initialDraft && !initialSendPending()) return false;
       if (heldBack !== null) throw new Error(heldBack);
 
+      if (resendWait?.delivered) {
+        cancelWaitingNativeResend(sessionId, tempId, resendWait.stableId, ownedLatchAt);
+        return true;
+      }
+      if (resendWait?.refused && stableId === resendWait.stableId) {
+        const previousId = stableId;
+        stableId = randomUUID().replace(/-/g, "");
+        inFlightSends.delete(previousId);
+        inFlightSendSessions.delete(previousId);
+        inFlightSends.set(stableId, false);
+        inFlightSendSessions.set(stableId, sessionId);
+        recordSentViewingSource(sessionId, [tempId, stableId], viewingSource);
+      }
+
       const postingState = setterForState(sessionId);
       const sentWhileRunning =
         postingState?.isNativeTerminalSession === true && postingState.sessionStatus === "running";
@@ -3882,15 +4012,34 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         };
       });
       posting = true;
-      if (postingState?.isNativeTerminalSession && !opts?.onError && !opts?.external && !compacts) {
+      const noTranscriptEcho =
+        opensSideChat ||
+        ((postingState?.sessionHarness ?? targetState?.sessionHarness) === "claude-native" &&
+          !hasAttachments &&
+          /^\s*\/btw(?:\s|$)/.test(text));
+      if (
+        postingState?.isNativeTerminalSession &&
+        (!opts?.onError || resendWait) &&
+        !opts?.external &&
+        !compacts &&
+        !noTranscriptEcho
+      ) {
         nativeDeliveryDeadline = Date.now() + NATIVE_SEND_CONFIRMATION_MS;
         if (savedSend) {
           rememberUnsentSend(sessionId, {
             ...savedSend,
+            stableId,
             awaitingDelivery: true,
             deliveryDeadline: nativeDeliveryDeadline,
           });
         }
+        if (
+          resendWait &&
+          stableId !== resendWait.stableId &&
+          peekUnsentSends(sessionId).some((send) => send.stableId === stableId)
+        )
+          forgetUnsentSend(sessionId, resendWait.stableId);
+        if (resendWait) waitingNativeResends.delete(resendWait);
         nativeResponseTimer = setTimeout(() => {
           if (inFlightSends.get(stableId) !== false) return;
           nativeNoticeShown = true;
@@ -4063,9 +4212,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : {}),
         });
       }
-      const callerHandlesError = heldForHost || opts?.onError !== undefined;
+      const callerHandlesError = heldForHost || (opts?.onError !== undefined && !resendWait);
       // An external send hears of the failure below, once it's known.
-      if (!heldForHost && !opts?.external) opts?.onError?.(message);
+      if (!heldForHost && !opts?.external && !resendWait) opts?.onError?.(message);
       // Route both the send's status and its draft to the session that owns it,
       // including when the user switched conversations while the POST was open.
       const draftSessionId = postedSessionId ?? submitConversationId;
@@ -4137,7 +4286,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         opts.onError?.(message, refusedThisAttempt);
       }
       const native = draftState.isNativeTerminalSession;
-      const keepsNativeDraft = nativeDeliveryDeadline !== undefined && !callerHandlesError;
+      const keepsNativeDraft =
+        (nativeDeliveryDeadline !== undefined || resendWait !== null) && !callerHandlesError;
       keepPendingRecord = keepsNativeDraft && !deliveredDespiteFailure;
       if (
         !callerHandlesError &&
@@ -4171,7 +4321,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       failSet((s) =>
         keepsNativeDraft && !deliveredDespiteFailure
           ? withNativeSendCard(s, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
-              refused: refusedThisAttempt,
+              refused:
+                refusedThisAttempt &&
+                (posting || stableId !== resendWait?.stableId || resendWait?.refused === true),
               alreadyShown: nativeNoticeShown,
             })
           : { pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId) },
@@ -4233,11 +4385,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       return false;
     } finally {
       clearTimeout(nativeResponseTimer);
+      if (resendWait) waitingNativeResends.delete(resendWait);
       if (tracksInFlight) {
         inFlightSends.delete(stableId);
         inFlightSendSessions.delete(stableId);
       }
-      if (postedSessionId !== null && !keepPendingRecord)
+      if (
+        postedSessionId !== null &&
+        !keepPendingRecord &&
+        !hasWaitingNativeResend(postedSessionId, stableId)
+      )
         forgetUnsentSend(postedSessionId, stableId);
       // Release the next queued send regardless of success/failure so one
       // failed POST can't stall the chain forever.
@@ -5422,6 +5579,7 @@ function queuedSendOptions(
     composerParts: delivery ? delivery.composerParts : message.composerParts,
     replyDraft: delivery ? delivery.replyDraft : message.replyDraft,
     stableId,
+    ...(message.nativeResend ? { nativeResend: true as const } : {}),
     pinnedConversationId: message.conversationId,
     ...(delivery?.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
     ...(message.viewingEligible !== undefined ? { viewingEligible: message.viewingEligible } : {}),
@@ -6012,6 +6170,7 @@ useChatStore.subscribe((state, previous) => {
       m.conversationId !== id ||
       m.stableId === undefined ||
       m.command !== undefined ||
+      m.nativeResend ||
       m.offScreen ||
       !m.text.trim()
         ? []
@@ -6819,7 +6978,7 @@ async function bindStream(
     const pendingElicitationBlocks = pendingElicitationBlocksFromSnapshot(session);
     const oldestItemId = items[0]?.id ?? null;
     const recovered = hydratePending ? recoverUnsentSends(id, items, session) : null;
-    const reloadedSend = hydratePending ? restoredSendAfterReload(id, items) : null;
+    const reloadedSend = hydratePending ? restoredSendAfterReload(id, items, session) : null;
     const persistedSendIds = new Set(confirmedWebSendIds(items));
     set((state) => {
       const currentBlocks = withoutNativePreviews(state.blocks, snapshotNativeMessageIds);
@@ -8357,6 +8516,8 @@ async function reconcileOnReconnect(
     );
     const delivery = settleDeliveryCards(id, nextBlocks, deliveryProof, session);
     nextBlocks = delivery.blocks;
+    if (delivery.failedSendDraft) patch.failedSendDraft = delivery.failedSendDraft;
+    if (delivery.restoredSendDraft) patch.restoredSendDraft = delivery.restoredSendDraft;
     // Recover elicitation state the dead socket swallowed: gap-fired
     // prompts, gap-resolved cards, and re-parked prompts whose card
     // was auto-cleared. Items can't resupply these (elicitations are
@@ -9897,6 +10058,79 @@ function recordInFlightNativeDelivery(conversationId: string | null, stableId: s
   if (inFlightSendSessions.get(stableId) === conversationId) inFlightSends.set(stableId, true);
 }
 
+function hasWaitingNativeResend(conversationId: string, stableId: string): boolean {
+  return (
+    [...waitingNativeResends].some(
+      (wait) => wait.conversationId === conversationId && wait.stableId === stableId,
+    ) ||
+    useChatStore
+      .getState()
+      .queuedMessages.some(
+        (message) =>
+          message.conversationId === conversationId &&
+          message.stableId === stableId &&
+          message.nativeResend,
+      )
+  );
+}
+
+function cancelWaitingNativeResend(
+  conversationId: string,
+  tempId: string,
+  stableId: string,
+  ownedLatchAt: number | null,
+): void {
+  forgetUnsentSend(conversationId, stableId);
+  if (peekRestoredSend(conversationId)?.stableId === stableId) forgetRestoredSend(conversationId);
+  setterFor(conversationId)((state) => ({
+    pendingUserMessages: state.pendingUserMessages.filter((message) => message.tempId !== tempId),
+    ...waitingNativeResendLatchPatch(state, ownedLatchAt),
+  }));
+}
+
+function waitingNativeResendLatchPatch(
+  state: ChatState,
+  ownedLatchAt: number | null,
+): Partial<ChatState> {
+  return ownedLatchAt !== null &&
+    state.sendLatchedAt === ownedLatchAt &&
+    state.sessionStatus !== "running" &&
+    state.sendLatchSeenRunning !== ownedLatchAt
+    ? { status: "idle", sendLatchedAt: null, sendLatchSeenRunning: null }
+    : {};
+}
+
+function markNativeSendRefused(conversationId: string, stableId: string): Partial<ChatState> {
+  const saved = peekRestoredSend(conversationId);
+  if (saved?.stableId === stableId && saved.nativeDelivery === "unconfirmed")
+    rememberRestoredSend(conversationId, { ...saved, nativeDelivery: "refused" });
+  const unsent = peekUnsentSends(conversationId).find((send) => send.stableId === stableId);
+  if (unsent && !unsent.deliveryRefused)
+    rememberUnsentSend(conversationId, { ...unsent, deliveryRefused: true });
+  for (const wait of waitingNativeResends) {
+    if (wait.conversationId === conversationId && wait.stableId === stableId) wait.refused = true;
+  }
+  const state = setterForState(conversationId);
+  const failed = state?.failedSendDraft;
+  const restored = state?.restoredSendDraft;
+  return {
+    ...(failed?.stableId === stableId && failed.nativeDelivery === "unconfirmed"
+      ? { failedSendDraft: { ...failed, nativeDelivery: "refused" as const, serverRefused: true } }
+      : {}),
+    ...(restored?.stableId === stableId &&
+    restored.nativeDelivery === "unconfirmed" &&
+    !restored.delivered
+      ? {
+          restoredSendDraft: {
+            ...restored,
+            nativeDelivery: "refused" as const,
+            serverRefused: true,
+          },
+        }
+      : {}),
+  };
+}
+
 function pendingNativeSendCard(
   stableId: string,
   draft: SendDraftContent,
@@ -9926,7 +10160,13 @@ function withNativeSendCard(
   );
   const existing = state.blocks[index];
   // The user may already have taken the draft while the POST was still in flight.
-  if (alreadyShown && !existing) return { pendingUserMessages };
+  if (alreadyShown && !existing)
+    return {
+      pendingUserMessages,
+      ...(refused && state.conversationId
+        ? markNativeSendRefused(state.conversationId, stableId)
+        : {}),
+    };
   const wasRefused = existing?.type === "error" && existing.unansweredSend?.refused;
   const card = pendingNativeSendCard(stableId, draft, deadline, refused || wasRefused === true);
   return {
@@ -9983,9 +10223,18 @@ function settleDeliveryCards(
   blocks: AnyBlock[],
   proof: readonly string[] = [],
   snapshot?: Session,
-): Pick<ChatState, "blocks"> {
+): Pick<ChatState, "blocks"> & Partial<ChatState> {
+  if (conversationId === null) {
+    return { blocks: reconcileDeliveryCards(blocks, proof) };
+  }
+  const state = setterForState(conversationId);
+  const queued = useChatStore.getState().queuedMessages;
+  const waits = [...waitingNativeResends].filter((wait) => wait.conversationId === conversationId);
   if (
-    conversationId === null ||
+    !state?.restoredSendDraft?.nativeDelivery &&
+    !state?.failedSendDraft?.nativeDelivery &&
+    waits.length === 0 &&
+    !queued.some((message) => message.conversationId === conversationId && message.nativeResend) &&
     !blocks.some((block) => block.type === "error" && block.unansweredSend?.draft)
   ) {
     return { blocks: reconcileDeliveryCards(blocks, proof) };
@@ -10000,6 +10249,31 @@ function settleDeliveryCards(
   }
   const error = snapshot?.lastTaskError;
   if (error?.code === "runner_rejected_event" && error.item_id) rejected.add(error.item_id);
+  for (const wait of waits) {
+    if (delivered.has(wait.stableId)) wait.delivered = true;
+  }
+  const settledQueue = queued.filter(
+    (message) =>
+      message.conversationId !== conversationId ||
+      !message.nativeResend ||
+      !message.stableId ||
+      !delivered.has(message.stableId),
+  );
+  if (settledQueue.length !== queued.length) {
+    for (const message of queued) {
+      if (!settledQueue.includes(message) && message.stableId) {
+        forgetUnsentSend(conversationId, message.stableId);
+        if (peekRestoredSend(conversationId)?.stableId === message.stableId)
+          forgetRestoredSend(conversationId);
+      }
+    }
+    rootSetState({ queuedMessages: settledQueue });
+  }
+  let refusalPatch: Partial<ChatState> = {};
+  for (const stableId of rejected) {
+    if (!delivered.has(stableId))
+      Object.assign(refusalPatch, markNativeSendRefused(conversationId, stableId));
+  }
   const remaining = blocks.flatMap<AnyBlock>((block) => {
     const send = block.type === "error" ? block.unansweredSend : undefined;
     if (!send?.draft) return [block];
@@ -10018,7 +10292,7 @@ function settleDeliveryCards(
       ? [block]
       : [pendingNativeSendCard(send.stableId, send.draft, send.deadline, true)];
   });
-  return { blocks: reconcileDeliveryCards(remaining, proof) };
+  return { blocks: reconcileDeliveryCards(remaining, proof), ...refusalPatch };
 }
 
 /** Keep the first card's position and prefer the durable error when it arrives. */
@@ -10269,7 +10543,8 @@ export function takeFailedSendDraft(
     }
   }
   if (restore && failed.nativeDelivery && failed.stableId) {
-    forgetUnsentSend(conversationId, failed.stableId);
+    if (peekRestoredSend(conversationId)?.stableId === failed.stableId)
+      forgetUnsentSend(conversationId, failed.stableId);
     patch.blocks = state.blocks.filter(
       (block) => block.type !== "error" || block.unansweredSend?.stableId !== failed.stableId,
     );
@@ -10372,14 +10647,16 @@ function recoverUnsentSends(
   draft?: NonNullable<ConversationState["failedSendDraft"]>;
   pendingCards: ErrorBlock[];
 } | null {
-  const unsent = peekUnsentSends(conversationId);
-  // A send still open in this tab settles on its own.
-  if (unsent.some((send) => inFlightSends.has(send.stableId))) return null;
+  const unsent = peekUnsentSends(conversationId).filter(
+    (send) =>
+      !inFlightSends.has(send.stableId) && !hasWaitingNativeResend(conversationId, send.stableId),
+  );
   // Messages this page still queues aren't lost; only a reload empties the queue.
   const queuedHere = new Set(useChatStore.getState().queuedMessages.map((m) => m.stableId));
   const stored = peekQueuedSends(conversationId);
   const queued = stored.filter((send) => !queuedHere.has(send.stableId));
-  if (unsent.length === 0 && queued.length === 0) return null;
+  const restored = peekRestoredSend(conversationId);
+  if (unsent.length === 0 && queued.length === 0 && !restored?.nativeDelivery) return null;
   const viewerId = getCurrentUserId();
   // The viewer can't be checked before identity resolves; try again once it does.
   if (viewerId === null) {
@@ -10387,6 +10664,30 @@ function recoverUnsentSends(
     return null;
   }
   const namedReceipts = new Set(confirmedWebSendIds(items));
+  if (
+    restored?.nativeDelivery &&
+    restored.authorId === viewerId &&
+    !namedReceipts.has(restored.stableId) &&
+    !hasWaitingNativeResend(conversationId, restored.stableId) &&
+    !inFlightSends.has(restored.stableId) &&
+    !unsent.some((send) => send.stableId === restored.stableId) &&
+    getSessionDraft(conversationId)?.text !== restored.text &&
+    ![conversationId, gridCellComposerKey(conversationId)].some(
+      (key) => useChatStore.getState().sideChatComposers[key]?.text === restored.text,
+    )
+  ) {
+    // A side composer is memory-only. If the destination did not survive
+    // reload, restore the recovery row from the durable handoff instead.
+    const saved: UnsentSend = {
+      ...restored,
+      awaitingDelivery: true,
+      ...(restored.nativeDelivery === "refused" ? { deliveryRefused: true } : {}),
+    };
+    rememberUnsentSend(conversationId, saved);
+    if (peekUnsentSends(conversationId).some((send) => send.stableId === restored.stableId))
+      forgetRestoredSend(conversationId);
+    unsent.push(saved);
+  }
   const pendingCards = unsent.flatMap((send) => {
     if (!send.awaitingDelivery || send.authorId !== viewerId || namedReceipts.has(send.stableId)) {
       forgetUnsentSend(conversationId, send.stableId);
@@ -10414,7 +10715,6 @@ function recoverUnsentSends(
   );
   const [first] = sends;
   if (first === undefined) return { pendingCards };
-  const restored = peekRestoredSend(conversationId);
   const selected =
     restored?.authorId === viewerId ? restored.viewingDismissed : first.viewingDismissed;
   if (sends.some((send) => send.viewingDismissed !== selected)) {
@@ -10482,6 +10782,7 @@ function restoreRecoveredViewingQueue(
 function restoredSendAfterReload(
   conversationId: string,
   items: readonly ConversationItem[],
+  snapshot: Session,
 ): ConversationState["restoredSendDraft"] {
   const send = peekRestoredSend(conversationId);
   if (send === null) return null;
@@ -10493,6 +10794,20 @@ function restoredSendAfterReload(
   }
   // Tracked from the bind on, so a receipt that beats `/v1/me` still records delivery.
   if (viewerId === null) confirmRestoredSendSender(conversationId, send);
+  const namedRefusal =
+    send.nativeDelivery === "unconfirmed" &&
+    ((snapshot.lastTaskError?.code === "runner_rejected_event" &&
+      snapshot.lastTaskError.item_id === send.stableId) ||
+      items.some(
+        (item) =>
+          item.type === "error" &&
+          item.input_stable_id === send.stableId &&
+          item.delivery_attempt_id &&
+          item.code !== "native_input_delivery_uncertain" &&
+          item.code !== "native_input_delivery_confirmed",
+      ));
+  if (namedRefusal && viewerId === send.authorId)
+    rememberRestoredSend(conversationId, { ...send, nativeDelivery: "refused" });
   return {
     conversationId,
     stableId: send.stableId,
@@ -10503,7 +10818,9 @@ function restoredSendAfterReload(
     ...(send.sentReplyDraft ? { sentReplyDraft: send.sentReplyDraft } : {}),
     ...(send.viewingDismissed !== undefined ? { viewingDismissed: send.viewingDismissed } : {}),
     serverRefused: true,
-    ...(send.nativeDelivery ? { nativeDelivery: send.nativeDelivery } : {}),
+    ...(send.nativeDelivery
+      ? { nativeDelivery: namedRefusal ? "refused" : send.nativeDelivery }
+      : {}),
     delivered: confirmedWebSendIds(items).includes(send.stableId),
     ...(viewerId === null ? { senderUnconfirmed: true } : {}),
   };
@@ -11434,6 +11751,18 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       );
       return;
     case "error":
+      if (
+        sourceConversationId &&
+        event.error.input_stable_id &&
+        event.error.delivery_attempt_id &&
+        event.error.code !== "native_input_delivery_uncertain" &&
+        event.error.code !== "native_input_delivery_confirmed" &&
+        inFlightSends.get(event.error.input_stable_id) !== true
+      ) {
+        applyToConversation(() =>
+          markNativeSendRefused(sourceConversationId, event.error.input_stable_id!),
+        );
+      }
       if (event.error.code === "pi_compact_unavailable") settleLegacyPiCompact();
       // A failed rotation changes the session's auto-rotation status; refetch it.
       if (event.error.code === "session_rotation_failed" && sourceConversationId !== null) {

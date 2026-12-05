@@ -157,6 +157,7 @@ import {
   useSessionReviewComments,
 } from "@/lib/sessionDrafts";
 import { interrupt } from "@/lib/sessionsApi";
+import { forgetRestoredSend, peekRestoredSend } from "@/lib/unsentSends";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 
 /** The block field that marks it as copied into a side chat. */
@@ -1018,6 +1019,7 @@ function SideChatComposer({
     const current =
       useChatStore.getState().sideChatComposers[composerKey] ?? EMPTY_SIDE_CHAT_COMPOSER;
     entry!.setState({ restoredSendDraft: null });
+    if (peekRestoredSend(childId)?.stableId === restored.stableId) forgetRestoredSend(childId);
     if (!viewingEnabled) {
       if (current.quotes?.length) return;
       if (

@@ -112,6 +112,34 @@ describe("ErrorBanner", () => {
     }
   });
 
+  it("updates the recovery banner when its effect first runs after expiry", () => {
+    vi.useFakeTimers();
+    const deadline = Date.now() + 20;
+    const now = vi.spyOn(Date, "now");
+    now.mockReturnValueOnce(deadline - 1).mockReturnValue(deadline);
+    try {
+      useChatStore.setState({ conversationId: "restored-session" });
+      render(
+        <ErrorBanner
+          message="message"
+          code="native_input_delivery_pending"
+          source=""
+          title="Sending…"
+          level="info"
+          onRetry={vi.fn()}
+          sendRecovery={{ stableId: "message", deadline, refused: false }}
+        />,
+      );
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByRole("button", { name: "Restore draft" })).toBeInTheDocument();
+    } finally {
+      now.mockRestore();
+      useChatStore.setState({ conversationId: null });
+      conversationRegistry.release("restored-session");
+      vi.useRealTimers();
+    }
+  });
+
   it("releases a scoped failed upload's cache protection when its Retry card is dismissed", async () => {
     conversationRegistry.clear();
     const conversationId = "conv_failed_upload";

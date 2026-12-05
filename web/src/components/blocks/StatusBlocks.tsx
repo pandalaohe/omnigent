@@ -359,8 +359,11 @@ export function ErrorBanner({
   const deadline = sendRecovery?.refused ? undefined : sendRecovery?.deadline;
   const [expiredDeadline, setExpiredDeadline] = useState<number>();
   useEffect(() => {
-    if (deadline === undefined || deadline <= Date.now()) return;
-    const timer = window.setTimeout(() => setExpiredDeadline(deadline), deadline - Date.now());
+    if (deadline === undefined) return;
+    const timer = window.setTimeout(
+      () => setExpiredDeadline(deadline),
+      Math.max(0, deadline - Date.now()),
+    );
     return () => window.clearTimeout(timer);
   }, [deadline]);
   const deliveryUnconfirmed =
