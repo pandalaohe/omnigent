@@ -254,6 +254,22 @@ it("explains an empty log when the shared filters match nothing", () => {
   expect(screen.getByText("No results match these filters")).toBeTruthy();
 });
 
+it("targets the control segments by the radiogroups it actually renders", () => {
+  const { tasks, events } = fixture([
+    { uid: "alpha", hoursAgo: 0.5 },
+    { uid: "beta", hoursAgo: 1 },
+  ]);
+  const view = renderLog({ tasks, events });
+  const bar = view.container.querySelector(".l-bar")!;
+  // The narrow-screen rule scrolls `.l-bar > [role=radiogroup]`. Segmented
+  // renders the radiogroup as the direct child itself, with no wrapper, so the
+  // rule must target that element rather than an inner one.
+  const segments = [...bar.children].filter((child) => child.getAttribute("role") === "radiogroup");
+  expect(segments).toHaveLength(2);
+  for (const segment of segments)
+    expect([...segment.children].every((child) => child.tagName === "BUTTON")).toBe(true);
+});
+
 it("writes filters into the shared state without a filter-aware parent", () => {
   const { tasks, events } = fixture([
     { uid: "alpha", hoursAgo: 0.5 },
