@@ -46,6 +46,8 @@ from omnigent._platform import IS_WINDOWS
 from omnigent.models import model_catalog
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 from omnigent.util.codex_home_lock import (
+    ConfigChanged,
+    HomeBusy,
     config_journal,
     config_writer,
     copy_config,
@@ -2488,7 +2490,7 @@ def _probe_codex_home(config_overrides: Sequence[str]) -> Path:
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     # On conflict, defer the probe rather than retrying a whole-file refresh
     # over the competing edit.
-    with home_lock(home / "config.toml"):
+    with home_lock(home / "config.toml", timeout=_PICKER_CATALOG_WAIT_SECONDS):
         _refresh_probe_codex_home(home, source_home, route_identity)
     return home
 
@@ -2509,11 +2511,13 @@ def _refresh_probe_codex_home(home: Path, source_home: Path, route_identity: str
     # A custom catalog replaces Codex's built-in choices, including visibility.
     picker_config = _codex_picker_config(source_home)
     if picker_config:
-        document = (
-            tomlkit.parse(config_path.read_text()) if config_path.exists() else tomlkit.document()
-        )
+        try:
+            original = config_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            original = None
+        document = tomlkit.parse(original) if original is not None else tomlkit.document()
         document.update(picker_config)
-        write_config(config_path, tomlkit.dumps(document))
+        write_config(config_path, tomlkit.dumps(document), expected=original)
     if route_identity is not None and not config_path.exists():
         write_config(config_path, "")
     _apply_codex_current_route(config_path, picker_only=True, source_home=source_home)
@@ -2576,6 +2580,8 @@ async def probe_codex_model_options(
     :param launch: An already-resolved ``model=None`` launch shape. When
         omitted, resolve the host's default shape.
     :returns: The probe rows with a single default marked.
+    :raises ConfigChanged: When the probe home config changes during refresh.
+    :raises HomeBusy: When the probe home lock is unavailable within the wait budget.
     :raises ImportError: When the Codex CLI is unavailable.
     :raises OSError: When a Databricks profile resolves no workspace host.
     :raises RuntimeError: When the probe app-server exits before connecting.
@@ -2818,6 +2824,9 @@ async def _codex_launch_catalog(
                 probe_codex_model_options(codex_path=codex_path, launch=launch),
                 timeout=_MODEL_CATALOG_PROBE_TIMEOUT_SECONDS,
             )
+        except (HomeBusy, ConfigChanged) as exc:
+            _logger.debug("Codex catalog probe deferred (%s)", type(exc).__name__)
+            return None
         except Exception:  # noqa: BLE001 — probe failure means "no catalog", never a crash
             # Best-effort probe re-run on every catalog fetch; log once so a
             # persistently failing probe doesn't flood the logs.
