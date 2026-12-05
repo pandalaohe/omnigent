@@ -391,6 +391,7 @@ async def test_share_with_a_mixed_case_machine_subject_reaches_the_machine(
         ):
             machine_auth = {"Authorization": f"Bearer {await _mint_token(client)}"}
             admin_auth = {"Authorization": f"Bearer {await _login_grant_token(client)}"}
+            # Account invitations require a browser admin session.
             login = await browser_admin.post(
                 "/auth/login", json={"username": "admin", "password": "admin-pw-12345"}
             )
