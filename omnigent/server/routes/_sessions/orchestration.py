@@ -513,6 +513,7 @@ from omnigent.server.session_mcp_selection import (
     session_mcp_services,
     worker_sandbox,
 )
+from omnigent.server.session_reply_state import stored_reply_state
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
@@ -3152,6 +3153,11 @@ def _build_session_list_item(
         agent_template_id=(agent_template_ids or {}).get(conv.agent_id),
         status=derived_status,
         foreground_status=own_status,
+        reply_state=(
+            stored_reply_state(conv.labels)
+            if derived_status == "idle" and session_live_state.reply_state_session_eligible(conv)
+            else None
+        ),
         background_activity_count=_session_background_activity_count(
             conv.id,
             child_session_ids,
@@ -15318,11 +15324,14 @@ async def _relay_runner_stream_once(
 
                     if evt_type == "session.status":
                         status = event.get("status", "")
+                        reply_turn_id = None
                         if (
                             status in {"idle", "failed"}
                             and current_response_id is None
                             and pending_subagent_return_id is not None
                         ):
+                            if status == "idle" and pending_subagent_return_status == "completed":
+                                reply_turn_id = pending_subagent_return_id
                             await record_subagent_activity(
                                 session_id,
                                 "returned",
@@ -15466,6 +15475,15 @@ async def _relay_runner_stream_once(
                                     event.get("background_agents")
                                 ),
                             )
+                            if reply_turn_id is not None:
+                                session_live_state.persist_reply_state(
+                                    session_id,
+                                    completed=True,
+                                    response_id=reply_turn_id,
+                                    background_task_count=_session_background_task_count_cache.get(
+                                        session_id, 0
+                                    ),
+                                )
                         if status == "running":
                             text_acc.clear()
                             # A new turn invalidates any deny marker a prior
@@ -15497,6 +15515,8 @@ async def _relay_runner_stream_once(
                         if isinstance(_rid, str) and _rid:
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
+                            if _session_active_response_cache.get(session_id) != _rid:
+                                session_live_state.persist_reply_state(session_id)
                             _session_active_response_cache[session_id] = _rid
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None

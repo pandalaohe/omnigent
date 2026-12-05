@@ -6720,12 +6720,31 @@ def _latest_assistant_text_from_store(
     :returns: Latest assistant text, or ``None`` when none is
         persisted yet.
     """
+    reply = _latest_assistant_reply_from_store(
+        conversation_store,
+        session_id,
+        response_id=response_id,
+        stop_at_turn_boundary=stop_at_turn_boundary,
+    )
+    return reply[1] if reply is not None else None
+
+
+def _latest_assistant_reply_from_store(
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    response_id: str | None,
+    stop_at_turn_boundary: bool,
+    latest_turn_only: bool = False,
+) -> tuple[ConversationItem, str] | None:
+    """Find the latest assistant text and its persisted message identity."""
     page = conversation_store.list_items(
         session_id,
         limit=_EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT,
         order="desc",
+        type="message" if latest_turn_only else None,
     )
-    strict = stop_at_turn_boundary and response_id is None
+    strict = latest_turn_only or (stop_at_turn_boundary and response_id is None)
     for item in page.data:
         if not isinstance(item.data, MessageData):
             if strict:
@@ -6734,6 +6753,8 @@ def _latest_assistant_text_from_store(
         if item.data.is_meta:
             continue
         if response_id is not None and item.response_id != response_id:
+            if strict:
+                return None
             continue
         if item.data.role != "assistant":
             if strict:
@@ -6741,7 +6762,7 @@ def _latest_assistant_text_from_store(
             continue
         text = _message_text(item.data.content)
         if text is not None:
-            return text
+            return item, text
     return None
 
 
@@ -7193,6 +7214,7 @@ def _publish_status(
         _session_active_response_cache.pop(session_id, None)
         return
     previous_status = _session_status_cache.get(session_id)
+    previous_response_id = _session_active_response_cache.get(session_id)
     _note_running_edge(session_id, previous_status, status)
     _session_status_cache[session_id] = status
     if status not in ("running", "waiting"):
@@ -7313,6 +7335,15 @@ def _publish_status(
         _store_background_task_tally(session_id, background_task_count, background_tasks)
     elif status == "failed":
         _store_background_task_tally(session_id, 0, None)
+    if (
+        persist_live_status
+        and status == "running"
+        and (
+            previous_status != "running"
+            or (response_id is not None and response_id != previous_response_id)
+        )
+    ):
+        session_live_state.persist_reply_state(session_id)
     event = SessionStatusEvent(
         type="session.status",
         conversation_id=session_id,

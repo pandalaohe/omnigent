@@ -48,16 +48,28 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime import pending_elicitations
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.scheduled.schedule import next_scheduled_time
+from omnigent.server.session_reply_state import (
+    REPLY_STATE_LABEL,
+    REPLY_STATE_TURN_LABEL,
+    classify_reply_state,
+)
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    LabelGroupChange,
 )
 
 if TYPE_CHECKING:
+    from omnigent.entities import Conversation
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from omnigent.stores import ConversationStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
@@ -76,6 +88,7 @@ _host_session_recoverer: HostSessionRecoverer | None = None
 # alongside ``_store`` by :func:`configure`; ``None`` disables the hook (the
 # runner process and unit tests that never configure it are unaffected).
 _scheduled_task_store: ScheduledTaskStore | None = None
+_preferences_store: SqlAlchemyUserPreferencesStore | None = None
 # Single worker => writes apply in submission order (see module docstring).
 _executor: ThreadPoolExecutor | None = None
 # Last status seen per session, for dedupe — the value whose write was
@@ -118,6 +131,7 @@ def configure(
     scheduled_task_store: ScheduledTaskStore | None = None,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
 ) -> None:
     """
     Wire (or clear) the stores live-state writes go to.
@@ -129,11 +143,13 @@ def configure(
         (:func:`persist_scheduled_run_completion`); ``None`` disables it.
     :param host_session_recoverer: Configured recovery integration; ``None`` keeps
         recovery lifecycle writes disabled.
+    :param user_preferences_store: Owner preferences for reply-state classification.
     """
-    global _store, _scheduled_task_store, _host_session_recoverer
+    global _store, _scheduled_task_store, _host_session_recoverer, _preferences_store
     _store = store
     _host_session_recoverer = host_session_recoverer
     _scheduled_task_store = scheduled_task_store
+    _preferences_store = user_preferences_store
     _last_status.clear()
     _last_pending.clear()
     _last_blocked_on.clear()
@@ -411,6 +427,103 @@ def forget_live_status(session_id: str) -> None:
         _remove_active_child(session_id)
     _last_status.pop(session_id, None)
     _last_blocked_on.pop(session_id, None)
+
+
+def reply_state_session_eligible(conv: Conversation) -> bool:
+    """Only open top-level sessions can carry a reply state."""
+    return (
+        conv.parent_conversation_id is None
+        and conv.side_chat_parent_id is None
+        and conv.labels.get(SIDE_CHAT_LABEL_KEY) != "1"
+        and conv.kind != "sub_agent"
+        and not conv.archived
+    )
+
+
+def _has_scheduled_wake(store: ScheduledTaskStore, session_id: str, now: int) -> bool:
+    for task in store.list(kinds=("timer", "reminder")):
+        if task.session_id != session_id or task.state != "active":
+            continue
+        if task.kind == "timer":
+            return True
+        due = task.next_run_at
+        if due is None:
+            due = next_scheduled_time(task, now - 1)
+        if due is not None and due <= now + 24 * 60 * 60:
+            return True
+    return False
+
+
+def persist_reply_state(
+    session_id: str,
+    *,
+    completed: bool = False,
+    response_id: str | None = None,
+    turn_id: str | None = None,
+    background_task_count: int = 0,
+    confirm_completion: Callable[[Conversation], bool] | None = None,
+) -> Future[Any] | None:
+    """Clear at turn start or classify a confirmed idle completion on the ordered writer."""
+    store, preferences, scheduled_tasks = _store, _preferences_store, _scheduled_task_store
+    if store is None or preferences is None:
+        return None
+
+    def write() -> None:
+        from omnigent.server.routes._sessions.common import _GOAL_STATE_LABEL_KEY
+        from omnigent.server.routes._sessions.helpers import _latest_assistant_reply_from_store
+
+        conv = store.get_conversation(session_id)
+        if conv is None:
+            return
+        updates: dict[str, str] = {}
+        if completed and reply_state_session_eligible(conv):
+            owner = store.get_session_owner(session_id, owner_only=True) or RESERVED_USER_LOCAL
+            envelope = preferences.get(owner)
+            settings = envelope["settings"].get("task_board") if envelope else None
+            if (
+                isinstance(settings, dict)
+                and settings.get("replyTier") is True
+                and conv.live_status == "idle"
+                and not conv.background_work_running
+                and not conv.blocked_on
+                and conv.labels.get(_GOAL_STATE_LABEL_KEY) != "active"
+                and not background_task_count
+                and not has_active_child(session_id)
+                and not pending_elicitations.count_for(session_id)
+                and not conv.pending_elicitation_count
+                and (confirm_completion is None or confirm_completion(conv))
+                and not (
+                    scheduled_tasks is not None
+                    and _has_scheduled_wake(scheduled_tasks, session_id, int(time.time()))
+                )
+            ):
+                reply = _latest_assistant_reply_from_store(
+                    store,
+                    session_id,
+                    response_id=response_id,
+                    stop_at_turn_boundary=True,
+                    latest_turn_only=True,
+                )
+                if reply is None:
+                    return
+                message, text = reply
+                identity = turn_id or response_id or message.response_id or message.id
+                if len(identity) <= LABEL_VALUE_MAX_LEN:
+                    updates = {
+                        REPLY_STATE_LABEL: classify_reply_state(text),
+                        REPLY_STATE_TURN_LABEL: identity,
+                    }
+        if updates == {key: conv.labels[key] for key in reply_keys if key in conv.labels}:
+            return
+        # Mutating a label group touches only its label rows, without bumping session recency.
+        store.mutate_label_group(
+            session_id,
+            REPLY_STATE_LABEL,
+            lambda _current: LabelGroupChange(updates, reply_keys - updates.keys()),
+        )
+
+    reply_keys = {REPLY_STATE_LABEL, REPLY_STATE_TURN_LABEL}
+    return _submit_while_owned(session_id, "reply_state", write)
 
 
 def persist_scheduled_run_completion(
