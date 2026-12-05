@@ -9894,7 +9894,7 @@ describe("chatStore — delivered-but-unacked send", () => {
     });
   }
 
-  it("retracts a native send's failure card once its transcript mirror commits", async () => {
+  it("requires a named receipt before retracting a native send with matching text", async () => {
     useChatStore.setState({
       conversationId: "conv_existing",
       abortController: new AbortController(),
@@ -9905,35 +9905,16 @@ describe("chatStore — delivered-but-unacked send", () => {
     await useChatStore.getState().send("file a single PR", "agent_xyz");
     expect(errorCards()).toEqual([
       expect.objectContaining({
-        message: "Load failed",
-        unansweredSend: { stableId: expect.any(String), text: "file a single PR" },
+        level: "info",
+        unansweredSend: expect.objectContaining({ stableId: expect.any(String) }),
       }),
     ]);
 
-    // Only the send's own mirror counts: not other text, not text that merely
-    // ends the same way, and not a late copy of the earlier message.
-    commitMirror("1".repeat(32), "something else");
-    commitMirror("2".repeat(32), "please file a single PR");
+    const stableId = errorCards()[0]!.unansweredSend!.stableId;
     commitMirror("0".repeat(32), "file a single PR");
+    commitMirror("1".repeat(32), "file a single PR");
     expect(errorCards()).toHaveLength(1);
-    commitMirror("3".repeat(32), "[Attached: /tmp/notes.md]\n\nfile a single PR");
-    expect(errorCards()).toEqual([]);
-  });
-
-  it("lets one native mirror retract only one of two identical failure cards", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      isNativeTerminalSession: true,
-    });
-    dropEventPosts();
-    await useChatStore.getState().send("ship it", "agent_xyz");
-    await useChatStore.getState().send("ship it", "agent_xyz");
-    expect(errorCards()).toHaveLength(2);
-
-    commitMirror("1".repeat(32), "ship it");
-    expect(errorCards()).toHaveLength(1);
-    commitMirror("2".repeat(32), "ship it");
+    commitNamedMirror("2".repeat(32), "file a single PR", stableId);
     expect(errorCards()).toEqual([]);
   });
 
@@ -9949,8 +9930,8 @@ describe("chatStore — delivered-but-unacked send", () => {
     });
   }
 
-  /** Fail one native send of `text` and return its stable id. */
-  async function failNativeSend(text: string): Promise<string> {
+  /** Drop the response to a native POST and return its stable id. */
+  async function dropNativeSend(text: string): Promise<string> {
     useChatStore.setState({
       conversationId: "conv_existing",
       abortController: new AbortController(),
@@ -9958,25 +9939,67 @@ describe("chatStore — delivered-but-unacked send", () => {
     });
     dropEventPosts();
     await useChatStore.getState().send(text, "agent_xyz");
-    return useChatStore.getState().failedSendDraft!.stableId!;
+    return errorCards().at(-1)!.unansweredSend!.stableId;
   }
 
-  it("flips a restored native draft to delivered once the mirror naming its send commits", async () => {
-    const stableId = await failNativeSend("ship it");
-    takeFailedSendDraft("conv_existing", false);
-    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: false });
+  function refuseNativeSend(stableId: string): void {
+    handleSessionEvent({
+      type: "session_status",
+      conversationId: "conv_existing",
+      status: "failed",
+      error: {
+        code: "native_input_claim_refused",
+        message: "The runner refused the input",
+        input_stable_id: stableId,
+        delivery_attempt_id: `refused-${stableId}`,
+      },
+    });
+  }
 
-    commitNamedMirror("1".repeat(32), "ship it", stableId);
+  it("restores the draft only after a named refusal of the pending native send", async () => {
+    const stableId = await dropNativeSend("ship it");
+    refuseNativeSend("other-send");
+    expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
 
-    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
-    expect(useChatStore.getState().pendingRetryStableId).toBeNull();
-    expect(errorCards()).toEqual([]);
+    refuseNativeSend(stableId);
+
+    expect(errorCards().filter((card) => card.level === "info")).toEqual([]);
+    expect(errorCards()).toContainEqual(
+      expect.objectContaining({ title: "Message could not be delivered", inputStableId: stableId }),
+    );
+    expect(takeFailedSendDraft("conv_existing", false)).toMatchObject({
+      stableId,
+      text: "ship it",
+    });
+  });
+
+  it("restores the text immediately when a native message POST is refused", async () => {
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+      isNativeTerminalSession: true,
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
+        return mockResponse(
+          { error: { code: "invalid_request", message: "Invalid message" } },
+          { ok: false, status: 400 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    await useChatStore.getState().send("ship it", "agent_xyz");
+
+    expect(errorCards()).toMatchObject([{ title: "Message could not be delivered" }]);
+    expect(takeFailedSendDraft("conv_existing", false)).toMatchObject({ text: "ship it" });
   });
 
   it("keeps a restored native draft's send identity for a reload until the composer is resubmitted", async () => {
     vi.mocked(getCurrentUserId).mockReturnValue("user_a");
     try {
-      const stableId = await failNativeSend("ship it");
+      const stableId = await dropNativeSend("ship it");
+      refuseNativeSend(stableId);
       takeFailedSendDraft("conv_existing", false);
       expect(peekRestoredSend("conv_existing")).toEqual({
         stableId,
@@ -9991,17 +10014,6 @@ describe("chatStore — delivered-but-unacked send", () => {
       vi.mocked(getCurrentUserId).mockReturnValue(null);
       clearUnsentSends();
     }
-  });
-
-  it("drops a failed native draft before it is restored once the mirror naming its send commits", async () => {
-    await failNativeSend("ship it");
-    const stableId = useChatStore.getState().failedSendDraft!.stableId!;
-
-    commitNamedMirror("1".repeat(32), "ship it", stableId);
-
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-    expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
-    expect(errorCards()).toEqual([]);
   });
 
   it.each(["live event", "snapshot merge"])(
@@ -10074,6 +10086,27 @@ describe("chatStore — delivered-but-unacked send", () => {
     return { stableId, drop: drop!, sent };
   }
 
+  it("keeps a native send pending after the connection drops until its named receipt arrives", async () => {
+    const { stableId, drop, sent } = await holdNativeSend();
+    drop();
+    await sent;
+
+    expect(errorCards()).toMatchObject([{ level: "info", title: "Sending…" }]);
+    expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
+    expect(useChatStore.getState().pendingRetryStableId).toBeNull();
+
+    commitNamedMirror("native-receipt", "ship it", stableId);
+
+    expect(errorCards()).toEqual([]);
+    expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
+    expect(useChatStore.getState().blocks).toContainEqual(
+      expect.objectContaining({
+        type: "user_message",
+        ctx: expect.objectContaining({ webStableId: stableId }),
+      }),
+    );
+  });
+
   it("takes a merged mirror naming a send as delivery even when the verdict fetch would fail", async () => {
     const { stableId, drop, sent } = await holdNativeSend();
     const mirror = { ...userMessage("delivered", "ship it"), web_stable_id: stableId };
@@ -10088,7 +10121,7 @@ describe("chatStore — delivered-but-unacked send", () => {
     expect(errorCards()).toEqual([]);
   });
 
-  it("keeps an unanswered draft when the server only recorded the unconfirmed input", async () => {
+  it("keeps the native send pending when the server only recorded an unconfirmed input", async () => {
     const { stableId, drop, sent } = await holdNativeSend();
     handleSessionEvent({
       type: "session_input_consumed",
@@ -10102,7 +10135,8 @@ describe("chatStore — delivered-but-unacked send", () => {
     });
     drop();
     await sent;
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({ stableId, text: "ship it" });
+    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
+    expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
   });
 
   it("ignores a mirror naming a send when it arrives on another conversation's stream", async () => {
@@ -10124,27 +10158,23 @@ describe("chatStore — delivered-but-unacked send", () => {
     drop();
     await sent;
 
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({ stableId, text: "ship it" });
+    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
+    expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
   });
 
-  it("keeps a new identical restored draft when an earlier send's named mirror replays", async () => {
-    const first = await failNativeSend("ship it");
+  it("keeps a new identical pending send when an earlier send's named mirror replays", async () => {
+    const first = await dropNativeSend("ship it");
     commitNamedMirror("mirror_first", "ship it", first);
-    await useChatStore.getState().send("ship it", "agent_xyz");
-    const stableId = useChatStore.getState().failedSendDraft!.stableId!;
-    takeFailedSendDraft("conv_existing", false);
+    const stableId = await dropNativeSend("ship it");
 
     commitNamedMirror("mirror_first", "ship it", first);
 
-    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: false });
-    expect(errorCards()).toHaveLength(1);
+    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
   });
 
   it("tells identical native sends apart by the send each mirror names", async () => {
-    const first = await failNativeSend("ship it");
-    dropEventPosts();
-    await useChatStore.getState().send("ship it", "agent_xyz");
-    const second = useChatStore.getState().failedSendDraft!.stableId!;
+    const first = await dropNativeSend("ship it");
+    const second = await dropNativeSend("ship it");
     expect(errorCards()).toHaveLength(2);
 
     commitNamedMirror("1".repeat(32), "ship it", second);
@@ -10162,28 +10192,15 @@ describe("chatStore — delivered-but-unacked send", () => {
         { tempId: "pend_queued", content: [{ type: "input_text", text: "ship it" }], posted: true },
       ],
     });
-    const stableId = await failNativeSend("ship it");
-    takeFailedSendDraft("conv_existing", false);
+    const stableId = await dropNativeSend("ship it");
 
     commitNamedMirror("1".repeat(32), "ship it", "f".repeat(32));
 
-    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: false });
-    expect(errorCards()).toHaveLength(1);
+    expect(errorCards()).toMatchObject([{ level: "info", unansweredSend: { stableId } }]);
   });
 
-  it("leaves the draft to the user when a mirror names no send, as before", async () => {
-    // An older server sends no web_stable_id: only the card retracts by text.
-    await failNativeSend("ship it");
-
-    commitMirror("1".repeat(32), "ship it");
-
-    expect(errorCards()).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toMatchObject({ text: "ship it" });
-  });
-
-  it("keeps the restored draft and unconfirmed delivery card after identical terminal input", async () => {
-    const stableId = await failNativeSend("ship it");
-    takeFailedSendDraft("conv_existing", false);
+  it("keeps the authoritative uncertainty card after identical terminal input", async () => {
+    const stableId = await dropNativeSend("ship it");
     handleSessionEvent({
       type: "session_status",
       conversationId: "conv_existing",
@@ -10198,8 +10215,7 @@ describe("chatStore — delivered-but-unacked send", () => {
 
     commitMirror("independent-terminal-record", "ship it");
 
-    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: false });
-    expect(useChatStore.getState().pendingRetryStableId).toBe(stableId);
+    expect(takeFailedSendDraft("conv_existing", false)).toBeNull();
     expect(errorCards()).toMatchObject([
       { deliveryAttemptId: "unconfirmed-attempt", title: "Message delivery is unconfirmed" },
     ]);
@@ -10223,7 +10239,9 @@ describe("chatStore — delivered-but-unacked send", () => {
     await useChatStore.getState().send("ship it", "agent_xyz");
     expect(takeFailedSendDraft("conv_existing", false)).toMatchObject({ serverRefused: true });
 
-    const stableId = await failNativeSend("ship it");
+    dropEventPosts();
+    await useChatStore.getState().send("ship it", "agent_xyz");
+    const stableId = useChatStore.getState().failedSendDraft!.stableId!;
     takeFailedSendDraft("conv_existing", false);
     commitMirror("retry-record", "ship it");
 
@@ -22236,7 +22254,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
-  it("retracts a restored draft when scrollback finds the only receipt for its lost POST", async () => {
+  it("clears a pending native send when scrollback finds the only receipt for its lost POST", async () => {
     const id = "conv_draft_scrollback";
     const before = userMessage("scrollback_start", "before the gap");
     seedSession(id, [before]);
@@ -22258,8 +22276,13 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     const loop = startStreamPump(id, controller, setState, getState);
     await drainAsync();
     await useChatStore.getState().send("ship it", "agent_xyz");
-    const stableId = takeFailedSendDraft(id, false)!.stableId!;
+    const pendingCard = () =>
+      getState().blocks.find(
+        (block): block is ErrorBlock => block.type === "error" && Boolean(block.unansweredSend),
+      );
+    const stableId = pendingCard()!.unansweredSend!.stableId;
     expect(getState().pendingUserMessages).toEqual([]);
+    expect(takeFailedSendDraft(id, false)).toBeNull();
 
     // No consumed event reaches the stream. Reconnect shows a full window
     // of newer items, leaving the echoed send reachable only by scrollback.
@@ -22271,11 +22294,11 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(sinks).toHaveLength(2);
     expect(getState().hasMoreHistory).toBe(true);
     expect(getState().blocks.some((block) => block.ctx.itemId === mirror.id)).toBe(false);
-    expect(getState().restoredSendDraft).toMatchObject({ stableId, delivered: false });
+    expect(pendingCard()).toBeDefined();
 
     await useChatStore.getState().loadMoreHistory();
     expect(getState().blocks.some((block) => block.ctx.itemId === mirror.id)).toBe(true);
-    expect(getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
+    expect(pendingCard()).toBeUndefined();
     expect(getState().pendingRetryStableId).toBeNull();
 
     const last = sinks[1]!;
@@ -31077,6 +31100,36 @@ describe("a send cut off by a reload", () => {
       recovered: true,
     });
     expect(peekUnsentSend("conv_reload")).toBeNull();
+  });
+
+  it("preserves a posted native send across reload without offering its text for resend", async () => {
+    const id = "conv_reload";
+    const stableId = "stable_reload";
+    seedSession(id, []);
+    rememberUnsentSend(id, {
+      stableId,
+      text: "rerun the failing test",
+      authorId: "user_a",
+      awaitingDelivery: true,
+    });
+
+    await useChatStore.getState().switchTo(id);
+
+    expect(useChatStore.getState().blocks).toMatchObject([
+      { type: "error", level: "info", unansweredSend: { stableId } },
+    ]);
+    expect(takeFailedSendDraft(id, false)).toBeNull();
+
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "native-receipt",
+      itemType: "message",
+      webStableId: stableId,
+      data: { role: "user", content: [{ type: "input_text", text: "rerun the failing test" }] },
+    });
+    expect(peekUnsentSend(id)).toBeNull();
+    expect(useChatStore.getState().blocks.map((block) => block.type)).toEqual(["user_message"]);
+    expect(takeFailedSendDraft(id, false)).toBeNull();
   });
 
   it("retracts a draft a previous page restored once the snapshot holds the mirror naming its send", async () => {

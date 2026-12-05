@@ -480,6 +480,16 @@ export interface ReasoningBlock {
 
 export const ATTACHMENT_UPLOAD_FAILED = "attachment_upload_failed";
 
+export interface SendDraftContent {
+  text: string;
+  files: File[];
+  composerParts?: ComposerDraftPart[];
+  replyDraft?: StoredReplyDraft;
+  sentText?: string;
+  sentReplyDraft?: StoredReplyDraft;
+  viewingDismissed?: boolean;
+}
+
 /**
  * An error during the response.
  *
@@ -510,10 +520,10 @@ export interface ErrorBlock {
   remediation?: string;
   /**
    * The send behind a client-only card whose POST got no answer: the message
-   * may still arrive, and its commit retracts the card. `text` is set on a
-   * native terminal, whose mirrored message carries no stable id.
+   * may still arrive, and its commit retracts the card. A pending native send
+   * holds its draft here until an exact receipt or a refusal names the send.
    */
-  unansweredSend?: { stableId: string; text?: string };
+  unansweredSend?: { stableId: string; text?: string; draft?: SendDraftContent };
   /** Client-only content for retrying an upload that never reached the message POST. */
   failedAttachmentSend?: {
     agentId?: string;
