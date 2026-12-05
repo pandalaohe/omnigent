@@ -1537,6 +1537,7 @@ def _populate_codex_home_config(
     source_dir: Path,
     *,
     minimal_config: bool | None = None,
+    refresh_minimal_config: bool = False,
     inject_hooks: bool = False,
     extend_model_catalog: bool = False,
     supported_efforts: frozenset[str] = CODEX_EFFORTS,
@@ -1589,6 +1590,8 @@ def _populate_codex_home_config(
         skipped.
     :param minimal_config: Copy only auth and provider-routing config when
         ``True``. ``None`` preserves the environment-controlled behavior.
+    :param refresh_minimal_config: Replace an existing minimal config from
+        the source, as required by the persistent model probe.
     :param inject_hooks: Skip the ``hooks.json`` symlink because the caller
         generates a merged regular file (user hooks + Omnigent hooks) at that
         path instead — see :func:`write_codex_hooks_file`. Left ``False`` when
@@ -1780,9 +1783,11 @@ def _populate_codex_home_config(
             continue
         dest_path = target_dir / filename
         synced_copy = filename == "config.toml" and config_sync == "created"
-        if (not synced_copy and (dest_path.exists() or dest_path.is_symlink())) or (
+        existing_copy = (not synced_copy and (dest_path.exists() or dest_path.is_symlink())) or (
             filename == "config.toml" and config_existed
-        ):
+        )
+        refresh_copy = filename == "config.toml" and minimal_config and refresh_minimal_config
+        if existing_copy and not refresh_copy:
             if (
                 filename == "config.toml"
                 and not minimal_config

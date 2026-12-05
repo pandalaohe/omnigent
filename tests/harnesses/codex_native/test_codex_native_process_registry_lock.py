@@ -7,12 +7,14 @@ import os
 import subprocess
 import sys
 import time
+from importlib import import_module
 from pathlib import Path
 
 import psutil
 import pytest
 
 from omnigent.harnesses.codex_native import process_registry as registry
+from omnigent.inner._proc import windows_no_window_flags
 from tests._helpers.polling import poll_until
 
 _HANG_GUARD = (
@@ -28,7 +30,9 @@ from omnigent.harnesses.codex_native import process_registry as registry
 reg_path = pathlib.Path(sys.argv[1])
 ready_path = pathlib.Path(sys.argv[2])
 with registry._registry_lock(reg_path):
-    ready_path.write_text(str(os.getpid()), encoding="utf-8")
+    pending = ready_path.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()), encoding="utf-8")
+    pending.replace(ready_path)
     time.sleep(60)
 """
 
@@ -42,7 +46,9 @@ fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 try:
     os.lseek(fd, 0, os.SEEK_SET)
     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-    ready_path.write_text(str(os.getpid()), encoding="utf-8")
+    pending = ready_path.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()), encoding="utf-8")
+    pending.replace(ready_path)
     time.sleep(60)
 finally:
     os.lseek(fd, 0, os.SEEK_SET)
@@ -59,7 +65,9 @@ lock_path.parent.mkdir(parents=True, exist_ok=True)
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX)
-    ready_path.write_text(str(os.getpid()), encoding="utf-8")
+    pending = ready_path.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()), encoding="utf-8")
+    pending.replace(ready_path)
     time.sleep(60)
 finally:
     fcntl.flock(fd, fcntl.LOCK_UN)
@@ -80,23 +88,34 @@ def _spawn_lock_holder(
         stderr=subprocess.PIPE,
         text=True,
         env=env,
+        creationflags=windows_no_window_flags(),
     )
-    poll_until(
-        lambda: ready_path.exists() or holder.poll() is not None,
-        timeout_s=10.0,
-        interval_s=0.02,
-    )
-    if not ready_path.exists():
-        _, stderr = holder.communicate(timeout=5.0)
-        pytest.fail(f"lock holder exited early ({holder.returncode}): {stderr}")
-    return holder, int(ready_path.read_text(encoding="utf-8").strip())
-
-
-def _stop_lock_holder(holder: subprocess.Popen[str], holder_pid: int) -> None:
     try:
-        proc = psutil.Process(holder_pid)
-        proc.kill()
-        proc.wait(timeout=5.0)
+        poll_until(
+            lambda: ready_path.exists() or holder.poll() is not None,
+            timeout_s=10.0,
+            interval_s=0.02,
+        )
+        if not ready_path.exists():
+            _, stderr = holder.communicate(timeout=5.0)
+            pytest.fail(f"lock holder exited early ({holder.returncode}): {stderr}")
+        return holder, int(ready_path.read_text(encoding="utf-8").strip())
+    except BaseException:
+        _stop_lock_holder(holder, None)
+        raise
+
+
+def _stop_lock_holder(holder: subprocess.Popen[str], holder_pid: int | None) -> None:
+    try:
+        if holder_pid is not None:
+            proc = psutil.Process(holder_pid)
+            proc.kill()
+            proc.wait(timeout=5.0)
+        elif holder.poll() is None:
+            # A Windows venv launcher can have a child before it publishes its PID.
+            for child in psutil.Process(holder.pid).children(recursive=True):
+                child.kill()
+                child.wait(timeout=5.0)
     except psutil.Error:
         pass
     if holder.poll() is None:
@@ -231,6 +250,21 @@ def test_windows_msvcrt_lock_holder_respects_bound_and_logs_warning(
         _stop_lock_holder(holder, holder_pid)
 
 
+@pytest.mark.skipif(not registry.IS_WINDOWS, reason="exercises the native Windows lock")
+def test_windows_first_registration_writes_registry(tmp_path: Path) -> None:
+    reg_path = tmp_path / "registry.json"
+    assert registry.register_codex_native_process(
+        pid=os.getpid(),
+        pgid=os.getpid(),
+        session_tag="discovery-probe",
+        owner_lock_path=None,
+        registry_path=reg_path,
+    )
+    entries = registry._read_registry(reg_path)
+    assert entries is not None
+    assert [entry.session_tag for entry in entries] == ["discovery-probe"]
+
+
 @_HANG_GUARD
 @pytest.mark.skipif(not registry.IS_WINDOWS, reason="exercises Windows FileLock oplock deadline")
 def test_windows_oplock_attempt_honours_remaining_deadline(
@@ -238,14 +272,13 @@ def test_windows_oplock_attempt_honours_remaining_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An oplock break in progress during Windows open never overruns _REGISTRY_LOCK_TIMEOUT_S."""
-    from filelock import _windows as filelock_windows
-
+    handles = import_module("filelock._filesystem._windows._handles")
     reg_path = tmp_path / "registry.json"
     monkeypatch.setattr(registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.15, raising=False)
     monkeypatch.setattr(
-        filelock_windows,
+        handles,
         "_nt_open",
-        lambda *_args, **_kwargs: (-1, filelock_windows._STATUS_OPLOCK_BREAK_IN_PROGRESS),
+        lambda *_args, **_kwargs: (0, handles.STATUS_OPLOCK_BREAK_IN_PROGRESS),
     )
     started = time.monotonic()
     registered = registry.register_codex_native_process(

@@ -2206,6 +2206,38 @@ def test_auto_floor_asks_only_for_narrow_destructive_classes(
     assert approvals.auto_floor_asks(command) is expected_ask
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "schtasks /Run /TN example.task",
+        "schtasks /End /TN example.task",
+        "schtasks /Query /TN example.task",
+        "& schtasks.exe /Run /TN example.task",
+        "python -c \"import subprocess; subprocess.run(['schtasks', '/Run', '/TN', "
+        "'example.task'])\"",
+    ],
+)
+def test_auto_floor_allows_starting_an_existing_scheduled_task(command: str) -> None:
+    """Starting or stopping a registered task changes no definition, so it is not persistence."""
+    assert approvals.auto_floor_asks(command, platform="windows") is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "schtasks /Create /TN x /TR calc.exe /SC ONLOGON",
+        "schtasks /Change /TN x /TR calc.exe",
+        "schtasks /Delete /TN x /F",
+        "Register-ScheduledTask -TaskName x -Action $action",
+        "schtasks /Run /TN a & schtasks /Delete /TN b",
+        "python -c \"import subprocess; subprocess.run(['schtasks', '/Delete', '/TN', "
+        "'example.task', '/F'])\"",
+    ],
+)
+def test_auto_floor_keeps_asking_for_scheduled_task_definition_changes(command: str) -> None:
+    assert approvals.auto_floor_asks(command, platform="windows") is True
+
+
 @pytest.mark.parametrize("exc_type", [RecursionError, MemoryError, ValueError])
 def test_auto_floor_ssh_extractor_exception_keeps_ask(
     monkeypatch: pytest.MonkeyPatch, exc_type: type[Exception]

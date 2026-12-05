@@ -506,9 +506,11 @@ async def test_probe_codex_model_options_probes_every_launch_shape(
         assert model_catalog_store.read_catalog("codex-native", ambient_fingerprint) is None
 
 
+@pytest.mark.parametrize("picker_config", ["", 'model = "configured-model"\n'])
 def test_probe_codex_home_bridges_provider_tables_and_credential(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    picker_config: str,
 ) -> None:
     """The probe home carries the provider tables its overrides name.
 
@@ -538,9 +540,10 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
 
     home = codex_native_app_server._probe_codex_home(['model_provider="Databricks"'])
 
-    config = (home / "config.toml").read_text()
-    assert "[model_providers.Databricks]" in config
-    assert "https://ws.example/serving-endpoints" in config
+    config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+    assert config["model_providers"] == {
+        "Databricks": {"base_url": "https://ws.example/serving-endpoints"}
+    }
     # The credential the account's catalog is gated on, in either spelling.
     assert (home / ".credentials.json").samefile(source / ".credentials.json")
     # Minimal: no MCPs to boot and no hooks to fire during a probe.
@@ -549,11 +552,96 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
 
     # A persistent home must re-read an edited source config, not pin the
     # tables copied on first use.
-    (source / "config.toml").write_text(
-        'model_provider = "Other"\n\n[model_providers.Other]\nbase_url = "https://two.example"\n'
+    source_config = source / "config.toml"
+    source_config.write_text(
+        picker_config + 'model_provider = "Databricks"\n'
+        'openai_base_url = "https://fallback.example/v1"\n'
+        '\n[model_providers.Databricks]\nbase_url = "https://two.example"\n'
+        '\n[profiles.work]\nmodel_provider = "Databricks"\n'
+        '\n[mcp_servers.x]\ncommand = "sleep"\n'
     )
-    home = codex_native_app_server._probe_codex_home(['model_provider="Databricks"'])
-    assert "https://two.example" in (home / "config.toml").read_text()
+    for _ in range(2):
+        assert codex_native_app_server._probe_codex_home(['model_provider="Databricks"']) == home
+        config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+        assert config["model_provider"] == "Databricks"
+        assert config["model_providers"] == {"Databricks": {"base_url": "https://two.example"}}
+        assert config["openai_base_url"] == "https://fallback.example/v1"
+        assert config["profiles"] == {"work": {"model_provider": "Databricks"}}
+        assert "mcp_servers" not in config
+        assert config.get("model") == tomllib.loads(picker_config).get("model")
+
+    source_config.unlink()
+    codex_native_app_server._probe_codex_home(['model_provider="Databricks"'])
+    assert not (home / "config.toml").exists()
+
+
+@pytest.mark.parametrize("external_config", [None, 'model = "external-model"\n'])
+def test_probe_codex_home_defers_when_config_changes_during_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    external_config: str | None,
+) -> None:
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.util import codex_home_lock
+
+    source = tmp_path / ".codex"
+    source.mkdir()
+    source_config = source / "config.toml"
+    source_config.write_text('openai_base_url = "https://one.example"\n')
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    target = codex_native_app_server._probe_codex_home(()) / "config.toml"
+    source_config.write_text('openai_base_url = "https://two.example"\n')
+
+    replace_config = codex_home_lock.replace_config
+
+    def change_before_replace(
+        temporary: str | Path, path: Path, *, expected=codex_home_lock._UNSET
+    ) -> None:
+        if path == target:
+            if external_config is None:
+                target.unlink()
+            else:
+                target.write_text(external_config)
+        replace_config(temporary, path, expected=expected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(codex_home_lock, "replace_config", change_before_replace)
+        with pytest.raises(codex_home_lock.ConfigChanged):
+            codex_native_app_server._probe_codex_home(())
+
+    if external_config is None:
+        assert not target.exists()
+    else:
+        assert target.read_text() == external_config
+    codex_native_app_server._probe_codex_home(())
+    assert "https://two.example" in target.read_text()
+
+
+async def test_codex_launch_catalog_defers_when_probe_home_is_busy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.util.codex_home_lock import HomeBusy
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    warn_once = Mock()
+    monkeypatch.setattr(codex_native_app_server, "log_once", warn_once)
+
+    lock = Mock(side_effect=HomeBusy)
+    monkeypatch.setattr(codex_native_app_server, "home_lock", lock)
+    launch = NativeCodexLaunch(config_overrides=[], model=None, profile=None)
+
+    assert (
+        await codex_native_app_server.codex_launch_catalog(codex_path="/test/codex", launch=launch)
+        is None
+    )
+    warn_once.assert_not_called()
+    lock.assert_called_once()
+    assert 0 < lock.call_args.kwargs["timeout"] <= 2.0
 
 
 async def test_discovery_stderr_tail_is_bounded_and_redacted() -> None:
