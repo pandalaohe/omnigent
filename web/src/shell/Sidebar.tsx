@@ -439,10 +439,12 @@ import {
   SessionEnvironmentLabel,
   SessionHarnessIcon,
   sessionLocationLabel,
+  sessionLocationTitle,
   sessionRepoName,
   SessionUpdatedLabel,
   useSessionBranch,
 } from "./sessionRowMeta";
+import { useHostAliases, type HostAliases } from "@/hooks/useHostAliases";
 import { AutomationSourcesDeleteNotice } from "@/components/scheduled/AutomationSourceDeleteNotice";
 import {
   canCreateAutomationFromSession,
@@ -8471,16 +8473,19 @@ function SessionFamilyDetail({
 function LegacySessionTooltipContent({
   conversation,
   hostsById,
+  hostAliases,
   hasError,
   shared,
   familyDetail,
 }: {
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
+  hostAliases: HostAliases;
   hasError: boolean;
   shared: SessionSharing | null;
   familyDetail?: ReactNode;
 }) {
+  const location = sessionLocationLabel(conversation, hostsById, hostAliases);
   return (
     <TooltipContent
       side="right"
@@ -8503,7 +8508,9 @@ function LegacySessionTooltipContent({
         className="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground"
       >
         <LaptopIcon aria-hidden className="size-3.5 shrink-0" />
-        <span className="truncate">{sessionLocationLabel(conversation, hostsById)}</span>
+        <span className="truncate" title={sessionLocationTitle(conversation, hostsById, location)}>
+          {location}
+        </span>
       </p>
       {conversation.workspace && (
         <p
@@ -8595,6 +8602,7 @@ function SessionWorkspaceDetail({ workspace }: { workspace: string }) {
 function SessionTooltipContent({
   conversation,
   hostsById,
+  hostAliases,
   hasError,
   shared,
   familyDetail,
@@ -8602,17 +8610,20 @@ function SessionTooltipContent({
 }: {
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
+  hostAliases: HostAliases;
   hasError: boolean;
   shared: SessionSharing | null;
   familyDetail?: ReactNode;
   familyParentId?: string;
 }) {
   const serverInfo = useContext(ServerInfoContext);
+  const location = sessionLocationLabel(conversation, hostsById, hostAliases);
   if (!isFeatureEnabled(serverInfo, "sidebar_grouping_ui")) {
     return (
       <LegacySessionTooltipContent
         conversation={conversation}
         hostsById={hostsById}
+        hostAliases={hostAliases}
         hasError={hasError}
         shared={shared}
         familyDetail={familyDetail}
@@ -8638,7 +8649,12 @@ function SessionTooltipContent({
         <SessionHarnessIcon conversation={conversation} testId="session-tooltip-harness" />
         <span data-testid="session-tooltip-location" className="flex min-w-0 items-center gap-1.5">
           <LaptopIcon aria-hidden className="size-3.5 shrink-0" />
-          <span className="truncate">{sessionLocationLabel(conversation, hostsById)}</span>
+          <span
+            className="truncate"
+            title={sessionLocationTitle(conversation, hostsById, location)}
+          >
+            {location}
+          </span>
         </span>
       </p>
       <SessionTooltipDetails
@@ -8756,6 +8772,7 @@ function ConversationRowImpl({
   const desktopCommands = useAvailableDesktopCommands();
   const sessionShortcuts = isActive ? desktopCommands : NO_DESKTOP_COMMANDS;
   const hostsById = useContext(HostsByIdContext);
+  const hostAliases = useHostAliases();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   // A client-only `temp:` row (navigate-first create window): no server session
@@ -9547,6 +9564,7 @@ function ConversationRowImpl({
             <SessionTooltipContent
               conversation={conversation}
               hostsById={hostsById}
+              hostAliases={hostAliases}
               hasError={sessionState?.kind === "error"}
               shared={sharing}
               familyDetail={familyDetail}
@@ -9608,6 +9626,7 @@ function ConversationRowImpl({
           <SessionTooltipContent
             conversation={conversation}
             hostsById={hostsById}
+            hostAliases={hostAliases}
             hasError={sessionState?.kind === "error"}
             shared={sharing}
             familyDetail={familyDetail}

@@ -3354,6 +3354,26 @@ describe("ApprovalCard — mirrored source line", () => {
       "From child session auth-fix",
     );
   });
+
+  it("names the host by its short name with the full name in the title", () => {
+    localStorage.setItem(
+      "omnigent:task-board-preferences",
+      JSON.stringify({ hostAliases: { host1: "lab" } }),
+    );
+    render(
+      <ApprovalCard
+        {...props}
+        status="responded"
+        response={{ action: "accept" }}
+        targetSessionId="child1"
+        source={{ ...source, host: "desktop-lab.example.test" }}
+      />,
+    );
+
+    const line = screen.getByTestId("approval-card-source");
+    expect(line.textContent).toContain("Claude Code @ desktop");
+    expect(within(line).getByTitle("Claude Code @ desktop-lab.example.test")).toBeVisible();
+  });
 });
 
 describe("ElicitationCard — prompts mirrored from a sub-agent", () => {

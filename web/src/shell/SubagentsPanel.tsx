@@ -65,6 +65,7 @@ import {
 } from "@/hooks/useChildSessions";
 import { useStopSession, type Conversation } from "@/hooks/useConversations";
 import { useHosts, type Host } from "@/hooks/useHosts";
+import { hostShortLabel, useHostAliases, type HostAliases } from "@/hooks/useHostAliases";
 import { useHostColorPreferences } from "@/hooks/useHostColorPreferences";
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
@@ -203,8 +204,13 @@ function ChildRowActions({ childId, className }: { childId: string; className?: 
   );
 }
 
-function hostNameForHost(hostId: string | null | undefined, hosts: Map<string, Host>): string {
-  return hostDisplayName(hostId, hostId ? hosts.get(hostId) : undefined);
+function hostNameForHost(
+  hostId: string | null | undefined,
+  hosts: Map<string, Host>,
+  aliases: HostAliases,
+): string {
+  const host = hostId ? hosts.get(hostId) : undefined;
+  return hostShortLabel(host, aliases, hostDisplayName(hostId, host));
 }
 
 type AgentRowIcon = ComponentType<SVGProps<SVGSVGElement>>;
@@ -299,7 +305,9 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
     () => new Map((hosts ?? []).map((host) => [host.host_id, host])),
     [hosts],
   );
-  const hostNameFor = (hostId: string | null | undefined) => hostNameForHost(hostId, hostsById);
+  const hostAliases = useHostAliases();
+  const hostNameFor = (hostId: string | null | undefined) =>
+    hostNameForHost(hostId, hostsById, hostAliases);
   // The root's own harness-subagent mirrors get their own collapsed zone;
   // the ACTIVE zone, its counts, and the host/cwd grouping see real
   // sessions only.
@@ -411,6 +419,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             key={group.hostId}
             group={group}
             hostName={hostNameFor(group.hostId)}
+            title={hostDisplayName(group.hostId, hostsById.get(group.hostId))}
             collapsed={collapsedHosts[group.hostId] ?? false}
             onToggleHost={() =>
               setCollapsedHosts((current) => ({
@@ -528,6 +537,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
 function HostGroupRows({
   group,
   hostName,
+  title,
   collapsed,
   onToggleHost,
   collapsedCwds,
@@ -542,6 +552,7 @@ function HostGroupRows({
 }: {
   group: ChildHostGroup;
   hostName: string;
+  title: string;
   collapsed: boolean;
   onToggleHost: () => void;
   collapsedCwds: Record<string, boolean>;
@@ -578,7 +589,9 @@ function HostGroupRows({
             className="host-color size-2 shrink-0 rounded-full"
             style={{ ...hostColorStyle(color), backgroundColor: "var(--host-color)" }}
           />
-          <span className="truncate">{hostName}</span>
+          <span className="truncate" title={hostName === title ? undefined : title}>
+            {hostName}
+          </span>
           <span className="shrink-0 font-normal text-muted-foreground">{group.count}</span>
         </button>
       </li>

@@ -6,6 +6,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { RailAgentBadge, childAgentDisplay } from "@/components/RailAgentBadge";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
 import { useHosts } from "@/hooks/useHosts";
+import { hostShortLabel, useHostAliases } from "@/hooks/useHostAliases";
 import { copyText } from "@/lib/clipboard";
 import { hostDisplayName } from "@/lib/hostColors";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
@@ -162,9 +163,14 @@ export function ConversationBreadcrumb({
       null)
     : null;
   const { data: hosts } = useHosts({ enabled: isChildSession && childSession != null });
+  const hostAliases = useHostAliases();
   const childHostId = childSession?.host_id ?? null;
   const childHost = childHostId ? hosts?.find((host) => host.host_id === childHostId) : undefined;
-  const childHostName = hostDisplayName(childHostId, childHost);
+  const childHostName = hostShortLabel(
+    childHost,
+    hostAliases,
+    hostDisplayName(childHostId, childHost),
+  );
   const childDisplay = childSession ? childAgentDisplay(childSession) : null;
   const compactBack = compact || isIOSShell() || isAndroidShell();
   const { nativeMobileHeaderMode } = useSessionNavigationPreferences();

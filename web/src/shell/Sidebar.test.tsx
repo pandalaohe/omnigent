@@ -2311,10 +2311,10 @@ describe("Sidebar session list", () => {
 
   it.each([
     {
-      title: "resolved remote host name",
+      title: "resolved remote host short name",
       hostId: "host_remote",
-      hosts: [{ host_id: "host_remote", name: "Build Mac", sandbox_provider: null }],
-      expected: "Build Mac",
+      hosts: [{ host_id: "host_remote", name: "desktop-lab.example.test", sandbox_provider: null }],
+      expected: "desktop",
     },
     {
       title: "sandbox provider label",
@@ -5922,9 +5922,10 @@ describe("Sidebar view options", () => {
     fireEvent.click(screen.getByTestId("session-show-environment"));
     fireEvent.click(screen.getByTestId("session-show-updated"));
 
-    // Environment text is available to screen readers without widening the metadata row.
-    expect(within(row).getByTestId("session-row-meta")).toHaveTextContent("Remote·fix/retries");
-    expect(within(row).getByText("Remote")).toHaveClass("sr-only");
+    // Environment text is available to screen readers without widening the metadata row,
+    // and names the host by its short name rather than a generic "Remote".
+    expect(within(row).getByTestId("session-row-meta")).toHaveTextContent("Build Ma·fix/retries");
+    expect(within(row).getByText("Build Ma")).toHaveClass("sr-only");
     expect(within(row).getByTestId("session-row-updated")).toHaveTextContent("2m");
     // With a second line, the controls and the timestamp stay on the title line.
     expect(controls()).toHaveClass("top-4", "md:top-3.5");
@@ -6603,9 +6604,9 @@ describe("sidebar_grouping_ui release flag", () => {
         pointerType: "mouse",
       });
       const tooltip = await screen.findByTestId("session-tooltip-content");
-      expect(within(tooltip).getByTestId("session-tooltip-location")).toHaveTextContent(
-        "Build box",
-      );
+      expect(within(tooltip).getByTestId("session-tooltip-location")).toHaveTextContent("Build bo");
+      // The short name keeps the full host name one hover away.
+      expect(within(tooltip).getByTitle("Build box")).toHaveTextContent("Build bo");
       expect(within(tooltip).queryByTestId("session-tooltip-harness")).toBeNull();
       expect(usePullRequestInfoMock).not.toHaveBeenCalled();
     },

@@ -69,6 +69,7 @@ import {
   useApprovesOnHotkey,
 } from "@/hooks/useApproveHotkey";
 import { useDescendantSession } from "@/hooks/useChildSessions";
+import { useHostAliases } from "@/hooks/useHostAliases";
 import { useSession } from "@/hooks/useSession";
 import { BRAIN_HARNESS_LABELS } from "@/lib/agentLabels";
 import {
@@ -103,6 +104,7 @@ import {
 } from "@/components/chat/conversationScope";
 import { AskUserQuestionForm, type AskUserQuestionAnswers } from "./AskUserQuestionForm";
 import { ElicitationMessage } from "./ElicitationMessage";
+import { hostLabel } from "@/pages/taskBoard/boardTags";
 import { MOBILE_CHOICE_CLASS, MOBILE_CHOICE_LIST_CLASS } from "./mobileChoiceClasses";
 import {
   type ElicitationAnswers,
@@ -168,14 +170,17 @@ function questionPromptTitle(
 /**
  * Provenance line for a card mirrored from a child session:
  * `From child session <label> · <agent> @ <host> · <cwd>`, dropping the parts
- * that could not be resolved. The cwd is monospace and carries the full
- * path in its `title` so a narrow card can truncate visually.
+ * that could not be resolved. The host is shown by its short name (the full
+ * name in its `title`), and the cwd is monospace with the full path in its
+ * `title` so a narrow card can truncate visually.
  */
 function ElicitationSourceLine({ source }: { source: ElicitationSource }) {
+  const hostAliases = useHostAliases();
+  const host = source.host ? hostLabel({ name: source.host }, hostAliases) : "";
   const provenance: string[] = [];
-  if (source.agent && source.host) provenance.push(`${source.agent} @ ${source.host}`);
+  if (source.agent && host) provenance.push(`${source.agent} @ ${host}`);
   else if (source.agent) provenance.push(source.agent);
-  else if (source.host) provenance.push(source.host);
+  else if (host) provenance.push(host);
   return (
     <p
       data-testid="approval-card-source"
@@ -183,7 +188,16 @@ function ElicitationSourceLine({ source }: { source: ElicitationSource }) {
     >
       <span>From child session {source.label}</span>
       {provenance.map((part) => (
-        <span key={part}>· {part}</span>
+        <span
+          key={part}
+          title={
+            host !== source.host
+              ? [source.agent, source.host].filter(Boolean).join(" @ ")
+              : undefined
+          }
+        >
+          · {part}
+        </span>
       ))}
       {source.cwd && (
         <span>

@@ -8,6 +8,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import type { Host } from "@/hooks/useHosts";
 import { matchWorktree } from "@/hooks/useHostWorktrees";
 import { useNow } from "@/hooks/useNow";
+import { useHostAliases, hostShortLabel, type HostAliases } from "@/hooks/useHostAliases";
 import { useSessionWorktrees } from "@/hooks/useSessionWorktrees";
 import { sandboxOptionLabel } from "@/lib/capabilities";
 import {
@@ -27,34 +28,54 @@ import {
 import { useDesktopHostId } from "@/lib/desktopHostId";
 import { getConversationAgentType } from "./sidebarNav";
 
-/** Where a session runs: local machine, a sandbox provider, or the host's name (id while unresolved). */
+/**
+ * Where a session runs: local machine, a sandbox provider, or the host's short
+ * name (id while unresolved). Callers showing the label pass the full name as
+ * the element's `title`.
+ */
 export function sessionLocationLabel(
   conversation: Conversation,
   hostsById: ReadonlyMap<string, Host>,
+  aliases: HostAliases = {},
 ): string {
   if (!conversation.host_id) return "Local machine";
   const host = hostsById.get(conversation.host_id);
   return host?.sandbox_provider
     ? sandboxOptionLabel(host.sandbox_provider)
-    : (host?.name ?? conversation.host_id);
+    : hostShortLabel(host, aliases, conversation.host_id);
 }
 
-/** A row's short environment: the sandbox type, this device, or "Remote"; the tooltip names the host. */
+/**
+ * The full host name a short label stands for, for the label's `title`; null
+ * when it would repeat the label (local machine, unresolved id).
+ */
+export function sessionLocationTitle(
+  conversation: Conversation,
+  hostsById: ReadonlyMap<string, Host>,
+  label: string,
+): string | undefined {
+  const host = conversation.host_id ? hostsById.get(conversation.host_id) : undefined;
+  return host?.name && host.name !== label ? host.name : undefined;
+}
+
+/** A row's short environment: the sandbox type, this device, or the host's short name. */
 function sessionEnvironmentLabel(
   conversation: Conversation,
   hostsById: ReadonlyMap<string, Host>,
   desktopHostId: string | null,
+  aliases: HostAliases,
 ): string {
   const hostId = conversation.host_id;
-  if (!hostId || hostsById.get(hostId)?.sandbox_provider) {
-    return sessionLocationLabel(conversation, hostsById);
+  const host = hostId ? hostsById.get(hostId) : undefined;
+  if (!hostId || host?.sandbox_provider) {
+    return sessionLocationLabel(conversation, hostsById, aliases);
   }
   const onlineHostIds = [...hostsById.values()]
     .filter((h) => h.status === "online" && !h.sandbox_provider)
     .map((h) => h.host_id);
   return hostId === resolveThisMachineHostId(desktopHostId, isCurrentServerLocal(), onlineHostIds)
     ? localMachineLabel(navigator.userAgent)
-    : "Remote";
+    : hostShortLabel(host, aliases, "Remote");
 }
 
 /** A managed-sandbox session's repo name from its first `omnigent.sandbox.repo` label; null otherwise. */
@@ -94,7 +115,8 @@ export function SessionEnvironmentLabel({
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
 }) {
-  return sessionEnvironmentLabel(conversation, hostsById, useDesktopHostId());
+  const aliases = useHostAliases();
+  return sessionEnvironmentLabel(conversation, hostsById, useDesktopHostId(), aliases);
 }
 
 // Its own component so only rows showing the timestamp subscribe to the shared clock.

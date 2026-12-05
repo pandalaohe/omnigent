@@ -693,6 +693,32 @@ describe("ChatHeader — conversation breadcrumb", () => {
     expect(screen.queryByTestId("rail-agent-badge")).toBeNull();
   });
 
+  it("uses the host alias in the child placement chip", () => {
+    localStorage.setItem(
+      "omnigent:task-board-preferences",
+      JSON.stringify({ hostAliases: { h1: "lab" } }),
+    );
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "child-9",
+      isChildSession: true,
+      conversationTitle: "Peer relay",
+      titleLinkTo: "/c/parent-123",
+      childSession: {
+        id: "child-9",
+        title: "researcher:auth",
+        agent_name: "researcher",
+        host_id: "h1",
+        labels: {},
+      },
+      childCwd: "/opt/work/project/x/y/z",
+    });
+
+    expect(screen.getByTestId("breadcrumb-child-placement")).toHaveTextContent(
+      "researcher @ lab · /opt/work/project/x/y/z",
+    );
+  });
+
   it("copies the full child cwd when the placement chip is clicked", () => {
     renderHeader({
       sidebarOpen: true,
