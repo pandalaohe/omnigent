@@ -1,6 +1,85 @@
 .tb-sessions {
   margin-top: 22px;
 }
+.tb-page .tb-hostbox b,
+.tb-resource-panel .tb-host-grid h3 {
+  font-size: 13.5px;
+}
+.tb-attention-order {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 6px;
+  color: var(--muted-foreground);
+}
+.tb-attention-order select {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: var(--background);
+  color: var(--foreground);
+}
+.tb-attention-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.tb-attention-list time {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  max-width: 8ch;
+  text-align: end;
+}
+.tb-attention-actions {
+  max-width: 15ch;
+}
+.tb-attention-actions a,
+.tb-attention-request {
+  font-size: 13px;
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.tb-attention-request {
+  max-width: 11ch;
+}
+.tb-session-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.tb-session-project > h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.tb-session-project + .tb-session-project {
+  margin-top: 12px;
+}
+.tb-session-older {
+  display: inline-block;
+  margin: 4px 12px 8px;
+  font-size: 12px;
+  color: var(--link);
+  text-decoration: underline;
+}
+.tb-session-group :is(.child, .archived) {
+  margin-inline-start: min(2.4rem, calc(var(--tb-session-depth, 0) * 0.6rem));
+}
+@media (max-width: 480px) {
+  .tb-attention-list > li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tb-attention-actions {
+    justify-self: end;
+    max-width: 100%;
+    padding-bottom: 8px;
+  }
+}
 .tb-session-group {
   border: 1px solid var(--border);
   border-radius: 11px;

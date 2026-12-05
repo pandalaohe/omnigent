@@ -98,6 +98,40 @@ describe("useMessageDeepLink", () => {
     vi.useRealTimers();
   });
 
+  it("scrolls to a live elicitation once the card is present", () => {
+    document.body.innerHTML = '<section id="transcript"></section>';
+    const root = document.querySelector("#transcript")!;
+    const { rerender } = renderHook(
+      ({ ready }) => useMessageDeepLink("conv_1", { root, pendingElicitationReady: ready }),
+      {
+        initialProps: { ready: false },
+        wrapper: wrapperFor("/c/conv_1?elicitation=question-1"),
+      },
+    );
+    expect(scrollSpy).not.toHaveBeenCalled();
+    root.innerHTML = '<div data-elicitation-id="question-1" data-message-id="question-1"></div>';
+    rerender({ ready: true });
+
+    expect(scrollSpy).toHaveBeenCalledOnce();
+    act(() => vi.advanceTimersByTime(SETTLE_MS));
+    expect(useChatStore.getState().flashItemId).toBe("question-1");
+  });
+
+  it("opens a normal transcript for a gone elicitation without loading history", () => {
+    const { loadMoreHistory } = useChatStore.getState();
+    const loadMore = vi.fn();
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory: loadMore });
+    try {
+      renderHook(() => useMessageDeepLink("conv_1"), {
+        wrapper: wrapperFor("/c/conv_1?elicitation=gone"),
+      });
+      expect(loadMore).not.toHaveBeenCalled();
+      expect(scrollSpy).not.toHaveBeenCalled();
+    } finally {
+      useChatStore.setState({ loadMoreHistory });
+    }
+  });
+
   it("scrolls to and flashes the message within its transcript from ?message=", () => {
     document.body.innerHTML = `
       <section id="transcript"><div data-message-id="msg_1">hello</div></section>

@@ -426,20 +426,20 @@ it("shows file short names, deduplicates paths, folds old versions and reports c
       }}
     />,
   );
-  const file = screen.getByTitle(path);
+  const file = screen.getByTitle(`Unknown host:${path}`);
   expect(file.textContent).toContain("task placement");
-  expect(screen.getAllByTitle(path)).toHaveLength(1);
+  expect(screen.getAllByTitle(`Unknown host:${path}`)).toHaveLength(1);
   expect(screen.getByText("ENG-42").closest("dd")?.className).toBe("tb-source-monospace");
   expect(screen.queryByText("Snapshot event age")).toBeNull();
-  expect(screen.queryByTitle(previous)).toBeNull();
+  expect(screen.queryByTitle(`Unknown host:${previous}`)).toBeNull();
   fireEvent.click(file);
   await screen.findByText("Copied");
-  expect(writeText).toHaveBeenCalledWith(path);
+  expect(writeText).toHaveBeenCalledWith(`Unknown host:${path}`);
   writeText.mockRejectedValueOnce(Error("denied"));
   fireEvent.click(file);
   await screen.findByText("Copy failed — try again");
   fireEvent.click(screen.getByRole("button", { name: "Older versions (1)" }));
-  expect(within(screen.getByTitle(previous)).getByText("v1")).toBeTruthy();
+  expect(within(screen.getByTitle(`Unknown host:${previous}`)).getByText("v1")).toBeTruthy();
 });
 
 it("activates artifact copy by keyboard and hides placeholder path actions", async () => {
@@ -463,10 +463,42 @@ it("activates artifact copy by keyboard and hides placeholder path actions", asy
   await user.tab();
   expect(screen.getByRole("textbox", { name: "Search files" })).toHaveFocus();
   await user.tab();
-  expect(document.activeElement).toBe(screen.getByTitle(path));
+  expect(document.activeElement).toBe(screen.getByTitle(`Unknown host:${path}`));
   await user.keyboard("{Enter}");
   await screen.findByText("Copied");
-  expect(writeText).toHaveBeenCalledWith(path);
+  expect(writeText).toHaveBeenCalledWith(`Unknown host:${path}`);
   await user.keyboard(" ");
   expect(writeText).toHaveBeenCalledTimes(2);
+});
+
+it("offers file-panel navigation only on the matching linked session and copies the full host", async () => {
+  const { TaskSourceDetails } = await import("./TaskSourceDetails");
+  const host = "workstation.example.test";
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  render(
+    <MemoryRouter>
+      <TaskSourceDetails
+        aliases={{ "station-id": "bench" }}
+        hosts={[{ host_id: "station-id", name: host }]}
+        openSessions={new Map([[host, "linked"]])}
+        fallbackHost="desk.example.test"
+        display={{
+          version: 1,
+          rows: [
+            { id: "path-0", label: "Notes", value: "/workspace/notes.md", file: { host } },
+            { id: "path-1", label: "Notes", value: "/workspace/notes.md" },
+          ],
+        }}
+      />
+    </MemoryRouter>,
+  );
+  const panelLink = screen.getByRole("link", { name: "Open file in panel" });
+  expect(panelLink).toHaveAttribute("href", "/c/linked?file=%2Fworkspace%2Fnotes.md");
+  const matching = screen.getByTitle(`${host}:/workspace/notes.md`);
+  expect(within(matching).getByText("bench")).toHaveAttribute("title", host);
+  expect(screen.getByTitle("desk.example.test:/workspace/notes.md")).toBeTruthy();
+  fireEvent.click(matching);
+  await screen.findByText("Copied");
+  expect(writeText).toHaveBeenCalledWith(`${host}:/workspace/notes.md`);
 });

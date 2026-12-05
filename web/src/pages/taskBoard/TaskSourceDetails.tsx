@@ -7,18 +7,31 @@ import { t, formatDate } from "./taskBoardText";
 import { isBlankDetailValue } from "./taskBoardPresentation";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
 import { Input } from "@/components/ui/input";
+import { Link } from "@/lib/routing";
+import { boardExitProps } from "@/lib/boardFrame";
+import { hostLabel } from "./boardTags";
 
 export function TaskSourceDetails({
   display,
   hasParent = false,
+  part,
+  fallbackHost,
+  openSessions,
+  hosts,
+  aliases,
 }: {
   display?: TaskDisplay;
   hasParent?: boolean;
+  part?: "files" | "details";
+  fallbackHost?: string;
+  openSessions?: ReadonlyMap<string, string>;
+  hosts?: { name: string; host_id: string }[];
+  aliases?: Record<string, string>;
 }) {
   const [oldFiles, setOldFiles] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
   const [linkQuery, setLinkQuery] = useState("");
-  const files = boardFiles(display?.rows ?? []),
+  const files = part === "details" ? [] : boardFiles(display?.rows ?? [], fallbackHost),
     current = files.filter((file) => !file.old),
     old = files.filter((file) => file.old);
   const visibleCurrent = current.filter((file) =>
@@ -27,31 +40,58 @@ export function TaskSourceDetails({
   const visibleOld = old.filter((file) =>
     file.path.toLowerCase().includes(fileQuery.trim().toLowerCase()),
   );
-  const visibleLinks = (display?.links ?? []).filter((link) =>
+  const links = part === "files" ? [] : (display?.links ?? []);
+  const visibleLinks = links.filter((link) =>
     `${link.label} ${link.href}`.toLowerCase().includes(linkQuery.trim().toLowerCase()),
   );
-  const badges = display?.badges?.filter((badge) => !["state", "series"].includes(badge.id)) ?? [];
+  const badges =
+    part === "files"
+      ? []
+      : (display?.badges?.filter((badge) => !["state", "series"].includes(badge.id)) ?? []);
   const rows =
-    display?.rows?.filter(
-      (row) =>
-        !isBlankDetailValue(row.value) &&
-        !isFileDetailRow(row) &&
-        row.id !== "event_age" &&
-        !(
-          row.id === "parent" &&
-          (hasParent || display.relations?.some((edge) => edge.kind === "parent"))
-        ),
-    ) ?? [];
-  if (!display || !(badges.length || rows.length || files.length || display.links?.length))
-    return null;
+    part === "files"
+      ? []
+      : (display?.rows?.filter(
+          (row) =>
+            !isBlankDetailValue(row.value) &&
+            !isFileDetailRow(row) &&
+            row.id !== "event_age" &&
+            !(
+              row.id === "parent" &&
+              (hasParent || display.relations?.some((edge) => edge.kind === "parent"))
+            ),
+        ) ?? []);
+  if (!display || !(badges.length || rows.length || files.length || links.length)) return null;
+  const renderFile = (file: ReturnType<typeof boardFiles>[number]) => (
+    <FilePath
+      key={file.key}
+      file={file}
+      nickname={
+        file.host &&
+        hostLabel(
+          {
+            id: hosts?.find((host) => host.name === file.host)?.host_id,
+            name: file.host,
+          },
+          aliases ?? {},
+        )
+      }
+      sessionId={file.host ? openSessions?.get(file.host) : undefined}
+    />
+  );
   return (
-    <section aria-label={t("detail.sourceDetails")} className="tb-source-details">
-      <h4>{t("detail.sourceDetails")}</h4>
+    <section
+      aria-label={t(part === "files" ? "detail.files" : "detail.sourceDetails")}
+      className="tb-source-details"
+    >
+      <h4>{t(part === "files" ? "detail.files" : "detail.sourceDetails")}</h4>
       {!!files.length && (
         <div className="tb-files">
-          <h5>
-            {t("visual.files")} <small>{current.length}</small>
-          </h5>
+          {part !== "files" && (
+            <h5>
+              {t("visual.files")} <small>{current.length}</small>
+            </h5>
+          )}
           <Input
             aria-label={t("detail.searchFiles")}
             placeholder={t("detail.searchFiles")}
@@ -61,11 +101,7 @@ export function TaskSourceDetails({
           <p className="text-xs text-muted-foreground">
             {t("detail.searchResults", { shown: visibleCurrent.length, total: current.length })}
           </p>
-          <div className="max-h-64 overflow-auto">
-            {visibleCurrent.map((file) => (
-              <FilePath key={file.path} file={file} />
-            ))}
-          </div>
+          <div className="max-h-64 overflow-auto">{visibleCurrent.map(renderFile)}</div>
           {old.length > 0 && (
             <>
               <button type="button" aria-expanded={oldFiles} onClick={() => setOldFiles(!oldFiles)}>
@@ -76,11 +112,7 @@ export function TaskSourceDetails({
                   <p className="text-xs text-muted-foreground">
                     {t("detail.searchResults", { shown: visibleOld.length, total: old.length })}
                   </p>
-                  <div className="max-h-64 overflow-auto">
-                    {visibleOld.map((file) => (
-                      <FilePath key={file.path} file={file} />
-                    ))}
-                  </div>
+                  <div className="max-h-64 overflow-auto">{visibleOld.map(renderFile)}</div>
                 </>
               )}
             </>
@@ -123,7 +155,7 @@ export function TaskSourceDetails({
           ))}
         </dl>
       )}
-      {!!display.links?.length && (
+      {!!links.length && (
         <div>
           <Input
             aria-label={t("detail.searchLinks")}
@@ -132,7 +164,7 @@ export function TaskSourceDetails({
             onChange={(event) => setLinkQuery(event.target.value)}
           />
           <p className="text-xs text-muted-foreground">
-            {t("detail.searchResults", { shown: visibleLinks.length, total: display.links.length })}
+            {t("detail.searchResults", { shown: visibleLinks.length, total: links.length })}
           </p>
           <ul className="max-h-64 space-y-1 overflow-auto">
             {visibleLinks.map((link) => {
@@ -161,43 +193,65 @@ export function TaskSourceDetails({
   );
 }
 
-function FilePath({ file }: { file: ReturnType<typeof boardFiles>[number] }) {
+function FilePath({
+  file,
+  nickname,
+  sessionId,
+}: {
+  file: ReturnType<typeof boardFiles>[number];
+  nickname?: string;
+  sessionId?: string;
+}) {
   const [result, setResult] = useState<"idle" | "copied" | "failed">("idle");
   useEffect(() => {
     if (result !== "copied") return;
     const timer = setTimeout(() => setResult("idle"), 1500);
     return () => clearTimeout(timer);
   }, [result]);
+  const host = file.host ?? t("tag.unknownHost");
   return (
-    <button
-      type="button"
-      className={`tb-file ${result}`}
-      title={file.path}
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(file.path);
-          setResult("copied");
-        } catch {
-          setResult("failed");
-        }
-      }}
-    >
-      <FileText size={13} />
-      <span className="tb-file-kind">{file.kind}</span>
-      <span className="tb-file-name">{file.name}</span>
-      {file.old
-        ? file.version && <small>{file.version}</small>
-        : file.showExt && <small>{file.ext}</small>}
-      {result === "copied" ? <Check size={13} /> : <Copy size={13} />}
-      <span role="status">
-        {t(
-          result === "copied"
-            ? "visual.copied"
-            : result === "failed"
-              ? "visual.copyFailed"
-              : "visual.copyPath",
-        )}
-      </span>
-    </button>
+    <div className="tb-file-row">
+      <button
+        type="button"
+        className={`tb-file ${result}`}
+        title={`${host}:${file.path}`}
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(`${host}:${file.path}`);
+            setResult("copied");
+          } catch {
+            setResult("failed");
+          }
+        }}
+      >
+        <FileText size={13} />
+        <span className="tb-file-kind">{file.kind}</span>
+        <span className="tb-file-name">{file.name}</span>
+        <span className="tb-file-host" title={host}>
+          {nickname || host}
+        </span>
+        {file.old
+          ? file.version && <small>{file.version}</small>
+          : file.showExt && <small>{file.ext}</small>}
+        {result === "copied" ? <Check size={13} /> : <Copy size={13} />}
+        <span role="status">
+          {t(
+            result === "copied"
+              ? "visual.copied"
+              : result === "failed"
+                ? "visual.copyFailed"
+                : "detail.copyHostPath",
+          )}
+        </span>
+      </button>
+      {sessionId && (
+        <Link
+          {...boardExitProps()}
+          to={`/c/${encodeURIComponent(sessionId)}?${new URLSearchParams({ file: file.path })}`}
+        >
+          {t("detail.openFileInPanel")}
+        </Link>
+      )}
+    </div>
   );
 }

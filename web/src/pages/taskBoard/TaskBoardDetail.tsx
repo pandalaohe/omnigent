@@ -1,6 +1,6 @@
 import { routeState } from "./taskBoardRouteModel";
 import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   XIcon,
   ArrowUpRightIcon,
@@ -15,7 +15,7 @@ import {
   SquareTerminalIcon,
 } from "lucide-react";
 import { Link } from "@/lib/routing";
-import { useBoardCadence } from "./taskBoardPreferences";
+import { useBoardCadence, useBoardPreferences } from "./taskBoardPreferences";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import {
   isOpenTask,
@@ -40,7 +40,15 @@ import {
 import { BoardIdentityMark, BoardAgentLogo } from "./BoardIdentityMark";
 import { TaskSourceDetails } from "./TaskSourceDetails";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
-import { TaskBoardActions, taskActions } from "./TaskBoardActions";
+import {
+  BoardRequestLink,
+  boardSessionLink,
+  TaskBoardActions,
+  taskActions,
+} from "./TaskBoardActions";
+import { boardExitProps } from "@/lib/boardFrame";
+import type { SystemStatusView } from "@/hooks/useSystemStatus";
+import { hostLabel, Tag } from "./boardTags";
 import "./taskBoardDetail.css";
 
 export const taskTitle = (task: BoardTask) => activityTaskName(task);
@@ -126,6 +134,7 @@ export function TaskBoardDetail({
   onClose,
   sourceCache,
   selectedSessionId,
+  inSidePanel = false,
 }: {
   task: BoardTask;
   tasks: BoardTask[];
@@ -134,8 +143,12 @@ export function TaskBoardDetail({
   onClose: () => void;
   sourceCache?: SourceCache;
   selectedSessionId?: string;
+  inSidePanel?: boolean;
 }) {
   const cadence = useBoardCadence();
+  const client = useQueryClient();
+  const [{ hostAliases }] = useBoardPreferences();
+  const hosts = client.getQueryData<SystemStatusView>(["taskBoard", "system"])?.hosts ?? [];
   const query = useQuery({
     queryKey: [
       "taskBoard",
@@ -305,13 +318,257 @@ export function TaskBoardDetail({
   const [page, setPage] = useState(0);
   const currentPage = Math.min(page, Math.max(0, Math.ceil(relations.length / 4) - 1));
   const quote = display?.quotes?.filter((q) => q.text.length > 8) ?? [];
-  const others = linked.filter((s) => s.id !== selectedSessionId).slice(0, 3);
+  const others = inSidePanel
+    ? []
+    : linked.filter((session) => session.id !== selectedSessionId).slice(0, 3);
+  const namedSessions = linked.map((session) => {
+    const native = byId.get(session.id);
+    const registered = hosts.find((host) => host.host_id === native?.host_id);
+    const host =
+      registered?.name ??
+      (session.host !== native?.host_id ? session.host : undefined) ??
+      current["omnigent.ai:workedBy"]?.find((work) => work.session === session.id)?.host;
+    return {
+      session,
+      native,
+      host,
+      available:
+        !!native &&
+        session.status !== "archived" &&
+        native.runner_online !== false &&
+        native.host_online !== false,
+    };
+  });
+  const primary =
+    namedSessions.find((entry) => entry.session.id === selectedSessionId && entry.available) ??
+    namedSessions.find((entry) => entry.available);
+  const pending = primary?.native?.pending_approval_ids?.[0];
+  const fallbackHost =
+    namedSessions.find((entry) => entry.session.id === selectedSessionId)?.host ??
+    primary?.host ??
+    namedSessions.find((entry) => !!entry.host)?.host;
+  const openSessions = new Map<string, string>();
+  for (const { session, host, available } of namedSessions) {
+    if (host && available && !openSessions.has(host)) openSessions.set(host, session.id);
+  }
   const sourceLink = safeSourceLink(
     Object.values(current.links ?? {}).find((l) => l.rel === "alternate")?.href,
   );
+  const facts = (
+    <>
+      {!!Object.keys(current["omnigent.ai:sourceFields"] ?? {}).length && (
+        <dl className="tb-dc-source-fields">
+          {Object.entries(current["omnigent.ai:sourceFields"] ?? {}).map(([key, field]) => (
+            <div key={key}>
+              <dt>{field.label}</dt>
+              <dd>{field.value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      <div className="tb-dc-tiles">
+        {actors.size > 0 && (
+          <Tile label={t("detail.handlers")} sub={live?.host}>
+            <>
+              <span className="tb-dc-who">
+                {[...actors].map(([agent]) => (
+                  <BoardAgentLogo key={agent} id={agent} />
+                ))}
+              </span>
+              {actors.size === 1
+                ? [...actors.values()][0]
+                : t("detail.actorCount", { count: actors.size })}
+            </>
+          </Tile>
+        )}
+        {last && (
+          <Tile label={t("detail.lastMovement")} sub={stamp(last)}>
+            {t("detail.ago", { time: duration(Math.max(60, (end - Date.parse(last)) / 1000)) })}
+          </Tile>
+        )}
+        {checks.length > 0 && (
+          <Tile
+            label={t("detail.tests")}
+            verdict={verdict}
+            sub={
+              checks.length > 0 &&
+              checkHosts.map((host) => {
+                const check = checks.find((item) => item.host === host);
+                return (
+                  <span key={host}>
+                    {host}{" "}
+                    {check ? (
+                      <>
+                        {t(`sessions.check.${check.verdict}`)}{" "}
+                        {t("detail.checkCount", { count: check.count })}
+                      </>
+                    ) : (
+                      t("detail.noCheckRecord")
+                    )}
+                    <br />
+                  </span>
+                );
+              })
+            }
+          >
+            {t(`sessions.check.${verdict}`)}
+          </Tile>
+        )}
+        {commits.length > 0 && (
+          <Tile label={t("detail.commits")} sub={<code>{commits[0].sha}</code>}>
+            {t("detail.commitCount", { count: commits.length })}
+          </Tile>
+        )}
+        {roll.amount !== null && (
+          <Tile
+            label={t("detail.cost")}
+            sub={<>{t("detail.segmentCount", { count: nodes.length })}</>}
+          >
+            <span
+              className={`tb-dc-money ${roll.kind}`}
+              title={[
+                t(`sessions.cost.${roll.kind}.hint`),
+                ...new Set(
+                  nodes.flatMap((node) => (node.cost?.sourceLabel ? [node.cost.sourceLabel] : [])),
+                ),
+                roll.unpriced ? t("detail.unpriced", { count: roll.unpriced }) : "",
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            >
+              <span>
+                {"$"}
+                {formatNumber(roll.amount, {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}
+              </span>
+              <i>{t(`sessions.cost.${roll.kind}`)}</i>
+            </span>
+          </Tile>
+        )}
+      </div>
+    </>
+  );
+  const timeline = validIntervals.length > 0 && (
+    <section>
+      <h5>{t("detail.workTimeline")}</h5>
+      <div className="tb-dc-track">
+        {validIntervals.map((s) => {
+          const liveSegment = s.to === null || ("live" in s && s.live);
+          const to = s.to ?? asOf;
+          return (
+            <i
+              key={s.id}
+              className={`tb-dc-segment ag-${s.agentId}${liveSegment ? " live" : ""}`}
+              style={{
+                left: `${((Date.parse(s.from) - start) / span) * 100}%`,
+                width: `${Math.max(0.8, ((Date.parse(to) - Date.parse(s.from)) / span) * 100)}%`,
+              }}
+              title={`${activityAgentName(s.agentId, actors.get(s.agentId))} ${stamp(s.from)} → ${liveSegment ? t("detail.now") : stamp(to)} (${duration(Math.max(0, (Date.parse(to) - Date.parse(s.from)) / 1000))})`}
+            />
+          );
+        })}
+      </div>
+      <div className="tb-dc-axis">
+        <span>{stamp(new Date(start).toISOString())}</span>
+        <span>
+          {[...new Set(validIntervals.map((s) => s.agentId))].map((agent) => (
+            <BoardAgentLogo key={agent} id={agent} size={16} compact />
+          ))}
+          {t("detail.segmentCount", { count: validIntervals.length })}
+        </span>
+        <span>{t("detail.now")}</span>
+      </div>
+    </section>
+  );
+  const footer = (quote.length > 0 || commits.length > 0 || others.length > 0) && (
+    <footer className="tb-dc-footer">
+      {quote.length > 0 && (
+        <section>
+          <h5>{t("detail.words")}</h5>
+          <blockquote>
+            {interfaceText("quoteOpen")}
+            {quote[0].text.slice(0, 96)}
+            {quote[0].text.length > 96 ? "…" : ""}
+            {interfaceText("quoteClose")}
+            {(quote[0].date || quote.length > 1) && (
+              <cite>
+                {quote[0].date}
+                {quote.length > 1 && (
+                  <>
+                    {" "}
+                    {"· "}
+                    {sourceLink ? (
+                      <a href={sourceLink} target="_blank" rel="noopener noreferrer">
+                        {t("detail.moreQuotes", { count: quote.length - 1 })}
+                      </a>
+                    ) : (
+                      t("detail.moreQuotes", { count: quote.length - 1 })
+                    )}
+                  </>
+                )}
+              </cite>
+            )}
+          </blockquote>
+        </section>
+      )}
+      {commits.length > 0 && (
+        <section>
+          <h5>{t("detail.recentCommits")}</h5>
+          <ul className="tb-dc-commits">
+            {commits.slice(0, 3).map((c) => (
+              <li key={c.id}>
+                <code>{c.sha}</code>
+                <span title={c.subject}>{c.subject}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {others.length > 0 && (
+        <section>
+          <h5>{t("detail.linkedSessions")}</h5>
+          <ul className="tb-dc-sessions">
+            {others.map((s) => (
+              <li key={s.id}>
+                <Mark id={s.agentId} />
+                <span>{s.title}</span>
+                <small>
+                  {t(
+                    `sessions.state.${sessionObservation(s, byId.has(s.id) ? new Date(Date.now()).toISOString() : asOf).state}`,
+                  )}
+                </small>
+                {byId.has(s.id) && (
+                  <Link
+                    to={`/c/${encodeURIComponent(s.id)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={t("sessions.open", { title: s.title })}
+                  >
+                    <ArrowUpRightIcon size={14} />
+                  </Link>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </footer>
+  );
+  const actions = (sourceLink || taskActions(current["omnigent.ai:actions"]).length > 0) && (
+    <div className="tb-dc-actions">
+      <TaskBoardActions actions={taskActions(current["omnigent.ai:actions"])} />
+      {sourceLink && (
+        <a href={sourceLink} target="_blank" rel="noopener noreferrer">
+          {t("source.open")}
+        </a>
+      )}
+    </div>
+  );
   return (
     <section
-      className={`tb-dc state-${state}`}
+      className={`tb-dc state-${state}${inSidePanel ? " in-side-panel" : ""}`}
       aria-label={t("detail.title", { title: taskTitle(current) })}
     >
       <header className="tb-dc-header">
@@ -345,9 +602,64 @@ export function TaskBoardDetail({
           <XIcon size={15} />
         </button>
       </header>
+      {inSidePanel && (
+        <>
+          <div className="tb-session-tags tb-dc-tags">
+            <Tag
+              kind="host"
+              text={
+                fallbackHost
+                  ? hostLabel(
+                      {
+                        id: hosts.find((host) => host.name === fallbackHost)?.host_id,
+                        name: fallbackHost,
+                      },
+                      hostAliases,
+                    )
+                  : ""
+              }
+              title={fallbackHost}
+            />
+            <Tag
+              kind="project"
+              text={display?.identity?.groupLabel ?? current["omnigent.ai:group"]?.name ?? ""}
+            />
+            <Tag
+              kind="kind"
+              text={t(
+                primary
+                  ? primary.session.parentId
+                    ? "tag.subAgentSession"
+                    : "tag.parentSession"
+                  : "tag.externalTask",
+              )}
+            />
+          </div>
+          <div className="tb-dc-actions">
+            {primary && pending && (
+              <BoardRequestLink sessionId={primary.session.id} elicitationId={pending} />
+            )}
+            {primary && (
+              <Link {...boardExitProps()} to={boardSessionLink(primary.session.id)}>
+                {t("sessions.open", { title: primary.session.title })}
+              </Link>
+            )}
+            <TaskBoardActions
+              actions={taskActions(current["omnigent.ai:actions"])}
+              fallbackPrompt={taskTitle(current)}
+            />
+            {sourceLink && (
+              <a href={sourceLink} target="_blank" rel="noopener noreferrer">
+                {t("actions.openReport")}
+              </a>
+            )}
+          </div>
+        </>
+      )}
       <div className="tb-dc-body">
         <div className="tb-dc-main">
-          {!selectedSessionId && (!!now || !need) && (
+          {inSidePanel && <h4>{t("detail.current")}</h4>}
+          {(inSidePanel || !selectedSessionId) && (!!now || !need) && (
             <p className={`tb-dc-now ${!now ? "quiet" : ""}`}>
               {now ||
                 t(
@@ -395,141 +707,17 @@ export function TaskBoardDetail({
           )}
           {next && (
             <div className="tb-dc-next">
-              <em>{t("detail.next")}</em>
+              <em>{t(inSidePanel ? "detail.nextStep" : "detail.next")}</em>
               <p>
                 <TaskBoardFoldText key={next} value={next} />
               </p>
             </div>
           )}
-          {!!Object.keys(current["omnigent.ai:sourceFields"] ?? {}).length && (
-            <dl className="tb-dc-source-fields">
-              {Object.entries(current["omnigent.ai:sourceFields"] ?? {}).map(([key, field]) => (
-                <div key={key}>
-                  <dt>{field.label}</dt>
-                  <dd>{field.value}</dd>
-                </div>
-              ))}
-            </dl>
-          )}
-          <div className="tb-dc-tiles">
-            {actors.size > 0 && (
-              <Tile label={t("detail.handlers")} sub={live?.host}>
-                <>
-                  <span className="tb-dc-who">
-                    {[...actors].map(([agent]) => (
-                      <BoardAgentLogo key={agent} id={agent} />
-                    ))}
-                  </span>
-                  {actors.size === 1
-                    ? [...actors.values()][0]
-                    : t("detail.actorCount", { count: actors.size })}
-                </>
-              </Tile>
-            )}
-            {last && (
-              <Tile label={t("detail.lastMovement")} sub={stamp(last)}>
-                {t("detail.ago", { time: duration(Math.max(60, (end - Date.parse(last)) / 1000)) })}
-              </Tile>
-            )}
-            {checks.length > 0 && (
-              <Tile
-                label={t("detail.tests")}
-                verdict={verdict}
-                sub={
-                  checks.length > 0 &&
-                  checkHosts.map((host) => {
-                    const check = checks.find((item) => item.host === host);
-                    return (
-                      <span key={host}>
-                        {host}{" "}
-                        {check ? (
-                          <>
-                            {t(`sessions.check.${check.verdict}`)}{" "}
-                            {t("detail.checkCount", { count: check.count })}
-                          </>
-                        ) : (
-                          t("detail.noCheckRecord")
-                        )}
-                        <br />
-                      </span>
-                    );
-                  })
-                }
-              >
-                {t(`sessions.check.${verdict}`)}
-              </Tile>
-            )}
-            {commits.length > 0 && (
-              <Tile label={t("detail.commits")} sub={<code>{commits[0].sha}</code>}>
-                {t("detail.commitCount", { count: commits.length })}
-              </Tile>
-            )}
-            {roll.amount !== null && (
-              <Tile
-                label={t("detail.cost")}
-                sub={<>{t("detail.segmentCount", { count: nodes.length })}</>}
-              >
-                <span
-                  className={`tb-dc-money ${roll.kind}`}
-                  title={[
-                    t(`sessions.cost.${roll.kind}.hint`),
-                    ...new Set(
-                      nodes.flatMap((node) =>
-                        node.cost?.sourceLabel ? [node.cost.sourceLabel] : [],
-                      ),
-                    ),
-                    roll.unpriced ? t("detail.unpriced", { count: roll.unpriced }) : "",
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                >
-                  <span>
-                    {"$"}
-                    {formatNumber(roll.amount, {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                  </span>
-                  <i>{t(`sessions.cost.${roll.kind}`)}</i>
-                </span>
-              </Tile>
-            )}
-          </div>
+          {!inSidePanel && facts}
         </div>
-        {(validIntervals.length > 0 || relations.length > 0) && (
+        {((!inSidePanel && validIntervals.length > 0) || relations.length > 0) && (
           <div className="tb-dc-side">
-            {validIntervals.length > 0 && (
-              <section>
-                <h5>{t("detail.workTimeline")}</h5>
-                <div className="tb-dc-track">
-                  {validIntervals.map((s) => {
-                    const liveSegment = s.to === null || ("live" in s && s.live);
-                    const to = s.to ?? asOf;
-                    return (
-                      <i
-                        key={s.id}
-                        className={`tb-dc-segment ag-${s.agentId}${liveSegment ? " live" : ""}`}
-                        style={{
-                          left: `${((Date.parse(s.from) - start) / span) * 100}%`,
-                          width: `${Math.max(0.8, ((Date.parse(to) - Date.parse(s.from)) / span) * 100)}%`,
-                        }}
-                        title={`${activityAgentName(s.agentId, actors.get(s.agentId))} ${stamp(s.from)} → ${liveSegment ? t("detail.now") : stamp(to)} (${duration(Math.max(0, (Date.parse(to) - Date.parse(s.from)) / 1000))})`}
-                      />
-                    );
-                  })}
-                </div>
-                <div className="tb-dc-axis">
-                  <span>{stamp(new Date(start).toISOString())}</span>
-                  <span>
-                    {[...new Set(validIntervals.map((s) => s.agentId))].map((agent) => (
-                      <BoardAgentLogo key={agent} id={agent} size={16} compact />
-                    ))}
-                    {t("detail.segmentCount", { count: validIntervals.length })}
-                  </span>
-                  <span>{t("detail.now")}</span>
-                </div>
-              </section>
-            )}
+            {!inSidePanel && timeline}
             {relations.length > 0 && (
               <section>
                 <h5>{t("detail.upstreamDownstream")}</h5>
@@ -568,7 +756,11 @@ export function TaskBoardDetail({
                         <button type="button" onClick={() => onSelect(target)}>
                           <TargetIcon size={12} />
                           {activityTaskKey(target) && <b>{activityTaskKey(target)}</b>}
-                          <span>{taskTitle(target)}</span>
+                          {inSidePanel ? (
+                            <Tag kind="dim" text={taskTitle(target)} />
+                          ) : (
+                            <span>{taskTitle(target)}</span>
+                          )}
                         </button>
                       ) : (
                         <span>{t("g6.untitledTask")}</span>
@@ -614,93 +806,75 @@ export function TaskBoardDetail({
           </div>
         )}
       </div>
-      {(quote.length > 0 || commits.length > 0 || others.length > 0) && (
-        <footer className="tb-dc-footer">
-          {quote.length > 0 && (
-            <section>
-              <h5>{t("detail.words")}</h5>
-              <blockquote>
-                {interfaceText("quoteOpen")}
-                {quote[0].text.slice(0, 96)}
-                {quote[0].text.length > 96 ? "…" : ""}
-                {interfaceText("quoteClose")}
-                {(quote[0].date || quote.length > 1) && (
-                  <cite>
-                    {quote[0].date}
-                    {quote.length > 1 && (
-                      <>
-                        {" "}
-                        {"· "}
-                        {sourceLink ? (
-                          <a href={sourceLink} target="_blank" rel="noopener noreferrer">
-                            {t("detail.moreQuotes", { count: quote.length - 1 })}
-                          </a>
-                        ) : (
-                          t("detail.moreQuotes", { count: quote.length - 1 })
-                        )}
-                      </>
-                    )}
-                  </cite>
-                )}
-              </blockquote>
-            </section>
-          )}
-          {commits.length > 0 && (
-            <section>
-              <h5>{t("detail.recentCommits")}</h5>
-              <ul className="tb-dc-commits">
-                {commits.slice(0, 3).map((c) => (
-                  <li key={c.id}>
-                    <code>{c.sha}</code>
-                    <span title={c.subject}>{c.subject}</span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-          {others.length > 0 && (
-            <section>
-              <h5>{t("detail.linkedSessions")}</h5>
-              <ul className="tb-dc-sessions">
-                {others.map((s) => (
-                  <li key={s.id}>
-                    <Mark id={s.agentId} />
-                    <span>{s.title}</span>
-                    <small>
-                      {t(
-                        `sessions.state.${sessionObservation(s, byId.has(s.id) ? new Date(Date.now()).toISOString() : asOf).state}`,
-                      )}
-                    </small>
-                    {byId.has(s.id) && (
-                      <Link
-                        to={`/c/${encodeURIComponent(s.id)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={t("sessions.open", { title: s.title })}
-                      >
-                        <ArrowUpRightIcon size={14} />
+      {inSidePanel && linked.length > 0 && (
+        <section className="tb-dc-linked">
+          <h4>{t("detail.sessionSection")}</h4>
+          <ul>
+            {namedSessions.map(({ session, native }) => {
+              const observation = sessionObservation(
+                session,
+                native ? new Date().toISOString() : asOf,
+              );
+              return (
+                <li key={session.id}>
+                  <div>
+                    {native ? (
+                      <Link {...boardExitProps()} to={boardSessionLink(session.id)}>
+                        {session.title}
                       </Link>
+                    ) : (
+                      <span>{session.title}</span>
                     )}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-        </footer>
+                    <small>{t(`sessions.state.${observation.state}`)}</small>
+                  </div>
+                  <span>
+                    {observation.runningSeconds != null ? (
+                      duration(observation.runningSeconds)
+                    ) : (
+                      <BoardDate value={session.createdAt} />
+                    )}
+                  </span>
+                  {session.cost?.amount != null && (
+                    <span>
+                      {"$"}
+                      {formatNumber(session.cost.amount, {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
       )}
       <TaskSourceDetails
         display={display}
+        part={inSidePanel ? "files" : undefined}
+        fallbackHost={fallbackHost}
+        openSessions={openSessions}
+        hosts={hosts}
+        aliases={hostAliases}
         hasParent={relations.some((edge) => edge.kind === "parent")}
       />
-      {(sourceLink || taskActions(current["omnigent.ai:actions"]).length > 0) && (
-        <div className="tb-dc-actions">
-          <TaskBoardActions actions={taskActions(current["omnigent.ai:actions"])} />
-          {sourceLink && (
-            <a href={sourceLink} target="_blank" rel="noopener noreferrer">
-              {t("source.open")}
-            </a>
-          )}
-        </div>
+      {inSidePanel ? (
+        <details className="tb-dc-more">
+          <summary>{t("detail.more")}</summary>
+          {facts}
+          {timeline}
+          {footer}
+          <TaskSourceDetails
+            display={display}
+            part="details"
+            hasParent={relations.some((edge) => edge.kind === "parent")}
+          />
+        </details>
+      ) : (
+        <>
+          {footer}
+          {actions}
+        </>
       )}
       {query.isError && (
         <div role="status">

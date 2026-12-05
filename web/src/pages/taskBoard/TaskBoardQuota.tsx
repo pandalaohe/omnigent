@@ -1,9 +1,8 @@
-import { useState } from "react";
 import { PinIcon } from "lucide-react";
 import type { UsageAccountView, UsageWindowView } from "@/pages/usageBoard/usageBoardData";
 import { quotaSourceRejectionLabel } from "@/pages/usageBoard/usageBoardFormat";
 import type { BoardPreferences } from "./taskBoardPreferences";
-import { BoardPager } from "./TaskBoardRoutes";
+import { FixedPane } from "./BoardPane";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import type { UsageAccountActivity } from "@/pages/usageBoard/usageActivityData";
@@ -146,12 +145,9 @@ export function TaskBoardQuotaPanel({
   update: (change: Partial<BoardPreferences>) => boolean | void;
   costs?: UsageAccountActivity[];
 }) {
-  const [page, setPage] = useState(0);
   const live = quotaAccounts(accounts, []),
     ids = new Set(live.map((account) => account.id));
   const off = accounts.filter((account) => !ids.has(account.id));
-  const pages = Math.max(1, Math.ceil(live.length / 12)),
-    current = Math.min(page, pages - 1);
   return (
     <div className="tb-resource-panel">
       <p>
@@ -161,99 +157,104 @@ export function TaskBoardQuotaPanel({
           threshold: preferences.watch,
         })}
       </p>
-      <div className="tb-account-grid">
-        {live.slice(current * 12, (current + 1) * 12).map((account) => {
-          const deciding = quotaReading(account)!,
-            pinned = preferences.pinnedQuota.includes(account.id);
-          const totals = costs?.find((cost) => cost.account === account.id)?.totals;
-          const amount = totals?.cost_usd;
-          return (
-            <article key={account.id} className="tb-account-card">
-              <button
-                type="button"
-                className="tb-pin"
-                aria-label={t(pinned ? "quota.unpin" : "quota.pin", { name: account.display_name })}
-                aria-pressed={pinned}
-                disabled={!pinned && preferences.pinnedQuota.length >= 4}
-                title={
-                  !pinned && preferences.pinnedQuota.length >= 4 ? t("display.pinsHint") : undefined
-                }
-                onClick={() =>
-                  update({
-                    pinnedQuota: pinned
-                      ? preferences.pinnedQuota.filter((id) => id !== account.id)
-                      : [...preferences.pinnedQuota, account.id],
-                  })
-                }
-              >
-                <PinIcon size={14} />
-              </button>
-              <h3>
-                <BoardIdentityMark
-                  id={account.id}
-                  label={account.display_name}
-                  product={account.product}
-                  size={24}
-                />
-                {account.display_name}
-              </h3>
-              <small>
-                {account.plan || account.kind}
-                {amount != null &&
-                  ` · ${t("quota.todayCost", { amount: formatNumber(amount, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) })}`}
-              </small>
-              <div className="tb-quota-big">
-                <b>{percent(deciding)}</b>
-                <span>
-                  {windowLabel(deciding)}
-                  <small>{resetLabel(deciding)}</small>
-                </span>
-              </div>
-              <BoardMeter
-                value={deciding.percent_used!}
-                warm={deciding.percent_used! >= preferences.watch}
-                hot={deciding.percent_used! >= 90}
-              />
-              {quotaWindows(account)
-                .filter((window) => window !== deciding)
-                .map((window) => (
-                  <div className="tb-quota-window" key={window.id}>
-                    <span>{windowLabel(window)}</span>
-                    <BoardMeter
-                      value={window.percent_used!}
-                      warm={window.percent_used! >= preferences.watch}
-                    />
-                    <b>{percent(window)}</b>
-                    <small>{resetLabel(window)}</small>
-                  </div>
-                ))}
-            </article>
-          );
-        })}
-      </div>
-      <BoardPager page={current} pages={pages} onChange={setPage} />
-      {!!off.length && (
-        <>
-          <h3>{t("quota.excluded")}</h3>
-          <p>{t("quota.excludedHint")}</p>
-          <div className="tb-off-accounts">
-            {off.map((account) => (
-              <article key={account.id}>
-                <b>{account.display_name}</b>
+      <FixedPane label={t("band.quota")}>
+        <div className="tb-account-grid">
+          {live.map((account) => {
+            const deciding = quotaReading(account)!,
+              pinned = preferences.pinnedQuota.includes(account.id);
+            const totals = costs?.find((cost) => cost.account === account.id)?.totals;
+            const amount = totals?.cost_usd;
+            return (
+              <article key={account.id} className="tb-account-card">
+                <button
+                  type="button"
+                  className="tb-pin"
+                  aria-label={t(pinned ? "quota.unpin" : "quota.pin", {
+                    name: account.display_name,
+                  })}
+                  aria-pressed={pinned}
+                  disabled={!pinned && preferences.pinnedQuota.length >= 4}
+                  title={
+                    !pinned && preferences.pinnedQuota.length >= 4
+                      ? t("display.pinsHint")
+                      : undefined
+                  }
+                  onClick={() =>
+                    update({
+                      pinnedQuota: pinned
+                        ? preferences.pinnedQuota.filter((id) => id !== account.id)
+                        : [...preferences.pinnedQuota, account.id],
+                    })
+                  }
+                >
+                  <PinIcon size={14} />
+                </button>
+                <h3>
+                  <BoardIdentityMark
+                    id={account.id}
+                    label={account.display_name}
+                    product={account.product}
+                    size={24}
+                  />
+                  {account.display_name}
+                </h3>
                 <small>
-                  {quotaSourceRejectionLabel(account) ?? (
-                    <>
-                      {t(account.state === "paused" ? "quota.paused" : "quota.stale")}
-                      {account.read_at != null &&
-                        ` · ${formatDate(account.read_at * 1000, { month: "2-digit", day: "2-digit" })}`}
-                    </>
-                  )}
+                  {account.plan || account.kind}
+                  {amount != null &&
+                    ` · ${t("quota.todayCost", { amount: formatNumber(amount, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) })}`}
                 </small>
+                <div className="tb-quota-big">
+                  <b>{percent(deciding)}</b>
+                  <span>
+                    {windowLabel(deciding)}
+                    <small>{resetLabel(deciding)}</small>
+                  </span>
+                </div>
+                <BoardMeter
+                  value={deciding.percent_used!}
+                  warm={deciding.percent_used! >= preferences.watch}
+                  hot={deciding.percent_used! >= 90}
+                />
+                {quotaWindows(account)
+                  .filter((window) => window !== deciding)
+                  .map((window) => (
+                    <div className="tb-quota-window" key={window.id}>
+                      <span>{windowLabel(window)}</span>
+                      <BoardMeter
+                        value={window.percent_used!}
+                        warm={window.percent_used! >= preferences.watch}
+                      />
+                      <b>{percent(window)}</b>
+                      <small>{resetLabel(window)}</small>
+                    </div>
+                  ))}
               </article>
-            ))}
-          </div>
-        </>
-      )}
+            );
+          })}
+        </div>
+        {!!off.length && (
+          <>
+            <h3>{t("quota.excluded")}</h3>
+            <p>{t("quota.excludedHint")}</p>
+            <div className="tb-off-accounts">
+              {off.map((account) => (
+                <article key={account.id}>
+                  <b>{account.display_name}</b>
+                  <small>
+                    {quotaSourceRejectionLabel(account) ?? (
+                      <>
+                        {t(account.state === "paused" ? "quota.paused" : "quota.stale")}
+                        {account.read_at != null &&
+                          ` · ${formatDate(account.read_at * 1000, { month: "2-digit", day: "2-digit" })}`}
+                      </>
+                    )}
+                  </small>
+                </article>
+              ))}
+            </div>
+          </>
+        )}
+      </FixedPane>
     </div>
   );
 }

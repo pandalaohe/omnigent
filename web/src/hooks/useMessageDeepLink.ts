@@ -13,10 +13,29 @@ import { scrollToMessage } from "@/hooks/useUserMessageNav";
 import { useChatStore } from "@/store/chatStore";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 
+export const ELICITATION_QUERY_PARAM = "elicitation";
+
 /** Select Chat from the surface that stays mounted while Terminal is visible. */
 export function useMessageDeepLinkChatView(conversationId: string | null): void {
   const [searchParams] = useSearchParams();
   const messageId = searchParams.get(MESSAGE_QUERY_PARAM);
+  const elicitationId = searchParams.get(ELICITATION_QUERY_PARAM);
+  const hasPendingElicitation = useChatStore(
+    (state) =>
+      !!elicitationId &&
+      state.conversationId === conversationId &&
+      state.blocks.some(
+        (block) =>
+          block.type === "elicitation" &&
+          block.elicitationId === elicitationId &&
+          block.status === "pending",
+      ),
+  );
+  const target = messageId
+    ? `message:${messageId}`
+    : hasPendingElicitation
+      ? `elicitation:${elicitationId}`
+      : null;
   const request = searchParams.get(MESSAGE_REQUEST_PARAM) ?? "";
   const terminalFirst = useTerminalFirst();
   const showTerminal = terminalFirst?.isTerminalFirst && terminalFirst.view === "terminal";
@@ -24,16 +43,16 @@ export function useMessageDeepLinkChatView(conversationId: string | null): void 
   const loadingConversation = useChatStore((s) => s.loadingConversation);
   const appliedKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!conversationId || !messageId) {
+    if (!conversationId || !target) {
       appliedKeyRef.current = null;
       return;
     }
     if (loadingConversation) return;
-    const key = `${conversationId}:${messageId}:${request}`;
+    const key = `${conversationId}:${target}:${request}`;
     if (appliedKeyRef.current === key) return;
     appliedKeyRef.current = key;
     if (showTerminal) setView?.("chat");
-  }, [conversationId, messageId, request, loadingConversation, showTerminal, setView]);
+  }, [conversationId, target, request, loadingConversation, showTerminal, setView]);
 }
 
 interface MessageDeepLinkOptions {
@@ -41,6 +60,7 @@ interface MessageDeepLinkOptions {
   /** Mount a loaded message that is outside the virtualized window. */
   ensureMessageVisible?: (messageId: string) => boolean;
   ready?: boolean;
+  pendingElicitationReady?: boolean;
   rangeNonce?: number;
 }
 
@@ -50,12 +70,15 @@ export function useMessageDeepLink(
   {
     ensureMessageVisible,
     ready = true,
+    pendingElicitationReady = false,
     rangeNonce = 0,
     root = document,
   }: MessageDeepLinkOptions = {},
 ): void {
   const [searchParams] = useSearchParams();
-  const messageId = searchParams.get(MESSAGE_QUERY_PARAM);
+  const transcriptMessageId = searchParams.get(MESSAGE_QUERY_PARAM);
+  const elicitationId = transcriptMessageId ? null : searchParams.get(ELICITATION_QUERY_PARAM);
+  const messageId = transcriptMessageId || elicitationId;
   const request = searchParams.get(MESSAGE_REQUEST_PARAM) ?? "";
   const terminalFirst = useTerminalFirst();
   const showTerminal = terminalFirst?.isTerminalFirst && terminalFirst.view === "terminal";
@@ -71,16 +94,21 @@ export function useMessageDeepLink(
       appliedKeyRef.current = null;
       return;
     }
-    const key = `${conversationId}:${messageId}:${request}`;
+    const key = `${conversationId}:${elicitationId ? "elicitation" : "message"}:${messageId}:${request}`;
     if (appliedKeyRef.current === key) return;
     if (!ready || showTerminal || loadingConversation || loadingMoreHistory) return;
 
     const scrollIfMounted = () => {
-      if (!findMessageElement(messageId, root)) return false;
+      const element = findMessageElement(messageId, root);
+      if (!element || (elicitationId && !element.hasAttribute("data-elicitation-id"))) return false;
       appliedKeyRef.current = key;
       scrollToMessage(messageId, flashUserMessage, undefined, root);
       return true;
     };
+    if (elicitationId) {
+      if (pendingElicitationReady) scrollIfMounted();
+      return;
+    }
     if (scrollIfMounted()) return;
     if (ensureMessageVisible?.(messageId)) {
       if (scrollIfMounted()) return;
@@ -99,8 +127,10 @@ export function useMessageDeepLink(
   }, [
     conversationId,
     messageId,
+    elicitationId,
     request,
     ready,
+    pendingElicitationReady,
     showTerminal,
     loadingConversation,
     loadingMoreHistory,

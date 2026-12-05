@@ -330,7 +330,8 @@ Task display badges, rows and HTTP links appear in **Source details** when popul
 with `file` uses its `value` as the copyable path and `label` as the file type label. Set
 `file.name` to supply a display name, or omit it to show the basename. Set
 `file.archived: true` to place the file under **Older versions**, with an optional
-`file.versionLabel`. Legacy rows with IDs starting with `path-`, `path_`, `path.`, or exactly
+`file.versionLabel`. An optional `file.host` names the host holding the file (up to 128 characters).
+Legacy rows with IDs starting with `path-`, `path_`, `path.`, or exactly
 `path` still display as files. Other rows may opt into fixed-width text with `monospace: true`.
 
 A quote with `showInSummary: false` stays in task details and is skipped in the Today and

@@ -492,7 +492,7 @@ it("joins task waits with native prompts and opens real session links", async ()
     within(waiting)
       .getByRole("link", { name: /Check retry behaviour/ })
       .getAttribute("href"),
-  ).toBe("/c/child");
+  ).toBe("/c/child?elicitation=retry");
   fireEvent.click(within(waiting).getByRole("button", { name: /Choose the retry budget/ }));
   const detail = await screen.findByRole("region", { name: "Details: Choose the retry budget" });
   expect(within(detail).getByText("Approve a limit of three retries.")).toBeTruthy();
@@ -567,7 +567,7 @@ it("counts user-visible cards once and updates after a parent passes an approval
   act(() => sockets[0].onmessage?.({ data: JSON.stringify({ type: "changed" }) }));
   expect(await waiting.findByRole("link", { name: /Approve the operation/ })).toHaveAttribute(
     "href",
-    "/c/child",
+    "/c/child?elicitation=approval",
   );
   expect(waiting.getAllByRole("link")).toHaveLength(2);
 });
@@ -703,7 +703,7 @@ describe("translation catalogue", () => {
   });
 });
 
-it("reveals a related task at the expanded session anchor and restores its row on close", async () => {
+it("reveals a related task in the side panel and restores its opening row on close", async () => {
   enableBoard();
   const fixture = taskBoardFixture();
   const origin = fixture.tasks[1];
@@ -732,7 +732,9 @@ it("reveals a related task at the expanded session anchor and restores its row o
   const target = await screen.findByRole("region", {
     name: "Details: Recover interrupted uploads",
   });
-  expect(target.closest(".tb-session-group")).toBeTruthy();
+  expect(screen.getByRole("complementary", { name: "Selected item details" })).toContainElement(
+    target,
+  );
   expect(screen.queryByRole("region", { name: "Details: Choose the retry budget" })).toBeNull();
   fireEvent.click(within(target).getByRole("button", { name: "Close" }));
   expect(screen.queryByRole("region", { name: "Details: Recover interrupted uploads" })).toBeNull();
