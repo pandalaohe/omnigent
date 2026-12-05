@@ -1137,13 +1137,13 @@ async def test_an_update_cannot_keep_a_reminder_in_a_sandbox_without_its_session
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
-async def test_a_refused_reminder_update_deletes_the_agent_copy_it_took(
+async def test_a_refused_reminder_update_does_not_copy_the_agent(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The new agent is copied before the update is refused, so the copy goes too."""
+    """An incompatible update leaves the session reminder and agent store intact."""
     auth_app.state.sandbox_config = _sandbox_deployment()
     task_id, session_id = await _create_sandbox_reminder(auth_client, db_uri)
     copy_id = uuid.uuid4().hex
@@ -1167,7 +1167,8 @@ async def test_a_refused_reminder_update_deletes_the_agent_copy_it_took(
     )
 
     assert refused.status_code == 400, refused.text
-    assert (copied, deleted) == ([codex], [copy_id])
+    assert "must stay a one-time reminder for that session" in refused.text
+    assert copied == deleted == []
     _assert_runs_in_the_sandbox(db_uri, task_id, session_id)
 
 

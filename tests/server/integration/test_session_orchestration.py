@@ -2556,10 +2556,25 @@ async def test_cancelled_request_still_finishes_an_independent_create(
         return await save(session_id, *args, **kwargs)
 
     monkeypatch.setattr(startup, "enqueue", held_save)
+    first = {"role": "user", "content": [{"type": "input_text", "text": "Go"}]}
     if placement == "managed":
-        create = _launch_worker(auth_client, source["agent_id"], source["id"], message="Go")
+        # Disable peer delivery so the first task enters the startup-input queue.
+        flags = auth_app.state.feature_flags
+        monkeypatch.setattr(
+            auth_app.state,
+            "feature_flags",
+            FeatureFlags(flags.enabled_features - {Feature.SESSION_PEER_MESSAGING}),
+        )
+        create = auth_client.post(
+            "/v1/sessions/orchestrated",
+            headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+            json={
+                "agent_id": source["agent_id"],
+                "host_type": "managed",
+                "initial_input": {"type": "message", "data": first},
+            },
+        )
     else:
-        first = {"role": "user", "content": [{"type": "input_text", "text": "Go"}]}
         create = auth_client.post(
             "/v1/sessions",
             json={
@@ -2571,7 +2586,8 @@ async def test_cancelled_request_still_finishes_an_independent_create(
         )
     request = asyncio.create_task(create)
     try:
-        await poll_until_async(lambda: saving, timeout_s=5)
+        await poll_until_async(lambda: saving or request.done(), timeout_s=5)
+        assert saving, (await request).text
         # The client gives up while the stored session's first task is being saved.
         request.cancel()
         with pytest.raises(asyncio.CancelledError):

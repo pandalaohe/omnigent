@@ -1430,6 +1430,7 @@ async def test_a_message_a_native_terminal_cannot_take_is_reported_rejected(
         "item_id": body["item_id"],
         "rejected": True,
         "reason": failure.message,
+        "forwarded": False,
     }
     # The message is consumed beside the error it met, not held for a later delivery.
     assert not pending_inputs.has_pending(session["id"])

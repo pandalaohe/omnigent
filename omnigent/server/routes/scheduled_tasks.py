@@ -2384,7 +2384,6 @@ def create_scheduled_tasks_router(
             for session_id in dict.fromkeys(run.conversation_id for run in runs):
                 if session_id is not None:
                     await require_session_scope(request, session_id, "read")
-        runs = force_fail_stale_runs(store, runs)
         if role == "viewer":
             return {
                 "runs": [_run_to_response(r, include_error_detail=False) for r in runs],
@@ -2806,6 +2805,17 @@ def create_scheduled_tasks_router(
         agent_changed = target_agent_id != existing.agent_id
         if existing.source_session_id is not None and target_session_mode != "new":
             raise OmnigentError(_SOURCE_SESSION_CONTINUE_MSG, code=ErrorCode.INVALID_INPUT)
+        if (
+            existing.source_session_id is not None
+            and agent_changed
+            and _is_library_agent(target_agent_id)
+        ):
+            # Unknown or foreign library agents still receive the usual 404.
+            await _resolve_launch_agent(owner, target_agent_id)
+            raise OmnigentError(
+                "Start-from-session automations require a session agent",
+                code=ErrorCode.INVALID_INPUT,
+            )
         agent_to_bind: Agent | None = None
         new_copy: Agent | None = None
         if agent_changed:
