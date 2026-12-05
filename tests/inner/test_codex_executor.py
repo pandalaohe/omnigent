@@ -8140,6 +8140,10 @@ def test_populate_codex_home_config_minimal_mode_keeps_only_provider_routing(
     assert config["openai_base_url"] == "http://127.0.0.1:9876/codex/omnigent"
     assert config["profiles"]["work"]["model_catalog_json"] == str(source / "models.json")
 
+    (source / "config.toml").write_text('openai_base_url = "https://changed.example/v1"\n')
+    _populate_codex_home_config(target, source, minimal_config=True)
+    assert (target / "config.toml").read_text() == config_text
+
 
 @pytest.mark.parametrize("catalog_layer", ["base", "inline-profile"])
 @pytest.mark.parametrize("relative_catalog", [True, False], ids=["relative", "absolute"])
