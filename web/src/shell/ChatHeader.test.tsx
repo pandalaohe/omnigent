@@ -714,9 +714,10 @@ describe("ChatHeader — conversation breadcrumb", () => {
       childCwd: "/opt/work/project/x/y/z",
     });
 
-    expect(screen.getByTestId("breadcrumb-child-placement")).toHaveTextContent(
-      "researcher @ lab · /opt/work/project/x/y/z",
-    );
+    const chip = screen.getByTestId("breadcrumb-child-placement");
+    expect(chip).toHaveTextContent("researcher @ lab · /opt/work/project/x/y/z");
+    // The registered host name stays on the chip for anyone who needs it.
+    expect(chip).toHaveTextContent("(host laptop)");
   });
 
   it("copies the full child cwd when the placement chip is clicked", () => {

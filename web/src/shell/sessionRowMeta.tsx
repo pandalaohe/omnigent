@@ -8,7 +8,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import type { Host } from "@/hooks/useHosts";
 import { matchWorktree } from "@/hooks/useHostWorktrees";
 import { useNow } from "@/hooks/useNow";
-import { useHostAliases, hostShortLabel, type HostAliases } from "@/hooks/useHostAliases";
+import { hostShortLabel, NO_HOST_ALIASES, type HostAliases } from "@/hooks/useHostAliases";
 import { useSessionWorktrees } from "@/hooks/useSessionWorktrees";
 import { sandboxOptionLabel } from "@/lib/capabilities";
 import {
@@ -58,12 +58,13 @@ export function sessionLocationTitle(
   return host?.name && host.name !== label ? host.name : undefined;
 }
 
-/** A row's short environment: the sandbox type, this device, or the host's short name. */
+/** A row's short environment: the sandbox type, this device, or "Remote"; `aliasHostNames` swaps the host's short name in. */
 function sessionEnvironmentLabel(
   conversation: Conversation,
   hostsById: ReadonlyMap<string, Host>,
   desktopHostId: string | null,
   aliases: HostAliases,
+  aliasHostNames: boolean,
 ): string {
   const hostId = conversation.host_id;
   const host = hostId ? hostsById.get(hostId) : undefined;
@@ -75,7 +76,9 @@ function sessionEnvironmentLabel(
     .map((h) => h.host_id);
   return hostId === resolveThisMachineHostId(desktopHostId, isCurrentServerLocal(), onlineHostIds)
     ? localMachineLabel(navigator.userAgent)
-    : hostShortLabel(host, aliases, "Remote");
+    : aliasHostNames
+      ? hostShortLabel(host, aliases, "Remote")
+      : "Remote";
 }
 
 /** A managed-sandbox session's repo name from its first `omnigent.sandbox.repo` label; null otherwise. */
@@ -107,7 +110,31 @@ export function useSessionBranch(conversation: Conversation, enabled: boolean): 
   return workspaceWorktree?.detached ? null : (workspaceWorktree?.branch ?? null);
 }
 
-// Its own component so only rows showing Environment subscribe to the desktop host id.
+/**
+ * A row's environment label plus the full host name it shortens, for the
+ * label's `title`. `aliasHostNames` opts in to the board's host short names;
+ * without it the label stays the pre-existing "Remote", which is what the
+ * Kanban card keeps.
+ */
+export function useSessionEnvironment(
+  conversation: Conversation,
+  hostsById: ReadonlyMap<string, Host>,
+  hostAliases: HostAliases,
+  aliasHostNames = false,
+): { label: string; title: string | undefined } {
+  const aliases = hostAliases;
+  const label = sessionEnvironmentLabel(
+    conversation,
+    hostsById,
+    useDesktopHostId(),
+    aliases,
+    aliasHostNames,
+  );
+  const host = conversation.host_id ? hostsById.get(conversation.host_id) : undefined;
+  return { label, title: host?.name && host.name !== label ? host.name : undefined };
+}
+
+/** The environment label alone, for surfaces that take a node. */
 export function SessionEnvironmentLabel({
   conversation,
   hostsById,
@@ -115,8 +142,9 @@ export function SessionEnvironmentLabel({
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
 }) {
-  const aliases = useHostAliases();
-  return sessionEnvironmentLabel(conversation, hostsById, useDesktopHostId(), aliases);
+  // This label never resolves through an alias, so it subscribes to none: the
+  // project board keeps the generic pre-alias wording.
+  return useSessionEnvironment(conversation, hostsById, NO_HOST_ALIASES).label;
 }
 
 // Its own component so only rows showing the timestamp subscribe to the shared clock.

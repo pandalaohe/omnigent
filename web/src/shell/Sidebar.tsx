@@ -436,13 +436,13 @@ import {
   type PullRequestStatusSummary,
 } from "@/lib/pullRequestStatus";
 import {
-  SessionEnvironmentLabel,
   SessionHarnessIcon,
   sessionLocationLabel,
   sessionLocationTitle,
   sessionRepoName,
   SessionUpdatedLabel,
   useSessionBranch,
+  useSessionEnvironment,
 } from "./sessionRowMeta";
 import { useHostAliases, type HostAliases } from "@/hooks/useHostAliases";
 import { AutomationSourcesDeleteNotice } from "@/components/scheduled/AutomationSourceDeleteNotice";
@@ -8247,11 +8247,13 @@ function SessionSharedHint({ sharing }: { sharing: SessionSharing }) {
 function SessionMetaLine({
   project,
   environment,
+  environmentTitle,
   repo,
   branch,
 }: {
   project: { name: string; icon: string | null } | null;
   environment: ReactNode;
+  environmentTitle?: string;
   repo: string | null;
   branch: string | null;
 }) {
@@ -8278,7 +8280,9 @@ function SessionMetaLine({
           {i > 0 && <span aria-hidden>·</span>}
           <span className="flex min-w-0 items-center gap-1">
             {icon}
-            <span className={key === "environment" ? "sr-only" : "truncate"}>{value}</span>
+            <span className="truncate" title={key === "environment" ? environmentTitle : undefined}>
+              {value}
+            </span>
           </span>
         </Fragment>
       ))}
@@ -8772,6 +8776,7 @@ function ConversationRowImpl({
   const desktopCommands = useAvailableDesktopCommands();
   const sessionShortcuts = isActive ? desktopCommands : NO_DESKTOP_COMMANDS;
   const hostsById = useContext(HostsByIdContext);
+  // One alias subscription per row serves the metadata label and the tooltip.
   const hostAliases = useHostAliases();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -9046,9 +9051,11 @@ function ConversationRowImpl({
     show.includes("project") && !inOwnProjectFolder && currentProject !== null
       ? { name: currentProject, icon: projectFlyoutIcon }
       : null;
-  const metaEnvironment = show.includes("environment") ? (
-    <SessionEnvironmentLabel conversation={conversation} hostsById={hostsById} />
-  ) : null;
+  // The sidebar opts in to the board's host short names; the label's title
+  // keeps the full host name one hover away.
+  const environment = useSessionEnvironment(conversation, hostsById, hostAliases, true);
+  const metaEnvironment = show.includes("environment") ? environment.label : null;
+  const metaEnvironmentTitle = metaEnvironment === null ? undefined : environment.title;
   const metaRepo = show.includes("repo") ? sessionRepoName(conversation) : null;
   const metaBranch = useSessionBranch(conversation, show.includes("branch"));
   // Overlays (checkbox, badges, controls; each also `-translate-y-1/2`) center on
@@ -9302,6 +9309,7 @@ function ConversationRowImpl({
       <SessionMetaLine
         project={metaProject}
         environment={metaEnvironment}
+        environmentTitle={metaEnvironmentTitle}
         repo={metaRepo}
         branch={metaBranch}
       />

@@ -27,10 +27,13 @@ import { useSessionNavigationPreferences } from "@/hooks/useSessionNavigationPre
 function ChildPlacementChip({
   display,
   hostName,
+  hostTitle,
   cwd,
 }: {
   display: string;
   hostName: string;
+  /** Full host name behind a short label, so identical labels stay distinguishable. */
+  hostTitle?: string;
   cwd: string | null;
 }) {
   const placement = `${display} @ ${hostName}`;
@@ -54,6 +57,7 @@ function ChildPlacementChip({
       )}
     >
       {label}
+      {hostTitle && hostTitle !== hostName && <span className="sr-only"> (host {hostTitle})</span>}
     </button>
   );
 }
@@ -166,11 +170,8 @@ export function ConversationBreadcrumb({
   const hostAliases = useHostAliases();
   const childHostId = childSession?.host_id ?? null;
   const childHost = childHostId ? hosts?.find((host) => host.host_id === childHostId) : undefined;
-  const childHostName = hostShortLabel(
-    childHost,
-    hostAliases,
-    hostDisplayName(childHostId, childHost),
-  );
+  const childHostFullName = hostDisplayName(childHostId, childHost);
+  const childHostName = hostShortLabel(childHost, hostAliases, childHostFullName);
   const childDisplay = childSession ? childAgentDisplay(childSession) : null;
   const compactBack = compact || isIOSShell() || isAndroidShell();
   const { nativeMobileHeaderMode } = useSessionNavigationPreferences();
@@ -277,6 +278,7 @@ export function ConversationBreadcrumb({
             <ChildPlacementChip
               display={childDisplay}
               hostName={childHostName}
+              hostTitle={childHostFullName}
               cwd={childCwd ?? null}
             />
           )}

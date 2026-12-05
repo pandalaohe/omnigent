@@ -2309,6 +2309,27 @@ describe("Sidebar session list", () => {
     expect(useHostsMock).toHaveBeenCalledWith({ includeSandbox: true });
   });
 
+  it("shows the tooltip location by the configured alias, with the full name in its title", async () => {
+    localStorage.setItem(
+      "omnigent:task-board-preferences",
+      JSON.stringify({ hostAliases: { host_remote: "lab" } }),
+    );
+    useHostsMock.mockReturnValue({
+      data: [{ host_id: "host_remote", name: "desktop-lab.example.test", sandbox_provider: null }],
+    });
+    mockConversations([conv("conv_alias", "Codex", { host_id: "host_remote" })]);
+    renderSidebar();
+
+    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_alias" }), {
+      pointerType: "mouse",
+    });
+    await waitFor(() => {
+      const location = screen.getAllByTestId("session-tooltip-location")[0];
+      expect(location).toHaveTextContent("lab");
+      expect(within(location).getByTitle("desktop-lab.example.test")).toBeVisible();
+    });
+  });
+
   it.each([
     {
       title: "resolved remote host short name",
@@ -5922,10 +5943,11 @@ describe("Sidebar view options", () => {
     fireEvent.click(screen.getByTestId("session-show-environment"));
     fireEvent.click(screen.getByTestId("session-show-updated"));
 
-    // Environment text is available to screen readers without widening the metadata row,
-    // and names the host by its short name rather than a generic "Remote".
+    // The environment names the host by its short name, visibly, with the
+    // full host name in the label's title.
     expect(within(row).getByTestId("session-row-meta")).toHaveTextContent("Build Ma·fix/retries");
-    expect(within(row).getByText("Build Ma")).toHaveClass("sr-only");
+    expect(within(row).getByText("Build Ma")).not.toHaveClass("sr-only");
+    expect(within(row).getByText("Build Ma")).toHaveAttribute("title", "Build Mac");
     expect(within(row).getByTestId("session-row-updated")).toHaveTextContent("2m");
     // With a second line, the controls and the timestamp stay on the title line.
     expect(controls()).toHaveClass("top-4", "md:top-3.5");
@@ -5933,7 +5955,7 @@ describe("Sidebar view options", () => {
     // A session without a branch omits that part rather than leaving a gap.
     const bare = screen.getByText("conv_no_branch").closest("li")!;
     expect(within(bare).getByTestId("session-row-meta")).toHaveTextContent(/^Local machine$/);
-    expect(within(bare).getByText("Local machine")).toHaveClass("sr-only");
+    expect(within(bare).getByText("Local machine")).not.toHaveClass("sr-only");
     expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).show).toEqual([
       "updated",
       "environment",
@@ -6075,7 +6097,7 @@ describe("Sidebar view options", () => {
       "session-row-meta",
     );
     expect(meta).toHaveTextContent(/^This /);
-    expect(within(meta).getByText(/^This /)).toHaveClass("sr-only");
+    expect(within(meta).getByText(/^This /)).not.toHaveClass("sr-only");
     expect(meta).not.toHaveTextContent("Build Mac");
   });
 

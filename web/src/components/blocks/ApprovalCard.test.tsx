@@ -3355,24 +3355,46 @@ describe("ApprovalCard — mirrored source line", () => {
     );
   });
 
-  it("names the host by its short name with the full name in the title", () => {
+  it("resolves the configured alias through the child's host id", () => {
     localStorage.setItem(
       "omnigent:task-board-preferences",
       JSON.stringify({ hostAliases: { host1: "lab" } }),
     );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["session", "child1"], { host_id: "host1" });
+    render(
+      <QueryClientProvider client={client}>
+        <ApprovalCard
+          {...props}
+          status="responded"
+          response={{ action: "accept" }}
+          targetSessionId="child1"
+          source={{ ...source, host: "desktop-lab.example.test" }}
+        />
+      </QueryClientProvider>,
+    );
+
+    const line = screen.getByTestId("approval-card-source");
+    expect(line.textContent).toContain("Claude Code @ lab");
+    // The stamped full host name stays reachable.
+    expect(within(line).getByTitle("Claude Code @ desktop-lab.example.test")).toBeVisible();
+  });
+
+  it("shows an unresolved stamped host string untruncated", () => {
     render(
       <ApprovalCard
         {...props}
         status="responded"
         response={{ action: "accept" }}
         targetSessionId="child1"
-        source={{ ...source, host: "desktop-lab.example.test" }}
+        source={{ ...source, host: "host_9f2c1b4d8e" }}
       />,
     );
 
-    const line = screen.getByTestId("approval-card-source");
-    expect(line.textContent).toContain("Claude Code @ desktop");
-    expect(within(line).getByTitle("Claude Code @ desktop-lab.example.test")).toBeVisible();
+    // No cached child snapshot, so no alias lookup: the id is all there is.
+    expect(screen.getByTestId("approval-card-source").textContent).toContain(
+      "Claude Code @ host_9f2c1b4d8e",
+    );
   });
 });
 

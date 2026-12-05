@@ -35,7 +35,15 @@
 //      `reason: "timed_out"` so this card hides.
 
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
-import { type ComponentProps, type ReactNode, useContext, useMemo } from "react";
+import {
+  type ComponentProps,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
+import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
@@ -104,7 +112,6 @@ import {
 } from "@/components/chat/conversationScope";
 import { AskUserQuestionForm, type AskUserQuestionAnswers } from "./AskUserQuestionForm";
 import { ElicitationMessage } from "./ElicitationMessage";
-import { hostLabel } from "@/pages/taskBoard/boardTags";
 import { MOBILE_CHOICE_CLASS, MOBILE_CHOICE_LIST_CLASS } from "./mobileChoiceClasses";
 import {
   type ElicitationAnswers,
@@ -168,15 +175,47 @@ function questionPromptTitle(
 }
 
 /**
+ * The host id behind a mirrored card: the child session's cached snapshot
+ * carries it, so the card can use the same id-keyed aliases as every other
+ * surface. Null while the child is not cached, which leaves the server-stamped
+ * host string to speak for itself.
+ */
+function resolveSourceHostId(
+  queryClient: QueryClient | undefined,
+  sessionId: string,
+): string | null {
+  if (!queryClient) return null;
+  const session = queryClient.getQueryData<{ host_id?: string | null }>(["session", sessionId]);
+  return session?.host_id ?? null;
+}
+
+/**
  * Provenance line for a card mirrored from a child session:
  * `From child session <label> · <agent> @ <host> · <cwd>`, dropping the parts
- * that could not be resolved. The host is shown by its short name (the full
- * name in its `title`), and the cwd is monospace with the full path in its
- * `title` so a narrow card can truncate visually.
+ * that could not be resolved. The host shows its configured short name (the
+ * full stamped name in its `title`); with no alias configured, or no resolved
+ * host id, the server's stamped string stands untruncated. The cwd is
+ * monospace with the full path in its `title` so a narrow card can truncate.
  */
 function ElicitationSourceLine({ source }: { source: ElicitationSource }) {
   const hostAliases = useHostAliases();
-  const host = source.host ? hostLabel({ name: source.host }, hostAliases) : "";
+  const queryClient = useContext(QueryClientContext);
+  const subscribe = useCallback(
+    (onChange: () => void) =>
+      queryClient
+        ? queryClient.getQueryCache().subscribe((event) => {
+            if (event.type === "updated") onChange();
+          })
+        : () => {},
+    [queryClient],
+  );
+  const hostId = useSyncExternalStore(
+    subscribe,
+    () => resolveSourceHostId(queryClient, source.sessionId),
+    () => null,
+  );
+  const alias = (hostId ? hostAliases[hostId]?.trim() : "") || "";
+  const host = alias || source.host || "";
   const provenance: string[] = [];
   if (source.agent && host) provenance.push(`${source.agent} @ ${host}`);
   else if (source.agent) provenance.push(source.agent);
@@ -191,9 +230,7 @@ function ElicitationSourceLine({ source }: { source: ElicitationSource }) {
         <span
           key={part}
           title={
-            host !== source.host
-              ? [source.agent, source.host].filter(Boolean).join(" @ ")
-              : undefined
+            alias ? [source.agent, source.host || alias].filter(Boolean).join(" @ ") : undefined
           }
         >
           · {part}

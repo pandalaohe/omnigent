@@ -5,10 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
-import { hostShortLabel, useHostAliases } from "@/hooks/useHostAliases";
+import { hostShortLabel, resetHostAliasesForTest, useHostAliases } from "@/hooks/useHostAliases";
 import type { Host } from "@/hooks/useHosts";
+import { hostColor } from "@/lib/hostColors";
 import { TASK_BOARD_PREFERENCES_EVENT, TASK_BOARD_STORAGE_KEY } from "@/lib/userPreferencesSync";
 import { SubagentsPanel } from "@/shell/SubagentsPanel";
+import { SessionEnvironmentLabel } from "@/shell/sessionRowMeta";
 
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   ...(await importOriginal<typeof UseChildSessionsModule>()),
@@ -69,6 +71,7 @@ function renderPanel() {
 
 beforeEach(() => {
   localStorage.clear();
+  resetHostAliasesForTest();
   CHILDREN.length = 0;
 });
 
@@ -126,5 +129,103 @@ describe("SubagentsPanel host names", () => {
     ]);
     // The full host name stays one hover away on the short label.
     expect(screen.getByTitle("desktop-lab.example.test")).toHaveTextContent("lab");
+  });
+});
+
+describe("alias subscription", () => {
+  it("keeps one object identity when an unrelated board preference changes", () => {
+    seedAliases({ "host-a": "lab" });
+    const seen: ReturnType<typeof useHostAliases>[] = [];
+    function Probe() {
+      const aliases = useHostAliases();
+      seen.push(aliases);
+      return null;
+    }
+    render(<Probe />);
+    const first = seen.at(-1)!;
+
+    act(() => {
+      localStorage.setItem(
+        TASK_BOARD_STORAGE_KEY,
+        JSON.stringify({ hostAliases: { "host-a": "lab" }, maxUnits: 12 }),
+      );
+      window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
+    });
+    expect(seen.at(-1)).toBe(first);
+
+    // A storage write for an unrelated key never reparses.
+    act(() => {
+      localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ show: [] }));
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:sidebar-view" }));
+    });
+    expect(seen.at(-1)).toBe(first);
+
+    act(() => {
+      seedAliases({ "host-a": "bench" });
+      window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
+    });
+    expect(seen.at(-1)).not.toBe(first);
+    expect(seen.at(-1)!["host-a"]).toBe("bench");
+  });
+
+  it("uses one pair of window listeners for many subscribers", () => {
+    const add = vi.spyOn(window, "addEventListener");
+    function Probe() {
+      useHostAliases();
+      return null;
+    }
+    render(
+      <>
+        <Probe />
+        <Probe />
+        <Probe />
+      </>,
+    );
+    const boardAdds = add.mock.calls.filter(
+      ([type]) => type === "omnigent:task-board-preferences-changed",
+    );
+    add.mockRestore();
+    expect(boardAdds).toHaveLength(1);
+  });
+});
+
+describe("sub-agent host markers", () => {
+  it("uses the configured alias on the row bar while the bar's colour follows the full name", () => {
+    seedAliases({ "host-a": "lab" });
+    // The alias is short; the automatic colour must not move because of it.
+    const fullName = HOSTS[0].name;
+    const shortName = "desktop";
+    CHILDREN.push(child("conv_marker", "host-a"));
+    renderPanel();
+
+    const row = screen.getByTestId("subagent-row");
+    const marker = row.style.boxShadow;
+    expect(marker).toContain("var(--host-color)");
+    // Same automatic colour a host colouring by full name would produce.
+    expect(row.style.getPropertyValue("--host-color-light")).toBe(automaticColorFor(fullName).hex);
+    expect(screen.getByTitle(fullName)).toHaveTextContent("lab");
+    expect(shortName).not.toBe("lab");
+  });
+});
+
+function automaticColorFor(name: string) {
+  const entry = hostColor("host-unknown", name, {});
+  return entry;
+}
+
+describe("surfaces that keep the old label", () => {
+  it("leaves the environment label generic unless the surface opts in", () => {
+    seedAliases({ "host-a": "lab" });
+    const conversation = {
+      id: "conv_kanban",
+      host_id: "host-a",
+      tool: "Claude Code",
+      title: "example",
+    } as unknown as Parameters<typeof SessionEnvironmentLabel>[0]["conversation"];
+    const hostsById = new Map(HOSTS.map((host) => [host.host_id, host]));
+    // The project board passes neither aliases nor a title: it keeps "Remote".
+    render(<SessionEnvironmentLabel conversation={conversation} hostsById={hostsById} />);
+    expect(screen.getByText("Remote")).toBeInTheDocument();
+    expect(screen.queryByText("lab")).toBeNull();
   });
 });
