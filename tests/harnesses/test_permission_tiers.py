@@ -6,6 +6,7 @@ import json
 import re
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -75,6 +76,13 @@ def windows_host(**changes: object) -> TrustedHostContext:
 
 def decision(tier: str, name: str, args: dict, host: TrustedHostContext | None = None):
     return decide_tier(tier, adapt_tool_call(name, args, host or posix_host()), RULES)
+
+
+def _persistence_pattern() -> re.Pattern[str]:
+    """Compile the shipped persistence rule exactly as the evaluator does."""
+    document = cast(dict[str, Any], RULES.rules)
+    rule = next(entry for entry in document["rules"] if entry["id"] == "persistence")
+    return re.compile(rule["pattern"], re.IGNORECASE if rule["ignore_case"] else 0)
 
 
 def test_invoke_subagent_uses_unknown_tool_tier_rules() -> None:
@@ -583,6 +591,36 @@ def test_auto_uses_only_fixed_relaxed_membership() -> None:
     assert dangerous.action == Verdict.ASK
     assert dangerous.rule_id == "disk-destroy"
     assert "ARES" in dangerous.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "schtasks /Run /TN collab.host.gc",
+        "schtasks /End /TN collab.host.gc",
+        "schtasks /Query /TN collab.host.gc",
+        "& schtasks.exe /Run /TN collab.host.gc",
+        "python -c \"import subprocess; subprocess.run(['schtasks', '/Run', '/TN', "
+        "'collab.host.gc'])\"",
+    ],
+)
+def test_persistence_rule_ignores_starting_or_stopping_an_existing_task(command: str) -> None:
+    """Starting a registered task leaves the definition intact, so it is not persistence."""
+    assert not _persistence_pattern().search(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "schtasks /Create /TN x /TR calc.exe /SC ONLOGON",
+        "schtasks /Change /TN x /TR calc.exe",
+        "schtasks /Delete /TN x /F",
+        "Register-ScheduledTask -TaskName x -Action $action",
+        "schtasks /Run /TN a & schtasks /Delete /TN b",
+    ],
+)
+def test_persistence_rule_keeps_task_definition_changes(command: str) -> None:
+    assert _persistence_pattern().search(command)
 
 
 def test_control_path_and_protected_path() -> None:

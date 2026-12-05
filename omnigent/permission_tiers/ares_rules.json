@@ -79,7 +79,7 @@
   {
    "id": "persistence",
    "name": "Persistence",
-   "pattern": "\\bschtasks\\b[^\\n|;&]*\\/(?:create|change|delete|run|end)\\b|\\bRegister-ScheduledTask\\b|\\bcrontab\\b(?:(?:\\s+-u\\s+[^\\s'\"|;&]+)*\\s*(?:$|['\"|;&])|(?:\\s+-u\\s+[^\\s'\"|;&]+|\\s+-l)*\\s+(?:-[a-z]*[rei][a-z]*(?:\\s|$|['\"|;&])|(?:[^-\\s'\"|;&][^\\s'\"|;&]*|\"[^-\"\\r\\n][^\"\\r\\n]*\"|'[^-'\\r\\n][^'\\r\\n]*')(?:\\s|$|['\"|;&])))|\\bNew-Service\\b|\\bSet-Service\\b|\\bnetsh\\b[\\s\\S]*add\\s+helper",
+   "pattern": "\\bschtasks\\b[^\\n|;&]*\\/(?:create|change|delete)\\b|\\bRegister-ScheduledTask\\b|\\bcrontab\\b(?:(?:\\s+-u\\s+[^\\s'\"|;&]+)*\\s*(?:$|['\"|;&])|(?:\\s+-u\\s+[^\\s'\"|;&]+|\\s+-l)*\\s+(?:-[a-z]*[rei][a-z]*(?:\\s|$|['\"|;&])|(?:[^-\\s'\"|;&][^\\s'\"|;&]*|\"[^-\"\\r\\n][^\"\\r\\n]*\"|'[^-'\\r\\n][^'\\r\\n]*')(?:\\s|$|['\"|;&])))|\\bNew-Service\\b|\\bSet-Service\\b|\\bnetsh\\b[\\s\\S]*add\\s+helper",
    "ignore_case": true,
    "reason": "Installs a scheduled task or service that outlives the session. Run the work now in the foreground, or tell the user it needs a scheduled job."
   },
