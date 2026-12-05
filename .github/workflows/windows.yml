@@ -108,6 +108,7 @@ jobs:
           tests/inner/test_proc_and_platform.py
           tests/inner/test_claude_sdk_windows_api_key_helper.py
           tests/runtime/test_process_manager.py
+          tests/harnesses/codex_native/test_codex_native_process_registry_lock.py
           -p no:cacheprovider -q
 
       - name: Native Windows Claude SDK static-key session (mock gateway)
