@@ -596,12 +596,12 @@ def test_auto_uses_only_fixed_relaxed_membership() -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "schtasks /Run /TN collab.host.gc",
-        "schtasks /End /TN collab.host.gc",
-        "schtasks /Query /TN collab.host.gc",
-        "& schtasks.exe /Run /TN collab.host.gc",
+        "schtasks /Run /TN example.task",
+        "schtasks /End /TN example.task",
+        "schtasks /Query /TN example.task",
+        "& schtasks.exe /Run /TN example.task",
         "python -c \"import subprocess; subprocess.run(['schtasks', '/Run', '/TN', "
-        "'collab.host.gc'])\"",
+        "'example.task'])\"",
     ],
 )
 def test_persistence_rule_ignores_starting_or_stopping_an_existing_task(command: str) -> None:
@@ -617,6 +617,8 @@ def test_persistence_rule_ignores_starting_or_stopping_an_existing_task(command:
         "schtasks /Delete /TN x /F",
         "Register-ScheduledTask -TaskName x -Action $action",
         "schtasks /Run /TN a & schtasks /Delete /TN b",
+        "python -c \"import subprocess; subprocess.run(['schtasks', '/Delete', '/TN', "
+        "'example.task', '/F'])\"",
     ],
 )
 def test_persistence_rule_keeps_task_definition_changes(command: str) -> None:

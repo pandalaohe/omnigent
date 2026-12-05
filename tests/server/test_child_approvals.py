@@ -2204,11 +2204,12 @@ def test_auto_floor_asks_only_for_narrow_destructive_classes(
 @pytest.mark.parametrize(
     "command",
     [
-        "schtasks /Run /TN collab.host.gc",
-        "schtasks /End /TN collab.host.gc",
-        "schtasks /Query /TN collab.host.gc",
+        "schtasks /Run /TN example.task",
+        "schtasks /End /TN example.task",
+        "schtasks /Query /TN example.task",
+        "& schtasks.exe /Run /TN example.task",
         "python -c \"import subprocess; subprocess.run(['schtasks', '/Run', '/TN', "
-        "'collab.host.gc'])\"",
+        "'example.task'])\"",
     ],
 )
 def test_auto_floor_allows_starting_an_existing_scheduled_task(command: str) -> None:
@@ -2224,6 +2225,8 @@ def test_auto_floor_allows_starting_an_existing_scheduled_task(command: str) -> 
         "schtasks /Delete /TN x /F",
         "Register-ScheduledTask -TaskName x -Action $action",
         "schtasks /Run /TN a & schtasks /Delete /TN b",
+        "python -c \"import subprocess; subprocess.run(['schtasks', '/Delete', '/TN', "
+        "'example.task', '/F'])\"",
     ],
 )
 def test_auto_floor_keeps_asking_for_scheduled_task_definition_changes(command: str) -> None:
