@@ -167,6 +167,7 @@ import {
   useChatStore,
   chatQueryClient,
 } from "@/store/chatStore";
+import { useUploadProgressStore } from "@/store/uploadProgress";
 import { trackPlanStop } from "@/store/planStops";
 import {
   registerContinuePlan,
@@ -3298,7 +3299,16 @@ function ComposerImpl(
   // retraction effect below can empty the composer.
   const restoredSendDraft = useChatStore((s) => s.restoredSendDraft);
   const pendingFailedSendRestore = useRef<{ stableId: string; draft: typeof draft } | null>(null);
-  const waitingForInitialDispatch = useChatStore(holdsInitialDraft);
+  const hasInitialDraftHold = useChatStore(holdsInitialDraft);
+  const initialDraftId = useChatStore(
+    (s) => s.pendingUserMessages.find((m) => m.initialDraft !== undefined)?.tempId ?? null,
+  );
+  const initialDraftUploading = useUploadProgressStore(
+    (s) =>
+      initialDraftId !== null &&
+      Object.keys(s.uploads).some((key) => key.startsWith(`${initialDraftId}/`)),
+  );
+  const waitingForInitialDispatch = hasInitialDraftHold && !initialDraftUploading;
   // A settled /btw side-chat overlay is open, so Escape dismisses it here
   // (before the "Esc cancels turn" branch) rather than interrupting a turn.
   const btwSidechat = useChatStore((s) => s.btwSidechat);
@@ -6075,7 +6085,7 @@ function ComposerImpl(
   };
 
   const handleTextChange = (id: string | null, e: ComposerInputEvent) => {
-    voiceCleanup.invalidate();
+    if (!writingDictationRef.current) voiceCleanup.invalidate("typing");
     const input = e.currentTarget;
     noteMentionTextChange(e);
     slashCompletion.onSelectionChange(input);
@@ -6114,8 +6124,11 @@ function ComposerImpl(
   const handleVoiceStart = useStableCallback(() => {
     voiceCleanup.begin();
     dictation.beginTake();
-    voiceTakeRef.current =
-      replyDocument === null ? null : { before: replyDocument, last: replyDocument, clean: true };
+    const doc =
+      replyDocument !== null && textareaRef.current && !isComposerTextarea(textareaRef.current)
+        ? textareaRef.current.value
+        : replyDocument;
+    voiceTakeRef.current = doc === null ? null : { before: doc, last: doc, clean: true };
   });
   const handleVoiceDiscard = useStableCallback(() => {
     const take = voiceTakeRef.current;
@@ -6125,7 +6138,7 @@ function ComposerImpl(
       voiceCleanup.discard();
       return;
     }
-    voiceCleanup.discard();
+    voiceCleanup.cancel();
     // Only a take nothing else edited goes back, so a quote or edit made in it stays.
     const untouched = take?.clean && textareaRef.current?.value === take.last;
     if (untouched && take.last !== take.before) setReplyDocument(take.before);
@@ -6144,7 +6157,7 @@ function ComposerImpl(
     }
   });
   const handleVoiceTranscript = useStableCallback((text: string) => {
-    if (!voiceCleanup.canInsert()) return;
+    if (!voiceCleanup.canContinueTake()) return;
     // In the editor the partial goes first, so the final is inserted as one step.
     if (replyDocument !== null) dictation.replaceInterim("");
     dictation.appendFinal(text);
@@ -6155,7 +6168,7 @@ function ComposerImpl(
     if (commandError !== null) setCommandError(null);
   });
   const handleVoiceInterim = useStableCallback((text: string) => {
-    if (!voiceCleanup.canInsert()) return;
+    if (!voiceCleanup.canContinueTake()) return;
     dictation.replaceInterim(text);
     dirtyRef.current = true;
     resetCursor();

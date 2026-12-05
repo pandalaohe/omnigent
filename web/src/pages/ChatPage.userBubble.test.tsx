@@ -536,7 +536,7 @@ describe("UserBubble awaiting-agent marker", () => {
       expect(screen.getByTestId("message-bubble")).not.toHaveClass("opacity-70");
       if (mobile) {
         fireEvent.click(screen.getByTestId("user-message-content"));
-        expect(actions).toHaveClass("invisible", "opacity-0");
+        expect(actions).toHaveClass("hidden");
         expect(explanation).toHaveClass("opacity-100");
         expect(explanation).not.toHaveClass("invisible");
       }
@@ -588,7 +588,7 @@ describe("UserBubble awaiting-agent marker", () => {
 
   it("restores full opacity and removes the explanation when the agent reads the message", () => {
     const [pending] = buildPendingBubbles(
-      [{ tempId: "pend_read", content, sentMidTurn: true }],
+      [{ tempId: "pend_read", content, sentMidTurn: true, posted: true }],
       null,
     );
     const { rerender } = renderBubble(pending);
@@ -638,7 +638,9 @@ describe("UserBubble copy button", () => {
     renderBubble(userBubble("copy me please"));
 
     expect(screen.getByRole("button", { name: "Copy" })).toHaveAttribute("data-size", "icon-xxs");
-    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass("max-md:size-8");
+    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass(
+      "[@media(pointer:coarse)]:size-8",
+    );
   });
 
   it("copies the message text to the clipboard when clicked", async () => {
@@ -763,7 +765,7 @@ describe("UserBubble edit button", () => {
           tempId: "pend_mid",
           content: [{ type: "input_text", text: "hello" }],
           ...(sentMidTurn ? { sentMidTurn: true } : {}),
-          ...(posted ? { posted: true } : {}),
+          ...(posted ? { posted: true } : { stillSending: true }),
         },
       ],
       null,
@@ -775,7 +777,7 @@ describe("UserBubble edit button", () => {
     cleanup();
     // Sent mid-turn, but the send request hasn't succeeded yet.
     renderEditable(pendingSend(false));
-    expect(screen.getByText("The agent will read this after its current step")).toBeInTheDocument();
+    expect(screen.getByTestId("message-still-sending")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
   });
 

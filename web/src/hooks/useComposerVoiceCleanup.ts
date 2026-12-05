@@ -19,6 +19,8 @@ interface Take {
   expected: string;
   revision: number;
   draftRevision: number | undefined;
+  programmaticBreak: boolean;
+  editedByUser: boolean;
   scope: string;
   field: ComposerTextTarget | null;
 }
@@ -54,6 +56,8 @@ export function useComposerVoiceCleanup(
   const oneStep = useRef(false);
   const [notice, setNotice] = useState("");
   const matches = (value: Take) =>
+    !value.programmaticBreak &&
+    !value.editedByUser &&
     live.current.draft === value.expected &&
     live.current.revision === value.revision &&
     live.current.scope === value.scope &&
@@ -101,8 +105,20 @@ export function useComposerVoiceCleanup(
   return {
     notice,
     canInsert: () => take.current !== null && matches(take.current),
-    invalidate: () => {
+    canContinueTake: () =>
+      take.current !== null &&
+      !take.current.programmaticBreak &&
+      live.current.scope === take.current.scope &&
+      inputRef.current === take.current.field,
+    invalidate: (kind: "typing" | "programmatic" = "programmatic") => {
       live.current.revision++;
+      if (!take.current) return;
+      if (kind === "typing") {
+        take.current.editedByUser = true;
+        abort.current?.abort();
+      } else {
+        take.current.programmaticBreak = true;
+      }
     },
     begin: () => {
       abort.current?.abort();
@@ -115,6 +131,8 @@ export function useComposerVoiceCleanup(
         expected: live.current.draft,
         revision: live.current.revision,
         draftRevision: getDraftRevision?.(),
+        programmaticBreak: false,
+        editedByUser: false,
         scope: live.current.scope,
         field: inputRef.current,
       };
@@ -169,6 +187,25 @@ export function useComposerVoiceCleanup(
                 ...(final && region.to > region.from ? { replaceEnd: region.to } : {}),
               };
       const current = take.current;
+      const continueLive =
+        current !== null &&
+        current.editedByUser &&
+        !current.programmaticBreak &&
+        live.current.scope === current.scope &&
+        inputRef.current === current.field;
+      if (continueLive) {
+        const change =
+          region === undefined
+            ? undefined
+            : "from" in region
+              ? region
+              : {
+                  from: region.start,
+                  to: region.replaceEnd ?? region.start,
+                  insert: region.text,
+                };
+        return write(value, change, final);
+      }
       if (
         !current ||
         !matches(current) ||
@@ -215,6 +252,11 @@ export function useComposerVoiceCleanup(
         take.current.draftRevision = getDraftRevision?.();
       }
       return written;
+    },
+    cancel: () => {
+      abort.current?.abort();
+      take.current = null;
+      setNotice("");
     },
     discard: () => {
       const current = take.current;

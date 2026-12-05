@@ -935,7 +935,7 @@ describe("ChatHeader — warm header workspace ownership", () => {
       });
       const root = workspaceId ? spotA : view.container.querySelector("header")!;
       expect(
-        root.querySelector('[role="group"][aria-label="Switch between chat and terminal"]'),
+        root.querySelector('[role="radiogroup"][aria-label="Switch between chat and terminal"]'),
       ).not.toBeNull();
       expect(spotB).toBeEmptyDOMElement();
     },

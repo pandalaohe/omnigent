@@ -896,7 +896,7 @@ export function ChatHeader({
           {conversationId && (
             <SessionChoiceCard
               labels={actionConversation?.labels}
-              agentName={boundAgent ? agentDisplayLabel(boundAgent.name) : undefined}
+              agentName={boundAgent?.name ? agentDisplayLabel(boundAgent.name) : undefined}
             />
           )}
           {hasPageTitle && pageTitle}

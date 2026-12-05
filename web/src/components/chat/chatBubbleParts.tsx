@@ -1352,8 +1352,17 @@ function UserBubble({
     (c): c is Extract<MessageContentBlock, { type: "input_file" }> => c.type === "input_file",
   );
   const keyedContent = (() => {
+    const merged: MessageContentBlock[] = [];
+    for (const block of bubble.content) {
+      const prev = merged.at(-1);
+      if (isTextBlock(block) && prev && isTextBlock(prev)) {
+        merged[merged.length - 1] = { ...prev, text: prev.text + block.text };
+      } else {
+        merged.push(block);
+      }
+    }
     const seen = new Map<string, number>();
-    return bubble.content.map((block) => {
+    return merged.map((block) => {
       const base = JSON.stringify(block);
       const occurrence = seen.get(base) ?? 0;
       seen.set(base, occurrence + 1);
@@ -1370,7 +1379,7 @@ function UserBubble({
   const ts = formatBubbleTimestamp(bubble.createdAtS);
   const awaitingAgent = Boolean(bubble.pending && bubble.awaitingAgent);
   const { toggleActions, visibilityClassName, visibilityToggle, actionsId, isMobile } =
-    useMessageActionVisibility(awaitingAgent);
+    useMessageActionVisibility(awaitingAgent, awaitingAgent && !text);
   const { isLinkCopied, handleCopyLink } = useCopyMessageLink(userMessageLinkId(bubble));
   // Collapse long prompts by default to avoid expensive Markdown parsing and
   // a large DOM for text the user hasn't asked to read yet.

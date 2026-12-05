@@ -508,7 +508,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     s.conversationId === serverConversationId ? s.backgroundTaskCount : 0,
   );
   const actionConversation = useMemo<Conversation | null>(() => {
-    if (!isKnownTopLevel || !isOwnerLevel(permissionLevel)) return null;
+    if (!isOwnerLevel(permissionLevel)) return null;
     if (activeConv) return activeConv;
     if (!activeSessionMatchesConversation || !activeSession) return null;
     return {
@@ -528,6 +528,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       agent_name: activeSession.agentName,
       family: activeSession.family,
       git_branch: activeSession.gitBranch ?? null,
+      parent_session_id: activeSession.parentSessionId ?? null,
       // `useArchivePrompt` applies `isSessionWorking` to these.
       ...offWindowArchiveState(
         openSessionRow,
@@ -542,7 +543,6 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     activeSessionMatchesConversation,
     boundBackgroundTaskCount,
     boundSessionStatus,
-    isKnownTopLevel,
     openSessionRow,
     permissionLevel,
   ]);
@@ -2027,10 +2027,16 @@ function AppShellImpl() {
         setSideChatsPanelOpen(isMobileViewport());
       }
       setRightRailTab(nextTab);
+      const collapsingPending =
+        Boolean(conversationId) &&
+        pendingRailCollapseRef.current?.conversationId === conversationId &&
+        pendingRailCollapseRef.current.search === searchParams.toString();
       const restoredPanels = persisted.openPanels ?? [];
-      const fixedPage = showAgents || showSideChat ? undefined : persisted.restoredFixedPage;
-      const nextRailOpen =
-        showSideChat || restoredRailOpen(conversationId, canvasMode, searchParams);
+      const fixedPage =
+        showAgents || showSideChat || collapsingPending ? undefined : persisted.restoredFixedPage;
+      const nextRailOpen = collapsingPending
+        ? false
+        : showSideChat || restoredRailOpen(conversationId, canvasMode, searchParams);
       setRestoredFixedPage(fixedPage);
       // A collapsed rail's remembered selection doesn't add a tab to its strip.
       setOpenPanels(
@@ -2108,6 +2114,13 @@ function AppShellImpl() {
   useEffect(() => {
     // The tabs sidebar opens a linked file in its tab instead (see below).
     if (tabsModeRef.current) return;
+    if (
+      conversationId &&
+      pendingRailCollapseRef.current?.conversationId === conversationId &&
+      pendingRailCollapseRef.current.search === searchParams.toString()
+    ) {
+      return;
+    }
     const sessionJustRestored = fullscreenRestoreRef.current !== restoredWorkspace;
     fullscreenRestoreRef.current = restoredWorkspace;
     const localFileUrl = localFileUrlRef.current;
@@ -2262,6 +2275,13 @@ function AppShellImpl() {
   useEffect(() => {
     if (!conversationId || !agentsPanelRequested) {
       setSubagentsPanelOpen(false);
+      return;
+    }
+    if (
+      conversationId &&
+      pendingRailCollapseRef.current?.conversationId === conversationId &&
+      pendingRailCollapseRef.current.search === searchParams.toString()
+    ) {
       return;
     }
     setPanelInitialKeyState(null);

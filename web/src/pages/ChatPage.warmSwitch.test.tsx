@@ -59,6 +59,8 @@ import type { Session } from "@/lib/types";
 import type * as NativeBridgeModule from "@/lib/nativeBridge";
 import { acceptLaunchOffer } from "@/shell/floatingComposer/floatingLaunch";
 import { setSplitOnScreen } from "@/shell/chatPaneToolbarHost";
+import { resetWidthStoreForTesting } from "@/hooks/useResizableInlinePanel";
+import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { ChatPage } from "./ChatPage";
 
 // The desktop shell's floating-panel bridge, present only in the launch hand-off test.
@@ -437,6 +439,7 @@ function renderHeaderPage(
 }
 
 beforeEach(() => {
+  resetWidthStoreForTesting();
   localStorage.clear();
   sessionStorage.clear();
   window.history.replaceState({}, "", "/c/conv_a");
@@ -450,6 +453,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetWidthStoreForTesting();
   window.history.replaceState({}, "", "/");
   window.getSelection()?.removeAllRanges();
   useChatStore.getState().abortController?.abort();
@@ -633,7 +637,7 @@ describe("ChatPage warm switch", () => {
         expect(frame.title).toBe(expected);
         expect(frame.project).toBe("Project: Beta project");
         expect(frame.icon).toContain("Y");
-        expect(frame.menuTarget).toBe(child ? null : "conv_b");
+        expect(frame.menuTarget).toBe("conv_b");
         expect(frame.parentLink).toBe(child ? "/c/conv_parent" : null);
         expect(frame.commandConversationId).toBe("conv_a");
         if (child) expect(frame.breadcrumb).toContain("Worker B");
@@ -642,7 +646,7 @@ describe("ChatPage warm switch", () => {
       expect(headerSnapshot()).toMatchObject({
         title: expected,
         project: "Project: Beta project",
-        menuTarget: child ? null : "conv_b",
+        menuTarget: "conv_b",
         parentLink: child ? "/c/conv_parent" : null,
         urlConvId: "conv_b",
         activeConversationId: "conv_b",
@@ -682,7 +686,8 @@ describe("ChatPage warm switch", () => {
       for (const frame of pending) {
         expect(frame.transcript).toContain("beta transcript");
         expect(frame.railState).toBe(to ? "open" : "closed");
-        expect(frame.railWidth).toBe("420px");
+        // MOD-rpb012 keeps the device-local rail width (320px seeded by conv_a).
+        expect(frame.railWidth).toBe("320px");
       }
       expect(panelMaskSnapshot().masked).toBe(to);
       expect(screen.queryByText("Loading workspace…") !== null).toBe(to);
@@ -690,7 +695,7 @@ describe("ChatPage warm switch", () => {
       expect(headerSnapshot()).toMatchObject({
         urlConvId: "conv_b",
         railState: to ? "open" : "closed",
-        railWidth: "420px",
+        railWidth: "320px",
       });
     },
   );
@@ -724,7 +729,8 @@ describe("ChatPage warm switch", () => {
       frames.length = 0;
 
       fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-      const expectedWidth = cachedTree ? "320px" : "420px";
+      // MOD-rpb012 keeps device-local width across sessions (320px seeded by conv_a).
+      const expectedWidth = "320px";
       expect(headerSnapshot()).toMatchObject({
         urlConvId: "conv_a",
         activeConversationId: "conv_b",
@@ -763,27 +769,30 @@ describe("ChatPage warm switch", () => {
     frames.length = 0;
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-    expect(headerSnapshot()).toMatchObject({ railWidth: "420px", railResizeDisabled: "true" });
+    // MOD-rpb012 keeps the device-local width (320px seeded from conv_a) across switches.
+    expect(headerSnapshot()).toMatchObject({ railWidth: "320px", railResizeDisabled: "true" });
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
-    expect(headerSnapshot()).toMatchObject({ railWidth: "420px", railResizeDisabled: "true" });
+    expect(headerSnapshot()).toMatchObject({ railWidth: "320px", railResizeDisabled: "true" });
     expect(
       frames
         .filter((frame) => frame.transcript.includes("beta transcript"))
-        .every((frame) => frame.railWidth === "420px"),
+        .every((frame) => frame.railWidth === "320px"),
     ).toBe(true);
     fireEvent.keyDown(screen.getByRole("separator", { name: "Resize panel" }), {
       key: "ArrowLeft",
     });
+    expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(320);
     expect(readSessionWorkspaceState("conv_parent").widthPx).toBe(420);
 
     act(() => client?.setQueryData(["rootSessionId", "conv_b"], "conv_root"));
     await waitFor(() =>
-      expect(headerSnapshot()).toMatchObject({ railWidth: "480px", railResizeDisabled: "false" }),
+      expect(headerSnapshot()).toMatchObject({ railWidth: "320px", railResizeDisabled: "false" }),
     );
     fireEvent.keyDown(screen.getByRole("separator", { name: "Resize panel" }), {
       key: "ArrowLeft",
     });
-    expect(readSessionWorkspaceState("conv_root").widthPx).toBe(500);
+    expect(headerSnapshot().railWidth).toBe("340px");
+    expect(readSessionWorkspaceState("conv_root").widthPx).toBe(480);
     expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
     expect(readSessionWorkspaceState("conv_parent").widthPx).toBe(420);
   });
@@ -1203,7 +1212,7 @@ describe("ChatPage warm switch", () => {
 
     expect(enqueue).toHaveBeenCalledOnce();
     expect(enqueue.mock.lastCall?.[0]).toBe("beta queue");
-    expect(enqueue.mock.lastCall?.[3]).toBe("conv_b");
+    expect(enqueue.mock.lastCall?.[4]).toBe("conv_b");
     expect(send).toHaveBeenCalledOnce();
     expect(screen.getByRole("textbox")).toHaveValue("");
     expect(getSessionDraft("conv_b")?.text ?? "").toBe("");
@@ -1223,7 +1232,9 @@ describe("ChatPage warm switch", () => {
   });
 
   it("clears command and attachment errors without remounting the transcript", async () => {
-    renderWarmComposer();
+    renderWarmComposer({
+      info: { filesystem_attachments: { all_types: false, extensions: [".zip"] } },
+    });
     let rejectModel!: (error: Error) => void;
     const setModel = vi.fn(
       () =>
@@ -1348,7 +1359,16 @@ describe("ChatPage warm switch", () => {
     fireEvent.keyDown(screen.getByTestId("composer-permission-chip"), { key: "ArrowDown" });
     fireEvent.click(await screen.findByTestId("composer-permission-option-full-access"));
     expect(setPermission).toHaveBeenCalledOnce();
-    expect(screen.getByTestId("composer-permission-chip")).toBeDisabled();
+    // With a codex-native readback card, the trigger stays interactive so users
+    // can inspect the card while option changes are locked.
+    fireEvent.keyDown(screen.getByTestId("composer-permission-chip"), { key: "ArrowDown" });
+    expect(screen.getByTestId("composer-permission-option-full-access")).toHaveAttribute(
+      "data-disabled",
+    );
+    expect(screen.getByTestId("composer-permission-readback")).toHaveTextContent(
+      "Permission changes are unavailable in this session state",
+    );
+    fireEvent.keyDown(screen.getByTestId("composer-permission-menu"), { key: "Escape" });
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
 
@@ -1357,15 +1377,26 @@ describe("ChatPage warm switch", () => {
     expect(screen.getByTestId("composer-plan-action")).not.toHaveAttribute("aria-disabled", "true");
     fireEvent.keyDown(screen.getByTestId("composer-plan-action"), { key: "Escape" });
     fireEvent.keyDown(screen.getByTestId("composer-permission-chip"), { key: "ArrowDown" });
+    expect(screen.getByTestId("composer-permission-option-full-access")).not.toHaveAttribute(
+      "data-disabled",
+    );
     fireEvent.click(await screen.findByTestId("composer-permission-option-full-access"));
     expect(setPermission).toHaveBeenCalledTimes(2);
     await act(async () => {
       permissionRequests[0]!();
       finishPlan();
     });
-    expect(screen.getByTestId("composer-permission-chip")).toBeDisabled();
+    fireEvent.keyDown(screen.getByTestId("composer-permission-chip"), { key: "ArrowDown" });
+    expect(screen.getByTestId("composer-permission-option-full-access")).toHaveAttribute(
+      "data-disabled",
+    );
+    fireEvent.keyDown(screen.getByTestId("composer-permission-menu"), { key: "Escape" });
     await act(async () => permissionRequests[1]!());
-    expect(screen.getByTestId("composer-permission-chip")).toBeEnabled();
+    fireEvent.keyDown(screen.getByTestId("composer-permission-chip"), { key: "ArrowDown" });
+    expect(screen.getByTestId("composer-permission-option-full-access")).not.toHaveAttribute(
+      "data-disabled",
+    );
+    fireEvent.keyDown(screen.getByTestId("composer-permission-menu"), { key: "Escape" });
   });
 
   it("keeps the composer and typed draft mounted through temp-to-real promotion", () => {

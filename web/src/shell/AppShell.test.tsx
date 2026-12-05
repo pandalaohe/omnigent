@@ -88,6 +88,7 @@ import { emitBrowserActionClaimed, emitBrowserActionRequest } from "@/lib/browse
 import { FileViewerContext, useFileViewer } from "./FileViewerContext";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { resetDesktopCommandsForTests } from "@/lib/desktopCommands";
+import { resetWidthStoreForTesting } from "@/hooks/useResizableInlinePanel";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -872,6 +873,7 @@ function withWindowOrigin(origin: string, run: () => void) {
 }
 
 beforeEach(() => {
+  resetWidthStoreForTesting();
   runnerHealthState.runnerOnline = undefined;
   useConvMock.mockReset();
   useTerminalsMock.mockReset();
@@ -1316,8 +1318,9 @@ describe("AppShell header", () => {
     }
 
     const strip = () => screen.queryByRole("group", { name: "Chat pane" });
+    const viewToggle = () => screen.getByTestId("view-mode-toggle");
     const viewSwitch = () =>
-      screen.getByRole("group", { name: "Switch between chat and terminal" });
+      screen.getByRole("radiogroup", { name: "Switch between chat and terminal" });
 
     // 1000px floats the cards below the desktop layout's width, where the header has no switch.
     it.each([1440, 1000])(
@@ -1329,7 +1332,7 @@ describe("AppShell header", () => {
 
         expect(await screen.findByRole("group", { name: "Chat pane" })).toBeInTheDocument();
         expect(strip()).toContainElement(viewSwitch());
-        expect(viewSwitch()).toHaveAttribute("data-variant", "pane");
+        expect(viewToggle()).toHaveAttribute("data-variant", "pane");
         expect(document.querySelector("header")).not.toContainElement(viewSwitch());
         const main = document.querySelector("main[data-session-id]")!;
         expect(main).toHaveAttribute("data-chat-pane-strip", "");
@@ -1434,11 +1437,11 @@ describe("AppShell header", () => {
       // The header keeps the switch in the desktop layout; narrower, its ⋯ menu offers the views.
       if (labels["omnigent.ui"] === "terminal" && width >= 1181) {
         expect(document.querySelector("header")).toContainElement(viewSwitch());
-        expect(viewSwitch()).toHaveAttribute("data-variant", "header");
+        expect(viewToggle()).toHaveAttribute("data-variant", "header");
       }
       if (width < 1181) {
         expect(
-          screen.queryByRole("group", { name: "Switch between chat and terminal" }),
+          screen.queryByRole("radiogroup", { name: "Switch between chat and terminal" }),
         ).toBeNull();
       }
     });
@@ -1460,8 +1463,8 @@ describe("AppShell header", () => {
       windowWidth(1440);
       terminalFirstSession();
       renderShell("/c/conv_terminal", FLOATING);
-      const chatSegment = await screen.findByRole("button", { name: "Chat view" });
-      const terminalSegment = screen.getByRole("button", { name: /^Terminal / });
+      const chatSegment = await screen.findByRole("radio", { name: "Chat view" });
+      const terminalSegment = screen.getByRole("radio", { name: /^Terminal / });
 
       // Back from the switch is the header; on past it is the chat page's own controls.
       chatSegment.focus();
@@ -2645,7 +2648,7 @@ describe("Chat-mode terminal panel layout", () => {
     fireEvent.click(screen.getByTitle("zsh · main"));
     expect(await screen.findByTestId("terminal-view-stub")).toHaveTextContent("terminal_main");
     fireEvent.click(screen.getByRole("button", { name: "Close zsh · main" }));
-    fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
 
     await waitFor(() => expect(screen.queryByTitle("zsh · main")).toBeNull());
     expect(screen.getByRole("tab", { name: pageLabel })).toHaveAttribute("aria-selected", "true");
@@ -2689,9 +2692,9 @@ describe("Chat-mode terminal panel layout", () => {
       expect(screen.getByTitle(label)).toHaveAttribute("aria-busy", "true");
       expect(screen.getByTitle(label)).toHaveClass("opacity-50", "pointer-events-none");
     }
-    expect(screen.getByTitle("c · u-1")).toHaveAttribute("aria-busy", "false");
+    expect(screen.getByTitle("c · u-1")).not.toHaveAttribute("aria-busy");
     await act(async () => kills.terminal_a());
-    expect(screen.getByTitle("a · u-1")).toHaveAttribute("aria-busy", "false");
+    expect(screen.getByTitle("a · u-1")).not.toHaveAttribute("aria-busy");
     expect(screen.getByTitle("b · u-1")).toHaveAttribute("aria-busy", "true");
   });
 

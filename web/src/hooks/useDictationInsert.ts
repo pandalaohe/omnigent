@@ -437,7 +437,9 @@ export function useDictationInsert(
       focusedRef.current = true;
     }, []),
     release: useCallback(() => {
-      producedRef.current = null;
+      if (producedRef.current) {
+        producedRef.current = { ...producedRef.current, region: null };
+      }
       wantCaretRef.current = null;
       setInterimPending(false);
     }, []),

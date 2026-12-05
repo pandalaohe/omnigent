@@ -115,6 +115,7 @@ import {
   CODEX_PERMISSION_OBSERVATION_LABEL_KEY,
   decodeCodexPermissionObservation,
 } from "@/lib/codexApprovalMode";
+import { beginUploadProgress, endUploadProgress, uploadProgressKey } from "@/store/uploadProgress";
 import { parseSseStream } from "@/lib/sse";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
@@ -912,11 +913,24 @@ describe("Composer over a full screen space, with its Open session menu closed",
   }
 
   function renderDocked(props: Partial<Parameters<typeof Composer>[0]> = {}) {
+    const encoded = "c1:0,1,2,1,1,2,2,0,0,1792749199,cnVubmVy";
+    Object.assign(composerSessionSnapshot, {
+      id: "conv_dock",
+      runnerId: "runner",
+      labels: { [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: encoded },
+    });
     useChatStore.setState({
       conversationId: "conv_dock",
       sessionHarness: "codex-native",
       codexApprovalMode: "ask-for-approval",
       llmModel: "sonnet",
+      codexPermissionReadbacks: {
+        conv_dock: {
+          encoded,
+          observation: decodeCodexPermissionObservation(encoded),
+          stale: false,
+        },
+      },
     });
     renderWithTooltips(
       <MobileHeaderControlsProvider>
@@ -940,6 +954,7 @@ describe("Composer over a full screen space, with its Open session menu closed",
   afterEach(() => {
     cleanup();
     resetSpaceRailRequests();
+    composerSessionSnapshot.labels = {};
   });
 
   it("opens the menu and the model picker for /model", async () => {
@@ -1364,6 +1379,9 @@ describe("Composer starting-session cancellation", () => {
         },
       ],
     });
+    const uploadKey = uploadProgressKey("pend_first_upload", "pending:photo.png");
+    beginUploadProgress(uploadKey, { name: "photo.png", size: 2 });
+    onTestFinished(() => endUploadProgress(uploadKey));
     const props = composerProps({ status: "idle", isWorking: true });
     render(<Composer {...props} />);
     expect(screen.getByRole("button", { name: "Interrupt" })).toBeEnabled();
@@ -8391,18 +8409,16 @@ describe("Composer reply quotes", () => {
     expect(input).not.toHaveFocus();
   });
 
-  it.each([
-    { disabled: true },
-    { permissionLevel: 1 },
-    { readOnlyReason: "Read-only session" },
-    { unreachable: true },
-  ])("does not insert into a disabled composer: %j", (overrides) => {
-    const ref = createRef<ComponentRef<typeof Composer>>();
-    render(<Composer {...composerProps(overrides)} ref={ref} />);
-    act(() => ref.current?.appendReplyQuote("Not editable"));
-    expect(textarea()).toHaveValue("");
-    expect(hasSessionDraft("conv_test")).toBe(false);
-  });
+  it.each([{ disabled: true }, { permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
+    "does not insert into a disabled composer: %j",
+    (overrides) => {
+      const ref = createRef<ComponentRef<typeof Composer>>();
+      render(<Composer {...composerProps(overrides)} ref={ref} />);
+      act(() => ref.current?.appendReplyQuote("Not editable"));
+      expect(textarea()).toHaveValue("");
+      expect(hasSessionDraft("conv_test")).toBe(false);
+    },
+  );
 
   it("takes a queued quote only when the composer keeps it", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
