@@ -6,7 +6,7 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
 from playwright.sync_api import Page, Request, expect
@@ -305,6 +305,23 @@ def test_task_board_display_switch_and_source_list(
     page.get_by_role("link", name="Task board", exact=True).click()
     native = page.get_by_role("region", name="Sessions", exact=True)
     expect(native.get_by_text("Transfer reliability", exact=True)).to_be_visible()
+    if width == 390:
+        query = urlencode({"detail": json.dumps(["example", "retry"], separators=(",", ":"))})
+        page.goto(f"{appearance_url}/task-board?{query}")
+        sheet = page.get_by_role("complementary", name="Selected item details")
+        expect(sheet).to_be_visible()
+        expect(sheet.locator(".tb-side-panel-body .tb-dc")).to_be_visible()
+        assert sheet.evaluate("""sheet => {
+            const rect = sheet.getBoundingClientRect();
+            const body = sheet.querySelector(".tb-side-panel-body");
+            return rect.left >= 0 && rect.right <= innerWidth &&
+                Math.abs(rect.bottom - innerHeight) <= 1 &&
+                body.scrollWidth <= body.clientWidth &&
+                document.documentElement.scrollWidth <= innerWidth;
+        }""")
+        expect(sheet.get_by_role("button", name="Close details panel", exact=True)).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(sheet).to_have_count(0)
     expect(native.locator('a[href="/c/child"]')).to_be_visible()
     if width >= 621:
         native.get_by_role(

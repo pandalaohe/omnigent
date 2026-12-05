@@ -5475,6 +5475,7 @@ def create_app(
         "properties": {
             "value": {},
             "terminal_keyboard": {"type": "object"},
+            "task_board_import": {"type": "object"},
             "usage_board_bands": {
                 "type": "object",
                 "required": ["expected", "next"],
@@ -5609,6 +5610,7 @@ def create_app(
                     body.value,
                     terminal_keyboard=body.terminal_keyboard,
                     usage_board_bands=body.usage_board_bands,
+                    task_board_import=body.task_board_import,
                     live_usage_pools=live_pools,
                     create_if_missing=create_if_missing,
                 )

@@ -2200,11 +2200,25 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
             patch_url, headers=headers, json={"value": {"replyTier": True}}
         )
         assert updated.status_code == 200, updated.text
+        # Unknown fields and nested keys are rejected, including on partial PATCH.
         for invalid in (
             {"replyTier": "yes"},
             {"maxUnits": 0},
             {"doneDays": True},
+            {"lodStation": True},
+            {"refresh": 17},
             {"hostAliases": []},
+            {"extraBoardKey": True},
+            {"laneOrder": [False]},
+            {"savedViews": [None]},
+            {
+                "savedViews": [
+                    {"id": "view", "name": "Example", "filters": {"extra": "x"}, "mode": "host"}
+                ]
+            },
+            {"savedFilters": [{"id": "filter", "name": "Example", "filters": {"project": False}}]},
+            {"routeScope": 123},
+            {"pins": {"other": ["task-1"]}},
         ):
             rejected = await client.patch(patch_url, headers=headers, json={"value": invalid})
             assert rejected.status_code == 422, rejected.text
@@ -2215,6 +2229,39 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
         }
         other = await client.get("/v1/me", headers={"x-test-user": "other@example.test"})
         assert other.json()["preferences"] is None
+
+
+@pytest.mark.asyncio
+async def test_task_board_import_keeps_current_fields_and_alias_edits_merge_by_host(
+    db_uri: str, runtime_init: None, tmp_path: Path
+) -> None:
+    transport = httpx.ASGITransport(app=_preferences_app(db_uri, tmp_path))
+    headers = {"x-test-user": "board@example.test"}
+    url = "/v1/me/preferences/task_board"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        latest = {"replyTier": True, "theme": "dark", "hostAliases": {"first": "desk"}}
+        assert (
+            await client.patch(url, headers=headers, json={"value": latest})
+        ).status_code == 200
+        legacy = {"theme": "light", "pins": {"tasks": ["task-1"]}}
+        imported = await client.patch(
+            url, headers=headers, json={"value": {}, "task_board_import": legacy}
+        )
+        assert imported.status_code == 200, imported.text
+        assert imported.json()["settings"]["task_board"] == {**latest, "pins": legacy["pins"]}
+        added = await client.patch(
+            url, headers=headers, json={"value": {"hostAliases": {"second": "bench"}}}
+        )
+        assert added.status_code == 200, added.text
+        assert added.json()["settings"]["task_board"]["hostAliases"] == {
+            "first": "desk",
+            "second": "bench",
+        }
+        removed = await client.patch(
+            url, headers=headers, json={"value": {"hostAliases": {"first": None}}}
+        )
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["settings"]["task_board"]["hostAliases"] == {"second": "bench"}
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,9 @@
 import { useEffect } from "react";
 
+const escapeLayers = "[role=menu],[role=listbox],[data-slot=popover-content]";
+const visibleLayer = (layer: Element) =>
+  layer.getClientRects().length > 0 && !layer.closest("[aria-hidden=true],[inert]");
+
 export function ignoreBoardKey(event: KeyboardEvent): boolean {
   const editing = event
     .composedPath()
@@ -19,9 +23,11 @@ export function ignoreBoardKey(event: KeyboardEvent): boolean {
     event.metaKey ||
     editing ||
     Array.from(document.querySelectorAll("dialog[open],[role=dialog],[role=alertdialog]")).some(
-      (dialog) =>
-        dialog.getClientRects().length > 0 && !dialog.closest("[aria-hidden=true],[inert]"),
-    )
+      visibleLayer,
+    ) ||
+    (event.key === "Escape" &&
+      (event.composedPath().some((node) => node instanceof Element && node.matches(escapeLayers)) ||
+        Array.from(document.querySelectorAll(escapeLayers)).some(visibleLayer)))
   );
 }
 
@@ -37,7 +43,7 @@ export function useBoardKeyboard(
       event.preventDefault();
       action();
     };
-    document.addEventListener("keydown", listener);
-    return () => document.removeEventListener("keydown", listener);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
   }, [enabled, shortcuts]);
 }

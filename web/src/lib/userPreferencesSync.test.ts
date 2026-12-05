@@ -1,6 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { applyImportedSettings } from "./settingsPortability";
+import * as usagePatchModule from "./usagePreferencePatch";
+import * as keyboardChangesModule from "./terminalKeyboardChanges";
+import * as terminalBarModule from "./terminalKeyBar";
+import * as uuidModule from "./randomUUID";
 
 import {
   collectLocalUserPreferences,
@@ -18,6 +22,7 @@ import {
   LEGACY_BOARD_ROUTE_VIEW_KEY,
   TASK_BOARD_STORAGE_KEY,
   TASK_BOARD_PREFERENCES_EVENT,
+  TASK_BOARD_LEGACY_IMPORTED_KEY,
 } from "./userPreferencesSync";
 import {
   readApprovalTimeoutPreferences,
@@ -98,7 +103,10 @@ it("imports board preferences and pins once and hydrates another device's change
   await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "owner");
   await vi.advanceTimersByTimeAsync(250);
   expect(fetcher.mock.calls[0][0]).toBe("/v1/me/preferences/task_board");
-  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ value: migrated });
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({
+    value: {},
+    task_board_import: migrated,
+  });
   const notified = vi.fn();
   window.addEventListener(TASK_BOARD_PREFERENCES_EVENT, notified, { once: true });
   await refreshUserPreferencesFromServer();
@@ -146,6 +154,241 @@ it("keeps another device's board fields and rebases an edit queued during a patc
     ...remote,
     doneDays: 5,
     replyTier: true,
+  });
+});
+
+it("imports through a partial namespace and waits for acknowledgement before marking it complete", async () => {
+  vi.useFakeTimers();
+  localStorage.setItem(LEGACY_BOARD_DISPLAY_KEY, JSON.stringify({ theme: "light" }));
+  const pins = { groups: [], tasks: ["task-1"] };
+  localStorage.setItem(LEGACY_BOARD_ROUTE_VIEW_KEY, JSON.stringify({ pins }));
+  let finish!: (response: Response) => void;
+  const fetcher = vi.fn().mockImplementation(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const settings = { replyTier: true, theme: "dark" };
+  await initializeUserPreferencesSync(
+    { version: 1, settings: { task_board: settings } },
+    fetcher,
+    "owner",
+  );
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({
+    value: {},
+    task_board_import: { pins },
+  });
+  expect(localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY)).toBeNull();
+  finish(Response.json({ version: 1, settings: { task_board: { ...settings, pins } } }));
+  await vi.advanceTimersByTimeAsync(1);
+  expect(localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY)).not.toBeNull();
+  expect(JSON.parse(localStorage.getItem(TASK_BOARD_STORAGE_KEY)!)).toEqual({ ...settings, pins });
+});
+
+it("does not replay the board cache when another tab acknowledged the explicit edit", async () => {
+  vi.useFakeTimers();
+  let finish!: (response: Response) => void;
+  const fetcher = vi.fn().mockImplementation(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await initializeUserPreferencesSync(
+    { version: 1, settings: { task_board: { theme: "light" } } },
+    fetcher,
+    "owner",
+  );
+  queueUserPreferencePatch("task_board", { replyTier: true });
+  await vi.advanceTimersByTimeAsync(251);
+  localStorage.removeItem(USER_PREFERENCES_DIRTY_KEY);
+  localStorage.removeItem("omnigent:user-preferences-dirty-values");
+  localStorage.setItem(TASK_BOARD_STORAGE_KEY, JSON.stringify({ theme: "light", replyTier: true }));
+  finish(
+    Response.json({ version: 1, settings: { task_board: { theme: "dark", replyTier: true } } }),
+  );
+  await vi.advanceTimersByTimeAsync(1001);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(JSON.parse(localStorage.getItem(TASK_BOARD_STORAGE_KEY)!)).toEqual({
+    theme: "dark",
+    replyTier: true,
+  });
+});
+
+it("acknowledges an import when the server already has all of its fields", async () => {
+  vi.useFakeTimers();
+  localStorage.setItem(LEGACY_BOARD_DISPLAY_KEY, JSON.stringify({ theme: "light" }));
+  const settings = { version: 1, settings: { task_board: { theme: "dark" } } };
+  const fetcher = vi.fn().mockResolvedValue(Response.json(settings));
+  await initializeUserPreferencesSync(settings, fetcher, "owner");
+  expect(localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY)).toBeNull();
+  await vi.advanceTimersByTimeAsync(251);
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ value: {}, task_board_import: {} });
+  expect(localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY)).not.toBeNull();
+});
+
+it.skipIf(process.env.OMNIGENT_TEST_LEGACY_PREFERENCE_SYNC !== "1")(
+  "documents the S1 generic namespace replay race on the unmodified base module",
+  async () => {
+    const { default: ts } = await import("typescript");
+    const source = execFileSync("git", ["show", "bc5974ef1b:web/src/lib/userPreferencesSync.ts"], {
+      encoding: "utf8",
+    });
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    });
+    const legacy = {} as {
+      initializeUserPreferencesSync: typeof initializeUserPreferencesSync;
+      queueUserPreferencePatch: typeof queueUserPreferencePatch;
+      resetUserPreferencesSyncForTests: typeof resetUserPreferencesSyncForTests;
+    };
+    const modules: Record<string, unknown> = {
+      "@/lib/randomUUID": uuidModule,
+      "@/lib/terminalKeyBar": terminalBarModule,
+      "@/lib/usagePreferencePatch": usagePatchModule,
+      "@/lib/terminalKeyboardChanges": keyboardChangesModule,
+    };
+    new Function("exports", "require", outputText)(legacy, (path: string) => modules[path]);
+    vi.useFakeTimers();
+    const endpoint = { version: 1, settings: { host_colors: { first: "teal" } } };
+    let complete!: (response: Response) => void;
+    const fetcher = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            complete = resolve;
+          }),
+      )
+      .mockImplementation(() => Promise.resolve(Response.json(endpoint)));
+    try {
+      await legacy.initializeUserPreferencesSync(endpoint, fetcher, "owner");
+      legacy.queueUserPreferencePatch("host_colors", { second: "amber" });
+      await vi.advanceTimersByTimeAsync(251);
+      localStorage.removeItem(USER_PREFERENCES_DIRTY_KEY);
+      localStorage.removeItem("omnigent:user-preferences-dirty-values");
+      localStorage.setItem(
+        "omnigent:host-colors",
+        JSON.stringify({ first: "teal", second: "amber" }),
+      );
+      complete(Response.json(endpoint));
+      await vi.advanceTimersByTimeAsync(251);
+      expect(fetcher.mock.calls.map(([, request]) => JSON.parse(request.body))).toEqual([
+        { value: { second: "amber" } },
+        { value: { first: "teal", second: "amber" } },
+      ]);
+    } finally {
+      legacy.resetUserPreferencesSyncForTests();
+    }
+  },
+);
+
+it("keeps the legacy import eligible after rejection and does not retry a permanent 413", async () => {
+  vi.useFakeTimers();
+  localStorage.setItem(
+    LEGACY_BOARD_ROUTE_VIEW_KEY,
+    JSON.stringify({ pins: { groups: [], tasks: ["task-1"] } }),
+  );
+  const rejected = vi.fn();
+  window.addEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, rejected, { once: true });
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ detail: "Invalid preference update" }, { status: 422 }))
+    .mockImplementation(() =>
+      Promise.resolve(Response.json({ detail: "Too large" }, { status: 413 })),
+    );
+  const server = { version: 1, settings: { task_board: { replyTier: false } } };
+  await initializeUserPreferencesSync(server, fetcher, "owner");
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY)).toBeNull();
+  expect(rejected.mock.calls[0][0].detail.status).toBe(422);
+  queueUserPreferencePatch("task_board", { replyTier: true });
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("sends an offline board edit on reconnect and keeps it scoped to the previous account", async () => {
+  vi.useFakeTimers();
+  const server = { version: 1, settings: { task_board: { theme: "dark" } } };
+  const fetcher = vi.fn().mockImplementation(() =>
+    Promise.resolve(
+      Response.json({
+        version: 1,
+        settings: { task_board: { theme: "dark", replyTier: true } },
+      }),
+    ),
+  );
+  await initializeUserPreferencesSync(undefined, fetcher, "owner");
+  deactivateUserPreferencesSync();
+  queueUserPreferencePatch("task_board", { replyTier: true });
+  await initializeUserPreferencesSync(server, fetcher, "other");
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).not.toHaveBeenCalled();
+  await initializeUserPreferencesSync(server, fetcher, "owner");
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ value: { replyTier: true } });
+});
+
+it("retains an explicit first-boot edit until identity and preferences arrive", async () => {
+  vi.useFakeTimers();
+  queueUserPreferencePatch("task_board", { doneMin: 5 });
+  const server = { version: 1, settings: { task_board: { doneMin: 3, replyTier: true } } };
+  const fetcher = vi.fn().mockResolvedValue(
+    Response.json({
+      version: 1,
+      settings: { task_board: { doneMin: 5, replyTier: true } },
+    }),
+  );
+  await initializeUserPreferencesSync(server, fetcher, "owner");
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ value: { doneMin: 5 } });
+  expect(JSON.parse(localStorage.getItem(TASK_BOARD_STORAGE_KEY)!)).toEqual({
+    doneMin: 5,
+    replyTier: true,
+  });
+});
+
+it("keeps newer per-host alias edits while an older alias patch is acknowledged", async () => {
+  vi.useFakeTimers();
+  let finish!: (response: Response) => void;
+  const fetcher = vi
+    .fn()
+    .mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        version: 1,
+        settings: { task_board: { hostAliases: { second: "remote", third: "bench" } } },
+      }),
+    );
+  await initializeUserPreferencesSync(
+    { version: 1, settings: { task_board: { hostAliases: { first: "desk" } } } },
+    fetcher,
+    "owner",
+  );
+  queueUserPreferencePatch("task_board", { hostAliases: { first: null } });
+  await vi.advanceTimersByTimeAsync(251);
+  queueUserPreferencePatch("task_board", { hostAliases: { third: "bench" } });
+  finish(
+    Response.json({ version: 1, settings: { task_board: { hostAliases: { second: "remote" } } } }),
+  );
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher.mock.calls.map(([, request]) => JSON.parse(request.body))).toEqual([
+    { value: { hostAliases: { first: null } } },
+    { value: { hostAliases: { third: "bench" } } },
+  ]);
+  expect(JSON.parse(localStorage.getItem(TASK_BOARD_STORAGE_KEY)!)).toEqual({
+    hostAliases: { second: "remote", third: "bench" },
   });
 });
 

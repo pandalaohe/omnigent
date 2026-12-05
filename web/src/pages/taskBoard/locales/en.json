@@ -253,6 +253,7 @@
   "display.storage.local": "Saved in this browser. Settings sync when the server is available.",
   "display.storage.memory": "Browser storage is unavailable. Changes last for this visit only.",
   "display.storage.invalid": "Saved settings could not be read. Defaults are in use.",
+  "display.storage.failed": "The server could not save these settings. Try again when connected.",
   "band.noWaiting": "Nothing waiting on you",
   "band.noExceptions": "All normal",
   "band.noRunning": "Nothing running",

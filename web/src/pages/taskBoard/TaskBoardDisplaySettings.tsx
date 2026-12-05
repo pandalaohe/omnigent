@@ -6,7 +6,12 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import { PALETTES, PALETTE_TOKEN_CSS_NAMES } from "@/lib/themePalette";
-import { boardDefaults, boardViews, type BoardPreferences } from "./taskBoardPreferences";
+import {
+  boardDefaults,
+  boardViews,
+  type BoardPreferenceChange,
+  type BoardPreferences,
+} from "./taskBoardPreferences";
 import type { TaskSource } from "./taskBoardData";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { formatDate, t } from "./taskBoardText";
@@ -14,7 +19,7 @@ import { BoardIdentityMark, BoardProjectBullet } from "./BoardIdentityMark";
 import { quotaAccounts } from "./TaskBoardQuota";
 import { hostLabel } from "./boardTags";
 
-type Update = (change: Partial<BoardPreferences>) => boolean | void;
+type Update = (change: BoardPreferenceChange) => boolean | void;
 const EMPTY_HOSTS: SystemStatusHost[] = [];
 export function useBoardAppearance(preferences: BoardPreferences) {
   const [systemDark, setDark] = useState(
@@ -281,9 +286,7 @@ export function TaskBoardDisplaySettings({
                   const value = currentTarget.value.trim();
                   currentTarget.value = value;
                   if (value === (preferences.hostAliases[id] ?? "")) return;
-                  const hostAliases = { ...preferences.hostAliases, [id]: value };
-                  if (!value) Reflect.deleteProperty(hostAliases, id);
-                  update({ hostAliases });
+                  update({ hostAliases: { [id]: value || null } });
                 }}
               />
             </Row>
@@ -366,18 +369,18 @@ export function TaskBoardDisplaySettings({
         <span role="status">{t(`display.storage.${storage}`)}</span>
         <button
           type="button"
-          onClick={() =>
-            update({
-              ...boardDefaults,
-              aliases: preferences.aliases,
-              hostAliases: preferences.hostAliases,
-              pins: preferences.pins,
-              laneOrder: preferences.laneOrder,
-              savedViews: preferences.savedViews,
-              savedFilters: preferences.savedFilters,
-              view: "settings",
-            })
-          }
+          onClick={() => {
+            const {
+              aliases: _aliases,
+              hostAliases: _hostAliases,
+              pins: _pins,
+              laneOrder: _laneOrder,
+              savedViews: _savedViews,
+              savedFilters: _savedFilters,
+              ...display
+            } = boardDefaults;
+            update({ ...display, view: "settings" });
+          }}
         >
           {t("display.reset")}
         </button>

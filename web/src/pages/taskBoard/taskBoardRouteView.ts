@@ -1,7 +1,7 @@
 import { useRef } from "react";
 import {
   LEGACY_BOARD_ROUTE_VIEW_KEY,
-  TASK_BOARD_LEGACY_IMPORTED_KEY,
+  hasTaskBoardLegacyFallback,
   TASK_BOARD_STORAGE_KEY,
 } from "@/lib/userPreferencesSync";
 import { useBoardPreferences } from "./taskBoardPreferences";
@@ -26,10 +26,9 @@ const strings = (value: unknown) =>
 export function readRouteView(): RouteViewSettings {
   try {
     const synced = localStorage.getItem(TASK_BOARD_STORAGE_KEY);
-    const legacy =
-      localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY) === null
-        ? JSON.parse(localStorage.getItem(ROUTE_VIEW_KEY) ?? "{}")
-        : {};
+    const legacy = hasTaskBoardLegacyFallback()
+      ? JSON.parse(localStorage.getItem(ROUTE_VIEW_KEY) ?? "{}")
+      : {};
     const value = synced === null ? {} : JSON.parse(synced);
     return {
       scope: (value?.routeScope ?? legacy?.scope) === "all" ? "all" : "unfinished",

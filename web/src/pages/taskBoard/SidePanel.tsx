@@ -1,5 +1,5 @@
 import { PinIcon, XIcon } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { useSearchParams } from "@/lib/routing";
 import { useBoardKeyboard } from "./boardKeyboard";
@@ -7,7 +7,7 @@ import { t } from "./taskBoardText";
 
 export const BOARD_OPEN_ITEM_PARAM = "detail";
 
-export function useBoardSidePanel() {
+export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>) {
   const [params, setParams] = useSearchParams();
   const opener = useRef<HTMLElement | null>(null);
   const [pinned, setPinned] = useState(false);
@@ -27,7 +27,8 @@ export function useBoardSidePanel() {
     setPinned(false);
     const target = opener.current;
     opener.current = null;
-    target?.focus();
+    if (target?.isConnected) target.focus();
+    if (document.activeElement !== target) returnFocus?.current?.focus();
   };
   return {
     item,
@@ -53,13 +54,18 @@ export function SidePanel({
   onStep?: (direction: -1 | 1) => void;
 }) {
   const { item, close, pinned, setPinned } = controller;
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const open = item !== null;
+  useLayoutEffect(() => {
+    if (open) closeButton.current?.focus({ preventScroll: true });
+  }, [open]);
   useBoardKeyboard(
     {
       Escape: close,
       j: onStep && (() => onStep(1)),
       k: onStep && (() => onStep(-1)),
     },
-    item !== null,
+    open,
   );
   if (item === null) return null;
   return (
@@ -77,6 +83,7 @@ export function SidePanel({
           <PinIcon className="size-4" />
         </Button>
         <Button
+          ref={closeButton}
           size="icon-sm"
           variant="ghost"
           type="button"

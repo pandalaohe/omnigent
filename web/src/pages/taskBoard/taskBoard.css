@@ -619,8 +619,11 @@
 }
 .tb-side-panel-layout {
   display: flex;
-  align-items: flex-start;
+  flex: 1;
+  align-items: stretch;
   gap: 1rem;
+  width: 100%;
+  min-width: 0;
 }
 .tb-side-panel-layout > :first-child {
   flex: 1;
@@ -629,6 +632,7 @@
 .tb-side-panel {
   display: flex;
   flex-direction: column;
+  align-self: flex-start;
   position: sticky;
   top: 0;
   width: min(28rem, 45%);
@@ -657,6 +661,8 @@
 }
 .tb-side-panel-body {
   min-height: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
   overflow: auto;
   overscroll-behavior: contain;
   padding: 0.75rem;
@@ -675,7 +681,7 @@
     max-height: 64dvh;
     padding-bottom: env(safe-area-inset-bottom);
     border-radius: 12px 12px 0 0;
-    z-index: 30;
+    z-index: 31;
     box-shadow: 0 -8px 32px #0003;
   }
 }

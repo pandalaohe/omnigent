@@ -187,6 +187,7 @@ class UserPreferenceNamespacePatchRequest(BaseModel):
     value: JsonValue | None
     terminal_keyboard: dict[str, JsonValue] | None = None
     usage_board_bands: dict[str, JsonValue] | None = None
+    task_board_import: dict[str, JsonValue] | None = None
 
 
 class CurrentUserResponse(BaseModel):

@@ -47,14 +47,52 @@ export function usePackedPages<T>(
   unitsOf: (item: T) => number,
   maxUnits: number,
   frozen: boolean,
+  filterKey = "",
 ) {
-  const [frozenKeys, setFrozenKeys] = useState<string[][] | null>(null);
+  const [snapshot, setSnapshot] = useState<{ filterKey: string; keys: string[][] } | null>(null);
   const packed = packPages(items, unitsOf, maxUnits);
-  if (frozen && frozenKeys === null) setFrozenKeys(packed.map((page) => page.map(keyOf)));
-  if (!frozen && frozenKeys !== null) setFrozenKeys(null);
-  if (!frozen || frozenKeys === null) return packed;
+  if (!frozen) {
+    if (snapshot) setSnapshot(null);
+    return packed;
+  }
+  if (snapshot?.filterKey !== filterKey) {
+    setSnapshot({ filterKey, keys: packed.map((page) => page.map(keyOf)) });
+    return packed;
+  }
   const current = new Map(items.map((item) => [keyOf(item), item]));
-  return frozenKeys.map((page) =>
-    page.flatMap((key) => (current.has(key) ? [current.get(key)!] : [])),
-  );
+  const retained = snapshot.keys
+    .map((page) => page.flatMap((key) => (current.has(key) ? [current.get(key)!] : [])))
+    .filter((page) => page.length);
+  if (retained.length !== snapshot.keys.length || (!retained.length && packed.length)) {
+    setSnapshot({ filterKey, keys: packed.map((page) => page.map(keyOf)) });
+    return packed;
+  }
+  return retained;
+}
+
+export function clampBoardPage(page: number, count: number) {
+  return Math.max(0, Math.min(Number.isFinite(page) ? Math.trunc(page) : 0, count - 1));
+}
+
+export function useBoardPagination<T>(
+  items: T[],
+  keyOf: (item: T) => string,
+  unitsOf: (item: T) => number,
+  {
+    maxUnits = DEFAULT_PAGE_UNITS,
+    filterKey,
+    frozen,
+  }: { maxUnits?: number; filterKey: string; frozen: boolean },
+) {
+  const pages = usePackedPages(items, keyOf, unitsOf, maxUnits, frozen, filterKey);
+  const [selection, setSelection] = useState({ filterKey, page: 0 });
+  const page = selection.filterKey === filterKey ? clampBoardPage(selection.page, pages.length) : 0;
+  if (selection.filterKey !== filterKey || page !== selection.page)
+    setSelection({ filterKey, page });
+  return {
+    pages,
+    page,
+    setPage: (index: number) =>
+      setSelection({ filterKey, page: clampBoardPage(index, pages.length) }),
+  };
 }

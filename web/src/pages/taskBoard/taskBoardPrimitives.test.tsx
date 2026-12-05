@@ -1,11 +1,11 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it } from "vitest";
 import { BoardFilterBar, useBoardFilters } from "./BoardFilterBar";
 import { FixedPane, PinnedPager } from "./BoardPane";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
-import { packPages, usePackedPages } from "./boardPaging";
+import { packPages, useBoardPagination, usePackedPages } from "./boardPaging";
 import { hostLabel, Tag } from "./boardTags";
 
 afterEach(cleanup);
@@ -55,6 +55,51 @@ it("freezes page membership while expanded and repacks on close", () => {
   expect(screen.getByRole("status").textContent).toBe("alpha:2,beta:1");
   view.rerender(<Pages frozen={false} size={2} />);
   expect(screen.getByRole("status").textContent).toBe("alpha:2/beta:1");
+});
+
+it("drops empty frozen pages and resets membership when the filter changes", () => {
+  function Pages({ filter, items }: { filter: string; items: string[] }) {
+    const pages = usePackedPages(items, String, () => 1, 1, true, filter);
+    return <output>{pages.map((page) => page.join(",")).join("/")}</output>;
+  }
+  const view = render(<Pages filter="all" items={["first", "second"]} />);
+  view.rerender(<Pages filter="all" items={["second"]} />);
+  expect(screen.getByRole("status").textContent).toBe("second");
+  view.rerender(<Pages filter="open" items={["third"]} />);
+  expect(screen.getByRole("status").textContent).toBe("third");
+});
+
+it("clamps stale pager indices when the result set shrinks", () => {
+  const changes: number[] = [];
+  render(<PinnedPager page={7} pages={2} onChange={(page) => changes.push(page)} />);
+  expect(screen.getByRole("status").textContent).toBe("2 / 2");
+  fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+  expect(changes.at(-1)).toBe(0);
+});
+
+it("resets the selected page along with frozen membership on filter changes", () => {
+  function Pages({ filter, items }: { filter: string; items: string[] }) {
+    const { pages, page, setPage } = useBoardPagination(items, String, () => 1, {
+      maxUnits: 1,
+      filterKey: filter,
+      frozen: true,
+    });
+    return (
+      <>
+        <output>{pages[page]?.join(",")}</output>
+        <button type="button" onClick={() => setPage(1)}>
+          Page two
+        </button>
+      </>
+    );
+  }
+  const view = render(<Pages filter="all" items={["first", "second"]} />);
+  fireEvent.click(screen.getByRole("button", { name: "Page two" }));
+  expect(screen.getByRole("status").textContent).toBe("second");
+  view.rerender(<Pages filter="all" items={["first"]} />);
+  expect(screen.getByRole("status").textContent).toBe("first");
+  view.rerender(<Pages filter="open" items={["third", "fourth"]} />);
+  expect(screen.getByRole("status").textContent).toBe("third");
 });
 
 it("restores filters from the query without removing unrelated or detail parameters", () => {
@@ -124,6 +169,7 @@ it("pages by keyboard without stealing typing and restores focus when the detail
   const row = screen.getByRole("button", { name: "Row 1" });
   fireEvent.click(row);
   const panel = screen.getByRole("complementary", { name: "Details" });
+  expect(panel.contains(document.activeElement)).toBe(true);
   const pin = within(panel).getByRole("button", { name: "Pin details panel" });
   fireEvent.click(pin);
   fireEvent.keyDown(pin, { key: "j" });
@@ -134,6 +180,49 @@ it("pages by keyboard without stealing typing and restores focus when the detail
   fireEvent.keyDown(pin, { key: "Escape" });
   expect(screen.queryByRole("complementary")).toBeNull();
   expect(document.activeElement).toBe(row);
+});
+
+it("lets an open menu own Escape and restores fallback focus if the opener disappears", () => {
+  function Fixture() {
+    const fallback = useRef<HTMLButtonElement>(null);
+    const panel = useBoardSidePanel(fallback);
+    const [openingRow, setOpeningRow] = useState(true);
+    return (
+      <>
+        <button type="button" ref={fallback}>
+          Board toolbar
+        </button>
+        {openingRow && (
+          <button
+            type="button"
+            onClick={(event) => {
+              panel.open("row", event.currentTarget);
+              setOpeningRow(false);
+            }}
+          >
+            Open row
+          </button>
+        )}
+        <SidePanel controller={panel} title="Details">
+          <div role="menu">
+            <button type="button" role="menuitem">
+              Action
+            </button>
+          </div>
+        </SidePanel>
+      </>
+    );
+  }
+  render(
+    <MemoryRouter>
+      <Fixture />
+    </MemoryRouter>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open row" }));
+  fireEvent.keyDown(screen.getByRole("menuitem"), { key: "Escape" });
+  expect(screen.getByRole("complementary", { name: "Details" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Close details panel" }));
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Board toolbar" }));
 });
 
 it("searches longer project lists from the filter shortcut", () => {

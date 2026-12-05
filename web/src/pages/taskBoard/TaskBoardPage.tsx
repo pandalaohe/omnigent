@@ -44,7 +44,7 @@ import { formatNumber, t } from "./taskBoardText";
 
 import { TaskBoardActivity } from "./TaskBoardActivity";
 import { useBoardFilters } from "./BoardFilterBar";
-import { useBoardSidePanel } from "./SidePanel";
+import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { BoardLegend } from "./boardTags";
 
 function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
@@ -85,7 +85,8 @@ function TaskBoardContent({
     schedule = useBoardSchedule();
   const appearance = useBoardAppearance(preferences);
   const boardFilters = useBoardFilters();
-  const sidePanel = useBoardSidePanel();
+  const detailReturnTarget = useRef<HTMLDivElement>(null);
+  const sidePanel = useBoardSidePanel(detailReturnTarget);
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
   const [taskSelection, setTaskSelection] = useState<string[]>([]);
@@ -98,6 +99,9 @@ function TaskBoardContent({
     sessions = sessionsQuery.data ?? [];
   const selected =
     selectedTask && tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
+  const linkedIndex =
+    sidePanel.item === null ? -1 : tasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
+  const linkedTask = tasks[linkedIndex];
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
   const prompts = useBoardPromptSessions(sessions);
@@ -132,8 +136,12 @@ function TaskBoardContent({
       onClose={closeDetail}
     />
   );
-  return (
-    <div className={`tb-page ${appearance.dark ? "dark" : ""}`} style={appearance.style}>
+  const board = (
+    <div
+      className={`tb-page ${appearance.dark ? "dark" : ""}`}
+      ref={detailReturnTarget}
+      tabIndex={-1}
+    >
       <header className="tb-page-header">
         <nav className="tb-view-tabs" aria-label={t("board.views")}>
           <Segmented
@@ -403,6 +411,37 @@ function TaskBoardContent({
             </ul>
           </section>
         )}
+    </div>
+  );
+  return (
+    <div
+      className={`tb-side-panel-layout ${appearance.dark ? "dark" : ""}`}
+      style={appearance.style}
+    >
+      {board}
+      <SidePanel
+        controller={sidePanel}
+        title={t("sidePanel.title")}
+        onStep={(direction) => {
+          const task = tasks[linkedIndex + direction];
+          if (task) sidePanel.open(taskIdentity(task));
+        }}
+      >
+        {linkedTask ? (
+          <TaskBoardDetail
+            task={linkedTask}
+            sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
+            tasks={tasks}
+            sessions={sessions}
+            onSelect={(task) => sidePanel.open(taskIdentity(task))}
+            onClose={sidePanel.close}
+          />
+        ) : tasksQuery.isPending ? (
+          <Spinner aria-label={t("board.loading")} />
+        ) : (
+          <p>{t("sidePanel.missing")}</p>
+        )}
+      </SidePanel>
     </div>
   );
 }

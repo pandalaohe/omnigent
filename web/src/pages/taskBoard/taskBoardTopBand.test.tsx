@@ -1,4 +1,12 @@
-import { cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   boardDefaults,
@@ -8,6 +16,7 @@ import {
   useBoardPreferences,
 } from "./taskBoardPreferences";
 import { TaskBoardDisplaySettings } from "./TaskBoardDisplaySettings";
+import { readRouteView } from "./taskBoardRouteView";
 import { quotaAccounts, TaskBoardQuotaBand, TaskBoardQuotaPanel } from "./TaskBoardQuota";
 import { hostReading, rankedHosts, TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { boardAttention } from "./boardAttentionData";
@@ -18,11 +27,55 @@ import type { BoardTask } from "./taskBoardData";
 import { MemoryRouter } from "react-router-dom";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { PALETTES } from "@/lib/themePalette";
+import {
+  initializeUserPreferencesSync,
+  resetUserPreferencesSyncForTests,
+  LEGACY_BOARD_DISPLAY_KEY,
+  LEGACY_BOARD_ROUTE_VIEW_KEY,
+} from "@/lib/userPreferencesSync";
 
 beforeEach(() => localStorage.clear());
 afterEach(() => {
   cleanup();
+  resetUserPreferencesSyncForTests();
   vi.restoreAllMocks();
+});
+
+it("shows a failed server save while keeping the legacy display and pins after rejection", async () => {
+  vi.useFakeTimers();
+  localStorage.setItem(
+    LEGACY_BOARD_DISPLAY_KEY,
+    JSON.stringify({ theme: "dark", defaultView: "routes" }),
+  );
+  localStorage.setItem(
+    LEGACY_BOARD_ROUTE_VIEW_KEY,
+    JSON.stringify({ pins: { groups: [], tasks: ["first"] } }),
+  );
+  const server = { version: 1, settings: { task_board: { replyTier: true } } };
+  const fetcher = vi
+    .fn()
+    .mockResolvedValue(Response.json({ detail: "Invalid preference update" }, { status: 422 }));
+  await initializeUserPreferencesSync(server, fetcher, "owner");
+  const hook = renderHook(useBoardPreferences);
+  expect(hook.result.current[0].defaultView).toBe("routes");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(251);
+  });
+  expect(hook.result.current[2]).toBe("failed");
+  expect(hook.result.current[0].theme).toBe("dark");
+  expect(localStorage.getItem(LEGACY_BOARD_ROUTE_VIEW_KEY)).toContain("first");
+  expect(readRouteView().pins.tasks).toEqual(["first"]);
+  render(
+    <TaskBoardDisplaySettings
+      preferences={hook.result.current[0]}
+      update={hook.result.current[1]}
+      storage={hook.result.current[2]}
+      sources={[]}
+      accounts={[]}
+    />,
+  );
+  expect(screen.getByRole("status").textContent).toContain("The server could not save");
+  vi.useRealTimers();
 });
 it("keeps the opening default separate from the current tab and resets display only", () => {
   function Settings() {

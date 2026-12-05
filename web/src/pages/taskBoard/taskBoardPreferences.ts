@@ -2,10 +2,13 @@ import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { isThemePalette, type ThemePalette } from "@/lib/themePalette";
 import {
   LEGACY_BOARD_DISPLAY_KEY,
-  TASK_BOARD_LEGACY_IMPORTED_KEY,
   TASK_BOARD_PREFERENCES_EVENT,
+  TASK_BOARD_SAVE_FAILED_KEY,
+  TASK_BOARD_LEGACY_IMPORTED_KEY,
   TASK_BOARD_STORAGE_KEY,
+  hasTaskBoardLegacyFallback,
   queueUserPreferencePatch,
+  taskBoardSaveFailed,
 } from "@/lib/userPreferencesSync";
 import type { RouteMode } from "./taskBoardRouteData";
 import type { RoutePins, RouteViewSettings } from "./taskBoardRouteView";
@@ -25,7 +28,7 @@ export interface SavedBoardView extends SavedBoardFilter {
 export type BoardViewControls = ReturnType<typeof useBoardFilters> & {
   sidePanel: ReturnType<typeof useBoardSidePanel>;
   preferences: BoardPreferences;
-  updatePreferences: (change: Partial<BoardPreferences>) => boolean;
+  updatePreferences: (change: BoardPreferenceChange) => boolean;
 };
 export interface BoardPreferences {
   view: BoardView | "settings";
@@ -55,6 +58,9 @@ export interface BoardPreferences {
   routeScope: RouteViewSettings["scope"];
   routeRows: RouteViewSettings["rows"];
 }
+export type BoardPreferenceChange = Partial<Omit<BoardPreferences, "hostAliases">> & {
+  hostAliases?: Record<string, string | null>;
+};
 export const boardDefaults: BoardPreferences = {
   view: "sessions",
   mode: "group",
@@ -130,18 +136,29 @@ function savedViews(value: unknown): SavedBoardView[] {
       })
     : [];
 }
-type StorageState = "local" | "memory" | "invalid";
+type StorageState = "local" | "memory" | "invalid" | "failed";
 function readPreferences(): { preferences: BoardPreferences; storage: StorageState } {
   try {
-    const value = JSON.parse(
-      localStorage.getItem(BOARD_PREFERENCES_KEY) ??
-        (localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY) === null
-          ? localStorage.getItem(LEGACY_BOARD_DISPLAY_KEY)
-          : null) ??
-        "{}",
-    );
-    if (!value || typeof value !== "object" || Array.isArray(value))
+    const cached = localStorage.getItem(BOARD_PREFERENCES_KEY);
+    const saved = JSON.parse(cached ?? "{}");
+    const legacy = hasTaskBoardLegacyFallback()
+      ? localStorage.getItem(LEGACY_BOARD_DISPLAY_KEY)
+      : null;
+    let legacyValue: unknown = {};
+    try {
+      legacyValue = JSON.parse(legacy ?? "{}");
+    } catch (error) {
+      if (cached === null) throw error;
+    }
+    if (
+      !saved ||
+      typeof saved !== "object" ||
+      Array.isArray(saved) ||
+      (cached === null &&
+        (!legacyValue || typeof legacyValue !== "object" || Array.isArray(legacyValue)))
+    )
       return { preferences: boardDefaults, storage: "invalid" };
+    const value = { ...record(legacyValue), ...saved };
     const defaultView = boardViews.includes(value.defaultView) ? value.defaultView : "sessions";
     const defaultMode = modeOf(value.defaultMode);
     const valid =
@@ -159,7 +176,7 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
         watch: [60, 70, 75, 80, 85, 90],
       }).every(([key, options]) => value[key] == null || options.includes(value[key]));
     return {
-      storage: valid ? "local" : "invalid",
+      storage: taskBoardSaveFailed() ? "failed" : valid ? "local" : "invalid",
       preferences: {
         ...boardDefaults,
         defaultView,
@@ -206,7 +223,13 @@ export function useBoardPreferences() {
       setState({ ...next, preferences: { ...next.preferences, ...selection.current } });
     };
     const storage = (event: StorageEvent) => {
-      if (event.key === BOARD_PREFERENCES_KEY || event.key === null) reload();
+      if (
+        event.key === BOARD_PREFERENCES_KEY ||
+        event.key === TASK_BOARD_SAVE_FAILED_KEY ||
+        event.key === TASK_BOARD_LEGACY_IMPORTED_KEY ||
+        event.key === null
+      )
+        reload();
     };
     window.addEventListener(TASK_BOARD_PREFERENCES_EVENT, reload);
     window.addEventListener("storage", storage);
@@ -215,35 +238,30 @@ export function useBoardPreferences() {
       window.removeEventListener("storage", storage);
     };
   }, []);
-  const update = ({ view, mode, ...change }: Partial<BoardPreferences>): boolean => {
+  const update = ({ view, mode, hostAliases, ...change }: BoardPreferenceChange): boolean => {
     const next = {
       ...state.preferences,
       ...change,
       view: view ?? state.preferences.view,
       mode: mode ?? state.preferences.mode,
+      hostAliases: hostAliases
+        ? stringRecord({ ...state.preferences.hostAliases, ...hostAliases })
+        : state.preferences.hostAliases,
     };
     selection.current = { view: next.view, mode: next.mode };
-    if (!Object.keys(change).length) {
+    if (!Object.keys(change).length && !hostAliases) {
       setState({ ...state, preferences: next });
-      return state.storage === "local";
+      return state.storage !== "memory";
     }
-    let storage: StorageState = "local";
     try {
-      const cached = localStorage.getItem(BOARD_PREFERENCES_KEY);
-      let stored: Record<string, unknown> = {};
-      try {
-        stored = record(JSON.parse(cached ?? "{}"));
-      } catch {
-        // A valid save replaces malformed cache data.
-      }
-      localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ ...stored, ...change }));
-      queueUserPreferencePatch("task_board", change);
-      window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
+      queueUserPreferencePatch("task_board", { ...change, ...(hostAliases && { hostAliases }) });
+      const fresh = readPreferences();
+      setState({ ...fresh, preferences: { ...fresh.preferences, ...selection.current } });
+      return true;
     } catch {
-      storage = "memory";
+      setState({ preferences: next, storage: "memory" });
+      return false;
     }
-    setState({ preferences: next, storage });
-    return storage === "local";
   };
   return [state.preferences, update, state.storage] as const;
 }

@@ -1,7 +1,7 @@
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import { DEFAULT_PAGE_UNITS } from "./boardPaging";
+import { clampBoardPage, DEFAULT_PAGE_UNITS } from "./boardPaging";
 import { useBoardKeyboard } from "./boardKeyboard";
 import { t } from "./taskBoardText";
 
@@ -31,7 +31,7 @@ export function FixedPane({
 }
 
 export function PinnedPager({
-  page,
+  page: requestedPage,
   pages,
   onChange,
   total,
@@ -45,6 +45,7 @@ export function PinnedPager({
   formatValue?: (value: number) => string;
   keyboard?: boolean;
 }) {
+  const page = clampBoardPage(requestedPage, pages);
   useBoardKeyboard(
     {
       ArrowLeft: page > 0 ? () => onChange(page - 1) : undefined,
