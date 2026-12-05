@@ -5597,8 +5597,9 @@ def register_core_routes(
                             inherited=inherited_tier,
                         )
                         metadata = metadata.model_copy(update={"permission_tier": tier})
-                    result = await complete_child_write(
-                        to_thread_joined(
+
+                    async def persist_bundle() -> CreatedSessionResponse:
+                        stored = await asyncio.to_thread(
                             _create_session_from_bundle,
                             conversation_store,
                             artifact_store,
@@ -5617,14 +5618,17 @@ def register_core_routes(
                             else "inherit",
                             parent=parent_conv,
                         )
-                    )
-                    unreturned.persisted(
-                        result.session_id,
-                        dataclasses.replace(parent_conv, id=result.session_id)
-                        if inherited_runner_id is not None and parent_conv is not None
-                        else None,
-                        remove_created_worktree,
-                    )
+                        # A cancelled request still needs the stored ID for rollback.
+                        unreturned.persisted(
+                            stored.session_id,
+                            dataclasses.replace(parent_conv, id=stored.session_id)
+                            if inherited_runner_id is not None and parent_conv is not None
+                            else None,
+                            remove_created_worktree,
+                        )
+                        return stored
+
+                    result = await complete_child_write(persist_bundle())
                 if parsed_metadata.sibling_source_id is not None:
                     from omnigent.server.session_families import complete_sibling_creation
 
