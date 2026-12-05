@@ -1176,16 +1176,18 @@ async def test_shadow_group_property_validation_and_persistence(board_client):
 
 async def test_related_to_qualified_keys_and_shadow_isolation(board_client):
     rel = {"@type": "Relation", "relation": {"omnigent.ai:depends-on": True}}
+    uri_uid = "https://tracker.example.com/issues/7"
+    shadow_uri_uid = "https://tracker.example.com/issues/shadow"
     assert (
         await board_client.put(
             "/v1/me/tasks/sources/beta",
-            json=group(task("shared-uid"), task("beta-only")),
+            json=group(task("shared-uid"), task("beta-only"), task(uri_uid)),
         )
     ).status_code == 200
     assert (
         await board_client.put(
             "/v1/me/tasks/sources/gamma",
-            json=group(task("shared-uid"), task("gamma-only")),
+            json=group(task("shared-uid"), task("gamma-only"), task("repo/item-1")),
         )
     ).status_code == 200
     assert (
@@ -1198,10 +1200,12 @@ async def test_related_to_qualified_keys_and_shadow_isolation(board_client):
                         "shadow-only": rel,
                         "other-shadow-only": rel,
                         "beta-only": rel,
+                        shadow_uri_uid: rel,
                     },
                 ),
                 task("shadow-only"),
                 task("shared-uid"),
+                task(shadow_uri_uid),
                 **{"omnigent.ai:shadow": True},
             ),
         )
@@ -1224,6 +1228,9 @@ async def test_related_to_qualified_keys_and_shadow_isolation(board_client):
                         "shadow-a/shadow-only": rel,
                         "shadow-only": rel,
                         "shared-uid": rel,
+                        uri_uid: rel,
+                        shadow_uri_uid: rel,
+                        "repo/item-1": rel,
                         "/shared-uid": rel,
                         "alpha/": rel,
                     },
@@ -1239,6 +1246,7 @@ async def test_related_to_qualified_keys_and_shadow_isolation(board_client):
         "/shared-uid",
         "alpha/",
         "beta/gamma-only",
+        shadow_uri_uid,
         "shadow-only",
     ]
 

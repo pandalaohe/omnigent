@@ -29,6 +29,7 @@ from omnigent.db.utils import (
 )
 from omnigent.server.task_board.models import (
     OPEN_PROGRESS,
+    SOURCE_ID_RE,
     Report,
     ReportError,
     TaskBoardLimits,
@@ -129,6 +130,15 @@ def _keyset(keys: Any, values: Any, *, descending: bool = False) -> Any:
             for i in range(len(keys))
         )
     )
+
+
+def _qualified_target(key: str) -> tuple[str, str] | None:
+    if "/" not in key:
+        return None
+    target_source, target_uid = key.split("/", 1)
+    if not target_uid or SOURCE_ID_RE.fullmatch(target_source) is None:
+        return None
+    return target_source, target_uid
 
 
 def _in_time_window(value: str | None, after: str | None, before: str | None) -> bool:
@@ -547,11 +557,10 @@ class TaskBoardStore:
         bare_targets: set[str] = set()
         for row in rows:
             for key in row.body.get("relatedTo", {}):
-                if "/" in key:
-                    target_source, target_uid = key.split("/", 1)
-                    qualified_targets.add((target_source, target_uid))
-                else:
-                    bare_targets.add(key)
+                bare_targets.add(key)
+                qualified = _qualified_target(key)
+                if qualified is not None:
+                    qualified_targets.add(qualified)
 
         found_qualified: set[tuple[str, str]] = set()
         qualified_list = sorted(qualified_targets)
@@ -598,9 +607,9 @@ class TaskBoardStore:
                     bare_sources_by_uid.setdefault(target_uid, set()).add(target_source)
 
         def is_resolved(row_source: str, key: str) -> bool:
-            if "/" in key:
-                target_source, target_uid = key.split("/", 1)
-                return (target_source, target_uid) in found_qualified
+            qualified = _qualified_target(key)
+            if qualified is not None and qualified in found_qualified:
+                return True
             sources_with_uid = bare_sources_by_uid.get(key)
             if not sources_with_uid:
                 return False
