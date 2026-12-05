@@ -135,6 +135,50 @@ it("keeps the newest row first by default and reverses the order when sort asks 
   expect(JSON.parse(screen.getByTestId("filters").textContent!)).toEqual({ sort: "oldest" });
 });
 
+it("filters rows by project source, and by a task state the log can name", () => {
+  const { tasks, events } = fixture([
+    { uid: "alpha", hoursAgo: 0.5 },
+    { uid: "beta", hoursAgo: 1, progress: "completed" },
+  ]);
+  // A second source arrives with its own task, so the project chips differ.
+  tasks.push({
+    uid: "gamma",
+    title: "gamma",
+    progress: "in-process",
+    "omnigent.ai:source": "handbook",
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      identity: { key: "gamma", label: "gamma", groupId: "group-3", groupLabel: "Group three" },
+      events: [
+        {
+          id: "gamma-row",
+          at: iso(2),
+          kind: "open",
+          task: { source: "handbook", uid: "gamma" },
+          agentId: "codex",
+          host: "bench-host",
+        },
+      ],
+    },
+  });
+  events.push({
+    source: "handbook",
+    uid: "gamma",
+    id: "gamma-row",
+    time: iso(2),
+    kind: "open",
+  });
+  const view = renderLog({ tasks, events });
+  expect(view.rows()).toEqual(["alpha", "beta", "gamma"]);
+  fireEvent.change(screen.getByRole("combobox", { name: "Project" }), {
+    target: { value: "handbook" },
+  });
+  expect(view.rows()).toEqual(["gamma"]);
+  fireEvent.change(screen.getByRole("combobox", { name: "Project" }), { target: { value: "" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "State" }), { target: { value: "done" } });
+  expect(view.rows()).toEqual(["beta"]);
+});
+
 it("filters rows by the shared group, host, agent, state and window filters", () => {
   const { tasks, events } = fixture([
     { uid: "alpha", hoursAgo: 0.5 },

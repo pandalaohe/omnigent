@@ -983,6 +983,23 @@
     .l-bar {
       gap: 7px;
     }
+    /* One scrollable line of controls: kind and group-by never wrap mid-word. */
+    .l-bar > .inline-flex {
+      max-width: 100%;
+    }
+    .l-bar > .inline-flex > .inline-flex {
+      overflow-x: auto;
+      scrollbar-width: none;
+      flex-wrap: nowrap;
+    }
+    .l-bar > .inline-flex > .inline-flex::-webkit-scrollbar {
+      display: none;
+    }
+    .l-bar > .inline-flex button {
+      flex: none;
+      white-space: nowrap;
+      word-break: keep-all;
+    }
     .l-filters {
       flex-basis: 100%;
     }

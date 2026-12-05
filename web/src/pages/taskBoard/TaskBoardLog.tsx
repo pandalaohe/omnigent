@@ -281,7 +281,12 @@ export function TaskBoardLog({
   const cutoff = window ? Date.now() - window.ms : undefined;
   /** A filter that can hide a row; sort alone never empties the log. */
   const narrowing = Boolean(
-    filters.group ?? filters.state ?? filters.host ?? filters.agent ?? filters.window,
+    filters.project ??
+    filters.group ??
+    filters.state ??
+    filters.host ??
+    filters.agent ??
+    filters.window,
   );
   const taskState = (task: BoardTask | undefined) => (task ? routeState(task) : undefined);
   for (const item of shown) {
@@ -292,6 +297,7 @@ export function TaskBoardLog({
       identity = task?.["omnigent.ai:sourceDisplay"]?.identity;
     const host = richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event.host;
     const groupId = identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
+    if (filters.project && event.source !== filters.project) continue;
     if (filters.group && groupId !== filters.group) continue;
     if (filters.state && taskState(task) !== filters.state) continue;
     if (filters.host && host !== filters.host) continue;
@@ -342,6 +348,12 @@ export function TaskBoardLog({
       });
   }
   const filterChoices: BoardFilterOptions = {
+    project: filterOptions(
+      shown.map(({ event }): [string | undefined, string | undefined] => [
+        event.source,
+        activitySourceName(event.source, undefined, sourceLabels),
+      ]),
+    ),
     group: filterOptions(
       shown.map(({ event }): [string | undefined, string | undefined] => {
         const task = taskMap.get(JSON.stringify([event.source, event.uid]));
