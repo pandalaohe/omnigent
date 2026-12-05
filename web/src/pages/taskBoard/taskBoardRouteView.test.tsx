@@ -6,9 +6,10 @@ import { TaskBoardRoutes } from "./TaskBoardRoutes";
 import type { BoardTask } from "./taskBoardData";
 import { DAY } from "./taskBoardRouteData";
 import { ROUTE_VIEW_KEY } from "./taskBoardRouteView";
+import { BOARD_PREFERENCES_KEY } from "./taskBoardPreferences";
 
 const now = Date.parse("2026-11-06T13:00:00Z");
-const stored = () => JSON.parse(localStorage.getItem(ROUTE_VIEW_KEY) ?? "{}");
+const stored = () => JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY) ?? "{}");
 beforeEach(() => {
   localStorage.clear();
   vi.spyOn(Date, "now").mockReturnValue(now);
@@ -83,7 +84,7 @@ it("keeps every open group in both scopes and adds only in-window closed tasks i
   expect(screen.getByRole("heading", { name: "Group stale" })).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "Group closed-recent" })).toBeNull();
   fireEvent.click(screen.getByRole("radio", { name: "All" }));
-  expect(stored().scope).toBe("all");
+  expect(stored().routeScope).toBe("all");
   expect(screen.getByRole("heading", { name: "Group stale" })).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Group closed-recent" })).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "Group closed-old" })).toBeNull();
@@ -139,7 +140,7 @@ it("starts with compact rows and keeps the taller final rows once chosen", () =>
   expect(lane()).toBe("80px");
   fireEvent.click(screen.getByRole("button", { name: "Taller rows" }));
   expect(lane()).toBe("136px");
-  expect(stored().rows).toBe("final");
+  expect(stored().routeRows).toBe("final");
 });
 
 it("animates flow only on live rows and caps it", () => {

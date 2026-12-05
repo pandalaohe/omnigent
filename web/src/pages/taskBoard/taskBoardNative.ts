@@ -11,6 +11,8 @@ import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
 import { usageRangeQuery } from "@/pages/usageBoard/UsageRangeControl";
 import { readBoardJson } from "./taskBoardData";
 
+export type ReplyState = "needs_reply" | "done_for_review" | "background_running" | "unknown";
+
 export interface BoardSession {
   agent_id?: string | null;
   reported_model?: string | null;
@@ -32,6 +34,9 @@ export interface BoardSession {
   updated_at?: number;
   host_id?: string | null;
   host_online?: boolean | null;
+  runner_online?: boolean | null;
+  project_id?: string | null;
+  reply_state?: ReplyState | null;
   workspace?: string | null;
   git_branch?: string | null;
   pending_elicitations_count?: number;

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { taskIdentity, type BoardTask } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
+import type { BoardViewControls } from "./taskBoardPreferences";
 import { eventMother, localDay, type BoardEvent } from "./taskBoardActivityData";
 import { boardSourceColors } from "./taskBoardVisual";
 import { BoardIdentityMark } from "./BoardIdentityMark";
@@ -142,6 +143,7 @@ export function TaskBoardLog({
   events: BoardEvent[];
   sourceLabels?: Record<string, string>;
   onSelect: (task: BoardTask) => void;
+  boardControls?: BoardViewControls;
 }) {
   const [by, setBy] = useState("time"),
     [kind, setKind] = useState("all"),

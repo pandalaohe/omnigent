@@ -2182,6 +2182,42 @@ async def test_preferences_api_accepts_the_host_colors_namespace(
 
 
 @pytest.mark.asyncio
+async def test_preferences_api_validates_and_merges_the_task_board_namespace(
+    db_uri: str, runtime_init: None, tmp_path: Path
+) -> None:
+    transport = httpx.ASGITransport(app=_preferences_app(db_uri, tmp_path))
+    headers = {"x-test-user": "board@example.test"}
+    initial = {"hostAliases": {"host-1": "desk"}, "pins": {"tasks": ["task-1"], "groups": []}}
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        saved = await client.put(
+            "/v1/me/preferences",
+            headers=headers,
+            json={"version": 1, "settings": {"task_board": initial}},
+        )
+        assert saved.status_code == 200, saved.text
+        patch_url = "/v1/me/preferences/task_board"
+        updated = await client.patch(
+            patch_url, headers=headers, json={"value": {"replyTier": True}}
+        )
+        assert updated.status_code == 200, updated.text
+        for invalid in (
+            {"replyTier": "yes"},
+            {"maxUnits": 0},
+            {"doneDays": True},
+            {"hostAliases": []},
+        ):
+            rejected = await client.patch(patch_url, headers=headers, json={"value": invalid})
+            assert rejected.status_code == 422, rejected.text
+        account = await client.get("/v1/me", headers=headers)
+        assert account.json()["preferences"]["settings"]["task_board"] == {
+            **initial,
+            "replyTier": True,
+        }
+        other = await client.get("/v1/me", headers={"x-test-user": "other@example.test"})
+        assert other.json()["preferences"] is None
+
+
+@pytest.mark.asyncio
 async def test_preferences_api_replaces_instruction_grid_lists(
     db_uri: str,
     runtime_init: None,

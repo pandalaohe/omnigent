@@ -1,10 +1,32 @@
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { isThemePalette, type ThemePalette } from "@/lib/themePalette";
+import {
+  LEGACY_BOARD_DISPLAY_KEY,
+  TASK_BOARD_LEGACY_IMPORTED_KEY,
+  TASK_BOARD_PREFERENCES_EVENT,
+  TASK_BOARD_STORAGE_KEY,
+  queueUserPreferencePatch,
+} from "@/lib/userPreferencesSync";
 import type { RouteMode } from "./taskBoardRouteData";
+import type { RoutePins, RouteViewSettings } from "./taskBoardRouteView";
+import type { BoardFilters, SavedBoardFilter, useBoardFilters } from "./BoardFilterBar";
+import type { useBoardSidePanel } from "./SidePanel";
+import { DEFAULT_PAGE_UNITS } from "./boardPaging";
 
-export const BOARD_PREFERENCES_KEY = "omnigent.taskBoard.display";
+export const BOARD_PREFERENCES_KEY = TASK_BOARD_STORAGE_KEY;
 export const boardViews = ["sessions", "routes", "log", "history", "today"] as const;
+export const routeModes = ["group", "project", "host", "time"] as const;
 export type BoardView = (typeof boardViews)[number];
+export interface SavedBoardView extends SavedBoardFilter {
+  mode: RouteMode;
+  foldShelved?: boolean;
+  foldedLanes?: string[];
+}
+export type BoardViewControls = ReturnType<typeof useBoardFilters> & {
+  sidePanel: ReturnType<typeof useBoardSidePanel>;
+  preferences: BoardPreferences;
+  updatePreferences: (change: Partial<BoardPreferences>) => boolean;
+};
 export interface BoardPreferences {
   view: BoardView | "settings";
   mode: RouteMode;
@@ -21,16 +43,27 @@ export interface BoardPreferences {
   aliases: Record<string, string>;
   hiddenSources: string[];
   pinnedQuota: string[];
+  hostAliases: Record<string, string>;
+  pins: RoutePins;
+  laneOrder: string[];
+  savedViews: SavedBoardView[];
+  savedFilters: SavedBoardFilter[];
+  doneDays: number;
+  doneMin: number;
+  maxUnits: number;
+  replyTier: boolean;
+  routeScope: RouteViewSettings["scope"];
+  routeRows: RouteViewSettings["rows"];
 }
 export const boardDefaults: BoardPreferences = {
   view: "sessions",
-  mode: "order",
+  mode: "group",
   focus: [],
   aliases: {},
   hiddenSources: [],
   pinnedQuota: [],
   defaultView: "sessions",
-  defaultMode: "order",
+  defaultMode: "group",
   theme: "system",
   palette: "omni",
   refresh: 60,
@@ -38,20 +71,84 @@ export const boardDefaults: BoardPreferences = {
   lodPhase: 14,
   boardHours: 24,
   watch: 80,
+  hostAliases: {},
+  pins: { groups: [], tasks: [] },
+  laneOrder: [],
+  savedViews: [],
+  savedFilters: [],
+  doneDays: 3,
+  doneMin: 3,
+  maxUnits: DEFAULT_PAGE_UNITS,
+  replyTier: false,
+  routeScope: "unfinished",
+  routeRows: "compact",
 };
 const choice = (value: unknown, options: number[], fallback: number) =>
   typeof value === "number" && options.includes(value) ? value : fallback;
+const strings = (value: unknown) =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+const stringRecord = (value: unknown) =>
+  Object.fromEntries(
+    Object.entries(record(value)).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    ),
+  );
+const bounded = (value: unknown, min: number, max: number, fallback: number) =>
+  typeof value === "number" && Number.isInteger(value) && value >= min && value <= max
+    ? value
+    : fallback;
+const modeOf = (value: unknown): RouteMode => routeModes.find((mode) => mode === value) ?? "group";
+function savedFilters(value: unknown): SavedBoardFilter[] {
+  return Array.isArray(value)
+    ? value.flatMap((item) => {
+        const { id, name, filters } = record(item);
+        return typeof id === "string" && typeof name === "string"
+          ? [{ id, name, filters: stringRecord(filters) as BoardFilters }]
+          : [];
+      })
+    : [];
+}
+function savedViews(value: unknown): SavedBoardView[] {
+  return Array.isArray(value)
+    ? value.flatMap((item) => {
+        const [filter] = savedFilters([item]);
+        const view = record(item);
+        return filter
+          ? [
+              {
+                ...filter,
+                mode: modeOf(view.mode),
+                foldShelved: view.foldShelved === true,
+                foldedLanes: strings(view.foldedLanes),
+              },
+            ]
+          : [];
+      })
+    : [];
+}
 type StorageState = "local" | "memory" | "invalid";
 function readPreferences(): { preferences: BoardPreferences; storage: StorageState } {
   try {
-    const value = JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY) ?? "{}");
+    const value = JSON.parse(
+      localStorage.getItem(BOARD_PREFERENCES_KEY) ??
+        (localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY) === null
+          ? localStorage.getItem(LEGACY_BOARD_DISPLAY_KEY)
+          : null) ??
+        "{}",
+    );
     if (!value || typeof value !== "object" || Array.isArray(value))
       return { preferences: boardDefaults, storage: "invalid" };
     const defaultView = boardViews.includes(value.defaultView) ? value.defaultView : "sessions";
-    const defaultMode = value.defaultMode === "time" ? "time" : "order";
+    const defaultMode = modeOf(value.defaultMode);
     const valid =
       (value.defaultView == null || boardViews.includes(value.defaultView)) &&
-      (value.defaultMode == null || ["order", "time"].includes(value.defaultMode)) &&
+      (value.defaultMode == null ||
+        value.defaultMode === "order" ||
+        routeModes.includes(value.defaultMode)) &&
       (value.theme == null || ["system", "light", "dark"].includes(value.theme)) &&
       (value.palette == null || isThemePalette(value.palette)) &&
       Object.entries({
@@ -76,27 +173,21 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
         lodPhase: choice(value.lodPhase, [7, 14, 30], 14),
         boardHours: choice(value.boardHours, [12, 24, 48, 72], 24),
         watch: choice(value.watch, [60, 70, 75, 80, 85, 90], 80),
-        focus: Array.isArray(value.focus)
-          ? value.focus.filter((item: unknown) => typeof item === "string")
-          : [],
-        hiddenSources: Array.isArray(value.hiddenSources)
-          ? value.hiddenSources.filter((item: unknown) => typeof item === "string")
-          : [],
-        pinnedQuota: Array.isArray(value.pinnedQuota)
-          ? [
-              ...new Set<string>(
-                value.pinnedQuota.filter((item: unknown) => typeof item === "string"),
-              ),
-            ].slice(0, 4)
-          : [],
-        aliases:
-          value.aliases && typeof value.aliases === "object"
-            ? Object.fromEntries(
-                Object.entries(value.aliases).filter(
-                  (entry): entry is [string, string] => typeof entry[1] === "string",
-                ),
-              )
-            : {},
+        focus: strings(value.focus),
+        hiddenSources: strings(value.hiddenSources),
+        pinnedQuota: [...new Set(strings(value.pinnedQuota))].slice(0, 4),
+        aliases: stringRecord(value.aliases),
+        hostAliases: stringRecord(value.hostAliases),
+        pins: { groups: strings(value.pins?.groups), tasks: strings(value.pins?.tasks) },
+        laneOrder: strings(value.laneOrder),
+        savedFilters: savedFilters(value.savedFilters),
+        savedViews: savedViews(value.savedViews),
+        doneDays: bounded(value.doneDays, 0, 90, boardDefaults.doneDays),
+        doneMin: bounded(value.doneMin, 0, 50, boardDefaults.doneMin),
+        maxUnits: bounded(value.maxUnits, 1, 50, boardDefaults.maxUnits),
+        replyTier: value.replyTier === true,
+        routeScope: value.routeScope === "all" ? "all" : "unfinished",
+        routeRows: value.routeRows === "final" ? "final" : "compact",
       },
     };
   } catch (error) {
@@ -108,11 +199,46 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
 }
 export function useBoardPreferences() {
   const [state, setState] = useState(readPreferences);
-  const update = (change: Partial<BoardPreferences>): boolean => {
-    const next = { ...state.preferences, ...change };
+  const selection = useRef<Pick<Partial<BoardPreferences>, "view" | "mode">>({});
+  useEffect(() => {
+    const reload = () => {
+      const next = readPreferences();
+      setState({ ...next, preferences: { ...next.preferences, ...selection.current } });
+    };
+    const storage = (event: StorageEvent) => {
+      if (event.key === BOARD_PREFERENCES_KEY || event.key === null) reload();
+    };
+    window.addEventListener(TASK_BOARD_PREFERENCES_EVENT, reload);
+    window.addEventListener("storage", storage);
+    return () => {
+      window.removeEventListener(TASK_BOARD_PREFERENCES_EVENT, reload);
+      window.removeEventListener("storage", storage);
+    };
+  }, []);
+  const update = ({ view, mode, ...change }: Partial<BoardPreferences>): boolean => {
+    const next = {
+      ...state.preferences,
+      ...change,
+      view: view ?? state.preferences.view,
+      mode: mode ?? state.preferences.mode,
+    };
+    selection.current = { view: next.view, mode: next.mode };
+    if (!Object.keys(change).length) {
+      setState({ ...state, preferences: next });
+      return state.storage === "local";
+    }
     let storage: StorageState = "local";
     try {
-      localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify(next));
+      const cached = localStorage.getItem(BOARD_PREFERENCES_KEY);
+      let stored: Record<string, unknown> = {};
+      try {
+        stored = record(JSON.parse(cached ?? "{}"));
+      } catch {
+        // A valid save replaces malformed cache data.
+      }
+      localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ ...stored, ...change }));
+      queueUserPreferencePatch("task_board", change);
+      window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
     } catch {
       storage = "memory";
     }

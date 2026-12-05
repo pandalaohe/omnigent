@@ -76,6 +76,7 @@ _TERMINAL_KEYBOARD_BINDINGS = {
     "newline": ("Send Shift+Enter", "shift", ("Enter", "NumpadEnter")),
 }
 _SHORTCUT_MODIFIERS = ("primary", "control", "meta", "alt", "shift")
+TASK_BOARD_NAMESPACE = "task_board"
 USER_PREFERENCE_NAMESPACES = frozenset(
     {
         "keyboard_shortcuts",
@@ -91,6 +92,7 @@ USER_PREFERENCE_NAMESPACES = frozenset(
         "calling_last",
         "session_collab",
         "host_colors",
+        TASK_BOARD_NAMESPACE,
         "instruction_grid",
         "keep_warm",
         "child_idle",
@@ -2276,6 +2278,30 @@ def _validate_json(value: Any, *, depth: int = 0) -> None:
     )
 
 
+def _validate_task_board(value: Any) -> None:
+    if not isinstance(value, dict):
+        raise UserPreferencesValidationError("Task board preferences must be an object")
+    for key, minimum, maximum in (("doneDays", 0, 90), ("doneMin", 0, 50), ("maxUnits", 1, 50)):
+        if key in value and (type(value[key]) is not int or not minimum <= value[key] <= maximum):
+            raise UserPreferencesValidationError(f"Invalid task board preference: {key}")
+    if "replyTier" in value and not isinstance(value["replyTier"], bool):
+        raise UserPreferencesValidationError("Invalid task board preference: replyTier")
+    aliases = value.get("hostAliases", {})
+    if not isinstance(aliases, dict) or not all(
+        isinstance(alias, str) for alias in aliases.values()
+    ):
+        raise UserPreferencesValidationError("Invalid task board preference: hostAliases")
+    pins = value.get("pins", {})
+    if not isinstance(pins, dict) or not all(
+        isinstance(ids, list) and all(isinstance(item, str) for item in ids)
+        for ids in pins.values()
+    ):
+        raise UserPreferencesValidationError("Invalid task board preference: pins")
+    for key in ("savedViews", "savedFilters", "laneOrder"):
+        if key in value and not isinstance(value[key], list):
+            raise UserPreferencesValidationError(f"Invalid task board preference: {key}")
+
+
 def validate_preferences_envelope(
     envelope: Any, *, validate_choice_size: bool = True
 ) -> PreferencesEnvelope:
@@ -2302,6 +2328,8 @@ def validate_preferences_envelope(
         )
     for value in settings.values():
         _validate_json(value)
+    if TASK_BOARD_NAMESPACE in settings:
+        _validate_task_board(settings[TASK_BOARD_NAMESPACE])
     if ALIASES_NAMESPACE in settings:
         try:
             alias_pairs(settings[ALIASES_NAMESPACE])

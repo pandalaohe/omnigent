@@ -25,6 +25,7 @@ export type UserPreferenceNamespace =
   | "session_collab"
   | "instruction_grid"
   | "host_colors"
+  | "task_board"
   | "keep_warm"
   | "child_idle"
   | "runner_log_warnings"
@@ -48,6 +49,12 @@ export const USER_PREFERENCES_PATCH_ACKNOWLEDGED_EVENT =
  * (HTTP 422). Detail includes the namespace, status, and optional server reason.
  */
 export const USER_PREFERENCES_PATCH_REJECTED_EVENT = "omnigent:user-preference-rejected";
+
+export const TASK_BOARD_STORAGE_KEY = "omnigent:task-board-preferences";
+export const TASK_BOARD_PREFERENCES_EVENT = "omnigent:task-board-preferences-changed";
+export const TASK_BOARD_LEGACY_IMPORTED_KEY = "omnigent:task-board-legacy-imported";
+export const LEGACY_BOARD_DISPLAY_KEY = "omnigent.taskBoard.display";
+export const LEGACY_BOARD_ROUTE_VIEW_KEY = "omnigent.taskBoard.routeView";
 
 type PreferenceFetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -109,6 +116,10 @@ const CATEGORY_CONFIG: Record<UserPreferenceNamespace, { storageKey: string; eve
       storageKey: "omnigent:host-colors",
       eventName: "omnigent:host-colors-changed",
     },
+    task_board: {
+      storageKey: TASK_BOARD_STORAGE_KEY,
+      eventName: TASK_BOARD_PREFERENCES_EVENT,
+    },
     keep_warm: {
       storageKey: "omnigent:keep-warm",
       eventName: "omnigent:keep-warm-changed",
@@ -159,6 +170,7 @@ let activeConnectionId = "__default__";
 let syncGeneration = 0;
 let terminalKeyboardSaveVersion = 0;
 let usageSaveVersion = 0;
+let taskBoardSaveVersion = 0;
 let usageBandWrites: Promise<unknown> = Promise.resolve();
 let preferenceConnectionIsCurrent = () => true;
 
@@ -581,6 +593,7 @@ function hydrateServerEnvelope(
   envelope: UserPreferencesEnvelope,
   skipMobile = false,
   skipUsage = false,
+  skipTaskBoard = false,
 ): void {
   const dirty = readDirtyNamespaces();
   const pendingDirty: UserPreferenceNamespace[] = [];
@@ -589,6 +602,7 @@ function hydrateServerEnvelope(
     for (const namespace of Object.keys(CATEGORY_CONFIG) as UserPreferenceNamespace[]) {
       if (skipMobile && namespace === "mobile_assistant") continue;
       if (skipUsage && namespace === "usage_context") continue;
+      if (skipTaskBoard && namespace === "task_board") continue;
       const serverNamespace = normalizedSyncValue(namespace, envelope.settings[namespace] ?? null);
       lastServerValues.set(namespace, serverNamespace);
       if (dirty.has(namespace)) {
@@ -600,7 +614,12 @@ function hydrateServerEnvelope(
               ? applyMobilePatch(serverNamespace, retained.value)
               : namespace === "usage_context"
                 ? mergeUsagePreferencePatch(serverNamespace, retained.value, true)
-                : retained.value,
+                : namespace === "task_board" && retained.value !== null
+                  ? {
+                      ...usagePreferenceObject(serverNamespace),
+                      ...usagePreferenceObject(retained.value),
+                    }
+                  : retained.value,
           );
         }
         pendingDirty.push(namespace);
@@ -627,6 +646,7 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
   if (!serverSupportsPreferences || fetcher === null || !preferenceConnectionIsCurrent()) return;
   const keyboardSaveVersion = terminalKeyboardSaveVersion;
   const usageVersion = usageSaveVersion;
+  const taskBoardVersion = taskBoardSaveVersion;
   try {
     const response = await fetcher("/v1/me", { cache: "no-store" });
     if (!isCurrentPreferenceGeneration(generation)) return;
@@ -642,8 +662,9 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
     // The GET may have taken its snapshot before a keyboard PATCH committed.
     const skipMobile = keyboardSaveVersion !== terminalKeyboardSaveVersion;
     const skipUsage = usageVersion !== usageSaveVersion;
-    hydrateServerEnvelope(data.preferences, skipMobile, skipUsage);
-    if (skipMobile || skipUsage) void refreshUserPreferencesFromServer();
+    const skipTaskBoard = taskBoardVersion !== taskBoardSaveVersion;
+    hydrateServerEnvelope(data.preferences, skipMobile, skipUsage, skipTaskBoard);
+    if (skipMobile || skipUsage || skipTaskBoard) void refreshUserPreferencesFromServer();
   } catch {
     // The durable dirty map retains offline edits for the next focus/reload.
   }
@@ -686,6 +707,7 @@ function downgradeToDeviceOnlyScope(): void {
   const preferenceScope = dirtyOwnerKey();
   const previousScope = window.localStorage.getItem(USER_PREFERENCES_SCOPE_KEY);
   if (previousScope !== null && previousScope !== preferenceScope) {
+    window.localStorage.setItem(TASK_BOARD_LEGACY_IMPORTED_KEY, "true");
     hydrateServerEnvelope({ version: 1, settings: {} });
     window.localStorage.removeItem("omnigent:always-use-worktree");
   } else if (
@@ -701,6 +723,43 @@ export function deactivateUserPreferencesSync(): void {
   cancelPreferenceActivity();
   serverSupportsPreferences = false;
   preferenceFetcher = null;
+}
+
+function legacyTaskBoardPreferences(): Record<string, unknown> {
+  const display = usagePreferenceObject(
+    safeParse(window.localStorage.getItem(LEGACY_BOARD_DISPLAY_KEY)),
+  );
+  const legacyFields = [
+    "defaultView",
+    "defaultMode",
+    "theme",
+    "palette",
+    "refresh",
+    "lodStation",
+    "lodPhase",
+    "boardHours",
+    "watch",
+    "focus",
+    "aliases",
+    "hiddenSources",
+    "pinnedQuota",
+  ];
+  const preferences = Object.fromEntries(
+    legacyFields.filter((key) => Object.hasOwn(display, key)).map((key) => [key, display[key]]),
+  );
+  const route = usagePreferenceObject(
+    safeParse(window.localStorage.getItem(LEGACY_BOARD_ROUTE_VIEW_KEY)),
+  );
+  const pins = usagePreferenceObject(route.pins);
+  const ids = (value: unknown) =>
+    Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+  if (Object.keys(pins).length) {
+    preferences.pins = { groups: ids(pins.groups), tasks: ids(pins.tasks) };
+  }
+  if (route.scope === "all" || route.scope === "unfinished") preferences.routeScope = route.scope;
+  if (route.rows === "compact" || route.rows === "final") preferences.routeRows = route.rows;
+  if (preferences.defaultMode === "order") preferences.defaultMode = "group";
+  return preferences;
 }
 
 export async function initializeUserPreferencesSync(
@@ -736,6 +795,25 @@ export async function initializeUserPreferencesSync(
   }
   serverSupportsPreferences = true;
   installRefreshListeners();
+  const previousBoardScope = window.localStorage.getItem(USER_PREFERENCES_SCOPE_KEY);
+  if (window.localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY) === null) {
+    if (
+      (previousBoardScope === null || previousBoardScope === dirtyOwnerKey()) &&
+      (!isEnvelope(serverValue) || serverValue.settings.task_board === undefined)
+    ) {
+      const migrated = {
+        ...legacyTaskBoardPreferences(),
+        ...usagePreferenceObject(localNamespaceValue("task_board")),
+      };
+      if (Object.keys(migrated).length > 0) {
+        applyNamespace("task_board", migrated);
+        if (isEnvelope(serverValue) && !readDirtyValue("task_board").found) {
+          markDirty("task_board", migrated);
+        }
+      }
+    }
+    window.localStorage.setItem(TASK_BOARD_LEGACY_IMPORTED_KEY, "true");
+  }
   // Carry the old device-only opt-in once, within its existing account/server
   // scope. A server value wins; a scope switch must never import another user.
   const legacyWorktree = window.localStorage.getItem("omnigent:always-use-worktree");
@@ -962,8 +1040,11 @@ function schedulePatch(
           }
           if (!response?.ok) throw new Error("preference patch failed");
           const usage = namespace === "usage_context" && syncValue !== null;
+          const taskBoard = namespace === "task_board";
           const body =
-            mobile || usage ? ((await response.json().catch(() => null)) as unknown) : null;
+            mobile || usage || taskBoard
+              ? ((await response.json().catch(() => null)) as unknown)
+              : null;
           if (!isCurrentPreferenceGeneration(generation)) return;
           const current = latestNamespaceValue(namespace);
           const currentSerialized = serializedNamespaceValue(namespace, current);
@@ -982,7 +1063,14 @@ function schedulePatch(
               ? isEnvelope(body)
                 ? (body.settings.usage_context ?? null)
                 : mergeUsagePreferencePatch(serverBeforePatch, syncValue, true)
-              : syncValue;
+              : taskBoard && isEnvelope(body)
+                ? (body.settings.task_board ?? null)
+                : taskBoard && syncValue !== null
+                  ? {
+                      ...usagePreferenceObject(serverBeforePatch),
+                      ...usagePreferenceObject(syncValue),
+                    }
+                  : syncValue;
           lastAcknowledged.set(namespace, serialized);
           const usageOverlapped = usage && serverBeforePatch !== lastServerValues.get(namespace);
           if (!refreshOverlapped && !usageOverlapped) lastServerValues.set(namespace, serverValue);
@@ -1021,6 +1109,36 @@ function schedulePatch(
                 applyingServerPreferences = false;
               }
             }
+          } else if (taskBoard) {
+            taskBoardSaveVersion += 1;
+            const remaining = Object.fromEntries(
+              Object.entries(usagePreferenceObject(current)).filter(
+                ([key, value]) =>
+                  JSON.stringify(value) !== JSON.stringify(usagePreferenceObject(syncValue)[key]),
+              ),
+            );
+            const changed = currentSerialized !== serialized;
+            const next = current === null ? null : remaining;
+            if (changed) {
+              markDirty(namespace, next);
+              patchesAfterFlight.set(namespace, {
+                syncValue: next,
+                serialized: serializedNamespaceValue(namespace, next),
+                delayMs: 0,
+                attempt: 0,
+              });
+            } else {
+              clearDirty(namespace);
+              cancelQueuedPatch(namespace);
+            }
+            applyNamespace(
+              namespace,
+              changed
+                ? next === null
+                  ? null
+                  : { ...usagePreferenceObject(serverValue), ...next }
+                : serverValue,
+            );
           } else if (mergeKeyboard) {
             terminalKeyboardSaveVersion += 1;
             const remaining =
@@ -1137,7 +1255,12 @@ export function queueUserPreferencePatch(
       ? mergeMobilePatch(readDirtyValue(namespace).value, value)
       : namespace === "usage_context"
         ? mergeUsagePreferencePatch(readDirtyValue(namespace).value, value)
-        : normalizedSyncValue(namespace, value);
+        : namespace === "task_board" && value !== null
+          ? {
+              ...usagePreferenceObject(readDirtyValue(namespace).value),
+              ...usagePreferenceObject(value),
+            }
+          : normalizedSyncValue(namespace, value);
   const serialized = serializedNamespaceValue(namespace, syncValue);
   for (const waiter of patchWaiters) {
     if (waiter.namespace === namespace && waiter.serialized !== serialized) {
@@ -1290,6 +1413,7 @@ export function resetUserPreferencesSyncForTests(): void {
   lastServerValues.clear();
   usageBandWrites = Promise.resolve();
   usageSaveVersion = 0;
+  taskBoardSaveVersion = 0;
   preferenceFetcher = null;
   serverSupportsPreferences = false;
   applyingServerPreferences = false;

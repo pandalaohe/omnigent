@@ -43,6 +43,9 @@ import { TaskBoardSessions } from "./TaskBoardSessions";
 import { formatNumber, t } from "./taskBoardText";
 
 import { TaskBoardActivity } from "./TaskBoardActivity";
+import { useBoardFilters } from "./BoardFilterBar";
+import { useBoardSidePanel } from "./SidePanel";
+import { BoardLegend } from "./boardTags";
 
 function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
   return (
@@ -81,6 +84,9 @@ function TaskBoardContent({
     quota = useBoardQuota(),
     schedule = useBoardSchedule();
   const appearance = useBoardAppearance(preferences);
+  const boardFilters = useBoardFilters();
+  const sidePanel = useBoardSidePanel();
+  const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
   const [taskSelection, setTaskSelection] = useState<string[]>([]);
   const [panel, setPanel] = useState<
@@ -155,6 +161,7 @@ function TaskBoardContent({
           />
         </nav>
         <div className="tb-header-controls">
+          {preferences.view !== "settings" && <BoardLegend />}
           <BoardClock />
           <BoardAppearanceControls preferences={preferences} update={updatePreferences} />
           <button
@@ -315,6 +322,7 @@ function TaskBoardContent({
             }
             key={view}
             view={view}
+            boardControls={boardControls}
             hiddenSources={view === "history" ? preferences.hiddenSources : []}
             sourceCaches={tasksQuery.data?.sourceCaches}
             sources={tasksQuery.data?.sources}
@@ -331,6 +339,7 @@ function TaskBoardContent({
           storage={storage}
           sources={sources}
           accounts={quota.data?.accounts ?? []}
+          hosts={system.data?.hosts ?? []}
         />
       )}
       {(preferences.view === "sessions" || preferences.view === "routes") &&
@@ -352,6 +361,7 @@ function TaskBoardContent({
           <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
         ) : (
           <TaskBoardRoutes
+            boardControls={boardControls}
             sourceCaches={tasksQuery.data?.sourceCaches}
             sessions={sessions}
             tasks={tasks.filter(

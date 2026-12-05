@@ -1,0 +1,94 @@
+import { PinIcon, XIcon } from "lucide-react";
+import { useRef, useState, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
+import { useSearchParams } from "@/lib/routing";
+import { useBoardKeyboard } from "./boardKeyboard";
+import { t } from "./taskBoardText";
+
+export const BOARD_OPEN_ITEM_PARAM = "detail";
+
+export function useBoardSidePanel() {
+  const [params, setParams] = useSearchParams();
+  const opener = useRef<HTMLElement | null>(null);
+  const [pinned, setPinned] = useState(false);
+  const item = params.get(BOARD_OPEN_ITEM_PARAM);
+  const open = (id: string, trigger?: HTMLElement) => {
+    if (!item || (trigger && !pinned))
+      opener.current =
+        trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const next = new URLSearchParams(params);
+    next.set(BOARD_OPEN_ITEM_PARAM, id);
+    setParams(next, { replace: true });
+  };
+  const close = () => {
+    const next = new URLSearchParams(params);
+    next.delete(BOARD_OPEN_ITEM_PARAM);
+    setParams(next, { replace: true });
+    setPinned(false);
+    const target = opener.current;
+    opener.current = null;
+    target?.focus();
+  };
+  return {
+    item,
+    open,
+    close,
+    pinned,
+    setPinned,
+    dismissUnpinned: () => {
+      if (item && !pinned) close();
+    },
+  };
+}
+
+export function SidePanel({
+  controller,
+  title,
+  children,
+  onStep,
+}: {
+  controller: ReturnType<typeof useBoardSidePanel>;
+  title: string;
+  children: ReactNode;
+  onStep?: (direction: -1 | 1) => void;
+}) {
+  const { item, close, pinned, setPinned } = controller;
+  useBoardKeyboard(
+    {
+      Escape: close,
+      j: onStep && (() => onStep(1)),
+      k: onStep && (() => onStep(-1)),
+    },
+    item !== null,
+  );
+  if (item === null) return null;
+  return (
+    <aside className="tb-side-panel" aria-label={title}>
+      <header>
+        <h2>{title}</h2>
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          type="button"
+          aria-label={t("sidePanel.pin")}
+          aria-pressed={pinned}
+          onClick={() => setPinned(!pinned)}
+        >
+          <PinIcon className="size-4" />
+        </Button>
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          type="button"
+          aria-label={t("sidePanel.close")}
+          onClick={close}
+        >
+          <XIcon className="size-4" />
+        </Button>
+      </header>
+      <div className="tb-side-panel-body" key={item}>
+        {children}
+      </div>
+    </aside>
+  );
+}

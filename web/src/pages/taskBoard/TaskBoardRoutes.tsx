@@ -14,8 +14,6 @@ import {
 } from "react";
 import {
   ChevronDownIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
   ClockIcon,
@@ -35,7 +33,6 @@ import {
   Rows3Icon,
   Rows4Icon,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link } from "@/lib/routing";
 import { boardExitProps } from "@/lib/boardFrame";
@@ -79,6 +76,10 @@ import { TaskBoardTaskHover } from "./TaskBoardTaskHover";
 import { TaskBoardRouteFocus } from "./TaskBoardRouteFocus";
 import { TaskBoardRoutePins } from "./TaskBoardRoutePins";
 import { useRouteViewSettings, useStableList, type RoutePins } from "./taskBoardRouteView";
+import { BoardPager } from "./BoardPane";
+import type { BoardViewControls } from "./taskBoardPreferences";
+
+export { BoardPager } from "./BoardPane";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import "./taskBoardRoutes.css";
@@ -354,7 +355,7 @@ export function TaskBoardRoutes({
   tasks: suppliedTasks,
   sources: suppliedSources,
   aliases,
-  mode,
+  mode: routeMode,
   onMode,
   focus,
   onFocus,
@@ -379,7 +380,9 @@ export function TaskBoardRoutes({
   boardHours?: number;
   lodStation?: number;
   lodPhase?: number;
+  boardControls?: BoardViewControls;
 }) {
+  const mode = routeMode === "time" ? "time" : "order";
   // The page filters on every render; equal contents keep one identity so layouts stay cached.
   const tasks = useStableList(suppliedTasks),
     sources = useStableList(suppliedSources);
@@ -1434,7 +1437,7 @@ export function TaskBoardRoutes({
           label={t("routes.mode")}
           value={mode}
           onChange={(value) => {
-            onMode(value);
+            onMode(value === "order" ? "group" : value);
             setOpen(null);
             hoverStore.set({ hover: null, hub: null });
           }}
@@ -2680,47 +2683,5 @@ function RouteTooltip({
         </>
       )}
     </div>
-  );
-}
-
-export function BoardPager({
-  page,
-  pages,
-  onChange,
-  total,
-  formatValue = String,
-}: {
-  page: number;
-  pages: number;
-  onChange: (page: number) => void;
-  total?: number;
-  formatValue?: (value: number) => string;
-}) {
-  if (pages <= 1) return null;
-  return (
-    <nav className="tb-pager" aria-label={t("pager.title")}>
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        disabled={page === 0}
-        onClick={() => onChange(page - 1)}
-        aria-label={t("pager.previous")}
-      >
-        <ChevronLeftIcon className="size-4" />
-      </Button>
-      <span>{t("pager.page", { page: formatValue(page + 1), pages: formatValue(pages) })}</span>
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        disabled={page + 1 >= pages}
-        onClick={() => onChange(page + 1)}
-        aria-label={t("pager.next")}
-      >
-        <ChevronRightIcon className="size-4" />
-      </Button>
-      {total !== undefined && (
-        <small>{t("routes.pagerTotal", { count: formatValue(total) })}</small>
-      )}
-    </nav>
   );
 }

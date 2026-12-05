@@ -40,12 +40,16 @@ def test_task_board_display_switch_and_source_list(
         },
     )
     settings: dict[str, object] = {"showTaskBoard": False}
+    board_settings: dict[str, object] = {}
 
     def preferences(_: Request) -> dict[str, object]:
         return {
             "user_id": "local",
             "is_admin": True,
-            "preferences": {"version": 1, "settings": {"session_navigation": settings}},
+            "preferences": {
+                "version": 1,
+                "settings": {"session_navigation": settings, "task_board": board_settings},
+            },
         }
 
     def save(request: Request) -> dict[str, bool]:
@@ -53,9 +57,14 @@ def test_task_board_display_switch_and_source_list(
         settings.update(request.post_data_json["value"] or {})
         return {"ok": True}
 
+    def save_board(request: Request) -> dict[str, object]:
+        board_settings.update(request.post_data_json["value"] or {})
+        return {"version": 1, "settings": {"task_board": board_settings}}
+
     browser_contract.json("/v1/me", preferences)
     browser_contract.json("/v1/me/preferences", preferences)
     browser_contract.json("/v1/me/preferences/session_navigation", save, method="PATCH")
+    browser_contract.json("/v1/me/preferences/task_board", save_board, method="PATCH")
     browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": True})
     browser_contract.json(
         "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
@@ -566,6 +575,20 @@ def test_task_board_display_switch_and_source_list(
     expect(page.get_by_role("heading", name="Version two")).to_have_count(0)
     page.get_by_role("button", name="Settings", exact=True).click()
     display.get_by_role("button", name="Restore defaults", exact=True).click()
+    reply_tier = display.get_by_role("switch", name="Waiting for your reply")
+    reply_tier.click()
+    units = display.get_by_role("spinbutton", name="Row units per page")
+    with page.expect_response(
+        lambda response: (
+            urlparse(response.url).path == "/v1/me/preferences/task_board"
+            and response.request.method == "PATCH"
+            and response.request.post_data_json["value"].get("maxUnits") == 12
+        )
+    ):
+        units.fill("12")
+        units.press("Enter")
+    expect(units).to_have_value("12")
+    expect(reply_tier).to_be_checked()
     expect(display.get_by_role("status")).to_contain_text("Saved in this browser")
     expect(page.locator("main").last).to_be_visible()
     assert page.locator("main").last.evaluate(
@@ -583,16 +606,16 @@ def test_task_board_display_switch_and_source_list(
     output = Path(request.config.getoption("--output"))
     output.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(output / f"task-board-{width}-{theme}.png"), full_page=True)
+    units.locator("xpath=ancestor::section[1]").screenshot(
+        path=str(output / f"task-board-settings-{width}-{theme}.png")
+    )
     if width == 390:
         browser_contract.json(
             "/v1/me/tasks",
             {"entries": [], "updated": "2026-11-06T06:30:00Z"},
         )
         browser_contract.json("/v1/me/tasks/history", {"entries": []})
-        page.evaluate(
-            "localStorage.setItem('omnigent.taskBoard.display', "
-            "JSON.stringify({theme:'dark', defaultView:'log'}))"
-        )
+        board_settings.update(theme="dark", defaultView="log")
         for route in ("/task-board", "/frame/task-board"):
             page.goto(appearance_url + route)
             expect(page.get_by_text("No activity to show.", exact=True)).to_be_visible()
@@ -689,10 +712,7 @@ def test_task_board_display_switch_and_source_list(
             "updated": observed,
         },
     )
-    page.evaluate(
-        "localStorage.setItem('omnigent.taskBoard.display', "
-        f"JSON.stringify({{theme:{json.dumps(theme)}, defaultView:'sessions'}}))"
-    )
+    board_settings.update(theme=theme, defaultView="sessions")
     page.goto(appearance_url + "/task-board")
     marker = page.locator('[data-session-id="source-stale"] .tb-session-station.current')
     danger = "rgb(231, 98, 125)" if theme == "dark" else "rgb(193, 49, 74)"
@@ -786,20 +806,14 @@ def test_task_board_display_switch_and_source_list(
         preferences = {
             "theme": theme,
             "defaultView": "routes",
-            "defaultMode": "order",
+            "defaultMode": "group",
             "refresh": 0,
+            "routeScope": "unfinished",
+            "focus": [],
         }
         if boundary == "focus":
             preferences["focus"] = [json.dumps(["example", "group-0"], separators=(",", ":"))]
-        page.evaluate(
-            """value => {
-              localStorage.setItem('omnigent.taskBoard.display', JSON.stringify(value));
-              localStorage.setItem(
-                'omnigent.taskBoard.routeView', JSON.stringify({scope:'unfinished'})
-              );
-            }""",
-            preferences,
-        )
+        board_settings.update(preferences)
         page.goto(appearance_url + "/task-board")
         routes = page.get_by_role("region", name="Routes", exact=True)
         first_stop = routes.locator(f'button[data-route-task="{first["uid"]}"]')
@@ -874,7 +888,10 @@ def test_task_board_history_source_names_and_scroll(
         "is_admin": True,
         "preferences": {
             "version": 1,
-            "settings": {"session_navigation": {"showTaskBoard": True}},
+            "settings": {
+                "session_navigation": {"showTaskBoard": True},
+                "task_board": {"theme": theme, "defaultView": "history", "refresh": 0},
+            },
         },
     }
     browser_contract.json("/v1/me", preferences)
@@ -928,11 +945,6 @@ def test_task_board_history_source_names_and_scroll(
         },
     )
     browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
-    page.add_init_script(
-        "localStorage.setItem('omnigent.taskBoard.display', "
-        + json.dumps(json.dumps({"theme": theme, "defaultView": "history", "refresh": 0}))
-        + ")"
-    )
     page.goto(appearance_url + "/task-board")
     names = page.locator(".h-p .h-name b")
     expect(names).to_have_text(source_ids)

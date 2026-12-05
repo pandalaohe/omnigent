@@ -9,6 +9,7 @@ import {
   type BoardTask,
   type TaskSource,
 } from "./taskBoardData";
+import type { routeModes } from "./taskBoardPreferences";
 
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
@@ -17,7 +18,7 @@ export interface TimeWindow {
   from: number;
   to: number;
 }
-export type RouteMode = "order" | "time";
+export type RouteMode = (typeof routeModes)[number] | "order";
 export type DetailLevel = "station" | "phase" | "segment";
 export const detailLevel = (span: number, stationDays = 2, phaseDays = 14): DetailLevel =>
   span <= stationDays * DAY ? "station" : span <= phaseDays * DAY ? "phase" : "segment";
@@ -361,7 +362,7 @@ export function placeRouteLabels(
 /** Station clusters, pinned live stops and pale cross-row spans follow the accepted drawing. */
 export function routeLayout(
   rows: RouteRow[],
-  mode: RouteMode,
+  routeMode: RouteMode,
   window: TimeWindow,
   width: number,
   now: number,
@@ -369,6 +370,7 @@ export function routeLayout(
   thresholds = { station: 2, phase: 14 },
   detailGap?: { rowId: string; height: number },
 ): RouteLayout {
+  const mode = routeMode === "time" ? "time" : "order";
   const levelOf = (span: number) => detailLevel(span, thresholds.station, thresholds.phase);
   const rowHeight = levelOf(window.to - window.from) === "station" || mode === "order" ? 136 : 92;
   const gutter = width < 600 ? 14 : 190,
