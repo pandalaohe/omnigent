@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -190,21 +190,31 @@ describe("alias subscription", () => {
 });
 
 describe("sub-agent host markers", () => {
-  it("uses the configured alias on the row bar while the bar's colour follows the full name", () => {
-    seedAliases({ "host-a": "lab" });
-    // The alias is short; the automatic colour must not move because of it.
-    const fullName = HOSTS[0].name;
-    const shortName = "desktop";
-    CHILDREN.push(child("conv_marker", "host-a"));
+  it("colours by the full host name, not by the short label it shows", () => {
+    // "buildbox" and its alias "bench" hash to different palette entries, so a
+    // marker following the label would move when the user renames the host.
+    seedAliases({ "host-b": "bench" });
+    CHILDREN.push(child("conv_marker", "host-b"));
     renderPanel();
 
     const row = screen.getByTestId("subagent-row");
-    const marker = row.style.boxShadow;
-    expect(marker).toContain("var(--host-color)");
-    // Same automatic colour a host colouring by full name would produce.
-    expect(row.style.getPropertyValue("--host-color-light")).toBe(automaticColorFor(fullName).hex);
-    expect(screen.getByTitle(fullName)).toHaveTextContent("lab");
-    expect(shortName).not.toBe("lab");
+    expect(row.style.boxShadow).toContain("var(--host-color)");
+    expect(row.style.getPropertyValue("--host-color-light")).toBe(
+      automaticColorFor("buildbox").hex,
+    );
+    expect(row.style.getPropertyValue("--host-color-light")).not.toBe(
+      automaticColorFor("bench").hex,
+    );
+  });
+
+  it("shows the alias as the group's label with the registered name in its title", () => {
+    seedAliases({ "host-b": "bench" });
+    CHILDREN.push(child("conv_group", "host-b"));
+    renderPanel();
+
+    const group = screen.getByTestId("subagent-host-group");
+    expect(group).toHaveTextContent("bench");
+    expect(within(group).getByTitle("buildbox")).toBeVisible();
   });
 });
 
