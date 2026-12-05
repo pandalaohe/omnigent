@@ -1,7 +1,9 @@
 import type { BoardTask } from "./taskBoardData";
-import { taskIdentity, taskProgress } from "./taskBoardData";
+import { isOpenTask, taskIdentity } from "./taskBoardData";
+import { parseEvent } from "@/lib/sse";
 import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./taskBoardDisplay";
 import type { BoardSession } from "./taskBoardNative";
+import { DAY, HOUR } from "./taskBoardRouteData";
 import { t } from "./taskBoardText";
 
 export interface AttentionRow {
@@ -51,21 +53,41 @@ export function boardAttention(
     anomalies: AttentionRow[] = [],
     running: AttentionRow[] = [];
   const asOf = new Date(now).toISOString();
+  const isRecent = (at: number) => now - DAY <= at && at <= now;
+  const seenPrompts = new Set<string>();
+  for (const row of native) {
+    const session = supplied.get(row.id)!;
+    if (session.status === "archived") continue;
+    const actionable = row.pending_approval_ids && new Set(row.pending_approval_ids);
+    for (const raw of row.pending_elicitations ?? []) {
+      const event = parseEvent("response.elicitation_request", raw);
+      if (
+        event?.type !== "elicitation_request" ||
+        event.triage?.state === "offered" ||
+        (actionable && !actionable.has(event.elicitationId)) ||
+        seenPrompts.has(event.elicitationId)
+      )
+        continue;
+      const origin = supplied.get(event.targetSessionId ?? row.id);
+      if (origin?.status === "archived") continue;
+      seenPrompts.add(event.elicitationId);
+      const target = origin && nativeById.has(origin.id) ? origin : session;
+      waiting.push({
+        id: event.elicitationId,
+        text: event.message || t("session.waiting"),
+        caption: [target.title, target.host].filter(Boolean).join(" · "),
+        session: target,
+      });
+    }
+  }
   for (const session of supplied.values()) {
+    if (session.status === "archived") continue;
+    const linkedTask = sourceTasks.get(session.id);
     const caption = [session.title, session.host].filter(Boolean).join(" · ");
     const target = {
       session,
-      task: nativeById.has(session.id) ? undefined : sourceTasks.get(session.id),
+      task: nativeById.has(session.id) ? undefined : linkedTask,
     };
-    for (const question of session.questions ?? [])
-      waiting.push({
-        id: `${session.id}:q:${question.id}`,
-        text: question.text,
-        caption,
-        ...target,
-      });
-    if (session.need)
-      waiting.push({ id: `${session.id}:need`, text: session.need, caption, ...target });
     const observation = sessionObservation(session, asOf);
     const toolElapsed = session.tool ? (now - Date.parse(session.tool.startedAt)) / 1000 : null;
     const toolRunning =
@@ -73,11 +95,12 @@ export function boardAttention(
       Number.isFinite(toolElapsed) &&
       toolElapsed >= 0 &&
       (session.tool!.limitSeconds == null || toolElapsed < session.tool!.limitSeconds);
-    if (session.status !== "archived") {
-      const stale = nativeById.has(session.id)
-        ? silent.has(session.id)
-        : observation.state === "stale";
-      if (stale)
+    const stale = nativeById.has(session.id)
+      ? silent.has(session.id)
+      : observation.state === "stale";
+    const lastActivity = Date.parse(session.lastActivityAt);
+    if (!linkedTask || isOpenTask(linkedTask)) {
+      if (stale && isRecent(Date.parse(session.lastActivityAt) + HOUR / 3))
         anomalies.push({
           id: `${session.id}:silent`,
           text: t("sessions.silent"),
@@ -85,6 +108,7 @@ export function boardAttention(
           ...target,
         });
       if (
+        isRecent(lastActivity) &&
         session.context != null &&
         session.compactAt != null &&
         session.compactAt > 0 &&
@@ -98,24 +122,28 @@ export function boardAttention(
           caption,
           ...target,
         });
-      if (session.nativeStatus === "failed")
+      if (
+        session.nativeStatus === "failed" &&
+        isRecent(Date.parse(session.endedAt ?? session.lastActivityAt))
+      )
         anomalies.push({
           id: `${session.id}:failed`,
           text: t("session.failed"),
           caption,
           ...target,
         });
-      if (session.status === "running" && !stale)
-        running.push({
-          id: session.id,
-          text: (toolRunning ? session.tool?.label : undefined) || session.now || session.title,
-          caption,
-          ...target,
-          toolRunning,
-        });
     }
+    if (session.status === "running" && !stale)
+      running.push({
+        id: session.id,
+        text: (toolRunning ? session.tool?.label : undefined) || session.now || session.title,
+        caption,
+        ...target,
+        toolRunning,
+      });
   }
   for (const task of tasks) {
+    if (!isOpenTask(task)) continue;
     const display = task["omnigent.ai:sourceDisplay"];
     const caption = display?.identity?.label || task.title || task.uid;
     if (
@@ -132,7 +160,10 @@ export function boardAttention(
         caption,
         task,
       });
-    if (taskProgress(task) === "failed" || display?.state === "failed")
+    if (
+      display?.state === "failed" &&
+      isRecent(Date.parse(task.progressUpdated ?? display.lastActivity ?? task.updated ?? ""))
+    )
       anomalies.push({
         id: `${taskIdentity(task)}:failed`,
         text: display?.need || task.description || caption,

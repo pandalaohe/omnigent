@@ -80,8 +80,9 @@ export function TaskBoardQuotaBand({
             type="button"
             onClick={onOpen}
             aria-label={t("quota.all", { count: accounts.length })}
+            title={t("band.moreAccounts.help")}
           >
-            {t("band.more", { count: accounts.length - shown.length })}
+            {t("band.moreAccounts", { count: accounts.length - shown.length })}
           </button>
         )}
       </h2>

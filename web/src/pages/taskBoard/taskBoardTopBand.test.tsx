@@ -201,7 +201,7 @@ it("ranks host load against its own threshold and reaches every paged host", () 
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   expect(screen.getByText("Host 9")).toBeTruthy();
 });
-it("renders individual archived questions and near-context facts without inventing observations", () => {
+it("ignores archived session questions and shows recent near-context facts", () => {
   const task: BoardTask = {
     uid: "task",
     "omnigent.ai:source": "source",
@@ -227,11 +227,7 @@ it("renders individual archived questions and near-context facts without inventi
       ],
     },
   };
-  expect(boardAttention([task], [], new Set()).waiting.map((row) => row.text)).toEqual([
-    "Choose A",
-    "Choose B",
-    "Approve the plan",
-  ]);
+  expect(boardAttention([task], [], new Set()).waiting).toEqual([]);
   const select = vi.fn();
   const { rerender } = render(
     <MemoryRouter>
@@ -239,8 +235,6 @@ it("renders individual archived questions and near-context facts without inventi
     </MemoryRouter>,
   );
   expect(screen.queryByRole("link")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /Choose A/ }));
-  expect(select).toHaveBeenCalledWith(task);
   const oldPath = window.location.pathname;
   window.history.replaceState({}, "", "/frame/task-board");
   try {
@@ -254,7 +248,9 @@ it("renders individual archived questions and near-context facts without inventi
                 {
                   id: "session",
                   status: "waiting",
-                  questions: [{ id: "native-q", text: "Native question" }],
+                  pending_elicitations: [
+                    { elicitation_id: "native-q", params: { message: "Native question" } },
+                  ],
                 },
               ],
               new Set(),
@@ -300,6 +296,39 @@ it("renders individual archived questions and near-context facts without inventi
     text: "Checking results",
     toolRunning: false,
   });
+});
+
+it("counts only open tasks waiting on the user or reporting a recent exception", () => {
+  const now = Date.parse("2026-11-12T04:00:00Z");
+  const fresh = "2026-11-12T03:00:00Z";
+  const stale = "2026-11-11T03:00:00Z";
+  const task = (
+    uid: string,
+    progress: BoardTask["progress"],
+    progressUpdated: string,
+  ): BoardTask => ({
+    uid,
+    progress,
+    progressUpdated,
+    updated: fresh,
+    "omnigent.ai:source": "source",
+    "omnigent.ai:waiting": { on: "user" },
+    "omnigent.ai:sourceDisplay": { version: 1, state: "failed" },
+  });
+  const result = boardAttention(
+    [
+      task("open-fresh", "in-process", fresh),
+      task("open-stale", "in-process", stale),
+      task("completed", "completed", fresh),
+      task("cancelled", "cancelled", fresh),
+      task("failed", "failed", fresh),
+    ],
+    [],
+    new Set(),
+    now,
+  );
+  expect(result.waiting.map((row) => row.task?.uid)).toEqual(["open-fresh", "open-stale"]);
+  expect(result.anomalies.map((row) => row.task?.uid)).toEqual(["open-fresh"]);
 });
 
 it("keeps same-brand quota accounts distinct only when both occupy a visible slot", () => {

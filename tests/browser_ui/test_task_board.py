@@ -112,6 +112,14 @@ def test_task_board_display_switch_and_source_list(
                 **session,
                 "total_cost_usd": 0.75,
                 "todos": [{"content": "Verify resumed chunks", "status": "in_progress"}],
+                "pending_elicitations": [
+                    {
+                        "elicitation_id": "retry-question",
+                        "params": {"message": "Check retry behaviour?"},
+                    }
+                ]
+                if session["id"] == "child"
+                else [],
             },
         )
     watch_frames: list[dict[str, object]] = []
@@ -336,6 +344,7 @@ def test_task_board_display_switch_and_source_list(
             "grid-template-columns", re.compile(r".+ .+")
         )
     detail.get_by_role("button", name="Close", exact=True).click()
+    region.get_by_role("radio", name="All", exact=True).click()
     region.get_by_role(
         "button", name=re.compile(r"^Drop the legacy endpoint(?:\s+Completed.*)?$")
     ).first.click()

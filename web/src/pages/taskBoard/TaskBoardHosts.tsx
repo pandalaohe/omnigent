@@ -40,8 +40,8 @@ export function TaskBoardHostsBand({
       <h2>
         {t("band.hosts")}
         {hosts.length > 2 && (
-          <button type="button" onClick={onOpen}>
-            {t("band.more", { count: hosts.length - 2 })}
+          <button type="button" onClick={onOpen} title={t("band.moreHosts.help")}>
+            {t("band.moreHosts", { count: hosts.length - 2 })}
           </button>
         )}
       </h2>

@@ -61,17 +61,35 @@ const tasks = [
   card("5", "quiet-a"),
 ];
 
-it("shows rows needing attention by default and folds the rest behind show all", () => {
-  render(board(tasks));
+it("keeps every open group in both scopes and adds only in-window closed tasks in All", () => {
+  localStorage.setItem(ROUTE_VIEW_KEY, JSON.stringify({ scope: "attention" }));
+  render(
+    board([
+      ...tasks,
+      card("in-window", "closed-recent", {
+        progress: "completed",
+        progressUpdated: new Date(now).toISOString(),
+      }),
+      card("out-of-window", "closed-old", {
+        progress: "completed",
+        progressUpdated: new Date(now - 2 * DAY).toISOString(),
+        updated: new Date(now).toISOString(),
+      }),
+    ]),
+  );
+  expect(screen.getByRole("radio", { name: "Unfinished", checked: true })).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Group busy" })).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Group recent" })).toBeTruthy();
-  expect(screen.queryByRole("heading", { name: "Group stale" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /1 more project with nothing needing/ }));
+  expect(screen.getByRole("heading", { name: "Group stale" })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Group closed-recent" })).toBeNull();
+  fireEvent.click(screen.getByRole("radio", { name: "All" }));
   expect(stored().scope).toBe("all");
-  expect(screen.getByRole("radio", { name: "All rows", checked: true })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Group stale" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Group closed-recent" })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Group closed-old" })).toBeNull();
 });
 
-it("pins a group into the attention view and unpins it in place", () => {
+it("persists and removes a group pin in place", () => {
   render(board(tasks));
   fireEvent.click(screen.getByRole("button", { name: "Keep in view" }));
   const panel = screen.getByRole("region", { name: "Keep in view" });
@@ -82,7 +100,7 @@ it("pins a group into the attention view and unpins it in place", () => {
   expect(screen.getByRole("heading", { name: "Group stale" })).toBeTruthy();
   fireEvent.click(within(panel).getByRole("checkbox", { checked: true }));
   expect(stored().pins.groups).toEqual([]);
-  expect(screen.queryByRole("heading", { name: "Group stale" })).toBeNull();
+  expect(screen.getByRole("heading", { name: "Group stale" })).toBeTruthy();
 });
 
 it("starts with compact rows and keeps the taller final rows once chosen", () => {
@@ -130,7 +148,7 @@ it("dims the map for a connector only once the pointer rests on it", () => {
   vi.useRealTimers();
 });
 
-it("keeps recent and pinned cards that the board window would drop", () => {
+it("keeps explicit pins in All without restoring old tasks refreshed by a source", () => {
   const old = new Date(now - 10 * DAY).toISOString();
   const cards = [
     card("1", "busy", live),
@@ -145,6 +163,7 @@ it("keeps recent and pinned cards that the board window would drop", () => {
   localStorage.setItem(
     ROUTE_VIEW_KEY,
     JSON.stringify({
+      scope: "all",
       pins: {
         tasks: [JSON.stringify(["work", "archived"])],
         groups: [JSON.stringify(["work", "archive-group"])],
@@ -152,9 +171,10 @@ it("keeps recent and pinned cards that the board window would drop", () => {
     }),
   );
   const view = render(board(cards));
-  for (const name of ["Group closed-late", "Group archive-task", "Group archive-group"])
+  expect(screen.queryByRole("heading", { name: "Group closed-late" })).toBeNull();
+  for (const name of ["Group archive-task", "Group archive-group"])
     expect(screen.getByRole("heading", { name })).toBeTruthy();
-  for (const uid of ["late", "archived", "gone"])
+  for (const uid of ["archived", "gone"])
     expect(view.container.querySelector(`.rt-stop[data-route-task="${uid}"]`)).toBeTruthy();
 });
 

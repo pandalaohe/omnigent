@@ -264,7 +264,15 @@ it("refreshes directional phone relation counts when tasks change", () => {
 it("keeps an unresolved failure visible after the recent board window", () => {
   vi.spyOn(Date, "now").mockReturnValue(now + 6 * DAY);
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(390);
-  const view = render(board(rows(1).map((task) => ({ ...task, progress: "failed" }))));
+  const view = render(
+    board(
+      rows(1).map((task) => ({
+        ...task,
+        progress: "in-process",
+        "omnigent.ai:sourceDisplay": { version: 1, state: "failed" },
+      })),
+    ),
+  );
   expect(
     within(view.container.querySelector(".rt-phone-order")! as HTMLElement).getByText("Task 1"),
   ).toBeTruthy();

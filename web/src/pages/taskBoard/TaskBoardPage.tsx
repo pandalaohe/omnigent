@@ -23,6 +23,7 @@ import {
   useBoardQuotaCosts,
   useBoardSchedule,
   useBoardSessions,
+  useBoardPromptSessions,
   useBoardSilentSessions,
   useBoardSystem,
 } from "./taskBoardNative";
@@ -93,7 +94,8 @@ function TaskBoardContent({
     selectedTask && tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
-  const attention = boardAttention(tasks, sessions, silentIds);
+  const prompts = useBoardPromptSessions(sessions);
+  const attention = boardAttention(tasks, prompts.sessions, silentIds);
   const waiting = attention.waiting.length,
     exceptions = attention.anomalies.length;
   const running = attention.running;
@@ -176,38 +178,51 @@ function TaskBoardContent({
                 ["exceptions", CircleAlertIcon, exceptions, "tb-exceptions"],
                 ["running", ActivityIcon, running.length, "tb-running"],
               ] as const
-            ).map(([id, Icon, count, color]) => (
-              <button
-                type="button"
-                key={id}
-                className={count ? color : ""}
-                onClick={() => setPanel(panel === id ? null : id)}
-                aria-expanded={panel === id}
-                aria-label={t("band.count", { count, label: t(`band.${id}`) })}
-              >
-                <strong>{formatNumber(count)}</strong>
-                <span>
+            ).map(([id, Icon, count, color]) => {
+              const exception = attention.anomalies[0];
+              const preview =
+                sessionsQuery.isError || tasksQuery.isError || (id === "waiting" && prompts.failed)
+                  ? t("band.unavailable")
+                  : id === "waiting"
+                    ? attention.waiting[0]?.text ||
+                      t(prompts.loading ? "board.loading" : "band.noWaiting")
+                    : id === "exceptions"
+                      ? exception
+                        ? t("band.exceptionPreview", {
+                            title: exception.caption,
+                            text: exception.text,
+                          })
+                        : t("band.noExceptions")
+                      : running.length
+                        ? t("band.runningPreview", {
+                            tools: formatNumber(running.filter((row) => row.toolRunning).length),
+                            idle: formatNumber(attention.idle),
+                          })
+                        : t("band.noRunning");
+              return (
+                <button
+                  type="button"
+                  key={id}
+                  className={count ? color : ""}
+                  onClick={() => setPanel(panel === id ? null : id)}
+                  aria-expanded={panel === id}
+                  aria-label={t("band.count", { count, label: t(`band.${id}`) })}
+                  title={t(`band.help.${id}`)}
+                >
                   <b>
                     <Icon className="size-3.5" />
                     {t(`band.${id}`)}
                   </b>
-                  <small>
-                    {sessionsQuery.isError || tasksQuery.isError
-                      ? t("band.unavailable")
-                      : id === "waiting"
-                        ? attention.waiting[0]?.text || t("band.noWaiting")
-                        : id === "exceptions"
-                          ? attention.anomalies[0]?.text || t("band.noExceptions")
-                          : running.length
-                            ? t("band.runningPreview", {
-                                tools: running.filter((row) => row.toolRunning).length,
-                                idle: attention.idle,
-                              })
-                            : t("band.noRunning")}
-                  </small>
-                </span>
-              </button>
-            ))}
+                  <strong>
+                    {t(id === "running" ? "band.sessionTotal" : "band.itemTotal", {
+                      count,
+                      number: formatNumber(count),
+                    })}
+                  </strong>
+                  <small title={preview}>{preview}</small>
+                </button>
+              );
+            })}
           </div>
         </section>
         <TaskBoardQuotaBand
@@ -254,7 +269,9 @@ function TaskBoardContent({
               {t("detail.close")}
             </Button>
           </header>
-          {!selectedRows.length && <p>{t("waiting.empty")}</p>}
+          {!selectedRows.length && (
+            <p>{t(panel === "waiting" && prompts.loading ? "board.loading" : "waiting.empty")}</p>
+          )}
           <TaskBoardAttention
             inlineDetail={inlineDetail}
             key={panel}

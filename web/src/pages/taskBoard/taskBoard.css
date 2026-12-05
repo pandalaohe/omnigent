@@ -14,6 +14,19 @@
   outline: 2px solid var(--ring);
   outline-offset: 3px;
 }
+.tb-page
+  :where(button:not(:disabled), a[href], summary, [role="button"]:not([aria-disabled="true"])) {
+  cursor: pointer;
+}
+.tb-page
+  :where(
+    button:not(:disabled),
+    a[href],
+    summary,
+    [role="button"]:not([aria-disabled="true"])
+  ):hover {
+  box-shadow: inset 0 0 0 100vmax color-mix(in srgb, var(--foreground) 6%, transparent);
+}
 .tb-page-header {
   display: flex;
   align-items: center;
@@ -66,9 +79,9 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .tb-page .tb-status-items button {
-  display: flex;
-  align-items: center;
-  gap: 9px;
+  display: grid;
+  align-content: start;
+  gap: 3px;
   min-width: 0;
   padding: 1px 12px;
   text-align: left;
@@ -79,16 +92,11 @@
   padding-left: 0;
 }
 .tb-page .tb-status-items strong {
-  flex: none;
-  font-size: 30px;
+  font-size: 16px;
   font-weight: 700;
   line-height: 1;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
-}
-.tb-page .tb-status-items button > span {
-  min-width: 0;
-  display: block;
 }
 .tb-status-items b {
   display: flex;
@@ -96,7 +104,11 @@
   gap: 4px;
   font-size: 13.5px;
   font-weight: 600;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+.tb-status-items svg,
+.tb-attention-list > li > :is(a, button) > svg {
+  flex: none;
 }
 .tb-status-items small {
   display: block;
@@ -104,9 +116,7 @@
   font-size: 12px;
   line-height: 1.3;
   color: var(--muted-foreground);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 .tb-status-items .tb-waiting strong {
   color: var(--warning);
@@ -453,8 +463,8 @@
 .tb-attention h2 {
   font-weight: 600;
 }
-.tb-attention li > a,
-.tb-attention li > button,
+.tb-attention-list > li > a,
+.tb-attention-list > li > button,
 .tb-cluster li > button {
   display: flex;
   align-items: center;
@@ -463,12 +473,12 @@
   width: 100%;
   text-align: left;
 }
-.tb-attention li span {
+.tb-attention-copy {
   min-width: 0;
   overflow-wrap: anywhere;
   flex: 1;
 }
-.tb-attention small {
+.tb-attention-copy > small {
   display: block;
   color: var(--muted-foreground);
   margin-top: 4px;
@@ -636,12 +646,6 @@
   .tb-status-items button {
     gap: 6px;
     padding: 2px 4px;
-  }
-  .tb-status-items strong {
-    font-size: 24px;
-  }
-  .tb-status-items button > span {
-    font-size: 11px;
   }
   .tb-quota-band ul {
     grid-template-columns: 1fr;
@@ -1160,14 +1164,10 @@
     padding: 0 8px;
   }
   .tb-page .tb-status-items strong {
-    font-size: 24px;
+    font-size: 14px;
   }
-  .tb-page .tb-status-items small,
-  .tb-page .tb-status-items b svg {
-    display: none;
-  }
-  .tb-status-items b {
-    font-size: 13px;
+  .tb-page .tb-status-items b {
+    font-size: 12px;
   }
   .tb-hostbox {
     flex-direction: row;

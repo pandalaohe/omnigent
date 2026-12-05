@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   fetch: vi.fn(),
   tasks: vi.fn(),
   sessions: [] as BoardSession[],
+  prompts: {} as Record<string, unknown[]>,
   quota: null as UsageOverview | null,
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => mocks.info }));
@@ -72,6 +73,7 @@ beforeEach(() => {
   mocks.fetch.mockReset();
   mocks.tasks.mockReset();
   mocks.sessions = [];
+  mocks.prompts = {};
   mocks.quota = null;
   sockets.length = 0;
   localStorage.clear();
@@ -105,10 +107,13 @@ beforeEach(() => {
       return Response.json({
         data: [{ type: url.pathname.includes("tool-running") ? "function_call" : "message" }],
       });
-    if (url.pathname.startsWith("/v1/sessions/"))
-      return Response.json(
-        mocks.sessions.find((session) => session.id === url.pathname.split("/").at(-1)),
-      );
+    if (url.pathname.startsWith("/v1/sessions/")) {
+      const id = url.pathname.split("/").at(-1)!;
+      return Response.json({
+        ...mocks.sessions.find((session) => session.id === id),
+        pending_elicitations: mocks.prompts[id] ?? [],
+      });
+    }
     if (url.pathname === "/v1/system/status")
       return Response.json({ hosts: [], findings: [], level: "ok" });
     if (url.pathname === "/v1/me/usage") return Response.json(mocks.quota ?? { accounts: [] });
@@ -467,6 +472,7 @@ it("joins task waits with native prompts and opens real session links", async ()
   enableBoard();
   const fixture = taskBoardFixture();
   mocks.sessions = fixture.sessions;
+  mocks.prompts.child = [{ elicitation_id: "retry", params: { message: "Approve retries?" } }];
   report(fixture.tasks, fixture.sources);
   renderBoard();
   await screen.findByRole("button", { name: /2 Waiting on me/ });
@@ -488,6 +494,69 @@ it("joins task waits with native prompts and opens real session links", async ()
   });
   expect(within(changed).queryByText("65%")).toBeNull();
   expect(await within(changed).findByText("$1.90")).toBeTruthy();
+});
+it("counts user-visible cards once and updates after a parent passes an approval", async () => {
+  enableBoard();
+  const now = Date.now() / 1000;
+  const question = {
+    elicitation_id: "question",
+    params: { message: "Which branch?", async_kind: "question" },
+  };
+  const approval = (state: string) => ({
+    elicitation_id: "approval",
+    params: {
+      message: "Approve the operation?",
+      target_session_id: "child",
+      triage: { state, offer_id: "offer", root_session_id: "parent", mode: "answer" },
+    },
+  });
+  const parent = {
+    id: "parent",
+    status: "idle",
+    updated_at: now,
+    pending_approval_ids: ["question"],
+  };
+  const child = {
+    id: "child",
+    status: "waiting",
+    parent_session_id: "parent",
+    updated_at: now,
+    pending_approval_ids: [] as string[],
+  };
+  mocks.sessions = [
+    parent,
+    child,
+    {
+      id: "archived",
+      status: "waiting",
+      archived: true,
+      updated_at: now,
+      pending_elicitations_count: 1,
+    },
+  ];
+  mocks.prompts = {
+    parent: [question, approval("offered")],
+    child: [approval("offered")],
+    archived: [{ elicitation_id: "old", params: { message: "Archived question" } }],
+  };
+  renderBoard();
+  fireEvent.click(await screen.findByRole("button", { name: "1 Waiting on me" }));
+  const waiting = within(screen.getByRole("region", { name: "Waiting on me" }));
+  expect(waiting.getByRole("link", { name: /Which branch/ })).toBeTruthy();
+  expect(
+    waiting.queryByRole("link", { name: /Approve the operation|Archived question/ }),
+  ).toBeNull();
+
+  parent.pending_approval_ids = ["question", "approval"];
+  child.pending_approval_ids = ["approval"];
+  mocks.prompts.parent = [question, approval("passed")];
+  mocks.prompts.child = [approval("passed")];
+  act(() => sockets[0].onmessage?.({ data: JSON.stringify({ type: "changed" }) }));
+  expect(await waiting.findByRole("link", { name: /Approve the operation/ })).toHaveAttribute(
+    "href",
+    "/c/child",
+  );
+  expect(waiting.getAllByRole("link")).toHaveLength(2);
 });
 it("keeps native sessions usable with no source and retries a failed source read", async () => {
   enableBoard();

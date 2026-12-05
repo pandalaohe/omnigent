@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { resolveWebSocketUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { pendingApprovalCount } from "@/lib/inbox";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
@@ -33,6 +34,9 @@ export interface BoardSession {
   workspace?: string | null;
   git_branch?: string | null;
   pending_elicitations_count?: number;
+  pending_approval_ids?: string[];
+  pending_elicitation_key?: string;
+  pending_elicitations?: Record<string, unknown>[];
   total_cost_usd?: number;
   todos?: { content: string; status: string; activeForm?: string }[];
 }
@@ -115,6 +119,7 @@ export function useBoardSessions() {
         if (["snapshot", "changed", "removed"].includes(frame.type ?? "")) {
           void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] });
           void client.invalidateQueries({ queryKey: ["taskBoard", "session"] });
+          void client.invalidateQueries({ queryKey: ["taskBoard", "prompts"] });
         }
       };
       socket.onclose = () => {
@@ -132,6 +137,42 @@ export function useBoardSessions() {
     };
   }, [client, ids]);
   return query;
+}
+
+/** Read the same pending events as the Inbox, without transcript or usage. */
+export function useBoardPromptSessions(sessions: BoardSession[]) {
+  const cadence = useBoardCadence();
+  const candidates = sessions.filter(
+    (session) =>
+      !session.archived && session.status !== "archived" && pendingApprovalCount(session) > 0,
+  );
+  const queries = useQueries({
+    queries: candidates.map((session) => ({
+      queryKey: [
+        "taskBoard",
+        "prompts",
+        session.id,
+        session.pending_elicitation_key ?? session.pending_approval_ids,
+        pendingApprovalCount(session),
+        session.updated_at,
+      ],
+      queryFn: () =>
+        readBoardJson<Pick<BoardSession, "pending_elicitations" | "archived">>(
+          `/v1/sessions/${encodeURIComponent(session.id)}?include_items=false&include_usage=false&include_liveness=false&include_live_status=false`,
+        ),
+      refetchInterval: cadence,
+      retry: false,
+    })),
+  });
+  const snapshots = new Map(candidates.map((session, index) => [session.id, queries[index].data]));
+  return {
+    sessions: sessions.map((session) => {
+      const snapshot = snapshots.get(session.id);
+      return snapshot ? { ...session, ...snapshot } : session;
+    }),
+    loading: queries.some((query) => query.isPending),
+    failed: queries.some((query) => query.isError),
+  };
 }
 
 export function useBoardSessionDetails(ids: string[], visibleIds = ids) {

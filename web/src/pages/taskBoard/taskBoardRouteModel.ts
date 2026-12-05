@@ -1,6 +1,12 @@
 import { graphlib, layout as layoutGraph } from "@dagrejs/dagre";
 import { timeHour, timeDay, timeMonday, timeMonth, timeYear } from "d3-time";
-import { taskIdentity, taskProgress, type BoardTask, type TaskSource } from "./taskBoardData";
+import {
+  isOpenTask,
+  taskIdentity,
+  taskProgress,
+  type BoardTask,
+  type TaskSource,
+} from "./taskBoardData";
 import type { TaskDisplay } from "./taskBoardDisplay";
 import {
   DAY,
@@ -33,15 +39,16 @@ export const routeLive = (task: BoardTask) =>
   !!task["omnigent.ai:sourceDisplay"]?.sessions?.some((session) => session.status === "running") ||
   !!task["omnigent.ai:workedBy"]?.some((span) => !span.to);
 export function routeState(task: BoardTask): RouteState {
+  const progress = taskProgress(task);
+  if (progress === "completed" || progress === "cancelled") return "done";
+  if (progress === "failed") return "failed";
   const supplied = task["omnigent.ai:sourceDisplay"]?.state;
   // A source may call a card running; without live work behind it the card is open and idle.
   if (supplied) return supplied === "running" && !routeLive(task) ? "held" : supplied;
   if (task["omnigent.ai:waiting"])
     return task["omnigent.ai:waiting"].on === "user" ? "user" : "blocked";
-  const progress = taskProgress(task);
   if (progress === "in-process") return routeLive(task) ? "running" : "held";
-  if (progress === "completed" || progress === "cancelled") return "done";
-  return progress === "failed" ? "failed" : "queued";
+  return "queued";
 }
 export const routeAttention = (task: BoardTask) =>
   ["running", "user", "failed"].includes(routeState(task));
@@ -606,17 +613,15 @@ export function mapDensity(
     if (task) bucket.tasks.push(task);
     buckets.set(from, bucket);
   };
-  if (cache?.display.closedDays?.length) {
-    for (const day of cache.display.closedDays)
-      put(taskLocalTime(`${day.date}T00:00:00`, cache.display.timeZone), day.count);
-  } else
-    for (const task of tasks) {
-      const historical = task["omnigent.ai:sourceDisplay"]?.historyState;
-      const at = historical
-        ? Date.parse(historical.end ?? historical.last)
-        : routeMoment(task, now);
-      if (at !== undefined && !routeQueued(task)) put(at, 1, task);
-    }
+  const closedDays = cache?.display.closedDays;
+  for (const day of closedDays ?? [])
+    put(taskLocalTime(`${day.date}T00:00:00`, cache?.display.timeZone), day.count);
+  for (const task of tasks) {
+    if (closedDays?.length && !isOpenTask(task)) continue;
+    const historical = task["omnigent.ai:sourceDisplay"]?.historyState;
+    const at = historical ? Date.parse(historical.end ?? historical.last) : routeMoment(task, now);
+    if (at !== undefined && !routeQueued(task)) put(at, 1, task);
+  }
   return [...buckets.values()].sort((a, b) => a.from - b.from);
 }
 export function mapOverview(
@@ -637,7 +642,9 @@ export function mapOverview(
   ]);
   for (const source of sources)
     for (const bucket of mapDensity(
-      tasks.filter((task) => task["omnigent.ai:source"] === source),
+      caches[source]?.display.closedDays?.length
+        ? []
+        : tasks.filter((task) => task["omnigent.ai:source"] === source),
       view,
       Number.MAX_SAFE_INTEGER,
       now,
