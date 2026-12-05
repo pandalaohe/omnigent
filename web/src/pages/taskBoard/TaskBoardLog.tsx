@@ -176,7 +176,7 @@ export function TaskBoardLog({
 }) {
   const [by, setBy] = useState("time"),
     [kind, setKind] = useState("all"),
-    [paused, setPaused] = useState<LogRow[] | null>(null),
+    [paused, setPaused] = useState<{ rows: LogRow[]; cutoff?: number } | null>(null),
     [open, setOpen] = useState<string | null>(null),
     [page, setPage] = useState(0),
     [pages, setPages] = useState<Record<string, number>>({});
@@ -218,12 +218,72 @@ export function TaskBoardLog({
       (richMap.get(JSON.stringify([a.source, a.uid, a.id]))?.event.rank ?? 0) -
         (richMap.get(JSON.stringify([b.source, b.uid, b.id]))?.event.rank ?? 0),
   );
+  const taskOf = (event: LogEvent) => taskMap.get(JSON.stringify([event.source, event.uid]));
+  const richOf = (event: LogEvent) =>
+    richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event;
+  /** The actor a row shows: the rich projection's agent, else the canonical actor. */
+  const eventActor = (event: LogEvent) => richOf(event)?.agentId ?? event.actor?.split(/[@/]/)[0];
+  /**
+   * The host a row shows: the rich event's own host, else the receipt of the check
+   * it reports, else the canonical row has none. Options and matching both read it.
+   */
+  const eventHost = (event: LogEvent) => {
+    const projection = richOf(event);
+    if (projection?.host) return projection.host;
+    if (projection?.checkId)
+      return taskOf(event)?.["omnigent.ai:sourceDisplay"]?.checks?.find(
+        (check) => check.id === projection.checkId,
+      )?.host;
+    return undefined;
+  };
+  /**
+   * A group identity is source-scoped, so the chip value carries the source with
+   * the id: two sources may legitimately use one group id.
+   */
+  const eventGroup = (event: LogEvent) => {
+    const task = taskOf(event),
+      groupId =
+        task?.["omnigent.ai:sourceDisplay"]?.identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
+    return groupId ? JSON.stringify([event.source, groupId]) : undefined;
+  };
+  const groupLabelOf = (event: LogEvent) => {
+    const task = taskOf(event),
+      identity = task?.["omnigent.ai:sourceDisplay"]?.identity,
+      label = activityName(identity?.groupLabel, task?.["omnigent.ai:group"]?.name);
+    return label ? { label, source: event.source } : undefined;
+  };
+  const eventState = (event: LogEvent) => {
+    const task = taskOf(event);
+    return task ? routeState(task) : undefined;
+  };
+  /** A filter that can hide a row; sort alone never empties the log. */
+  const narrowing = Boolean(
+    filters.group || filters.state || filters.host || filters.agent || filters.window,
+  );
+  /** Pause freezes the cutoff with its rows; resuming reads the live one again. */
+  const cutoffOf = (moment: number) => {
+    const window = filters.window ? logWindows[filters.window] : undefined;
+    return window ? moment - window.ms : undefined;
+  };
+  const matchesFilters = (event: LogEvent, cutoff: number | undefined) => {
+    if (filters.group && eventGroup(event) !== filters.group) return false;
+    if (filters.state && eventState(event) !== filters.state) return false;
+    if (filters.host && eventHost(event) !== filters.host) return false;
+    if (filters.agent && eventActor(event) !== filters.agent) return false;
+    if (cutoff !== undefined && Date.parse(event.time) < cutoff) return false;
+    return true;
+  };
+  const liveCutoff = cutoffOf(Date.now());
+  const pausedCutoff = paused?.cutoff;
+  const cutoff = paused ? pausedCutoff : liveCutoff;
+  // Predicates run on the original events, so a summary counts only what matched.
+  const filtered = rawLive.filter((event) => matchesFilters(event, cutoff));
   const changeGroups = new Map<
     string,
     { event: LogEvent; kinds: Map<string, number>; changes: LogEvent[] }
   >();
   const live: LogRow[] = [];
-  for (const event of rawLive) {
+  for (const event of filtered) {
     if (logCategory(event.kind) !== "changes") {
       live.push({ event, category: logCategory(event.kind) });
       continue;
@@ -236,10 +296,7 @@ export function TaskBoardLog({
     };
     if (Date.parse(event.time) > Date.parse(current.event.time)) current.event = event;
     current.changes.push(event);
-    const label = activityFieldName(
-      event.field ?? event.kind,
-      taskMap.get(JSON.stringify([event.source, event.uid])),
-    );
+    const label = activityFieldName(event.field ?? event.kind, taskOf(event));
     current.kinds.set(label, (current.kinds.get(label) ?? 0) + 1);
     changeGroups.set(key, current);
   }
@@ -258,9 +315,9 @@ export function TaskBoardLog({
       changes,
     });
   live.sort((a, b) => Date.parse(b.event.time) - Date.parse(a.event.time));
-  const shown = paused ?? live,
+  const shown = paused ? paused.rows : live,
     pausedKeys = new Set(
-      (paused ?? [])
+      (paused?.rows ?? [])
         .flatMap(({ event, changes }) => changes ?? [event])
         .map((event) => JSON.stringify([event.source, event.uid, event.id])),
     );
@@ -273,38 +330,20 @@ export function TaskBoardLog({
     string,
     { label: string; subtitle?: string; agent?: string; rows: LogRow[] }
   >();
-  /** The actor a row shows: the rich projection's agent, else the canonical actor. */
-  const eventActor = (event: LogEvent) =>
-    richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event.agentId ??
-    event.actor?.split(/[@/]/)[0];
-  const window = filters.window ? logWindows[filters.window] : undefined;
-  const cutoff = window ? Date.now() - window.ms : undefined;
-  /** A filter that can hide a row; sort alone never empties the log. */
-  const narrowing = Boolean(
-    filters.group || filters.state || filters.host || filters.agent || filters.window,
-  );
-  const taskState = (task: BoardTask | undefined) => (task ? routeState(task) : undefined);
   for (const item of shown) {
     const event = item.event;
     if (kind !== "all" && item.category !== kind) continue;
-    const task = taskMap.get(JSON.stringify([event.source, event.uid])),
+    const task = taskOf(event),
       mother = eventMother(event, task, sessions),
-      identity = task?.["omnigent.ai:sourceDisplay"]?.identity;
-    const host = richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event.host;
-    const groupId = identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
-    if (filters.group && groupId !== filters.group) continue;
-    if (filters.state && taskState(task) !== filters.state) continue;
-    if (filters.host && host !== filters.host) continue;
-    if (filters.agent && eventActor(event) !== filters.agent) continue;
-    if (cutoff !== undefined && Date.parse(event.time) < cutoff) continue;
-    const root = richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event
-      .rootSessionId;
+      identity = task?.["omnigent.ai:sourceDisplay"]?.identity,
+      groupId = identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
+    const root = richOf(event)?.rootSessionId;
     const key =
       by === "time"
         ? localDay(event.time)
         : by === "mother"
           ? (root ?? mother?.id ?? "none")
-          : JSON.stringify([event.source, identity?.groupId ?? task?.["omnigent.ai:group"]?.id]);
+          : JSON.stringify([event.source, groupId]);
     const rootSession = root ? roots.get(root) : mother ? roots.get(mother.id) : undefined;
     const day = localDay(event.time);
     const label =
@@ -332,33 +371,47 @@ export function TaskBoardLog({
     groups.get(key)!.rows.push(item);
   }
   const oldest = filters.sort === "oldest";
-  if (oldest) {
-    const ordered = [...groups].reverse();
-    groups.clear();
-    for (const [key, group] of ordered)
-      groups.set(key, {
-        ...group,
-        rows: [...group.rows].sort((a, b) => Date.parse(a.event.time) - Date.parse(b.event.time)),
-      });
+  interface LogGroup {
+    label: string;
+    subtitle?: string;
+    agent?: string;
+    rows: LogRow[];
   }
+  const firstRow = (rows: LogRow[]) => rows[0];
+  // Rows follow the chosen direction; a group then sorts by its own first row in
+  // that same direction, so the group holding the earliest displayed row leads.
+  const ordered: [string, LogGroup][] = [...groups].map(([key, group]) => {
+    const rows = [...group.rows].sort((a, b) =>
+      oldest
+        ? Date.parse(a.event.time) - Date.parse(b.event.time)
+        : Date.parse(b.event.time) - Date.parse(a.event.time),
+    );
+    return [key, { ...group, rows }];
+  });
+  const headline = new Map(
+    ordered.map(([key, group]) => [key, Date.parse(firstRow(group.rows).event.time)]),
+  );
+  ordered.sort((a, b) =>
+    oldest ? headline.get(a[0])! - headline.get(b[0])! : headline.get(b[0])! - headline.get(a[0])!,
+  );
+  groups.clear();
+  for (const [key, group] of ordered) groups.set(key, group);
   const filterChoices: BoardFilterOptions = {
     group: filterOptions(
       shown.map(({ event }): [string | undefined, string | undefined] => {
-        const task = taskMap.get(JSON.stringify([event.source, event.uid]));
-        const identity = task?.["omnigent.ai:sourceDisplay"]?.identity;
-        const id = identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
-        return [id, activityName(identity?.groupLabel, task?.["omnigent.ai:group"]?.name) ?? id];
+        const group = groupLabelOf(event);
+        return [eventGroup(event), group && `${group.label} (${group.source})`];
       }),
     ),
     state: filterOptions(
       shown.map(({ event }): [string | undefined, string | undefined] => {
-        const state = taskState(taskMap.get(JSON.stringify([event.source, event.uid])));
+        const state = eventState(event);
         return [state, state && t(`sessions.taskState.${state}`)];
       }),
     ),
     host: filterOptions(
       shown.map(({ event }): [string | undefined, string | undefined] => {
-        const host = richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event.host;
+        const host = eventHost(event);
         return [host, activityName(host) ?? host];
       }),
     ),
@@ -417,7 +470,7 @@ export function TaskBoardLog({
           type="button"
           className={`l-play ${paused ? "on" : ""}`}
           disabled={by !== "time" && !paused}
-          onClick={() => setPaused(paused ? null : live)}
+          onClick={() => setPaused(paused ? null : { rows: live, cutoff: liveCutoff })}
         >
           {paused ? <Play size={14} /> : <Pause size={14} />}
           <span>{t(paused ? "g6.resume" : "g6.pause")}</span>
@@ -488,14 +541,14 @@ export function TaskBoardLog({
                         } as CSSProperties
                       }
                       onClick={() => {
-                        setPaused(paused ?? live);
+                        setPaused(paused ?? { rows: live, cutoff: liveCutoff });
                         setOpen(open === id ? null : id);
                       }}
                       onKeyDown={(e) => {
                         if (e.target !== e.currentTarget) return;
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
-                          setPaused(paused ?? live);
+                          setPaused(paused ?? { rows: live, cutoff: liveCutoff });
                           setOpen(open === id ? null : id);
                         }
                       }}
@@ -528,7 +581,7 @@ export function TaskBoardLog({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setPaused(paused ?? live);
+                                setPaused(paused ?? { rows: live, cutoff: liveCutoff });
                                 onSelect(task);
                               }}
                             >

@@ -169,7 +169,7 @@ it("filters rows by the shared group, host, agent, state and window filters", ()
   const view = renderLog({ tasks, events });
   expect(view.rows()).toEqual(["alpha", "gamma", "beta"]);
   fireEvent.change(screen.getByRole("combobox", { name: "Group" }), {
-    target: { value: "group-2" },
+    target: { value: JSON.stringify(["engineering", "group-2"]) },
   });
   expect(view.rows()).toEqual(["gamma"]);
   fireEvent.change(screen.getByRole("combobox", { name: "Group" }), { target: { value: "" } });
@@ -213,14 +213,22 @@ it("shows saved filters beside the shared filters and applies one", () => {
   const view = renderLog({
     tasks,
     events,
-    savedFilters: [{ id: "two", name: "Only group two", filters: { group: "group-2" } }],
+    savedFilters: [
+      {
+        id: "two",
+        name: "Only group two",
+        filters: { group: JSON.stringify(["engineering", "group-2"]) },
+      },
+    ],
   });
   expect(view.rows()).toEqual(["alpha", "beta"]);
   fireEvent.change(screen.getByRole("combobox", { name: "Saved filters" }), {
     target: { value: "two" },
   });
   expect(view.rows()).toEqual(["beta"]);
-  expect(JSON.parse(screen.getByTestId("filters").textContent!)).toEqual({ group: "group-2" });
+  expect(JSON.parse(screen.getByTestId("filters").textContent!)).toEqual({
+    group: JSON.stringify(["engineering", "group-2"]),
+  });
 });
 
 it("explains an empty log when the shared filters match nothing", () => {
@@ -264,4 +272,231 @@ it("writes filters into the shared state without a filter-aware parent", () => {
   );
   expect(screen.queryByRole("group", { name: "Board filters" })).toBeNull();
   expect(document.querySelectorAll(".lr")).toHaveLength(2);
+});
+
+/** A check event whose host lives on the receipt, not on the event. */
+function checkFixture() {
+  const task: BoardTask = {
+    uid: "checked",
+    title: "checked",
+    progress: "in-process",
+    "omnigent.ai:source": "engineering",
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      identity: { key: "checked", label: "checked", groupId: "g1", groupLabel: "G one" },
+      checks: [{ id: "check-1", host: "receipt-host", verdict: "passed", count: 4, at: iso(1) }],
+      events: [
+        {
+          id: "check-row",
+          at: iso(1),
+          kind: "check",
+          task: { source: "engineering", uid: "checked" },
+          checkId: "check-1",
+          agentId: "codex",
+        },
+      ],
+    },
+  };
+  return { tasks: [task], events: [] as BoardEvent[] };
+}
+
+it("filters by the host a check row displays, which comes from its receipt", () => {
+  const { tasks, events } = checkFixture();
+  const view = renderLog({ tasks, events });
+  expect(view.rows()).toEqual(["checked"]);
+  const host = screen.getByRole<HTMLSelectElement>("combobox", { name: "Host" });
+  // The row prints the receipt host, so the option and the match use it too.
+  expect([...host.options].map((option) => option.value)).toContain("receipt-host");
+  fireEvent.change(host, { target: { value: "receipt-host" } });
+  expect(view.rows()).toEqual(["checked"]);
+  fireEvent.change(host, { target: { value: "" } });
+  expect(view.rows()).toEqual(["checked"]);
+});
+
+it("counts only the daily change events that match the filters", () => {
+  const task: BoardTask = {
+    uid: "changing",
+    title: "changing",
+    progress: "in-process",
+    "omnigent.ai:source": "engineering",
+  };
+  // The changes differ by actor, and one is old enough for the window filter.
+  const change = (id: string, hoursAgo: number, actor: string): BoardEvent => ({
+    source: "engineering",
+    uid: "changing",
+    id,
+    time: iso(hoursAgo),
+    kind: "field",
+    field: "progress",
+    actor,
+  });
+  const events = [
+    change("by-codex", 1, "codex"),
+    change("by-claude", 2, "claude"),
+    change("beyond-window", 25, "claude"),
+  ];
+  const view = renderLog({ tasks: [task], events });
+  fireEvent.click(screen.getByRole("radio", { name: "By task group" }));
+  // Summaries hold one day each, so the matched changes are summed across them.
+  const counted = () =>
+    [...view.container.querySelectorAll(".lr .lt")].reduce(
+      (total, node) => total + Number(node.textContent?.match(/(\d+) field changes/)?.[1] ?? 0),
+      0,
+    );
+  // Every in-window change is counted, whichever actor made it.
+  expect(counted()).toBe(3);
+  fireEvent.change(screen.getByRole("combobox", { name: "Agent" }), {
+    target: { value: "claude" },
+  });
+  // The excluded codex change leaves the summary's count and its detail list.
+  expect(counted()).toBe(2);
+  fireEvent.change(screen.getByRole("combobox", { name: "Agent" }), { target: { value: "" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Time window" }), {
+    target: { value: "24h" },
+  });
+  // The change older than the window no longer counts.
+  expect(counted()).toBe(2);
+});
+
+it("keeps same-id groups from different sources apart in the group filter", () => {
+  const make = (source: string, uid: string): BoardTask => ({
+    uid,
+    title: uid,
+    progress: "in-process",
+    "omnigent.ai:source": source,
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      identity: { key: uid, label: uid, groupId: "shared", groupLabel: "Shared label" },
+      events: [
+        {
+          id: `${uid}-row`,
+          at: iso(1),
+          kind: "open",
+          task: { source, uid },
+          agentId: "codex",
+          host: "bench-host",
+        },
+      ],
+    },
+  });
+  const tasks = [make("engineering", "one"), make("handbook", "two")];
+  const events: BoardEvent[] = ["engineering", "handbook"].map((source, index) => ({
+    source,
+    uid: index ? "two" : "one",
+    id: index ? "two-row" : "one-row",
+    time: iso(1),
+    kind: "open",
+  }));
+  const view = renderLog({ tasks, events });
+  expect(view.rows()).toEqual(["one", "two"]);
+  const group = screen.getByRole<HTMLSelectElement>("combobox", { name: "Group" });
+  const labels = [...group.options].map((option) => option.textContent);
+  // Two distinct groups with one label: each option names its own source.
+  const shared = labels.filter((label) => label?.includes("Shared label"));
+  expect(shared).toHaveLength(2);
+  expect(new Set(shared).size).toBe(2);
+  const first = [...group.options].find((option) => option.value);
+  fireEvent.change(group, { target: { value: first!.value } });
+  expect(view.rows()).toHaveLength(1);
+});
+
+it("orders groups by their first displayed row in the chosen direction", () => {
+  const make = (uid: string, group: string, hoursAgo: number): BoardTask => ({
+    uid,
+    title: uid,
+    progress: "in-process",
+    "omnigent.ai:source": "engineering",
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      identity: { key: uid, label: uid, groupId: group, groupLabel: group },
+      events: [
+        {
+          id: `${uid}-row`,
+          at: iso(hoursAgo),
+          kind: "open",
+          task: { source: "engineering", uid },
+          agentId: "codex",
+          host: "bench-host",
+        },
+      ],
+    },
+  });
+  const tasks = [
+    make("a-new", "aaa", 1),
+    make("a-mid", "aaa", 2.5),
+    make("b-new", "bbb", 3),
+    make("b-old", "bbb", 4),
+  ];
+  const events: BoardEvent[] = tasks.map((task) => ({
+    source: "engineering",
+    uid: task.uid,
+    id: `${task.uid}-row`,
+    time: iso(task.uid === "a-new" ? 1 : task.uid === "a-mid" ? 2.5 : task.uid === "b-new" ? 3 : 4),
+    kind: "open",
+  }));
+  const view = renderLog({ tasks, events });
+  fireEvent.click(screen.getByRole("radio", { name: "By task group" }));
+  const headings = () =>
+    [...view.container.querySelectorAll(".l-g h4")].map((node) => node.textContent);
+  // Newest first: aaa holds the newest row, so it leads.
+  expect(headings()[0]).toContain("aaa");
+  expect(view.rows()).toEqual(["a-new", "a-mid", "b-new", "b-old"]);
+  fireEvent.change(screen.getByRole("combobox", { name: "Sort" }), {
+    target: { value: "oldest" },
+  });
+  // Oldest first: bbb holds the oldest row, so the groups swap.
+  expect(headings()[0]).toContain("bbb");
+  expect(view.rows()).toEqual(["b-old", "b-new", "a-mid", "a-new"]);
+});
+
+it("freezes the time-window cutoff with the paused rows", () => {
+  const now = Date.now();
+  const at = (hoursAgo: number) => new Date(now - hoursAgo * 3600000).toISOString();
+  const event: BoardEvent = {
+    source: "engineering",
+    uid: "one",
+    id: "old",
+    time: at(23.5),
+    kind: "open",
+  };
+  const task: BoardTask = {
+    uid: "one",
+    title: "one",
+    progress: "in-process",
+    "omnigent.ai:source": "engineering",
+  };
+  // The row sits inside the 24-hour window, then the clock crosses it.
+  let clock = now;
+  const realNow = Date.now;
+  Date.now = () => clock;
+  try {
+    const view = render(
+      <MemoryRouter>
+        <TaskBoardLog
+          tasks={[task]}
+          sessions={[]}
+          events={[event]}
+          filters={{ window: "24h" }}
+          onFilterChange={vi.fn()}
+          onSelect={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    const rows = () =>
+      [...view.container.querySelectorAll(".lr b")].map((node) => node.textContent);
+    expect(rows()).toEqual(["one"]);
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(screen.getByRole("button", { name: /Resume/ })).toBeTruthy();
+    // An hour later the row is outside the window. Expanding it re-renders the
+    // paused log, which must keep the row and the cutoff it was frozen with.
+    clock = now + 3600000;
+    fireEvent.click(view.container.querySelector(".lr")!);
+    expect(rows()).toEqual(["one"]);
+    // Resuming reads the live cutoff, which now excludes the row.
+    fireEvent.click(screen.getByRole("button", { name: /Resume/ }));
+    expect(rows()).toEqual([]);
+    expect(screen.getByText("No results match these filters")).toBeTruthy();
+  } finally {
+    Date.now = realNow;
+  }
 });
