@@ -418,6 +418,7 @@ const emptyRouteEntries: RouteEntry[] = [];
 const pinnedRowId = "pinned-tasks";
 
 function RouteLaneRow({
+  id,
   label,
   actions,
   resting,
@@ -425,15 +426,17 @@ function RouteLaneRow({
   report,
   frozen,
 }: {
+  id: string;
   label: string;
   actions?: ReactNode;
   resting: ReactNode;
   expanded?: ReactNode;
-  report: (units: 1 | 2) => void;
+  report: (id: string, units: 1 | 2) => void;
   frozen: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  useRestingUnits(ref, report, frozen);
+  const reportUnits = useCallback((units: 1 | 2) => report(id, units), [id, report]);
+  useRestingUnits(ref, reportUnits, frozen);
   return (
     <>
       <div ref={ref} className="rt-route-resting">
@@ -472,6 +475,11 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const [showTimeHelp, setShowTimeHelp] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [measurements, setMeasurements] = useState<Record<string, 1 | 2>>({});
+  const reportUnits = useCallback((id: string, units: 1 | 2) => {
+    setMeasurements((previous) =>
+      previous[id] === units ? previous : { ...previous, [id]: units },
+    );
+  }, []);
   const changeFilters = (next: BoardFilters) => {
     setSelectedView("");
     onFilterChange(next);
@@ -653,16 +661,13 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     );
   };
   const renderLane = (lane: RouteLane) => {
-    const report = (units: 1 | 2) =>
-      setMeasurements((previous) =>
-        previous[lane.id] === units ? previous : { ...previous, [lane.id]: units },
-      );
     if (lane.id === pinnedRowId)
       return (
         <RouteLaneRow
           key={lane.id}
+          id={lane.id}
           label={lane.label}
-          report={report}
+          report={reportUnits}
           frozen={frozen}
           resting={lane.entries.map(renderTask)}
         />
@@ -720,9 +725,10 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       >
         {(actions) => (
           <RouteLaneRow
+            id={lane.id}
             label={lane.label}
             actions={actions}
-            report={report}
+            report={reportUnits}
             frozen={frozen}
             resting={
               unfinished.length ? (
