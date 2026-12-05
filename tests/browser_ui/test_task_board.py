@@ -804,7 +804,8 @@ def test_task_board_display_switch_and_source_list(
         routes = page.get_by_role("region", name="Routes", exact=True)
         first_stop = routes.locator(f'button[data-route-task="{first["uid"]}"]')
         last_stop = routes.locator(f'button[data-route-task="{last["uid"]}"]')
-        pager = routes.get_by_role("navigation", name="Pages", exact=True)
+        # The source pager is a sibling of the Routes map region.
+        pager = page.locator(".tb-routes").get_by_role("navigation", name="Pages", exact=True)
         if boundary != "focus":
             expect(pager).to_contain_text("1 / 2")
         # Relation layout can put either endpoint on the first source or group page.
