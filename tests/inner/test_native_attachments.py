@@ -730,10 +730,11 @@ def test_is_purged_only_for_done_state() -> None:
 
 
 def test_is_by_path_falls_back_to_the_extension_for_legacy_rows() -> None:
-    """Rows written before the delivery key keep the extension rule."""
+    """Rows written before the delivery key follow the default extensions."""
     assert is_by_path("archive.zip", None)
     assert is_by_path("report.docx", {})
-    assert not is_by_path("clip.mp4", None)
+    assert is_by_path("clip.mp4", None)
+    assert not is_by_path("notes.txt", None)
     assert not is_by_path(None, None)
 
 
