@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -29,6 +28,8 @@ def test_task_board_display_switch_and_source_list(
     theme: str,
     request: pytest.FixtureRequest,
 ) -> None:
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    page.clock.set_fixed_time(now)
     browser_contract.json(
         "/v1/info",
         {
@@ -72,7 +73,7 @@ def test_task_board_display_switch_and_source_list(
             "title": "Transfer reliability",
             "status": "running",
             "host_id": "workstation",
-            "updated_at": time.time(),
+            "updated_at": now.timestamp(),
         },
         {
             "id": "child",
@@ -83,16 +84,16 @@ def test_task_board_display_switch_and_source_list(
             "pending_elicitations_count": 1,
             "pending_approval_ids": ["retry-question"],
             "pending_elicitation_key": "retry-revision",
-            "updated_at": time.time(),
+            "updated_at": now.timestamp(),
         },
         {
             "id": "archived",
             "title": "Document recovery",
             "status": "idle",
             "archived": True,
-            "archived_at": time.time(),
+            "archived_at": now.timestamp(),
             "host_id": "workstation",
-            "updated_at": time.time(),
+            "updated_at": now.timestamp(),
         },
     ]
     board_session_queries: list[dict[str, list[str]]] = []
@@ -187,8 +188,8 @@ def test_task_board_display_switch_and_source_list(
                 {
                     "@type": "Task",
                     "uid": "drop",
-                    "updated": datetime.now(UTC).isoformat(),
-                    "progressUpdated": datetime.now(UTC).isoformat(),
+                    "updated": now.isoformat(),
+                    "progressUpdated": now.isoformat(),
                     "title": "Drop the legacy endpoint",
                     "progress": "cancelled",
                     "omnigent.ai:source": "example",
@@ -206,7 +207,7 @@ def test_task_board_display_switch_and_source_list(
                     "progress": "completed",
                     "omnigent.ai:source": "example",
                     "omnigent.ai:group": {"id": "past", "name": "Earlier checks"},
-                    "progressUpdated": (datetime.now(UTC) - timedelta(days=180)).isoformat(),
+                    "progressUpdated": (now - timedelta(days=180)).isoformat(),
                 },
             ],
         },
@@ -228,7 +229,7 @@ def test_task_board_display_switch_and_source_list(
     )
     browser_contract.json(
         "/v1/me/tasks/closed-counts",
-        {"days": [{"day": "2020-01-01", "source": "example", "closed": 2}]},
+        {"days": [{"day": "2020-01-15", "source": "example", "closed": 2}]},
     )
     browser_contract.json(
         "/v1/me/tasks/item",
@@ -492,8 +493,11 @@ def test_task_board_display_switch_and_source_list(
     log_detail.get_by_role("button", name="Close", exact=True).click()
     page.get_by_role("radio", name="History", exact=True).click()
     history = page.get_by_role("region", name="History", exact=True)
+    history_source = history.locator(".h-list").get_by_role(
+        "button", name=re.compile(rf"\b{re.escape(source_name)}\b")
+    )
     history.get_by_role("radio", name="1 year", exact=True).click()
-    history.get_by_role("button", name=re.compile(r"\bexample\b")).click()
+    history_source.click()
     history.get_by_role("button", name=re.compile("Earlier checks")).click()
     expect(history.get_by_text("Earlier recovery check", exact=True)).to_be_visible()
     old_requests: list[dict[str, list[str]]] = []
@@ -514,8 +518,8 @@ def test_task_board_display_switch_and_source_list(
                         "omnigent.ai:source": "example",
                         "omnigent.ai:group": {"id": "archive", "name": "Archive checks"},
                         "progress": "completed",
-                        "created": "2020-01-01T00:00:00Z",
-                        "progressUpdated": "2020-01-01T02:00:00Z",
+                        "created": "2020-01-15T00:00:00Z",
+                        "progressUpdated": "2020-01-15T02:00:00Z",
                     }
                 ],
                 **({} if second else {"omnigent.ai:cursor": "second-page"}),
@@ -529,7 +533,7 @@ def test_task_board_display_switch_and_source_list(
     history.get_by_label("Find month", exact=True).fill("2020-01")
     history.get_by_role("button", name="Load month", exact=True).click()
     expect(history.locator(".h-stat>b").first).to_have_text("2")
-    history.get_by_role("button", name=re.compile(r"\bexample\b")).click()
+    history_source.click()
     history.get_by_role("button", name=re.compile("Archive checks")).click()
     expect(history.get_by_text("Archived first check", exact=True)).to_be_visible()
     expect(history.get_by_text("Archived second check", exact=True)).to_be_visible()
