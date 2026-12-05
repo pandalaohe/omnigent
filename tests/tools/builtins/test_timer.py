@@ -289,10 +289,9 @@ def test_cancel_malformed_json_returns_parse_error() -> None:
 # ─── ToolManager registration gating ─────────────────────────
 
 
-def test_default_timers_register_without_collaboration() -> None:
+def test_timers_register_without_opt_in_or_collaboration() -> None:
     """Session wake-ups remain available without timer opt-in or peer messaging."""
-    spec = AgentSpec(spec_version=1)
-    assert spec.timers is False
+    spec = AgentSpec(spec_version=1, timers=False)
     manager = ToolManager(spec=spec, peer_messaging_enabled=False)
     names = manager.get_tool_names()
     assert SysTimerSetTool.name() in names
