@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
 import { EllipsisIcon, GripVerticalIcon, XIcon } from "lucide-react";
 import {
@@ -16,11 +23,11 @@ import {
   useSensor,
   useSensors,
   type CollisionDetection,
+  type KeyboardCoordinateGetter,
 } from "@dnd-kit/core";
 import {
   arrayMove,
   SortableContext,
-  sortableKeyboardCoordinates,
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
@@ -38,15 +45,50 @@ import { t } from "./taskBoardText";
 
 const pinZone = "route-pins";
 const laneKey = (id: string) => `lane:${id}`;
+const isLane = (id: string | number) => String(id).startsWith("lane:");
+const routeKeyboardCoordinates: KeyboardCoordinateGetter = (event, { active, context }) => {
+  if (!event.code.startsWith("Arrow")) return;
+  event.preventDefault();
+  if (event.code !== "ArrowUp" && event.code !== "ArrowDown") return;
+  const { collisionRect, draggingNodeRect, droppableRects, over } = context;
+  if (!collisionRect) return;
+  const direction = event.code === "ArrowUp" ? -1 : 1;
+  let rect = direction < 0 ? droppableRects.get(pinZone) : draggingNodeRect;
+  if (isLane(active)) {
+    const lanes = [...droppableRects]
+      .filter(([id]) => isLane(id))
+      .sort(([, a], [, b]) => a.top - b.top);
+    const targets = [pinZone, ...lanes.map(([id]) => id)];
+    rect = droppableRects.get(targets[targets.indexOf(over?.id ?? active) + direction]);
+  }
+  if (!rect) return;
+  return {
+    x: rect.left + (rect.width - collisionRect.width) / 2,
+    y: rect.top + (rect.height - collisionRect.height) / 2,
+  };
+};
+
 const collisionDetection: CollisionDetection = (event) => {
   const hits = pointerWithin(event);
   if (hits.some(({ id }) => id === pinZone)) return [{ id: pinZone }];
-  if (!String(event.active.id).startsWith("lane:")) return [];
+  if (!event.pointerCoordinates) {
+    const pinRect = event.droppableRects.get(pinZone);
+    const { left, top, width, height } = event.collisionRect;
+    const x = left + width / 2;
+    const y = top + height / 2;
+    if (
+      pinRect &&
+      x >= pinRect.left &&
+      x <= pinRect.right &&
+      y >= pinRect.top &&
+      y <= pinRect.bottom
+    )
+      return [{ id: pinZone }];
+  }
+  if (!isLane(event.active.id)) return [];
   return closestCenter({
     ...event,
-    droppableContainers: event.droppableContainers.filter(({ id }) =>
-      String(id).startsWith("lane:"),
-    ),
+    droppableContainers: event.droppableContainers.filter(({ id }) => isLane(id)),
   });
 };
 
@@ -64,7 +106,7 @@ export function RouteDragControls({
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+    useSensor(KeyboardSensor, { coordinateGetter: routeKeyboardCoordinates }),
   );
   return (
     <DndContext
@@ -112,7 +154,7 @@ function RouteDragPreview() {
   );
 }
 
-export function RoutePinZone() {
+export function RoutePinZone({ children }: { children?: ReactNode }) {
   const { setNodeRef, isOver } = useDroppable({ id: pinZone });
   return (
     <section
@@ -122,6 +164,7 @@ export function RoutePinZone() {
       data-over={isOver || undefined}
     >
       <strong>{t("routes.pinned")}</strong>
+      {children && <div className="rt-route-stations">{children}</div>}
     </section>
   );
 }
@@ -204,18 +247,24 @@ export function SortableRouteLane({
 }
 
 export function RouteTaskPin({ id, label, pinned, onToggle }: PinItemProps) {
-  const { setNodeRef, listeners, isDragging } = useDraggable({
+  const { setNodeRef, setActivatorNodeRef, attributes, listeners, isDragging } = useDraggable({
     id: `task:${id}`,
     data: { kind: "tasks", id, label },
   });
+  const setGrip = useCallback(
+    (node: HTMLButtonElement | null) => {
+      setNodeRef(node);
+      setActivatorNodeRef(node);
+    },
+    [setNodeRef, setActivatorNodeRef],
+  );
   return (
     <span className="rt-task-actions">
       <button
         type="button"
-        ref={setNodeRef}
+        ref={setGrip}
+        {...attributes}
         {...listeners}
-        onKeyDown={undefined}
-        tabIndex={-1}
         className="rt-drag-handle"
         data-dragging={isDragging || undefined}
         aria-label={`${t("routes.dragTask")} · ${label}`}

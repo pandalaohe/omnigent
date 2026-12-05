@@ -1,10 +1,12 @@
-import { useRef } from "react";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   LEGACY_BOARD_ROUTE_VIEW_KEY,
   hasTaskBoardLegacyFallback,
   readTaskBoardCache,
 } from "@/lib/userPreferencesSync";
 import { useBoardPreferences } from "./taskBoardPreferences";
+import { packPages } from "./boardPaging";
+import type { RouteLane } from "./taskBoardRouteModel";
 
 export const ROUTE_VIEW_KEY = LEGACY_BOARD_ROUTE_VIEW_KEY;
 export interface RoutePins {
@@ -73,6 +75,68 @@ export function mergeRouteLaneOrder(previous: string[], current: string[], reord
   return [...new Set([...previous, ...current])].map((id) =>
     ids.has(id) ? reordered[index++] : id,
   );
+}
+
+export function useNarrowRouteLanes(container: RefObject<HTMLDivElement | null>) {
+  const [narrow, setNarrow] = useState(false);
+  useLayoutEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const measure = () => {
+      const width = element.getBoundingClientRect().width;
+      if (width > 0) setNarrow(width <= 620);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [container]);
+  return narrow;
+}
+
+/** Task pins have a separate strip, so removing a card never shifts other lane slots. */
+export function useRoutePages(
+  lanes: RouteLane[],
+  visible: ReadonlySet<string>,
+  unitsOf: (lane: RouteLane) => number,
+  maxUnits: number,
+  key: string,
+  frozen: boolean,
+) {
+  const [snapshot, setSnapshot] = useState<{ key: string; slots: string[][] } | null>(null);
+  const [selection, setSelection] = useState<{ key: string; anchor: string | undefined }>({
+    key,
+    anchor: undefined,
+  });
+  const hasVisibleSlot = snapshot?.slots.some((ids) => ids.some((id) => visible.has(id)));
+  const held =
+    frozen && snapshot?.key === key && (!visible.size || hasVisibleSlot) ? snapshot.slots : null;
+  const slots = held ?? packPages(lanes, unitsOf, maxUnits).map((page) => page.map(({ id }) => id));
+  if (frozen && !held) setSnapshot({ key, slots });
+  else if (!frozen && snapshot) setSnapshot(null);
+
+  const anchorSlot =
+    selection.key === key
+      ? slots.findIndex((ids) => selection.anchor !== undefined && ids.includes(selection.anchor))
+      : -1;
+  const pages = slots
+    .map((ids, index) => ({ ids: ids.filter((id) => visible.has(id)), index }))
+    .filter(({ ids }) => ids.length);
+  const nextPage = pages.findIndex(({ index }) => index >= anchorSlot);
+  const page = nextPage >= 0 ? nextPage : Math.max(0, pages.length - 1);
+  const current = pages[page]?.ids ?? [];
+  if (selection.key !== key || (anchorSlot < 0 && selection.anchor !== current[0]))
+    setSelection({ key, anchor: current[0] });
+  return {
+    current,
+    page,
+    pageCount: pages.length,
+    setPage: (index: number) => {
+      const anchor = pages[index]?.ids[0];
+      if (anchor !== undefined) setSelection({ key, anchor });
+    },
+  };
 }
 
 /** Keep the previous array while every element is the same object, so memoized work survives. */

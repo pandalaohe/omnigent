@@ -80,7 +80,6 @@ import {
   routeWindows,
   unassignedRouteValue,
   type RouteEntry,
-  type RouteLane,
   type MapRelation,
   type MapNode,
   type MapLane,
@@ -99,6 +98,8 @@ import {
 import {
   mergeRouteLaneOrder,
   toggleRoutePin,
+  useNarrowRouteLanes,
+  useRoutePages,
   useRouteViewSettings,
   useStableList,
   type RoutePins,
@@ -112,7 +113,6 @@ import {
 } from "./BoardFilterBar";
 import { BoardStateGlyph, Tag, hostLabel } from "./boardTags";
 import { useBoardKeyboard } from "./boardKeyboard";
-import { useBoardPagination, useRestingUnits } from "./boardPaging";
 import { routeModes, useBoardPreferences, type BoardViewControls } from "./taskBoardPreferences";
 
 export { BoardPager } from "./BoardPane";
@@ -415,31 +415,31 @@ export function TaskBoardRoutes(props: TaskBoardRoutesProps) {
 type LaneFold = "allDone" | "showDone" | "shelvedCount";
 const foldId = (lane: string, fold: LaneFold) => JSON.stringify([lane, fold]);
 const emptyRouteEntries: RouteEntry[] = [];
-const pinnedRowId = "pinned-tasks";
+
+// The resting grid reserves one line for fold-only lanes and two for narrow card lanes.
+function compactRouteLane(entries: RouteEntry[], foldShelved: boolean) {
+  return (
+    entries.every(({ task }) => boardRouteState(task) === "done") ||
+    (foldShelved && entries.every(({ task }) => boardRouteState(task) === "shelved"))
+  );
+}
 
 function RouteLaneRow({
-  id,
   label,
   actions,
   resting,
   expanded,
-  report,
-  frozen,
+  compact,
 }: {
-  id: string;
   label: string;
   actions?: ReactNode;
   resting: ReactNode;
   expanded?: ReactNode;
-  report: (id: string, units: 1 | 2) => void;
-  frozen: boolean;
+  compact: boolean;
 }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const reportUnits = useCallback((units: 1 | 2) => report(id, units), [id, report]);
-  useRestingUnits(ref, reportUnits, frozen);
   return (
     <>
-      <div ref={ref} className="rt-route-resting">
+      <div className="rt-route-resting" data-compact={compact || undefined}>
         <div className="rt-route-label">
           <h3 title={label}>{label}</h3>
           {actions}
@@ -474,12 +474,6 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [showTimeHelp, setShowTimeHelp] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(false);
-  const [measurements, setMeasurements] = useState<Record<string, 1 | 2>>({});
-  const reportUnits = useCallback((id: string, units: 1 | 2) => {
-    setMeasurements((previous) =>
-      previous[id] === units ? previous : { ...previous, [id]: units },
-    );
-  }, []);
   const changeFilters = (next: BoardFilters) => {
     setSelectedView("");
     onFilterChange(next);
@@ -489,6 +483,8 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const focusFilter = useRef(false);
   const filtersId = useId();
   const pane = useRef<HTMLDivElement>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const narrow = useNarrowRouteLanes(container);
   const mobile = useIsMobileViewport();
   useBoardKeyboard(
     {
@@ -516,7 +512,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     () => mapGroups(tasks, sources, props.sourceCaches ?? emptyCaches, now, props.boardHours),
     [tasks, sources, props.sourceCaches, now, props.boardHours],
   );
-  const entries = useMemo(
+  const sourceEntries = useMemo(
     () =>
       routeEntries(
         groups,
@@ -526,7 +522,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     [groups, sessions, system?.hosts],
   );
   const hostNames = new Map(
-    entries.filter(({ hostName }) => hostName).map(({ host, hostName }) => [host, hostName]),
+    sourceEntries.filter(({ hostName }) => hostName).map(({ host, hostName }) => [host, hostName]),
   );
   for (const host of system?.hosts ?? []) hostNames.set(host.host_id, host.name);
   const projectNames = new Map(
@@ -543,12 +539,14 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       .sort((a, b) => a.label.localeCompare(b.label));
   const options: BoardFilterOptions = {
     project: optionsOf(
-      entries.map(({ project }) => [project || unassignedRouteValue, projectLabel(project)]),
+      sourceEntries.map(({ project }) => [project || unassignedRouteValue, projectLabel(project)]),
     ),
     group: optionsOf(groups.map(({ id, name }) => [id, name || t("group.default")])),
     state: routeStates.map((value) => ({ value, label: t(`legend.task.${value}`) })),
-    host: optionsOf(entries.map(({ host }) => [host || unassignedRouteValue, hostShort(host)])),
-    agent: optionsOf(entries.flatMap(({ agent }) => (agent ? [[agent, agent]] : []))),
+    host: optionsOf(
+      sourceEntries.map(({ host }) => [host || unassignedRouteValue, hostShort(host)]),
+    ),
+    agent: optionsOf(sourceEntries.flatMap(({ agent }) => (agent ? [[agent, agent]] : []))),
     window: routeWindows.map(({ value, label }) => ({ value, label: t(label) })),
     sort: [
       { value: "custom", label: t("routes.laneOrder") },
@@ -563,39 +561,59 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     undated: t("sessions.unknown"),
     defaultGroup: t("group.default"),
   };
-  const matching = entries.filter((entry) => matchesRouteFilters(entry, filters, focused, now));
+  const matching = sourceEntries.filter((entry) =>
+    matchesRouteFilters(entry, filters, focused, now),
+  );
   const rank = new Map(pins.tasks.map((id, index) => [id, index]));
   const pinned = matching
     .filter(({ task }) => rank.has(taskIdentity(task)))
     .sort((a, b) => rank.get(taskIdentity(a.task))! - rank.get(taskIdentity(b.task))!);
-  const lanes = routeLanes(
-    pinned.length ? matching.filter(({ task }) => !rank.has(taskIdentity(task))) : matching,
-    mode,
-    laneLabels,
-    laneOrder,
-    pins,
-    filters.sort,
+  const lanes = routeLanes(matching, mode, laneLabels, laneOrder, pins, filters.sort);
+  const visibleLanes = new Map(
+    lanes.flatMap((lane) => {
+      const entries = lane.entries.filter(({ task }) => !rank.has(taskIdentity(task)));
+      if (!entries.length) return [];
+      const unfinished = entries.filter(({ task }) => boardRouteState(task) !== "done");
+      const completed = entries.filter(({ task }) => boardRouteState(task) === "done");
+      const shelved = foldShelved
+        ? unfinished.filter(({ task }) => boardRouteState(task) === "shelved")
+        : emptyRouteEntries;
+      const { shown } = doneVisible(
+        completed.map(({ task }) => task),
+        now,
+        doneDays,
+        doneMin,
+      );
+      const shownIds = new Set(shown.map(taskIdentity));
+      const older = completed.filter(({ task }) => !shownIds.has(taskIdentity(task)));
+      return [
+        [lane.id, { lane, entries, unfinished, completed, shelved, shownIds, older }] as const,
+      ];
+    }),
   );
-  const pagesInput = pinned.length
-    ? [{ id: pinnedRowId, label: t("routes.pinned"), order: 0, entries: pinned }, ...lanes]
-    : lanes;
   const expanded = new Set(openFolds);
   const frozen =
     !!boardControls?.sidePanel.item ||
-    lanes.some(({ id }) =>
-      (["allDone", "showDone", "shelvedCount"] as const).some(
-        (type) => (type !== "shelvedCount" || foldShelved) && expanded.has(foldId(id, type)),
-      ),
+    [...visibleLanes.values()].some(({ lane, unfinished, older, shelved }) =>
+      unfinished.length
+        ? (older.length && expanded.has(foldId(lane.id, "showDone"))) ||
+          (shelved.length && expanded.has(foldId(lane.id, "shelvedCount")))
+        : expanded.has(foldId(lane.id, "allDone")),
     );
   const pagingKey = JSON.stringify([mode, focus, filters]);
-  const { pages, page, setPage } = useBoardPagination(
-    pagesInput,
-    (lane) => lane.id,
-    (lane) => measurements[lane.id] ?? 1,
-    { maxUnits, filterKey: pagingKey, frozen },
+  const {
+    current: pageLanes,
+    page,
+    pageCount,
+    setPage,
+  } = useRoutePages(
+    lanes,
+    new Set(visibleLanes.keys()),
+    ({ entries }) => (narrow && !compactRouteLane(entries, foldShelved) ? 2 : 1),
+    maxUnits,
+    pagingKey,
+    frozen,
   );
-  const currentPageLanes = pages[page] ?? [];
-  const pageLanes = currentPageLanes.filter(({ id }) => id !== pinnedRowId).map(({ id }) => id);
   useLayoutEffect(() => {
     const body = pane.current?.querySelector(".tb-fixed-pane-body");
     if (body) body.scrollTop = 0;
@@ -605,7 +623,6 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     const next = toggleRoutePin(pins, kind, id, pin);
     if (next === pins) return;
     save({ pins: next });
-    if (pin && !frozen && !pageLanes.includes(id)) setPage(0);
   };
   const selectTask = (task: BoardTask, trigger?: HTMLElement) => {
     if (boardControls) boardControls.sidePanel.open(taskIdentity(task), trigger);
@@ -660,32 +677,10 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       </div>
     );
   };
-  const renderLane = (lane: RouteLane) => {
-    if (lane.id === pinnedRowId)
-      return (
-        <RouteLaneRow
-          key={lane.id}
-          id={lane.id}
-          label={lane.label}
-          report={reportUnits}
-          frozen={frozen}
-          resting={lane.entries.map(renderTask)}
-        />
-      );
-
-    const unfinished = lane.entries.filter(({ task }) => boardRouteState(task) !== "done");
-    const shelved = foldShelved
-      ? unfinished.filter(({ task }) => boardRouteState(task) === "shelved")
-      : emptyRouteEntries;
-    const { shown, folded } = doneVisible(
-      lane.entries.map(({ task }) => task),
-      now,
-      doneDays,
-      doneMin,
-    );
-    const shownIds = new Set(shown.map(taskIdentity));
-    const completed = lane.entries.filter(({ task }) => boardRouteState(task) === "done");
-    const older = completed.filter(({ task }) => !shownIds.has(taskIdentity(task)));
+  const renderLane = (laneId: string) => {
+    const content = visibleLanes.get(laneId);
+    if (!content) return null;
+    const { lane, entries, unfinished, completed, shelved, shownIds, older } = content;
     const foldedShelved = new Set(shelved);
     const fold = (type: LaneFold, count: number) => {
       const key = foldId(lane.id, type);
@@ -725,11 +720,9 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       >
         {(actions) => (
           <RouteLaneRow
-            id={lane.id}
             label={lane.label}
             actions={actions}
-            report={reportUnits}
-            frozen={frozen}
+            compact={compactRouteLane(entries, foldShelved)}
             resting={
               unfinished.length ? (
                 <>
@@ -737,7 +730,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
                   {shelved.length > 0 && fold("shelvedCount", shelved.length)}
                   {expanded.has(foldId(lane.id, "shelvedCount")) && shelved.map(renderTask)}
                   {completed.filter(({ task }) => shownIds.has(taskIdentity(task))).map(renderTask)}
-                  {folded > 0 && fold("showDone", folded)}
+                  {older.length > 0 && fold("showDone", older.length)}
                 </>
               ) : (
                 fold("allDone", completed.length)
@@ -755,11 +748,11 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   };
   const timelineTasks = useStableList(matching.map(({ task }) => task));
   const timelineActivity = useMemo(
-    () => new Map(entries.map(({ task, at }) => [taskIdentity(task), at])),
-    [entries],
+    () => new Map(sourceEntries.map(({ task, at }) => [taskIdentity(task), at])),
+    [sourceEntries],
   );
   return (
-    <div className="tb-routes rt-board-routes">
+    <div ref={container} className="tb-routes rt-board-routes" data-narrow={narrow || undefined}>
       <div className="rt-board-toolbar">
         <Segmented
           label={t("routes.mode")}
@@ -932,7 +925,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       </div>
       {groupsOpen && (
         <RouteGroupsPanel
-          entries={entries}
+          entries={sourceEntries}
           selected={focus}
           projectLabel={projectLabel}
           onChange={onFocus}
@@ -958,7 +951,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
           if (filters.sort === "unfinished") changeFilters({ ...filters, sort: "custom" });
         }}
       >
-        <RoutePinZone />
+        <RoutePinZone>{pinned.length > 0 ? pinned.map(renderTask) : null}</RoutePinZone>
         <p className="rt-route-count">{t("board.tasks", { count: matching.length })}</p>
         <div ref={pane}>
           <FixedPane
@@ -967,14 +960,14 @@ function RouteLanes(props: TaskBoardRoutesProps) {
             pager={
               <PinnedPager
                 page={page}
-                pages={pages.length}
-                total={lanes.length}
+                pages={pageCount}
+                total={visibleLanes.size}
                 onChange={setPage}
               />
             }
           >
-            {currentPageLanes.map(renderLane)}
-            {!currentPageLanes.length && (
+            {pageLanes.map(renderLane)}
+            {!pageLanes.length && !pinned.length && (
               <div className="tb-empty">
                 {tasks.length ? (
                   <p>{t("filter.noResults")}</p>
@@ -1029,7 +1022,8 @@ function RouteMap({
   lodPhase = 14,
   timelineOnly = false,
   activity,
-}: TaskBoardRoutesProps & {
+}: Omit<TaskBoardRoutesProps, "onSelect"> & {
+  onSelect: (task: BoardTask, trigger?: HTMLElement) => void;
   timelineOnly?: boolean;
   activity?: ReadonlyMap<string, number | undefined>;
 }) {
@@ -1698,9 +1692,9 @@ function RouteMap({
       [tasks, caches, oldest, now, width, activity, activityOf],
     ),
     overviewMax = Math.max(1, ...overview.map((bucket) => bucket.count));
-  const selectTask = (task: BoardTask) => {
+  const selectTask = (task: BoardTask, trigger?: HTMLElement) => {
     if (timelineOnly) {
-      onSelect(task);
+      onSelect(task, trigger ?? mapRef.current ?? undefined);
       return;
     }
     if (!document.activeElement?.closest(".tb-dc"))
@@ -1723,7 +1717,8 @@ function RouteMap({
   const selectPanelTask = (task: BoardTask) => {
     if (timelineOnly) {
       setOpen(null);
-      onSelect(task);
+      // The fitted map stays mounted even when opening detail reflows its stops.
+      onSelect(task, mapRef.current ?? undefined);
       return;
     }
     setOpen((current) =>
@@ -1742,14 +1737,14 @@ function RouteMap({
     setOpen(null);
     detailTrigger.current?.focus();
   };
-  const openNode = (node: MapNode) => {
+  const openNode = (node: MapNode, trigger: HTMLButtonElement) => {
     if (node.density) {
       const span = Math.max(MIN_SPAN, (node.density.to - node.density.from) * 2);
       moveWindow({ from: node.density.from - span / 4, to: node.density.from + span * 0.75 }, true);
       return;
     }
     if (node.tasks.length === 1) {
-      selectTask(node.tasks[0]);
+      selectTask(node.tasks[0], trigger);
       return;
     }
     if (mode === "time" && view.to - view.from > MIN_SPAN + 1) {
@@ -2994,7 +2989,7 @@ function RouteMap({
                         showHover({ node: nodeKey(node) }, event.currentTarget)
                       }
                       onMouseLeave={() => hoverStore.set({ hover: null })}
-                      onClick={() => openNode(node)}
+                      onClick={(event) => openNode(node, event.currentTarget)}
                     />
                   ) : (
                     <>
@@ -3025,7 +3020,7 @@ function RouteMap({
                         }}
                         onFocus={(event) => showHover({ node: nodeKey(node) }, event.currentTarget)}
                         onBlur={() => hoverStore.set({ hover: null })}
-                        onClick={() => openNode(node)}
+                        onClick={(event) => openNode(node, event.currentTarget)}
                       >
                         <Station
                           tasks={node.tasks}

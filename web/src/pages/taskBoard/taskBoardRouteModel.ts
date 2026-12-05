@@ -142,6 +142,7 @@ export interface RouteEntry {
   agent: string;
   sessionKind: "tag.parentSession" | "tag.subAgentSession" | "tag.externalTask";
   provenance?: string;
+  activityAt?: number;
   at?: number;
 }
 
@@ -193,9 +194,9 @@ export function routeEntries(
       const reportedHost = latest?.host ?? "";
       const host = latest?.session?.host_id || hostIds.get(reportedHost) || reportedHost;
       const parent = latest?.session?.parent_session_id;
-      const closed = routeState(task) === "done";
-      const activity = closed ? routeClosureMoment(task) : routeActivityMoment(task);
-      const at = !closed && latest?.at ? Math.max(activity ?? -Infinity, latest.at) : activity;
+      const closed = !isOpenTask(task) || routeState(task) === "done";
+      const activity = routeActivityMoment(task);
+      const activityAt = latest?.at ? Math.max(activity ?? -Infinity, latest.at) : activity;
       return {
         task,
         group,
@@ -209,7 +210,8 @@ export function routeEntries(
             ? "tag.subAgentSession"
             : "tag.parentSession",
         provenance: (parent && sessions.get(parent)?.title) || parents.get(taskIdentity(task)),
-        at,
+        activityAt,
+        at: closed ? routeClosureMoment(task) : activityAt,
       };
     }),
   );
@@ -288,15 +290,12 @@ export function routeLanes(
     lane.entries.push(entry);
   }
   const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task));
+  const orderTime = (entry: RouteEntry) =>
+    (boardRouteState(entry.task) === "done" ? entry.at : (entry.activityAt ?? entry.at)) ??
+    -Infinity;
   const firstRank = (lane: RouteLane) => rank(lane.entries[0]);
   for (const lane of lanes.values())
-    lane.entries.sort(
-      (a, b) =>
-        rank(a) - rank(b) ||
-        (mode === "time" || rank(a) === routeStates.length - 1
-          ? (b.at ?? -Infinity) - (a.at ?? -Infinity)
-          : 0),
-    );
+    lane.entries.sort((a, b) => rank(a) - rank(b) || orderTime(b) - orderTime(a));
   const pinRank = new Map(pins.groups.map((id, index) => [id, index]));
   const customRank = new Map(laneOrder.map((id, index) => [id, index]));
   return [...lanes.values()].sort(
