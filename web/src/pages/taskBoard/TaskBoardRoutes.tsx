@@ -568,11 +568,17 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const pinned = matching
     .filter(({ task }) => rank.has(taskIdentity(task)))
     .sort((a, b) => rank.get(taskIdentity(a.task))! - rank.get(taskIdentity(b.task))!);
-  const lanes = routeLanes(matching, mode, laneLabels, laneOrder, pins, filters.sort);
+  const lanes = routeLanes(
+    matching.filter(({ task }) => !rank.has(taskIdentity(task))),
+    mode,
+    laneLabels,
+    laneOrder,
+    pins,
+    filters.sort,
+  );
   const visibleLanes = new Map(
-    lanes.flatMap((lane) => {
-      const entries = lane.entries.filter(({ task }) => !rank.has(taskIdentity(task)));
-      if (!entries.length) return [];
+    lanes.map((lane) => {
+      const { entries } = lane;
       const unfinished = entries.filter(({ task }) => boardRouteState(task) !== "done");
       const completed = entries.filter(({ task }) => boardRouteState(task) === "done");
       const shelved = foldShelved
@@ -586,20 +592,20 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       );
       const shownIds = new Set(shown.map(taskIdentity));
       const older = completed.filter(({ task }) => !shownIds.has(taskIdentity(task)));
-      return [
-        [lane.id, { lane, entries, unfinished, completed, shelved, shownIds, older }] as const,
-      ];
+      return [lane.id, { lane, entries, unfinished, completed, shelved, shownIds, older }] as const;
     }),
   );
   const expanded = new Set(openFolds);
-  const frozen =
-    !!boardControls?.sidePanel.item ||
-    [...visibleLanes.values()].some(({ lane, unfinished, older, shelved }) =>
-      unfinished.length
-        ? (older.length && expanded.has(foldId(lane.id, "showDone"))) ||
-          (shelved.length && expanded.has(foldId(lane.id, "shelvedCount")))
-        : expanded.has(foldId(lane.id, "allDone")),
-    );
+  const openLaneIds = new Set(
+    [...visibleLanes.values()]
+      .filter(({ lane, unfinished, older, shelved }) =>
+        unfinished.length
+          ? (older.length && expanded.has(foldId(lane.id, "showDone"))) ||
+            (shelved.length && expanded.has(foldId(lane.id, "shelvedCount")))
+          : expanded.has(foldId(lane.id, "allDone")),
+      )
+      .map(({ lane }) => lane.id),
+  );
   const pagingKey = JSON.stringify([mode, focus, filters]);
   const {
     current: pageLanes,
@@ -608,11 +614,8 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     setPage,
   } = useRoutePages(
     lanes,
-    new Set(visibleLanes.keys()),
     ({ entries }) => (narrow && !compactRouteLane(entries, foldShelved) ? 2 : 1),
-    maxUnits,
-    pagingKey,
-    frozen,
+    { maxUnits, key: pagingKey, sidePanelOpen: !!boardControls?.sidePanel.item, openLaneIds },
   );
   useLayoutEffect(() => {
     const body = pane.current?.querySelector(".tb-fixed-pane-body");

@@ -24,6 +24,7 @@ import {
   useSensors,
   type CollisionDetection,
   type KeyboardCoordinateGetter,
+  type UniqueIdentifier,
 } from "@dnd-kit/core";
 import {
   arrayMove,
@@ -46,45 +47,9 @@ import { t } from "./taskBoardText";
 const pinZone = "route-pins";
 const laneKey = (id: string) => `lane:${id}`;
 const isLane = (id: string | number) => String(id).startsWith("lane:");
-const routeKeyboardCoordinates: KeyboardCoordinateGetter = (event, { active, context }) => {
-  if (!event.code.startsWith("Arrow")) return;
-  event.preventDefault();
-  if (event.code !== "ArrowUp" && event.code !== "ArrowDown") return;
-  const { collisionRect, draggingNodeRect, droppableRects, over } = context;
-  if (!collisionRect) return;
-  const direction = event.code === "ArrowUp" ? -1 : 1;
-  let rect = direction < 0 ? droppableRects.get(pinZone) : draggingNodeRect;
-  if (isLane(active)) {
-    const lanes = [...droppableRects]
-      .filter(([id]) => isLane(id))
-      .sort(([, a], [, b]) => a.top - b.top);
-    const targets = [pinZone, ...lanes.map(([id]) => id)];
-    rect = droppableRects.get(targets[targets.indexOf(over?.id ?? active) + direction]);
-  }
-  if (!rect) return;
-  return {
-    x: rect.left + (rect.width - collisionRect.width) / 2,
-    y: rect.top + (rect.height - collisionRect.height) / 2,
-  };
-};
-
-const collisionDetection: CollisionDetection = (event) => {
+const pointerCollisions: CollisionDetection = (event) => {
   const hits = pointerWithin(event);
   if (hits.some(({ id }) => id === pinZone)) return [{ id: pinZone }];
-  if (!event.pointerCoordinates) {
-    const pinRect = event.droppableRects.get(pinZone);
-    const { left, top, width, height } = event.collisionRect;
-    const x = left + width / 2;
-    const y = top + height / 2;
-    if (
-      pinRect &&
-      x >= pinRect.left &&
-      x <= pinRect.right &&
-      y >= pinRect.top &&
-      y <= pinRect.bottom
-    )
-      return [{ id: pinZone }];
-  }
   if (!isLane(event.active.id)) return [];
   return closestCenter({
     ...event,
@@ -103,23 +68,67 @@ export function RouteDragControls({
   onReorder: (laneIds: string[], moved: string, over: string) => void;
   children: ReactNode;
 }) {
+  // The keyboard sensor may adjust the coordinates to scroll a container before dropping.
+  const keyboardTarget = useRef<UniqueIdentifier | null>(null);
+  const coordinates: KeyboardCoordinateGetter = useCallback(
+    (event, { active, context }) => {
+      if (!event.code.startsWith("Arrow")) return;
+      event.preventDefault();
+      if (event.code !== "ArrowUp" && event.code !== "ArrowDown") return;
+      const { collisionRect, draggingNodeRect, droppableRects } = context;
+      if (!collisionRect) return;
+      const direction = event.code === "ArrowUp" ? -1 : 1;
+      let target: UniqueIdentifier | undefined = direction < 0 ? pinZone : active;
+      if (isLane(active)) {
+        const targets: UniqueIdentifier[] = [
+          pinZone,
+          ...laneIds.map(laneKey).filter((id) => droppableRects.has(id)),
+        ];
+        target = targets[targets.indexOf(keyboardTarget.current ?? active) + direction];
+      }
+      if (target === undefined) return;
+      const rect =
+        target === active && !isLane(active) ? draggingNodeRect : droppableRects.get(target);
+      if (!rect) return;
+      keyboardTarget.current = target;
+      return {
+        x: rect.left + (rect.width - collisionRect.width) / 2,
+        y: rect.top + (rect.height - collisionRect.height) / 2,
+      };
+    },
+    [laneIds],
+  );
+  const collisionDetection: CollisionDetection = (event) => {
+    if (event.pointerCoordinates) return pointerCollisions(event);
+    const target = keyboardTarget.current ?? event.active.id;
+    return event.droppableContainers.some(({ id }) => id === target) ? [{ id: target }] : [];
+  };
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: routeKeyboardCoordinates }),
+    useSensor(KeyboardSensor, { coordinateGetter: coordinates }),
   );
   return (
     <DndContext
       sensors={sensors}
       collisionDetection={collisionDetection}
-      onDragEnd={({ active, over }) => {
-        if (!over) return;
+      onDragStart={() => {
+        keyboardTarget.current = null;
+      }}
+      onDragCancel={() => {
+        keyboardTarget.current = null;
+      }}
+      onDragEnd={({ activatorEvent, active, over }) => {
+        const destination =
+          activatorEvent instanceof KeyboardEvent ? keyboardTarget.current : over?.id;
+        keyboardTarget.current = null;
+        if (destination == null) return;
         const item = active.data.current;
         if (!item) return;
-        if (over.id === pinZone) {
+        if (destination === pinZone) {
           onPin(item.kind, item.id);
         } else if (item.kind === "groups") {
-          const target = laneIds.find((id) => laneKey(id) === over.id);
+          const target = laneIds.find((id) => laneKey(id) === destination);
           if (target && target !== item.id) {
             const from = laneIds.indexOf(item.id);
             if (from !== -1)

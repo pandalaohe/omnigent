@@ -95,37 +95,51 @@ export function useNarrowRouteLanes(container: RefObject<HTMLDivElement | null>)
   return narrow;
 }
 
-/** Task pins have a separate strip, so removing a card never shifts other lane slots. */
+/** Hold lane membership while the selected page has an open fold or the side panel is open. */
 export function useRoutePages(
   lanes: RouteLane[],
-  visible: ReadonlySet<string>,
   unitsOf: (lane: RouteLane) => number,
-  maxUnits: number,
-  key: string,
-  frozen: boolean,
+  {
+    maxUnits,
+    key,
+    sidePanelOpen,
+    openLaneIds,
+  }: {
+    maxUnits: number;
+    key: string;
+    sidePanelOpen: boolean;
+    openLaneIds: ReadonlySet<string>;
+  },
 ) {
   const [snapshot, setSnapshot] = useState<{ key: string; slots: string[][] } | null>(null);
   const [selection, setSelection] = useState<{ key: string; anchor: string | undefined }>({
     key,
     anchor: undefined,
   });
-  const hasVisibleSlot = snapshot?.slots.some((ids) => ids.some((id) => visible.has(id)));
+  const visible = new Set(lanes.map(({ id }) => id));
+  const locate = (slots: string[][]) => {
+    const anchorSlot =
+      selection.key === key
+        ? slots.findIndex((ids) => selection.anchor !== undefined && ids.includes(selection.anchor))
+        : -1;
+    const pages = slots
+      .map((ids, index) => ({ ids: ids.filter((id) => visible.has(id)), index }))
+      .filter(({ ids }) => ids.length);
+    const nextPage = pages.findIndex(({ index }) => index >= anchorSlot);
+    const page = nextPage >= 0 ? nextPage : Math.max(0, pages.length - 1);
+    return { pages, page, current: pages[page]?.ids ?? [], anchorSlot };
+  };
+  const previous = snapshot?.key === key ? locate(snapshot.slots) : null;
+  const isFrozen = (ids: string[]) => sidePanelOpen || ids.some((id) => openLaneIds.has(id));
   const held =
-    frozen && snapshot?.key === key && (!visible.size || hasVisibleSlot) ? snapshot.slots : null;
-  const slots = held ?? packPages(lanes, unitsOf, maxUnits).map((page) => page.map(({ id }) => id));
-  if (frozen && !held) setSnapshot({ key, slots });
-  else if (!frozen && snapshot) setSnapshot(null);
-
-  const anchorSlot =
-    selection.key === key
-      ? slots.findIndex((ids) => selection.anchor !== undefined && ids.includes(selection.anchor))
-      : -1;
-  const pages = slots
-    .map((ids, index) => ({ ids: ids.filter((id) => visible.has(id)), index }))
-    .filter(({ ids }) => ids.length);
-  const nextPage = pages.findIndex(({ index }) => index >= anchorSlot);
-  const page = nextPage >= 0 ? nextPage : Math.max(0, pages.length - 1);
-  const current = pages[page]?.ids ?? [];
+    previous && (!visible.size || previous.pages.length) && isFrozen(previous.current)
+      ? previous
+      : null;
+  const packed = () => packPages(lanes, unitsOf, maxUnits).map((page) => page.map(({ id }) => id));
+  const slots = held ? snapshot!.slots : packed();
+  const { pages, page, current, anchorSlot } = held ?? locate(slots);
+  if (!held && isFrozen(current)) setSnapshot({ key, slots });
+  else if (!held && snapshot) setSnapshot(null);
   if (selection.key !== key || (anchorSlot < 0 && selection.anchor !== current[0]))
     setSelection({ key, anchor: current[0] });
   return {
