@@ -13,6 +13,7 @@ export interface AttentionRow {
   session?: DisplaySession;
   task?: BoardTask;
   toolRunning?: boolean;
+  placeholder?: boolean;
 }
 /** Source identity is explicit; native observations replace the runtime tuple as a unit. */
 export function boardAttention(
@@ -77,43 +78,36 @@ export function boardAttention(
   };
   const indexed = new Map<string, DisplaySession>();
   for (const row of native) {
-    const session = promptSession(row.id);
-    if (!session) continue;
+    const session = supplied.get(row.id)!;
+    if (session.status === "archived") continue;
     for (const id of row.pending_approval_ids ?? []) indexed.set(id, session);
   }
   const waitingById = new Map<string, AttentionRow>();
   const invalidOrigins = new Set<string>();
-  const addPrompt = (id: string, text: string, session: DisplaySession) =>
+  const addPrompt = (id: string, text: string, session: DisplaySession, placeholder = false) =>
     waitingById.set(id, {
       id,
       text,
       caption: [session.title, session.host].filter(Boolean).join(" · "),
       session,
+      placeholder,
     });
   for (const row of native) {
     if (supplied.get(row.id)?.status === "archived") continue;
-    for (const [isCurrent, events] of [
-      [true, row.pending_elicitations],
-      [false, row.previous_pending_elicitations],
-    ] as const) {
-      for (const raw of events ?? []) {
-        const event = parseEvent("response.elicitation_request", raw);
-        if (event?.type !== "elicitation_request") continue;
-        const id = event.elicitationId;
-        const origin = promptSession(event.targetSessionId ?? row.id);
-        if (!origin) {
-          invalidOrigins.add(id);
-          continue;
-        }
-        if (waitingById.has(id)) continue;
-        if (!indexed.has(id) && (!isCurrent || event.triage?.state === "offered")) continue;
-        addPrompt(id, event.message || t("session.waiting"), origin);
-      }
+    const ids = new Set(row.pending_approval_ids);
+    for (const raw of row.pending_elicitations ?? []) {
+      const event = parseEvent("response.elicitation_request", raw);
+      if (event?.type !== "elicitation_request" || !ids.has(event.elicitationId)) continue;
+      const id = event.elicitationId;
+      if (waitingById.has(id) || event.triage?.state === "offered") continue;
+      const origin = promptSession(event.targetSessionId ?? row.id);
+      if (origin) addPrompt(id, event.message || t("session.waiting"), origin);
+      else invalidOrigins.add(id);
     }
   }
   for (const [id, session] of indexed)
     if (!waitingById.has(id) && !invalidOrigins.has(id))
-      addPrompt(id, t("session.waiting"), session);
+      addPrompt(id, t("waiting.detailsLoading"), session, true);
   waiting.push(...waitingById.values());
   for (const session of supplied.values()) {
     if (session.status === "archived") continue;
@@ -184,6 +178,7 @@ export function boardAttention(
       task["omnigent.ai:waiting"]?.on === "user" &&
       !waiting.some(
         (row) =>
+          !row.placeholder &&
           row.session?.task.source === task["omnigent.ai:source"] &&
           row.session?.task.uid === task.uid,
       )

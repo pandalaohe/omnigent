@@ -54,6 +54,7 @@
   "session.running": "Running",
   "session.idle": "Idle",
   "session.waiting": "Waiting",
+  "waiting.detailsLoading": "Details loading",
   "session.failed": "Failed",
   "quota.failed": "Could not load quota.",
   "quota.empty": "No fresh quota readings",

@@ -96,7 +96,7 @@ function TaskBoardContent({
   const silentIds = new Set(silentSessions.map((session) => session.id));
   const prompts = useBoardPromptSessions(sessions);
   const attention = boardAttention(tasks, prompts.sessions, silentIds);
-  const waiting = attention.waiting.length,
+  const waiting = attention.waiting.filter((row) => !row.placeholder).length,
     exceptions = attention.anomalies.length;
   const running = attention.running;
   const selectedRows =

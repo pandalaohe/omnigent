@@ -203,6 +203,25 @@ def test_failure_stamp_tracks_the_transition_and_survives_a_replayed_status(
     assert len(recording_store.label_writes) == 1
 
 
+def test_failure_stamp_write_error_does_not_drop_failed_status(
+    recording_store: _RecordingStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = _FakeConversation(live_status="running", labels={})
+    recording_store.conversations["failed"] = row
+    attempted = threading.Event()
+
+    def fail_label_write(_session_id: str, _labels: dict[str, str]) -> None:
+        attempted.set()
+        raise RuntimeError("label write unavailable")
+
+    monkeypatch.setattr(recording_store, "set_labels", fail_label_write)
+    session_live_state.persist_live_status("failed", "failed")
+    assert attempted.wait(5)
+    # Drain the same ordered worker without sleeping when the failed write completes.
+    session_live_state.submit("test barrier", lambda: None).result(timeout=5)
+    assert recording_store.status_writes == [("failed", "failed")]
+
+
 def test_first_idle_after_restart_settles_only_a_persisted_running_turn(
     recording_store: _RecordingStore,
 ) -> None:

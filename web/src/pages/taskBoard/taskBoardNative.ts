@@ -1,6 +1,6 @@
 import type { DisplayTool } from "./taskBoardDisplay";
 import { useBoardCadence } from "./taskBoardPreferences";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { resolveWebSocketUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
@@ -38,7 +38,6 @@ export interface BoardSession {
   pending_approval_ids?: string[];
   pending_elicitation_key?: string;
   pending_elicitations?: Record<string, unknown>[];
-  previous_pending_elicitations?: Record<string, unknown>[];
   total_cost_usd?: number;
   todos?: { content: string; status: string; activeForm?: string }[];
 }
@@ -47,6 +46,30 @@ export interface BoardSchedule {
   name: string;
   next_run_at?: string | null;
   state: string;
+}
+
+type PromptSnapshot = Pick<
+  BoardSession,
+  "pending_elicitations" | "pending_elicitation_key" | "archived"
+>;
+
+function currentPromptEvents(session: BoardSession, snapshot: PromptSnapshot | undefined) {
+  return session.pending_elicitation_key &&
+    session.pending_elicitation_key === snapshot?.pending_elicitation_key
+    ? snapshot.pending_elicitations
+    : undefined;
+}
+
+function hasPromptDetails(session: BoardSession, snapshot: PromptSnapshot | undefined) {
+  const visible = new Set(
+    currentPromptEvents(session, snapshot)?.flatMap((raw) => {
+      const event = parseEvent("response.elicitation_request", raw);
+      return event?.type === "elicitation_request" && event.triage?.state !== "offered"
+        ? [event.elicitationId]
+        : [];
+    }),
+  );
+  return session.pending_approval_ids?.every((id) => visible.has(id));
 }
 
 async function readSessions(
@@ -119,7 +142,31 @@ export function useBoardSessions() {
           return;
         }
         if (["snapshot", "changed", "removed"].includes(frame.type ?? "")) {
-          void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] });
+          void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] }).then(() => {
+            const sessions = client.getQueryData<BoardSession[]>(["taskBoard", "sessions"]);
+            const byId = new Map(sessions?.map((session) => [session.id, session]));
+            return client.refetchQueries(
+              {
+                queryKey: ["taskBoard", "prompts"],
+                type: "active",
+                predicate: (promptQuery) => {
+                  const session = byId.get(String(promptQuery.queryKey[2]));
+                  return (
+                    !!session &&
+                    !session.archived &&
+                    !!session.pending_approval_ids?.length &&
+                    promptQuery.queryKey[3] === session.pending_elicitation_key &&
+                    promptQuery.state.fetchStatus === "idle" &&
+                    !hasPromptDetails(
+                      session,
+                      client.getQueryData<PromptSnapshot>(promptQuery.queryKey),
+                    )
+                  );
+                },
+              },
+              { cancelRefetch: false },
+            );
+          });
           void client.invalidateQueries({ queryKey: ["taskBoard", "session"] });
         }
       };
@@ -142,78 +189,44 @@ export function useBoardSessions() {
 
 /** Read the same pending events as the Inbox, without transcript or usage. */
 export function useBoardPromptSessions(sessions: BoardSession[]) {
-  type PromptSnapshot = Pick<BoardSession, "pending_elicitations" | "archived">;
   const cadence = useBoardCadence();
-  const remembered = useRef(new Map<string, Record<string, unknown>[]>());
   const candidates = sessions.filter(
     (session) =>
       !session.archived &&
       session.status !== "archived" &&
-      (!!session.pending_approval_ids?.length || (session.pending_elicitations_count ?? 0) > 0),
+      !!session.pending_approval_ids?.length &&
+      !!session.pending_elicitation_key,
   );
   const queries = useQueries({
     queries: candidates.map((session) => ({
-      queryKey: [
-        "taskBoard",
-        "prompts",
-        session.id,
-        session.pending_elicitation_key ??
-          session.pending_approval_ids ??
-          session.pending_elicitations_count,
-      ],
-      queryFn: () =>
-        readBoardJson<PromptSnapshot>(
-          `/v1/sessions/${encodeURIComponent(session.id)}?include_items=false&include_usage=false&include_liveness=false&include_live_status=false`,
-        ),
-      staleTime: Infinity,
-      // Only a disagreeing or unavailable snapshot needs another read without a new revision.
-      refetchInterval: (query: Query<PromptSnapshot>) => {
-        const events = query.state.data?.pending_elicitations;
-        const ids = session.pending_approval_ids;
-        if (!events?.length) return cadence();
-        if (ids == null) return cadence(); // Legacy count-only session rows.
-        const visible = new Set(
-          events.flatMap((raw) => {
-            const event = parseEvent("response.elicitation_request", raw);
-            return event?.type === "elicitation_request" && event.triage?.state !== "offered"
-              ? [event.elicitationId]
-              : [];
-          }),
+      queryKey: ["taskBoard", "prompts", session.id, session.pending_elicitation_key],
+      queryFn: () => {
+        const params = new URLSearchParams({
+          include_items: "false",
+          include_usage: "false",
+          include_liveness: "false",
+          include_live_status: "false",
+        });
+        for (const id of session.pending_approval_ids ?? []) params.append("pending_prompt_id", id);
+        return readBoardJson<PromptSnapshot>(
+          `/v1/sessions/${encodeURIComponent(session.id)}?${params}`,
         );
-        return ids.length !== visible.size || ids.some((id) => !visible.has(id))
-          ? cadence()
-          : false;
       },
+      staleTime: Infinity,
+      refetchInterval: (query: Query<PromptSnapshot>) =>
+        hasPromptDetails(session, query.state.data) ? false : cadence(),
       retry: false,
     })),
   });
   const snapshots = new Map(candidates.map((session, index) => [session.id, queries[index].data]));
-  useEffect(() => {
-    const previous = remembered.current;
-    const next = new Map<string, Record<string, unknown>[]>();
-    for (const session of candidates) {
-      const snapshot = snapshots.get(session.id);
-      if (snapshot?.archived) continue;
-      const events = new Map<string, Record<string, unknown>>();
-      for (const event of previous.get(session.id) ?? [])
-        if (
-          typeof event.elicitation_id === "string" &&
-          session.pending_approval_ids?.includes(event.elicitation_id)
-        )
-          events.set(event.elicitation_id, event);
-      for (const event of snapshot?.pending_elicitations ?? [])
-        if (typeof event.elicitation_id === "string") events.set(event.elicitation_id, event);
-      next.set(session.id, [...events.values()]);
-    }
-    remembered.current = next;
-  });
   return {
     sessions: sessions.map((session) => {
       const snapshot = snapshots.get(session.id);
-      const previous = remembered.current.get(session.id);
-      return snapshot || previous
-        ? { ...session, ...snapshot, previous_pending_elicitations: previous }
-        : session;
+      return {
+        ...session,
+        archived: session.archived || snapshot?.archived,
+        pending_elicitations: currentPromptEvents(session, snapshot),
+      };
     }),
     loading: queries.some((query) => query.isPending),
     failed: queries.some((query) => query.isError),

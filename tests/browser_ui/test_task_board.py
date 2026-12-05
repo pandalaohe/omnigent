@@ -81,6 +81,8 @@ def test_task_board_display_switch_and_source_list(
             "parent_session_id": "parent",
             "host_id": "workstation",
             "pending_elicitations_count": 1,
+            "pending_approval_ids": ["retry-question"],
+            "pending_elicitation_key": "retry-revision",
             "updated_at": time.time(),
         },
         {
@@ -418,13 +420,16 @@ def test_task_board_display_switch_and_source_list(
         before_pinch = int(region.get_attribute("data-window-to")) - int(
             region.get_attribute("data-window-from")
         )
-        region.scroll_into_view_if_needed()
-        box = region.bounding_box()
+        # The overview shares the map's pinch handler. Its full strip accepts
+        # touch input even when the selected window has only a short density lane.
+        overview.scroll_into_view_if_needed()
+        box = overview.bounding_box()
         assert box
         cx = box["x"] + box["width"] / 2
-        cy = max(80, min(760, box["y"] + 80))
+        cy = box["y"] + box["height"] / 2
         cdp = page.context.new_cdp_session(page)
         try:
+            cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 2})
             cdp.send(
                 "Input.dispatchTouchEvent",
                 {
@@ -447,11 +452,14 @@ def test_task_board_display_switch_and_source_list(
             )
             cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
         finally:
+            cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
             cdp.detach()
-        assert (
-            int(region.get_attribute("data-window-to"))
-            - int(region.get_attribute("data-window-from"))
-            < before_pinch
+        page.wait_for_function(
+            """before => {
+                const { windowTo, windowFrom } = document.querySelector(".rt-map").dataset;
+                return Number(windowTo) - Number(windowFrom) < before;
+            }""",
+            arg=before_pinch,
         )
         page.locator(".rt-map").focus()
         page.locator(".rt-map").press("0")
@@ -472,13 +480,11 @@ def test_task_board_display_switch_and_source_list(
     expect(
         page.get_by_role("region", name="Log").get_by_text("Keep confirmed chunks")
     ).to_be_visible()
-    page.get_by_role("region", name="Log", exact=True).get_by_role(
-        "button", name="By root session", exact=True
-    ).click()
+    log = page.get_by_role("region", name="Log", exact=True)
+    log.get_by_role("radio", name="By root session", exact=True).click()
     expect(
         page.get_by_role("region", name="Log").get_by_role("heading", name="Transfer reliability")
     ).to_be_visible()
-    log = page.get_by_role("region", name="Log", exact=True)
     log.get_by_role("button", name="Retry failed uploads", exact=True).click()
     log_detail = log.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(log_detail).to_be_visible()

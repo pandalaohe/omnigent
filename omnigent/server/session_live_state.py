@@ -294,15 +294,21 @@ def persist_live_status(
     transition_at = int(time.time()) if status == "failed" or stamp_settle else None
 
     def _write() -> None:
-        if transition_at is not None:
-            previous = store.get_conversation(session_id)
-            if previous is not None:
-                if status == "failed" and previous.live_status != "failed":
+        if status == "failed":
+            try:
+                previous = store.get_conversation(session_id)
+                if previous is not None and previous.live_status != "failed":
                     store.set_labels(session_id, {LAST_FAILURE_AT_LABEL_KEY: str(transition_at)})
-                elif stamp_settle and previous.live_status in ("running", "waiting"):
-                    store.set_labels(
-                        session_id, {LAST_REAL_TURN_SETTLED_LABEL_KEY: str(transition_at)}
-                    )
+            except Exception:
+                _logger.warning(
+                    "Failed to stamp session failure for %s", session_id, exc_info=True
+                )
+        elif transition_at is not None:
+            previous = store.get_conversation(session_id)
+            if previous is not None and previous.live_status in ("running", "waiting"):
+                store.set_labels(
+                    session_id, {LAST_REAL_TURN_SETTLED_LABEL_KEY: str(transition_at)}
+                )
         store.set_session_live_status(session_id, status)
 
     submit("live_status", _write, on_failure=_evict)

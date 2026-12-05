@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import math
 import re
@@ -2159,12 +2158,7 @@ async def _apply_pending_approval_attention(
             )
         }
         item.pending_approval_ids = sorted(revisions)
-        if revisions:
-            signature = ",".join(
-                f"{eid}:{revisions[eid]}" if revisions[eid] else eid
-                for eid in item.pending_approval_ids
-            )
-            item.pending_elicitation_key = hashlib.sha256(signature.encode()).hexdigest()[:16]
+        item.pending_elicitation_key = pending_elicitations.prompt_revision_key(revisions)
 
 
 def _elicitation_source_label(conv: Conversation) -> str:

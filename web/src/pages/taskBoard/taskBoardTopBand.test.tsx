@@ -248,6 +248,7 @@ it("ignores archived session questions and shows recent near-context facts", () 
                 {
                   id: "session",
                   status: "waiting",
+                  pending_approval_ids: ["native-q"],
                   pending_elicitations: [
                     { elicitation_id: "native-q", params: { message: "Native question" } },
                   ],
@@ -331,7 +332,7 @@ it("counts only open tasks waiting on the user or reporting a recent exception",
   expect(result.anomalies.map((row) => row.task?.uid)).toEqual(["open-fresh"]);
 });
 
-it("keeps a newly read prompt and excludes closed links and unverifiable mirrors", () => {
+it("excludes unindexed prompts, closed links and unverifiable mirrors", () => {
   const prompt = (id: string, target_session_id?: string) => ({
     elicitation_id: id,
     params: { message: id, target_session_id },
@@ -346,7 +347,12 @@ it("keeps a newly read prompt and excludes closed links and unverifiable mirrors
       },
     ],
     [
-      { id: "closed", status: "idle", pending_elicitations: [prompt("closed prompt")] },
+      {
+        id: "closed",
+        status: "idle",
+        pending_approval_ids: ["closed prompt"],
+        pending_elicitations: [prompt("closed prompt")],
+      },
       { id: "archived", status: "idle", archived: true },
       {
         id: "parent",
@@ -361,7 +367,7 @@ it("keeps a newly read prompt and excludes closed links and unverifiable mirrors
     ],
     new Set(),
   );
-  expect(result.waiting.map((row) => row.text)).toEqual(["new prompt"]);
+  expect(result.waiting).toEqual([]);
 });
 
 it("uses a failure transition timestamp across later session and task edits", () => {
