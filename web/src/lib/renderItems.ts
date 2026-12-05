@@ -77,6 +77,7 @@ export interface RenderErrorDetails {
   cause?: string;
   remediation?: string;
   deliveryAttemptId?: string;
+  sendRecovery?: { stableId: string; deadline: number; refused: boolean };
 }
 
 export interface RelatedRenderError extends RenderErrorDetails {
@@ -664,6 +665,15 @@ function errorDetails(block: ErrorBlock): RelatedRenderError {
     ...(block.cause ? { cause: block.cause } : {}),
     ...(block.remediation ? { remediation: block.remediation } : {}),
     ...(block.deliveryAttemptId ? { deliveryAttemptId: block.deliveryAttemptId } : {}),
+    ...(block.unansweredSend?.draft
+      ? {
+          sendRecovery: {
+            stableId: block.unansweredSend.stableId,
+            deadline: block.unansweredSend.deadline ?? 0,
+            refused: block.unansweredSend.refused === true,
+          },
+        }
+      : {}),
   };
 }
 

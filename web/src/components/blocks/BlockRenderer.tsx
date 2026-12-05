@@ -1111,6 +1111,7 @@ function renderItem(
           remediation={item.remediation}
           level={item.level}
           relatedErrors={item.relatedErrors}
+          sendRecovery={item.sendRecovery}
           onRetry={
             onRetryError
               ? (actionableError) =>

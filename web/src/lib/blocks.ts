@@ -523,7 +523,13 @@ export interface ErrorBlock {
    * may still arrive, and its commit retracts the card. A pending native send
    * holds its draft here until an exact receipt or a refusal names the send.
    */
-  unansweredSend?: { stableId: string; text?: string; draft?: SendDraftContent };
+  unansweredSend?: {
+    stableId: string;
+    text?: string;
+    draft?: SendDraftContent;
+    deadline?: number;
+    refused?: true;
+  };
   /** Client-only content for retrying an upload that never reached the message POST. */
   failedAttachmentSend?: {
     agentId?: string;
