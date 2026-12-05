@@ -402,6 +402,7 @@ async def test_sdk_reply_state_uses_final_idle_and_clears_on_next_response(db_ur
         client = cast(httpx.AsyncClient, _ScriptedRunnerClient(release, events))
         await _relay_runner_stream_once(conv.id, client, store)
         await asyncio.wrap_future(session_live_state.submit("test barrier", lambda: None))
+        await asyncio.wrap_future(session_live_state.submit_reply_work(lambda: None))
         current = store.get_conversation(conv.id)
         assert current is not None
         return current

@@ -5318,6 +5318,7 @@ async def _persist_external_assistant_message(
         response_id=response_id,
         agent_name=agent_name,
     )
+    session_live_state.observe_reply_transcript(session_id, persisted)
     return persisted.id
 
 
@@ -6720,31 +6721,12 @@ def _latest_assistant_text_from_store(
     :returns: Latest assistant text, or ``None`` when none is
         persisted yet.
     """
-    reply = _latest_assistant_reply_from_store(
-        conversation_store,
-        session_id,
-        response_id=response_id,
-        stop_at_turn_boundary=stop_at_turn_boundary,
-    )
-    return reply[1] if reply is not None else None
-
-
-def _latest_assistant_reply_from_store(
-    conversation_store: ConversationStore,
-    session_id: str,
-    *,
-    response_id: str | None,
-    stop_at_turn_boundary: bool,
-    latest_turn_only: bool = False,
-) -> tuple[ConversationItem, str] | None:
-    """Find the latest assistant text and its persisted message identity."""
     page = conversation_store.list_items(
         session_id,
         limit=_EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT,
         order="desc",
-        type="message" if latest_turn_only else None,
     )
-    strict = latest_turn_only or (stop_at_turn_boundary and response_id is None)
+    strict = stop_at_turn_boundary and response_id is None
     for item in page.data:
         if not isinstance(item.data, MessageData):
             if strict:
@@ -6753,8 +6735,6 @@ def _latest_assistant_reply_from_store(
         if item.data.is_meta:
             continue
         if response_id is not None and item.response_id != response_id:
-            if strict:
-                return None
             continue
         if item.data.role != "assistant":
             if strict:
@@ -6762,7 +6742,7 @@ def _latest_assistant_reply_from_store(
             continue
         text = _message_text(item.data.content)
         if text is not None:
-            return item, text
+            return text
     return None
 
 
@@ -7145,6 +7125,7 @@ def _publish_status(
     disconnect_evidence: Mapping[str, str] | None = None,
     turn_completed: bool = False,
     background_agents: list[BackgroundTaskInfo] | None = None,
+    reply_generation: int | None = None,
 ) -> None:
     """
     Publish a typed :class:`SessionStatusEvent` to the live stream and
@@ -7343,7 +7324,9 @@ def _publish_status(
             or (response_id is not None and response_id != previous_response_id)
         )
     ):
-        session_live_state.persist_reply_state(session_id)
+        session_live_state.persist_reply_state(
+            session_id, response_id=response_id, generation=reply_generation
+        )
     event = SessionStatusEvent(
         type="session.status",
         conversation_id=session_id,
@@ -14574,6 +14557,7 @@ def _reject_server_reserved_label_seed(
         AUTO_TITLE_DISABLED_LABEL_KEY,
     )
     from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
+    from omnigent.server.session_reply_state import REPLY_STATE_LABEL
     from omnigent.server.startup_inputs import STARTUP_WITHDRAWN_MOVE_PREFIX
     from omnigent.stores.conversation_store import (
         HISTORY_CLEAR_AFTER_LABEL_KEY,
@@ -14600,6 +14584,16 @@ def _reject_server_reserved_label_seed(
 
     if not allow_model_resolution:
         _reject_model_resolution_label_seed(labels)
+
+    if any(
+        _may_collate_to(key, REPLY_STATE_LABEL, prefix=False)
+        or _may_collate_to(key, REPLY_STATE_LABEL + ".", prefix=True)
+        for key in labels
+    ):
+        raise OmnigentError(
+            "Reply-state labels are server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
     if any(
         _may_collate_to(key, reserved, prefix=False)

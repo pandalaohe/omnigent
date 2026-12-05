@@ -6864,6 +6864,7 @@ def _publish_persisted_external_item(
         delivery_confirmed=delivery_confirmed,
     )
     _drive_terminal_resolved_elicitation(session_id, persisted)
+    session_live_state.observe_reply_transcript(session_id, persisted)
 
 
 async def _persist_external_conversation_items(
@@ -15299,6 +15300,11 @@ async def _relay_runner_stream_once(
                         ):
                             continue
 
+                    reply_generation = (
+                        time.time_ns()
+                        if evt_type in ("session.status", "response.in_progress")
+                        else None
+                    )
                     turn_response = event.get("response")
                     turn_response_id = (
                         turn_response.get("id")
@@ -15474,12 +15480,18 @@ async def _relay_runner_stream_once(
                                 background_agents=_parse_background_tasks(
                                     event.get("background_agents")
                                 ),
+                                reply_generation=reply_generation,
                             )
                             if reply_turn_id is not None:
                                 session_live_state.persist_reply_state(
                                     session_id,
                                     completed=True,
                                     response_id=reply_turn_id,
+                                    confirmed_idle=True,
+                                    generation=reply_generation,
+                                    blocked_on=raw_blocked_on
+                                    if isinstance(raw_blocked_on, str)
+                                    else None,
                                     background_task_count=_session_background_task_count_cache.get(
                                         session_id, 0
                                     ),
@@ -15516,7 +15528,9 @@ async def _relay_runner_stream_once(
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             if _session_active_response_cache.get(session_id) != _rid:
-                                session_live_state.persist_reply_state(session_id)
+                                session_live_state.persist_reply_state(
+                                    session_id, response_id=_rid, generation=reply_generation
+                                )
                             _session_active_response_cache[session_id] = _rid
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None

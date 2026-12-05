@@ -3545,6 +3545,25 @@ def _claim_timer(store: SqlAlchemyScheduledTaskStore, task):
     )
 
 
+def test_list_session_wakes_filters_targets_kinds_and_due_window(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    due_by = _TIMER_FIRST_RUN - 1
+    store.configure_dispatch(False)
+    fields = _reminder_fields()
+    due = store.create(_uid("due"), **fields)
+    distant = store.create(_uid("distant"), **fields)
+    legacy = store.create(_uid("legacy"), **fields)
+    store.create(_uid("paused"), **_reminder_fields(state="paused"))
+    store.create(_uid("other"), **_reminder_fields(session_id=_uid("other-session")))
+    store.create(_uid("automation"), **_reminder_fields(kind="automation"))
+    assert store.initialize_next_run_at(due, due_by)
+    assert store.initialize_next_run_at(distant, due_by + 1)
+    timer = _timer(store, first_run_at=due_by + 50)
+    matches = store.list_session_wakes(_uid("conv"), reminder_due_by=due_by)
+    assert {task.id for task in matches} == {timer.id, due.id, legacy.id}
+
+
 @pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
 def test_a_timer_keeps_the_first_run_its_route_chose(
     store: SqlAlchemyScheduledTaskStore, repeat: bool

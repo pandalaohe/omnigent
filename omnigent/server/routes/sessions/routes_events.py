@@ -2409,6 +2409,7 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
+        reply_generation = time.time_ns() if body.type == _EXTERNAL_SESSION_STATUS_TYPE else None
         successor_id = await _subagent_wake_successor(request, session_id, body)
         if successor_id is None:
             return {"queued": False}
@@ -4917,6 +4918,7 @@ def register_events_routes(
             # StopFailure edge posts none). Enriched before the reason is
             # derived so the pill, ``last_task_error``, and the parent inbox
             # all see the same detail.
+            reported_output = body.data.get("output")
             data = await _enrich_terminal_status_with_subagent_output(
                 body.data, status, session_id, conversation_store
             )
@@ -5294,6 +5296,7 @@ def register_events_routes(
                     background_task_count=bg_count,
                     background_tasks=bg_tasks,
                     blocked_on=blocked_on,
+                    reply_generation=reply_generation,
                 )
                 turn_outcome = data.get("turn_outcome")
                 if (
@@ -5324,6 +5327,11 @@ def register_events_routes(
                         completed=True,
                         response_id=response_id or native_identity.turn_id,
                         turn_id=native_identity.turn_id,
+                        output=reported_output if isinstance(reported_output, str) else None,
+                        await_final=turn_completed,
+                        confirmed_idle=_session_status_cache.get(session_id) == "idle",
+                        blocked_on=blocked_on,
+                        generation=reply_generation,
                         background_task_count=_session_background_task_count_cache.get(
                             session_id, 0
                         ),
