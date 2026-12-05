@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import rfc8785
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -24,6 +24,7 @@ from omnigent.server.task_board.models import (
     WriteOutcome,
     task_progress,
     utc_sort_key,
+    utc_text,
     utc_timestamp,
 )
 
@@ -58,6 +59,7 @@ def _apply_shadow(state: dict[str, Any], group: dict[str, Any] | None) -> dict[s
     updated = dict(state)
     if group["omnigent.ai:shadow"] is True:
         updated["shadow"] = True
+        updated.pop("visible_since", None)
     elif group["omnigent.ai:shadow"] is False:
         updated.pop("shadow", None)
     return updated
@@ -192,13 +194,9 @@ def apply_snapshot(
         was_shadow = bool(state.get("shadow"))
         outcome = apply_delta(report)
         updated = _apply_shadow(state, report.group)
+        if was_shadow and not updated.get("shadow") and timestamp is not None:
+            updated["visible_since"] = utc_timestamp(utc_text(timestamp))
         source.snapshot_state = updated or None
-        if was_shadow and not is_shadow(source) and timestamp is not None:
-            session.execute(
-                update(SqlTaskBoardItem)
-                .where(*_scope(SqlTaskBoardItem, source))
-                .values(changed_at=timestamp)
-            )
         return outcome
     if "omnigent.ai:complete" in group:
         raise ReportError("bad_value", "omnigent.ai:complete", "Snapshots use explicit removals")

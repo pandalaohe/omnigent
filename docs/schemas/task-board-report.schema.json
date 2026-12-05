@@ -278,7 +278,7 @@
       ],
       "propertyNames": {
         "not": {
-          "pattern": "^omnigent\\.ai:(?:source|gone|closedSeen|unresolved)$"
+          "pattern": "^omnigent\\.ai:(?:source|gone|closedSeen|unresolved|relatedTargets)$"
         }
       },
       "properties": {

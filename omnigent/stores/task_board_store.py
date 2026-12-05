@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -435,12 +435,45 @@ class TaskBoardStore:
                 return [], None
             else:
                 statement = statement.where(SqlTaskBoardItem.source_id.in_(pins))
+            visible_since: dict[str, float] = {}
+            if query.source is None and changes and pins:
+                visible_since = {
+                    src_id: float(vs)
+                    for src_id, vs in session.execute(
+                        select(
+                            SqlTaskBoardSource.source_id,
+                            SqlTaskBoardSource.snapshot_state["visible_since"].as_float(),
+                        ).where(
+                            *self._scope(SqlTaskBoardSource, owner),
+                            SqlTaskBoardSource.source_id != "",
+                            SqlTaskBoardSource.snapshot_state["visible_since"]
+                            .as_float()
+                            .is_not(None),
+                        )
+                    )
+                    if src_id in pins and vs is not None
+                }
+            effective_changed_at: Any = SqlTaskBoardItem.changed_at
+            if visible_since:
+                visible_subq = (
+                    select(SqlTaskBoardSource.snapshot_state["visible_since"].as_float())
+                    .where(
+                        SqlTaskBoardSource.workspace_id == SqlTaskBoardItem.workspace_id,
+                        SqlTaskBoardSource.owner_id == SqlTaskBoardItem.owner_id,
+                        SqlTaskBoardSource.source_id == SqlTaskBoardItem.source_id,
+                    )
+                    .scalar_subquery()
+                )
+                effective_changed_at = case(
+                    (visible_subq > SqlTaskBoardItem.changed_at, visible_subq),
+                    else_=SqlTaskBoardItem.changed_at,
+                )
             legacy_ids = [key for key, pin in pins.items() if pin["phase"] == "legacy"]
             if legacy_ids:
                 statement = statement.where(
                     or_(
                         SqlTaskBoardItem.source_id.not_in(legacy_ids),
-                        SqlTaskBoardItem.changed_at <= utc_timestamp(through),
+                        effective_changed_at <= utc_timestamp(through),
                     )
                 )
             if query.group is not None:
@@ -452,9 +485,7 @@ class TaskBoardStore:
                 # A float timestamp cannot represent fractions finer than microseconds.
                 inclusive = utc_sort_key(utc_text(bound)) >= utc_sort_key(query.changed_after)
                 statement = statement.where(
-                    SqlTaskBoardItem.changed_at >= bound
-                    if inclusive
-                    else SqlTaskBoardItem.changed_at > bound
+                    effective_changed_at >= bound if inclusive else effective_changed_at > bound
                 )
             if query.state != "all":
                 is_open = SqlTaskBoardItem.progress.in_(OPEN_PROGRESS)
@@ -484,7 +515,7 @@ class TaskBoardStore:
                 func.replace(SqlTaskBoardItem.body["created"].as_string(), "Z", ""), ""
             )
             keys = (
-                (SqlTaskBoardItem.changed_at, SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid)
+                (effective_changed_at, SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid)
                 if changes
                 else (
                     SqlTaskBoardItem.source_id,
@@ -503,7 +534,10 @@ class TaskBoardStore:
 
             def position(row: SqlTaskBoardItem) -> tuple[str, ...]:
                 if changes:
-                    return utc_sort_key(utc_text(row.changed_at)), row.source_id, row.uid
+                    changed_at = max(
+                        row.changed_at, visible_since.get(row.source_id, row.changed_at)
+                    )
+                    return utc_sort_key(utc_text(changed_at)), row.source_id, row.uid
                 return (
                     row.source_id,
                     row.group_id,
@@ -610,6 +644,16 @@ class TaskBoardStore:
                 for key in related_keys
                 if key not in qualified_by_key or qualified_by_key[key] not in found_qualified
             )
+            not_staging = (
+                ~select(SqlTaskBoardSource.source_id)
+                .where(
+                    SqlTaskBoardSource.workspace_id == SqlTaskBoardItem.workspace_id,
+                    SqlTaskBoardSource.owner_id == SqlTaskBoardItem.owner_id,
+                    SqlTaskBoardSource.source_id == SqlTaskBoardItem.source_id,
+                    SqlTaskBoardSource.snapshot_state["phase"].as_string() == "staging",
+                )
+                .exists()
+            )
             # Bound IN lists for SQLite and database-driver parameter limits.
             for offset in range(0, len(literal_list), 500):
                 literal_stmt = select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
@@ -617,9 +661,7 @@ class TaskBoardStore:
                     SqlTaskBoardItem.uid.in_(literal_list[offset : offset + 500]),
                 )
                 if staging_sources:
-                    literal_stmt = literal_stmt.where(
-                        SqlTaskBoardItem.source_id.not_in(staging_sources)
-                    )
+                    literal_stmt = literal_stmt.where(not_staging)
                 for target_source, target_uid in session.execute(literal_stmt):
                     bare_sources_by_uid.setdefault(target_uid, set()).add(target_source)
 
@@ -632,6 +674,20 @@ class TaskBoardStore:
                 return False
             return row_source in sources_with_uid or bool(sources_with_uid - shadow_sources)
 
+        def resolve_target(row_source: str, key: str) -> tuple[str, str] | None:
+            qualified = qualified_by_key.get(key)
+            if qualified is not None and qualified in found_qualified:
+                return qualified
+            sources_with_uid = bare_sources_by_uid.get(key)
+            if not sources_with_uid:
+                return None
+            if row_source in sources_with_uid:
+                return (row_source, key)
+            visible = sources_with_uid - shadow_sources
+            if len(visible) == 1:
+                return (next(iter(visible)), key)
+            return None
+
         result = []
         for row in rows:
             item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
@@ -639,11 +695,17 @@ class TaskBoardStore:
                 item["omnigent.ai:gone"] = {"at": utc_text(row.gone_at)}
             if row.closed_seen_at is not None and "progressUpdated" not in row.body:
                 item["omnigent.ai:closedSeen"] = utc_text(row.closed_seen_at)
-            unresolved = [
-                key for key in row.body.get("relatedTo", {}) if not is_resolved(row.source_id, key)
-            ]
+            unresolved: list[str] = []
+            related_targets: dict[str, dict[str, str]] = {}
+            for key in row.body.get("relatedTo", {}):
+                if not is_resolved(row.source_id, key):
+                    unresolved.append(key)
+                elif (target := resolve_target(row.source_id, key)) is not None:
+                    related_targets[key] = {"source": target[0], "uid": target[1]}
             if unresolved:
                 item["omnigent.ai:unresolved"] = unresolved
+            if related_targets:
+                item["omnigent.ai:relatedTargets"] = related_targets
             if history:
                 item["omnigent.ai:history"] = histories.get((row.source_id, row.uid), [])
             result.append(item)
@@ -698,13 +760,26 @@ class TaskBoardStore:
             if query.uid is not None:
                 statement = statement.where(SqlTaskBoardHistory.uid == query.uid)
             if query.changed_after is not None:
+                bound = utc_timestamp(query.changed_after)
+                item_changed: Any = SqlTaskBoardItem.changed_at >= bound
+                if query.source is None:
+                    visible_subq = (
+                        select(SqlTaskBoardSource.snapshot_state["visible_since"].as_float())
+                        .where(
+                            SqlTaskBoardSource.workspace_id == SqlTaskBoardItem.workspace_id,
+                            SqlTaskBoardSource.owner_id == SqlTaskBoardItem.owner_id,
+                            SqlTaskBoardSource.source_id == SqlTaskBoardItem.source_id,
+                        )
+                        .scalar_subquery()
+                    )
+                    item_changed = or_(item_changed, visible_subq >= bound)
                 statement = statement.where(
                     select(SqlTaskBoardItem.uid)
                     .where(
                         *self._scope(SqlTaskBoardItem, owner),
                         SqlTaskBoardItem.source_id == SqlTaskBoardHistory.source_id,
                         SqlTaskBoardItem.uid == SqlTaskBoardHistory.uid,
-                        SqlTaskBoardItem.changed_at >= utc_timestamp(query.changed_after),
+                        item_changed,
                     )
                     .exists()
                 )

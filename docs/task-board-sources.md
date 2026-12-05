@@ -70,7 +70,7 @@ A feeder may send either a single `Task` object (`@type: "Task"`) or a JSCalenda
 
 ### Task properties (`@type: "Task"`)
 
-Unknown standard JSCalendar properties (for example `recurrenceRules`, `locations`, or `Participant.sendTo`) are preserved on storage and returned on read. Sending `null` for any recognized property is rejected (`422 bad_value`); omit unset properties instead. Sending any read-only `omnigent.ai:` property (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, `omnigent.ai:unresolved`) in a `PUT` body is rejected (`422 bad_value`).
+Unknown standard JSCalendar properties (for example `recurrenceRules`, `locations`, or `Participant.sendTo`) are preserved on storage and returned on read. Sending `null` for any recognized property is rejected (`422 bad_value`); omit unset properties instead. Sending any read-only `omnigent.ai:` property (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, `omnigent.ai:unresolved`, `omnigent.ai:relatedTargets`) in a `PUT` body is rejected (`422 bad_value`).
 
 | Property | Origin | Type & rules |
 |---|---|---|
@@ -106,7 +106,7 @@ Unknown standard JSCalendar properties (for example `recurrenceRules`, `location
 
 ### Read-only response properties
 
-The server attaches these **Omnigent-defined** properties on `GET` responses (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, and `omnigent.ai:unresolved` on `Task` objects are rejected with `422 bad_value` if sent in a `PUT` body; `omnigent.ai:cursor` and `omnigent.ai:changedThrough` are added on the top-level `Group` returned by `GET /v1/me/tasks`):
+The server attaches these **Omnigent-defined** properties on `GET` responses (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, `omnigent.ai:unresolved`, and `omnigent.ai:relatedTargets` on `Task` objects are rejected with `422 bad_value` if sent in a `PUT` body; `omnigent.ai:cursor` and `omnigent.ai:changedThrough` are added on the top-level `Group` returned by `GET /v1/me/tasks`):
 
 | Property | Origin | Meaning |
 |---|---|---|
@@ -114,6 +114,7 @@ The server attaches these **Omnigent-defined** properties on `GET` responses (`o
 | `omnigent.ai:gone` | **Omnigent-defined** | Object `{"at": UTCDateTime}` attached when a complete report omitted an earlier task. |
 | `omnigent.ai:closedSeen` | **Omnigent-defined** | Server `UTCDateTime` when a closed task without `progressUpdated` was first observed closed. |
 | `omnigent.ai:unresolved` | **Omnigent-defined** | Array of target `uid` strings for `relatedTo` targets not present in the owner's stored tasks. |
+| `omnigent.ai:relatedTargets` | **Omnigent-defined** | Map from `relatedTo` key to the server-selected `{source, uid}` target when uniquely resolved. |
 | `omnigent.ai:cursor` | **Omnigent-defined** | Added on `GET /v1/me/tasks` when more pages remain. |
 | `omnigent.ai:changedThrough` | **Omnigent-defined** | Added on `GET /v1/me/tasks?changed_after=...`: server watermark `UTCDateTime` captured when the first page was read. |
 

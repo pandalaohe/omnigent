@@ -273,10 +273,9 @@ export function TaskBoardDetail({
   );
   for (const edge of taskRelations(tasks)) {
     const from = { source: edge.from["omnigent.ai:source"], uid: edge.from.uid };
-    const to = {
-      source: edge.to?.["omnigent.ai:source"] ?? edge.from["omnigent.ai:source"],
-      uid: edge.to?.uid ?? edge.uid,
-    };
+    const to = edge.to
+      ? { source: edge.to["omnigent.ai:source"], uid: edge.to.uid }
+      : (edge.target ?? { source: edge.from["omnigent.ai:source"], uid: edge.uid });
     const key = JSON.stringify([from, to, edge.kind]);
     if (
       ![...relationMap.values()].some(

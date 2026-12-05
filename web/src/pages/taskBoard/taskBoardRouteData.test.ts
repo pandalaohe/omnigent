@@ -182,6 +182,26 @@ describe("generic task relationships and layout", () => {
     const missingEdge = edges.find((edge) => edge.uid === "missing/target");
     expect(missingEdge?.to).toBeUndefined();
   });
+  it("respects server-selected targets and does not fall back to a visible literal UID when qualified target is in an unloaded shadow source", () => {
+    const make = (source: string, uid: string, extra?: Partial<BoardTask>): BoardTask => ({
+      uid,
+      "omnigent.ai:source": source,
+      ...extra,
+    });
+    const literalMask = make("gamma", "shadow-src/target");
+    const alpha = make("alpha", "root", {
+      relatedTo: {
+        "shadow-src/target": { relation: { "omnigent.ai:depends-on": true } },
+      },
+      "omnigent.ai:relatedTargets": {
+        "shadow-src/target": { source: "shadow-src", uid: "target" },
+      },
+    });
+    const edges = taskRelations([alpha, literalMask]);
+    expect(edges).toHaveLength(1);
+    expect(edges[0].to).toBeUndefined();
+    expect(edges[0].target).toEqual({ source: "shadow-src", uid: "target" });
+  });
   it("keeps dropped labels available on their station and places shown labels clear of stations and rails", () => {
     const fixture = taskBoardFixture(1_800_000_000_000);
     const rows = routeRows(fixture.tasks, fixture.sources);
