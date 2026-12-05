@@ -3158,6 +3158,7 @@ def _build_session_list_item(
             )
         ),
         conv.id,
+        conv.labels,
     )
     # Only this session's own turn refreshes its provider cache; a child's
     # activity rolls up into ``status`` but must not read as busy here.
