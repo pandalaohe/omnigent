@@ -1,4 +1,5 @@
 import { Segmented } from "@/components/ui/segmented";
+import { useProjects } from "@/hooks/useConversations";
 import { boardSourceColors } from "./taskBoardVisual";
 import {
   Fragment,
@@ -10,6 +11,7 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
+  type ReactNode,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
@@ -37,7 +39,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Link } from "@/lib/routing";
 import { boardExitProps } from "@/lib/boardFrame";
 import { isOpenTask, taskIdentity, type BoardTask, type TaskSource } from "./taskBoardData";
-import type { BoardSchedule, BoardSession } from "./taskBoardNative";
+import { useBoardSystem, type BoardSchedule, type BoardSession } from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import {
   DAY,
@@ -66,6 +68,16 @@ import {
   mapAxisTicks,
   routeLabelLines,
   placeMapLabels,
+  boardRouteState,
+  doneVisible,
+  matchesRouteFilters,
+  routeEntries,
+  routeLanes,
+  routeStates,
+  routeWindows,
+  unassignedRouteValue,
+  type RouteEntry,
+  type RouteLane,
   type MapRelation,
   type MapNode,
   type MapLane,
@@ -73,11 +85,31 @@ import {
 } from "./taskBoardRouteModel";
 import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
 import { TaskBoardTaskHover } from "./TaskBoardTaskHover";
-import { TaskBoardRouteFocus } from "./TaskBoardRouteFocus";
-import { TaskBoardRoutePins } from "./TaskBoardRoutePins";
-import { useRouteViewSettings, useStableList, type RoutePins } from "./taskBoardRouteView";
-import { BoardPager } from "./BoardPane";
-import type { BoardViewControls } from "./taskBoardPreferences";
+import { RouteGroupsPanel, TaskBoardRouteFocus } from "./TaskBoardRouteFocus";
+import {
+  RouteDragControls,
+  RoutePinZone,
+  RouteTaskPin,
+  SortableRouteLane,
+  TaskBoardRoutePins,
+} from "./TaskBoardRoutePins";
+import {
+  mergeRouteLaneOrder,
+  toggleRoutePin,
+  useRouteViewSettings,
+  useStableList,
+  type RoutePins,
+} from "./taskBoardRouteView";
+import { BoardPager, FixedPane, PinnedPager } from "./BoardPane";
+import {
+  BoardFilterBar,
+  useBoardFilters,
+  type BoardFilterOptions,
+  type BoardFilters,
+} from "./BoardFilterBar";
+import { BoardLegend, BoardStateGlyph, Tag, hostLabel } from "./boardTags";
+import { useBoardPagination, useRestingUnits } from "./boardPaging";
+import { routeModes, useBoardPreferences, type BoardViewControls } from "./taskBoardPreferences";
 
 export { BoardPager } from "./BoardPane";
 import { BoardIdentityMark } from "./BoardIdentityMark";
@@ -350,22 +382,7 @@ function RelationFacts({
     </div>
   );
 }
-export function TaskBoardRoutes({
-  sessions = emptySessions,
-  tasks: suppliedTasks,
-  sources: suppliedSources,
-  aliases,
-  mode: routeMode,
-  onMode,
-  focus,
-  onFocus,
-  onSelect,
-  scheduled,
-  sourceCaches = emptyCaches,
-  boardHours = 24,
-  lodStation = 2,
-  lodPhase = 14,
-}: {
+interface TaskBoardRoutesProps {
   sessions?: BoardSession[];
   tasks: BoardTask[];
   sources: TaskSource[];
@@ -381,6 +398,597 @@ export function TaskBoardRoutes({
   lodStation?: number;
   lodPhase?: number;
   boardControls?: BoardViewControls;
+}
+
+export function TaskBoardRoutes(props: TaskBoardRoutesProps) {
+  return props.mode === "order" || (props.mode === "time" && !props.boardControls) ? (
+    <RouteMap {...props} />
+  ) : (
+    <RouteLanes {...props} />
+  );
+}
+
+type LaneFold = "allDone" | "showDone" | "shelvedCount";
+const foldId = (lane: string, fold: LaneFold) => JSON.stringify([lane, fold]);
+const emptyRouteEntries: RouteEntry[] = [];
+const pinnedRowId = "pinned-tasks";
+
+function RouteLaneRow({
+  label,
+  actions,
+  resting,
+  expanded,
+  report,
+  frozen,
+}: {
+  label: string;
+  actions?: ReactNode;
+  resting: ReactNode;
+  expanded?: ReactNode;
+  report: (units: 1 | 2) => void;
+  frozen: boolean;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useRestingUnits(ref, report, frozen);
+  return (
+    <>
+      <div ref={ref} className="rt-route-resting">
+        <div className="rt-route-label">
+          <h3 title={label}>{label}</h3>
+          {actions}
+        </div>
+        <div className="rt-route-stations">{resting}</div>
+      </div>
+      {expanded && <div className="rt-route-expanded">{expanded}</div>}
+    </>
+  );
+}
+
+function RouteLanes(props: TaskBoardRoutesProps) {
+  const { mode, focus, onFocus, onMode, boardControls } = props;
+  const tasks = useStableList(props.tasks);
+  const sources = useStableList(props.sources);
+  const sessions = useStableList(props.sessions ?? emptySessions);
+  const localFilters = useBoardFilters();
+  const [localPreferences, saveLocal] = useBoardPreferences();
+  const [legacy] = useRouteViewSettings();
+  const { filters, onFilterChange } = boardControls ?? localFilters;
+  const preferences = boardControls?.preferences ?? localPreferences;
+  const save = boardControls?.updatePreferences ?? saveLocal;
+  const pins = boardControls ? preferences.pins : legacy.pins;
+  const { laneOrder, savedViews, savedFilters, hostAliases, maxUnits, doneDays, doneMin } =
+    preferences;
+  const [foldShelved, setFoldShelved] = useState(false);
+  const [openFolds, setOpenFolds] = useState<string[]>([]);
+  const [selectedView, setSelectedView] = useState("");
+  const [editing, setEditing] = useState<"view" | "filter" | null>(null);
+  const [savedName, setSavedName] = useState("");
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [showTimeHelp, setShowTimeHelp] = useState(false);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [measurements, setMeasurements] = useState<Record<string, 1 | 2>>({});
+  const changeFilters = (next: BoardFilters) => {
+    setSelectedView("");
+    onFilterChange(next);
+  };
+  const groupsTrigger = useRef<HTMLButtonElement>(null);
+  const pane = useRef<HTMLDivElement>(null);
+  const now = useMemo(() => {
+    void tasks;
+    return Date.now();
+  }, [tasks]);
+  const { data: projects } = useProjects({
+    enabled: sessions.some(({ project_id }) => !!project_id),
+  });
+  const { data: system } = useBoardSystem();
+  const groups = useMemo(
+    () => mapGroups(tasks, sources, props.sourceCaches ?? emptyCaches, now, props.boardHours),
+    [tasks, sources, props.sourceCaches, now, props.boardHours],
+  );
+  const entries = useMemo(
+    () =>
+      routeEntries(
+        groups,
+        new Map(sessions.map((session) => [session.id, session])),
+        new Map(system?.hosts?.map((host) => [host.name, host.host_id])),
+      ),
+    [groups, sessions, system?.hosts],
+  );
+  const hostNames = new Map(
+    entries.filter(({ hostName }) => hostName).map(({ host, hostName }) => [host, hostName]),
+  );
+  for (const host of system?.hosts ?? []) hostNames.set(host.host_id, host.name);
+  const projectNames = new Map(
+    (Array.isArray(projects) ? projects : []).map((project) => [project.id, project.name]),
+  );
+  const projectLabel = (id: string) => (id ? projectNames.get(id) || id : t("tag.noProject"));
+  const hostName = (id: string) => hostNames.get(id) || id;
+  const hostShort = (id: string) =>
+    id ? hostLabel({ id, name: hostName(id) }, hostAliases) || hostName(id) : t("tag.allHosts");
+  const sourceNames = new Map(sources.map(({ id, name }) => [id, name]));
+  const optionsOf = (pairs: [string, string][]) =>
+    [...new Map(pairs)]
+      .map(([value, label]) => ({ value, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  const options: BoardFilterOptions = {
+    project: optionsOf(
+      entries.map(({ project }) => [project || unassignedRouteValue, projectLabel(project)]),
+    ),
+    group: optionsOf(groups.map(({ id, name }) => [id, name || t("group.default")])),
+    state: routeStates.map((value) => ({ value, label: t(`legend.task.${value}`) })),
+    host: optionsOf(entries.map(({ host }) => [host || unassignedRouteValue, hostShort(host)])),
+    agent: optionsOf(entries.flatMap(({ agent }) => (agent ? [[agent, agent]] : []))),
+    window: routeWindows.map(({ value, label }) => ({ value, label: t(label) })),
+    sort: [
+      { value: "custom", label: t("routes.laneOrder") },
+      { value: "unfinished", label: t("routes.unfinishedFirst") },
+    ],
+  };
+  const focused = new Set(focus);
+  const laneLabels = {
+    project: projectLabel,
+    host: hostShort,
+    day: (at: number) => formatDate(at, { month: "short", day: "numeric", year: "numeric" }),
+    undated: t("sessions.unknown"),
+    defaultGroup: t("group.default"),
+  };
+  const matching = entries.filter((entry) => matchesRouteFilters(entry, filters, focused, now));
+  const rank = new Map(pins.tasks.map((id, index) => [id, index]));
+  const pinned = matching
+    .filter(({ task }) => rank.has(taskIdentity(task)))
+    .sort((a, b) => rank.get(taskIdentity(a.task))! - rank.get(taskIdentity(b.task))!);
+  const lanes = routeLanes(
+    pinned.length ? matching.filter(({ task }) => !rank.has(taskIdentity(task))) : matching,
+    mode,
+    laneLabels,
+    laneOrder,
+    pins,
+    filters.sort,
+  );
+  const pagesInput = pinned.length
+    ? [{ id: pinnedRowId, label: t("routes.pinned"), order: 0, entries: pinned }, ...lanes]
+    : lanes;
+  const expanded = new Set(openFolds);
+  const frozen =
+    !!boardControls?.sidePanel.item ||
+    lanes.some(({ id }) =>
+      (["allDone", "showDone", "shelvedCount"] as const).some(
+        (type) => (type !== "shelvedCount" || foldShelved) && expanded.has(foldId(id, type)),
+      ),
+    );
+  const pagingKey = JSON.stringify([mode, focus, filters]);
+  const { pages, page, setPage } = useBoardPagination(
+    pagesInput,
+    (lane) => lane.id,
+    (lane) => measurements[lane.id] ?? 1,
+    { maxUnits, filterKey: pagingKey, frozen },
+  );
+  const currentPageLanes = pages[page] ?? [];
+  const pageLanes = currentPageLanes.filter(({ id }) => id !== pinnedRowId).map(({ id }) => id);
+  useLayoutEffect(() => {
+    const body = pane.current?.querySelector(".tb-fixed-pane-body");
+    if (body) body.scrollTop = 0;
+  }, [page, pagingKey]);
+
+  const setPin = (kind: keyof RoutePins, id: string, pin: boolean) => {
+    const next = toggleRoutePin(pins, kind, id, pin);
+    if (next === pins) return;
+    save({ pins: next });
+    if (pin && !frozen && !pageLanes.includes(id)) setPage(0);
+  };
+  const selectTask = (task: BoardTask, trigger?: HTMLElement) => {
+    if (boardControls) boardControls.sidePanel.open(taskIdentity(task), trigger);
+    else props.onSelect(task);
+  };
+  const renderTask = ({ task, host, project, at, sessionKind, provenance }: RouteEntry) => {
+    const id = taskIdentity(task);
+    const title = taskTitle(task);
+    const isPinned = rank.has(id);
+    const state = boardRouteState(task);
+    const source = task["omnigent.ai:source"];
+    const sourceName =
+      props.aliases[source] ||
+      props.sourceCaches?.[source]?.display.identity?.label ||
+      sourceNames.get(source) ||
+      source;
+    return (
+      <div key={id} className="rt-route-task">
+        <button
+          type="button"
+          className="rt-route-task-detail"
+          data-route-task={task.uid}
+          aria-label={title}
+          aria-description={t(`legend.task.${state}`)}
+          onClick={(event) => selectTask(task, event.currentTarget)}
+        >
+          <BoardStateGlyph kind="task" state={state} />
+          <span className="rt-route-task-name" title={title}>
+            {title}
+          </span>
+          {mode === "time" && at !== undefined && (
+            <time dateTime={new Date(at).toISOString()}>
+              {formatDate(at, { hour: "numeric", minute: "2-digit" })}
+            </time>
+          )}
+        </button>
+        <RouteTaskPin
+          id={id}
+          label={title}
+          pinned={isPinned}
+          onToggle={() => setPin("tasks", id, !isPinned)}
+        />
+        <div className="rt-route-tags">
+          <Tag kind="host" text={hostShort(host)} title={host ? hostName(host) : hostShort(host)} />
+          <Tag kind="project" text={projectLabel(project)} />
+          <Tag kind="kind" text={t(sessionKind)} />
+          <Tag
+            kind="from"
+            text={provenance ? t("tag.provenance", { from: provenance, to: title }) : sourceName}
+          />
+        </div>
+      </div>
+    );
+  };
+  const renderLane = (lane: RouteLane) => {
+    const report = (units: 1 | 2) =>
+      setMeasurements((previous) =>
+        previous[lane.id] === units ? previous : { ...previous, [lane.id]: units },
+      );
+    if (lane.id === pinnedRowId)
+      return (
+        <RouteLaneRow
+          key={lane.id}
+          label={lane.label}
+          report={report}
+          frozen={frozen}
+          resting={lane.entries.map(renderTask)}
+        />
+      );
+
+    const unfinished = lane.entries.filter(({ task }) => boardRouteState(task) !== "done");
+    const shelved = foldShelved
+      ? unfinished.filter(({ task }) => boardRouteState(task) === "shelved")
+      : emptyRouteEntries;
+    const { shown, folded } = doneVisible(
+      lane.entries.map(({ task }) => task),
+      now,
+      doneDays,
+      doneMin,
+    );
+    const shownIds = new Set(shown.map(taskIdentity));
+    const completed = lane.entries.filter(({ task }) => boardRouteState(task) === "done");
+    const older = completed.filter(({ task }) => !shownIds.has(taskIdentity(task)));
+    const foldedShelved = new Set(shelved);
+    const fold = (type: LaneFold, count: number) => {
+      const key = foldId(lane.id, type);
+      const isOpen = expanded.has(key);
+      return (
+        <button
+          type="button"
+          className="rt-route-fold"
+          aria-expanded={isOpen}
+          onClick={() => {
+            setSelectedView("");
+            setOpenFolds((current) =>
+              isOpen ? current.filter((id) => id !== key) : [...current, key],
+            );
+          }}
+        >
+          {isOpen ? <ChevronDownIcon size={14} /> : <PlusIcon size={14} />}
+          {t(`routes.${type}`, { count })}
+        </button>
+      );
+    };
+    const isPinned = pins.groups.includes(lane.id);
+    const extra = unfinished.length
+      ? expanded.has(foldId(lane.id, "showDone"))
+        ? older
+        : []
+      : expanded.has(foldId(lane.id, "allDone"))
+        ? completed
+        : [];
+    return (
+      <SortableRouteLane
+        key={lane.id}
+        id={lane.id}
+        label={lane.label}
+        pinned={isPinned}
+        onToggle={() => setPin("groups", lane.id, !isPinned)}
+      >
+        {(actions) => (
+          <RouteLaneRow
+            label={lane.label}
+            actions={actions}
+            report={report}
+            frozen={frozen}
+            resting={
+              unfinished.length ? (
+                <>
+                  {unfinished.filter((entry) => !foldedShelved.has(entry)).map(renderTask)}
+                  {shelved.length > 0 && fold("shelvedCount", shelved.length)}
+                  {expanded.has(foldId(lane.id, "shelvedCount")) && shelved.map(renderTask)}
+                  {completed.filter(({ task }) => shownIds.has(taskIdentity(task))).map(renderTask)}
+                  {folded > 0 && fold("showDone", folded)}
+                </>
+              ) : (
+                fold("allDone", completed.length)
+              )
+            }
+            expanded={extra.length ? extra.map(renderTask) : undefined}
+          />
+        )}
+      </SortableRouteLane>
+    );
+  };
+  const closeGroups = () => {
+    setGroupsOpen(false);
+    groupsTrigger.current?.focus();
+  };
+  const timelineTasks = useStableList(matching.map(({ task }) => task));
+  const timelineActivity = useMemo(
+    () => new Map(entries.map(({ task, at }) => [taskIdentity(task), at])),
+    [entries],
+  );
+  return (
+    <div className="tb-routes rt-board-routes">
+      <div className="rt-board-toolbar">
+        <Segmented
+          label={t("routes.mode")}
+          value={mode}
+          onChange={(next) => {
+            setSelectedView("");
+            onMode(next);
+          }}
+          compact
+          options={routeModes.map((value) => ({ value, label: t(`routes.${value}`) }))}
+        />
+        <button
+          type="button"
+          className="tb-filter-control"
+          ref={groupsTrigger}
+          aria-expanded={groupsOpen}
+          onClick={() => (groupsOpen ? closeGroups() : setGroupsOpen(true))}
+        >
+          {t("routes.focus")}
+          {focus.length > 0 && <span>{focus.length}</span>}
+        </button>
+        <label className="tb-filter-control">
+          <input
+            type="checkbox"
+            checked={foldShelved}
+            onChange={(event) => {
+              setSelectedView("");
+              setFoldShelved(event.target.checked);
+              setOpenFolds((current) => current.filter((id) => !id.endsWith('"shelvedCount"]')));
+            }}
+          />
+          {t("routes.foldShelved")}
+        </label>
+        <BoardLegend />
+        <button
+          type="button"
+          className="tb-filter-control"
+          aria-expanded={showTimeHelp}
+          onClick={() => setShowTimeHelp(!showTimeHelp)}
+        >
+          <CircleHelpIcon size={14} />
+          {t("routes.timeWindows")}
+        </button>
+      </div>
+      {showTimeHelp && (
+        <section className="rt-help" aria-label={t("routes.timeWindows")}>
+          <p>{t("routes.timeWindowsHint")}</p>
+          <ul>
+            {routeWindows.map(({ label }) => (
+              <li key={label}>{t(label)}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+      <BoardFilterBar
+        filters={filters}
+        onFilterChange={changeFilters}
+        options={options}
+        savedFilters={savedFilters}
+      />
+      <div className="rt-board-toolbar rt-saved-views">
+        {savedViews.length > 0 && (
+          <label className="tb-filter-control">
+            {t("routes.savedViews")}
+            <select
+              value={selectedView}
+              onChange={(event) => {
+                const view = savedViews.find(({ id }) => id === event.target.value);
+                setSelectedView(view?.id ?? "");
+                if (!view) return;
+                onMode(view.mode === "order" ? "group" : view.mode);
+                onFilterChange(view.filters);
+                setFoldShelved(view.foldShelved ?? false);
+                setOpenFolds(view.foldedLanes ?? []);
+              }}
+            >
+              <option value="">{t("routes.chooseView")}</option>
+              {savedViews.map(({ id, name }) => (
+                <option key={id} value={id}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {editing ? (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!savedName.trim()) return;
+              const record = {
+                id: crypto.randomUUID(),
+                name: savedName.trim(),
+                filters: Object.fromEntries(Object.entries(filters).filter(([, value]) => value)),
+              };
+              if (editing === "view") {
+                save({
+                  savedViews: [
+                    ...savedViews,
+                    { ...record, mode, foldShelved, foldedLanes: openFolds },
+                  ],
+                });
+                setSelectedView(record.id);
+              } else save({ savedFilters: [...savedFilters, record] });
+              setSavedName("");
+              setEditing(null);
+            }}
+          >
+            <input
+              autoFocus
+              value={savedName}
+              onChange={(event) => setSavedName(event.target.value)}
+              aria-label={t(editing === "view" ? "routes.viewName" : "filter.name")}
+              required
+            />
+            <button type="submit" className="tb-filter-control">
+              {t(editing === "view" ? "routes.saveView" : "filter.save")}
+            </button>
+            <button
+              type="button"
+              className="tb-filter-control"
+              aria-label={t("detail.close")}
+              onClick={() => setEditing(null)}
+            >
+              <XIcon size={14} />
+            </button>
+          </form>
+        ) : (
+          <>
+            <button type="button" className="tb-filter-control" onClick={() => setEditing("view")}>
+              {t("routes.saveView")}
+            </button>
+            {Object.values(filters).some(Boolean) && (
+              <button
+                type="button"
+                className="tb-filter-control"
+                onClick={() => setEditing("filter")}
+              >
+                {t("filter.save")}
+              </button>
+            )}
+          </>
+        )}
+        {selectedView && savedViews.some(({ id }) => id === selectedView) && (
+          <button
+            type="button"
+            className="tb-filter-control"
+            onClick={() => {
+              save({ savedViews: savedViews.filter(({ id }) => id !== selectedView) });
+              setSelectedView("");
+            }}
+          >
+            {t("routes.removeView")}
+          </button>
+        )}
+      </div>
+      {groupsOpen && (
+        <RouteGroupsPanel
+          entries={entries}
+          selected={focus}
+          projectLabel={projectLabel}
+          onChange={onFocus}
+          onClose={closeGroups}
+        />
+      )}
+      <RouteDragControls
+        laneIds={pageLanes}
+        onPin={(kind, id) => setPin(kind, id, true)}
+        onReorder={(reordered, moved, over) => {
+          if (pins.groups.includes(moved) !== pins.groups.includes(over)) return;
+          const orderedPins = reordered.filter((id) => pins.groups.includes(id));
+          save({
+            ...(pins.groups.includes(moved) && {
+              pins: { ...pins, groups: mergeRouteLaneOrder(pins.groups, [], orderedPins) },
+            }),
+            laneOrder: mergeRouteLaneOrder(
+              laneOrder,
+              lanes.map(({ id }) => id),
+              reordered,
+            ),
+          });
+          if (filters.sort === "unfinished") changeFilters({ ...filters, sort: "custom" });
+        }}
+      >
+        <RoutePinZone />
+        <p className="rt-route-count">{t("board.tasks", { count: matching.length })}</p>
+        <div ref={pane}>
+          <FixedPane
+            label={t("view.routes")}
+            units={maxUnits}
+            pager={
+              <PinnedPager
+                page={page}
+                pages={pages.length}
+                total={lanes.length}
+                onChange={setPage}
+              />
+            }
+          >
+            {currentPageLanes.map(renderLane)}
+            {!currentPageLanes.length && (
+              <div className="tb-empty">
+                {tasks.length ? (
+                  <p>{t("filter.noResults")}</p>
+                ) : (
+                  <>
+                    <h2>{t("board.empty")}</h2>
+                    <Link {...boardExitProps()} to="/settings/general#task-board-settings">
+                      {t("sources.openSettings")}
+                    </Link>
+                  </>
+                )}
+              </div>
+            )}
+          </FixedPane>
+        </div>
+      </RouteDragControls>
+      {mode === "time" && (
+        <details
+          className="rt-timeline"
+          onToggle={(event) => setTimelineOpen(event.currentTarget.open)}
+        >
+          <summary>{t("routes.map")}</summary>
+          {timelineOpen && (
+            <RouteMap
+              {...props}
+              tasks={timelineTasks}
+              onSelect={selectTask}
+              activity={timelineActivity}
+              timelineOnly
+            />
+          )}
+        </details>
+      )}
+    </div>
+  );
+}
+
+function RouteMap({
+  sessions = emptySessions,
+  tasks: suppliedTasks,
+  sources: suppliedSources,
+  aliases,
+  mode: routeMode,
+  onMode,
+  focus,
+  onFocus,
+  onSelect,
+  scheduled,
+  sourceCaches = emptyCaches,
+  boardHours = 24,
+  lodStation = 2,
+  lodPhase = 14,
+  timelineOnly = false,
+  activity,
+}: TaskBoardRoutesProps & {
+  timelineOnly?: boolean;
+  activity?: ReadonlyMap<string, number | undefined>;
 }) {
   const mode = routeMode === "time" ? "time" : "order";
   // The page filters on every render; equal contents keep one identity so layouts stay cached.
@@ -405,6 +1013,10 @@ export function TaskBoardRoutes({
       [tasks, sources, caches, now, boardHours],
     ),
     relations = useMemo(() => mapRelations(tasks), [tasks]);
+  const moment = useCallback(
+    (task: BoardTask) => (activity ? activity.get(taskIdentity(task)) : routeMoment(task, now)),
+    [activity, now],
+  );
   const relationCounts = useMemo(() => {
     const counts = new Map<string, { outgoing: number; incoming: number }>();
     for (const relation of relations) {
@@ -495,17 +1107,19 @@ export function TaskBoardRoutes({
         now - DAY,
         ...tasks.flatMap((task) => {
           const at =
-            Date.parse(task["omnigent.ai:sourceDisplay"]?.historyState?.first ?? "") ||
-            routeMoment(task, now);
+            (activity
+              ? undefined
+              : Date.parse(task["omnigent.ai:sourceDisplay"]?.historyState?.first ?? "")) ||
+            moment(task);
           return at === undefined ? [] : [at];
         }),
-        ...Object.values(caches).flatMap((cache) =>
+        ...Object.values(activity ? emptyCaches : caches).flatMap((cache) =>
           (cache.display.closedDays ?? []).map((day) =>
             taskLocalTime(`${day.date}T00:00:00`, cache.display.timeZone),
           ),
         ),
       ),
-    [tasks, caches, now],
+    [tasks, caches, now, activity, moment],
   );
   const sourceName = useCallback(
     (id: string) =>
@@ -592,8 +1206,9 @@ export function TaskBoardRoutes({
       .filter((item) => Number.isFinite(item.at))
       .sort((a, b) => a.at - b.at);
   }, [scheduled, caches, tasks, now]);
-  const unfinished = settings.scope === "unfinished";
-  const densityCaches = unfinished ? emptyCaches : caches;
+  const unfinished = !timelineOnly && settings.scope === "unfinished";
+  const densityCaches = unfinished || activity ? emptyCaches : caches;
+  const activityOf = activity ? moment : undefined;
   const selectedGroups = useMemo(
     () =>
       groups
@@ -614,18 +1229,34 @@ export function TaskBoardRoutes({
               return closed === undefined || closed >= now - boardHours * HOUR;
             }
             if (level === "segment") return true;
-            if (routeQueued(task)) return nowOn && level === "station";
-            const moment = routeMoment(task, now);
-            return moment !== undefined && moment >= view.from && moment <= view.to;
+            if (!activity && routeQueued(task)) return nowOn && level === "station";
+            const at = moment(task);
+            return at !== undefined && at >= view.from && at <= view.to;
           }),
         }))
         .filter((group) =>
           mode === "time" && level === "segment"
-            ? mapDensity(group.tasks, view, width - gutter, now).length > 0
+            ? mapDensity(group.tasks, view, width - gutter, now, undefined, activityOf).length > 0
             : group.tasks.length > 0,
         )
         .sort((a, b) => Number(b.tasks.some(isOpenTask)) - Number(a.tasks.some(isOpenTask))),
-    [groups, focus, mode, now, boardHours, level, nowOn, view, pins, unfinished, width, gutter],
+    [
+      groups,
+      focus,
+      mode,
+      now,
+      boardHours,
+      level,
+      nowOn,
+      view,
+      pins,
+      unfinished,
+      width,
+      gutter,
+      activity,
+      activityOf,
+      moment,
+    ],
   );
   const isExpanded = useCallback(
     (source: string) =>
@@ -670,14 +1301,18 @@ export function TaskBoardRoutes({
       mode === "order"
         ? items.length
         : level === "segment"
-          ? mapDensity(items, view, width, now, source ? densityCaches[source] : undefined).reduce(
-              (sum, bucket) => sum + bucket.count,
-              0,
-            )
+          ? mapDensity(
+              items,
+              view,
+              width,
+              now,
+              source ? densityCaches[source] : undefined,
+              activityOf,
+            ).reduce((sum, bucket) => sum + bucket.count, 0)
           : items.filter((task) =>
-              routeQueued(task)
+              !activity && routeQueued(task)
                 ? nowOn && level === "station"
-                : routeMoment(task, now)! >= view.from && routeMoment(task, now)! <= view.to,
+                : moment(task)! >= view.from && moment(task)! <= view.to,
             ).length;
     const append = (lane: Omit<MapLane, "top" | "nodes">) => {
       const historical = lane.header
@@ -688,7 +1323,7 @@ export function TaskBoardRoutes({
         top,
         nodes: [],
         count: countTasks(lane.tasks, lane.collapsed ? lane.source : undefined),
-        historyStart: Math.min(...historical.map((task) => routeMoment(task, now) ?? Infinity)),
+        historyStart: Math.min(...historical.map((task) => moment(task) ?? Infinity)),
       });
       top += lane.height;
       if (open?.lane === lane.id) top += panelHeight;
@@ -696,7 +1331,7 @@ export function TaskBoardRoutes({
     for (const source of sourceSlice) {
       const candidates = selectedGroups.filter((group) => group.source === source);
       const inactive =
-        mode === "time" && level === "station"
+        !activity && mode === "time" && level === "station"
           ? candidates.filter(
               (group) =>
                 !pins.groups.includes(group.id) &&
@@ -807,7 +1442,7 @@ export function TaskBoardRoutes({
       densityCaches,
       (node) => {
         if (node.timeCluster) {
-          const times = node.tasks.map((task) => routeMoment(task, now)!),
+          const times = node.tasks.map((task) => moment(task)!),
             first = Math.min(...times),
             last = Math.max(...times),
             hm = (time: number) =>
@@ -847,8 +1482,8 @@ export function TaskBoardRoutes({
                 ? t("sessions.taskState.user")
                 : !routeQueued(task) &&
                     !["running", "user"].includes(routeState(task)) &&
-                    routeMoment(task, now)
-                  ? momentWord(routeMoment(task, now)!)
+                    moment(task)
+                  ? momentWord(moment(task)!)
                   : ""
               : "",
         };
@@ -856,6 +1491,7 @@ export function TaskBoardRoutes({
       measureLabel,
       {
         compact,
+        activityOf,
         important: (task) => routeAttention(task) || pins.tasks.includes(taskIdentity(task)),
       },
     );
@@ -884,6 +1520,9 @@ export function TaskBoardRoutes({
     phone,
     relations,
     hubs,
+    activity,
+    activityOf,
+    moment,
   ]);
   // Flow dashes mark the segment a live session is on, capped like the final's busiest screen.
   const flows = useMemo(() => {
@@ -1004,11 +1643,23 @@ export function TaskBoardRoutes({
         ? mapHubMembers(open.task, tasks)
         : [];
   const overview = useMemo(
-      () => mapOverview(tasks, caches, { from: oldest, to: now }, width, now),
-      [tasks, caches, oldest, now, width],
+      () =>
+        mapOverview(
+          tasks,
+          activity ? emptyCaches : caches,
+          { from: oldest, to: now },
+          width,
+          now,
+          activityOf,
+        ),
+      [tasks, caches, oldest, now, width, activity, activityOf],
     ),
     overviewMax = Math.max(1, ...overview.map((bucket) => bucket.count));
   const selectTask = (task: BoardTask) => {
+    if (timelineOnly) {
+      onSelect(task);
+      return;
+    }
     if (!document.activeElement?.closest(".tb-dc"))
       detailTrigger.current = document.activeElement as HTMLElement;
     const group = groups.find((item) =>
@@ -1027,6 +1678,11 @@ export function TaskBoardRoutes({
     hoverStore.set({ hover: null });
   };
   const selectPanelTask = (task: BoardTask) => {
+    if (timelineOnly) {
+      setOpen(null);
+      onSelect(task);
+      return;
+    }
     setOpen((current) =>
       current
         ? {
@@ -1054,7 +1710,7 @@ export function TaskBoardRoutes({
       return;
     }
     if (mode === "time" && view.to - view.from > MIN_SPAN + 1) {
-      const times = node.tasks.flatMap((task) => routeMoment(task, now) ?? []);
+      const times = node.tasks.flatMap((task) => moment(task) ?? []);
       const from = Math.min(...times) - 40 * 60_000,
         to = Math.max(...times) + 40 * 60_000;
       moveWindow({ from, to: Math.max(to, from + MIN_SPAN) }, true);
@@ -1432,54 +2088,54 @@ export function TaskBoardRoutes({
       data-route-level={mode === "order" ? "order" : level}
     >
       <div className="rt-toolbar">
-        <Segmented
-          className="rt-segment"
-          label={t("routes.mode")}
-          value={mode}
-          onChange={(value) => {
-            onMode(value === "order" ? "group" : value);
-            setOpen(null);
-            hoverStore.set({ hover: null, hub: null });
-          }}
-          options={(["order", "time"] as const).map((value) => ({
-            value,
-            label: (
-              <>
-                {value === "order" ? <RouteIcon size={15} /> : <ClockIcon size={15} />}
-                {t(`routes.${value}`)}
-              </>
-            ),
-          }))}
-        />
+        {!timelineOnly && (
+          <Segmented
+            className="rt-segment"
+            label={t("routes.mode")}
+            value={mode}
+            onChange={(value) => {
+              onMode(value === "order" ? "group" : value);
+              setOpen(null);
+              hoverStore.set({ hover: null, hub: null });
+            }}
+            options={(["order", "time"] as const).map((value) => ({
+              value,
+              label: (
+                <>
+                  {value === "order" ? <RouteIcon size={15} /> : <ClockIcon size={15} />}
+                  {t(`routes.${value}`)}
+                </>
+              ),
+            }))}
+          />
+        )}
         <div className="rt-controls">
           {mode === "time" && (
             <>
               <div className="rt-presets" role="group" aria-label={t("routes.timeWindow")}>
                 {[12, 24, 72, 168, 720, 2160, 8760, 0].map((hours) => {
-                  const span =
+                  const window =
                     hours === 12
-                      ? 12 * HOUR
+                      ? { from: now - 6 * HOUR, to: now + 6 * HOUR }
                       : hours === 24
-                        ? 48 * HOUR
-                        : hours
-                          ? hours * HOUR + DAY
-                          : now - oldest + DAY;
+                        ? initialWindow(now)
+                        : { from: hours ? now - hours * HOUR : oldest, to: now + DAY };
+                  const span = window.to - window.from;
+                  const format = (at: number) =>
+                    formatDate(at, {
+                      month: "short",
+                      day: "numeric",
+                      hour: "numeric",
+                      minute: "2-digit",
+                    });
                   return (
                     <button
                       key={hours}
                       type="button"
                       disabled={hours > 24 && hours * HOUR > (now - oldest) * 0.9}
                       aria-pressed={Math.abs(view.to - view.from - span) < span * 0.04}
-                      onClick={() =>
-                        moveWindow(
-                          hours === 12
-                            ? { from: now - 6 * HOUR, to: now + 6 * HOUR }
-                            : hours === 24
-                              ? initialWindow(now)
-                              : { from: hours ? now - hours * HOUR : oldest, to: now + DAY },
-                          true,
-                        )
-                      }
+                      title={`${format(window.from)} – ${format(window.to)}`}
+                      onClick={() => moveWindow(window, true)}
                     >
                       {hours === 0
                         ? t("routes.allTime")
@@ -1511,32 +2167,36 @@ export function TaskBoardRoutes({
               </div>
             </>
           )}
-          <Segmented
-            className="rt-segment"
-            label={t("routes.scope")}
-            value={settings.scope}
-            onChange={(scope) => {
-              updateSettings({ scope });
-              setOpen(null);
-            }}
-            options={(["unfinished", "all"] as const).map((value) => ({
-              value,
-              label: t(`routes.scope.${value}`),
-            }))}
-          />
-          <button
-            type="button"
-            className="rt-focus-toggle rt-pins-toggle"
-            aria-pressed={pinsOpen}
-            aria-label={t("routes.pinsTitle")}
-            onClick={() => setPinsOpen(!pinsOpen)}
-          >
-            <PinIcon size={14} />
-            {t("routes.add")}
-            {pins.groups.length + pins.tasks.length > 0 && (
-              <em>{pins.groups.length + pins.tasks.length}</em>
-            )}
-          </button>
+          {!timelineOnly && (
+            <Segmented
+              className="rt-segment"
+              label={t("routes.scope")}
+              value={settings.scope}
+              onChange={(scope) => {
+                updateSettings({ scope });
+                setOpen(null);
+              }}
+              options={(["unfinished", "all"] as const).map((value) => ({
+                value,
+                label: t(`routes.scope.${value}`),
+              }))}
+            />
+          )}
+          {!timelineOnly && (
+            <button
+              type="button"
+              className="rt-focus-toggle rt-pins-toggle"
+              aria-pressed={pinsOpen}
+              aria-label={t("routes.pinsTitle")}
+              onClick={() => setPinsOpen(!pinsOpen)}
+            >
+              <PinIcon size={14} />
+              {t("routes.add")}
+              {pins.groups.length + pins.tasks.length > 0 && (
+                <em>{pins.groups.length + pins.tasks.length}</em>
+              )}
+            </button>
+          )}
           <button
             type="button"
             className="rt-focus-toggle rt-rows-toggle"
@@ -1552,15 +2212,17 @@ export function TaskBoardRoutes({
             <span className="rt-rows-label">{t("routes.rowsCompact")}</span>
             <span className="rt-rows-label-short">{t("routes.rowsCompactShort")}</span>
           </button>
-          <button
-            type="button"
-            className="rt-focus-toggle"
-            aria-pressed={focusOpen}
-            onClick={() => setFocusOpen(!focusOpen)}
-          >
-            {t("routes.focus")}
-            {focus.length > 0 && <em>{focus.length}</em>}
-          </button>
+          {!timelineOnly && (
+            <button
+              type="button"
+              className="rt-focus-toggle"
+              aria-pressed={focusOpen}
+              onClick={() => setFocusOpen(!focusOpen)}
+            >
+              {t("routes.focus")}
+              {focus.length > 0 && <em>{focus.length}</em>}
+            </button>
+          )}
           <TooltipProvider>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -1907,8 +2569,8 @@ export function TaskBoardRoutes({
                                           {stateWord(task)}
                                           {!routeQueued(task) &&
                                           !["running", "user"].includes(routeState(task)) &&
-                                          routeMoment(task, now)
-                                            ? ` · ${momentWord(routeMoment(task, now)!)}`
+                                          moment(task)
+                                            ? ` · ${momentWord(moment(task)!)}`
                                             : ""}
                                           {!!relationCounts.get(taskIdentity(task))?.outgoing &&
                                             ` · ${t("routes.connectedTo", { count: relationCounts.get(taskIdentity(task))!.outgoing })}`}

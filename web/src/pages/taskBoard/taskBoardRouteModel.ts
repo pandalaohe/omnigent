@@ -8,6 +8,10 @@ import {
   type TaskSource,
 } from "./taskBoardData";
 import type { TaskDisplay } from "./taskBoardDisplay";
+import type { BoardSession } from "./taskBoardNative";
+import type { BoardFilters } from "./BoardFilterBar";
+import type { BoardTaskState } from "./boardTags";
+import type { RoutePins } from "./taskBoardRouteView";
 import {
   DAY,
   HOUR,
@@ -15,6 +19,7 @@ import {
   initialWindow,
   taskLocalTime,
   taskRelations,
+  type RouteMode,
   type TimeWindow,
 } from "./taskBoardRouteData";
 import type { SourceCache } from "./taskBoardSnapshotData";
@@ -64,6 +69,10 @@ export function routeClosureMoment(task: BoardTask): number | undefined {
 export function routeMoment(task: BoardTask, now: number): number | undefined {
   if (!isOpenTask(task)) return routeClosureMoment(task);
   if (["running", "user"].includes(routeState(task))) return now;
+  return routeActivityMoment(task);
+}
+
+export function routeActivityMoment(task: BoardTask): number | undefined {
   const display = task["omnigent.ai:sourceDisplay"];
   const supplied = [
     display?.historyState?.end ?? display?.historyState?.last,
@@ -82,6 +91,220 @@ export interface MapGroup {
   badge: string;
   color: string;
   tasks: BoardTask[];
+}
+
+export const routeStates = [
+  "waiting",
+  "failed",
+  "running",
+  "blocked",
+  "ready",
+  "queued",
+  "shelved",
+  "done",
+] as const satisfies readonly BoardTaskState[];
+
+export const routeWindows = [
+  { value: "24h", label: "filter.last24Hours", duration: DAY },
+  { value: "3d", label: "filter.last3Days", duration: 3 * DAY },
+  { value: "7d", label: "filter.last7Days", duration: 7 * DAY },
+  { value: "30d", label: "filter.last30Days", duration: 30 * DAY },
+] as const;
+export const unassignedRouteValue = "-";
+
+export function boardRouteState(task: BoardTask): (typeof routeStates)[number] {
+  const state = routeState(task);
+  return state === "user" ? "waiting" : state === "held" ? "shelved" : state;
+}
+
+export function doneVisible(tasks: BoardTask[], now: number, doneDays: number, doneMin: number) {
+  const completed = tasks
+    .filter((task) => routeState(task) === "done")
+    .map((task) => {
+      const at = routeClosureMoment(task);
+      return { task, at: at !== undefined && at <= now ? at : -Infinity };
+    })
+    .sort((a, b) => b.at - a.at || compareText(taskIdentity(a.task), taskIdentity(b.task)));
+  const recent = completed.filter(({ at }) => at >= now - doneDays * DAY).length;
+  const count = Math.max(recent, doneMin);
+  return {
+    shown: completed.slice(0, count).map(({ task }) => task),
+    folded: Math.max(0, completed.length - count),
+  };
+}
+
+export interface RouteEntry {
+  task: BoardTask;
+  group: MapGroup;
+  project: string;
+  host: string;
+  hostName: string;
+  agent: string;
+  sessionKind: "tag.parentSession" | "tag.subAgentSession" | "tag.externalTask";
+  provenance?: string;
+  at?: number;
+}
+
+export function routeEntries(
+  groups: MapGroup[],
+  sessions: ReadonlyMap<string, BoardSession>,
+  hostIds: ReadonlyMap<string, string> = new Map(),
+): RouteEntry[] {
+  const parents = new Map(
+    taskRelations(groups.flatMap((group) => group.tasks)).flatMap(({ kind, from, to }) =>
+      kind === "parent" && to
+        ? [[taskIdentity(to), from.title || from["omnigent.ai:key"]] as const]
+        : [],
+    ),
+  );
+  return groups.flatMap((group) =>
+    group.tasks.map((task) => {
+      const display = task["omnigent.ai:sourceDisplay"];
+      const candidates = [
+        ...(display?.sessions ?? []).map((session) => ({
+          id: session.id,
+          at: Date.parse(session.lastActivityAt),
+          host: session.host,
+          agent: session.agentId,
+          child: session.role === "child",
+        })),
+        ...(task["omnigent.ai:workedBy"] ?? []).map((span) => ({
+          id: span.session,
+          at: Date.parse(span.to ?? span.from),
+          host: span.host,
+          agent: span.agent,
+          child: false,
+        })),
+      ];
+      const links = candidates
+        .map((link) => {
+          const session = sessions.get(link.id);
+          return {
+            ...link,
+            session,
+            at: Math.max(link.at || 0, (session?.updated_at ?? 0) * 1000),
+          };
+        })
+        .sort((a, b) => b.at - a.at);
+      const latest = links[0];
+      const project =
+        latest?.session?.project_id ??
+        links.find((link) => link.session?.project_id)?.session?.project_id;
+      const reportedHost = latest?.host ?? "";
+      const host = latest?.session?.host_id || hostIds.get(reportedHost) || reportedHost;
+      const parent = latest?.session?.parent_session_id;
+      const closed = routeState(task) === "done";
+      const activity = closed ? routeClosureMoment(task) : routeActivityMoment(task);
+      const at = !closed && latest?.at ? Math.max(activity ?? -Infinity, latest.at) : activity;
+      return {
+        task,
+        group,
+        project: project ?? "",
+        host,
+        hostName: reportedHost,
+        agent: latest?.session?.agent_id || latest?.agent || "",
+        sessionKind: !latest
+          ? "tag.externalTask"
+          : parent || latest.child
+            ? "tag.subAgentSession"
+            : "tag.parentSession",
+        provenance: (parent && sessions.get(parent)?.title) || parents.get(taskIdentity(task)),
+        at,
+      };
+    }),
+  );
+}
+
+export function matchesRouteFilters(
+  entry: RouteEntry,
+  filters: BoardFilters,
+  focus: ReadonlySet<string>,
+  now: number,
+) {
+  const window = routeWindows.find(({ value }) => value === filters.window);
+  return (
+    (!focus.size || focus.has(entry.group.id)) &&
+    (!filters.project || (entry.project || unassignedRouteValue) === filters.project) &&
+    (!filters.group || entry.group.id === filters.group) &&
+    (!filters.host || (entry.host || unassignedRouteValue) === filters.host) &&
+    (!filters.agent || entry.agent === filters.agent) &&
+    (!filters.state || boardRouteState(entry.task) === filters.state) &&
+    (!window || (entry.at !== undefined && entry.at >= now - window.duration && entry.at <= now))
+  );
+}
+
+export interface RouteLane {
+  id: string;
+  label: string;
+  order: number;
+  entries: RouteEntry[];
+}
+
+export function routeLanes(
+  entries: RouteEntry[],
+  mode: RouteMode,
+  labels: {
+    project: (id: string) => string;
+    host: (id: string) => string;
+    day: (at: number) => string;
+    undated: string;
+    defaultGroup: string;
+  },
+  laneOrder: string[],
+  pins: RoutePins,
+  sort: string | undefined,
+): RouteLane[] {
+  const lanes = new Map<string, RouteLane>();
+  for (const entry of entries) {
+    const { group, project, host, at } = entry;
+    const date = at === undefined ? null : new Date(at);
+    const day = date
+      ? new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+      : null;
+    const id =
+      mode === "project"
+        ? JSON.stringify([mode, project])
+        : mode === "host"
+          ? JSON.stringify([mode, host])
+          : mode === "time"
+            ? JSON.stringify([mode, day])
+            : group.id;
+    let lane = lanes.get(id);
+    if (!lane) {
+      const label =
+        mode === "project"
+          ? labels.project(project)
+          : mode === "host"
+            ? labels.host(host)
+            : mode === "time"
+              ? day === null
+                ? labels.undated
+                : labels.day(day)
+              : group.name || labels.defaultGroup;
+      lane = { id, label, order: day ?? -Infinity, entries: [] };
+      lanes.set(id, lane);
+    }
+    lane.entries.push(entry);
+  }
+  const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task));
+  const firstRank = (lane: RouteLane) => rank(lane.entries[0]);
+  for (const lane of lanes.values())
+    lane.entries.sort(
+      (a, b) =>
+        rank(a) - rank(b) ||
+        (mode === "time" || rank(a) === routeStates.length - 1
+          ? (b.at ?? -Infinity) - (a.at ?? -Infinity)
+          : 0),
+    );
+  const pinRank = new Map(pins.groups.map((id, index) => [id, index]));
+  const customRank = new Map(laneOrder.map((id, index) => [id, index]));
+  return [...lanes.values()].sort(
+    (a, b) =>
+      (pinRank.get(a.id) ?? Infinity) - (pinRank.get(b.id) ?? Infinity) ||
+      (sort !== "unfinished" &&
+        (customRank.get(a.id) ?? Infinity) - (customRank.get(b.id) ?? Infinity)) ||
+      (mode === "time" && sort !== "unfinished" ? b.order - a.order : firstRank(a) - firstRank(b)),
+  );
 }
 export function mapGroups(
   tasks: BoardTask[],
@@ -594,6 +817,7 @@ export function mapDensity(
   width: number,
   now: number,
   cache?: SourceCache,
+  activityOf?: (task: BoardTask) => number | undefined,
 ): MapDensity[] {
   const interval =
     ([
@@ -628,11 +852,12 @@ export function mapDensity(
   for (const task of tasks) {
     if (closedDays?.length && !isOpenTask(task)) continue;
     const historical = task["omnigent.ai:sourceDisplay"]?.historyState;
-    const at =
-      historical && isOpenTask(task)
+    const at = activityOf
+      ? activityOf(task)
+      : historical && isOpenTask(task)
         ? Date.parse(historical.end ?? historical.last)
         : routeMoment(task, now);
-    if (at !== undefined && !routeQueued(task)) put(at, 1, task);
+    if (at !== undefined && (activityOf || !routeQueued(task))) put(at, 1, task);
   }
   return [...buckets.values()].sort((a, b) => a.from - b.from);
 }
@@ -642,6 +867,7 @@ export function mapOverview(
   view: TimeWindow,
   width: number,
   now: number,
+  activityOf?: (task: BoardTask) => number | undefined,
 ): MapDensity[] {
   void width;
   const days: number[] = [];
@@ -661,6 +887,7 @@ export function mapOverview(
       Number.MAX_SAFE_INTEGER,
       now,
       caches[source],
+      activityOf,
     )) {
       counts.set(bucket.from, (counts.get(bucket.from) ?? 0) + bucket.count);
     }
@@ -929,7 +1156,11 @@ export function mapScene(
   label: (node: MapNode) => string | { lines: string[]; sub: string },
   measure: (text: string, size: number, weight: number) => number = (text, size) =>
     text.length * size * 0.56,
-  options: { compact?: boolean; important?: (task: BoardTask) => boolean } = {},
+  options: {
+    compact?: boolean;
+    important?: (task: BoardTask) => boolean;
+    activityOf?: (task: BoardTask) => number | undefined;
+  } = {},
 ) {
   const phone = width <= 620;
   if (phone && mode === "order")
@@ -945,6 +1176,7 @@ export function mapScene(
   );
   const maxStops = Math.min(room, Math.max(3, ...[...items.values()].map((stops) => stops.length))),
     gap = Math.min(176, (right - gutter) / Math.max(1, maxStops - 1));
+  const moment = options.activityOf ?? ((task: BoardTask) => routeMoment(task, now));
   const maxDensity = Math.max(
     1,
     ...lanes.flatMap((lane) =>
@@ -954,6 +1186,7 @@ export function mapScene(
         width,
         now,
         lane.collapsed ? caches[lane.source] : undefined,
+        options.activityOf,
       ).map((bucket) => bucket.count),
     ),
   );
@@ -1011,6 +1244,7 @@ export function mapScene(
         width - gutter,
         now,
         lane.collapsed ? caches[lane.source] : undefined,
+        options.activityOf,
       )) {
         const x =
             gutter +
@@ -1026,13 +1260,15 @@ export function mapScene(
     const timed = lane.tasks
       .filter(
         (task) =>
-          !routeQueued(task) &&
-          routeMoment(task, now) !== undefined &&
-          routeMoment(task, now)! >= view.from &&
-          routeMoment(task, now)! <= view.to,
+          (options.activityOf || !routeQueued(task)) &&
+          moment(task) !== undefined &&
+          moment(task)! >= view.from &&
+          moment(task)! <= view.to,
       )
-      .sort((a, b) => routeMoment(a, now)! - routeMoment(b, now)!);
-    const live = byUrgency(timed.filter((task) => ["running", "user"].includes(routeState(task)))),
+      .sort((a, b) => moment(a)! - moment(b)!);
+    const live = options.activityOf
+        ? []
+        : byUrgency(timed.filter((task) => ["running", "user"].includes(routeState(task)))),
       rest = timed.filter((task) => !live.includes(task));
     const x = (time: number) =>
       gutter + ((time - view.from) / (view.to - view.from)) * (right - gutter);
@@ -1059,7 +1295,7 @@ export function mapScene(
         : Infinity;
     const clusters: { x: number; end: number; tasks: BoardTask[] }[] = [];
     for (const task of rest) {
-      const px = Math.min(limit, x(routeMoment(task, now)!)),
+      const px = Math.min(limit, x(moment(task)!)),
         previous = clusters.at(-1);
       if (previous && px - previous.end < minimum) {
         previous.tasks.push(task);
@@ -1081,7 +1317,7 @@ export function mapScene(
       add(stop, at, stop.length > 1 ? at + 2 : at, undefined, Math.floor(back / liveRoom));
     });
     wrap(Math.max(1, Math.ceil(pinned.length / liveRoom)));
-    if (view.from <= now && view.to >= now && level === "station") {
+    if (!options.activityOf && view.from <= now && view.to >= now && level === "station") {
       const queue = lane.tasks.filter(routeQueued),
         end = Math.max(x(now), ...lane.nodes.map((node) => node.x1)),
         first = end + (lane.collapsed ? 34 : 44),

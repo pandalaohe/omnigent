@@ -58,6 +58,23 @@ export function useRouteViewSettings() {
   return [settings, update] as const;
 }
 
+export function toggleRoutePin(pins: RoutePins, kind: keyof RoutePins, id: string, pin: boolean) {
+  if (pins[kind].includes(id) === pin) return pins;
+  return {
+    ...pins,
+    [kind]: pin ? [...pins[kind], id] : pins[kind].filter((entry) => entry !== id),
+  };
+}
+
+/** Replace the reordered slots while leaving lanes from other pages, filters and modes in place. */
+export function mergeRouteLaneOrder(previous: string[], current: string[], reordered: string[]) {
+  const ids = new Set(reordered);
+  let index = 0;
+  return [...new Set([...previous, ...current])].map((id) =>
+    ids.has(id) ? reordered[index++] : id,
+  );
+}
+
 /** Keep the previous array while every element is the same object, so memoized work survives. */
 export function useStableList<T>(list: T[]): T[] {
   const previous = useRef(list);

@@ -1,7 +1,130 @@
 import { useState, useRef, useEffect, type CSSProperties } from "react";
-import { XIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react";
 import { t } from "./taskBoardText";
-import { routeState, type MapGroup } from "./taskBoardRouteModel";
+import { routeState, type MapGroup, type RouteEntry } from "./taskBoardRouteModel";
+
+export function RouteGroupsPanel({
+  entries,
+  selected,
+  projectLabel,
+  onChange,
+  onClose,
+}: {
+  entries: RouteEntry[];
+  selected: string[];
+  projectLabel: (id: string) => string;
+  onChange: (ids: string[]) => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    input.current?.focus();
+  }, []);
+  const needle = query.trim().toLocaleLowerCase();
+  const projects = new Map<string, Map<string, { group: MapGroup; count: number }>>();
+  for (const { project, group } of entries) {
+    const label = group.name || t("group.default");
+    if (
+      ![projectLabel(project), label, group.badge].some((text) =>
+        text.toLocaleLowerCase().includes(needle),
+      )
+    )
+      continue;
+    let groups = projects.get(project);
+    if (!groups) {
+      groups = new Map();
+      projects.set(project, groups);
+    }
+    const row = groups.get(group.id);
+    if (row) row.count += 1;
+    else groups.set(group.id, { group, count: 1 });
+  }
+  return (
+    <section className="rt-focus rt-project-groups" aria-label={t("routes.focus")}>
+      <header>
+        <b>{t("routes.focus")}</b>
+        <input
+          ref={input}
+          type="search"
+          value={query}
+          aria-label={t("routes.groupSearch")}
+          placeholder={t("routes.groupSearch")}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (query) setQuery("");
+            else onClose();
+          }}
+        />
+        <button type="button" onClick={() => onChange([])} disabled={!selected.length}>
+          {t("routes.focusReset")}
+        </button>
+        <button
+          type="button"
+          className="rt-focus-close"
+          aria-label={t("detail.close")}
+          onClick={onClose}
+        >
+          <XIcon size={14} />
+        </button>
+      </header>
+      <div className="rt-focus-list">
+        {[...projects]
+          .sort(([a], [b]) => projectLabel(a).localeCompare(projectLabel(b)))
+          .map(([project, groups]) => {
+            const label = projectLabel(project);
+            const expanded = !collapsed.has(project);
+            return (
+              <section key={project}>
+                <h3>
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    aria-label={t(expanded ? "routes.collapseProject" : "routes.expandProject", {
+                      project: label,
+                    })}
+                    onClick={() => {
+                      const next = new Set(collapsed);
+                      if (expanded) next.add(project);
+                      else next.delete(project);
+                      setCollapsed(next);
+                    }}
+                  >
+                    {expanded ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+                    <span>{label}</span>
+                    <small>{t("routes.groupCount", { count: groups.size })}</small>
+                  </button>
+                </h3>
+                {expanded &&
+                  [...groups.values()].map(({ group, count }) => (
+                    <label key={group.id}>
+                      <input
+                        type="checkbox"
+                        checked={selected.includes(group.id)}
+                        onChange={(event) =>
+                          onChange(
+                            event.target.checked
+                              ? [...selected, group.id]
+                              : selected.filter((id) => id !== group.id),
+                          )
+                        }
+                      />
+                      <span>{group.name || t("group.default")}</span>
+                      <small>{t("routes.stops", { count })}</small>
+                    </label>
+                  ))}
+              </section>
+            );
+          })}
+        {!projects.size && <p>{t("filter.noResults")}</p>}
+      </div>
+    </section>
+  );
+}
 
 export function TaskBoardRouteFocus({
   groups,
