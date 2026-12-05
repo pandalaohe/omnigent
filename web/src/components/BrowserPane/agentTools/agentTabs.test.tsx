@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/sessionsApi", () => ({
   getSessionSlim: async (id: string) => ({ id, labels: { "omnigent.browser_agent_tools": "on" } }),
 }));
-import { emitBrowserActionRequest } from "@/lib/browserActionBus";
+import { emitBrowserActionClaimed, emitBrowserActionRequest } from "@/lib/browserActionBus";
 import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
@@ -229,12 +229,13 @@ describe("the agent's tab", () => {
     expect(result.current.selected).toBe(agentTab);
     act(() => result.current.add());
     expect(agentBrowserTabId("s-agent")).toBe(agentTab);
-    act(() =>
+    act(() => {
       emitBrowserActionRequest(
         { type: "browser_action_request", actionId: "nav", action: "navigate", args: {} },
         "s-agent",
-      ),
-    );
+      );
+      emitBrowserActionClaimed("s-agent", agentTab);
+    });
     expect(result.current.selected).toBe(agentTab);
     expect((await relay("s-agent", "tabs", { action: "select", tab_id: "missing" })).ok).toBe(
       false,
@@ -435,11 +436,25 @@ describe("browser_tabs list", () => {
     const id = "s-list";
     const here = await newTab(id);
     const there = await newTab(id);
+    const hereView = browserViewId(id, here);
     desktop.browserHasView = vi.fn(async (viewId: string) =>
-      viewId === browserViewId(id, here)
+      viewId === hereView
         ? { exists: true, url: "https://here.example/", title: "Here" }
         : { exists: false, elsewhere: true, url: "https://there.example/", title: "There" },
     );
+    desktop.browserPerformAction = vi.fn(async (viewId: string, action: string) => {
+      if (action === "check_page") {
+        return {
+          ok: true,
+          result: JSON.stringify(
+            viewId === hereView
+              ? { url: "https://here.example/", title: "Here" }
+              : { url: "https://there.example/", title: "There" },
+          ),
+        };
+      }
+      return { ok: true, result: "{}" };
+    });
     const listed = await relay(id, "tabs", { action: "list" });
     expect(listed.data).toEqual({
       tabs: [

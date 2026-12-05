@@ -516,7 +516,7 @@ describe("CommentsPanel emoji shortcodes", () => {
     renderGated({ canEdit: true, comments: [makeCommentWithBody("c1", "Ship it :rocket:")] });
     expect(screen.getByText("Ship it 🚀")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit this comment" }));
     expect(screen.getByRole("textbox")).toHaveValue("Ship it :rocket:");
   });
 });
@@ -801,7 +801,9 @@ describe("CommentsPanel unsent drafts", () => {
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(onAddComment).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(composer, { key: "Enter" });
-    fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+    const submitButton = screen.getByRole("button", { name: "Saving…" });
+    expect(submitButton).toBeDisabled();
+    fireEvent.click(submitButton);
     expect(onAddComment).toHaveBeenCalledTimes(1);
 
     await act(async () => {

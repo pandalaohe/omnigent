@@ -444,6 +444,7 @@ describe("focusTokenInComposer", () => {
     tail.value = "tail";
     const quoteField = document.createElement("textarea");
     quoteField.setAttribute("aria-label", "Reply text before quote 1");
+    quoteField.setAttribute("data-composer-input", "");
     quoteField.value = "q [image 1] x";
     document.body.append(tail, quoteField);
     try {

@@ -3066,8 +3066,8 @@ describe("SettingsPage", () => {
       id: "conv_archived",
       archived: false,
     });
-    // Unarchiving opens the restored session (the mock mutate runs onSuccess).
-    expect(screen.getByTestId("location").textContent).toBe("/c/conv_archived");
+    await act(async () => {});
+    expect(screen.getByTestId("location").textContent).toBe("/settings/archived");
   });
 
   it("moves keyboard focus into the transcript when Return opens a row", async () => {
@@ -3393,6 +3393,9 @@ describe("SettingsPage", () => {
         if (pathname === `/v1/projects/${last.id}` && init?.method === "DELETE") {
           projects = projects.filter(({ id }) => id !== last.id);
           return new Response(null, { status: 204 });
+        }
+        if (pathname === `/v1/projects/${last.id}/tickets:delete-all`) {
+          return Response.json({ deleted: 0, removed_rows: 0, remaining: 0 });
         }
         if (pathname !== "/v1/projects") return Response.json({});
         requests.push(url);

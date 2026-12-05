@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { QuickPick } from "@/components/ui/quick-pick";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { EmbeddedProvider } from "@/lib/embedded";
+import { writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
 import type * as NativeBridgeModule from "@/lib/nativeBridge";
 import { setEmbedRoot } from "@/lib/host";
 
@@ -29,6 +30,7 @@ afterEach(() => {
   navigate.mockReset();
   target.route = "/";
   shell.native = false;
+  localStorage.clear();
   document.body.innerHTML = "";
 });
 
@@ -188,6 +190,10 @@ describe("useNewSessionHotkey with an open pick list (native Windows/Linux)", ()
 
   it("leaves Ctrl-N to the list's field, and still starts a session elsewhere", () => {
     shell.native = true;
+    writeShortcutPreference("newSession", {
+      common: [{ code: "KeyN", modifiers: ["control"] }],
+      platformOverrides: {},
+    });
     renderHook(() => useNewSessionHotkey(true, false));
     const field = document.createElement("input");
     field.setAttribute("data-pick-list-input", "");
@@ -249,6 +255,10 @@ describe("useNewSessionHotkey with a real QuickPick (native Windows/Linux)", () 
 
   it("still starts a session from a sidebar search that shows no list yet", () => {
     shell.native = true;
+    writeShortcutPreference("newSession", {
+      common: [{ code: "KeyN", modifiers: ["control"] }],
+      platformOverrides: {},
+    });
     render(<PickerBesideHotkey label="Search settings" presentation="sidebar" rows={["Theme"]} />);
     pressCtrlNIn("Search settings");
     expect(navigate).toHaveBeenCalledOnce();

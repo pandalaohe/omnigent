@@ -247,6 +247,7 @@ function viewerElement(
         ownsFindShortcut={opts.ownsFindShortcut}
         searchInputRef={noopRef}
         viewMode={opts.viewMode ?? "source"}
+        tocOpen={opts.tocOpen}
         onRequestEditMode={opts.onRequestEditMode}
         previewKey={opts.previewKey}
       />

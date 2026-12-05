@@ -34,6 +34,7 @@ import { useViewModeToggleHotkey } from "@/hooks/useViewModeToggleHotkey";
 import { useVoiceDictationHotkey } from "@/hooks/useVoiceDictationHotkey";
 import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
 import { registerFindSurface } from "@/lib/findRouting";
+import { writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
 import type * as HotkeysModule from "@/lib/hotkeys";
 import type * as NativeBridgeModule from "@/lib/nativeBridge";
 import { type Chord, chordKeyLabel } from "@/lib/shortcuts/chord";
@@ -362,19 +363,18 @@ const HANDLERS: Partial<Record<ShortcutId, HandlerCase>> = {
   "sidebar.right": spyCase((spy) =>
     renderHook(() => useSidebarToggleHotkeys({ onToggleRight: spy })),
   ),
-  "workspace.tab": spyCase((spy) => {
-    const select = {
-      current: () => {
-        spy();
-        return true;
-      },
-    };
-    renderHook(() =>
-      useWorkspaceTabHotkeys(() => {
-        select.current();
-      }, true),
-    );
-  }),
+  "workspace.tab": {
+    mount: (chordIndex) => {
+      const tabNumber = (chordIndex + 1) as 1 | 2 | 3 | 4;
+      writeShortcutPreference(`selectWorkspaceTab${tabNumber}`, {
+        common: [{ code: `Digit${tabNumber}`, modifiers: [shell.mac ? "control" : "alt"] }],
+        platformOverrides: {},
+      });
+      const spy = vi.fn();
+      renderHook(() => useWorkspaceTabHotkeys(spy, true));
+      return () => spy.mock.calls.some(([called]) => called === tabNumber);
+    },
+  },
   "terminal.new": spyCase((spy) => renderHook(() => useNewShellHotkey(spy))),
   "model.picker": spyCase((spy) => renderHook(() => useModelPickerHotkey(spy))),
   "model.cycle": spyCase((spy) =>
@@ -494,12 +494,15 @@ interface ChordPress {
 /** Every chord each window-level binding has, in every shell its case runs in. */
 const CHORD_PRESSES: ChordPress[] = appBindings.flatMap(({ id }) =>
   environmentsOf(id).flatMap((environment) =>
-    activeShortcutChords(id, environment).map((chord, chordIndex) => ({
-      id,
-      environment,
-      chordIndex,
-      chord,
-    })),
+    activeShortcutChords(id, environment)
+      // MOD-s11 replaces fixed 1..9 workspace tab defaults with configurable slots 1..4.
+      .filter((_, chordIndex) => !(id === "workspace.tab" && chordIndex >= 4))
+      .map((chord, chordIndex) => ({
+        id,
+        environment,
+        chordIndex,
+        chord,
+      })),
   ),
 );
 

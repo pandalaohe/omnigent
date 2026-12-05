@@ -4532,6 +4532,21 @@ function ArchivedSection() {
   );
 }
 
+function useLocationCheckpoint(): () => () => boolean {
+  const { key } = useLocation();
+  const currentKey = useRef<string | null>(key);
+  useEffect(() => {
+    currentKey.current = key;
+    return () => {
+      currentKey.current = null;
+    };
+  }, [key]);
+  return useCallback(() => {
+    const keyAtCheckpoint = currentKey.current;
+    return () => keyAtCheckpoint !== null && currentKey.current === keyAtCheckpoint;
+  }, []);
+}
+
 function ArchivedListPane({
   selectedConversationId,
   autoSelectFirst,
@@ -4543,6 +4558,7 @@ function ArchivedListPane({
 }) {
   const location = useLocation();
   const expiryControls = useRef<HTMLDetailsElement>(null);
+  const locationCheckpoint = useLocationCheckpoint();
   useLayoutEffect(() => {
     const target = parseSettingsHash(location.hash);
     const part = target?.part ?? ARCHIVED_SESSIONS_ENTRY.focus;
@@ -4833,6 +4849,7 @@ function ArchivedListPane({
                     onToggleSelected={toggleSelected}
                     isActive={selectedConversationId === conv.id}
                     onOpen={onSelectConversation}
+                    locationCheckpoint={locationCheckpoint}
                   />
                 ))}
               </ul>
@@ -5159,6 +5176,7 @@ function ArchivedRow({
   onToggleSelected,
   isActive,
   onOpen,
+  locationCheckpoint,
 }: {
   conversation: Conversation;
   projectName?: string;
@@ -5171,6 +5189,7 @@ function ArchivedRow({
   onToggleSelected: (id: string) => void;
   isActive: boolean;
   onOpen: (conversation: Conversation) => void;
+  locationCheckpoint: () => () => boolean;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -5421,12 +5440,15 @@ function ArchivedRow({
                   data-settings-row-action="unarchive"
                   data-testid="unarchive-conversation"
                   disabled={busy}
-                  onClick={() =>
-                    archive.mutate(
-                      { id: conversation.id, archived: false },
-                      { onSuccess: () => navigate(`/c/${conversation.id}`) },
-                    )
-                  }
+                  onClick={() => {
+                    const stillOnArchived = locationCheckpoint();
+                    void archive.mutateAsync({ id: conversation.id, archived: false }).then(
+                      () => {
+                        if (stillOnArchived()) navigate(`/c/${conversation.id}`);
+                      },
+                      () => undefined,
+                    );
+                  }}
                 >
                   <ArchiveRestoreIcon className="size-4" />
                 </Button>

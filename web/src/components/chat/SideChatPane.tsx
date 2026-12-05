@@ -1587,7 +1587,10 @@ function SideChatComposer({
             ...(viewingDismissed !== undefined ? { viewingDismissed } : {}),
           }
         : undefined;
-      enqueueMessage(base.text, base.sendFiles, base.parts, base.replyDraft, childId, queueMeta);
+      enqueueMessage(base.text, base.sendFiles, base.parts, base.replyDraft, childId, {
+        ...queueMeta,
+        drainInStore: true,
+      });
       return;
     }
     const { outgoing: immediate, viewingBaseDraft } =

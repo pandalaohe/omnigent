@@ -2872,7 +2872,12 @@ describe("side chat closed by the server", () => {
 });
 
 describe("side-chat context ring", () => {
-  const renderWithTooltips = (ui: ReactNode) => renderPane(<TooltipProvider>{ui}</TooltipProvider>);
+  const renderWithTooltips = (ui: ReactNode) =>
+    renderPane(
+      <MemoryRouter>
+        <TooltipProvider>{ui}</TooltipProvider>
+      </MemoryRouter>,
+    );
 
   it("hides the ring while the side chat matches the main chat's usage", () => {
     useChatStore.setState({ contextWindow: 1000, tokensUsed: 400 });

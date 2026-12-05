@@ -2755,7 +2755,7 @@ describe("PullRequestPanel", () => {
     expect(screen.getByText(/Only the session’s owner can change/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Unlink PR" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Link a PR" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Refresh pull requests" })).toBeEnabled();
 
     state.info = { isLoading: true, error: null, isFetching: true };
     rerender(<PullRequestPanel conversationId="conv_1" />);
