@@ -54,32 +54,67 @@ export function boardAttention(
     running: AttentionRow[] = [];
   const asOf = new Date(now).toISOString();
   const isRecent = (at: number) => now - DAY <= at && at <= now;
-  const seenPrompts = new Set<string>();
-  for (const row of native) {
-    const session = supplied.get(row.id)!;
-    if (session.status === "archived") continue;
-    const actionable = row.pending_approval_ids && new Set(row.pending_approval_ids);
-    for (const raw of row.pending_elicitations ?? []) {
-      const event = parseEvent("response.elicitation_request", raw);
-      if (
-        event?.type !== "elicitation_request" ||
-        event.triage?.state === "offered" ||
-        (actionable && !actionable.has(event.elicitationId)) ||
-        seenPrompts.has(event.elicitationId)
-      )
-        continue;
-      const origin = supplied.get(event.targetSessionId ?? row.id);
-      if (origin?.status === "archived") continue;
-      seenPrompts.add(event.elicitationId);
-      const target = origin && nativeById.has(origin.id) ? origin : session;
-      waiting.push({
-        id: event.elicitationId,
-        text: event.message || t("session.waiting"),
-        caption: [target.title, target.host].filter(Boolean).join(" · "),
-        session: target,
-      });
+  const linked = new Map<string, BoardTask[]>();
+  for (const task of tasks) {
+    const ids = new Set([
+      ...(task["omnigent.ai:sourceDisplay"]?.sessions ?? []).map((session) => session.id),
+      ...(task["omnigent.ai:workedBy"] ?? []).map((span) => span.session),
+    ]);
+    for (const id of ids) {
+      const current = linked.get(id);
+      if (current) current.push(task);
+      else linked.set(id, [task]);
     }
   }
+  const promptSession = (id: string) => {
+    const session = supplied.get(id);
+    const taskLinks = linked.get(id);
+    return nativeById.has(id) &&
+      session?.status !== "archived" &&
+      (!taskLinks || taskLinks.some(isOpenTask))
+      ? session
+      : undefined;
+  };
+  const indexed = new Map<string, DisplaySession>();
+  for (const row of native) {
+    const session = promptSession(row.id);
+    if (!session) continue;
+    for (const id of row.pending_approval_ids ?? []) indexed.set(id, session);
+  }
+  const waitingById = new Map<string, AttentionRow>();
+  const invalidOrigins = new Set<string>();
+  const addPrompt = (id: string, text: string, session: DisplaySession) =>
+    waitingById.set(id, {
+      id,
+      text,
+      caption: [session.title, session.host].filter(Boolean).join(" · "),
+      session,
+    });
+  for (const row of native) {
+    if (supplied.get(row.id)?.status === "archived") continue;
+    for (const [isCurrent, events] of [
+      [true, row.pending_elicitations],
+      [false, row.previous_pending_elicitations],
+    ] as const) {
+      for (const raw of events ?? []) {
+        const event = parseEvent("response.elicitation_request", raw);
+        if (event?.type !== "elicitation_request") continue;
+        const id = event.elicitationId;
+        const origin = promptSession(event.targetSessionId ?? row.id);
+        if (!origin) {
+          invalidOrigins.add(id);
+          continue;
+        }
+        if (waitingById.has(id)) continue;
+        if (!indexed.has(id) && (!isCurrent || event.triage?.state === "offered")) continue;
+        addPrompt(id, event.message || t("session.waiting"), origin);
+      }
+    }
+  }
+  for (const [id, session] of indexed)
+    if (!waitingById.has(id) && !invalidOrigins.has(id))
+      addPrompt(id, t("session.waiting"), session);
+  waiting.push(...waitingById.values());
   for (const session of supplied.values()) {
     if (session.status === "archived") continue;
     const linkedTask = sourceTasks.get(session.id);
@@ -99,6 +134,8 @@ export function boardAttention(
       ? silent.has(session.id)
       : observation.state === "stale";
     const lastActivity = Date.parse(session.lastActivityAt);
+    const ended = nativeById.get(session.id)?.labels?.["omnigent.last_task_error_at"];
+    const failureTime = ended ? Number(ended) * 1000 : Date.parse(session.endedAt ?? "");
     if (!linkedTask || isOpenTask(linkedTask)) {
       if (stale && isRecent(Date.parse(session.lastActivityAt) + HOUR / 3))
         anomalies.push({
@@ -122,10 +159,7 @@ export function boardAttention(
           caption,
           ...target,
         });
-      if (
-        session.nativeStatus === "failed" &&
-        isRecent(Date.parse(session.endedAt ?? session.lastActivityAt))
-      )
+      if (session.nativeStatus === "failed" && isRecent(failureTime))
         anomalies.push({
           id: `${session.id}:failed`,
           text: t("session.failed"),
@@ -160,10 +194,13 @@ export function boardAttention(
         caption,
         task,
       });
-    if (
-      display?.state === "failed" &&
-      isRecent(Date.parse(task.progressUpdated ?? display.lastActivity ?? task.updated ?? ""))
-    )
+    const failureTime = Math.max(
+      Date.parse(task.progressUpdated ?? "") || 0,
+      ...(display?.events ?? [])
+        .filter((event) => event.kind === "outcome" && event.outcome === "failed")
+        .map((event) => Date.parse(event.at) || 0),
+    );
+    if (display?.state === "failed" && isRecent(failureTime))
       anomalies.push({
         id: `${taskIdentity(task)}:failed`,
         text: display?.need || task.description || caption,

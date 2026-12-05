@@ -331,6 +331,69 @@ it("counts only open tasks waiting on the user or reporting a recent exception",
   expect(result.anomalies.map((row) => row.task?.uid)).toEqual(["open-fresh"]);
 });
 
+it("keeps a newly read prompt and excludes closed links and unverifiable mirrors", () => {
+  const prompt = (id: string, target_session_id?: string) => ({
+    elicitation_id: id,
+    params: { message: id, target_session_id },
+  });
+  const result = boardAttention(
+    [
+      {
+        uid: "closed",
+        progress: "completed",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:workedBy": [{ session: "closed", from: "2026-11-11T04:00:00Z" }],
+      },
+    ],
+    [
+      { id: "closed", status: "idle", pending_elicitations: [prompt("closed prompt")] },
+      { id: "archived", status: "idle", archived: true },
+      {
+        id: "parent",
+        status: "idle",
+        pending_approval_ids: ["archived mirror", "unknown mirror"],
+        pending_elicitations: [
+          prompt("archived mirror", "archived"),
+          prompt("unknown mirror", "unknown"),
+          prompt("new prompt"),
+        ],
+      },
+    ],
+    new Set(),
+  );
+  expect(result.waiting.map((row) => row.text)).toEqual(["new prompt"]);
+});
+
+it("uses a failure transition timestamp across later session and task edits", () => {
+  const now = Date.parse("2026-11-12T04:00:00Z");
+  const task: BoardTask = {
+    uid: "old-task",
+    "omnigent.ai:source": "example",
+    updated: new Date(now).toISOString(),
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      state: "failed",
+      lastActivity: new Date(now).toISOString(),
+    },
+  };
+  const result = boardAttention(
+    [task],
+    [
+      { id: "old", status: "failed", updated_at: now / 1000, ended_at: now / 1000 - 90_000 },
+      { id: "unknown", status: "failed", updated_at: now / 1000 },
+      {
+        id: "recent",
+        status: "failed",
+        updated_at: now / 1000,
+        labels: { "omnigent.last_task_error_at": String(now / 1000 - 60) },
+      },
+    ],
+    new Set(),
+    now,
+  );
+  expect(result.anomalies.map((row) => row.id)).toEqual(["recent:failed"]);
+});
+
 it("keeps same-brand quota accounts distinct only when both occupy a visible slot", () => {
   const base = usageBoardData().accounts[0];
   const accounts = ["Claude Code（Team）", "Claude Code (Personal)", "Codex (Work)"].map(

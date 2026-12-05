@@ -61,6 +61,7 @@ import {
   mapRelations,
   mapScene,
   routeAttention,
+  routeClosureMoment,
   routeMoment,
   routeQueued,
   routeState,
@@ -606,8 +607,8 @@ export function TaskBoardRoutes({
                 pins.tasks.includes(taskIdentity(task))
               )
                 return true;
-              const closed = task.progressUpdated ?? task["omnigent.ai:closedSeen"];
-              return !closed || Date.parse(closed) >= now - boardHours * HOUR;
+              const closed = routeClosureMoment(task);
+              return closed === undefined || closed >= now - boardHours * HOUR;
             }
             if (level === "segment") return true;
             if (routeQueued(task)) return nowOn && level === "station";
@@ -615,8 +616,13 @@ export function TaskBoardRoutes({
             return moment !== undefined && moment >= view.from && moment <= view.to;
           }),
         }))
-        .filter((group) => group.tasks.length > 0),
-    [groups, focus, mode, now, boardHours, level, nowOn, view, pins, unfinished],
+        .filter((group) =>
+          mode === "time" && level === "segment"
+            ? mapDensity(group.tasks, view, width - gutter, now).length > 0
+            : group.tasks.length > 0,
+        )
+        .sort((a, b) => Number(b.tasks.some(isOpenTask)) - Number(a.tasks.some(isOpenTask))),
+    [groups, focus, mode, now, boardHours, level, nowOn, view, pins, unfinished, width, gutter],
   );
   const isExpanded = useCallback(
     (source: string) =>
@@ -639,7 +645,13 @@ export function TaskBoardRoutes({
       ...selectedGroups.map((group) => group.source),
       ...(mode === "time" && level === "segment"
         ? sources
-            .filter((source) => densityCaches[source.id]?.display.closedDays?.length)
+            .filter((source) => {
+              const cache = densityCaches[source.id];
+              return (
+                cache?.display.closedDays?.length &&
+                mapDensity([], view, width - gutter, now, cache).length
+              );
+            })
             .map((source) => source.id)
         : []),
     ]),
@@ -839,7 +851,10 @@ export function TaskBoardRoutes({
         };
       },
       measureLabel,
-      { compact, important: routeAttention },
+      {
+        compact,
+        important: (task) => routeAttention(task) || pins.tasks.includes(taskIdentity(task)),
+      },
     );
     return { ...scene, height: top + scene.grown };
   }, [

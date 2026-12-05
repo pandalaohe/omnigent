@@ -55,6 +55,7 @@ def test_task_board_display_switch_and_source_list(
     browser_contract.json("/v1/me", preferences)
     browser_contract.json("/v1/me/preferences", preferences)
     browser_contract.json("/v1/me/preferences/session_navigation", save, method="PATCH")
+    browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": True})
     browser_contract.json(
         "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
     )
@@ -185,6 +186,7 @@ def test_task_board_display_switch_and_source_list(
                     "@type": "Task",
                     "uid": "drop",
                     "updated": datetime.now(UTC).isoformat(),
+                    "progressUpdated": datetime.now(UTC).isoformat(),
                     "title": "Drop the legacy endpoint",
                     "progress": "cancelled",
                     "omnigent.ai:source": "example",
@@ -284,10 +286,8 @@ def test_task_board_display_switch_and_source_list(
             calls.append(request) if urlparse(request.url).path.startswith("/v1/") else None
         ),
     )
-    if width < 768:
-        page.get_by_role("button", name="Back to settings menu", exact=True).click()
-    page.get_by_role("link", name="Back", exact=True).click()
-    expect(page).to_have_url(appearance_url + "/task-board")
+    expect(toggle).to_be_checked()
+    page.goto(appearance_url + "/task-board")
     if width < 768:
         page.get_by_role("button", name="Open sidebar", exact=True).click()
     page.get_by_role("link", name="Task board", exact=True).click()
@@ -344,7 +344,9 @@ def test_task_board_display_switch_and_source_list(
             "grid-template-columns", re.compile(r".+ .+")
         )
     detail.get_by_role("button", name="Close", exact=True).click()
-    region.get_by_role("radio", name="All", exact=True).click()
+    scope = page.get_by_role("radiogroup", name="Rows shown", exact=True)
+    expect(scope.get_by_role("radio", name="Unfinished", exact=True)).to_be_checked()
+    scope.get_by_role("radio", name="All", exact=True).click()
     region.get_by_role(
         "button", name=re.compile(r"^Drop the legacy endpoint(?:\s+Completed.*)?$")
     ).first.click()

@@ -239,6 +239,22 @@ it("continues a group's rail from the window edge when its earlier stop is outsi
   expect(view.container.querySelector(".rt-rail")!.getAttribute("x1")).toBe("208");
   expect(screen.queryByText("Task 1")).toBeNull();
 });
+it("uses closure time and drops empty segment groups before paginating", () => {
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const tasks = rows(13).map((task, index): BoardTask => ({
+    ...task,
+    "omnigent.ai:group": { id: `group-${index}`, name: `Group ${index}` },
+    progressUpdated: new Date(index === 12 ? now - DAY / 2 : now - 100 * DAY).toISOString(),
+    "omnigent.ai:sourceDisplay": { version: 1, lastActivity: new Date(now).toISOString() },
+  }));
+  const view = render(board(tasks, "time", { lodStation: 0.25, lodPhase: 1 }));
+  const map = view.container.querySelector(".rt-map")!;
+  expect(map.querySelector(".rt-lane.rt-source")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
+  expect(screen.getByRole("heading", { name: "Group 12" })).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Group 0" })).toBeNull();
+  expect(within(map as HTMLElement).queryByRole("button", { name: "Next page" })).toBeNull();
+});
 it("refreshes directional phone relation counts when tasks change", () => {
   vi.spyOn(Date, "now").mockReturnValue(now);
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(390);

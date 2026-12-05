@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   tasks: vi.fn(),
   sessions: [] as BoardSession[],
   prompts: {} as Record<string, unknown[]>,
+  failedPrompts: new Set<string>(),
   quota: null as UsageOverview | null,
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => mocks.info }));
@@ -74,6 +75,7 @@ beforeEach(() => {
   mocks.tasks.mockReset();
   mocks.sessions = [];
   mocks.prompts = {};
+  mocks.failedPrompts.clear();
   mocks.quota = null;
   sockets.length = 0;
   localStorage.clear();
@@ -109,6 +111,8 @@ beforeEach(() => {
       });
     if (url.pathname.startsWith("/v1/sessions/")) {
       const id = url.pathname.split("/").at(-1)!;
+      if (url.searchParams.get("include_live_status") === "false" && mocks.failedPrompts.has(id))
+        return Response.json({}, { status: 503 });
       return Response.json({
         ...mocks.sessions.find((session) => session.id === id),
         pending_elicitations: mocks.prompts[id] ?? [],
@@ -549,14 +553,70 @@ it("counts user-visible cards once and updates after a parent passes an approval
 
   parent.pending_approval_ids = ["question", "approval"];
   child.pending_approval_ids = ["approval"];
-  mocks.prompts.parent = [question, approval("passed")];
-  mocks.prompts.child = [approval("passed")];
+  // The list saw the handoff before either of the snapshots.
   act(() => sockets[0].onmessage?.({ data: JSON.stringify({ type: "changed" }) }));
   expect(await waiting.findByRole("link", { name: /Approve the operation/ })).toHaveAttribute(
     "href",
     "/c/child",
   );
   expect(waiting.getAllByRole("link")).toHaveLength(2);
+});
+it("shows named fallbacks, retains usable prompt text and fetches only changed revisions", async () => {
+  enableBoard();
+  const count = 6;
+  const rows = Array.from({ length: count }, (_, index) => ({
+    id: `session-${index}`,
+    title: `Session ${index}`,
+    status: "idle",
+    updated_at: 10,
+    pending_approval_ids: [`prompt-${index}`],
+    pending_elicitation_key: "initial",
+  }));
+  mocks.sessions = rows;
+  for (const [index, row] of rows.entries())
+    mocks.prompts[row.id] = [
+      { elicitation_id: `prompt-${index}`, params: { message: `Question ${index}` } },
+    ];
+  mocks.failedPrompts.add("session-0");
+  const promptReads = () =>
+    mocks.fetch.mock.calls.filter(([path]) => path.includes("include_live_status=false"));
+  const refresh = async () => {
+    const reads = mocks.fetch.mock.calls.filter(([path]) =>
+      path.startsWith("/v1/sessions?"),
+    ).length;
+    act(() => sockets[0].onmessage?.({ data: JSON.stringify({ type: "changed" }) }));
+    await waitFor(() =>
+      expect(
+        mocks.fetch.mock.calls.filter(([path]) => path.startsWith("/v1/sessions?")).length,
+      ).toBeGreaterThan(reads),
+    );
+    await waitFor(() =>
+      expect(clients[0].isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0),
+    );
+  };
+  renderBoard();
+  fireEvent.click(await screen.findByRole("button", { name: "6 Waiting on me" }));
+  const waiting = within(screen.getByRole("region", { name: "Waiting on me" }));
+  expect(await waiting.findByRole("link", { name: /Question 5/ })).toBeTruthy();
+  expect(waiting.getByRole("link", { name: /Waiting.*Session 0/ })).toHaveAttribute(
+    "href",
+    "/c/session-0",
+  );
+  expect(promptReads()).toHaveLength(count);
+
+  rows.forEach((row) => {
+    row.updated_at += 1;
+  });
+  await refresh();
+  expect(promptReads()).toHaveLength(count);
+
+  mocks.failedPrompts.add("session-1");
+  rows[1].pending_elicitation_key = "changed";
+  rows[1].pending_approval_ids = ["prompt-1", "new-prompt"];
+  await refresh();
+  await waitFor(() => expect(promptReads()).toHaveLength(count + 1));
+  expect(waiting.getByRole("link", { name: /Question 1/ })).toBeTruthy();
+  expect(waiting.getByRole("link", { name: /Waiting.*Session 1/ })).toBeTruthy();
 });
 it("keeps native sessions usable with no source and retries a failed source read", async () => {
   enableBoard();

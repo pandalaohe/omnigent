@@ -53,7 +53,16 @@ export function routeState(task: BoardTask): RouteState {
 export const routeAttention = (task: BoardTask) =>
   ["running", "user", "failed"].includes(routeState(task));
 export const routeQueued = (task: BoardTask) => ["queued", "blocked"].includes(routeState(task));
+export function routeClosureMoment(task: BoardTask): number | undefined {
+  const timestamp =
+    task.progressUpdated ??
+    task["omnigent.ai:closedSeen"] ??
+    task["omnigent.ai:sourceDisplay"]?.historyState?.end;
+  const moment = Date.parse(timestamp ?? "");
+  return Number.isFinite(moment) ? moment : undefined;
+}
 export function routeMoment(task: BoardTask, now: number): number | undefined {
+  if (!isOpenTask(task)) return routeClosureMoment(task);
   if (["running", "user"].includes(routeState(task))) return now;
   const display = task["omnigent.ai:sourceDisplay"];
   const supplied = [
@@ -619,7 +628,10 @@ export function mapDensity(
   for (const task of tasks) {
     if (closedDays?.length && !isOpenTask(task)) continue;
     const historical = task["omnigent.ai:sourceDisplay"]?.historyState;
-    const at = historical ? Date.parse(historical.end ?? historical.last) : routeMoment(task, now);
+    const at =
+      historical && isOpenTask(task)
+        ? Date.parse(historical.end ?? historical.last)
+        : routeMoment(task, now);
     if (at !== undefined && !routeQueued(task)) put(at, 1, task);
   }
   return [...buckets.values()].sort((a, b) => a.from - b.from);

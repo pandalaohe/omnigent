@@ -103,6 +103,35 @@ it("persists and removes a group pin in place", () => {
   expect(screen.getByRole("heading", { name: "Group stale" })).toBeTruthy();
 });
 
+it("keeps an unfinished group visible before ten more recent closed-only groups", () => {
+  const open = Array.from({ length: 30 }, (_, index) =>
+    card(`open-${index}`, "shelved", { progress: "in-process" }),
+  );
+  const closed = Array.from({ length: 10 }, (_, index) =>
+    card(`closed-${index}`, `closed-${index}`, {
+      progress: "completed",
+      progressUpdated: new Date(now).toISOString(),
+      updated: new Date(now).toISOString(),
+    }),
+  );
+  render(board([...closed, ...open]));
+  expect(screen.getByRole("heading", { name: "Group shelved" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("radio", { name: "All" }));
+  expect(screen.getByRole("heading", { name: "Group shelved" })).toBeTruthy();
+});
+
+it("keeps a pinned queued task as a station in a crowded open group", () => {
+  const queued = Array.from({ length: 30 }, (_, index) => card(`queued-${index}`, "crowded"));
+  localStorage.setItem(
+    ROUTE_VIEW_KEY,
+    JSON.stringify({
+      pins: { tasks: [JSON.stringify(["work", "queued-15"])] },
+    }),
+  );
+  const { container } = render(board(queued));
+  expect(container.querySelector('.rt-stop[data-route-task="queued-15"]')).toBeTruthy();
+});
+
 it("starts with compact rows and keeps the taller final rows once chosen", () => {
   const view = render(board(tasks));
   const lane = () =>
