@@ -278,7 +278,10 @@ function rowMenu(facts: SessionCommandFacts) {
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
-  const items = screen.getAllByRole("menuitem");
+  const FORK_ROW_ONLY_MENU_LABELS = new Set(["Copy session ID", "Mute sounds", "Unmute sounds"]);
+  const items = screen
+    .getAllByRole("menuitem")
+    .filter((item) => !FORK_ROW_ONLY_MENU_LABELS.has(item.textContent?.trim() ?? ""));
   const name = (item: HTMLElement) => item.textContent?.trim() ?? "";
   return {
     names: items.map(name),

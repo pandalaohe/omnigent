@@ -11,6 +11,7 @@ import { PINNED_HOTKEY_DIGITS, usePinnedSessionHotkeys } from "./usePinnedSessio
 const navigate = vi.fn();
 vi.mock("@/lib/routing", () => ({
   useNavigate: () => navigate,
+  useRebasePath: () => (path: string) => path,
 }));
 
 // The chord is platform-aware: plain Cmd+digit in the Electron shell, but
@@ -37,13 +38,15 @@ function press(
 }
 
 /** Render on macOS (⌘) by default; pass isMac=false for the Ctrl (Win/Linux) path. */
-function render(ids: readonly string[], _activeId: string | undefined, isMac = true) {
+function render(ids: readonly string[], activeId: string | undefined, isMac = true) {
+  window.history.replaceState(null, "", activeId ? `/c/${activeId}` : "/");
   return renderHook(() => usePinnedSessionHotkeys(ids, isMac));
 }
 
 beforeEach(() => {
   navigate.mockClear();
   isNativeShell.mockReturnValue(true);
+  window.history.replaceState(null, "", "/");
   document.body.innerHTML = "";
 });
 afterEach(() => {
@@ -53,8 +56,8 @@ afterEach(() => {
 describe("usePinnedSessionHotkeys", () => {
   const ids = ["a", "b", "c"];
 
-  it("exposes ten digits mapping 1–9 then 0", () => {
-    expect(PINNED_HOTKEY_DIGITS).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]);
+  it("exposes nine digits mapping 1–9", () => {
+    expect(PINNED_HOTKEY_DIGITS).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
   });
 
   it("Cmd+1 opens the first pinned session", () => {
@@ -69,11 +72,12 @@ describe("usePinnedSessionHotkeys", () => {
     expect(navigate).toHaveBeenCalledWith("/c/c");
   });
 
-  it("Cmd+0 opens the tenth pinned session", () => {
+  it("leaves Cmd+0 for Actual Size instead of opening a tenth session", () => {
     const ten = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
     render(ten, undefined);
-    press("0");
-    expect(navigate).toHaveBeenCalledWith("/c/j");
+    const e = press("0");
+    expect(navigate).not.toHaveBeenCalled();
+    expect(e.defaultPrevented).toBe(false);
   });
 
   it("Cmd+9 opens the ninth pinned session", () => {
@@ -141,12 +145,11 @@ describe("usePinnedSessionHotkeys", () => {
     expect(e.defaultPrevented).toBe(true);
   });
 
-  it("only maps the first ten: an 11th pinned session has no shortcut", () => {
-    const eleven = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
-    render(eleven, undefined);
-    // No digit maps to index 10, so "k" is unreachable; 0 still lands on the 10th.
+  it("only maps the first nine: a 10th pinned session has no shortcut", () => {
+    const ten = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    render(ten, undefined);
     press("0");
-    expect(navigate).toHaveBeenCalledWith("/c/j");
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it("does nothing when the list is empty", () => {
@@ -194,11 +197,12 @@ describe("usePinnedSessionHotkeys", () => {
     altGraph.mockRestore();
   });
 
-  it("browser: Cmd+Alt+Digit0 opens the tenth pinned session", () => {
+  it("browser: leaves Cmd+Alt+Digit0 alone", () => {
     isNativeShell.mockReturnValue(false);
     const ten = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
     render(ten, undefined);
-    press("º", { metaKey: true, altKey: true }, document.body, "Digit0");
-    expect(navigate).toHaveBeenCalledWith("/c/j");
+    const e = press("º", { metaKey: true, altKey: true }, document.body, "Digit0");
+    expect(navigate).not.toHaveBeenCalled();
+    expect(e.defaultPrevented).toBe(false);
   });
 });

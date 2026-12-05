@@ -35,6 +35,8 @@ const sendCodeBlock = vi.fn(() => true);
 
 const scrollContext = vi.hoisted(() => ({
   current: null as null | {
+    scrollRef: { current: HTMLElement | null };
+    contentRef: { current: HTMLElement | null };
     state: { isAtBottom: boolean; escapedFromLock: boolean; scrollTop: number };
     stopScroll: () => void;
     scrollToBottom: () => void;
@@ -944,7 +946,13 @@ function scrolledPane(lock: { isAtBottom: boolean; escapedFromLock: boolean }) {
   scrollEl.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
   const state = { ...lock, scrollTop: 100 };
   const stopScroll = vi.fn();
-  scrollContext.current = { state, stopScroll, scrollToBottom: vi.fn() };
+  scrollContext.current = {
+    scrollRef: { current: scrollEl },
+    contentRef: { current: null },
+    state,
+    stopScroll,
+    scrollToBottom: vi.fn(),
+  };
   const transcript = (bubbles: Bubble[], loadingMoreHistory = false) => (
     <MemoryRouter>
       {list(false, scrollEl, vi.fn(), false, bubbles, undefined, loadingMoreHistory)}

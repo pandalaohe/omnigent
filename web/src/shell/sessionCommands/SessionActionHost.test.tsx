@@ -306,7 +306,7 @@ describe("SessionActionHost", () => {
     expect(writes.archive).toHaveBeenCalledWith({
       id: "c1",
       archived: true,
-      deleteWorktree: false,
+      keepWorktree: false,
     });
     expect(location()).toBe("/c/c0");
   });
@@ -319,7 +319,7 @@ describe("SessionActionHost", () => {
     expect(writes.archive).toHaveBeenCalledWith({
       id: "c1",
       archived: true,
-      deleteWorktree: false,
+      keepWorktree: false,
     });
     expect(location()).toBe("/");
   });

@@ -287,7 +287,7 @@ describe("AgentBadgeEditor", () => {
   it("opens the 5x8 palette and continuous picker in a bottom sheet on mobile viewports", () => {
     const originalMatchMedia = window.matchMedia;
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-      matches: query === "(max-width: 767.98px)",
+      matches: query === "(max-width: 767.98px)" || query === "(max-width: 1180.98px)",
       media: query,
       onchange: null,
       addEventListener: vi.fn(),

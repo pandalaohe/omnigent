@@ -667,6 +667,7 @@ describe("FilesPageViewer", () => {
       );
       render(
         <FilesPageViewer conversationId="conv_1" path="logs/app.log" active onClose={vi.fn()} />,
+        { wrapper: Providers },
       );
 
       expect(screen.getByTestId("large-text-viewer")).toBeInTheDocument();

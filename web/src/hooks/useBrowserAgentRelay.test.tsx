@@ -11,11 +11,14 @@ vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
   supportsBrowser: () => true,
 }));
 
+import type * as Identity from "@/lib/identity";
 // The relay POSTs claim + result through authenticatedFetch; mock it so we can
 // script the claim response and inspect the result POST body.
 const authenticatedFetch = vi.fn();
-vi.mock("@/lib/identity", () => ({
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof Identity>()),
   authenticatedFetch: (...args: unknown[]) => authenticatedFetch(...args),
+  subscribeIdentity: () => () => {},
 }));
 const getSessionSlim = vi.fn();
 vi.mock("@/lib/sessionsApi", () => ({

@@ -51,7 +51,7 @@ it("shows the actions above a given point for a selection tracked elsewhere", ()
   );
 
   const reply = screen.getByRole("button", { name: "Reply ↵" });
-  expect(reply.parentElement).toHaveStyle({ position: "fixed", left: "120px", top: "80px" });
+  expect(reply.closest("[style]")).toHaveStyle({ position: "fixed", left: "120px", top: "80px" });
   fireEvent.click(reply);
   fireEvent.click(screen.getByRole("button", { name: "Ask in side chat" }));
   fireEvent.click(screen.getByRole("button", { name: "Add comment" }));

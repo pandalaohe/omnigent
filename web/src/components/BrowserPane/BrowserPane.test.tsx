@@ -1059,7 +1059,9 @@ describe("BrowserPane Chrome cookie import", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Import cookies from Chrome" }));
     const dialog = await screen.findByRole("dialog");
     expect(
-      within(dialog).getByText(/Agent-controlled tabs share these cookies and can act as you/),
+      within(dialog).getByText(
+        /save the copy on this desktop and share it with other sessions connected to this server/i,
+      ),
     ).toBeInTheDocument();
   });
 
@@ -1155,8 +1157,10 @@ describe("BrowserPane Chrome cookie import", () => {
       expect(within(dialog).getByRole("combobox", { name: "Chrome profile" })).toHaveTextContent(
         "Work (40)",
       );
-      // The consent text has to say the agent gets every imported site, not one.
-      expect(dialog).toHaveTextContent("can act as you on every imported site.");
+      // The consent text has to say every website's cookies are copied, not one site's.
+      expect(dialog).toHaveTextContent(
+        "Copies every website's cookies from this Chrome profile into this conversation's browser, so sites reuse the sign-ins you already have in Chrome.",
+      );
 
       fireEvent.click(within(dialog).getByRole("button", { name: "Import cookies" }));
 
@@ -1186,7 +1190,9 @@ describe("BrowserPane Chrome cookie import", () => {
       expect(within(dialog).getByRole("combobox", { name: "Chrome profile" })).toHaveTextContent(
         "Work (4)",
       );
-      expect(dialog).toHaveTextContent("can act as you on this site.");
+      expect(dialog).toHaveTextContent(
+        `Copies ${HOST}'s cookies into this conversation's browser, so the site reuses the sign-in you already have in Chrome.`,
+      );
       fireEvent.click(within(dialog).getByRole("button", { name: "Import cookies" }));
 
       await waitFor(() =>

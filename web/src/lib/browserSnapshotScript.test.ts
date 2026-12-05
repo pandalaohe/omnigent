@@ -75,7 +75,7 @@ describe("the page snapshot", () => {
     expect(tree).toContain('- switch "Dark" [checked] [ref=3]');
     expect(tree).toContain('- textbox "Name" [value="Ada"] [ref=4]');
     expect(tree).toContain('- textbox "Note" [value="Hi"] [ref=5]');
-    expect(tree).toContain('- textbox "Secret" [ref=6]');
+    expect(tree).toContain('- textbox "[redacted]" [ref=6]');
     expect(tree).not.toContain("hunter2");
   });
 

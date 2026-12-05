@@ -180,19 +180,23 @@ export function WorkspaceFileFinder({
   }, [onBeforeOpen]);
 
   // Register as the shared file-finder host for this session (FilesPanel, etc.).
-  useFileFinderHost(effectiveSessionId, (request) => {
-    if (request.kind === "text") {
-      setOpen(false);
-      onBeforeOpen?.();
-      onTextSearch?.();
-      return;
-    }
-    if (request.toggle && open && request.query === undefined) {
-      setOpen(false);
-      return;
-    }
-    openFinder(request.query);
-  });
+  useFileFinderHost(
+    effectiveSessionId,
+    (request) => {
+      if (request.kind === "text") {
+        setOpen(false);
+        onBeforeOpen?.();
+        onTextSearch?.();
+        return;
+      }
+      if (request.toggle && open && request.query === undefined) {
+        setOpen(false);
+        return;
+      }
+      openFinder(request.query);
+    },
+    { textSearch: onTextSearch !== undefined },
+  );
 
   // Bind Cmd+P (Ctrl+P on Windows/Linux) anywhere inside the app so it never opens
   // the browser print dialog; when a workspace is active it toggles the file finder.

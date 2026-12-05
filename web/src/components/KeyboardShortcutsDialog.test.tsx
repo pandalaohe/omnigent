@@ -464,12 +464,13 @@ describe("KeyboardShortcutsDialog", () => {
     expect(within(row!).getByText("1…9")).toBeTruthy();
   });
 
-  it("lists Next and Previous session for Ctrl+Tab in Electron with quick_pick_palette on", () => {
+  it("keeps Next and Previous session separate from Switch recent sessions in Electron with quick_pick_palette on", () => {
     isNativeShell.mockReturnValue(true);
     isElectronShell.mockReturnValue(true);
     const { rerender } = render(<KeyboardShortcutsList />);
     expect(keysFor("Switch recent sessions")).toEqual(["Ctrl", "Tab"]);
-    expect(screen.queryByText("Next session")).toBeNull();
+    expect(keysFor("Next session")).toEqual(["Ctrl", "]"]);
+    expect(keysFor("Previous session")).toEqual(["Ctrl", "["]);
 
     quickPickEnabled.mockReturnValue(true);
     rerender(<KeyboardShortcutsList />);

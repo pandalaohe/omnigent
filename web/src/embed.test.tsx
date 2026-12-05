@@ -280,6 +280,8 @@ describe("scopeCss highlight selectors", () => {
         if (selector.includes("::highlight(")) highlights.add(selector);
     });
     expect([...highlights].sort()).toEqual([
+      "::highlight(chat-find)",
+      "::highlight(chat-find-current)",
       "::highlight(diff-review-find-current)",
       "::highlight(md-preview-search)",
       "::highlight(md-preview-search-current)",

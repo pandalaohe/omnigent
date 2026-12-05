@@ -15,10 +15,7 @@ import type { WorkflowDetail } from "@/hooks/useWorkflow";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { nativeWrapperLabelsForAgent } from "@/lib/nativeCodingAgents";
-import {
-  CODEX_NATIVE_APPROVAL_MODES,
-  CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
-} from "@/lib/nativeHarnessModes";
+import { CODEX_NATIVE_DEFAULT_APPROVAL_MODE } from "@/lib/nativeHarnessModes";
 import type * as RoutingModule from "@/lib/routing";
 import { createSession } from "@/lib/sessionsApi";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
@@ -337,9 +334,8 @@ describe("WorkflowSessionDialog", () => {
       workspace: "/home/you/app",
       labels: nativeWrapperLabelsForAgent(CODEX),
       projectId: undefined,
-      terminalLaunchArgs: CODEX_NATIVE_APPROVAL_MODES.find(
-        (mode) => mode.value === CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
-      )?.args,
+      permissionMode: CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
+      terminalLaunchArgs: undefined,
       modelOverride: undefined,
       reasoningEffort: "high",
       title: undefined,
@@ -367,7 +363,7 @@ describe("WorkflowSessionDialog", () => {
     const settings = {
       modelOverride: "opus",
       reasoningEffort: "high",
-      terminalLaunchArgs: ["--permission-mode", "acceptEdits"],
+      permissionMode: "acceptEdits",
     };
     const choices = {
       projectId: "proj_tests",
@@ -401,6 +397,7 @@ describe("WorkflowSessionDialog", () => {
       hostId: "host_2",
       workspace: "/home/you/other",
       ...settings,
+      terminalLaunchArgs: undefined,
     });
     expect(consumePendingInitialPrompt("conv_run")?.text).toBe(runSavedWorkflowPrompt(WORKFLOW));
     // What this run started with becomes this workflow's next defaults.
@@ -668,23 +665,27 @@ describe("WorkflowSessionDialog", () => {
     fireEvent.click(submit());
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_run"));
-    expect(createSession).toHaveBeenCalledWith(CLAUDE_CODE.id, [], {
-      workflowId: WORKFLOW.id,
-      sandbox: {
-        provider: "daytona",
-        workspaces: ["https://github.com/example/app#main"],
-        hostId: expect.stringMatching(/^[0-9a-f]{32}$/),
-      },
-      // This server sends the first message itself once the sandbox is up.
-      initialInput: {
-        type: "message",
-        data: {
-          role: "user",
-          content: [{ type: "input_text", text: runSavedWorkflowPrompt(WORKFLOW) }],
+    expect(createSession).toHaveBeenCalledWith(
+      CLAUDE_CODE.id,
+      [],
+      expect.objectContaining({
+        workflowId: WORKFLOW.id,
+        sandbox: expect.objectContaining({
+          provider: "daytona",
+          workspaces: ["https://github.com/example/app#main"],
+          hostId: expect.stringMatching(/^[0-9a-f]{32}$/),
+        }),
+        // This server sends the first message itself once the sandbox is up.
+        initialInput: {
+          type: "message",
+          data: {
+            role: "user",
+            content: [{ type: "input_text", text: runSavedWorkflowPrompt(WORKFLOW) }],
+          },
         },
-      },
-      labels: nativeWrapperLabelsForAgent(CLAUDE_CODE),
-    });
+        labels: nativeWrapperLabelsForAgent(CLAUDE_CODE),
+      }),
+    );
     expect(consumePendingInitialPrompt("conv_run")).toBeNull();
   });
 

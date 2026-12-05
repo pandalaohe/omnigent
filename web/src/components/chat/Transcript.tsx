@@ -1825,10 +1825,9 @@ export function VirtualBubbleList({
     }
     prependCommitRef.current = false;
     syncRowAdjustment();
-    const firstKey = bubbles.length > 0 ? bubbleKey(bubbles[0]!) : undefined;
-    const prevFirstKey = prevFirstKeyRef.current;
-    const prevSnapshot = rowSnapshotRef.current;
-    prevFirstKeyRef.current = firstKey;
+    const prevFirstKey = prevFirstKeyRef.current ?? fallbackRows[0]?.key;
+    const prevSnapshot = fallbackRows.length > 0 ? fallbackRows : rowSnapshotRef.current;
+    prevFirstKeyRef.current = firstBubbleKey;
     // The rows as measured in this commit, for the next prepend.
     rowSnapshotRef.current = snapshotRows(false);
     undeliveredRowSnapshotRef.current = snapshotRows(true);
@@ -1839,7 +1838,7 @@ export function VirtualBubbleList({
       !scrollEl ||
       isQuestionCardScrollHeld(scrollEl) ||
       prevFirstKey === undefined ||
-      firstKey === prevFirstKey
+      firstBubbleKey === prevFirstKey
     )
       return;
     const indexByKey = new Map(bubbles.map((bubble, index) => [rowKey(bubble), index]));

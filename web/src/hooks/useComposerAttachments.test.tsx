@@ -417,15 +417,15 @@ describe("pasting files as chips into an editor", () => {
     const onAccepted = vi.fn();
     const onPasteChips = vi.fn(() => ({ placed: [placed], refused: [plan] }));
     const { result } = renderHook(() => useComposerAttachments({ onPasteChips, onAccepted }));
-    const exe = new File(["x"], "setup.exe", { type: "application/x-msdownload" });
-    const { event } = pasteEvent({ files: [shot, plan, exe] });
+    const rejected = oversizedFile("huge.mp4");
+    const { event } = pasteEvent({ files: [shot, plan, rejected] });
     act(() => result.current.onPaste({ ...event, currentTarget: editor } as never));
 
     expect(onPasteChips).toHaveBeenCalledExactlyOnceWith([shot, plan], editor, []);
     expect(result.current.files).toEqual([placed, plan]);
     expect(result.current.files[0]).toBe(placed);
     expect(onAccepted.mock.calls).toEqual([[[placed]], [[plan]]]);
-    expect(result.current.attachmentError).toMatch(/setup\.exe/);
+    expect(result.current.attachmentError).toMatch(/huge\.mp4/);
   });
 });
 

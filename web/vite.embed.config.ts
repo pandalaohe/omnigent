@@ -54,6 +54,8 @@ function splitTopLevel(selectorList: string): string[] {
 
 // The app's own `::highlight()` names (see index.css). Scoped, each element would walk its ancestors to match them.
 const APP_HIGHLIGHTS = new Set([
+  "::highlight(chat-find)",
+  "::highlight(chat-find-current)",
   "::highlight(md-preview-search)",
   "::highlight(md-preview-search-current)",
   "::highlight(diff-review-find-current)",

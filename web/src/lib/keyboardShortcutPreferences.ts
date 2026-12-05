@@ -1115,7 +1115,7 @@ export function shortcutBindingLabels(
     Minus: "-",
     Equal: "=",
     Space: "Space",
-    "Digit*": "1…0",
+    "Digit*": "1…9",
   };
   labels.push(keyLabels[binding.code] ?? binding.code.replace(/^Key/, "").replace(/^Digit/, ""));
   return labels;

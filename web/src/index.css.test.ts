@@ -283,7 +283,9 @@ describe("palette-aware surface composition", () => {
   const dockedComposerContextRule = indexCssSource.match(
     /\.composer-context-bar\.rounded-t-none \{[^}]*\}/,
   )?.[0];
-  const lightMenuRule = indexCssSource.match(/:root:not\(\.dark\) \.menu-surface \{[^}]*\}/)?.[0];
+  const lightMenuRule = indexCssSource.match(
+    /\.menu-surface,\s*\.dark \.light \.menu-surface \{[^}]*\}/,
+  )?.[0];
   const menuRule = indexCssSource.match(/\.dark \.menu-surface \{[^}]*\}/)?.[0];
   const cardRule = extractBackdropFilterRules().find((rule) => rule.includes(".bg-card"));
 
@@ -1218,7 +1220,7 @@ describe("index.css layout variants", () => {
     );
     expect(css).toContain(String.raw`.max-md\:hidden { ${mobileOnly("display: none;")} }`);
     expect(css).toContain(
-      String.raw`.dark\:max-md\:block { &:is(.dark *) { ${mobileOnly("display: block;")} } }`,
+      String.raw`.dark\:max-md\:block { &:is(.dark, .dark *):not(.dark .light, .dark .light *) { ${mobileOnly("display: block;")} } }`,
     );
     expect(css).toContain(
       String.raw`.hover\:max-md\:grid { &:hover { @media (hover: hover) { ${mobileOnly("display: grid;")} } } }`,

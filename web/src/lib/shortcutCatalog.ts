@@ -153,7 +153,7 @@ export function shortcutGroupsFor(context: ShortcutCatalogContext): ShortcutGrou
       const insertAt = paletteIndex === -1 ? items.length : paletteIndex + 1;
       items.splice(insertAt, 0, { label: "Go to file", keys: shortcutKeys("findFile") });
     }
-    if (group.title === "Navigation") {
+    if (group.title === "Navigation" && !items.some((row) => row.label === "Next session")) {
       items.splice(
         items.findIndex((row) => row.label === "Jump to pinned session (1–10)"),
         0,

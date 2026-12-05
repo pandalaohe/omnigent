@@ -486,7 +486,7 @@ export function ForkRunConfig({
   const seededPermission = useMemo(() => {
     if (remembered) {
       // Only a mode the picker still offers.
-      const mode = claudePermissionModeFromSession(remembered);
+      const mode = remembered.permissionMode ?? claudePermissionModeFromSession(remembered);
       return mode && CLAUDE_NATIVE_PERMISSION_MODES.some((m) => m.value === mode)
         ? mode
         : CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE;
