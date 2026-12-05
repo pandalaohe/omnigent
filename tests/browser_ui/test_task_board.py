@@ -548,17 +548,15 @@ def test_task_board_display_switch_and_source_list(
     page.get_by_role("button", name="Settings", exact=True).click()
     display = page.get_by_role("region", name="Settings", exact=True)
     display.get_by_role("radio", name="Dark" if theme == "dark" else "Light", exact=True).click()
-    display.get_by_role("radio", name="Off", exact=True).click()
-    expect(display.get_by_role("radio", name="Off", exact=True)).to_have_attribute(
-        "aria-checked", "true"
+    refresh_off = display.get_by_role("radio", name="Off", exact=True)
+    refresh_off.click()
+    expect(refresh_off).to_have_attribute("aria-checked", "true")
+    expect(refresh_off).to_have_css(
+        "background-color", "rgb(232, 236, 240)" if theme == "dark" else "rgb(17, 23, 28)"
     )
-    assert display.get_by_role("radio", name="Off", exact=True).evaluate(
-        "el => getComputedStyle(el).backgroundColor"
-    ) == ("rgb(232, 236, 240)" if theme == "dark" else "rgb(17, 23, 28)")
-    assert display.locator(".tb-project-bullet").evaluate(
-        "el => getComputedStyle(el).borderRadius === '50%' && "
-        "getComputedStyle(el).backgroundColor === 'rgb(238, 53, 46)'"
-    )
+    project_bullet = display.locator(".tb-project-bullet")
+    expect(project_bullet).to_have_css("border-radius", "50%")
+    expect(project_bullet).to_have_css("background-color", "rgb(238, 53, 46)")
     display.get_by_label("Station level up to", exact=True).select_option("3")
     display.get_by_label("Board window", exact=True).select_option("72")
     display.get_by_role("button", name=source_name, exact=True).click()
