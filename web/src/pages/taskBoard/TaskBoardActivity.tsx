@@ -115,7 +115,9 @@ export function TaskBoardActivity({
           sessions={sessions}
           events={events}
           sourceLabels={sourceLabels}
-          boardControls={boardControls}
+          filters={boardControls?.filters}
+          onFilterChange={boardControls?.onFilterChange}
+          savedFilters={boardControls?.preferences.savedFilters}
           onSelect={select}
         />
       ) : view === "history" ? (

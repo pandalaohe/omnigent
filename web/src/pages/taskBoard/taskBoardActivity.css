@@ -130,6 +130,21 @@
     flex-wrap: wrap;
     padding: 2px 0 7px;
   }
+  .l-filters {
+    display: flex;
+    flex: 1 1 22rem;
+    min-width: 0;
+  }
+  /* The shared bar wraps its own chips; keep it on one scrollable line on phones. */
+  .l-filters .tb-filter-bar {
+    width: 100%;
+    min-width: 0;
+  }
+  .l-filters .tb-filter-control {
+    background: var(--panel);
+    border-color: var(--line);
+    font-size: 12.5px;
+  }
   .l-play {
     display: inline-flex;
     align-items: center;
@@ -967,6 +982,22 @@
     }
     .l-bar {
       gap: 7px;
+    }
+    .l-filters {
+      flex-basis: 100%;
+    }
+    .l-filters .tb-filter-bar {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding-bottom: 1px;
+    }
+    .l-filters .tb-filter-bar::-webkit-scrollbar {
+      display: none;
+    }
+    .l-filters .tb-filter-control {
+      flex: none;
+      white-space: nowrap;
     }
     .l-bar .seg button {
       padding: 0 8px;

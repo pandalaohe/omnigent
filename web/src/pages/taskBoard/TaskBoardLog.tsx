@@ -16,7 +16,13 @@ import {
 } from "lucide-react";
 import { taskIdentity, type BoardTask } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
-import type { BoardViewControls } from "./taskBoardPreferences";
+import {
+  BoardFilterBar,
+  type BoardFilterOptions,
+  type BoardFilters,
+  type SavedBoardFilter,
+} from "./BoardFilterBar";
+import { routeState } from "./taskBoardRouteModel";
 import { eventMother, localDay, type BoardEvent } from "./taskBoardActivityData";
 import { boardSourceColors } from "./taskBoardVisual";
 import { BoardIdentityMark } from "./BoardIdentityMark";
@@ -67,6 +73,22 @@ interface LogRow {
   category: LogCategory;
   changeBreakdown?: string[];
   changes?: LogEvent[];
+}
+/** Time windows the filter bar offers, keyed to their string keys. */
+const logWindows: Record<string, { label: string; ms: number }> = {
+  "24h": { label: "last24Hours", ms: 86400000 },
+  "3d": { label: "last3Days", ms: 3 * 86400000 },
+  "7d": { label: "last7Days", ms: 7 * 86400000 },
+  "30d": { label: "last30Days", ms: 30 * 86400000 },
+};
+const EMPTY_FILTERS: BoardFilters = {};
+
+/** Keep the first label per value so a filter never offers the same choice twice. */
+function filterOptions(choices: [string | undefined, string | undefined][]) {
+  const seen = new Map<string, string>();
+  for (const [value, label] of choices)
+    if (value && label && !seen.has(value)) seen.set(value, label);
+  return [...seen].map(([value, label]) => ({ value, label }));
 }
 const logCategory = (kind: string): LogCategory => {
   if (["field", "assignee", "other"].includes(kind)) return "changes";
@@ -137,13 +159,20 @@ export function TaskBoardLog({
   events,
   sourceLabels,
   onSelect,
+  filters = EMPTY_FILTERS,
+  onFilterChange,
+  savedFilters,
 }: {
   tasks: BoardTask[];
   sessions: BoardSession[];
   events: BoardEvent[];
   sourceLabels?: Record<string, string>;
   onSelect: (task: BoardTask) => void;
-  boardControls?: BoardViewControls;
+  /** Shared board filters, owned by the page; absent filters show every row. */
+  filters?: BoardFilters;
+  /** Writes the shared filters; without it the bar offers no controls. */
+  onFilterChange?: (filters: BoardFilters) => void;
+  savedFilters?: SavedBoardFilter[];
 }) {
   const [by, setBy] = useState("time"),
     [kind, setKind] = useState("all"),
@@ -244,12 +273,30 @@ export function TaskBoardLog({
     string,
     { label: string; subtitle?: string; agent?: string; rows: LogRow[] }
   >();
+  /** The actor a row shows: the rich projection's agent, else the canonical actor. */
+  const eventActor = (event: LogEvent) =>
+    richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event.agentId ??
+    event.actor?.split(/[@/]/)[0];
+  const window = filters.window ? logWindows[filters.window] : undefined;
+  const cutoff = window ? Date.now() - window.ms : undefined;
+  /** A filter that can hide a row; sort alone never empties the log. */
+  const narrowing = Boolean(
+    filters.group ?? filters.state ?? filters.host ?? filters.agent ?? filters.window,
+  );
+  const taskState = (task: BoardTask | undefined) => (task ? routeState(task) : undefined);
   for (const item of shown) {
     const event = item.event;
     if (kind !== "all" && item.category !== kind) continue;
     const task = taskMap.get(JSON.stringify([event.source, event.uid])),
       mother = eventMother(event, task, sessions),
       identity = task?.["omnigent.ai:sourceDisplay"]?.identity;
+    const host = richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event.host;
+    const groupId = identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
+    if (filters.group && groupId !== filters.group) continue;
+    if (filters.state && taskState(task) !== filters.state) continue;
+    if (filters.host && host !== filters.host) continue;
+    if (filters.agent && eventActor(event) !== filters.agent) continue;
+    if (cutoff !== undefined && Date.parse(event.time) < cutoff) continue;
     const root = richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event
       .rootSessionId;
     const key =
@@ -284,6 +331,53 @@ export function TaskBoardLog({
       });
     groups.get(key)!.rows.push(item);
   }
+  const oldest = filters.sort === "oldest";
+  if (oldest) {
+    const ordered = [...groups].reverse();
+    groups.clear();
+    for (const [key, group] of ordered)
+      groups.set(key, {
+        ...group,
+        rows: [...group.rows].sort((a, b) => Date.parse(a.event.time) - Date.parse(b.event.time)),
+      });
+  }
+  const filterChoices: BoardFilterOptions = {
+    group: filterOptions(
+      shown.map(({ event }): [string | undefined, string | undefined] => {
+        const task = taskMap.get(JSON.stringify([event.source, event.uid]));
+        const identity = task?.["omnigent.ai:sourceDisplay"]?.identity;
+        const id = identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
+        return [id, activityName(identity?.groupLabel, task?.["omnigent.ai:group"]?.name) ?? id];
+      }),
+    ),
+    state: filterOptions(
+      shown.map(({ event }): [string | undefined, string | undefined] => {
+        const state = taskState(taskMap.get(JSON.stringify([event.source, event.uid])));
+        return [state, state && t(`sessions.taskState.${state}`)];
+      }),
+    ),
+    host: filterOptions(
+      shown.map(({ event }): [string | undefined, string | undefined] => {
+        const host = richMap.get(JSON.stringify([event.source, event.uid, event.id]))?.event.host;
+        return [host, activityName(host) ?? host];
+      }),
+    ),
+    agent: filterOptions(
+      shown.flatMap(({ event, changes }): [string | undefined, string | undefined][] =>
+        [event, ...(changes ?? [])].map((member) => {
+          const actor = eventActor(member);
+          return [actor, actor && activityAgentName(actor)];
+        }),
+      ),
+    ),
+    window: filterOptions(
+      Object.entries(logWindows).map(([key, value]) => [key, t(`filter.${value.label}`)]),
+    ),
+    sort: filterOptions([
+      ["newest", t("filter.newest")],
+      ["oldest", t("filter.oldest")],
+    ]),
+  };
   const change = (setter: (v: string) => void) => (v: string) => {
     setter(v);
     setPaused(null);
@@ -329,6 +423,22 @@ export function TaskBoardLog({
           <span>{t(paused ? "g6.resume" : "g6.pause")}</span>
           {buffered > 0 && <i className="l-n">{activityNumber(buffered)}</i>}
         </button>
+        {onFilterChange && (
+          <div className="l-filters">
+            <BoardFilterBar
+              filters={filters}
+              onFilterChange={(next) => {
+                onFilterChange(next);
+                setPaused(null);
+                setPage(0);
+                setPages({});
+                setOpen(null);
+              }}
+              options={filterChoices}
+              savedFilters={savedFilters}
+            />
+          </div>
+        )}
       </div>
       {[...groups]
         .slice(
@@ -564,7 +674,7 @@ export function TaskBoardLog({
             </div>
           </section>
         ))}
-      {!groups.size && <p>{t("activity.empty")}</p>}
+      {!groups.size && <p>{t(narrowing ? "filter.noResults" : "activity.empty")}</p>}
       <ActivityPages page={page} total={groups.size} size={6} onChange={setPage} />
     </div>
   );
