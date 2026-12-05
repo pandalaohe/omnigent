@@ -358,11 +358,12 @@ def test_task_board_display_switch_and_source_list(
         "radio", name="Routes", exact=True
     ).click()
     region = page.get_by_role("region", name="Routes", exact=True)
+    panel = page.get_by_role("complementary", name="Selected item details", exact=True)
+    close_panel = panel.get_by_role("button", name="Close details panel", exact=True)
     expect(region.get_by_role("heading", name="Version two")).to_be_visible()
-    region.get_by_role(
-        "button", name=re.compile(r"^Retry failed uploads(?:\s+Waiting on you.*)?$")
-    ).first.click()
-    detail = page.get_by_role("region", name="Details: Retry failed uploads", exact=True)
+    retry_row = region.get_by_role("button", name="Retry failed uploads", exact=True)
+    retry_row.click()
+    detail = panel.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(detail.get_by_text("Check a slow connection")).to_be_visible()
     expect(detail.locator('a[href="https://tracker.example.com/retry"]')).to_be_visible()
     expect(detail.locator('a[href="/c/parent"]')).to_be_visible()
@@ -372,19 +373,26 @@ def test_task_board_display_switch_and_source_list(
         expect(detail.locator(".tb-dc-body")).to_have_css(
             "grid-template-columns", re.compile(r".+ .+")
         )
-    detail.get_by_role("button", name="Close", exact=True).click()
-    scope = page.get_by_role("radiogroup", name="Rows shown", exact=True)
-    expect(scope.get_by_role("radio", name="Unfinished", exact=True)).to_be_checked()
-    scope.get_by_role("radio", name="All", exact=True).click()
-    region.get_by_role(
-        "button", name=re.compile(r"^Drop the legacy endpoint(?:\s+Completed.*)?$")
-    ).first.click()
-    no_page = page.get_by_role("region", name="Details: Drop the legacy endpoint", exact=True)
+    close_panel.click()
+    expect(retry_row).to_be_focused()
+    completed_lane = region.get_by_role("article").filter(
+        has=page.get_by_role("heading", name="Tasks", exact=True)
+    )
+    closed_task = completed_lane.get_by_role("button", name="Drop the legacy endpoint", exact=True)
+    expect(closed_task).to_have_count(0)
+    completed_lane.get_by_role("button", name="Lane complete (1 task)", exact=True).click()
+    closed_task.click()
+    no_page = panel.get_by_role("region", name="Details: Drop the legacy endpoint", exact=True)
     expect(no_page.locator("a[href^=javascript]")).to_have_count(0)
     expect(page.locator('a[href^="javascript:"]')).to_have_count(0)
-    no_page.get_by_role("button", name="Close", exact=True).click()
+    close_panel.click()
+    page.get_by_role("radio", name="By time", exact=True).click()
+    page.locator("summary").filter(has_text="Task route map").click()
+    timeline = page.get_by_role("region", name="Task route map", exact=True)
+    expect(timeline.locator(".rt-axis")).to_be_visible()
     if width == 1440:
-        edge = region.locator(".rt-edge-hit").first
+        edge = timeline.locator(".rt-edge-hit").first
+        edge.scroll_into_view_if_needed()
         hit = edge.evaluate(
             """el => {
               const p = el.getPointAtLength(el.getTotalLength()/2), m = el.getScreenCTM();
@@ -397,31 +405,28 @@ def test_task_board_display_switch_and_source_list(
         relation = page.get_by_role("region", name="Related tasks", exact=True)
         expect(relation).to_contain_text("Predecessor / successor")
         relation.get_by_role("button", name="Close", exact=True).click()
-    page.get_by_role("radio", name="By time", exact=True).click()
-    expect(region.locator(".rt-axis")).to_be_visible()
-    retry_stop = region.locator('.rt-stop[data-route-task="retry"]')
+    retry_stop = timeline.locator('.rt-stop[data-route-task="retry"]')
     retry_stop.click()
     expect(detail).to_be_visible()
     expect(detail.locator(".tb-dc-tiles")).to_be_visible()
-    assert detail.evaluate(
-        "el => {const panel=el.closest('.rt-panel'), scene=el.closest('.rt-scene');"
-        "const next=[...scene.querySelectorAll('.rt-lane')].find(lane=>"
-        "lane.getBoundingClientRect().top>=panel.getBoundingClientRect().top);"
-        "return !next || next.getBoundingClientRect().top>=el.getBoundingClientRect().bottom;}"
-    )
-    detail.get_by_role("button", name="Close", exact=True).click()
+    close_panel.click()
     expect(retry_stop).to_be_focused()
     overview = page.get_by_role(
         "region", name="All-history overview: drag the window or its edges"
     )
     expect(overview).to_be_visible()
-    original = [region.get_attribute("data-window-from"), region.get_attribute("data-window-to")]
+    original = [
+        timeline.get_attribute("data-window-from"),
+        timeline.get_attribute("data-window-to"),
+    ]
     page.get_by_role("button", name="Zoom out", exact=True).click()
-    assert int(region.get_attribute("data-window-to")) == int(original[1])
+    assert int(timeline.get_attribute("data-window-to")) == int(original[1])
     assert (
-        int(region.get_attribute("data-window-to")) - int(region.get_attribute("data-window-from"))
+        int(timeline.get_attribute("data-window-to"))
+        - int(timeline.get_attribute("data-window-from"))
         == 4 * 24 * 3600000
     )
+    overview.scroll_into_view_if_needed()
     window_box = overview.locator(".rt-overview-window").bounding_box()
     assert window_box
     page.mouse.move(
@@ -430,13 +435,12 @@ def test_task_board_display_switch_and_source_list(
     page.mouse.down()
     page.mouse.move(window_box["x"] - 40, window_box["y"] + window_box["height"] / 2, steps=5)
     page.mouse.up()
-    expect(region).not_to_have_attribute(
+    expect(timeline).not_to_have_attribute(
         "data-window-from", str(int(original[0]) - 2 * 24 * 3600000)
     )
-    page.locator(".rt-map").focus()
-    page.locator(".rt-map").press("0")
-    assert abs(int(region.get_attribute("data-window-from")) - int(original[0])) < 10000
-    assert abs(int(region.get_attribute("data-window-to")) - int(original[1])) < 10000
+    timeline.press("0")
+    assert abs(int(timeline.get_attribute("data-window-from")) - int(original[0])) < 10000
+    assert abs(int(timeline.get_attribute("data-window-to")) - int(original[1])) < 10000
     page.get_by_role("button", name="How to read this map", exact=True).click()
     expect(page.get_by_role("region", name="How to read this map")).to_contain_text(
         "Plain vertical scrolling"
@@ -444,8 +448,8 @@ def test_task_board_display_switch_and_source_list(
     page.get_by_role("button", name="How to read this map", exact=True).click()
     if width == 390:
         page.get_by_role("button", name="7D", exact=True).click()
-        before_pinch = int(region.get_attribute("data-window-to")) - int(
-            region.get_attribute("data-window-from")
+        before_pinch = int(timeline.get_attribute("data-window-to")) - int(
+            timeline.get_attribute("data-window-from")
         )
         # The overview shares the map's pinch handler. Its full strip accepts
         # touch input even when the selected window has only a short density lane.
@@ -488,9 +492,8 @@ def test_task_board_display_switch_and_source_list(
             }""",
             arg=before_pinch,
         )
-        page.locator(".rt-map").focus()
-        page.locator(".rt-map").press("0")
-    graph = region.locator("svg").first
+        timeline.press("0")
+    graph = timeline.locator("svg.rt-svg").first
     assert graph.bounding_box()
     assert page.locator("main").last.evaluate(
         "element => element.scrollWidth <= element.clientWidth"
@@ -825,7 +828,14 @@ def test_task_board_display_switch_and_source_list(
             "defaultView": "routes",
             "defaultMode": "group",
             "refresh": 0,
-            "routeScope": "unfinished",
+            "maxUnits": 20 if width == 390 else 10,
+            "laneOrder": [
+                json.dumps(
+                    [task["omnigent.ai:source"], task["omnigent.ai:group"]["id"]],
+                    separators=(",", ":"),
+                )
+                for task in navigation_tasks
+            ],
             "focus": [],
         }
         if boundary == "focus":
@@ -833,48 +843,47 @@ def test_task_board_display_switch_and_source_list(
         board_settings.update(preferences)
         page.goto(appearance_url + "/task-board")
         routes = page.get_by_role("region", name="Routes", exact=True)
-        first_stop = routes.locator(f'button[data-route-task="{first["uid"]}"]')
-        last_stop = routes.locator(f'button[data-route-task="{last["uid"]}"]')
-        # The source pager is a sibling of the Routes map region.
-        pager = page.locator(".tb-routes").get_by_role("navigation", name="Pages", exact=True)
-        if boundary != "focus":
+        trigger = routes.locator(f'button[data-route-task="{first["uid"]}"]')
+        target_stop = routes.locator(f'button[data-route-task="{last["uid"]}"]')
+        pager = routes.get_by_role("navigation", name="Pages", exact=True)
+        paged = boundary in ("source", "group")
+        if paged:
             expect(pager).to_contain_text("1 / 2")
-        # Relation layout can put either endpoint on the first source or group page.
-        expect(first_stop.or_(last_stop)).to_have_count(1)
-        if first_stop.count():
-            origin, target, trigger, target_stop = first, last, first_stop, last_stop
         else:
-            origin, target, trigger, target_stop = last, first, last_stop, first_stop
+            expect(pager).to_have_count(0)
         expect(trigger).to_be_visible()
-        expect(target_stop).to_have_count(0)
+        if boundary == "phone":
+            expect(target_stop).to_have_count(1)
+            expect(target_stop).not_to_be_in_viewport()
+        else:
+            expect(target_stop).to_have_count(0)
         trigger.click()
-        current_detail = page.get_by_role("region", name=f"Details: {origin['title']}", exact=True)
+        current_detail = panel.get_by_role("region", name=f"Details: {first['title']}", exact=True)
         expect(current_detail).to_be_visible()
-        anchor_top = current_detail.evaluate("el => el.closest('.rt-panel')?.style.top ?? null")
-        current_detail.get_by_role("button", name=target["title"], exact=True).click()
-        destination = page.get_by_role("region", name=f"Details: {target['title']}", exact=True)
+        current_detail.get_by_role("button", name=last["title"], exact=True).click()
+        destination = panel.get_by_role("region", name=f"Details: {last['title']}", exact=True)
         expect(destination).to_be_visible()
         if width == 390:
-            assert (
-                destination.evaluate(
-                    "el => el.closest('li').querySelector(':scope > button').dataset.routeTask"
-                )
-                == origin["uid"]
+            assert panel.evaluate(
+                "el => Math.abs(el.getBoundingClientRect().bottom - innerHeight) <= 1"
             )
-        else:
-            assert anchor_top != "0px"
-            assert destination.evaluate("el => el.closest('.rt-panel').style.top") == anchor_top
-        expect(target_stop).to_have_count(0)
+        if paged:
+            expect(pager).to_contain_text("1 / 2")
+        if boundary != "phone":
+            expect(target_stop).to_have_count(0)
         page.screenshot(
             path=str(output / f"route-related-{boundary}-{width}-{theme}.png"), full_page=True
         )
-        destination.get_by_role("button", name="Close", exact=True).click()
+        close_panel.click()
         expect(trigger).to_be_focused()
-        if boundary != "focus":
+        if paged:
             pager.get_by_role("button", name="Next page", exact=True).click()
             expect(pager).to_contain_text("2 / 2")
             expect(target_stop).to_be_visible()
             expect(trigger).to_have_count(0)
+        elif boundary == "phone":
+            target_stop.scroll_into_view_if_needed()
+            expect(target_stop).to_be_in_viewport()
         navigation_checks.append(boundary)
     print("ROUTE_RELATED_NAVIGATION", width, theme, navigation_checks, flush=True)
     assert not errors
