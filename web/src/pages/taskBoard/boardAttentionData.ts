@@ -4,6 +4,7 @@ import { parseEvent } from "@/lib/sse";
 import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./taskBoardDisplay";
 import type { BoardSession } from "./taskBoardNative";
 import { DAY, HOUR } from "./taskBoardRouteData";
+import { boardSessionLiveness } from "./taskBoardSessionData";
 import { t } from "./taskBoardText";
 import type { BoardTaskState } from "./boardTags";
 
@@ -18,6 +19,7 @@ export interface AttentionRow {
   elicitationId?: string;
   offeredTo?: string;
   native?: BoardSession;
+  continuation?: BoardSession;
   group?: string;
   from?: string;
   at?: number;
@@ -241,20 +243,20 @@ export function boardAttention(
       ...(task?.["omnigent.ai:sourceDisplay"]?.sessions ?? []).map((session) => session.id),
       ...(task?.["omnigent.ai:workedBy"] ?? []).map((work) => work.session),
     ];
-    const linkedSession =
-      row.session ??
-      linkedIds
-        .reverse()
-        .map((id) => supplied.get(id))
-        .find((session) => {
-          const linkedNative = session && nativeById.get(session.id);
-          return (
-            session?.status !== "archived" &&
-            linkedNative &&
-            linkedNative.runner_online !== false &&
-            linkedNative.host_online !== false
-          );
-        });
+    linkedIds.reverse();
+    if (row.session) linkedIds.unshift(row.session.id);
+    let continuation: BoardSession | undefined;
+    for (const id of linkedIds) {
+      const candidate = nativeById.get(id);
+      if (!candidate || supplied.get(id)?.status === "archived") continue;
+      const liveness = boardSessionLiveness(candidate, nativeById);
+      if (liveness === "live") {
+        continuation = candidate;
+        break;
+      }
+      if (liveness === "unknown") continuation ??= candidate;
+    }
+    const linkedSession = row.session ?? (continuation && supplied.get(continuation.id));
     const session = linkedSession && nativeById.get(linkedSession.id);
     const ancestors: string[] = [];
     const seen = new Set<string>();
@@ -283,6 +285,7 @@ export function boardAttention(
     return {
       ...row,
       native: session,
+      continuation,
       group:
         task?.["omnigent.ai:sourceDisplay"]?.identity?.groupLabel ??
         task?.["omnigent.ai:group"]?.name,

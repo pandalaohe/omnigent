@@ -58,7 +58,7 @@ import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
 import { useSearchParams } from "@/lib/routing";
-import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+import { MESSAGE_QUERY_PARAM, MESSAGE_REQUEST_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
 import { ELICITATION_QUERY_PARAM, useMessageDeepLink } from "@/hooks/useMessageDeepLink";
 import { useUserMessageNav } from "@/hooks/useUserMessageNav";
@@ -471,19 +471,15 @@ function TranscriptImpl({
 
   // Once a request is found, keep the restoration override until this URL/session changes.
   const [jumpedRequest, setJumpedRequest] = useState<string | null>(null);
-  const requestKey = JSON.stringify([conversationId, elicitationId]);
-  if (
-    pendingElicitationReady &&
-    display.conversationId === conversationId &&
-    jumpedRequest !== requestKey
-  )
-    setJumpedRequest(requestKey);
-  else if (jumpedRequest !== null && jumpedRequest !== requestKey) setJumpedRequest(null);
-  const requestOverride =
-    (pendingElicitationReady && display.conversationId === conversationId) ||
-    jumpedRequest === requestKey
-      ? elicitationId
-      : null;
+  const requestKey = JSON.stringify([
+    conversationId,
+    messageId,
+    elicitationId,
+    searchParams.get(MESSAGE_REQUEST_PARAM),
+  ]);
+  if (jumpedRequest !== null && jumpedRequest !== requestKey) setJumpedRequest(null);
+  const onElicitationLocated = useCallback(() => setJumpedRequest(requestKey), [requestKey]);
+  const requestOverride = jumpedRequest === requestKey ? elicitationId : null;
 
   // Virtualizer-derived geometry (scroll handle, active turn, range nonce),
   // published by VirtualBubbleList. The rail reads the active turn and the
@@ -559,6 +555,7 @@ function TranscriptImpl({
     ensureMessageVisible: ensureItemVisible,
     ready: display.conversationId === conversationId && !!scroller?.el && !!scrollToItemRef.current,
     pendingElicitationReady,
+    onElicitationLocated,
     rangeNonce: spacerMeasureNonce,
   });
 

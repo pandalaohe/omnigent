@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   prompts: {} as Record<string, unknown[]>,
   promptRevisions: {} as Record<string, string>,
   quota: null as UsageOverview | null,
+  hosts: [] as { host_id: string; name: string }[],
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => mocks.info }));
 vi.mock("@/lib/identity", async (importOriginal) => ({
@@ -77,6 +78,7 @@ beforeEach(() => {
   mocks.prompts = {};
   mocks.promptRevisions = {};
   mocks.quota = null;
+  mocks.hosts = [];
   sockets.length = 0;
   localStorage.clear();
   localStorage.setItem(ROUTE_VIEW_KEY, JSON.stringify({ scope: "all", rows: "final" }));
@@ -120,7 +122,7 @@ beforeEach(() => {
       });
     }
     if (url.pathname === "/v1/system/status")
-      return Response.json({ hosts: [], findings: [], level: "ok" });
+      return Response.json({ hosts: mocks.hosts, findings: [], level: "ok" });
     if (url.pathname === "/v1/me/usage") return Response.json(mocks.quota ?? { accounts: [] });
     if (url.pathname === "/v1/me/usage/activity")
       return Response.json({ accounts: [{ account: "account-0", totals: { cost_usd: 123.456 } }] });
@@ -509,6 +511,80 @@ it("joins task waits with native prompts and opens real session links", async ()
   });
   expect(within(changed).queryByText("65%")).toBeNull();
   expect(await within(changed).findByText("$1.90")).toBeTruthy();
+});
+
+it("uses socket liveness for file links and prefers live sessions over unknown ones", async () => {
+  enableBoard();
+  mocks.hosts = [
+    { host_id: "station", name: "station.example.test" },
+    { host_id: "other", name: "other.example.test" },
+  ];
+  const first = { id: "first", title: "First runner", status: "idle", host_id: "station" };
+  const second = { id: "second", title: "Second runner", status: "idle", host_id: "station" };
+  mocks.sessions = [first, second]; // HTTP and detail responses carry placement only.
+  report([
+    {
+      uid: "files",
+      title: "Review files",
+      progress: "in-process",
+      "omnigent.ai:source": "tracker",
+      "omnigent.ai:waiting": { on: "user", note: "Review the changes" },
+      "omnigent.ai:workedBy": [first, second].map(({ id }) => ({ session: id, from: "" })),
+      "omnigent.ai:sourceDisplay": {
+        version: 1,
+        rows: mocks.hosts.map(({ host_id, name }) => ({
+          id: host_id,
+          label: "Notes",
+          value: `/workspace/${host_id}.md`,
+          file: { host: name },
+        })),
+      },
+    },
+  ]);
+  renderBoard();
+  fireEvent.click(await screen.findByRole("button", { name: "1 Waiting on me" }));
+  const waiting = within(screen.getByRole("region", { name: "Waiting on me" }));
+  fireEvent.click(waiting.getByRole("button", { name: /^Review the changes/ }));
+  const detail = within(await screen.findByRole("region", { name: "Details: Review files" }));
+  const emit = (type: string, items: BoardSession[]) =>
+    act(() => sockets.at(-1)?.onmessage?.({ data: JSON.stringify({ type, items }) }));
+  const live = { runner_online: true, host_online: true };
+  expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  emit("snapshot", [{ ...first, ...live }, second]);
+  expect(await detail.findByRole("link", { name: "Open file in panel" })).toHaveAttribute(
+    "href",
+    "/c/first?file=%2Fworkspace%2Fstation.md",
+  );
+  expect(waiting.getByRole("link", { name: "Open session: First runner" })).toBeTruthy();
+
+  const relocated = { ...first, host_id: "other", updated_at: 10 };
+  mocks.sessions = [relocated, second];
+  await act(() => clients[0].invalidateQueries({ queryKey: ["taskBoard", "sessions"] }));
+  await waitFor(() =>
+    expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull(),
+  );
+  expect(waiting.getByRole("link", { name: "Open session: Second runner" })).toBeTruthy();
+
+  // A move invalidates the original observation even after a return to the same host.
+  mocks.sessions = [{ ...first, updated_at: 11 }, second];
+  await act(() => clients[0].invalidateQueries({ queryKey: ["taskBoard", "sessions"] }));
+  expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  mocks.sessions = [{ ...relocated, updated_at: 12 }, second];
+  await act(() => clients[0].invalidateQueries({ queryKey: ["taskBoard", "sessions"] }));
+
+  emit("changed", [
+    { ...relocated, ...live },
+    { ...second, runner_online: false, host_online: true },
+  ]);
+  expect(await detail.findByRole("link", { name: "Open file in panel" })).toHaveAttribute(
+    "href",
+    "/c/first?file=%2Fworkspace%2Fother.md",
+  );
+  emit("changed", [{ ...relocated, runner_online: false, host_online: true }]);
+  await waitFor(() =>
+    expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull(),
+  );
+  expect(waiting.queryByRole("link", { name: /^Open session: .* runner$/ })).toBeNull();
 });
 it("counts user-visible cards once and updates after a parent passes an approval", async () => {
   enableBoard();

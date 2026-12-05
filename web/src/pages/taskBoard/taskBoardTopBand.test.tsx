@@ -507,8 +507,16 @@ it("picks an online linked session over a later disconnected one for a waiting t
   const result = boardAttention(
     [task],
     [
-      { id: "live", status: "idle", runner_online: true, host_online: true },
-      { id: "offline", status: "idle", runner_online: false, host_online: false },
+      {
+        id: "live",
+        status: "idle",
+        liveness: { hostId: undefined, runnerOnline: true, hostOnline: null },
+      },
+      {
+        id: "offline",
+        status: "idle",
+        liveness: { hostId: undefined, runnerOnline: false, hostOnline: null },
+      },
     ],
     new Set(),
   );

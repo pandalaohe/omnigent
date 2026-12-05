@@ -1,6 +1,5 @@
 import {
   Fragment,
-  useCallback,
   useId,
   useLayoutEffect,
   useRef,
@@ -46,7 +45,7 @@ import { BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
 import { TaskBoardTaskHover } from "./TaskBoardTaskHover";
 import { BoardPager, FixedPane, PinnedPager } from "./BoardPane";
-import { useBoardPagination, useRestingUnits } from "./boardPaging";
+import { useBoardPagination } from "./boardPaging";
 import { BoardStateGlyph, hostLabel, Tag } from "./boardTags";
 import { useBoardPreferences } from "./taskBoardPreferences";
 import type { useBoardSidePanel } from "./SidePanel";
@@ -65,6 +64,9 @@ import {
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import { interfaceText } from "@/lib/interfaceText";
+
+const sessionPaneUnit = 136;
+const minRootHeight = 60;
 
 const icons: Record<string, typeof ActivityIcon> = {
   read: BookOpenIcon,
@@ -268,8 +270,6 @@ function SessionLine({
   depth,
   host,
   fullHost,
-  onUnits,
-  frozen,
 }: {
   row: SessionRow;
   kind: "root" | "child" | "archived";
@@ -284,8 +284,6 @@ function SessionLine({
   depth: number;
   host: string;
   fullHost?: string;
-  onUnits: (id: string, units: 1 | 2) => void;
-  frozen: boolean;
 }) {
   const { session, task, native } = row,
     observation = sessionObservation(session, asOf);
@@ -305,12 +303,6 @@ function SessionLine({
           ? t("sessions.toolFor", { duration: duration(observation.runningSeconds) })
           : "";
   const hoverContent = <SessionHover session={session} asOf={asOf} />;
-  const restingRow = useRef<HTMLDivElement>(null);
-  const reportUnits = useCallback(
-    (units: 1 | 2) => onUnits(session.id, units),
-    [onUnits, session.id],
-  );
-  useRestingUnits(restingRow, reportUnits, frozen || kind !== "root");
   const state =
     kind === "archived"
       ? "archived"
@@ -323,7 +315,6 @@ function SessionLine({
             : "idle";
   return (
     <div
-      ref={restingRow}
       className={`tb-session-line ${kind} state-${observation.state} ${open ? "is-open" : ""}`}
       style={{ "--session-color": row.color, "--tb-session-depth": depth } as CSSProperties}
       role="button"
@@ -571,36 +562,61 @@ export function TaskBoardSessions({
   const projectNames = new Map(
     (Array.isArray(projects) ? projects : []).map(({ id, name }) => [id, name]),
   );
-  const [units, setUnits] = useState<Record<string, 1 | 2>>({});
-  const [paneUnits, setPaneUnits] = useState(maxUnits);
+  const [groupHeights, setGroupHeights] = useState<Record<string, number>>({});
+  const [paneHeight, setPaneHeight] = useState(0);
   const tree = useRef<HTMLDivElement>(null);
-  const hasGroups = groups.length > 0;
-  useLayoutEffect(() => {
-    const pane = tree.current?.querySelector<HTMLElement>(".tb-fixed-pane-body");
-    if (!pane || typeof ResizeObserver === "undefined") return;
-    const measure = () => {
-      const unit = Number.parseFloat(getComputedStyle(pane).getPropertyValue("--tb-line-unit"));
-      if (unit > 0 && pane.clientHeight > 0)
-        setPaneUnits(Math.max(1, Math.min(maxUnits, Math.floor(pane.clientHeight / unit))));
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(pane);
-    return () => observer.disconnect();
-  }, [maxUnits, hasGroups]);
-  const onUnits = useCallback((id: string, value: 1 | 2) => {
-    setUnits((previous) => (previous[id] === value ? previous : { ...previous, [id]: value }));
-  }, []);
   const frozen =
     sidePanel.item !== null ||
     opened.some((id) => groups.some(({ root }) => root.session.id === id));
   const { pages, page, setPage } = useBoardPagination(
     [...projectSections.values()].flat(),
     ({ root }) => root.session.id,
-    ({ root }) => units[root.session.id] ?? 2,
-    { maxUnits: Math.min(maxUnits, paneUnits), filterKey: "sessions", frozen },
+    ({ root }) => groupHeights[root.session.id] ?? minRootHeight,
+    { maxUnits: paneHeight || maxUnits * sessionPaneUnit, filterKey: "sessions", frozen },
   );
   const groupsOnPage = pages[page] ?? [];
+  const visibleGroups = JSON.stringify(groupsOnPage.map(({ root }) => root.session.id));
+  useLayoutEffect(() => {
+    const pane = tree.current?.querySelector<HTMLElement>(".tb-fixed-pane-body");
+    if (!pane) return;
+    const elements = Array.from(pane.querySelectorAll<HTMLElement>("[data-session-group]"));
+    const measure = () => {
+      if (pane.clientHeight > 0) setPaneHeight(pane.clientHeight);
+      const projectGap =
+        parseFloat(getComputedStyle(pane).getPropertyValue("--tb-session-project-gap")) || 0;
+      const heights: Record<string, number> = {};
+      for (const group of elements) {
+        const children = group.querySelector<HTMLElement>(":scope > .tb-session-children");
+        const heading = group.parentElement?.querySelector<HTMLElement>(":scope > h3");
+        const style = getComputedStyle(group);
+        const headingStyle = heading && getComputedStyle(heading);
+        // A group may be first in its project on the next page.
+        const chrome =
+          (heading?.getBoundingClientRect().height ?? 0) +
+          (parseFloat(headingStyle?.marginBottom ?? "") || 0) +
+          projectGap;
+        const collapsed =
+          group.getBoundingClientRect().height - (children?.getBoundingClientRect().height ?? 0);
+        if (collapsed > 0)
+          heights[group.dataset.sessionGroup!] = Math.ceil(
+            collapsed + chrome + (parseFloat(style.marginBottom) || 0),
+          );
+      }
+      setGroupHeights((previous) =>
+        Object.entries(heights).some(([id, height]) => previous[id] !== height)
+          ? { ...previous, ...heights }
+          : previous,
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(pane);
+    for (const group of elements) observer.observe(group);
+    for (const heading of pane.querySelectorAll(".tb-session-project > h3"))
+      observer.observe(heading);
+    return () => observer.disconnect();
+  }, [maxUnits, visibleGroups]);
   const childPage = (group: (typeof groups)[number]) =>
     Math.min(
       childPages[group.root.session.id] ?? 0,
@@ -645,8 +661,6 @@ export function TaskBoardSessions({
         depth={depth}
         host={hostLabel({ id: hostId, name: fullHost }, hostAliases)}
         fullHost={fullHost}
-        onUnits={onUnits}
-        frozen={frozen}
         expanded={!closed.includes(id)}
         onToggle={
           kind === "root" && childrenCount
@@ -683,7 +697,11 @@ export function TaskBoardSessions({
     );
   };
   const renderGroup = (group: (typeof groups)[number]) => (
-    <div className="tb-session-group" key={group.root.session.id}>
+    <div
+      className="tb-session-group"
+      key={group.root.session.id}
+      data-session-group={group.root.session.id}
+    >
       {renderRow(group.root, "root", 0, group.children.length)}
       {!closed.includes(group.root.session.id) && group.children.length > 0 && (
         <div className="tb-session-children">
@@ -720,7 +738,16 @@ export function TaskBoardSessions({
         <p className="tb-empty">{t("sessions.empty")}</p>
       )}
       {groups.length > 0 && (
-        <div ref={tree} className="tb-session-tree">
+        <div
+          ref={tree}
+          className="tb-session-tree"
+          style={
+            {
+              "--tb-session-unit": `${sessionPaneUnit}px`,
+              "--tb-root-min-height": `${minRootHeight}px`,
+            } as CSSProperties
+          }
+        >
           <FixedPane
             units={maxUnits}
             label={t("sessions.projectTree")}

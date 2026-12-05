@@ -8,10 +8,12 @@ import type { BoardTask } from "./taskBoardData";
 import type { DisplaySession } from "./taskBoardDisplay";
 import { boardGroupColors, boardSessionRows } from "./taskBoardSessionData";
 import type { BoardSession } from "./taskBoardNative";
+import type * as TaskBoardNative from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
 
 const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
-vi.mock("./taskBoardNative", () => ({
+vi.mock("./taskBoardNative", async (importOriginal) => ({
+  ...(await importOriginal<typeof TaskBoardNative>()),
   useBoardSessionDetails: () => detailRows.rows.map((data) => ({ data })),
 }));
 afterEach(() => {
@@ -545,8 +547,7 @@ it("keeps the indexed mirrored request after loading detail and rejects file lin
       id: "session-0",
       status: "running",
       host_id: "station",
-      runner_online: true,
-      host_online: true,
+      liveness: { hostId: "station", runnerOnline: true, hostOnline: true },
       pending_approval_ids: ["question"],
       pending_elicitations: [
         {
@@ -577,10 +578,9 @@ it("keeps the indexed mirrored request after loading detail and rejects file lin
     "href",
     "/c/child?elicitation=question",
   );
-  expect(screen.getByRole("link", { name: "Open file in panel" })).toHaveAttribute(
-    "href",
-    "/c/session-0?file=%2Fworkspace%2Fb.md",
-  );
+  expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  expect(screen.getByTitle("station.example.test:/workspace/a.md")).toBeTruthy();
+  expect(screen.getByTitle("other.example.test:/workspace/b.md")).toBeTruthy();
 });
 it("does not open files via an explicitly disconnected session after fetching detail", () => {
   const current = {
@@ -615,8 +615,7 @@ it("does not open files via an explicitly disconnected session after fetching de
         id: "session-0",
         status: "running",
         host_id: "station",
-        runner_online: false,
-        host_online: false,
+        liveness: { hostId: "station", runnerOnline: false, hostOnline: false },
       },
     ],
     [current],

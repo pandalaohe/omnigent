@@ -305,19 +305,6 @@ def test_task_board_display_switch_and_source_list(
     page.get_by_role("link", name="Task board", exact=True).click()
     native = page.get_by_role("region", name="Sessions", exact=True)
     expect(native.get_by_text("Transfer reliability", exact=True)).to_be_visible()
-    # The collapsed row and its project/group chrome must fit a pane unit.
-    root = native.locator(".tb-session-line.root").first
-    metrics = root.evaluate("""row => {
-      const pane = row.closest(".tb-fixed-pane-body"), style = getComputedStyle(pane);
-      return {
-        unit: parseFloat(style.getPropertyValue("--tb-line-unit")),
-        row: row.getBoundingClientRect().height,
-        capacity: pane.clientHeight
-      };
-    }""")
-    assert metrics["row"] <= 2 * metrics["unit"], metrics
-    assert metrics["capacity"] >= metrics["unit"], metrics
-
     if width == 390:
         query = urlencode({"detail": json.dumps(["example", "retry"], separators=(",", ":"))})
         page.goto(f"{appearance_url}/task-board?{query}")
@@ -341,6 +328,8 @@ def test_task_board_display_switch_and_source_list(
             "button", name="Collapse child sessions: Transfer reliability", exact=True
         ).click()
         expect(native.locator('a[href="/c/child"]')).to_have_count(0)
+        pane = native.locator(".tb-fixed-pane-body").first
+        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1")
         native.get_by_role(
             "button", name="Expand child sessions: Transfer reliability", exact=True
         ).click()

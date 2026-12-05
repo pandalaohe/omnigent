@@ -277,7 +277,24 @@ it("keeps source-only tools and durations at the retained snapshot clock while n
   expect(sessionGroups(rows, asOf)[0].root.session.tool).toBeUndefined();
 });
 
+function measureFiveRootGroupsPerPane() {
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return this.classList.contains("tb-fixed-pane-body") ? 880 : 0;
+  });
+  const measure = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return this.classList.contains("tb-session-group")
+      ? new DOMRect(0, 0, 600, 150)
+      : measure.call(this);
+  });
+}
+
 it("clamps the root page after the last visible root moves to archives", async () => {
+  measureFiveRootGroupsPerPane();
   const list = Array.from({ length: 6 }, (_, index) => ({
     id: `root-${index}`,
     status: "running",
@@ -574,6 +591,7 @@ it("compacts more than eight steps, omits absent rails and uses source/native st
   expect(screen.getByRole("tooltip").textContent).toContain("Step 5 of 10");
 });
 it("packs roots by height, and pages eight children and ten archives without stranding the last page", () => {
+  measureFiveRootGroupsPerPane();
   const supplied = [
     ...Array.from({ length: 7 }, (_, index) => session(`root-${index}`)),
     ...Array.from({ length: 9 }, (_, index) =>

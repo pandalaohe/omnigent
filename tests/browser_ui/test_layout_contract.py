@@ -116,6 +116,51 @@ def test_task_board_status_and_detail_layout(
     expect(detail).to_have_count(0)
     expect(trigger).to_be_focused()
 
+    projects = [
+        {
+            "id": f"project-{index}",
+            "name": f"Transfer project {index} · "
+            "Release readiness, interrupted uploads and cross-environment recovery checks",
+        }
+        for index in range(7)
+    ]
+    session_rows = [
+        {
+            "id": f"session-{index}",
+            "project_id": project["id"],
+            "title": f"Recovery {index}",
+            "status": "idle",
+        }
+        for index, project in enumerate(projects)
+    ]
+    browser_contract.json("/v1/sessions/projects", projects)
+    browser_contract.json(
+        "/v1/sessions",
+        lambda request: list_payload([] if "archived_only" in request.url else session_rows),
+    )
+    for row in session_rows:
+        browser_contract.json(f"/v1/sessions/{row['id']}", row)
+    page.reload()
+    tree = page.get_by_role("region", name="Sessions", exact=True)
+    expect(tree.get_by_role("heading", name=projects[0]["name"])).to_be_visible()
+    pane = tree.locator(".tb-fixed-pane-body").first
+    next_page = tree.get_by_role("button", name="Next page", exact=True)
+    tree.screenshot(path=str(Path(output_path) / f"task-board-session-tree-{width}.png"))
+    seen = set()
+    for _ in projects:
+        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1"), pane.evaluate(
+            "pane => [pane.scrollHeight, pane.clientHeight]"
+        )
+        seen.update(
+            pane.locator(".tb-session-line.root").evaluate_all(
+                "rows => rows.map(row => row.dataset.sessionId)"
+            )
+        )
+        if next_page.is_disabled():
+            break
+        next_page.click()
+    assert seen == {row["id"] for row in session_rows}
+
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 def test_usage_pool_spend_layout(

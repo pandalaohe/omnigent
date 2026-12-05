@@ -61,6 +61,7 @@ interface MessageDeepLinkOptions {
   ensureMessageVisible?: (messageId: string) => boolean;
   ready?: boolean;
   pendingElicitationReady?: boolean;
+  onElicitationLocated?: () => void;
   rangeNonce?: number;
 }
 
@@ -71,6 +72,7 @@ export function useMessageDeepLink(
     ensureMessageVisible,
     ready = true,
     pendingElicitationReady = false,
+    onElicitationLocated,
     rangeNonce = 0,
     root = document,
   }: MessageDeepLinkOptions = {},
@@ -102,6 +104,7 @@ export function useMessageDeepLink(
       const element = findMessageElement(messageId, root);
       if (!element || (elicitationId && !element.hasAttribute("data-elicitation-id"))) return false;
       appliedKeyRef.current = key;
+      if (elicitationId) onElicitationLocated?.();
       scrollToMessage(messageId, flashUserMessage, undefined, root);
       return true;
     };
@@ -131,6 +134,7 @@ export function useMessageDeepLink(
     request,
     ready,
     pendingElicitationReady,
+    onElicitationLocated,
     showTerminal,
     loadingConversation,
     loadingMoreHistory,

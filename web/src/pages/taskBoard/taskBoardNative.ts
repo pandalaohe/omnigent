@@ -1,10 +1,11 @@
 import type { DisplayTool } from "./taskBoardDisplay";
 import { useBoardCadence } from "./taskBoardPreferences";
-import { useEffect } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { resolveWebSocketUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
 import { parseEvent } from "@/lib/sse";
+import type { SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
@@ -13,7 +14,36 @@ import { readBoardJson } from "./taskBoardData";
 
 export type ReplyState = "needs_reply" | "done_for_review" | "background_running" | "unknown";
 
-export interface BoardSession {
+interface SessionPlacement {
+  id: string;
+  host_id?: string | null;
+  effective_host_id?: string | null;
+  parent_session_id?: string | null;
+}
+
+interface LivenessObservation {
+  hostId: string | undefined;
+  runnerOnline: boolean | null | undefined;
+  hostOnline: boolean | null | undefined;
+}
+
+/** Find the nearest host binding in the same snapshot as the session. */
+export function sessionHostId(
+  session: SessionPlacement,
+  rows: ReadonlyMap<string, SessionPlacement>,
+) {
+  const seen = new Set<string>();
+  let current: SessionPlacement | undefined = session;
+  while (current && !seen.has(current.id)) {
+    const host = current.effective_host_id ?? current.host_id;
+    if (host) return host;
+    seen.add(current.id);
+    current = current.parent_session_id ? rows.get(current.parent_session_id) : undefined;
+  }
+  return undefined;
+}
+
+export interface BoardSession extends SessionPlacement {
   agent_id?: string | null;
   reported_model?: string | null;
   last_message_preview?: string | null;
@@ -25,16 +55,14 @@ export interface BoardSession {
   current_tool?: DisplayTool;
   questions?: { id: string; text: string }[];
   need?: string;
-  id: string;
   title?: string | null;
   status: string;
-  parent_session_id?: string | null;
   archived?: boolean;
   archived_at?: number | null;
   updated_at?: number;
-  host_id?: string | null;
   host_online?: boolean | null;
   runner_online?: boolean | null;
+  liveness?: LivenessObservation;
   project_id?: string | null;
   reply_state?: ReplyState | null;
   workspace?: string | null;
@@ -130,23 +158,49 @@ export function useBoardSessions() {
       .map((row) => row.id)
       .sort(),
   );
+  const [observations, setObservations] = useState<ReadonlyMap<string, LivenessObservation>>(
+    () => new Map(),
+  );
   useEffect(() => {
+    setObservations(new Map());
     if (ids === "[]" || typeof WebSocket === "undefined") return;
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
     const connect = () => {
-      socket = new WebSocket(resolveWebSocketUrl("/v1/sessions/updates"));
-      socket.onopen = () =>
-        socket?.send(JSON.stringify({ type: "watch", session_ids: JSON.parse(ids) }));
-      socket.onmessage = (event) => {
-        let frame: { type?: string };
+      const placements = new Map<string, SessionPlacement>();
+      const connection = new WebSocket(resolveWebSocketUrl("/v1/sessions/updates"));
+      socket = connection;
+      connection.onopen = () =>
+        connection.send(JSON.stringify({ type: "watch", session_ids: JSON.parse(ids) }));
+      connection.onmessage = (event) => {
+        if (stopped || socket !== connection) return;
+        let frame: SessionUpdatesFrame;
         try {
           frame = JSON.parse(String(event.data));
         } catch {
           return;
         }
-        if (["snapshot", "changed", "removed"].includes(frame.type ?? "")) {
+        if (frame?.type === "snapshot" || frame?.type === "changed" || frame?.type === "removed") {
+          if (frame.type === "snapshot") placements.clear();
+          const items = frame.type === "removed" ? [] : (frame.items ?? []);
+          const removed = frame.type === "removed" ? (frame.ids ?? []) : [];
+          for (const id of removed) placements.delete(id);
+          for (const item of items) placements.set(item.id, item);
+          const received = items.map((item): [string, LivenessObservation] => [
+            item.id,
+            {
+              hostId: sessionHostId(item, placements),
+              runnerOnline: item.runner_online,
+              hostOnline: item.host_online,
+            },
+          ]);
+          setObservations((previous) => {
+            const next = frame.type === "snapshot" ? new Map() : new Map(previous);
+            for (const id of removed) next.delete(id);
+            for (const [id, observation] of received) next.set(id, observation);
+            return next;
+          });
           void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] }).then(() => {
             const sessions = client.getQueryData<BoardSession[]>(["taskBoard", "sessions"]);
             const byId = new Map(sessions?.map((session) => [session.id, session]));
@@ -175,8 +229,11 @@ export function useBoardSessions() {
           void client.invalidateQueries({ queryKey: ["taskBoard", "session"] });
         }
       };
-      socket.onclose = () => {
-        if (!stopped) timer = setTimeout(connect, 5000);
+      connection.onclose = () => {
+        if (stopped) return;
+        socket = undefined;
+        setObservations(new Map());
+        timer = setTimeout(connect, 5000);
       };
     };
     connect();
@@ -189,7 +246,36 @@ export function useBoardSessions() {
       }
     };
   }, [client, ids]);
-  return query;
+  const currentHosts = useMemo(() => {
+    const rows = new Map(query.data?.map((session) => [session.id, session]));
+    return new Map([...rows.values()].map((session) => [session.id, sessionHostId(session, rows)]));
+  }, [query.data]);
+  const previousHosts = useRef(currentHosts);
+  useEffect(() => {
+    const previous = previousHosts.current;
+    previousHosts.current = currentHosts;
+    setObservations((recorded) => {
+      const invalid = [...recorded].filter(
+        ([id, { hostId }]) =>
+          previous.has(id) &&
+          previous.get(id) !== currentHosts.get(id) &&
+          hostId !== currentHosts.get(id),
+      );
+      if (!invalid.length) return recorded;
+      const next = new Map(recorded);
+      for (const [id] of invalid) next.delete(id);
+      return next;
+    });
+  }, [currentHosts]);
+  const data = useMemo(() => {
+    return query.data?.map((session) => {
+      const observation = observations.get(session.id);
+      return observation && !session.archived && observation.hostId === currentHosts.get(session.id)
+        ? { ...session, liveness: observation }
+        : session;
+    });
+  }, [currentHosts, observations, query.data]);
+  return { data, isError: query.isError, isPending: query.isPending, refetch: query.refetch };
 }
 
 /** Read the same pending events as the Inbox, without transcript or usage. */

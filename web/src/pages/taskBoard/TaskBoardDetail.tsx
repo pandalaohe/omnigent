@@ -26,14 +26,14 @@ import {
   taskProgress,
   type BoardTask,
 } from "./taskBoardData";
-import { useBoardSessionDetails, type BoardSession } from "./taskBoardNative";
+import { sessionHostId, useBoardSessionDetails, type BoardSession } from "./taskBoardNative";
 import { taskLocalTime, taskRelations } from "./taskBoardRouteData";
 import { displayCost, sessionObservation, type TaskDisplay } from "./taskBoardDisplay";
 import {
   boardSessionRows,
   boardGroupColors,
+  boardSessionLiveness,
   mergeBoardSessionDetail,
-  sessionHostId,
 } from "./taskBoardSessionData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import { interfaceText } from "@/lib/interfaceText";
@@ -331,6 +331,7 @@ export function TaskBoardDetail({
     : linked.filter((session) => session.id !== selectedSessionId).slice(0, 3);
   const namedSessions = linked.map((session) => {
     const native = byId.get(session.id);
+    const liveness = native && boardSessionLiveness(native, byId);
     const currentHost =
       native && hosts.find((host) => host.host_id === sessionHostId(native, byId))?.name;
     const host =
@@ -342,11 +343,8 @@ export function TaskBoardDetail({
       native,
       host,
       currentHost,
-      available:
-        !!native &&
-        session.status !== "archived" &&
-        native.runner_online !== false &&
-        native.host_online !== false,
+      liveness,
+      available: !!native && session.status !== "archived" && liveness !== "offline",
     };
   });
   const primary =
@@ -366,14 +364,8 @@ export function TaskBoardDetail({
     primary?.host ??
     namedSessions.find((entry) => !!entry.host)?.host;
   const openSessions = new Map<string, string>();
-  for (const { session, native, currentHost, available } of namedSessions) {
-    if (
-      currentHost &&
-      available &&
-      native?.runner_online === true &&
-      native.host_online === true &&
-      !openSessions.has(currentHost)
-    )
+  for (const { session, currentHost, available, liveness } of namedSessions) {
+    if (currentHost && available && liveness === "live" && !openSessions.has(currentHost))
       openSessions.set(currentHost, session.id);
   }
   const sourceLink = safeSourceLink(

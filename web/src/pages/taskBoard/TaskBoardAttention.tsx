@@ -145,11 +145,11 @@ export function TaskBoardAttention({
                   )}
                   {task && (
                     <div className="tb-attention-actions">
-                      {row.native &&
-                      row.native.runner_online !== false &&
-                      row.native.host_online !== false ? (
-                        <Link {...boardExitProps()} to={boardSessionLink(row.native.id)}>
-                          {t("sessions.open", { title: row.native.title || row.native.id })}
+                      {row.continuation ? (
+                        <Link {...boardExitProps()} to={boardSessionLink(row.continuation.id)}>
+                          {t("sessions.open", {
+                            title: row.continuation.title || row.continuation.id,
+                          })}
                         </Link>
                       ) : (
                         <TaskBoardActions

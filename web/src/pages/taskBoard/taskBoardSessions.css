@@ -58,7 +58,7 @@
   font-weight: 600;
 }
 .tb-session-project + .tb-session-project {
-  margin-top: 12px;
+  margin-top: var(--tb-session-project-gap);
 }
 .tb-session-older {
   display: inline-block;
@@ -80,13 +80,14 @@
     padding-bottom: 8px;
   }
 }
-/* Each collapsed root gets room for its header, project heading and archive link. */
+.tb-session-tree {
+  --tb-session-project-gap: 12px;
+}
 .tb-session-tree .tb-fixed-pane {
-  --tb-line-unit: 136px;
+  --tb-line-unit: var(--tb-session-unit);
 }
 .tb-session-tree .tb-session-line.root {
-  --tb-line-unit: 80px;
-  min-height: 60px;
+  min-height: var(--tb-root-min-height);
 }
 .tb-session-tree .tb-session-group {
   margin-bottom: 6px;

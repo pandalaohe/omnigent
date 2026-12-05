@@ -433,6 +433,7 @@ function renderTranscript(
   useChatStore.setState({
     blocks,
     conversationId: "conv-test",
+    loadingConversation: false,
     sessionStatus: "running",
     startup: null,
   });
@@ -467,6 +468,7 @@ function renderTranscript(
       />
     </MemoryRouter>,
     {
+      ...(deepLink && { container: document.body.appendChild(deepLink.el) }),
       wrapper: ({ children }) => (
         <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
       ),
@@ -778,10 +780,12 @@ it("keeps the pending elicitation card after the working indicator", () => {
 
 it("does not restore the previous transcript position when a deep-linked request is answered", async () => {
   const el = document.createElement("div");
+  const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
   const restore = vi.fn();
   el.addEventListener(CONVERSATION_RESUME_SCROLL_EVENT, restore);
   renderTranscript([pendingElicitation], false, { el });
   expect(screen.getByTestId("bottom-elicitation")).toBeTruthy();
+  await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
   restore.mockClear();
   await act(async () =>
     useChatStore.setState({
@@ -796,6 +800,18 @@ it("does not restore the previous transcript position when a deep-linked request
   );
   expect(screen.queryByTestId("bottom-elicitation")).toBeNull();
   expect(restore).not.toHaveBeenCalled();
+});
+
+it("keeps normal restoration when a pending request cannot be located", async () => {
+  const el = document.createElement("div");
+  const restore = vi.fn();
+  el.addEventListener(CONVERSATION_RESUME_SCROLL_EVENT, restore);
+  // Simulate the pending block arriving before its scroll target is rendered.
+  vi.spyOn(el, "querySelector").mockImplementation(() => null);
+  renderTranscript([pendingElicitation], false, { el });
+  expect(screen.getByTestId("bottom-elicitation")).toBeTruthy();
+  await act(async () => useChatStore.setState({ blocks: [] }));
+  expect(restore).toHaveBeenCalled();
 });
 
 it("shows the working indicator when no elicitation is pending", () => {
