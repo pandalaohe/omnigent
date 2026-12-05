@@ -538,6 +538,8 @@ export function TaskBoardSessions({
   const [hover, setHover] = useState<ReactNode>(null),
     [pointer, setPointer] = useState({ x: 0, y: 0 });
   const [hoverEvent, setHoverEvent] = useState<string | null>(null);
+  const focusedPreview = useRef<HTMLButtonElement>(null);
+  const previewHasFocus = () => document.activeElement === focusedPreview.current;
   const tooltipId = useId();
   const tooltip = useRef<HTMLDivElement>(null);
   const [hoverSize, setHoverSize] = useState({ width: 330, height: 180 });
@@ -657,11 +659,16 @@ export function TaskBoardSessions({
         }}
         asOf={row.asOf ?? asOf}
         onHover={(content) => {
+          if (previewHasFocus()) return;
           setHoverEvent(null);
           setHover(content);
         }}
-        onHoverOff={() => setHover(null)}
-        onPointer={(x, y) => setPointer({ x, y })}
+        onHoverOff={() => {
+          if (!previewHasFocus()) setHover(null);
+        }}
+        onPointer={(x, y) => {
+          if (!previewHasFocus()) setPointer({ x, y });
+        }}
       />
     );
   };
@@ -775,21 +782,32 @@ export function TaskBoardSessions({
                   className="tb-recent-event"
                   aria-describedby={hover && hoverEvent === eventKey ? tooltipId : undefined}
                   onMouseEnter={(pointerEvent) => {
+                    if (previewHasFocus()) return;
                     setHoverEvent(eventKey);
                     setPointer({ x: pointerEvent.clientX, y: pointerEvent.clientY });
                     setHover(taskHover);
                   }}
-                  onMouseMove={(pointerEvent) =>
-                    setPointer({ x: pointerEvent.clientX, y: pointerEvent.clientY })
-                  }
-                  onMouseLeave={() => setHover(null)}
+                  onMouseMove={(pointerEvent) => {
+                    if (!previewHasFocus()) {
+                      setPointer({ x: pointerEvent.clientX, y: pointerEvent.clientY });
+                    }
+                  }}
+                  onMouseLeave={() => {
+                    if (!previewHasFocus()) setHover(null);
+                  }}
                   onFocus={(focusEvent) => {
+                    focusedPreview.current = focusEvent.currentTarget;
                     setHoverEvent(eventKey);
                     const rect = focusEvent.currentTarget.getBoundingClientRect();
                     setPointer({ x: rect.left, y: rect.top });
                     setHover(taskHover);
                   }}
-                  onBlur={() => setHover(null)}
+                  onBlur={(focusEvent) => {
+                    if (focusedPreview.current === focusEvent.currentTarget) {
+                      focusedPreview.current = null;
+                      setHover(null);
+                    }
+                  }}
                   onKeyDown={(keyEvent) => {
                     if (keyEvent.key === "Escape") setHover(null);
                   }}

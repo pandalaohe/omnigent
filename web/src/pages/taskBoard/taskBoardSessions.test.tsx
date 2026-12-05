@@ -336,7 +336,7 @@ it("shows passed, failed, flaky and missing recent check results without implyin
 });
 
 it("renders the recent task card on hover and keyboard focus, including state, handlers, relations and receipts", () => {
-  const supplied = task([]),
+  const supplied = task([session("preview-archive", { status: "archived", archivedAt: asOf })]),
     display = supplied["omnigent.ai:sourceDisplay"]!;
   display.state = "blocked";
   display.current = "Checking a slow connection";
@@ -382,7 +382,11 @@ it("renders the recent task card on hover and keyboard focus, including state, h
   expect(hover.textContent).toContain("worker failed · 4");
   fireEvent.mouseLeave(row);
   expect(screen.queryByRole("tooltip")).toBeNull();
-  fireEvent.focus(row);
+  fireEvent.click(screen.getByRole("button", { name: "1 archived today" }));
+  const archive = screen.getByRole("button", { name: "Session details: preview-archive" });
+  fireEvent.mouseEnter(archive);
+  act(() => row.focus());
+  fireEvent.mouseLeave(archive);
   expect(row.getAttribute("aria-describedby")).toBe(screen.getByRole("tooltip").id);
   fireEvent.keyDown(row, { key: "Escape" });
   expect(screen.queryByRole("tooltip")).toBeNull();
