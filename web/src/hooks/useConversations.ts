@@ -1240,7 +1240,9 @@ export function useArchivedConversations(filters: ArchivedConversationFilters, a
     queryKey: [...ARCHIVED_CONVERSATIONS_KEY, filters, after ?? null],
     queryFn: ({ signal }) => fetchArchivedConversationsPage(filters, after, signal),
     staleTime: 30_000,
-    retry: retryListFetch,
+    retry: (failureCount, error) =>
+      !(error instanceof DOMException && error.name === "AbortError") &&
+      retryListFetch(failureCount, error),
   });
 }
 

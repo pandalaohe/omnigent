@@ -3796,15 +3796,14 @@ function ConversationList({
 
     // Pinned rows keep their home position when Favorites is removed.
     // Provisional / `temp:` rows are skipped by Favorites until created, so keep
-    // them visible in Sessions even if flagged pinned optimistically.
+    // non-nested provisional rows visible in Sessions even if flagged pinned optimistically.
     const allOrdered = sortConversations(
       tabScoped.filter(
         (c) =>
           !filedIds.has(c.id) &&
           (!hidePinnedHomeCopies ||
             c.archived === true ||
-            c.provisional === true ||
-            isTempConvId(c.id) ||
+            (!c.nested_draft_source_id && (c.provisional === true || isTempConvId(c.id))) ||
             !isVisiblePin(c)),
       ),
       activeOverride,
