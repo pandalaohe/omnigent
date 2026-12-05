@@ -3380,6 +3380,31 @@ describe("ApprovalCard — mirrored source line", () => {
     expect(within(line).getByTitle("Claude Code @ desktop-lab.example.test")).toBeVisible();
   });
 
+  it("resolves the alias through the parent's cached child-session row too", () => {
+    localStorage.setItem(
+      "omnigent:task-board-preferences",
+      JSON.stringify({ hostAliases: { host2: "bench" } }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(
+      ["conversation", "root1", "child_sessions"],
+      [{ id: "child1", host_id: "host2" }],
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <ApprovalCard
+          {...props}
+          status="responded"
+          response={{ action: "accept" }}
+          targetSessionId="child1"
+          source={{ ...source, host: "buildbox" }}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId("approval-card-source").textContent).toContain("Claude Code @ bench");
+  });
+
   it("shows an unresolved stamped host string untruncated", () => {
     render(
       <ApprovalCard

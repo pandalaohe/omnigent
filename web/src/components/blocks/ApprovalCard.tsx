@@ -186,7 +186,23 @@ function resolveSourceHostId(
 ): string | null {
   if (!queryClient) return null;
   const session = queryClient.getQueryData<{ host_id?: string | null }>(["session", sessionId]);
-  return session?.host_id ?? null;
+  if (session?.host_id) return session.host_id;
+  // The child's own snapshot may be uncached; the parent's child-session list
+  // carries the same host id and is already loaded for the requester row.
+  for (const query of queryClient.getQueryCache().getAll()) {
+    const key = query.queryKey;
+    if (key.length !== 3 || key[2] !== "child_sessions") continue;
+    const data = query.state.data as
+      | { id?: string; host_id?: string | null }[]
+      | { pages: { children?: { id?: string; host_id?: string | null }[] }[] }
+      | undefined;
+    const rows = Array.isArray(data)
+      ? data
+      : (data?.pages ?? []).flatMap((page) => page.children ?? []);
+    const row = rows.find((entry) => entry?.id === sessionId);
+    if (row?.host_id) return row.host_id;
+  }
+  return null;
 }
 
 /**
