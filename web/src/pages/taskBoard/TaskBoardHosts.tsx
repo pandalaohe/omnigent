@@ -52,7 +52,7 @@ export function TaskBoardHostsBand({
           {t("band.retryFailure", { message: t("hosts.failed"), retry: t("board.retry") })}
         </button>
       ) : !hosts.length ? (
-        <p className="tb-band-empty">{t(loading ? "board.loading" : "hosts.empty")}</p>
+        <p className="tb-band-empty">{t(loading ? "board.loading" : "display.noHosts")}</p>
       ) : (
         <button type="button" className="tb-hostbox" onClick={onOpen}>
           {worst.map((host) => {
