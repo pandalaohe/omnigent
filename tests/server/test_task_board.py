@@ -1256,3 +1256,106 @@ async def test_related_to_qualified_keys_and_shadow_isolation(board_client):
         )
     ).json()
     assert shadow_item["omnigent.ai:unresolved"] == ["other-shadow-only"]
+
+
+def test_shadow_clear_bumps_incremental_visibility(store):
+    from omnigent.stores.task_board_store import HistoryQuery
+
+    shadow_task = task(
+        "shadow-1",
+        **{"omnigent.ai:history": [{"id": "h-shadow", "time": STAMP, "kind": "comment"}]},
+    )
+    store.write(
+        "owner",
+        "shadow-src",
+        parse(group(shadow_task, **{"omnigent.ai:shadow": True})),
+        NOW,
+    )
+    delta_since = utc_text((NOW + timedelta(minutes=1)).timestamp())
+    assert store.list_items("owner", ItemQuery(changed_after=delta_since))[0] == []
+    assert store.list_history("owner", HistoryQuery(changed_after=delta_since))[0] == []
+
+    outcome = store.write(
+        "owner",
+        "shadow-src",
+        parse(group(shadow_task, **{"omnigent.ai:shadow": False})),
+        NOW + timedelta(minutes=2),
+    )
+    assert outcome.unchanged == 1
+    assert [
+        row["uid"] for row in store.list_items("owner", ItemQuery(changed_after=delta_since))[0]
+    ] == ["shadow-1"]
+    assert [
+        row["id"]
+        for row in store.list_history("owner", HistoryQuery(changed_after=delta_since))[0]
+    ] == ["h-shadow"]
+
+
+async def test_sources_explicit_query_exposes_shadow_metadata_and_pins(board_client):
+    from omnigent.server.auth import scope_allows
+
+    assert scope_allows("tasks", "GET", "/v1/me/tasks/sources") is True
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/primary",
+            json=group(task("p-1")),
+        )
+    ).status_code == 200
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/shadow-src",
+            json=group(task("s-1"), **{"omnigent.ai:shadow": True}),
+        )
+    ).status_code == 200
+
+    unfiltered = (await board_client.get("/v1/me/tasks/sources")).json()["sources"]
+    assert [src["id"] for src in unfiltered] == ["primary"]
+
+    explicit = (
+        await board_client.get("/v1/me/tasks/sources", params={"source": "shadow-src"})
+    ).json()["sources"]
+    assert len(explicit) == 1
+    assert explicit[0]["id"] == "shadow-src"
+    assert explicit[0]["snapshot"]["phase"] == "legacy"
+    assert explicit[0]["snapshot"]["sourceGeneration"]
+    assert (await board_client.get("/v1/me/tasks/sources", params={"source": ""})).json()[
+        "sources"
+    ] == []
+
+
+def test_related_to_skips_full_source_load_and_redundant_literal_lookup(db_uri):
+    from omnigent.db.db_models import SqlTaskBoardSource
+
+    store = TaskBoardStore(db_uri)
+    rel = {"@type": "Relation", "relation": {"omnigent.ai:depends-on": True}}
+    store.write("owner", "beta", parse(group(task("target"))), NOW)
+    store.write(
+        "owner",
+        "alpha",
+        parse(group(task("source-task", relatedTo={"beta/target": rel}))),
+        NOW,
+    )
+
+    loaded_sources = []
+    statements = []
+
+    def record_source(row, context):
+        loaded_sources.append(row.source_id)
+
+    def record_sql(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    event.listen(SqlTaskBoardSource, "load", record_source)
+    event.listen(engine, "before_cursor_execute", record_sql)
+    try:
+        items, _ = store.list_items("owner", ItemQuery(source="alpha"))
+    finally:
+        event.remove(SqlTaskBoardSource, "load", record_source)
+        event.remove(engine, "before_cursor_execute", record_sql)
+
+    assert "omnigent.ai:unresolved" not in items[0]
+    # guard_sources loads the queried source ("alpha"); _entries must not load ORM source rows.
+    assert loaded_sources == ["alpha"]
+    item_queries = [stmt for stmt in statements if "task_board_items" in stmt]
+    assert not any("uid IN" in stmt for stmt in item_queries)

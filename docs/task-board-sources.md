@@ -17,7 +17,7 @@ The Task board is **read-only** with respect to external sources: Omnigent never
 | `GET /v1/me/tasks/item?source={source_id}&uid={uid}` | Fetch a single stored task with its history events (`omnigent.ai:history`) and unresolved relation list (`omnigent.ai:unresolved`). |
 | `GET /v1/me/tasks/history` | Read the append-only event stream across tasks (`source`, `after`, `before`, `limit`, `cursor`). |
 | `GET /v1/me/tasks/closed-counts` | Daily closed-task counts by source (`from`, `to`, `offset` minutes `-1439..1439`, `source`). |
-| `GET /v1/me/tasks/sources` | List the owner's task sources with `id`, `name`, `source`, `created`, `last_write`, `counts` (`open`, `closed`, `gone`), and the latest 20 validation `issues`. |
+| `GET /v1/me/tasks/sources` | List the owner's task sources with `id`, `name`, `source`, `created`, `last_write`, `counts` (`open`, `closed`, `gone`), and the latest 20 validation `issues`. Pass `source={source_id}` to inspect a single source including shadow sources. |
 | `DELETE /v1/me/tasks/sources/{source_id}` | Atomically delete a source, its tasks, and its history (`204 No Content`; login session required). |
 
 Deployment operators can disable the routes and UI by setting `task_board.enabled: false` in `config.yaml`, or tune caps under `task_board.limits` (`max_body_bytes`, `max_entries`, `max_history_per_task`, `max_source_fields`, `max_sources`). Individual users toggle the sidebar entry in **Settings → General → Task board**.
@@ -346,7 +346,7 @@ writes must use Group envelopes; task-only and legacy writes return `409 snapsho
 The Group has a nonnegative safe-integer `sequence` (default `0`); publication versions compare
 canonical UTC `updated` first, then sequence.
 
-1. Read `GET /v1/me/tasks/sources`. Its `snapshot` object supplies `sourceGeneration`, `id`,
+1. Read `GET /v1/me/tasks/sources?source={source_id}` (or unfiltered `GET /v1/me/tasks/sources` for non-shadow sources). Its `snapshot` object supplies `sourceGeneration`, `id`,
    `asOf`, and `phase` (`legacy`, `staging`, `published`). A newly created source can omit
    `sourceGeneration` in its initial begin; use the begin receipt's value thereafter.
 2. Send a Group display with `snapshot.operation=begin`, unique `id`, `baseId` equal to the last

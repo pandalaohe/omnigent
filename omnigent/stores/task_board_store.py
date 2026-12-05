@@ -284,6 +284,7 @@ class TaskBoardStore:
                 lambda delta: self._apply_report(
                     session, owner, source_id, source, delta, timestamp
                 ),
+                timestamp=timestamp,
             )
 
         return run_write_transaction(self._writes, "report_tasks", apply)
@@ -553,61 +554,77 @@ class TaskBoardStore:
                     histories.setdefault((entry.source_id, entry.uid), []).append(entry.entry)
             for entries in histories.values():
                 entries.sort(key=lambda entry: (utc_sort_key(entry["time"]), entry["id"]))
-        qualified_targets: set[tuple[str, str]] = set()
-        bare_targets: set[str] = set()
-        for row in rows:
-            for key in row.body.get("relatedTo", {}):
-                bare_targets.add(key)
+        related_keys = {key for row in rows for key in row.body.get("relatedTo", {})}
+        qualified_by_key: dict[str, tuple[str, str]] = {}
+        shadow_sources: set[str] = set()
+        staging_sources: set[str] = set()
+        found_qualified: set[tuple[str, str]] = set()
+        bare_sources_by_uid: dict[str, set[str]] = {}
+        if related_keys:
+            for source_id, shadow, phase in session.execute(
+                select(
+                    SqlTaskBoardSource.source_id,
+                    SqlTaskBoardSource.snapshot_state["shadow"].as_boolean(),
+                    SqlTaskBoardSource.snapshot_state["phase"].as_string(),
+                ).where(
+                    *self._scope(SqlTaskBoardSource, owner),
+                    SqlTaskBoardSource.source_id != "",
+                )
+            ):
+                if shadow:
+                    shadow_sources.add(source_id)
+                if phase == "staging":
+                    staging_sources.add(source_id)
+            for key in related_keys:
                 qualified = _qualified_target(key)
                 if qualified is not None:
-                    qualified_targets.add(qualified)
+                    qualified_by_key[key] = qualified
 
-        found_qualified: set[tuple[str, str]] = set()
-        qualified_list = sorted(qualified_targets)
-        for offset in range(0, len(qualified_list), 250):
-            found_qualified.update(
-                session.execute(
-                    select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
-                        *self._scope(SqlTaskBoardItem, owner),
-                        or_(
-                            *(
-                                and_(
-                                    SqlTaskBoardItem.source_id == source_id,
-                                    SqlTaskBoardItem.uid == uid,
-                                )
-                                for source_id, uid in qualified_list[offset : offset + 250]
-                            )
-                        ),
-                    )
-                ).tuples()
+            qualified_list = sorted(
+                {
+                    target
+                    for target in qualified_by_key.values()
+                    if target[0] not in staging_sources
+                }
             )
-
-        bare_sources_by_uid: dict[str, set[str]] = {}
-        shadow_sources: set[str] = set()
-        if bare_targets:
-            shadow_sources = {
-                row.source_id
-                for row in session.scalars(
-                    select(SqlTaskBoardSource).where(
-                        *self._scope(SqlTaskBoardSource, owner),
-                        SqlTaskBoardSource.source_id != "",
-                    )
+            for offset in range(0, len(qualified_list), 250):
+                found_qualified.update(
+                    session.execute(
+                        select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
+                            *self._scope(SqlTaskBoardItem, owner),
+                            or_(
+                                *(
+                                    and_(
+                                        SqlTaskBoardItem.source_id == source_id,
+                                        SqlTaskBoardItem.uid == uid,
+                                    )
+                                    for source_id, uid in qualified_list[offset : offset + 250]
+                                )
+                            ),
+                        )
+                    ).tuples()
                 )
-                if is_shadow(row)
-            }
-            bare_list = sorted(bare_targets)
+
+            literal_list = sorted(
+                key
+                for key in related_keys
+                if key not in qualified_by_key or qualified_by_key[key] not in found_qualified
+            )
             # Bound IN lists for SQLite and database-driver parameter limits.
-            for offset in range(0, len(bare_list), 500):
-                for target_source, target_uid in session.execute(
-                    select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
-                        *self._scope(SqlTaskBoardItem, owner),
-                        SqlTaskBoardItem.uid.in_(bare_list[offset : offset + 500]),
+            for offset in range(0, len(literal_list), 500):
+                literal_stmt = select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
+                    *self._scope(SqlTaskBoardItem, owner),
+                    SqlTaskBoardItem.uid.in_(literal_list[offset : offset + 500]),
+                )
+                if staging_sources:
+                    literal_stmt = literal_stmt.where(
+                        SqlTaskBoardItem.source_id.not_in(staging_sources)
                     )
-                ):
+                for target_source, target_uid in session.execute(literal_stmt):
                     bare_sources_by_uid.setdefault(target_uid, set()).add(target_source)
 
         def is_resolved(row_source: str, key: str) -> bool:
-            qualified = _qualified_target(key)
+            qualified = qualified_by_key.get(key)
             if qualified is not None and qualified in found_qualified:
                 return True
             sources_with_uid = bare_sources_by_uid.get(key)
@@ -669,6 +686,7 @@ class TaskBoardStore:
                 snapshot=query.snapshot,
                 source_generation=query.source_generation,
                 cursor_pins=cursor.get("pins"),
+                changed_after=query.changed_after if query.source is None else None,
             )
             statement = select(SqlTaskBoardHistory).where(*self._scope(SqlTaskBoardHistory, owner))
             if query.source is not None:
@@ -803,19 +821,18 @@ class TaskBoardStore:
 
         return run_write_transaction(self._writes, "delete_task_source", remove)
 
-    def list_sources(self, owner: str) -> list[dict[str, Any]]:
+    def list_sources(self, owner: str, *, source: str | None = None) -> list[dict[str, Any]]:
         def read(session: Session) -> list[dict[str, Any]]:
+            statement = select(SqlTaskBoardSource).where(
+                *self._scope(SqlTaskBoardSource, owner),
+                SqlTaskBoardSource.source_id != "",
+            )
+            if source is not None:
+                statement = statement.where(SqlTaskBoardSource.source_id == source)
             sources = [
                 row
-                for row in session.scalars(
-                    select(SqlTaskBoardSource)
-                    .where(
-                        *self._scope(SqlTaskBoardSource, owner),
-                        SqlTaskBoardSource.source_id != "",
-                    )
-                    .order_by(SqlTaskBoardSource.source_id)
-                )
-                if not is_shadow(row)
+                for row in session.scalars(statement.order_by(SqlTaskBoardSource.source_id))
+                if source is not None or not is_shadow(row)
             ]
             if not sources:
                 return []

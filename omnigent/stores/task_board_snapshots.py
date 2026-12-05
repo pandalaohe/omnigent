@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import rfc8785
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -179,6 +179,8 @@ def apply_snapshot(
     source: SqlTaskBoardSource,
     report: Report,
     apply_delta: Callable[[Report], WriteOutcome],
+    *,
+    timestamp: float | None = None,
 ) -> WriteOutcome:
     group = report.group or {}
     display = group.get("omnigent.ai:sourceDisplay", {})
@@ -187,9 +189,16 @@ def apply_snapshot(
     if header is None:
         if state.get("phase"):
             conflict("snapshot_required")
+        was_shadow = bool(state.get("shadow"))
         outcome = apply_delta(report)
         updated = _apply_shadow(state, report.group)
         source.snapshot_state = updated or None
+        if was_shadow and not is_shadow(source) and timestamp is not None:
+            session.execute(
+                update(SqlTaskBoardItem)
+                .where(*_scope(SqlTaskBoardItem, source))
+                .values(changed_at=timestamp)
+            )
         return outcome
     if "omnigent.ai:complete" in group:
         raise ReportError("bad_value", "omnigent.ai:complete", "Snapshots use explicit removals")

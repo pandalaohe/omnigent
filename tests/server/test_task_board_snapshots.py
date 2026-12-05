@@ -453,8 +453,15 @@ def test_shadow_snapshot_source_lifecycle_and_cutover(db_uri):
     meta, header = make_shadow_envelope([shadow_task], snapshot_id="s1", shadow=True)
     receipt = store.write("owner", "secondary", operation(meta, header, "begin"))
     header["sourceGeneration"] = receipt.snapshot["sourceGeneration"]
-    # During staging, shadow source is hidden from list_sources and unfiltered reads.
+    # During staging, shadow source is hidden from list_sources and unfiltered reads,
+    # while explicit source=<id> metadata returns its snapshot pins for recovery.
     assert [src["id"] for src in store.list_sources("owner")] == ["primary"]
+    explicit_staging = store.list_sources("owner", source="secondary")
+    assert len(explicit_staging) == 1
+    assert explicit_staging[0]["snapshot"]["phase"] == "staging"
+    assert (
+        explicit_staging[0]["snapshot"]["sourceGeneration"] == receipt.snapshot["sourceGeneration"]
+    )
     assert [row["uid"] for row in store.list_items("owner", ItemQuery())[0]] == ["primary-1"]
 
     store.write(
@@ -536,3 +543,61 @@ def test_shadow_snapshot_source_lifecycle_and_cutover(db_uri):
     assert [row["uid"] for row in store.list_items("owner", ItemQuery(source="upgraded"))[0]] == [
         "legacy-shadow-1"
     ]
+
+
+def test_unfiltered_history_deltas_and_staging_relation_isolation(db_uri):
+    store = TaskBoardStore(db_uri)
+    rel = {"@type": "Relation", "relation": {"omnigent.ai:depends-on": True}}
+    legacy_task = {
+        **task("legacy-1"),
+        "relatedTo": {"staging-src/stg-1": rel, "stg-1": rel},
+        "omnigent.ai:history": [{"id": "h-legacy", "time": STAMP, "kind": "comment"}],
+    }
+    store.write("owner", "legacy", Report([legacy_task]))
+
+    stg_task = {
+        **task("stg-1"),
+        "omnigent.ai:history": [{"id": "h-staged", "time": STAMP, "kind": "comment"}],
+    }
+    meta, header = envelope([stg_task], snapshot_id="s-stg")
+    receipt = store.write("owner", "staging-src", operation(meta, header, "begin"))
+    header["sourceGeneration"] = receipt.snapshot["sourceGeneration"]
+    store.write(
+        "owner", "staging-src", operation(meta, header, "append", [stg_task], chunkIndex=0)
+    )
+
+    # During staging, neither qualified nor bare relatedTo sees staged targets.
+    legacy_during = store.list_items("owner", ItemQuery(source="legacy"))[0][0]
+    assert sorted(legacy_during["omnigent.ai:unresolved"]) == ["staging-src/stg-1", "stg-1"]
+
+    # Unfiltered history polls during staging omit staged events, and incremental
+    # changed_after history polls remain legacy-only.
+    assert [row["id"] for row in store.list_history("owner", HistoryQuery())[0]] == ["h-legacy"]
+    assert [
+        row["id"]
+        for row in store.list_history("owner", HistoryQuery(changed_after="2026-11-01T00:00:00Z"))[
+            0
+        ]
+    ] == ["h-legacy"]
+
+    store.write("owner", "staging-src", operation(meta, header, "publish"))
+
+    # After publish, unfiltered history includes the published event and relatedTo resolves.
+    assert {row["id"] for row in store.list_history("owner", HistoryQuery())[0]} == {
+        "h-legacy",
+        "h-staged",
+    }
+    assert [
+        row["id"]
+        for row in store.list_history("owner", HistoryQuery(changed_after="2026-11-01T00:00:00Z"))[
+            0
+        ]
+    ] == ["h-legacy"]
+    assert [
+        row["id"]
+        for row in store.list_history(
+            "owner", HistoryQuery(source="staging-src", changed_after="2026-11-01T00:00:00Z")
+        )[0]
+    ] == ["h-staged"]
+    legacy_after = store.list_items("owner", ItemQuery(source="legacy"))[0][0]
+    assert "omnigent.ai:unresolved" not in legacy_after

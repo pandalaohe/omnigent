@@ -94,6 +94,17 @@ export interface TaskRelation {
   kind: "parent" | "next" | "dependency";
 }
 
+const SOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+function qualifiedTarget(key: string): [string, string] | undefined {
+  const slash = key.indexOf("/");
+  if (slash <= 0) return undefined;
+  const targetSource = key.slice(0, slash);
+  const targetUid = key.slice(slash + 1);
+  if (!targetUid || !SOURCE_ID_RE.test(targetSource)) return undefined;
+  return [targetSource, targetUid];
+}
+
 export function taskRelations(tasks: BoardTask[]): TaskRelation[] {
   const bySource = new Map(tasks.map((task) => [taskIdentity(task), task]));
   const byUid = new Map<string, BoardTask[]>();
@@ -101,7 +112,9 @@ export function taskRelations(tasks: BoardTask[]): TaskRelation[] {
   const edges = new Map<string, TaskRelation>();
   for (const task of tasks)
     for (const [uid, { relation }] of Object.entries(task.relatedTo ?? {})) {
+      const qualified = qualifiedTarget(uid);
       const target =
+        (qualified ? bySource.get(JSON.stringify(qualified)) : undefined) ??
         bySource.get(JSON.stringify([task["omnigent.ai:source"], uid])) ??
         (byUid.get(uid)?.length === 1 ? byUid.get(uid)![0] : undefined);
       for (const [key, enabled] of Object.entries(relation)) {
