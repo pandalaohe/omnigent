@@ -1,10 +1,13 @@
 import { Segmented } from "@/components/ui/segmented";
 import { useProjects } from "@/hooks/useConversations";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { randomUUID } from "@/lib/randomUUID";
 import { boardSourceColors } from "./taskBoardVisual";
 import {
   Fragment,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -107,7 +110,8 @@ import {
   type BoardFilterOptions,
   type BoardFilters,
 } from "./BoardFilterBar";
-import { BoardLegend, BoardStateGlyph, Tag, hostLabel } from "./boardTags";
+import { BoardStateGlyph, Tag, hostLabel } from "./boardTags";
+import { useBoardKeyboard } from "./boardKeyboard";
 import { useBoardPagination, useRestingUnits } from "./boardPaging";
 import { routeModes, useBoardPreferences, type BoardViewControls } from "./taskBoardPreferences";
 
@@ -464,6 +468,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const [editing, setEditing] = useState<"view" | "filter" | null>(null);
   const [savedName, setSavedName] = useState("");
   const [groupsOpen, setGroupsOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [showTimeHelp, setShowTimeHelp] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [measurements, setMeasurements] = useState<Record<string, 1 | 2>>({});
@@ -472,7 +477,25 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     onFilterChange(next);
   };
   const groupsTrigger = useRef<HTMLButtonElement>(null);
+  const filterBar = useRef<HTMLDivElement>(null);
+  const focusFilter = useRef(false);
+  const filtersId = useId();
   const pane = useRef<HTMLDivElement>(null);
+  const mobile = useIsMobileViewport();
+  useBoardKeyboard(
+    {
+      "/": () => {
+        focusFilter.current = true;
+        setFiltersOpen(true);
+      },
+    },
+    mobile && !filtersOpen,
+  );
+  useLayoutEffect(() => {
+    if (!filtersOpen || !focusFilter.current) return;
+    focusFilter.current = false;
+    filterBar.current?.querySelector<HTMLElement>("select,input,[role=combobox]")?.focus();
+  }, [filtersOpen]);
   const now = useMemo(() => {
     void tasks;
     return Date.now();
@@ -764,7 +787,17 @@ function RouteLanes(props: TaskBoardRoutesProps) {
           />
           {t("routes.foldShelved")}
         </label>
-        <BoardLegend />
+        {mobile && (
+          <button
+            type="button"
+            className="tb-filter-control"
+            aria-expanded={filtersOpen}
+            aria-controls={filtersId}
+            onClick={() => setFiltersOpen(!filtersOpen)}
+          >
+            {t("filter.title")}
+          </button>
+        )}
         <button
           type="button"
           className="tb-filter-control"
@@ -785,12 +818,16 @@ function RouteLanes(props: TaskBoardRoutesProps) {
           </ul>
         </section>
       )}
-      <BoardFilterBar
-        filters={filters}
-        onFilterChange={changeFilters}
-        options={options}
-        savedFilters={savedFilters}
-      />
+      <div id={filtersId} ref={filterBar} hidden={mobile && !filtersOpen}>
+        {(!mobile || filtersOpen) && (
+          <BoardFilterBar
+            filters={filters}
+            onFilterChange={changeFilters}
+            options={options}
+            savedFilters={savedFilters}
+          />
+        )}
+      </div>
       <div className="rt-board-toolbar rt-saved-views">
         {savedViews.length > 0 && (
           <label className="tb-filter-control">
@@ -822,7 +859,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
               event.preventDefault();
               if (!savedName.trim()) return;
               const record = {
-                id: crypto.randomUUID(),
+                id: randomUUID(),
                 name: savedName.trim(),
                 filters: Object.fromEntries(Object.entries(filters).filter(([, value]) => value)),
               };
@@ -2434,7 +2471,7 @@ function RouteMap({
         ref={mapRef}
         className={`rt-map rt-${mode}${phone ? " rt-phone" : ""}`}
         role="region"
-        aria-label={t("view.routes")}
+        aria-label={t(timelineOnly ? "routes.map" : "view.routes")}
         tabIndex={0}
         data-window-from={view.from}
         data-window-to={view.to}

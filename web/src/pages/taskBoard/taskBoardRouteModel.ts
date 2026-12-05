@@ -261,13 +261,14 @@ export function routeLanes(
     const day = date
       ? new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
       : null;
+    const calendarDate = date ? [date.getFullYear(), date.getMonth() + 1, date.getDate()] : null;
     const id =
       mode === "project"
         ? JSON.stringify([mode, project])
         : mode === "host"
           ? JSON.stringify([mode, host])
           : mode === "time"
-            ? JSON.stringify([mode, day])
+            ? JSON.stringify([mode, calendarDate])
             : group.id;
     let lane = lanes.get(id);
     if (!lane) {
