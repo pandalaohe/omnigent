@@ -1032,9 +1032,10 @@ def test_stable_id_dedup_scoped_per_conversation() -> None:
 def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(shell: bool) -> None:
     """The queue is bounded: recording past the cap drops the oldest entry."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
+    prefix = "!" if shell else ""
     ids = []
     for i in range(cap + 2):
-        pid = pending_inputs.record("conv_a", [_text_block(f"{'!' if shell else ''}m{i}")])
+        pid = pending_inputs.record("conv_a", [_text_block(f"{prefix}m{i}")])
         if shell:
             pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
         ids.append(pid)
@@ -1043,9 +1044,9 @@ def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(shell: b
 
     assert len(snapshot) == cap
     assert [entry["pending_id"] for entry in snapshot] == ids[2:]
-    assert pending_inputs.matches_unconfirmed_input_text("conv_a", "m0")
-    assert pending_inputs.matches_unconfirmed_input_text("conv_a", "m1")
-    assert not pending_inputs.matches_unconfirmed_input_text("conv_a", "m2")
+    assert pending_inputs.matches_unconfirmed_input_text("conv_a", f"{prefix}m0")
+    assert pending_inputs.matches_unconfirmed_input_text("conv_a", f"{prefix}m1")
+    assert not pending_inputs.matches_unconfirmed_input_text("conv_a", f"{prefix}m2")
 
 
 def test_non_hold_mirror_drains_remember_unconfirmed_text() -> None:

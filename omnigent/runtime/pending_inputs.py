@@ -437,11 +437,15 @@ def _awaits_shell_mirror(entry: _Entry) -> bool:
 
 
 def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[str, _Entry]]:
-    """Exclude correlation-only records from every active-pending reader."""
+    """Apply the visibility lease while claimed prompts await settlement."""
     return (
         (pending_id, entry)
         for pending_id, entry in entries.items()
-        if not entry.retired and now - entry.created_at <= _TTL_S
+        if not entry.retired
+        and (
+            now - entry.created_at <= _TTL_S
+            or (entry.runner_claim_id is not None and not _shell_command_text(entry.content))
+        )
     )
 
 
