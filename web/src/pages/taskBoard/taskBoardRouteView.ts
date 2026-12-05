@@ -2,7 +2,7 @@ import { useRef } from "react";
 import {
   LEGACY_BOARD_ROUTE_VIEW_KEY,
   hasTaskBoardLegacyFallback,
-  TASK_BOARD_STORAGE_KEY,
+  readTaskBoardCache,
 } from "@/lib/userPreferencesSync";
 import { useBoardPreferences } from "./taskBoardPreferences";
 
@@ -25,7 +25,7 @@ const strings = (value: unknown) =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 export function readRouteView(): RouteViewSettings {
   try {
-    const synced = localStorage.getItem(TASK_BOARD_STORAGE_KEY);
+    const synced = readTaskBoardCache();
     const legacy = hasTaskBoardLegacyFallback()
       ? JSON.parse(localStorage.getItem(ROUTE_VIEW_KEY) ?? "{}")
       : {};

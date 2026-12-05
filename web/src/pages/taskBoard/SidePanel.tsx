@@ -59,6 +59,12 @@ export function SidePanel({
   useLayoutEffect(() => {
     if (open) closeButton.current?.focus({ preventScroll: true });
   }, [open]);
+  useLayoutEffect(() => {
+    // Keyed detail content can remove the currently focused related-item control.
+    if (item !== null && document.activeElement === document.body) {
+      closeButton.current?.focus({ preventScroll: true });
+    }
+  }, [item]);
   useBoardKeyboard(
     {
       Escape: close,

@@ -40,6 +40,38 @@ export function useRestingUnits(
   }, [ref, report, frozen]);
 }
 
+function useBoardPageSlots<T>(
+  items: T[],
+  keyOf: (item: T) => string,
+  unitsOf: (item: T) => number,
+  maxUnits: number,
+  frozen: boolean,
+  filterKey = "",
+) {
+  const [snapshot, setSnapshot] = useState<{ filterKey: string; keys: string[][] } | null>(null);
+  const pack = () =>
+    packPages(items, unitsOf, maxUnits).map((page, slot) => ({ items: page, slot }));
+  if (!frozen) {
+    if (snapshot) setSnapshot(null);
+    return pack();
+  }
+  if (snapshot?.filterKey === filterKey) {
+    const current = new Map(items.map((item) => [keyOf(item), item]));
+    const retained = snapshot.keys
+      .map((keys, slot) => ({
+        items: keys.flatMap((key) => (current.has(key) ? [current.get(key)!] : [])),
+        slot,
+      }))
+      .filter((page) => page.items.length);
+    if (retained.length) return retained;
+  }
+  const packed = pack();
+  if (snapshot?.filterKey !== filterKey || packed.length) {
+    setSnapshot({ filterKey, keys: packed.map((page) => page.items.map(keyOf)) });
+  }
+  return packed;
+}
+
 /** Keep membership stable while expanded, while still rendering current row data. */
 export function usePackedPages<T>(
   items: T[],
@@ -49,25 +81,9 @@ export function usePackedPages<T>(
   frozen: boolean,
   filterKey = "",
 ) {
-  const [snapshot, setSnapshot] = useState<{ filterKey: string; keys: string[][] } | null>(null);
-  const packed = packPages(items, unitsOf, maxUnits);
-  if (!frozen) {
-    if (snapshot) setSnapshot(null);
-    return packed;
-  }
-  if (snapshot?.filterKey !== filterKey) {
-    setSnapshot({ filterKey, keys: packed.map((page) => page.map(keyOf)) });
-    return packed;
-  }
-  const current = new Map(items.map((item) => [keyOf(item), item]));
-  const retained = snapshot.keys
-    .map((page) => page.flatMap((key) => (current.has(key) ? [current.get(key)!] : [])))
-    .filter((page) => page.length);
-  if (retained.length !== snapshot.keys.length || (!retained.length && packed.length)) {
-    setSnapshot({ filterKey, keys: packed.map((page) => page.map(keyOf)) });
-    return packed;
-  }
-  return retained;
+  return useBoardPageSlots(items, keyOf, unitsOf, maxUnits, frozen, filterKey).map(
+    (page) => page.items,
+  );
 }
 
 export function clampBoardPage(page: number, count: number) {
@@ -84,15 +100,20 @@ export function useBoardPagination<T>(
     frozen,
   }: { maxUnits?: number; filterKey: string; frozen: boolean },
 ) {
-  const pages = usePackedPages(items, keyOf, unitsOf, maxUnits, frozen, filterKey);
-  const [selection, setSelection] = useState({ filterKey, page: 0 });
-  const page = selection.filterKey === filterKey ? clampBoardPage(selection.page, pages.length) : 0;
-  if (selection.filterKey !== filterKey || page !== selection.page)
-    setSelection({ filterKey, page });
+  const slots = useBoardPageSlots(items, keyOf, unitsOf, maxUnits, frozen, filterKey);
+  const [selection, setSelection] = useState({ filterKey, slot: 0 });
+  const matching = slots.findIndex(({ slot }) => slot >= selection.slot);
+  const page =
+    selection.filterKey === filterKey
+      ? clampBoardPage(matching === -1 ? slots.length - 1 : matching, slots.length)
+      : 0;
+  const slot = slots[page]?.slot ?? 0;
+  if (selection.filterKey !== filterKey || selection.slot !== slot)
+    setSelection({ filterKey, slot });
   return {
-    pages,
+    pages: slots.map((entry) => entry.items),
     page,
     setPage: (index: number) =>
-      setSelection({ filterKey, page: clampBoardPage(index, pages.length) }),
+      setSelection({ filterKey, slot: slots[clampBoardPage(index, slots.length)]?.slot ?? 0 }),
   };
 }

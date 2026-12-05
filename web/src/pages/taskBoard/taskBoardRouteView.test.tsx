@@ -7,6 +7,7 @@ import type { BoardTask } from "./taskBoardData";
 import { DAY } from "./taskBoardRouteData";
 import { ROUTE_VIEW_KEY } from "./taskBoardRouteView";
 import { BOARD_PREFERENCES_KEY } from "./taskBoardPreferences";
+import { SidePanel, useBoardSidePanel } from "./SidePanel";
 
 const now = Date.parse("2026-11-06T13:00:00Z");
 const stored = () => JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY) ?? "{}");
@@ -28,10 +29,19 @@ const card = (uid: string, group: string, extra: Partial<BoardTask> = {}): Board
   "omnigent.ai:group": { id: group, name: `Group ${group}` },
   ...extra,
 });
-function board(tasks: BoardTask[]) {
+function RoutedSidePanel() {
+  const controller = useBoardSidePanel();
+  return (
+    <SidePanel controller={controller} title="Shared details">
+      {null}
+    </SidePanel>
+  );
+}
+
+function board(tasks: BoardTask[], path = "/") {
   return (
     <QueryClientProvider client={new QueryClient()}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[path]}>
         <TaskBoardRoutes
           tasks={tasks}
           sources={[
@@ -46,6 +56,7 @@ function board(tasks: BoardTask[]) {
           onSelect={() => {}}
           scheduled={[]}
         />
+        <RoutedSidePanel />
       </MemoryRouter>
     </QueryClientProvider>
   );
@@ -61,6 +72,18 @@ const tasks = [
   card("4", "stale"),
   card("5", "quiet-a"),
 ];
+
+it("gives the Routes layer first claim on Escape when the side panel is open", () => {
+  render(board(tasks, "/?detail=item"));
+  const routes = screen.getByRole("region", { name: "Routes" });
+  fireEvent.click(routes.querySelector('.rt-stop[data-route-task="1"]')!);
+  expect(screen.getByRole("region", { name: "Details: Card 1" })).toBeTruthy();
+  fireEvent.keyDown(routes, { key: "Escape" });
+  expect(screen.queryByRole("region", { name: "Details: Card 1" })).toBeNull();
+  expect(screen.getByRole("complementary", { name: "Shared details" })).toBeTruthy();
+  fireEvent.keyDown(routes, { key: "Escape" });
+  expect(screen.queryByRole("complementary", { name: "Shared details" })).toBeNull();
+});
 
 it("keeps every open group in both scopes and adds only in-window closed tasks in All", () => {
   localStorage.setItem(ROUTE_VIEW_KEY, JSON.stringify({ scope: "attention" }));

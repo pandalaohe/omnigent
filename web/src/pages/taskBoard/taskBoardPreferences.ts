@@ -8,6 +8,7 @@ import {
   TASK_BOARD_STORAGE_KEY,
   hasTaskBoardLegacyFallback,
   queueUserPreferencePatch,
+  readTaskBoardCache,
   taskBoardSaveFailed,
 } from "@/lib/userPreferencesSync";
 import type { RouteMode } from "./taskBoardRouteData";
@@ -139,7 +140,7 @@ function savedViews(value: unknown): SavedBoardView[] {
 type StorageState = "local" | "memory" | "invalid" | "failed";
 function readPreferences(): { preferences: BoardPreferences; storage: StorageState } {
   try {
-    const cached = localStorage.getItem(BOARD_PREFERENCES_KEY);
+    const cached = readTaskBoardCache();
     const saved = JSON.parse(cached ?? "{}");
     const legacy = hasTaskBoardLegacyFallback()
       ? localStorage.getItem(LEGACY_BOARD_DISPLAY_KEY)

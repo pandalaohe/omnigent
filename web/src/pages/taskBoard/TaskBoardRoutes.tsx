@@ -1788,9 +1788,13 @@ export function TaskBoardRoutes({
           }
         }}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            setOpen(null);
-            hoverStore.set({ hover: null, hub: null });
+          if (event.key === "Escape" && !event.defaultPrevented) {
+            const { hover, hub } = hoverStore.get();
+            if (open || hover || hub) {
+              event.preventDefault();
+              setOpen(null);
+              hoverStore.set({ hover: null, hub: null });
+            }
           }
           if (
             mode === "time" &&

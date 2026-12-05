@@ -56,6 +56,9 @@ export const TASK_BOARD_LEGACY_IMPORTED_KEY = "omnigent:task-board-legacy-import
 export const LEGACY_BOARD_DISPLAY_KEY = "omnigent.taskBoard.display";
 export const LEGACY_BOARD_ROUTE_VIEW_KEY = "omnigent.taskBoard.routeView";
 const TASK_BOARD_LEGACY_OWNER_KEY = "omnigent:task-board-legacy-owner";
+const TASK_BOARD_DEVICE_CANDIDATES_KEY = "omnigent:task-board-device-candidates";
+const TASK_BOARD_TAB_SCOPE_KEY = "omnigent:task-board-tab-owner";
+export const TASK_BOARD_EDIT_QUEUE_KEY = "omnigent:task-board-edit-queue";
 export const TASK_BOARD_SAVE_FAILED_KEY = "omnigent:task-board-save-failed";
 const UNBOUND_BOARD_OWNER = "__unbound_task_board__";
 
@@ -177,6 +180,7 @@ let taskBoardSaveVersion = 0;
 let taskBoardTimer: number | undefined;
 let taskBoardInFlight: number | undefined;
 let taskBoardImportRejected = false;
+let taskBoardAuthPaused = false;
 let usageBandWrites: Promise<unknown> = Promise.resolve();
 let preferenceConnectionIsCurrent = () => true;
 
@@ -240,7 +244,7 @@ export function isUserPreferenceNamespaceDirty(
   rawDirty?: string | null,
 ): boolean {
   if (typeof window === "undefined") return false;
-  if (namespace === "task_board") return Object.keys(pendingTaskBoardEdit()).length > 0;
+  if (namespace === "task_board") return hasPendingTaskBoardEdit(pendingTaskBoardEdit());
   return readDirtyNamespaces(
     rawDirty === undefined ? window.localStorage.getItem(USER_PREFERENCES_DIRTY_KEY) : rawDirty,
   ).has(namespace);
@@ -668,6 +672,7 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
       !isEnvelope(data.preferences)
     )
       return;
+    taskBoardAuthPaused = false;
     // The GET may have taken its snapshot before a keyboard PATCH committed.
     const skipMobile = keyboardSaveVersion !== terminalKeyboardSaveVersion;
     const skipUsage = usageVersion !== usageSaveVersion;
@@ -717,6 +722,7 @@ function downgradeToDeviceOnlyScope(): void {
   serverSupportsPreferences = false;
   const preferenceScope = dirtyOwnerKey();
   const previousScope = window.localStorage.getItem(USER_PREFERENCES_SCOPE_KEY);
+  window.localStorage.setItem(USER_PREFERENCES_SCOPE_KEY, preferenceScope);
   if (previousScope !== null && previousScope !== preferenceScope) {
     hydrateServerEnvelope({ version: 1, settings: {} });
     window.localStorage.removeItem("omnigent:always-use-worktree");
@@ -726,7 +732,6 @@ function downgradeToDeviceOnlyScope(): void {
   ) {
     applyNamespace("worktree_defaults", { alwaysUseWorktree: true });
   }
-  window.localStorage.setItem(USER_PREFERENCES_SCOPE_KEY, preferenceScope);
 }
 
 export function deactivateUserPreferencesSync(): void {
@@ -773,28 +778,68 @@ function legacyTaskBoardPreferences(): Record<string, unknown> {
 }
 
 function taskBoardScope() {
-  return preferenceFetcher
-    ? dirtyOwnerKey()
-    : (window.localStorage.getItem(USER_PREFERENCES_SCOPE_KEY) ?? UNBOUND_BOARD_OWNER);
+  return window.sessionStorage.getItem(TASK_BOARD_TAB_SCOPE_KEY) ?? UNBOUND_BOARD_OWNER;
+}
+
+function sharedTaskBoardCacheIsCurrent() {
+  const owner = window.localStorage.getItem(USER_PREFERENCES_SCOPE_KEY);
+  return (owner ?? UNBOUND_BOARD_OWNER) === taskBoardScope();
+}
+
+export function readTaskBoardCache(): string | null {
+  // A disconnected tab can keep its own view when the shared cache changes accounts.
+  const storage = sharedTaskBoardCacheIsCurrent() ? window.localStorage : window.sessionStorage;
+  return storage.getItem(TASK_BOARD_STORAGE_KEY);
+}
+
+function applyTaskBoardCache(value: Record<string, unknown> | null) {
+  if (value === null) window.sessionStorage.removeItem(TASK_BOARD_STORAGE_KEY);
+  else window.sessionStorage.setItem(TASK_BOARD_STORAGE_KEY, JSON.stringify(value));
+  if (sharedTaskBoardCacheIsCurrent()) {
+    applyNamespace("task_board", value);
+  } else {
+    window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
+  }
 }
 
 function initializeTaskBoardScope() {
   const scope = dirtyOwnerKey();
+  const tabScope = taskBoardScope();
+  if (tabScope !== scope) window.sessionStorage.removeItem(TASK_BOARD_STORAGE_KEY);
+  window.sessionStorage.setItem(TASK_BOARD_TAB_SCOPE_KEY, scope);
   const priorScope = window.localStorage.getItem(USER_PREFERENCES_SCOPE_KEY);
   if (window.localStorage.getItem(TASK_BOARD_LEGACY_OWNER_KEY) === null) {
     window.localStorage.setItem(TASK_BOARD_LEGACY_OWNER_KEY, priorScope ?? scope);
   }
+  const candidates = readQueueValue(TASK_BOARD_DEVICE_CANDIDATES_KEY, "task_board", scope);
+  if (!candidates.found) {
+    // Capture the old device cache before hydration writes a server snapshot over it.
+    const cache =
+      priorScope === scope && window.localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY) !== scope
+        ? localNamespaceValue("task_board")
+        : null;
+    writeQueueValue(TASK_BOARD_DEVICE_CANDIDATES_KEY, "task_board", cache, false, scope);
+  }
+  const oldPending = readQueueValue(USER_PREFERENCES_DIRTY_VALUES_KEY, "task_board", scope);
+  if (oldPending.found) {
+    storeTaskBoardEdit(
+      mergeTaskBoardQueue(makeTaskBoardEdit(oldPending.value), pendingTaskBoardEdit(scope)),
+      scope,
+    );
+    clearLegacyDirty("task_board");
+  }
   const unbound = pendingTaskBoardEdit(UNBOUND_BOARD_OWNER);
-  if (Object.keys(unbound).length) {
-    if (priorScope === null || priorScope === scope) {
-      storeTaskBoardEdit(composeTaskBoardEdit(unbound, pendingTaskBoardEdit(scope)), scope);
-    }
-    storeTaskBoardEdit({}, UNBOUND_BOARD_OWNER);
+  if (tabScope === UNBOUND_BOARD_OWNER && hasPendingTaskBoardEdit(unbound)) {
+    if (priorScope === null || priorScope === scope)
+      storeTaskBoardEdit(mergeTaskBoardQueue(unbound, pendingTaskBoardEdit(scope)), scope);
+    storeTaskBoardEdit({ fields: {}, aliases: {} }, UNBOUND_BOARD_OWNER);
   }
 }
 
 export function hasTaskBoardLegacyFallback() {
-  const bound = window.localStorage.getItem(TASK_BOARD_LEGACY_OWNER_KEY);
+  const bound =
+    window.localStorage.getItem(TASK_BOARD_LEGACY_OWNER_KEY) ??
+    window.localStorage.getItem(USER_PREFERENCES_SCOPE_KEY);
   const scope = taskBoardScope();
   return (
     (bound === null || bound === scope) &&
@@ -806,72 +851,112 @@ export function taskBoardSaveFailed() {
   return readQueueValue(TASK_BOARD_SAVE_FAILED_KEY, "task_board", taskBoardScope()).found;
 }
 
-function pendingTaskBoardEdit(scope = taskBoardScope()) {
-  return usagePreferenceObject(
-    readQueueValue(USER_PREFERENCES_DIRTY_VALUES_KEY, "task_board", scope).value,
-  );
+interface TaskBoardEdit {
+  id: string;
+  value: unknown;
 }
 
-function storeTaskBoardEdit(value: Record<string, unknown>, scope = taskBoardScope()) {
-  writeQueueValue(
-    USER_PREFERENCES_DIRTY_VALUES_KEY,
-    "task_board",
-    value,
-    !Object.keys(value).length,
-    scope,
-  );
+interface TaskBoardQueue {
+  fields: Record<string, TaskBoardEdit>;
+  aliases: Record<string, TaskBoardEdit>;
 }
 
-function composeTaskBoardEdit(previous: unknown, edit: unknown) {
-  const current = usagePreferenceObject(previous);
-  const patch = usagePreferenceObject(edit);
+function pendingTaskBoardEdit(scope = taskBoardScope()): TaskBoardQueue {
+  const raw =
+    scope === UNBOUND_BOARD_OWNER
+      ? safeParse(window.sessionStorage.getItem(TASK_BOARD_EDIT_QUEUE_KEY))
+      : readQueueValue(TASK_BOARD_EDIT_QUEUE_KEY, "task_board", scope).value;
+  const queued = usagePreferenceObject(raw);
   return {
-    ...current,
-    ...patch,
-    ...("hostAliases" in patch && {
-      hostAliases: {
-        ...usagePreferenceObject(current.hostAliases),
-        ...usagePreferenceObject(patch.hostAliases),
-      },
-    }),
+    fields: usagePreferenceObject(queued.fields) as TaskBoardQueue["fields"],
+    aliases: usagePreferenceObject(queued.aliases) as TaskBoardQueue["aliases"],
   };
 }
 
+function hasPendingTaskBoardEdit(queue: TaskBoardQueue) {
+  return Object.keys(queue.fields).length > 0 || Object.keys(queue.aliases).length > 0;
+}
+
+function storeTaskBoardEdit(queue: TaskBoardQueue, scope = taskBoardScope()) {
+  const remove = !hasPendingTaskBoardEdit(queue);
+  // Before the tab has confirmed its scope, its edits cannot be claimed by another tab.
+  if (scope === UNBOUND_BOARD_OWNER) {
+    if (remove) window.sessionStorage.removeItem(TASK_BOARD_EDIT_QUEUE_KEY);
+    else window.sessionStorage.setItem(TASK_BOARD_EDIT_QUEUE_KEY, JSON.stringify(queue));
+    return;
+  }
+  writeQueueValue(TASK_BOARD_EDIT_QUEUE_KEY, "task_board", queue, remove, scope);
+}
+
+function makeTaskBoardEdit(edit: unknown): TaskBoardQueue {
+  const { hostAliases, ...fields } = usagePreferenceObject(edit);
+  const id = randomUUID();
+  const tag = (values: Record<string, unknown>) =>
+    Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { id, value }]));
+  return { fields: tag(fields), aliases: tag(usagePreferenceObject(hostAliases)) };
+}
+
+function mergeTaskBoardQueue(previous: TaskBoardQueue, edit: TaskBoardQueue): TaskBoardQueue {
+  return {
+    fields: { ...previous.fields, ...edit.fields },
+    aliases: { ...previous.aliases, ...edit.aliases },
+  };
+}
+
+function taskBoardEditValues(entries: Record<string, TaskBoardEdit>) {
+  return Object.fromEntries(Object.entries(entries).map(([key, edit]) => [key, edit.value]));
+}
+
 function applyTaskBoardEdit(previous: unknown, edit: unknown) {
-  const result = composeTaskBoardEdit(previous, edit);
-  if (Object.hasOwn(result, "hostAliases")) {
+  const current = usagePreferenceObject(previous);
+  const patch = usagePreferenceObject(edit);
+  const result = { ...current, ...patch };
+  if (Object.hasOwn(patch, "hostAliases")) {
+    const aliases = {
+      ...usagePreferenceObject(current.hostAliases),
+      ...usagePreferenceObject(patch.hostAliases),
+    };
     result.hostAliases = Object.fromEntries(
-      Object.entries(usagePreferenceObject(result.hostAliases)).filter(
-        ([, alias]) => alias !== null,
-      ),
+      Object.entries(aliases).filter(([, alias]) => alias !== null),
     );
   }
   return result;
 }
 
-function unacknowledgedTaskBoardEdit(sent: Record<string, unknown>) {
-  const pending = pendingTaskBoardEdit();
-  const remaining = Object.fromEntries(
-    Object.entries(pending).filter(
-      ([key, value]) => JSON.stringify(value) !== JSON.stringify(sent[key]),
-    ),
-  );
-  if (Object.hasOwn(pending, "hostAliases")) {
-    const sentAliases = usagePreferenceObject(sent.hostAliases);
-    const aliases = Object.fromEntries(
-      Object.entries(usagePreferenceObject(pending.hostAliases)).filter(
-        ([host, alias]) => !Object.hasOwn(sentAliases, host) || sentAliases[host] !== alias,
-      ),
+function unacknowledgedTaskBoardEdit(sent: TaskBoardQueue, scope: string): TaskBoardQueue {
+  const pending = pendingTaskBoardEdit(scope);
+  const remaining = (
+    current: Record<string, TaskBoardEdit>,
+    acknowledged: Record<string, TaskBoardEdit>,
+  ) =>
+    Object.fromEntries(
+      Object.entries(current).filter(([key, edit]) => edit.id !== acknowledged[key]?.id),
     );
-    if (Object.keys(aliases).length) remaining.hostAliases = aliases;
-    else Reflect.deleteProperty(remaining, "hostAliases");
-  }
-  return remaining;
+  return {
+    fields: remaining(pending.fields, sent.fields),
+    aliases: remaining(pending.aliases, sent.aliases),
+  };
+}
+
+function taskBoardDeviceCandidates() {
+  return usagePreferenceObject(
+    readQueueValue(TASK_BOARD_DEVICE_CANDIDATES_KEY, "task_board", taskBoardScope()).value,
+  );
 }
 
 function applyTaskBoardSnapshot(server: unknown) {
-  const merged = applyTaskBoardEdit(server, pendingTaskBoardEdit());
-  applyNamespace("task_board", Object.keys(merged).length ? merged : null);
+  const pending = pendingTaskBoardEdit();
+  const device = taskBoardDeviceCandidates();
+  const merged = applyTaskBoardEdit(
+    { ...device, ...usagePreferenceObject(server) },
+    {
+      ...taskBoardEditValues(pending.fields),
+      ...(Object.keys(pending.aliases).length && {
+        hostAliases: taskBoardEditValues(pending.aliases),
+      }),
+    },
+  );
+  applyTaskBoardCache(Object.keys(merged).length ? merged : null);
 }
 
 function cancelTaskBoardPatch() {
@@ -882,7 +967,13 @@ function cancelTaskBoardPatch() {
 function scheduleTaskBoardPatch(delay = 250, retries = 0) {
   const fetcher = preferenceFetcher;
   const generation = syncGeneration;
-  if (!serverSupportsPreferences || !fetcher || !isCurrentPreferenceGeneration(generation)) return;
+  if (
+    !serverSupportsPreferences ||
+    !fetcher ||
+    taskBoardAuthPaused ||
+    !isCurrentPreferenceGeneration(generation)
+  )
+    return;
   if (taskBoardInFlight === generation) return;
   cancelTaskBoardPatch();
   taskBoardTimer = window.setTimeout(() => {
@@ -890,15 +981,16 @@ function scheduleTaskBoardPatch(delay = 250, retries = 0) {
     if (!isCurrentPreferenceGeneration(generation)) return;
     const pending = pendingTaskBoardEdit();
     const initial = lastServerValues.get("task_board");
-    const legacyFields =
-      !Object.keys(pending).length && !taskBoardImportRejected && hasTaskBoardLegacyFallback()
-        ? Object.entries(legacyTaskBoardPreferences())
-        : [];
-    const importing = legacyFields.length > 0;
-    const legacy = Object.fromEntries(
-      legacyFields.filter(([key]) => !Object.hasOwn(usagePreferenceObject(initial), key)),
-    );
-    if (!importing && !Object.keys(pending).length) return;
+    const editing = hasPendingTaskBoardEdit(pending);
+    const legacy =
+      !editing && !taskBoardImportRejected
+        ? {
+            ...(hasTaskBoardLegacyFallback() ? legacyTaskBoardPreferences() : {}),
+            ...taskBoardDeviceCandidates(),
+          }
+        : {};
+    const importing = Object.keys(legacy).length > 0;
+    if (!importing && !editing) return;
     taskBoardInFlight = generation;
 
     void (async () => {
@@ -908,9 +1000,19 @@ function scheduleTaskBoardPatch(delay = 250, retries = 0) {
         const response = await fetcher("/v1/me/preferences/task_board", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ value: pending, ...(importing && { task_board_import: legacy }) }),
+          body: JSON.stringify({
+            value: taskBoardEditValues(pending.fields),
+            ...(Object.keys(pending.aliases).length && {
+              task_board_host_aliases: taskBoardEditValues(pending.aliases),
+            }),
+            ...(importing && { task_board_import: legacy }),
+          }),
         });
         if (!isCurrentPreferenceGeneration(generation)) return;
+        if (response.status === 401) {
+          taskBoardAuthPaused = true;
+          return;
+        }
         const permanent =
           response.status >= 400 &&
           response.status < 500 &&
@@ -920,7 +1022,7 @@ function scheduleTaskBoardPatch(delay = 250, retries = 0) {
         if (!permanent && (!response.ok || !isEnvelope(body)))
           throw new Error("Task board save failed");
         taskBoardSaveVersion += 1;
-        storeTaskBoardEdit(unacknowledgedTaskBoardEdit(pending), scope);
+        storeTaskBoardEdit(unacknowledgedTaskBoardEdit(pending, scope), scope);
         if (permanent) {
           if (importing) taskBoardImportRejected = true;
           writeQueueValue(TASK_BOARD_SAVE_FAILED_KEY, "task_board", true, false, scope);
@@ -931,7 +1033,12 @@ function scheduleTaskBoardPatch(delay = 250, retries = 0) {
             }),
           );
         } else if (isEnvelope(body)) {
-          if (importing) window.localStorage.setItem(TASK_BOARD_LEGACY_IMPORTED_KEY, scope);
+          if (importing) {
+            if (hasTaskBoardLegacyFallback()) {
+              window.localStorage.setItem(TASK_BOARD_LEGACY_IMPORTED_KEY, scope);
+            }
+            writeQueueValue(TASK_BOARD_DEVICE_CANDIDATES_KEY, "task_board", null, false, scope);
+          }
           if (taskBoardSaveFailed() && !taskBoardImportRejected)
             writeQueueValue(TASK_BOARD_SAVE_FAILED_KEY, "task_board", null, true, scope);
           const server = body.settings.task_board ?? null;
@@ -949,8 +1056,8 @@ function scheduleTaskBoardPatch(delay = 250, retries = 0) {
         if (!isCurrentPreferenceGeneration(generation)) return;
         // Another tab can acknowledge while this request is in flight.
         retry = importing
-          ? hasTaskBoardLegacyFallback()
-          : Object.keys(pendingTaskBoardEdit()).length > 0;
+          ? hasTaskBoardLegacyFallback() || Object.keys(taskBoardDeviceCandidates()).length > 0
+          : hasPendingTaskBoardEdit(pendingTaskBoardEdit());
         if (retry && retries >= 3) {
           writeQueueValue(TASK_BOARD_SAVE_FAILED_KEY, "task_board", true, false, scope);
           window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
@@ -989,6 +1096,7 @@ export async function initializeUserPreferencesSync(
   activeConnectionId = connectionId;
   preferenceFetcher = fetcher;
   preferenceConnectionIsCurrent = isCurrentConnection;
+  taskBoardAuthPaused = false;
   initializeTaskBoardScope();
   if (serverValue === undefined) {
     // A native client can switch from a newer Server to an older one without
@@ -1035,8 +1143,8 @@ export async function initializeUserPreferencesSync(
       const scopeChanged = previousScope !== null && previousScope !== preferenceScope;
       if (scopeChanged) {
         hydrateServerEnvelope({ version: 1, settings: {} }, false, false, true);
-        applyTaskBoardSnapshot(null);
         window.localStorage.setItem(USER_PREFERENCES_SCOPE_KEY, preferenceScope);
+        applyTaskBoardSnapshot(null);
       }
       const initialEnvelope = scopeChanged
         ? { version: 1 as const, settings: {} }
@@ -1396,8 +1504,8 @@ export function queueUserPreferencePatch(
   if (namespace === "task_board") {
     if (typeof window === "undefined" || applyingServerPreferences || !value) return;
     // A malformed cache is replaceable by a valid user edit.
-    storeTaskBoardEdit(composeTaskBoardEdit(pendingTaskBoardEdit(), value));
-    applyNamespace("task_board", applyTaskBoardEdit(localNamespaceValue("task_board"), value));
+    storeTaskBoardEdit(mergeTaskBoardQueue(pendingTaskBoardEdit(), makeTaskBoardEdit(value)));
+    applyTaskBoardCache(applyTaskBoardEdit(safeParse(readTaskBoardCache()), value));
     scheduleTaskBoardPatch();
     return;
   }
@@ -1562,6 +1670,10 @@ export function resetUserPreferencesSyncForTests(): void {
   cancelTaskBoardPatch();
   taskBoardInFlight = undefined;
   taskBoardImportRejected = false;
+  taskBoardAuthPaused = false;
+  window.sessionStorage.removeItem(TASK_BOARD_TAB_SCOPE_KEY);
+  window.sessionStorage.removeItem(TASK_BOARD_STORAGE_KEY);
+  window.sessionStorage.removeItem(TASK_BOARD_EDIT_QUEUE_KEY);
   for (const waiter of patchWaiters) waiter.finish(new Error("Settings sync reset."));
   for (const timer of pendingTimers.values()) window.clearTimeout(timer);
   pendingTimers.clear();

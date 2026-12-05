@@ -23,6 +23,7 @@ import {
   TASK_BOARD_STORAGE_KEY,
   TASK_BOARD_PREFERENCES_EVENT,
   TASK_BOARD_LEGACY_IMPORTED_KEY,
+  TASK_BOARD_EDIT_QUEUE_KEY,
 } from "./userPreferencesSync";
 import {
   readApprovalTimeoutPreferences,
@@ -179,7 +180,7 @@ it("imports through a partial namespace and waits for acknowledgement before mar
   expect(fetcher).toHaveBeenCalledOnce();
   expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({
     value: {},
-    task_board_import: { pins },
+    task_board_import: { theme: "light", pins },
   });
   expect(localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY)).toBeNull();
   finish(Response.json({ version: 1, settings: { task_board: { ...settings, pins } } }));
@@ -206,6 +207,7 @@ it("does not replay the board cache when another tab acknowledged the explicit e
   await vi.advanceTimersByTimeAsync(251);
   localStorage.removeItem(USER_PREFERENCES_DIRTY_KEY);
   localStorage.removeItem("omnigent:user-preferences-dirty-values");
+  localStorage.removeItem(TASK_BOARD_EDIT_QUEUE_KEY);
   localStorage.setItem(TASK_BOARD_STORAGE_KEY, JSON.stringify({ theme: "light", replyTier: true }));
   finish(
     Response.json({ version: 1, settings: { task_board: { theme: "dark", replyTier: true } } }),
@@ -218,7 +220,7 @@ it("does not replay the board cache when another tab acknowledged the explicit e
   });
 });
 
-it("acknowledges an import when the server already has all of its fields", async () => {
+it("sends import candidates even if the earlier server snapshot already has them", async () => {
   vi.useFakeTimers();
   localStorage.setItem(LEGACY_BOARD_DISPLAY_KEY, JSON.stringify({ theme: "light" }));
   const settings = { version: 1, settings: { task_board: { theme: "dark" } } };
@@ -226,8 +228,128 @@ it("acknowledges an import when the server already has all of its fields", async
   await initializeUserPreferencesSync(settings, fetcher, "owner");
   expect(localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY)).toBeNull();
   await vi.advanceTimersByTimeAsync(251);
-  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ value: {}, task_board_import: {} });
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({
+    value: {},
+    task_board_import: { theme: "light" },
+  });
   expect(localStorage.getItem(TASK_BOARD_LEGACY_IMPORTED_KEY)).not.toBeNull();
+});
+
+it("imports a same-scope device-only board cache with the legacy candidates", async () => {
+  vi.useFakeTimers();
+  localStorage.setItem("omnigent:user-preferences-owner", "server-a:owner");
+  localStorage.setItem(TASK_BOARD_STORAGE_KEY, JSON.stringify({ doneMin: 6 }));
+  localStorage.setItem(LEGACY_BOARD_DISPLAY_KEY, JSON.stringify({ theme: "dark" }));
+  const server = { version: 1, settings: { task_board: { replyTier: true } } };
+  const fetch = vi.fn().mockResolvedValue(
+    Response.json({
+      version: 1,
+      settings: { task_board: { replyTier: true, doneMin: 6, theme: "dark" } },
+    }),
+  );
+  await initializeUserPreferencesSync(server, fetch, "owner", "server-a");
+  await vi.advanceTimersByTimeAsync(251);
+  expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+    value: {},
+    task_board_import: { doneMin: 6, theme: "dark" },
+  });
+});
+
+it.each([
+  [{ replyTier: true }, { value: { replyTier: true } }],
+  [{ hostAliases: { first: "desk" } }, { value: {}, task_board_host_aliases: { first: "desk" } }],
+])(
+  "keeps a distinct identical task-board edit after a delayed acknowledgement (%o)",
+  async (edit, request) => {
+    vi.useFakeTimers();
+    const server = { version: 1, settings: { task_board: {} } };
+    let finish!: (response: Response) => void;
+    const fetch = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(Response.json({ version: 1, settings: { task_board: edit } }));
+    await initializeUserPreferencesSync(server, fetch, "owner");
+    queueUserPreferencePatch("task_board", edit);
+    await vi.advanceTimersByTimeAsync(251);
+    queueUserPreferencePatch("task_board", edit);
+    finish(Response.json({ version: 1, settings: { task_board: edit } }));
+    await vi.advanceTimersByTimeAsync(251);
+    expect(fetch.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual([request, request]);
+  },
+);
+
+it("keeps disconnected edits on the tab's confirmed scope when another tab changes accounts", async () => {
+  vi.useFakeTimers();
+  const server = { version: 1, settings: { task_board: { doneMin: 3 } } };
+  const fetcher = vi.fn().mockResolvedValue(Response.json(server));
+  await initializeUserPreferencesSync(server, fetcher, "first", "server-a");
+  deactivateUserPreferencesSync();
+  localStorage.setItem("omnigent:user-preferences-owner", "server-b:second");
+  localStorage.setItem(TASK_BOARD_STORAGE_KEY, JSON.stringify({ doneMin: 10 }));
+  queueUserPreferencePatch("task_board", { doneMin: 6 });
+  expect(JSON.parse(localStorage.getItem(TASK_BOARD_STORAGE_KEY)!)).toEqual({ doneMin: 10 });
+  await initializeUserPreferencesSync(server, fetcher, "second", "server-b");
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({
+    value: {},
+    task_board_import: { doneMin: 10 },
+  });
+  await initializeUserPreferencesSync(server, fetcher, "first", "server-a");
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ value: { doneMin: 6 } });
+});
+
+it("retains board edits through a 401 and replays them when the same account reconnects", async () => {
+  vi.useFakeTimers();
+  const server = { version: 1, settings: { task_board: { replyTier: false } } };
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(null, { status: 401 }))
+    .mockResolvedValueOnce(
+      Response.json({ version: 1, settings: { task_board: { replyTier: true } } }),
+    );
+  await initializeUserPreferencesSync(server, fetcher, "owner");
+  queueUserPreferencePatch("task_board", { replyTier: true });
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(isUserPreferenceNamespaceDirty("task_board")).toBe(true);
+  deactivateUserPreferencesSync();
+  await initializeUserPreferencesSync(server, fetcher, "owner");
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ value: { replyTier: true } });
+  expect(isUserPreferenceNamespaceDirty("task_board")).toBe(false);
+});
+
+it("replays board edits after a same-account refresh recovers from a 401", async () => {
+  vi.useFakeTimers();
+  const server = { version: 1, settings: { task_board: { replyTier: false } } };
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(null, { status: 401 }))
+    .mockResolvedValueOnce(Response.json({ user_id: "owner", preferences: server }))
+    .mockResolvedValueOnce(
+      Response.json({ version: 1, settings: { task_board: { replyTier: true } } }),
+    );
+  await initializeUserPreferencesSync(server, fetcher, "owner");
+  queueUserPreferencePatch("task_board", { replyTier: true });
+  await vi.advanceTimersByTimeAsync(251);
+  await refreshUserPreferencesFromServer();
+  await vi.advanceTimersByTimeAsync(251);
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    "/v1/me/preferences/task_board",
+    "/v1/me",
+    "/v1/me/preferences/task_board",
+  ]);
+  expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual({ value: { replyTier: true } });
+  expect(isUserPreferenceNamespaceDirty("task_board")).toBe(false);
 });
 
 it.skipIf(process.env.OMNIGENT_TEST_LEGACY_PREFERENCE_SYNC !== "1")(
@@ -384,8 +506,8 @@ it("keeps newer per-host alias edits while an older alias patch is acknowledged"
   );
   await vi.advanceTimersByTimeAsync(251);
   expect(fetcher.mock.calls.map(([, request]) => JSON.parse(request.body))).toEqual([
-    { value: { hostAliases: { first: null } } },
-    { value: { hostAliases: { third: "bench" } } },
+    { value: {}, task_board_host_aliases: { first: null } },
+    { value: {}, task_board_host_aliases: { third: "bench" } },
   ]);
   expect(JSON.parse(localStorage.getItem(TASK_BOARD_STORAGE_KEY)!)).toEqual({
     hostAliases: { second: "remote", third: "bench" },

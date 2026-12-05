@@ -2356,21 +2356,35 @@ def _validate_task_board(value: Any) -> None:
             raise UserPreferencesValidationError(f"Invalid task board preference: {key}")
 
 
+def _normalize_legacy_task_board(value: Any) -> dict[str, Any]:
+    """Salvage valid fields from the earlier permissive preference format."""
+    if not isinstance(value, dict):
+        return {}
+    try:
+        _validate_task_board(value)
+    except UserPreferencesValidationError:
+        normalized = {}
+        for key, field in value.items():
+            try:
+                _validate_task_board({key: field})
+            except UserPreferencesValidationError:
+                continue
+            normalized[key] = field
+        return normalized
+    return value
+
+
 def _merge_task_board(
-    existing: Any, value: dict[str, Any], legacy: dict[str, Any]
+    existing: Any,
+    value: dict[str, Any],
+    legacy: dict[str, Any],
+    alias_changes: dict[str, str | None] | None,
 ) -> dict[str, Any]:
-    merged = {**legacy, **(existing if isinstance(existing, dict) else {})}
-    if "hostAliases" not in value:
-        return {**merged, **value}
-    changes = value["hostAliases"]
-    if not isinstance(changes, dict):
-        raise UserPreferencesValidationError("Invalid task board preference: hostAliases")
-    aliases = {**merged.get("hostAliases", {}), **changes}
-    return {
-        **merged,
-        **value,
-        "hostAliases": {key: alias for key, alias in aliases.items() if alias is not None},
-    }
+    merged = {**legacy, **(existing if isinstance(existing, dict) else {}), **value}
+    if alias_changes:
+        aliases = {**merged.get("hostAliases", {}), **alias_changes}
+        merged["hostAliases"] = {key: alias for key, alias in aliases.items() if alias is not None}
+    return merged
 
 
 def validate_preferences_envelope(
@@ -2562,9 +2576,11 @@ def _read_settings(
             value = json.loads(text or "")
             if namespace == AGENT_CONTROLS_NAMESPACE and not isinstance(value, dict):
                 raise ValueError("agent_controls must be a JSON object")
-            settings[namespace] = (
-                _approval_preference(value) if namespace == SESSION_COLLAB_NAMESPACE else value
-            )
+            if namespace == SESSION_COLLAB_NAMESPACE:
+                value = _approval_preference(value)
+            if namespace == TASK_BOARD_NAMESPACE:
+                value = _normalize_legacy_task_board(value)
+            settings[namespace] = value
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             if namespace == AGENT_CONTROLS_NAMESPACE:
                 logger.warning("Ignoring corrupt JSON in agent_controls row for user %s", user_id)
@@ -3046,19 +3062,30 @@ class SqlAlchemyUserPreferencesStore:
         terminal_keyboard: dict[str, Any] | None = None,
         usage_board_bands: dict[str, Any] | None = None,
         task_board_import: dict[str, Any] | None = None,
+        task_board_host_aliases: dict[str, str | None] | None = None,
         live_usage_pools: set[str] | None = None,
         create_if_missing: bool = True,
     ) -> PreferencesEnvelope:
         """Atomically update one namespace, or delete it with NULL."""
         if namespace not in USER_PREFERENCE_NAMESPACES:
             raise UserPreferencesValidationError(f"unsupported preferences namespace: {namespace}")
-        if task_board_import is not None:
+        if task_board_import is not None or task_board_host_aliases is not None:
             if namespace != TASK_BOARD_NAMESPACE or not isinstance(value, dict):
                 raise UserPreferencesValidationError(
-                    "Legacy board import requires a task_board object patch"
+                    "Board import and alias changes require a task_board object patch"
                 )
+        if task_board_import is not None:
             _validate_json(task_board_import)
-            _validate_task_board(task_board_import)
+            task_board_import = _normalize_legacy_task_board(task_board_import)
+        if task_board_host_aliases is not None:
+            _validate_json(task_board_host_aliases)
+            if not isinstance(task_board_host_aliases, dict) or any(
+                alias is not None and not isinstance(alias, str)
+                for alias in task_board_host_aliases.values()
+            ):
+                raise UserPreferencesValidationError("Invalid task board alias changes")
+        if namespace == TASK_BOARD_NAMESPACE and value is not None:
+            _validate_task_board(value)
         if terminal_keyboard is not None:
             if namespace != "mobile_assistant" or not isinstance(value, dict):
                 raise UserPreferencesValidationError(
@@ -3171,7 +3198,9 @@ class SqlAlchemyUserPreferencesStore:
                     existing, value, usage_board_bands, live_usage_pools
                 )
             elif namespace == TASK_BOARD_NAMESPACE and isinstance(value, dict):
-                settings[namespace] = _merge_task_board(existing, value, task_board_import or {})
+                settings[namespace] = _merge_task_board(
+                    existing, value, task_board_import or {}, task_board_host_aliases
+                )
             else:
                 if (
                     namespace not in {WORKTREE_ARCHIVE_NAMESPACE, "agent_controls"}

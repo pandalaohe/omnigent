@@ -225,6 +225,53 @@ it("lets an open menu own Escape and restores fallback focus if the opener disap
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Board toolbar" }));
 });
 
+it("keeps keyboard focus in the side panel when following a related item", () => {
+  function Fixture() {
+    const controller = useBoardSidePanel();
+    return (
+      <SidePanel controller={controller} title="Details">
+        {controller.item === "first" && (
+          <button type="button" onClick={() => controller.open("second")}>
+            Related item
+          </button>
+        )}
+      </SidePanel>
+    );
+  }
+  render(
+    <MemoryRouter initialEntries={["/?detail=first"]}>
+      <Fixture />
+    </MemoryRouter>,
+  );
+  const related = screen.getByRole("button", { name: "Related item" });
+  related.focus();
+  fireEvent.click(related);
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close details panel" }));
+});
+
+it("retains the selected frozen page when an earlier page empties", () => {
+  function Fixture({ items }: { items: string[] }) {
+    const { pages, page, setPage } = useBoardPagination(items, String, () => 1, {
+      maxUnits: 1,
+      filterKey: "all",
+      frozen: true,
+    });
+    return (
+      <>
+        <output>{pages[page]?.join(",")}</output>
+        <button type="button" onClick={() => setPage(1)}>
+          Page two
+        </button>
+      </>
+    );
+  }
+  const view = render(<Fixture items={["first", "expanded", "last"]} />);
+  fireEvent.click(screen.getByRole("button", { name: "Page two" }));
+  expect(screen.getByRole("status").textContent).toBe("expanded");
+  view.rerender(<Fixture items={["expanded", "last", "new"]} />);
+  expect(screen.getByRole("status").textContent).toBe("expanded");
+});
+
 it("searches longer project lists from the filter shortcut", () => {
   function Fixture() {
     const controls = useBoardFilters();
