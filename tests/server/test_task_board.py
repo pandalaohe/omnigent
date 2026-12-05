@@ -1059,3 +1059,192 @@ async def test_sources_doc_example_and_report_json_schema(board_client):
         "DELETE",
     ):
         assert fragment in doc_text
+
+
+async def test_shadow_group_property_validation_and_persistence(board_client):
+    for bad_value, expected_code in ((None, "bad_value"), ("true", "bad_type"), (1, "bad_type")):
+        with pytest.raises(ReportError) as error:
+            parse(group(task(), **{"omnigent.ai:shadow": bad_value}))
+        assert error.value.code == expected_code
+        assert error.value.path == "omnigent.ai:shadow"
+
+    primary_task = task(
+        "primary-1",
+        progress="completed",
+        progressUpdated=STAMP,
+        **{"omnigent.ai:history": [{"id": "h-primary", "time": STAMP, "kind": "closed"}]},
+    )
+    assert (
+        await board_client.put("/v1/me/tasks/sources/primary", json=group(primary_task))
+    ).status_code == 200
+
+    shadow_task = task(
+        "shadow-1",
+        progress="completed",
+        progressUpdated=STAMP,
+        **{"omnigent.ai:history": [{"id": "h-shadow", "time": STAMP, "kind": "closed"}]},
+    )
+    shadow_group = group(shadow_task, **{"omnigent.ai:shadow": True})
+    assert (
+        await board_client.put("/v1/me/tasks/sources/shadow-src", json=shadow_group)
+    ).status_code == 200
+
+    # Excluded from all unfiltered reads.
+    assert [
+        s["id"] for s in (await board_client.get("/v1/me/tasks/sources")).json()["sources"]
+    ] == ["primary"]
+    assert [t["uid"] for t in (await board_client.get("/v1/me/tasks")).json()["entries"]] == [
+        "primary-1"
+    ]
+    assert [
+        t["uid"]
+        for t in (
+            await board_client.get(
+                "/v1/me/tasks", params={"changed_after": "2026-11-01T00:00:00Z"}
+            )
+        ).json()["entries"]
+    ] == ["primary-1"]
+    assert [
+        e["id"] for e in (await board_client.get("/v1/me/tasks/history")).json()["entries"]
+    ] == ["h-primary"]
+    assert (await board_client.get("/v1/me/tasks/closed-counts")).json()["days"] == [
+        {"day": "2026-11-06", "source": "primary", "closed": 1}
+    ]
+
+    # Explicit source=<id> reads behave as today.
+    assert [
+        t["uid"]
+        for t in (await board_client.get("/v1/me/tasks", params={"source": "shadow-src"})).json()[
+            "entries"
+        ]
+    ] == ["shadow-1"]
+    assert (
+        await board_client.get(
+            "/v1/me/tasks/item", params={"source": "shadow-src", "uid": "shadow-1"}
+        )
+    ).json()["uid"] == "shadow-1"
+    assert [
+        e["id"]
+        for e in (
+            await board_client.get("/v1/me/tasks/history", params={"source": "shadow-src"})
+        ).json()["entries"]
+    ] == ["h-shadow"]
+    assert (
+        await board_client.get("/v1/me/tasks/closed-counts", params={"source": "shadow-src"})
+    ).json()["days"] == [{"day": "2026-11-06", "source": "shadow-src", "closed": 1}]
+
+    # Omitting omnigent.ai:shadow preserves shadow state (Group and single-Task PUT).
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/shadow-src",
+            json=group(task("shadow-2", sequence=1)),
+        )
+    ).status_code == 200
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/shadow-src",
+            json=task("shadow-3"),
+        )
+    ).status_code == 200
+    assert [
+        s["id"] for s in (await board_client.get("/v1/me/tasks/sources")).json()["sources"]
+    ] == ["primary"]
+    assert [t["uid"] for t in (await board_client.get("/v1/me/tasks")).json()["entries"]] == [
+        "primary-1"
+    ]
+
+    # Only an explicit false clears shadow state.
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/shadow-src",
+            json=group(shadow_task, **{"omnigent.ai:shadow": False}),
+        )
+    ).status_code == 200
+    assert [
+        s["id"] for s in (await board_client.get("/v1/me/tasks/sources")).json()["sources"]
+    ] == [
+        "primary",
+        "shadow-src",
+    ]
+    assert {t["uid"] for t in (await board_client.get("/v1/me/tasks")).json()["entries"]} == {
+        "primary-1",
+        "shadow-1",
+        "shadow-2",
+        "shadow-3",
+    }
+
+
+async def test_related_to_qualified_keys_and_shadow_isolation(board_client):
+    rel = {"@type": "Relation", "relation": {"omnigent.ai:depends-on": True}}
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/beta",
+            json=group(task("shared-uid"), task("beta-only")),
+        )
+    ).status_code == 200
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/gamma",
+            json=group(task("shared-uid"), task("gamma-only")),
+        )
+    ).status_code == 200
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/shadow-a",
+            json=group(
+                task(
+                    "shadow-host",
+                    relatedTo={
+                        "shadow-only": rel,
+                        "other-shadow-only": rel,
+                        "beta-only": rel,
+                    },
+                ),
+                task("shadow-only"),
+                task("shared-uid"),
+                **{"omnigent.ai:shadow": True},
+            ),
+        )
+    ).status_code == 200
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/shadow-b",
+            json=group(task("other-shadow-only"), **{"omnigent.ai:shadow": True}),
+        )
+    ).status_code == 200
+    assert (
+        await board_client.put(
+            "/v1/me/tasks/sources/alpha",
+            json=group(
+                task(
+                    "alpha-1",
+                    relatedTo={
+                        "beta/shared-uid": rel,
+                        "beta/gamma-only": rel,
+                        "shadow-a/shadow-only": rel,
+                        "shadow-only": rel,
+                        "shared-uid": rel,
+                        "/shared-uid": rel,
+                        "alpha/": rel,
+                    },
+                )
+            ),
+        )
+    ).status_code == 200
+
+    alpha_item = (
+        await board_client.get("/v1/me/tasks/item", params={"source": "alpha", "uid": "alpha-1"})
+    ).json()
+    assert sorted(alpha_item["omnigent.ai:unresolved"]) == [
+        "/shared-uid",
+        "alpha/",
+        "beta/gamma-only",
+        "shadow-only",
+    ]
+
+    shadow_item = (
+        await board_client.get(
+            "/v1/me/tasks/item", params={"source": "shadow-a", "uid": "shadow-host"}
+        )
+    ).json()
+    assert shadow_item["omnigent.ai:unresolved"] == ["other-shadow-only"]

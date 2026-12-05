@@ -267,6 +267,7 @@ class _Group(_CalendarObject):
     title: str | None = Field(default=None, max_length=128)
     source: URI | None = None
     complete: Literal["open", "all"] | None = Field(default=None, alias="omnigent.ai:complete")
+    shadow: bool | None = Field(default=None, alias="omnigent.ai:shadow")
 
 
 @dataclass(frozen=True)
