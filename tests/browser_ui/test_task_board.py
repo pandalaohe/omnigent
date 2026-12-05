@@ -571,7 +571,14 @@ def test_task_board_display_switch_and_source_list(
     assert page.locator("main").last.evaluate(
         "element => element.scrollWidth <= element.clientWidth"
     )
-    assert calls and all(request.method == "GET" for request in calls)
+    # The app shell reports the browser's automation timezone on each page load.
+    board_api = re.compile(r"^/v1/(?:me/tasks|sessions)(?:/|$)")
+    board_calls = [
+        (call.method, path) for call in calls if board_api.match(path := urlparse(call.url).path)
+    ]
+    assert board_calls, "No task or session API requests observed"
+    bad = sorted({(method, path) for method, path in board_calls if method != "GET"})
+    assert not bad, f"Non-GET task or session API requests: {bad}"
     assert not errors
     output = Path(request.config.getoption("--output"))
     output.mkdir(parents=True, exist_ok=True)
