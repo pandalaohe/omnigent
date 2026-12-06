@@ -35,6 +35,7 @@ export interface AttentionRow {
   offeredTo?: string;
   native?: BoardSession;
   continuation?: BoardSession;
+  continuationLive?: boolean;
   group?: string;
   from?: string;
   at?: number;
@@ -286,12 +287,14 @@ export function boardAttention(
     linkedIds.reverse();
     if (row.session) linkedIds.unshift(row.session.id);
     let continuation: BoardSession | undefined;
+    let continuationLive = false;
     for (const id of linkedIds) {
       const candidate = nativeById.get(id);
       if (!candidate || supplied.get(id)?.status === "archived") continue;
       const liveness = boardSessionLiveness(candidate, nativeById);
       if (liveness === "live") {
         continuation = candidate;
+        continuationLive = true;
         break;
       }
       if (liveness === "unknown") continuation ??= candidate;
@@ -326,6 +329,7 @@ export function boardAttention(
       ...row,
       native: session,
       continuation,
+      continuationLive,
       group:
         task?.["omnigent.ai:sourceDisplay"]?.identity?.groupLabel ??
         task?.["omnigent.ai:group"]?.name,

@@ -10,6 +10,7 @@ export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSessio
   return {
     ...list,
     ...detail,
+    status: list.statusFromFrame ? list.status : detail.status,
     parent_session_id: list.parent_session_id,
     runner_online: list.runner_online,
     host_online: list.host_online,

@@ -49,6 +49,13 @@ function enableBoard(view = "sessions") {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
   localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ defaultView: view }));
 }
+function holdListResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
 function report(
   tasks: BoardTask[],
   sources: TaskSource[] = [
@@ -834,7 +841,7 @@ it("updates both reply tiers when the preference goes off, on and off in one mou
   expect(tree.queryByText("Ready for your review")).toBeNull();
 });
 
-it("drops the tier on a running frame and keeps an older list from restoring it", async () => {
+it("holds both views on the running frame after an equal-timestamp list read and detail hydrate", async () => {
   enableBoard();
   localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
   const updated_at = Math.floor(Date.now() / 1000);
@@ -854,23 +861,29 @@ it("drops the tier on a running frame and keeps an older list from restoring it"
   });
   expect(treeRow).toHaveAccessibleDescription("Waiting for your reply");
   const client = clients.at(-1)!;
+  act(() => client.setQueryData(["taskBoard", "session", idle.id], idle));
   const fetch = mocks.fetch.getMockImplementation()!;
-  const pending: ((response: Response) => void)[] = [];
+  const heldRead = holdListResponse();
+  const readStarted = vi.fn(() => heldRead.promise);
   mocks.fetch.mockImplementation((path: string) =>
     path.startsWith("/v1/sessions?") && !path.includes("archived_only")
-      ? new Promise<Response>((resolve) => {
-          pending.push(resolve);
-        })
+      ? readStarted()
       : fetch(path),
   );
 
-  void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] });
-  await waitFor(() => expect(pending.length).toBeGreaterThan(0));
+  const listKey = ["taskBoard", "sessions"];
+  const pending = client.refetchQueries({ queryKey: listKey });
+  await waitFor(() => expect(readStarted).toHaveBeenCalledTimes(1));
+  // Keep the in-flight read so TanStack Query actually publishes its response.
+  const invalidate = client.invalidateQueries.bind(client);
+  vi.spyOn(client, "invalidateQueries").mockImplementationOnce((filters) =>
+    invalidate(filters, { cancelRefetch: false }),
+  );
   act(() =>
     sockets.at(-1)?.onmessage?.({
       data: JSON.stringify({
         type: "changed",
-        items: [{ id: idle.id, status: "running", reply_state: null, updated_at: updated_at + 1 }],
+        items: [{ id: idle.id, status: "running", reply_state: null, updated_at }],
       }),
     }),
   );
@@ -879,10 +892,20 @@ it("drops the tier on a running frame and keeps an older list from restoring it"
   expect(treeRow).not.toHaveAccessibleDescription("Waiting for your reply");
 
   await act(async () => {
-    for (const resolve of pending) resolve(Response.json({ data: [idle], has_more: false }));
+    heldRead.resolve(
+      Response.json({
+        data: [idle, { id: "listed", title: "Newly listed session", status: "idle" }],
+        has_more: false,
+      }),
+    );
+    await pending;
   });
-  await waitFor(() => expect(client.isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0));
+  expect(
+    await screen.findByRole("button", { name: "Session details: Newly listed session" }),
+  ).toBeVisible();
   expect(screen.getByRole("button", { name: "0 Waiting on me" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "1 Running" })).toBeVisible();
+  expect(treeRow).toHaveClass("state-running");
   expect(treeRow).not.toHaveAccessibleDescription("Waiting for your reply");
 
   mocks.fetch.mockImplementation(fetch);
@@ -897,6 +920,95 @@ it("drops the tier on a running frame and keeps an older list from restoring it"
     await waiting.findByRole("link", { name: /Request a decision.*Ready for your review/ }),
   ).toBeVisible();
   expect(treeRow).toHaveAccessibleDescription("Ready for your review");
+});
+
+it("keeps a newer list row when a delayed frame carries an older reply tier", async () => {
+  enableBoard();
+  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+  const row: BoardSession = {
+    id: "reply",
+    title: "Request a decision",
+    status: "running",
+    updated_at: Math.floor(Date.now() / 1000),
+  };
+  mocks.sessions = [row];
+  renderBoard();
+  const treeRow = await screen.findByRole("button", {
+    name: "Session details: Request a decision",
+  });
+  const heldRead = holdListResponse();
+  const fetch = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation((path: string) =>
+    path.startsWith("/v1/sessions?") && !path.includes("archived_only")
+      ? heldRead.promise
+      : fetch(path),
+  );
+
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({
+        type: "changed",
+        items: [
+          { ...row, updated_at: row.updated_at! - 1, status: "idle", reply_state: "needs_reply" },
+        ],
+      }),
+    }),
+  );
+  expect(screen.getByRole("button", { name: "0 Waiting on me" })).toBeVisible();
+  expect(treeRow).toHaveClass("state-running");
+  expect(treeRow).not.toHaveAccessibleDescription("Waiting for your reply");
+  heldRead.resolve(Response.json({ data: [row], has_more: false }));
+});
+
+it("suppresses a removed session tier until the active list reconciles and ignores unlisted frame IDs", async () => {
+  enableBoard();
+  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+  const updated_at = Math.floor(Date.now() / 1000);
+  const reply: BoardSession = {
+    id: "reply",
+    title: "Removed reply",
+    status: "idle",
+    reply_state: "needs_reply",
+    updated_at,
+  };
+  const discovered = { ...reply, id: "discovered", title: "Discovered reply" };
+  mocks.sessions = [reply];
+  renderBoard();
+  const treeRow = await screen.findByRole("button", { name: "Session details: Removed reply" });
+  expect(treeRow).toHaveAccessibleDescription("Waiting for your reply");
+  const heldRead = holdListResponse();
+  const fetch = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation((path: string) =>
+    path.startsWith("/v1/sessions?") && !path.includes("archived_only")
+      ? heldRead.promise.then((response) => response.clone())
+      : fetch(path),
+  );
+  const emit = (frame: object) =>
+    act(() => sockets.at(-1)?.onmessage?.({ data: JSON.stringify(frame) }));
+  emit({ type: "changed", items: [{ ...reply, reply_state: "done_for_review" }] });
+  expect(treeRow).toHaveAccessibleDescription("Ready for your review");
+  emit({
+    type: "changed",
+    items: [{ ...discovered, updated_at: updated_at + 1, status: "running", reply_state: null }],
+  });
+  emit({ type: "removed", ids: [reply.id] });
+  expect(screen.getByRole("button", { name: "0 Waiting on me" })).toBeVisible();
+  expect(treeRow).not.toHaveAccessibleDescription("Ready for your review");
+  expect(treeRow).not.toHaveAccessibleDescription("Waiting for your reply");
+
+  mocks.fetch.mockImplementation(fetch);
+  mocks.sessions = [discovered];
+  await act(async () => heldRead.resolve(Response.json({ data: [discovered], has_more: false })));
+  fireEvent.click(await screen.findByRole("button", { name: "1 Waiting on me" }));
+  expect(screen.queryByRole("button", { name: "Session details: Removed reply" })).toBeNull();
+  expect(
+    await screen.findByRole("button", { name: "Session details: Discovered reply" }),
+  ).toHaveAccessibleDescription("Waiting for your reply");
+  expect(
+    within(screen.getByRole("region", { name: "Waiting on me" })).getByRole("link", {
+      name: /Discovered reply/,
+    }),
+  ).toBeVisible();
 });
 
 it.each([null, undefined])(
@@ -949,7 +1061,7 @@ it.each([null, undefined])(
   },
 );
 
-it("uses a linked reply task's continuation action when its native session is offline", async () => {
+it("offers new continuation unless a linked reply session is confirmed live", async () => {
   enableBoard();
   localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
   const reply: BoardSession = {
@@ -985,6 +1097,7 @@ it("uses a linked reply task's continuation action when its native session is of
       "href",
       "/c/reply",
     );
+    expect(await waiting.findByRole("link", { name: "Resume in a new session" })).toBeVisible();
     const emit = (type: string, items: BoardSession[]) =>
       act(() =>
         sockets.at(-1)?.onmessage?.({

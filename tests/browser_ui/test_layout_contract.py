@@ -148,6 +148,7 @@ def test_task_board_status_and_detail_layout(
         "is_admin": True,
         "preferences": {"version": 1, "settings": {"task_board": {"replyTier": True}}},
     }
+    task["omnigent.ai:workedBy"] = [{"session": "session-0", "from": task["updated"]}]
     browser_contract.json("/v1/me", preferences)
     browser_contract.json("/v1/me/preferences", preferences)
     browser_contract.json("/v1/sessions/projects", projects)
@@ -161,10 +162,12 @@ def test_task_board_status_and_detail_layout(
     waiting = band.get_by_role("button", name="2 Waiting on me")
     expect(waiting.get_by_text("2 items", exact=True)).to_be_visible()
     waiting.click()
-    reply = panel.get_by_role("link", name=re.compile("Recovery 0.*Waiting for your reply"))
+    reply_name = re.compile("Recovery 0.*Waiting for your reply")
+    reply_row = panel.get_by_role("listitem").filter(has=page.get_by_role("link", name=reply_name))
+    reply = reply_row.get_by_role("link", name=reply_name)
     expect(reply).to_have_attribute("href", "/c/session-0")
     expect(reply).to_have_attribute("target", "_blank")
-    resume = panel.get_by_role("link", name="Resume in a new session")
+    resume = reply_row.get_by_role("link", name="Resume in a new session")
     expect(resume).to_have_attribute("href", re.compile(r"^/\?prompt=Review\+the\+retry\+policy"))
     expect(resume).to_have_attribute("target", "_blank")
     expect(panel.get_by_text("Ready for your review", exact=True)).to_have_count(2)

@@ -27,12 +27,10 @@ interface LivenessObservation {
   hostOnline: boolean | null | undefined;
 }
 
-interface SessionFrameState {
-  receivedAt: number;
-  updatedAt?: number;
-  status: string;
-  replyState?: ReplyState | null;
-}
+type SessionFrameState = { receivedAt: number } & (
+  | { removed: true }
+  | { removed?: false; updatedAt?: number; status: string; replyState?: ReplyState | null }
+);
 
 /** Find the nearest host binding in the same snapshot as the session. */
 export function sessionHostId(
@@ -64,6 +62,7 @@ export interface BoardSession extends SessionPlacement {
   need?: string;
   title?: string | null;
   status: string;
+  statusFromFrame?: true;
   archived?: boolean;
   archived_at?: number | null;
   updated_at?: number;
@@ -176,6 +175,7 @@ export function useBoardSessions() {
   useEffect(() => {
     setObservations(new Map());
     if (ids === "[]" || typeof WebSocket === "undefined") return;
+    const activeIds = new Set<string>(JSON.parse(ids));
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
@@ -195,21 +195,32 @@ export function useBoardSessions() {
         }
         if (frame?.type === "snapshot" || frame?.type === "changed" || frame?.type === "removed") {
           if (frame.type === "snapshot") placements.clear();
-          const items = frame.type === "removed" ? [] : (frame.items ?? []);
-          const removed = frame.type === "removed" ? (frame.ids ?? []) : [];
+          const items =
+            frame.type === "removed"
+              ? []
+              : (frame.items ?? []).filter(({ id }) => activeIds.has(id));
+          const removed =
+            frame.type === "removed" ? (frame.ids ?? []).filter((id) => activeIds.has(id)) : [];
           const receivedAt = performance.now();
           setFrameStates((previous) => {
             const next = new Map(previous);
+            for (const id of removed) next.set(id, { receivedAt, removed: true });
             for (const item of items) {
               const { status, updated_at, reply_state } = item as typeof item &
                 Pick<BoardSession, "reply_state">;
-              if (status)
-                next.set(item.id, {
-                  receivedAt,
-                  updatedAt: updated_at,
-                  status,
-                  replyState: reply_state,
-                });
+              const prior = next.get(item.id);
+              if (
+                !status ||
+                prior?.removed ||
+                (prior?.updatedAt != null && updated_at != null && prior.updatedAt > updated_at)
+              )
+                continue;
+              next.set(item.id, {
+                receivedAt,
+                updatedAt: updated_at,
+                status,
+                replyState: reply_state,
+              });
             }
             return next;
           });
@@ -317,10 +328,17 @@ export function useBoardSessions() {
       if (session.archived) return session;
       const observation = observations.get(session.id);
       const frame = frameStates.get(session.id);
-      const current =
-        frame && isNewerFrame(frame, session, list.startedAt)
-          ? { ...session, status: frame.status, reply_state: frame.replyState }
-          : session;
+      let current = session;
+      if (frame && isNewerFrame(frame, session, list.startedAt))
+        current = frame.removed
+          ? { ...session, reply_state: undefined }
+          : {
+              ...session,
+              status: frame.status,
+              statusFromFrame: true,
+              updated_at: frame.updatedAt ?? session.updated_at,
+              reply_state: frame.replyState,
+            };
       return observation && observation.hostId === currentHosts.get(session.id)
         ? { ...current, liveness: observation }
         : current;
@@ -330,12 +348,16 @@ export function useBoardSessions() {
 }
 
 function isNewerFrame(frame: SessionFrameState, session: BoardSession, listStartedAt: number) {
+  if (
+    !frame.removed &&
+    frame.updatedAt != null &&
+    session.updated_at != null &&
+    frame.updatedAt !== session.updated_at
+  )
+    return frame.updatedAt > session.updated_at;
   // A turn can clear the tier without moving updated_at. A list already in
   // flight when the frame arrived can still carry the previous tier.
-  return (
-    frame.receivedAt >= listStartedAt ||
-    (frame.updatedAt != null && session.updated_at != null && frame.updatedAt > session.updated_at)
-  );
+  return frame.receivedAt >= listStartedAt;
 }
 
 /** Read the same pending events as the Inbox, without transcript or usage. */

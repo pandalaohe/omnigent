@@ -83,6 +83,9 @@ export function TaskBoardAttention({
               const tier = row.state === "needsReply" || row.state === "forReview";
               const sessionId = row.session?.id;
               const task = tier && row.continuation?.id === sessionId ? undefined : row.task;
+              const resumeTask =
+                !row.continuation || (tier && !row.continuationLive) ? row.task : undefined;
+              const continuation = task && row.continuation;
               const minutes =
                 row.at === undefined
                   ? undefined
@@ -148,18 +151,19 @@ export function TaskBoardAttention({
                   ) : (
                     content
                   )}
-                  {task && (
+                  {(continuation || resumeTask) && (
                     <div className="tb-attention-actions">
-                      {row.continuation ? (
-                        <Link {...boardExitProps()} to={boardSessionLink(row.continuation.id)}>
+                      {continuation && (
+                        <Link {...boardExitProps()} to={boardSessionLink(continuation.id)}>
                           {t("sessions.open", {
-                            title: row.continuation.title || row.continuation.id,
+                            title: continuation.title || continuation.id,
                           })}
                         </Link>
-                      ) : (
+                      )}
+                      {resumeTask && (
                         <TaskBoardActions
-                          actions={taskActions(task["omnigent.ai:actions"]).slice(0, 1)}
-                          fallbackPrompt={taskTitle(task)}
+                          actions={taskActions(resumeTask["omnigent.ai:actions"]).slice(0, 1)}
+                          fallbackPrompt={taskTitle(resumeTask)}
                           actionLabel={t("actions.continueNew")}
                         />
                       )}
