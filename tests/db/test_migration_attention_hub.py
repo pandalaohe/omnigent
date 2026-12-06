@@ -138,7 +138,7 @@ def test_attention_hub_upgrade_repairs_missing_inbox_system_owners(db_uri: str) 
     )
     # Simulate a database stamped at a82c20261206 before inbox_system_owners was added there.
     _alembic_command(db_uri, migration_engine, "downgrade", _PREVIOUS)
-    with engine.begin() as conn:
+    with migration_engine.begin() as conn:
         if sa.inspect(conn).has_table("inbox_system_owners"):
             conn.execute(sa.text("DROP TABLE inbox_system_owners"))
     assert not sa.inspect(engine).has_table("inbox_system_owners")
