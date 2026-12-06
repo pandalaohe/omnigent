@@ -43,7 +43,7 @@ import { t } from "@/lib/autoRotationText";
 import { ATTACHMENT_UPLOAD_FAILED } from "@/lib/blocks";
 import { copyText } from "@/lib/clipboard";
 import { getSessionSignInLink, SIGN_IN_EXPIRED_CODE } from "@/lib/sessionsApi";
-import { clearFailedAttachmentSend, useChatStore } from "@/store/chatStore";
+import { clearFailedAttachmentSend, requestNativeSendDraft, useChatStore } from "@/store/chatStore";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
 import {
@@ -71,6 +71,7 @@ interface ErrorBannerProps {
   onRetry?: (error: RelatedRenderError) => Promise<void>;
   /** Later failures emitted by the same response, turn, and agent. */
   relatedErrors?: RelatedRenderError[];
+  sendRecovery?: RenderErrorDetails["sendRecovery"];
 }
 
 /**
@@ -352,8 +353,22 @@ export function ErrorBanner({
   level,
   onRetry,
   relatedErrors = EMPTY_RELATED_ERRORS,
+  sendRecovery,
 }: ErrorBannerProps) {
   const conversationId = useScopedConversationId();
+  const deadline = sendRecovery?.refused ? undefined : sendRecovery?.deadline;
+  const [expiredDeadline, setExpiredDeadline] = useState<number>();
+  useEffect(() => {
+    if (deadline === undefined) return;
+    const timer = window.setTimeout(
+      () => setExpiredDeadline(deadline),
+      Math.max(0, deadline - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [deadline]);
+  const deliveryUnconfirmed =
+    deadline !== undefined && (expiredDeadline === deadline || Date.now() >= deadline);
+  const canRestoreDraft = sendRecovery?.refused || deliveryUnconfirmed;
   const workspaceMissing =
     code === "workspace_missing" ||
     relatedErrors.some((error) => error.code === "workspace_missing");
@@ -374,7 +389,9 @@ export function ErrorBanner({
     : neutral
       ? "var(--muted-foreground)"
       : "var(--destructive)";
-  const headline = errorHeadline({ message, source: "", code, title, cause, remediation, level });
+  const headline = deliveryUnconfirmed
+    ? "Message delivery is unconfirmed"
+    : errorHeadline({ message, source: "", code, title, cause, remediation, level });
   const relatedDetails = useMemo(
     () =>
       relatedErrors.map((error) => ({
@@ -393,10 +410,11 @@ export function ErrorBanner({
     const parts: string[] = [];
     if (cause) parts.push(cause);
     if (remediation) parts.push(`Try this: ${remediation}`);
+    if (deliveryUnconfirmed) parts.push("Check the transcript before sending this message again.");
     if (!cause && parsed.message && parsed.message !== headline) parts.push(parsed.message);
     if (parts.length === 0) parts.push(parsed.message || code || headline);
     return parts.join("\n\n");
-  }, [cause, code, headline, parsed.message, remediation]);
+  }, [cause, code, deliveryUnconfirmed, headline, parsed.message, remediation]);
   const signIn = SIGN_IN_PENDING_CODES.has(code);
   const signInComplete = notice && SIGN_IN_COMPLETED_CODES.has(code);
   const diagnostics = useMemo(
@@ -614,45 +632,49 @@ export function ErrorBanner({
               </span>
             </span>
           </button>
-          {retryable ? (
+          {retryable || (canRestoreDraft && sendRecovery && onRetry && conversationId) ? (
             <Button
               type="button"
               variant="ghost"
               size="xs"
               onClick={(event) => {
                 event.stopPropagation();
-                void retry();
+                if (canRestoreDraft && sendRecovery && conversationId)
+                  requestNativeSendDraft(conversationId, sendRecovery.stableId);
+                else void retry();
               }}
               style={{ fontSize: "var(--text-13, 13px)" }}
               className="h-6 shrink-0 gap-1 rounded-[var(--control-radius,var(--radius-lg))] px-2 leading-5 text-muted-foreground hover:bg-muted hover:text-foreground"
             >
-              <RotateCwIcon className="size-3.5" aria-hidden="true" />
-              {retryLabel}
+              {!sendRecovery && <RotateCwIcon className="size-3.5" aria-hidden="true" />}
+              {sendRecovery ? "Restore draft" : retryLabel}
             </Button>
           ) : null}
-          <Button
-            ref={dismissButtonRef}
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label={
-              notice
-                ? "Dismiss notice"
-                : warning
-                  ? t("dismissWarningAriaLabel")
-                  : "Dismiss error message"
-            }
-            onClick={(event) => {
-              event.stopPropagation();
-              if (code === ATTACHMENT_UPLOAD_FAILED && conversationId && itemId) {
-                clearFailedAttachmentSend(conversationId, itemId);
+          {sendRecovery ? null : (
+            <Button
+              ref={dismissButtonRef}
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label={
+                notice
+                  ? "Dismiss notice"
+                  : warning
+                    ? t("dismissWarningAriaLabel")
+                    : "Dismiss error message"
               }
-              setDismissed(true);
-            }}
-            className="size-6 shrink-0 rounded-[var(--control-radius,var(--radius-lg))] text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            <XIcon className="size-4" aria-hidden="true" />
-          </Button>
+              onClick={(event) => {
+                event.stopPropagation();
+                if (code === ATTACHMENT_UPLOAD_FAILED && conversationId && itemId) {
+                  clearFailedAttachmentSend(conversationId, itemId);
+                }
+                setDismissed(true);
+              }}
+              className="size-6 shrink-0 rounded-[var(--control-radius,var(--radius-lg))] text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <XIcon className="size-4" aria-hidden="true" />
+            </Button>
+          )}
         </div>
         {code === SIGN_IN_EXPIRED_CODE ? (
           <div className="mx-[4px] mt-[8px] flex">

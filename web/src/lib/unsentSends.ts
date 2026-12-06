@@ -12,6 +12,10 @@ export interface UnsentSend {
   sentReplyDraft?: StoredReplyDraft;
   /** Whether the submitted draft excludes its viewing marker. */
   viewingDismissed?: boolean;
+  /** Native message POST started. A reload still needs its delivery verdict. */
+  awaitingDelivery?: true;
+  deliveryDeadline?: number;
+  deliveryRefused?: true;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
 }
@@ -24,6 +28,7 @@ export interface RestoredSend {
   sentText?: string;
   sentReplyDraft?: StoredReplyDraft;
   viewingDismissed?: boolean;
+  nativeDelivery?: "unconfirmed" | "refused";
   /** The sender, as on {@link UnsentSend}. */
   authorId: string;
 }
@@ -66,18 +71,44 @@ function parseViewingFields(
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
-  const { stableId, authorId } = entry as { stableId?: unknown; authorId?: unknown };
+  const { stableId, authorId, awaitingDelivery, deliveryDeadline, deliveryRefused } = entry as {
+    stableId?: unknown;
+    authorId?: unknown;
+    awaitingDelivery?: unknown;
+    deliveryDeadline?: unknown;
+    deliveryRefused?: unknown;
+  };
   // A record with no sender can't be matched to the viewer.
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
-  return { ...draft, stableId, authorId, ...parseViewingFields(entry) };
+  return {
+    ...draft,
+    stableId,
+    authorId,
+    ...parseViewingFields(entry),
+    ...(awaitingDelivery === true ? { awaitingDelivery: true } : {}),
+    ...(typeof deliveryDeadline === "number" && Number.isFinite(deliveryDeadline)
+      ? { deliveryDeadline }
+      : {}),
+    ...(deliveryRefused === true ? { deliveryRefused: true } : {}),
+  };
 }
 
 function parseRestored(entry: unknown): RestoredSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
-  const { stableId, authorId } = entry as { stableId?: unknown; authorId?: unknown };
+  const { stableId, authorId, nativeDelivery } = entry as {
+    stableId?: unknown;
+    authorId?: unknown;
+    nativeDelivery?: unknown;
+  };
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
-  return { ...draft, stableId, authorId, ...parseViewingFields(entry) };
+  return {
+    ...draft,
+    stableId,
+    authorId,
+    ...parseViewingFields(entry),
+    ...(nativeDelivery === "unconfirmed" || nativeDelivery === "refused" ? { nativeDelivery } : {}),
+  };
 }
 
 function parseQueue(entry: unknown): UnsentSend[] | null {

@@ -6563,14 +6563,18 @@ async def _persist_external_conversation_item_unlocked(
                     source_less_successors = matched.same_text_successors
             if (
                 drained.stable_id is not None
-                and item.stable_id != drained.stable_id
-                and item.idempotency_key is not None
                 and delivery_confirmed
-                and match_method
-                in (
-                    "normalized_text",
-                    "attachment_normalized_text",
-                    "attachment_attempt",
+                and (
+                    item.stable_id == drained.stable_id
+                    or (
+                        item.idempotency_key is not None
+                        and match_method
+                        in (
+                            "normalized_text",
+                            "attachment_normalized_text",
+                            "attachment_attempt",
+                        )
+                    )
                 )
                 and isinstance(item.data, MessageData)
             ):

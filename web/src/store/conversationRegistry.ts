@@ -375,7 +375,10 @@ function hasUnsentWork(state: ConversationState): boolean {
   return (
     state.pendingUserMessages.some((m) => m.posted !== true) ||
     state.failedSendDraft !== null ||
-    state.blocks.some((block) => block.type === "error" && block.failedAttachmentSend)
+    state.blocks.some(
+      (block) =>
+        block.type === "error" && (block.failedAttachmentSend || block.unansweredSend?.draft),
+    )
   );
 }
 

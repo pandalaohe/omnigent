@@ -1111,6 +1111,7 @@ function renderItem(
           remediation={item.remediation}
           level={item.level}
           relatedErrors={item.relatedErrors}
+          sendRecovery={item.sendRecovery}
           onRetry={
             onRetryError
               ? (actionableError) =>
@@ -1196,6 +1197,7 @@ function keepsStreamingMode(item: Extract<RenderItem, { kind: "text" }>): boolea
  */
 function keyFor(item: RenderItem, index: number): string {
   if (item.kind === "text" && item.streamKey) return item.streamKey;
+  if (item.kind === "error" && item.sendRecovery) return `send:${item.sendRecovery.stableId}`;
   if (item.kind === "error" && item.deliveryAttemptId) return `delivery:${item.deliveryAttemptId}`;
   if (item.itemId) return `${item.kind}:${item.itemId}`;
   if (item.kind === "tool") return `tool:${item.execution.callId}`;

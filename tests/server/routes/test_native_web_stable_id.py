@@ -223,7 +223,9 @@ async def _persist_mirrors(
 
 @pytest.mark.asyncio
 async def test_text_matched_mirror_names_its_web_send(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level("INFO"):
         users, receipts = await _persist_mirrors(
@@ -251,6 +253,22 @@ async def test_text_matched_mirror_names_its_web_send(
     assert observed[item.id]["input_stable_id"] == _WEB_ID
     assert observed[terminal_item.id]["matched_pending_id"] is None
     assert "input_stable_id" not in observed[terminal_item.id]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_source_less_echo_persists_web_receipt_for_reconnect(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    users, [receipt] = await _persist_mirrors(
+        db_uri, monkeypatch, [("ship it", _WEB_ID)], [_mirror("ship it", source_id=None)]
+    )
+
+    item, _ = users["ship it"]
+    assert item.id == _WEB_ID
+    assert item.to_api_dict()["web_stable_id"] == _WEB_ID
+    assert receipt["item_id"] == _WEB_ID
+    assert receipt["data"]["web_stable_id"] == _WEB_ID
+    assert receipt["data"].get("delivery_confirmed") is not False
 
 
 @pytest.mark.asyncio
@@ -719,14 +737,12 @@ async def test_literal_old_claude_attachment_path_keeps_exact_text_receipt(
         ([], "ship it", "codex-record-1"),
         ([("ship it", _WEB_ID), ("ship it", _OTHER_WEB_ID)], "ship it", "codex-record-1"),
         ([("ship it", None)], "ship it", "codex-record-1"),
-        ([("ship it", _WEB_ID)], "ship it", None),
     ],
     ids=[
         "fifo-fallback",
         "typed-in-terminal",
         "shared-text",
         "send-without-stable-id",
-        "committed-under-web-id",
     ],
 )
 @pytest.mark.asyncio
