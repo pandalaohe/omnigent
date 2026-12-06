@@ -17,7 +17,7 @@ The Task board is **read-only** with respect to external sources: Omnigent never
 | `GET /v1/me/tasks/item?source={source_id}&uid={uid}` | Fetch a single stored task with its history events (`omnigent.ai:history`) and unresolved relation list (`omnigent.ai:unresolved`). |
 | `GET /v1/me/tasks/history` | Read the append-only event stream across tasks (`source`, `after`, `before`, `limit`, `cursor`). |
 | `GET /v1/me/tasks/closed-counts` | Daily closed-task counts by source (`from`, `to`, `offset` minutes `-1439..1439`, `source`). |
-| `GET /v1/me/tasks/sources` | List the owner's task sources with `id`, `name`, `source`, `created`, `last_write`, `counts` (`open`, `closed`, `gone`), and the latest 20 validation `issues`. |
+| `GET /v1/me/tasks/sources` | List the owner's task sources with `id`, `name`, `source`, `created`, `last_write`, `counts` (`open`, `closed`, `gone`), and the latest 20 validation `issues`. Pass `source={source_id}` to inspect a single source including shadow sources. |
 | `DELETE /v1/me/tasks/sources/{source_id}` | Atomically delete a source, its tasks, and its history (`204 No Content`; login session required). |
 
 Deployment operators can disable the routes and UI by setting `task_board.enabled: false` in `config.yaml`, or tune caps under `task_board.limits` (`max_body_bytes`, `max_entries`, `max_history_per_task`, `max_source_fields`, `max_sources`). Individual users toggle the sidebar entry in **Settings → General → Task board**.
@@ -70,7 +70,7 @@ A feeder may send either a single `Task` object (`@type: "Task"`) or a JSCalenda
 
 ### Task properties (`@type: "Task"`)
 
-Unknown standard JSCalendar properties (for example `recurrenceRules`, `locations`, or `Participant.sendTo`) are preserved on storage and returned on read. Sending `null` for any recognized property is rejected (`422 bad_value`); omit unset properties instead. Sending any read-only `omnigent.ai:` property (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, `omnigent.ai:unresolved`) in a `PUT` body is rejected (`422 bad_value`).
+Unknown standard JSCalendar properties (for example `recurrenceRules`, `locations`, or `Participant.sendTo`) are preserved on storage and returned on read. Sending `null` for any recognized property is rejected (`422 bad_value`); omit unset properties instead. Sending any read-only `omnigent.ai:` property (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, `omnigent.ai:unresolved`, `omnigent.ai:relatedTargets`) in a `PUT` body is rejected (`422 bad_value`).
 
 | Property | Origin | Type & rules |
 |---|---|---|
@@ -106,7 +106,7 @@ Unknown standard JSCalendar properties (for example `recurrenceRules`, `location
 
 ### Read-only response properties
 
-The server attaches these **Omnigent-defined** properties on `GET` responses (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, and `omnigent.ai:unresolved` on `Task` objects are rejected with `422 bad_value` if sent in a `PUT` body; `omnigent.ai:cursor` and `omnigent.ai:changedThrough` are added on the top-level `Group` returned by `GET /v1/me/tasks`):
+The server attaches these **Omnigent-defined** properties on `GET` responses (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, `omnigent.ai:unresolved`, and `omnigent.ai:relatedTargets` on `Task` objects are rejected with `422 bad_value` if sent in a `PUT` body; `omnigent.ai:cursor` and `omnigent.ai:changedThrough` are added on the top-level `Group` returned by `GET /v1/me/tasks`):
 
 | Property | Origin | Meaning |
 |---|---|---|
@@ -114,6 +114,7 @@ The server attaches these **Omnigent-defined** properties on `GET` responses (`o
 | `omnigent.ai:gone` | **Omnigent-defined** | Object `{"at": UTCDateTime}` attached when a complete report omitted an earlier task. |
 | `omnigent.ai:closedSeen` | **Omnigent-defined** | Server `UTCDateTime` when a closed task without `progressUpdated` was first observed closed. |
 | `omnigent.ai:unresolved` | **Omnigent-defined** | Array of target `uid` strings for `relatedTo` targets not present in the owner's stored tasks. |
+| `omnigent.ai:relatedTargets` | **Omnigent-defined** | Map from `relatedTo` key to the server-selected `{source, uid}` target when uniquely resolved. |
 | `omnigent.ai:cursor` | **Omnigent-defined** | Added on `GET /v1/me/tasks` when more pages remain. |
 | `omnigent.ai:changedThrough` | **Omnigent-defined** | Added on `GET /v1/me/tasks?changed_after=...`: server watermark `UTCDateTime` captured when the first page was read. |
 
@@ -346,7 +347,7 @@ writes must use Group envelopes; task-only and legacy writes return `409 snapsho
 The Group has a nonnegative safe-integer `sequence` (default `0`); publication versions compare
 canonical UTC `updated` first, then sequence.
 
-1. Read `GET /v1/me/tasks/sources`. Its `snapshot` object supplies `sourceGeneration`, `id`,
+1. Read `GET /v1/me/tasks/sources?source={source_id}` (or unfiltered `GET /v1/me/tasks/sources` for non-shadow sources). Its `snapshot` object supplies `sourceGeneration`, `id`,
    `asOf`, and `phase` (`legacy`, `staging`, `published`). A newly created source can omit
    `sourceGeneration` in its initial begin; use the begin receipt's value thereafter.
 2. Send a Group display with `snapshot.operation=begin`, unique `id`, `baseId` equal to the last

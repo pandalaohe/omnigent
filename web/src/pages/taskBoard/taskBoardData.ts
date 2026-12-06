@@ -31,6 +31,8 @@ export interface BoardTask {
   "omnigent.ai:actions"?: unknown;
   "omnigent.ai:sourceState"?: string;
   "omnigent.ai:resolution"?: string;
+  "omnigent.ai:relatedTargets"?: Record<string, { source: string; uid: string }>;
+  "omnigent.ai:unresolved"?: string[];
   "omnigent.ai:closedSeen"?: string;
   "omnigent.ai:gone"?: string | boolean | { at: string };
   "omnigent.ai:waiting"?: { on: string; note?: string; since?: string };
