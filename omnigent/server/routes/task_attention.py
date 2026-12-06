@@ -21,7 +21,6 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import is_session_owner, require_user
 from omnigent.server.routes._origin import require_trusted_origin
-from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.task_board.models import ReportError
 from omnigent.server.task_board.references import ItemRef, parse_ref
 from omnigent.server.task_board.settings import PersonalAttentionSettings, ProjectAttentionSettings
@@ -111,9 +110,9 @@ def get_attention_actor(
             conversation_store=conversation_store,
             permission_store=state.permission_store,
             required=True,
+            private=True,
         )
         assert source_id is not None
-        require_named_source_private(request, owner, conversation_store, state.permission_store)
         session = conversation_store.get_conversation(source_id)
         if session is None or session.archived:
             raise OmnigentError("Unknown source session", code=ErrorCode.FORBIDDEN)

@@ -73,6 +73,7 @@ from omnigent.server.session_choice import (
 )
 from omnigent.server.task_board.settings import (
     PersonalAttentionSettings,
+    normalize_stored_attention,
     preserve_digest_run_state,
 )
 
@@ -2592,6 +2593,8 @@ def _read_settings(
                 value = _approval_preference(value)
             if namespace == TASK_BOARD_NAMESPACE:
                 value = _normalize_legacy_task_board(value)
+            if namespace == "attention":
+                value = normalize_stored_attention(value)
             settings[namespace] = value
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             if namespace == AGENT_CONTROLS_NAMESPACE:

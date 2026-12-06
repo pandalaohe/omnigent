@@ -642,15 +642,21 @@ class TaskBoardStore:
         def write(session: Session) -> int:
             self._lock_owner(session, owner)
             source = session.get(
-                SqlTaskBoardSource, (current_workspace_id(), owner, NATIVE_SOURCE)
+                SqlTaskBoardSource,
+                (current_workspace_id(), owner, NATIVE_SOURCE),
+                with_for_update=True,
+                populate_existing=True,
             )
             if source is None or not (source.snapshot_state or {}).get("native"):
                 return 0
             rows = session.scalars(
-                select(SqlTaskBoardItem).where(
+                select(SqlTaskBoardItem)
+                .where(
                     *self._scope(SqlTaskBoardItem, owner),
                     SqlTaskBoardItem.source_id == NATIVE_SOURCE,
                 )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
             count = 0
             now = datetime.now(UTC).timestamp()
@@ -675,17 +681,19 @@ class TaskBoardStore:
                     "sequence": row.sequence,
                 }
                 row.changed_at = row.source_updated = now
-                history_count = (
-                    session.scalar(
-                        select(func.count())
-                        .select_from(SqlTaskBoardHistory)
-                        .where(
-                            *self._scope(SqlTaskBoardHistory, owner),
-                            SqlTaskBoardHistory.source_id == NATIVE_SOURCE,
-                            SqlTaskBoardHistory.uid == row.uid,
+                history_count = len(
+                    list(
+                        session.scalars(
+                            select(SqlTaskBoardHistory.entry_id)
+                            .where(
+                                *self._scope(SqlTaskBoardHistory, owner),
+                                SqlTaskBoardHistory.source_id == NATIVE_SOURCE,
+                                SqlTaskBoardHistory.uid == row.uid,
+                            )
+                            .limit(self.limits.max_history_per_task)
+                            .with_for_update()
                         )
                     )
-                    or 0
                 )
                 if history_count < self.limits.max_history_per_task:
                     entry_id = uuid.uuid4().hex
@@ -1188,7 +1196,7 @@ class TaskBoardStore:
             literal_list = sorted(
                 key
                 for key in related_keys
-                if not key.startswith("session:")
+                if key not in sessions_by_key
                 and (key not in qualified_by_key or qualified_by_key[key] not in found_qualified)
             )
             not_staging = (
@@ -1275,7 +1283,7 @@ class TaskBoardStore:
             related_targets: dict[str, dict[str, str]] = {}
             related_sessions: dict[str, str] = {}
             for key in row.body.get("relatedTo", {}):
-                if key.startswith("session:"):
+                if key in sessions_by_key:
                     session_id = sessions_by_key.get(key)
                     if session_id is not None and session_id in sessions:
                         related_sessions[key] = session_id

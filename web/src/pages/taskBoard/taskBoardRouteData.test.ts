@@ -214,6 +214,16 @@ describe("generic task relationships and layout", () => {
     expect(edge?.from).toBe(referring);
     expect(edge?.to).toBeUndefined();
   });
+  it("resolves a non-UUID session prefix as a literal task UID", () => {
+    const uid = "session:backlog";
+    const target: BoardTask = { uid, "omnigent.ai:source": "alpha" };
+    const referring: BoardTask = {
+      uid: "root",
+      "omnigent.ai:source": "alpha",
+      relatedTo: { [uid]: { relation: { parent: true } } },
+    };
+    expect(taskRelations([referring, target])[0]?.from).toBe(target);
+  });
   it("keeps dropped labels available on their station and places shown labels clear of stations and rails", () => {
     const fixture = taskBoardFixture(1_800_000_000_000);
     const rows = routeRows(fixture.tasks, fixture.sources);

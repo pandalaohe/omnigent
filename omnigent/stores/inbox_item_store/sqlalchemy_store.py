@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import heapq
+import json
 import uuid
 from collections.abc import Callable
 from functools import partial
@@ -77,7 +79,9 @@ def _to_entity(row: SqlInboxItem) -> InboxItem:
         media=content["media"],
         primary_link=content["primary_link"],
         topic=content["topic"],
-        dedupe_key=row.dedupe_key,
+        dedupe_key=content.get("system_dedupe_key", row.dedupe_key)
+        if row.origin == "system"
+        else row.dedupe_key,
         status=decode_inbox_item_status(row.status),
         resolution=reason,
         feedback_text=text,
@@ -101,6 +105,12 @@ def _sized(write: Callable[[], _T]) -> _T:
 
 def _expired(item: InboxItem) -> bool:
     return item.expires_at is not None and item.expires_at <= now_epoch()
+
+
+def _system_key(user_id: str, dedupe_key: str) -> str:
+    """Make system keys unique for exact identities even on a collation-folded index."""
+    encoded = json.dumps([user_id, dedupe_key], ensure_ascii=False).encode()
+    return "system:" + hashlib.sha256(encoded).hexdigest()
 
 
 class SqlAlchemyInboxItemStore(InboxItemStore):
@@ -150,11 +160,17 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         stmt = select(SqlInboxItem).where(
             SqlInboxItem.workspace_id == current_workspace_id(),
             SqlInboxItem.user_id == user_id,
-            SqlInboxItem.dedupe_key == dedupe_key,
+            SqlInboxItem.dedupe_key.in_(
+                (dedupe_key, _system_key(user_id, dedupe_key))
+                if self._engine.dialect.name == "mysql"
+                else (dedupe_key,)
+            ),
         )
         with self._session("select_inbox_item_by_dedupe_key") as session:
-            row = session.execute(stmt).scalars().first()
-            return _to_entity(row) if row is not None else None
+            for row in session.scalars(stmt):
+                if row.user_id == user_id:
+                    return _to_entity(row)
+            return None
 
     def create(self, item: NewInboxItem, *, retire_item_id: str | None = None) -> InboxItem:
         """See base class."""
@@ -231,9 +247,10 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         workspace_id = current_workspace_id()
         values = {"workspace_id": workspace_id, "user_id": user_id}
         dialect = session.get_bind().dialect.name
+        stored_key = _system_key(user_id, dedupe_key) if dialect == "mysql" else dedupe_key
         if dialect == "mysql":
             statement = mysql_insert(SqlInboxSystemOwner).values(**values)
-            session.execute(statement.on_duplicate_key_update(user_id=statement.inserted.user_id))
+            session.execute(statement.on_duplicate_key_update(workspace_id=workspace_id))
         elif dialect == "sqlite":
             session.execute(
                 sqlite_insert(SqlInboxSystemOwner).values(**values).on_conflict_do_nothing()
@@ -250,23 +267,25 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             SqlInboxItem.user_id == user_id,
             SqlInboxItem.origin == "system",
         )
-        previous = session.scalar(
+        candidates = session.scalars(
             select(SqlInboxItem)
             .where(
                 SqlInboxItem.workspace_id == workspace_id,
                 SqlInboxItem.user_id == user_id,
-                SqlInboxItem.dedupe_key == dedupe_key,
+                SqlInboxItem.dedupe_key.in_((dedupe_key, stored_key)),
             )
             .with_for_update()
         )
+        previous = next((row for row in candidates if row.user_id == user_id), None)
         if previous is not None:
             if previous.origin != "system":
                 raise DuplicateInboxItemError(dedupe_key)
             return _to_entity(previous)
         # A locking read sees current rows on MySQL even if the caller already
         # established its consistent-read snapshot while reading settings.
-        items = list(
-            session.scalars(
+        items = [
+            row
+            for row in session.scalars(
                 select(SqlInboxItem)
                 .where(*scope)
                 .order_by(
@@ -276,7 +295,8 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 )
                 .with_for_update()
             )
-        )
+            if row.user_id == user_id
+        ]
         excess = len(items) - SYSTEM_INBOX_ITEMS_PER_USER + 1
         for victim in items[: max(0, excess)]:
             session.delete(victim)
@@ -286,7 +306,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             origin="system",
             source_session_id=None,
             agent_id=None,
-            dedupe_key=dedupe_key,
+            dedupe_key=stored_key,
             status=encode_inbox_item_status("unread"),
             created_at=now_epoch(),
             content={
@@ -298,6 +318,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 "media": [],
                 "topic": topic,
                 "primary_link": None,
+                **({"system_dedupe_key": dedupe_key} if stored_key != dedupe_key else {}),
             },
         )
         session.add(row)
@@ -380,6 +401,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         stmt: Select[tuple[SqlInboxItem]] = select(SqlInboxItem).where(
             SqlInboxItem.workspace_id == current_workspace_id(),
             SqlInboxItem.user_id == user_id,
+            self._system_owner_scope(user_id),
         )
         if status is not None:
             stmt = stmt.where(SqlInboxItem.status == encode_inbox_item_status(status))
@@ -388,7 +410,19 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         if after is not None:
             stmt = stmt.where(self._before_cursor(after))
         stmt = stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc()).limit(limit)
-        return list(session.execute(stmt).scalars().all())
+        return [
+            row
+            for row in session.scalars(stmt)
+            if row.origin != "system" or row.user_id == user_id
+        ]
+
+    def _system_owner_scope(self, user_id: str) -> ColumnElement[bool]:
+        if self._engine.dialect.name == "mysql":
+            return or_(
+                SqlInboxItem.origin != "system",
+                func.binary(SqlInboxItem.user_id) == func.binary(user_id),
+            )
+        return SqlInboxItem.user_id == user_id
 
     def _before_cursor(self, after: tuple[int, str]) -> ColumnElement[bool]:
         """Rows older than the ``(created_at, id)`` cursor, as a predicate that seeks.
@@ -455,6 +489,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             .where(
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == user_id,
+                self._system_owner_scope(user_id),
                 SqlInboxItem.status == encode_inbox_item_status("unread"),
             )
             .limit(limit)

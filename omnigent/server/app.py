@@ -3626,6 +3626,7 @@ def create_app(
                     root
                     for root in {root for _, root, _ in rows}
                     if (grant := permission_store.get(owner, root)) is not None
+                    and grant.user_id == owner
                     and grant.level >= LEVEL_OWNER
                 }
                 return {
@@ -3634,18 +3635,21 @@ def create_app(
                     if root in owned_roots
                 }
 
-            def close_task_work_spans(session: Session, rows: list[SqlConversation]) -> None:
+            def close_task_work_spans(
+                session: Session, rows: list[SqlConversation], archive_time: int | None
+            ) -> None:
                 owners: dict[str, str] = {}
                 groups: dict[tuple[str, int], set[str]] = {}
                 for row in rows:
-                    if row.archived_at is None:
+                    archived_at = row.archived_at if row.archived else archive_time
+                    if archived_at is None:
                         continue
                     root = row.root_conversation_id or row.id
                     if root not in owners:
                         owners[root] = (
                             get_session_owner_id(root, permission_store) or RESERVED_USER_LOCAL
                         )
-                    groups.setdefault((owners[root], row.archived_at), set()).add(row.id)
+                    groups.setdefault((owners[root], archived_at), set()).add(row.id)
                 for (owner, archived_at), ids in sorted(groups.items()):
                     task_board_store.close_worked_by(owner, ids, archived_at, transaction=session)
 

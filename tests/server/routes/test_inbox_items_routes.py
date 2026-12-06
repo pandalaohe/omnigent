@@ -6,7 +6,10 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,6 +17,8 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from sqlalchemy import event
+from sqlalchemy.orm import Session
 
 from omnigent.errors import OmnigentError
 from omnigent.runner.identity import (
@@ -281,7 +286,44 @@ def test_native_work_span_closure_rolls_back_with_archive(stores, tmp_path, monk
         board.native_comment("local", f"session:{source}", item["uid"], "Too late")
 
 
-def test_split_storage_derives_work_span_closure_without_an_archive_callback(stores, tmp_path):
+def test_mysql_archive_closes_a_span_committed_while_waiting(stores, tmp_path, monkeypatch):
+    if stores.conversations._engine.dialect.name != "mysql":
+        pytest.skip("Requires MySQL REPEATABLE READ")
+    board = _app(stores, tmp_path).state.task_board_store
+    source = _session(stores)
+    actor = f"session:{source}"
+    item = board.native_create("local", "user:local", {"title": "Before"})
+    writing, archive_waiting = Event(), Event()
+    original_fence = board.session_fence
+    original_lock = stores.conversations._lock_conversation
+
+    @contextmanager
+    def held_fence(transaction, session_id):
+        with original_fence(transaction, session_id) as split:
+            writing.set()
+            assert archive_waiting.wait(10)
+            yield split
+
+    def observe_archive_lock(session, conversation_id):
+        archive_waiting.set()
+        return original_lock(session, conversation_id)
+
+    monkeypatch.setattr(board, "session_fence", held_fence)
+    monkeypatch.setattr(stores.conversations, "_lock_conversation", observe_archive_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(board.native_patch, "local", actor, item["uid"], {"title": "After"})
+        assert writing.wait(10)
+        archive = pool.submit(stores.conversations.update_conversation, source, archived=True)
+        committed = writer.result(timeout=30)
+        assert archive.result(timeout=30).archived
+    stored = board.get_item("local", "native", item["uid"])
+    assert stored["title"] == "After"
+    assert stored["sequence"] == committed["sequence"] + 1
+    assert "to" in stored["omnigent.ai:workedBy"][0]
+    assert len(stored["omnigent.ai:history"]) == 3
+
+
+def test_split_storage_persists_work_span_closure_before_restore(stores, tmp_path):
     stores.conversations = SqlAlchemyConversationStore(
         stores.conversations.storage_location,
         conversation_storage_location=f"sqlite:///{tmp_path / 'conversations.db'}",
@@ -290,17 +332,41 @@ def test_split_storage_derives_work_span_closure_without_an_archive_callback(sto
     source = _session(stores)
     actor = f"session:{source}"
     item = board.native_create("local", actor, {"title": "Work"})
+    old_source = board.list_sources("local", source="native")[0]["last_write"]
     assert "to" not in item["omnigent.ai:workedBy"][0]
     stores.conversations.update_conversation(source, archived=True)
     stored = board.get_item("local", "native", item["uid"])
     assert "to" in stored["omnigent.ai:workedBy"][0]
-    assert stored["sequence"] == item["sequence"]
+    assert stored["sequence"] == item["sequence"] + 1
+    assert board.list_sources("local", source="native")[0]["last_write"] != old_source
     with pytest.raises(OmnigentError, match="Unknown source session"):
         board.native_comment("local", actor, item["uid"], "Too late")
     stores.conversations.update_conversation(source, archived=False)
     updated = board.native_comment("local", actor, item["uid"], "After restore")
     assert "to" in updated["omnigent.ai:workedBy"][0]
     assert "to" not in updated["omnigent.ai:workedBy"][1]
+
+    # Reproduce an old split archive whose span was never materialized.
+    hook = stores.conversations._task_board_archive_hook
+    stores.conversations.set_task_board_archive_hook(None)
+    stores.conversations.update_conversation(source, archived=True)
+    stores.conversations.set_task_board_archive_hook(hook)
+
+    def fail_metadata_commit(session):
+        if session.get_bind().engine is stores.conversations._engine:
+            raise RuntimeError("metadata commit interrupted")
+
+    event.listen(Session, "before_commit", fail_metadata_commit)
+    try:
+        with pytest.raises(RuntimeError, match="metadata commit interrupted"):
+            stores.conversations.update_conversation(source, archived=False)
+    finally:
+        event.remove(Session, "before_commit", fail_metadata_commit)
+    assert stores.conversations.get_conversation(source).archived
+    stores.conversations.update_conversation(source, archived=False)
+    restored = board.native_comment("local", actor, item["uid"], "Restored")
+    assert "to" in restored["omnigent.ai:workedBy"][1]
+    assert "to" not in restored["omnigent.ai:workedBy"][2]
 
 
 async def test_attention_writes_reject_an_edit_shared_source(stores, tmp_path):
@@ -335,6 +401,35 @@ async def test_attention_writes_reject_an_edit_shared_source(stores, tmp_path):
             await client.post("/v1/me/tasks/native", json={"title": "Private"})
         ).status_code == 403
     assert stores.inbox.list_for_user(owner) == ([], None)
+
+
+@pytest.mark.parametrize("stable", [False, True])
+async def test_private_attention_accepts_verified_runner_binding(stores, tmp_path, stable):
+    owner = "alice@example.com"
+    app = _app(
+        stores, tmp_path, auth=True, runner_tunnel_tokens=frozenset({_TOKEN}) if stable else None
+    )
+    root = stores.conversations.create_conversation(
+        agent_id=_INBOX_AGENT,
+        runner_id="stable-runner" if stable else token_bound_runner_id(_TOKEN),
+    ).id
+    stores.permissions.grant(owner, root, LEVEL_OWNER)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("198.51.100.3", 1000)),
+        base_url="http://test",
+        headers={"X-Forwarded-Email": owner},
+    ) as client:
+        path = "/v1/me/tasks/native"
+        assert (
+            await client.post(path, headers=_from(root, "wrong"), json={"title": "Work"})
+        ).status_code == 403
+        assert (
+            await client.post(path, headers=_from(root), json={"title": "Work"})
+        ).status_code == 200
+        stores.permissions.grant("collaborator@example.com", root, LEVEL_EDIT)
+        assert (
+            await client.post(path, headers=_from(root), json={"title": "Work"})
+        ).status_code == 403
 
 
 @pytest.mark.parametrize("scope", ["personal", "project"])
@@ -428,6 +523,25 @@ async def test_session_ref_spellings_share_checklist_and_resolve_only_for_owner(
         assert result.json()["omnigent.ai:unresolved"] == [hidden_ref]
 
 
+def test_mysql_session_relation_requires_exact_grantee(stores, tmp_path):
+    if stores.conversations._engine.dialect.name != "mysql":
+        pytest.skip("Requires MySQL case-insensitive grantee comparison")
+    board = _app(stores, tmp_path, auth=True).state.task_board_store
+    root = _session(stores)
+    stores.permissions.grant("alice@example.com", root, LEVEL_OWNER)
+    ref = f"session:{root}"
+    item = board.native_create(
+        "ALICE@example.com",
+        "user:ALICE@example.com",
+        {
+            "title": "Related",
+            "relatedTo": {ref: {"@type": "Relation", "relation": {"parent": True}}},
+        },
+    )
+    assert item["omnigent.ai:unresolved"] == [ref]
+    assert "omnigent.ai:relatedSessions" not in item
+
+
 async def test_digest_run_state_is_server_owned_across_edits(stores, tmp_path):
     preferences = SqlAlchemyUserPreferencesStore(stores.conversations.storage_location)
     app = _app(stores, tmp_path, user_preferences_store=preferences)
@@ -476,6 +590,24 @@ async def test_digest_run_state_is_server_owned_across_edits(stores, tmp_path):
         assert other_updated["updated_actor"] == "key:other"
         assert updated["last_run_at"] == 123
         assert updated["updated_actor"] == f"session:{actor}"
+        duplicate = {**updated, "name": "Duplicate", "last_run_at": 999, "updated_actor": "other"}
+        rejected = await client.patch(path, json={"value": {"digests": [updated, duplicate]}})
+        assert rejected.status_code == 422
+        with preferences._write_session("seed_legacy_duplicate_digest") as session:
+            preferences._upsert_row(
+                session,
+                user_id="local",
+                key="settings.attention",
+                value=json.dumps({"digests": [updated, duplicate]}),
+            )
+        persisted = preferences.get("local")["settings"]["attention"]["digests"]
+        assert persisted == [updated]
+        edit = await client.patch(
+            path, json={"value": {"digests": [{**updated, "name": "Night"}]}}
+        )
+        assert edit.status_code == 200
+        saved = edit.json()["settings"]["attention"]["digests"][0]
+        assert saved["last_run_at"] == 123 and saved["updated_actor"] == "user:local"
 
 
 async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:

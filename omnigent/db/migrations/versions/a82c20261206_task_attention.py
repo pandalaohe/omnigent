@@ -38,10 +38,21 @@ def upgrade() -> None:
             "'native'. Rename that feeder to an unused ID, preserving its source, tasks, "
             "history and references, before retrying the upgrade."
         )
+    owner_type = sa.String(128)
+    if connection.dialect.name == "mysql":
+        # Match the existing Inbox column even if the database default changed.
+        charset, collation = connection.execute(
+            sa.text(
+                "SELECT CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'inbox_items' "
+                "AND COLUMN_NAME = 'user_id'"
+            )
+        ).one()
+        owner_type = VARCHAR(128, charset=charset, collation=collation)
     op.create_table(
         "inbox_system_owners",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
-        sa.Column("user_id", _key(128), nullable=False),
+        sa.Column("user_id", owner_type, nullable=False),
         sa.PrimaryKeyConstraint("workspace_id", "user_id"),
     )
     op.create_table(

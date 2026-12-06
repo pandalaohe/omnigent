@@ -214,6 +214,29 @@ def test_native_writer_refuses_unmarked_legacy_source(store):
         store.native_create("owner", "user:owner", {"title": "Work"})
 
 
+def test_session_prefix_with_literal_uid_is_still_an_item_relation(store):
+    reference = "session:backlog"
+    store.write(
+        "owner",
+        "feed",
+        parse(
+            group(
+                task(reference),
+                task(
+                    "related",
+                    relatedTo={
+                        reference: {"@type": "Relation", "relation": {"parent": True}},
+                    },
+                ),
+            )
+        ),
+        NOW,
+    )
+    item = store.get_item("owner", "feed", "related")
+    assert item["omnigent.ai:relatedTargets"] == {reference: {"source": "feed", "uid": reference}}
+    assert "omnigent.ai:unresolved" not in item
+
+
 def test_unknown_mirrored_timezone_leaves_other_deadlines_available(store, db_uri):
     attention = AttentionStore(db_uri, board=store)
     due = "2026-11-06T10:00:00"

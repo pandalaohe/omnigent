@@ -4201,7 +4201,7 @@ class SqlInboxSystemOwner(OmnigentBase):
     workspace_id: Mapped[int] = mapped_column(
         BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
     )
-    user_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
 
 
 class SqlInboxItem(OmnigentBase):
