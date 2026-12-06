@@ -384,6 +384,7 @@ class ServerInfoResponse(BaseModel):
     usage_board_enabled: bool = False
     task_board_enabled: bool = False
     task_board_native_attention_enabled: bool = False
+    attention_hub_enabled: bool = False
     worktree_status: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
     session_search_scope: bool = True
@@ -2634,6 +2635,7 @@ def create_app(
     from omnigent.server.agent_quota import AgentQuotaService, UsageStorageUnavailableError
     from omnigent.server.routes.agent_quota import create_agent_quota_router
     from omnigent.server.server_config import (
+        attention_hub_enabled,
         task_board_enabled,
         task_board_native_attention_enabled,
         usage_evidence_body_limit,
@@ -3335,6 +3337,36 @@ def create_app(
             await auto_rotation_notices.start(app_inst)
         configure_relay_auto_rotation(conversation_store, app_inst.state)
 
+        attention_dispatcher = None
+        attention_hub = getattr(app_inst.state, "attention_hub", None)
+        attention_reminders = getattr(app_inst.state, "attention_reminders", None)
+        attention_true_state = getattr(app_inst.state, "attention_true_state", None)
+        attention_post_event = getattr(app_inst.state, "attention_post_event", None)
+        if (
+            attention_hub is not None
+            and attention_reminders is not None
+            and attention_true_state is not None
+            and attention_post_event is not None
+        ):
+            from omnigent.server.attention.dispatcher import AttentionDispatcher
+
+            dispatch_hooks = scheduled_task_dispatch or ScheduledTaskDispatchHooks()
+            attention_dispatcher = AttentionDispatcher(
+                hub=attention_hub,
+                reminders=attention_reminders,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                inbox_item_store=inbox_item_store,
+                user_preferences_store=user_preferences_store,
+                task_board_store=getattr(app_inst.state, "task_board_store", None),
+                project_store=project_store,
+                true_state=attention_true_state,
+                post_event=attention_post_event,
+                owned_hosts=dispatch_hooks.owned_hosts,
+            )
+            app_inst.state.attention_dispatcher = attention_dispatcher
+            await attention_dispatcher.start(app_inst)
+
         session_pull_requests.install_refresher(pull_request_refresher)
         try:
             with monitor_event_loop():
@@ -3344,6 +3376,8 @@ def create_app(
             quota_line_task.cancel()
             with suppress(asyncio.CancelledError):
                 await quota_line_task
+            if attention_dispatcher is not None:
+                await attention_dispatcher.shutdown()
             if auto_rotation_notices is not None:
                 await auto_rotation_notices.shutdown()
             if usage_price_task is not None:
@@ -3628,6 +3662,20 @@ def create_app(
                 conversation_store.set_task_board_archive_hook(close_task_work_spans)
             attention_router = APIRouter(route_class=_TaskBoardRoute)
             add_attention_settings_routes(attention_router, auth_provider)
+            if attention_hub_enabled(resolved_server_config):
+                from omnigent.server.attention.hub import AttentionHub
+                from omnigent.server.attention.reminders import ReminderStore
+                from omnigent.server.routes.attention_schedule import add_attention_schedule_routes
+
+                attention_hub = AttentionHub(conversation_store.storage_location)
+                attention_reminders = ReminderStore(
+                    conversation_store.storage_location, hub=attention_hub
+                )
+                app.state.attention_hub = attention_hub
+                app.state.attention_reminders = attention_reminders
+                add_attention_schedule_routes(
+                    attention_router, attention_hub, attention_reminders, auth_provider
+                )
             app.include_router(attention_router, prefix="/v1")
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
@@ -5298,6 +5346,7 @@ def create_app(
                 "task_board_native_attention_enabled": task_board_native_attention_enabled(
                     resolved_server_config
                 ),
+                "attention_hub_enabled": attention_hub_enabled(resolved_server_config),
                 "inbox_items_available": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,

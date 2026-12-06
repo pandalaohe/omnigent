@@ -171,6 +171,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_timer_set",
         "sys_timer_cancel",
         "sys_reminder_set",
+        "sys_schedule",
         # The session journal's tools are always auto-registered so every
         # agent can keep a plan, step statuses and notes, and ask about a
         # task; runner-dispatched.

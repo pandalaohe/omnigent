@@ -1,0 +1,1116 @@
+"""Delivery queue, window-slot math, batch caps, leasing, and retention for the attention hub."""
+
+from __future__ import annotations
+
+import math
+import time
+import uuid
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from datetime import time as dt_time
+from typing import Any, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from sqlalchemy import CursorResult, and_, delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from omnigent.db.db_models import (
+    SqlAttentionDelivery,
+    SqlAttentionReminder,
+    SqlTaskBoardAttentionEvent,
+    current_workspace_id,
+)
+from omnigent.db.utils import (
+    get_or_create_engine,
+    make_named_managed_session_maker,
+    run_write_transaction,
+)
+from omnigent.server.task_board.models import ReportError
+from omnigent.server.task_board.references import parse_ref
+from omnigent.server.task_board.settings import PersonalAttentionSettings
+
+DELIVERY_KINDS = frozenset(
+    {"reminder", "condition", "stall", "star", "star_list", "digest", "done_unticked"}
+)
+DELIVERY_URGENCIES = frozenset({"normal", "decision"})
+DELIVERY_MODES = frozenset({"wake", "ride_along"})
+DELIVERY_STATES = frozenset({"pending", "leased", "delivered", "expired", "cancelled", "failed"})
+TERMINAL_DELIVERY_STATES = frozenset({"delivered", "expired", "cancelled", "failed"})
+
+RETRY_BACKOFF_SECONDS = (60, 300, 900, 3600)
+MAX_DELIVERY_ATTEMPTS = 5
+EXPIRY_SECONDS = 24 * 3600
+DELIVERY_RETENTION_DAYS = 30
+REMINDER_RETENTION_DAYS = 30
+ATTENTION_EVENT_RETENTION_DAYS = 365
+ATTENTION_EVENT_MAX_PER_REF = 500
+MAX_DELIVERY_TEXT_LEN = 1000
+MAX_USER_INBOX_BODY_BYTES = 12 * 1024
+
+
+@dataclass(frozen=True)
+class Delivery:
+    id: str
+    workspace_id: int
+    owner_id: str
+    target: str
+    kind: str
+    reminder_id: str | None
+    ref: str | None
+    dedupe_key: str | None
+    text: str
+    due_at: float
+    window_at: float
+    urgency: str
+    mode: str
+    state: str
+    attempts: int
+    next_attempt_at: float
+    lease_owner: str | None
+    lease_token: str | None
+    lease_until: float | None
+    delivered_at: float | None
+    batch_id: str | None
+    created_actor: str
+    created_at: float
+    updated_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "target": self.target,
+            "kind": self.kind,
+            "reminder_id": self.reminder_id,
+            "ref": self.ref,
+            "dedupe_key": self.dedupe_key,
+            "text": self.text,
+            "due_at": self.due_at,
+            "window_at": self.window_at,
+            "urgency": self.urgency,
+            "mode": self.mode,
+            "state": self.state,
+            "attempts": self.attempts,
+            "next_attempt_at": self.next_attempt_at,
+            "delivered_at": self.delivered_at,
+            "batch_id": self.batch_id,
+            "created_actor": self.created_actor,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+def _to_delivery(row: SqlAttentionDelivery) -> Delivery:
+    return Delivery(
+        id=row.id,
+        workspace_id=row.workspace_id,
+        owner_id=row.owner_id,
+        target=row.target,
+        kind=row.kind,
+        reminder_id=row.reminder_id,
+        ref=row.ref,
+        dedupe_key=row.dedupe_key,
+        text=row.text,
+        due_at=row.due_at,
+        window_at=row.window_at,
+        urgency=row.urgency,
+        mode=row.mode,
+        state=row.state,
+        attempts=row.attempts,
+        next_attempt_at=row.next_attempt_at,
+        lease_owner=row.lease_owner,
+        lease_token=row.lease_token,
+        lease_until=row.lease_until,
+        delivered_at=row.delivered_at,
+        batch_id=row.batch_id,
+        created_actor=row.created_actor,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _zone(timezone_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(timezone_name or "UTC")
+    except (ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo("UTC")
+
+
+def _parse_hhmm(value: str) -> dt_time:
+    hour_s, minute_s = value.split(":", 1)
+    return dt_time(int(hour_s), int(minute_s))
+
+
+def window_slot(due_at: float, window_minutes: int = 30) -> float:
+    """Align ``due_at`` upward to the next ``window_minutes`` boundary (:00/:30 for 30 min)."""
+    if window_minutes < 1:
+        raise ValueError("window_minutes must be >= 1")
+    step = window_minutes * 60
+    whole = math.floor(due_at)
+    if due_at == whole and whole % step == 0:
+        return float(whole)
+    return float(((whole // step) + 1) * step)
+
+
+def local_day_bounds(ts: float, timezone_name: str = "UTC") -> tuple[float, float]:
+    """Return ``[start, next_day_start)`` UTC epoch seconds for the local day containing ``ts``."""
+    tz = _zone(timezone_name)
+    local = datetime.fromtimestamp(ts, tz)
+    day_start = datetime(local.year, local.month, local.day, 0, 0, tzinfo=tz)
+    next_day = local.date() + timedelta(days=1)
+    next_start = datetime(next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=tz)
+    return day_start.timestamp(), next_start.timestamp()
+
+
+def in_quiet_hours(ts: float, settings: PersonalAttentionSettings) -> bool:
+    """Whether ``ts`` falls inside the owner's configured quiet hours."""
+    quiet = settings.quiet_hours
+    if not quiet.enabled:
+        return False
+    start = _parse_hhmm(quiet.start)
+    end = _parse_hhmm(quiet.end)
+    if start == end:
+        return False
+    local = datetime.fromtimestamp(ts, _zone(settings.timezone))
+    current = local.time().replace(tzinfo=None)
+    if start < end:
+        return start <= current < end
+    return current >= start or current < end
+
+
+def next_quiet_end(ts: float, settings: PersonalAttentionSettings) -> float:
+    """Return the epoch timestamp when the active quiet window ends (or ``ts`` if not quiet)."""
+    if not in_quiet_hours(ts, settings):
+        return ts
+    tz = _zone(settings.timezone)
+    local = datetime.fromtimestamp(ts, tz)
+    start = _parse_hhmm(settings.quiet_hours.start)
+    end = _parse_hhmm(settings.quiet_hours.end)
+    current = local.time().replace(tzinfo=None)
+    end_date = local.date()
+    if start > end and current >= start:
+        end_date = end_date + timedelta(days=1)
+    end_dt = datetime(end_date.year, end_date.month, end_date.day, end.hour, end.minute, tzinfo=tz)
+    return max(ts, end_dt.timestamp())
+
+
+def format_wake_batch(batch: Sequence[Delivery], slot: float, timezone_name: str = "UTC") -> str:
+    """Format a merged wake batch as one runtime notice message."""
+    label = datetime.fromtimestamp(slot, _zone(timezone_name)).strftime("%H:%M")
+    lines = [f"[System: attention {label}]"]
+    ordered = sorted(batch, key=lambda item: (item.due_at, item.created_at, item.id))
+    for item in ordered:
+        if item.ref:
+            lines.append(f"- [{item.kind}] {item.ref}: {item.text}")
+        else:
+            lines.append(f"- [{item.kind}] {item.text}")
+    return "\n".join(lines)
+
+
+def format_user_inbox_batch(batch: Sequence[Delivery]) -> tuple[str, str]:
+    """Format a user-targeted delivery batch for system Inbox posting within the 12 KB limit."""
+    ordered = sorted(batch, key=lambda item: (item.due_at, item.created_at, item.id))
+    if len(ordered) == 1:
+        item = ordered[0]
+        title = f"Attention {item.kind}"
+        if item.ref:
+            body = f"[{item.kind}] `{item.ref}`: {item.text}"
+        else:
+            body = item.text
+        encoded = body.encode("utf-8")
+        if len(encoded) > MAX_USER_INBOX_BODY_BYTES:
+            body = encoded[: MAX_USER_INBOX_BODY_BYTES - 16].decode("utf-8", errors="ignore") + "…"
+        return title, body
+
+    title = f"Attention updates ({len(ordered)})"
+    kept: list[str] = []
+    used_bytes = 0
+    for index, item in enumerate(ordered):
+        line = (
+            f"- [{item.kind}] `{item.ref}`: {item.text}"
+            if item.ref
+            else f"- [{item.kind}] {item.text}"
+        )
+        line_bytes = len((line + "\n").encode("utf-8"))
+        remaining = len(ordered) - index
+        trailer_budget = len(f"+{remaining} more".encode()) + 2
+        if used_bytes + line_bytes + trailer_budget > MAX_USER_INBOX_BODY_BYTES:
+            kept.append(f"+{remaining} more")
+            break
+        kept.append(line)
+        used_bytes += line_bytes
+    return title, "\n".join(kept)
+
+
+def validate_target(target: str) -> str:
+    if target == "user":
+        return target
+    if target.startswith("session:"):
+        session_id = target.removeprefix("session:")
+        if session_id and len(session_id) <= 128 and "/" not in session_id:
+            return target
+    raise ReportError("bad_value", "target", "Expected 'user' or 'session:<id>'")
+
+
+class AttentionHub:
+    """Persistent delivery store, window/cap scheduler state, and housekeeping."""
+
+    def __init__(self, storage_location: str) -> None:
+        self.storage_location = storage_location
+        self._engine = get_or_create_engine(storage_location)
+        self._reads = make_named_managed_session_maker(
+            self._engine, query_name_prefix="attention_hub"
+        )
+        self._writes = make_named_managed_session_maker(
+            self._engine, query_name_prefix="attention_hub"
+        )
+
+    def enqueue(
+        self,
+        owner: str,
+        target: str,
+        kind: str,
+        text: str,
+        *,
+        ref: str | None = None,
+        due_at: float | None = None,
+        urgency: str = "normal",
+        mode: str = "wake",
+        dedupe_key: str | None = None,
+        reminder_id: str | None = None,
+        created_actor: str = "system",
+        window_minutes: int = 30,
+        now: float | None = None,
+    ) -> Delivery:
+        validate_target(target)
+        if kind not in DELIVERY_KINDS:
+            raise ReportError("bad_value", "kind", f"Unknown delivery kind {kind!r}")
+        if urgency not in DELIVERY_URGENCIES:
+            raise ReportError("bad_value", "urgency", f"Unknown urgency {urgency!r}")
+        if mode not in DELIVERY_MODES:
+            raise ReportError("bad_value", "mode", f"Unknown mode {mode!r}")
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_DELIVERY_TEXT_LEN:
+            raise ReportError(
+                "bad_value", "text", f"Delivery text must be 1–{MAX_DELIVERY_TEXT_LEN} characters"
+            )
+        if ref is not None:
+            parse_ref(ref)
+        if dedupe_key is not None and (not dedupe_key or len(dedupe_key) > 255):
+            raise ReportError("bad_value", "dedupe_key", "dedupe_key must be 1–255 characters")
+
+        ts = time.time() if now is None else float(now)
+        effective_due = ts if due_at is None else float(due_at)
+        slot = (
+            effective_due
+            if urgency == "decision" or mode == "ride_along"
+            else window_slot(effective_due, window_minutes)
+        )
+        return self._enqueue_in_tx(
+            owner=owner,
+            target=target,
+            kind=kind,
+            text=text,
+            ref=ref,
+            due_at=effective_due,
+            window_at=slot,
+            urgency=urgency,
+            mode=mode,
+            dedupe_key=dedupe_key,
+            reminder_id=reminder_id,
+            created_actor=created_actor,
+            now=ts,
+        )
+
+    def enqueue_in_session(
+        self,
+        session: Session,
+        *,
+        owner: str,
+        target: str,
+        kind: str,
+        text: str,
+        ref: str | None = None,
+        due_at: float,
+        window_at: float,
+        urgency: str = "normal",
+        mode: str = "wake",
+        dedupe_key: str | None = None,
+        reminder_id: str | None = None,
+        created_actor: str = "system",
+        now: float,
+    ) -> Delivery:
+        """Insert or dedupe a delivery inside an existing write transaction."""
+        workspace_id = current_workspace_id()
+        if dedupe_key is not None:
+            existing = session.scalar(
+                select(SqlAttentionDelivery).where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.owner_id == owner,
+                    SqlAttentionDelivery.dedupe_key == dedupe_key,
+                )
+            )
+            if existing is not None:
+                if kind == "star_list":
+                    if existing.state == "pending":
+                        existing.target = target
+                        existing.ref = ref
+                        existing.text = text
+                        existing.due_at = due_at
+                        existing.window_at = window_at
+                        existing.next_attempt_at = due_at
+                        existing.created_actor = created_actor
+                        existing.updated_at = now
+                        session.flush()
+                        return _to_delivery(existing)
+                    existing.dedupe_key = None
+                    session.flush()
+                else:
+                    return _to_delivery(existing)
+
+        row = SqlAttentionDelivery(
+            workspace_id=workspace_id,
+            id=f"d-{uuid.uuid4().hex}",
+            owner_id=owner,
+            target=target,
+            kind=kind,
+            reminder_id=reminder_id,
+            ref=ref,
+            dedupe_key=dedupe_key,
+            text=text,
+            due_at=due_at,
+            window_at=window_at,
+            urgency=urgency,
+            mode=mode,
+            state="pending",
+            attempts=0,
+            next_attempt_at=due_at,
+            lease_owner=None,
+            lease_token=None,
+            lease_until=None,
+            delivered_at=None,
+            batch_id=None,
+            created_actor=created_actor,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(row)
+        session.flush()
+        return _to_delivery(row)
+
+    def _enqueue_in_tx(
+        self,
+        *,
+        owner: str,
+        target: str,
+        kind: str,
+        text: str,
+        ref: str | None,
+        due_at: float,
+        window_at: float,
+        urgency: str,
+        mode: str,
+        dedupe_key: str | None,
+        reminder_id: str | None,
+        created_actor: str,
+        now: float,
+    ) -> Delivery:
+        def write(session: Session) -> Delivery:
+            return self.enqueue_in_session(
+                session,
+                owner=owner,
+                target=target,
+                kind=kind,
+                text=text,
+                ref=ref,
+                due_at=due_at,
+                window_at=window_at,
+                urgency=urgency,
+                mode=mode,
+                dedupe_key=dedupe_key,
+                reminder_id=reminder_id,
+                created_actor=created_actor,
+                now=now,
+            )
+
+        try:
+            return run_write_transaction(self._writes, "attention_delivery_enqueue", write)
+        except IntegrityError:
+            if dedupe_key is None:
+                raise
+            # A concurrent replica inserted the same dedupe_key first; return or update it.
+            existing = self.get_by_dedupe_key(owner, dedupe_key)
+            if existing is None:
+                raise
+            if kind == "star_list":
+                return run_write_transaction(self._writes, "attention_delivery_enqueue", write)
+            return existing
+
+    def get_delivery(self, owner: str, delivery_id: str) -> Delivery | None:
+        workspace_id = current_workspace_id()
+        with self._reads("attention_delivery_get") as session:
+            row = session.scalar(
+                select(SqlAttentionDelivery).where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.owner_id == owner,
+                    SqlAttentionDelivery.id == delivery_id,
+                )
+            )
+            return _to_delivery(row) if row is not None else None
+
+    def get_by_dedupe_key(self, owner: str, dedupe_key: str) -> Delivery | None:
+        workspace_id = current_workspace_id()
+        with self._reads("attention_delivery_get_dedupe") as session:
+            row = session.scalar(
+                select(SqlAttentionDelivery).where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.owner_id == owner,
+                    SqlAttentionDelivery.dedupe_key == dedupe_key,
+                )
+            )
+            return _to_delivery(row) if row is not None else None
+
+    def list_deliveries(
+        self,
+        owner: str,
+        *,
+        target: str | None = None,
+        states: Collection[str] | None = None,
+        mode: str | None = None,
+        limit: int = 200,
+    ) -> list[Delivery]:
+        workspace_id = current_workspace_id()
+        with self._reads("attention_delivery_list") as session:
+            stmt = select(SqlAttentionDelivery).where(
+                SqlAttentionDelivery.workspace_id == workspace_id,
+                SqlAttentionDelivery.owner_id == owner,
+            )
+            if target is not None:
+                stmt = stmt.where(SqlAttentionDelivery.target == target)
+            if states is not None:
+                stmt = stmt.where(SqlAttentionDelivery.state.in_(sorted(states)))
+            if mode is not None:
+                stmt = stmt.where(SqlAttentionDelivery.mode == mode)
+            stmt = stmt.order_by(
+                SqlAttentionDelivery.window_at,
+                SqlAttentionDelivery.created_at,
+                SqlAttentionDelivery.id,
+            ).limit(limit)
+            return [_to_delivery(row) for row in session.scalars(stmt)]
+
+    def cancel_for_reminder(
+        self, owner: str, reminder_id: str, *, now: float | None = None
+    ) -> int:
+        workspace_id = current_workspace_id()
+        ts = time.time() if now is None else float(now)
+
+        def write(session: Session) -> int:
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.owner_id == owner,
+                        SqlAttentionDelivery.reminder_id == reminder_id,
+                        SqlAttentionDelivery.state == "pending",
+                    )
+                    .values(state="cancelled", updated_at=ts)
+                ),
+            )
+            return int(result.rowcount or 0)
+
+        return run_write_transaction(self._writes, "attention_delivery_cancel_reminder", write)
+
+    def list_due_wake_candidates(
+        self, now: float, *, all_workspaces: bool = True, limit: int = 200
+    ) -> list[Delivery]:
+        with self._reads("attention_delivery_due_candidates") as session:
+            claimable_state = or_(
+                SqlAttentionDelivery.state == "pending",
+                and_(
+                    SqlAttentionDelivery.state == "leased",
+                    SqlAttentionDelivery.lease_until.is_not(None),
+                    SqlAttentionDelivery.lease_until <= now,
+                ),
+            )
+            due_filter = or_(
+                and_(
+                    SqlAttentionDelivery.urgency == "decision",
+                    SqlAttentionDelivery.due_at <= now,
+                ),
+                and_(
+                    SqlAttentionDelivery.urgency != "decision",
+                    SqlAttentionDelivery.window_at <= now,
+                ),
+            )
+            stmt = select(SqlAttentionDelivery).where(
+                SqlAttentionDelivery.mode == "wake",
+                claimable_state,
+                SqlAttentionDelivery.next_attempt_at <= now,
+                due_filter,
+            )
+            if not all_workspaces:
+                stmt = stmt.where(SqlAttentionDelivery.workspace_id == current_workspace_id())
+            stmt = stmt.order_by(
+                SqlAttentionDelivery.window_at,
+                SqlAttentionDelivery.created_at,
+                SqlAttentionDelivery.id,
+            ).limit(limit)
+            return [_to_delivery(row) for row in session.scalars(stmt)]
+
+    def claim_group(
+        self,
+        workspace_id: int,
+        delivery_ids: Sequence[str],
+        *,
+        lease_owner: str,
+        lease_seconds: int = 120,
+        now: float | None = None,
+    ) -> tuple[str, list[Delivery]]:
+        """Atomically claim a group of wake deliveries with one shared lease token."""
+        if not delivery_ids:
+            return "", []
+        ts = time.time() if now is None else float(now)
+        token = uuid.uuid4().hex
+        until = ts + lease_seconds
+
+        def write(session: Session) -> list[Delivery]:
+            claimable = or_(
+                SqlAttentionDelivery.state == "pending",
+                and_(
+                    SqlAttentionDelivery.state == "leased",
+                    SqlAttentionDelivery.lease_until.is_not(None),
+                    SqlAttentionDelivery.lease_until <= ts,
+                ),
+            )
+            due_filter = or_(
+                and_(
+                    SqlAttentionDelivery.urgency == "decision",
+                    SqlAttentionDelivery.due_at <= ts,
+                ),
+                and_(
+                    SqlAttentionDelivery.urgency != "decision",
+                    SqlAttentionDelivery.window_at <= ts,
+                ),
+            )
+            session.execute(
+                update(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.id.in_(list(delivery_ids)),
+                    SqlAttentionDelivery.mode == "wake",
+                    claimable,
+                    SqlAttentionDelivery.next_attempt_at <= ts,
+                    due_filter,
+                )
+                .values(
+                    state="leased",
+                    lease_owner=lease_owner,
+                    lease_token=token,
+                    lease_until=until,
+                    updated_at=ts,
+                )
+            )
+            claimed = session.scalars(
+                select(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.id.in_(list(delivery_ids)),
+                    SqlAttentionDelivery.state == "leased",
+                    SqlAttentionDelivery.lease_token == token,
+                )
+                .order_by(
+                    SqlAttentionDelivery.due_at,
+                    SqlAttentionDelivery.created_at,
+                    SqlAttentionDelivery.id,
+                )
+            )
+            return [_to_delivery(row) for row in claimed]
+
+        rows = run_write_transaction(self._writes, "attention_delivery_claim_group", write)
+        return token, rows
+
+    def claim_ride_along(
+        self,
+        session_id: str,
+        lease_owner: str,
+        *,
+        lease_seconds: int = 60,
+        now: float | None = None,
+    ) -> list[Delivery]:
+        """Claim all pending ride-along deliveries for ``session_id`` with one lease token."""
+        workspace_id = current_workspace_id()
+        target = f"session:{session_id}"
+        ts = time.time() if now is None else float(now)
+        token = uuid.uuid4().hex
+        until = ts + lease_seconds
+
+        def write(session: Session) -> list[Delivery]:
+            claimable = or_(
+                SqlAttentionDelivery.state == "pending",
+                and_(
+                    SqlAttentionDelivery.state == "leased",
+                    SqlAttentionDelivery.lease_until.is_not(None),
+                    SqlAttentionDelivery.lease_until <= ts,
+                ),
+            )
+            session.execute(
+                update(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.target == target,
+                    SqlAttentionDelivery.mode == "ride_along",
+                    claimable,
+                )
+                .values(
+                    state="leased",
+                    lease_owner=lease_owner,
+                    lease_token=token,
+                    lease_until=until,
+                    updated_at=ts,
+                )
+            )
+            claimed = session.scalars(
+                select(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.target == target,
+                    SqlAttentionDelivery.mode == "ride_along",
+                    SqlAttentionDelivery.state == "leased",
+                    SqlAttentionDelivery.lease_token == token,
+                )
+                .order_by(SqlAttentionDelivery.created_at, SqlAttentionDelivery.id)
+            )
+            return [_to_delivery(row) for row in claimed]
+
+        return run_write_transaction(self._writes, "attention_delivery_claim_ride_along", write)
+
+    def caps_ok(
+        self,
+        owner: str,
+        target: str,
+        slot: float,
+        settings: PersonalAttentionSettings,
+    ) -> bool:
+        """Check hour and local-day wake caps on distinct delivered ``batch_id``s."""
+        workspace_id = current_workspace_id()
+        hour_start = slot - 3600.0
+        day_start, next_day_start = local_day_bounds(slot, settings.timezone)
+        with self._reads("attention_delivery_caps_check") as session:
+            base = (
+                SqlAttentionDelivery.workspace_id == workspace_id,
+                SqlAttentionDelivery.owner_id == owner,
+                SqlAttentionDelivery.target == target,
+                SqlAttentionDelivery.mode == "wake",
+                SqlAttentionDelivery.state == "delivered",
+                SqlAttentionDelivery.batch_id.is_not(None),
+            )
+            hour_count = (
+                session.scalar(
+                    select(func.count(func.distinct(SqlAttentionDelivery.batch_id))).where(
+                        *base,
+                        SqlAttentionDelivery.window_at > hour_start,
+                        SqlAttentionDelivery.window_at <= slot,
+                    )
+                )
+                or 0
+            )
+            if hour_count >= settings.wake_cap_hour:
+                return False
+            day_count = (
+                session.scalar(
+                    select(func.count(func.distinct(SqlAttentionDelivery.batch_id))).where(
+                        *base,
+                        SqlAttentionDelivery.window_at >= day_start,
+                        SqlAttentionDelivery.window_at < next_day_start,
+                    )
+                )
+                or 0
+            )
+            return day_count < settings.wake_cap_day
+
+    def next_eligible_slot(
+        self,
+        owner: str,
+        target: str,
+        slot: float,
+        now: float,
+        settings: PersonalAttentionSettings,
+    ) -> float:
+        """Return the earliest window slot at or after ``slot`` passing quiet hours and caps."""
+        step = settings.window_minutes * 60
+        candidate = max(slot, window_slot(now, settings.window_minutes))
+        workspace_id = current_workspace_id()
+        for _ in range(256):
+            if in_quiet_hours(candidate, settings):
+                candidate = window_slot(
+                    next_quiet_end(candidate, settings), settings.window_minutes
+                )
+                continue
+            day_start, next_day_start = local_day_bounds(candidate, settings.timezone)
+            hour_start = candidate - 3600.0
+            with self._reads("attention_delivery_next_slot") as session:
+                base = (
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.owner_id == owner,
+                    SqlAttentionDelivery.target == target,
+                    SqlAttentionDelivery.mode == "wake",
+                    SqlAttentionDelivery.state == "delivered",
+                    SqlAttentionDelivery.batch_id.is_not(None),
+                )
+                day_count = (
+                    session.scalar(
+                        select(func.count(func.distinct(SqlAttentionDelivery.batch_id))).where(
+                            *base,
+                            SqlAttentionDelivery.window_at >= day_start,
+                            SqlAttentionDelivery.window_at < next_day_start,
+                        )
+                    )
+                    or 0
+                )
+                if day_count >= settings.wake_cap_day:
+                    candidate = window_slot(next_day_start, settings.window_minutes)
+                    continue
+                hour_count = (
+                    session.scalar(
+                        select(func.count(func.distinct(SqlAttentionDelivery.batch_id))).where(
+                            *base,
+                            SqlAttentionDelivery.window_at > hour_start,
+                            SqlAttentionDelivery.window_at <= candidate,
+                        )
+                    )
+                    or 0
+                )
+                if hour_count < settings.wake_cap_hour:
+                    return candidate
+            candidate += step
+        return candidate
+
+    def release(
+        self,
+        ids: Sequence[str],
+        token: str,
+        *,
+        window_at: float | None = None,
+        next_attempt_at: float | None = None,
+        new_target: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Release a lease back to ``pending`` without incrementing attempts (CAS on token)."""
+        if not ids:
+            return 0
+        workspace_id = current_workspace_id()
+        ts = time.time() if now is None else float(now)
+        values: dict[str, Any] = {
+            "state": "pending",
+            "lease_owner": None,
+            "lease_token": None,
+            "lease_until": None,
+            "updated_at": ts,
+        }
+        if window_at is not None:
+            values["window_at"] = float(window_at)
+        if next_attempt_at is not None:
+            values["next_attempt_at"] = float(next_attempt_at)
+        if new_target is not None:
+            validate_target(new_target)
+            values["target"] = new_target
+
+        def write(session: Session) -> int:
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.state == "leased",
+                        SqlAttentionDelivery.lease_token == token,
+                    )
+                    .values(**values)
+                ),
+            )
+            return int(result.rowcount or 0)
+
+        return run_write_transaction(self._writes, "attention_delivery_release", write)
+
+    def fail_leased(self, ids: Sequence[str], token: str, *, now: float | None = None) -> int:
+        """Mark leased deliveries ``failed`` via compare-and-set on the lease token."""
+        if not ids:
+            return 0
+        workspace_id = current_workspace_id()
+        ts = time.time() if now is None else float(now)
+
+        def write(session: Session) -> int:
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.state == "leased",
+                        SqlAttentionDelivery.lease_token == token,
+                    )
+                    .values(
+                        state="failed",
+                        lease_owner=None,
+                        lease_token=None,
+                        lease_until=None,
+                        updated_at=ts,
+                    )
+                ),
+            )
+            return int(result.rowcount or 0)
+
+        return run_write_transaction(self._writes, "attention_delivery_fail", write)
+
+    def finalize(
+        self,
+        ids: Sequence[str],
+        token: str,
+        forwarded: bool,
+        *,
+        batch_id: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Finalize leased deliveries using compare-and-set on ``token``."""
+        if not ids:
+            return 0
+        workspace_id = current_workspace_id()
+        ts = time.time() if now is None else float(now)
+        effective_batch = batch_id or f"b-{uuid.uuid4().hex}"
+
+        def write(session: Session) -> int:
+            if forwarded:
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == workspace_id,
+                            SqlAttentionDelivery.id.in_(list(ids)),
+                            SqlAttentionDelivery.state == "leased",
+                            SqlAttentionDelivery.lease_token == token,
+                        )
+                        .values(
+                            state="delivered",
+                            delivered_at=ts,
+                            batch_id=effective_batch,
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_until=None,
+                            updated_at=ts,
+                        )
+                    ),
+                )
+                return int(result.rowcount or 0)
+
+            rows = list(
+                session.scalars(
+                    select(SqlAttentionDelivery).where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.state == "leased",
+                        SqlAttentionDelivery.lease_token == token,
+                    )
+                )
+            )
+            updated = 0
+            for row in rows:
+                if row.mode == "ride_along":
+                    values: dict[str, Any] = {
+                        "state": "pending",
+                        "next_attempt_at": ts,
+                        "lease_owner": None,
+                        "lease_token": None,
+                        "lease_until": None,
+                        "updated_at": ts,
+                    }
+                else:
+                    next_attempts = row.attempts + 1
+                    if next_attempts >= MAX_DELIVERY_ATTEMPTS:
+                        values = {
+                            "state": "failed",
+                            "attempts": next_attempts,
+                            "lease_owner": None,
+                            "lease_token": None,
+                            "lease_until": None,
+                            "updated_at": ts,
+                        }
+                    else:
+                        backoff = RETRY_BACKOFF_SECONDS[next_attempts - 1]
+                        values = {
+                            "state": "pending",
+                            "attempts": next_attempts,
+                            "next_attempt_at": ts + backoff,
+                            "lease_owner": None,
+                            "lease_token": None,
+                            "lease_until": None,
+                            "updated_at": ts,
+                        }
+                res = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == workspace_id,
+                            SqlAttentionDelivery.id == row.id,
+                            SqlAttentionDelivery.state == "leased",
+                            SqlAttentionDelivery.lease_token == token,
+                        )
+                        .values(**values)
+                    ),
+                )
+                updated += int(res.rowcount or 0)
+            return updated
+
+        return run_write_transaction(self._writes, "attention_delivery_finalize", write)
+
+    def expire_stale(self, now: float, *, all_workspaces: bool = True) -> int:
+        """Expire pending non-decision wakes and ride-alongs older than 24 hours."""
+        cutoff = float(now) - EXPIRY_SECONDS
+
+        def write(session: Session) -> int:
+            stmt = (
+                update(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.state == "pending",
+                    SqlAttentionDelivery.created_at <= cutoff,
+                    or_(
+                        SqlAttentionDelivery.mode == "ride_along",
+                        and_(
+                            SqlAttentionDelivery.mode == "wake",
+                            SqlAttentionDelivery.urgency != "decision",
+                        ),
+                    ),
+                )
+                .values(state="expired", updated_at=float(now))
+            )
+            if not all_workspaces:
+                stmt = stmt.where(SqlAttentionDelivery.workspace_id == current_workspace_id())
+            result = cast(CursorResult[Any], session.execute(stmt))
+            return int(result.rowcount or 0)
+
+        return run_write_transaction(self._writes, "attention_delivery_expire_stale", write)
+
+    def prune_housekeeping(self, now: float, *, all_workspaces: bool = True) -> dict[str, int]:
+        """Daily housekeeping: prune terminal deliveries, inactive reminders, and old events."""
+        ts = float(now)
+        delivery_cutoff = ts - DELIVERY_RETENTION_DAYS * 86400
+        reminder_cutoff = ts - REMINDER_RETENTION_DAYS * 86400
+        event_cutoff = ts - ATTENTION_EVENT_RETENTION_DAYS * 86400
+
+        def write(session: Session) -> dict[str, int]:
+            ws_filter_d = (
+                ()
+                if all_workspaces
+                else (SqlAttentionDelivery.workspace_id == current_workspace_id(),)
+            )
+            ws_filter_r = (
+                ()
+                if all_workspaces
+                else (SqlAttentionReminder.workspace_id == current_workspace_id(),)
+            )
+            ws_filter_e = (
+                ()
+                if all_workspaces
+                else (SqlTaskBoardAttentionEvent.workspace_id == current_workspace_id(),)
+            )
+
+            deliveries_deleted = int(
+                cast(
+                    CursorResult[Any],
+                    session.execute(
+                        delete(SqlAttentionDelivery).where(
+                            *ws_filter_d,
+                            SqlAttentionDelivery.state.in_(sorted(TERMINAL_DELIVERY_STATES)),
+                            SqlAttentionDelivery.updated_at < delivery_cutoff,
+                        )
+                    ),
+                ).rowcount
+                or 0
+            )
+            reminders_deleted = int(
+                cast(
+                    CursorResult[Any],
+                    session.execute(
+                        delete(SqlAttentionReminder).where(
+                            *ws_filter_r,
+                            SqlAttentionReminder.active.is_(False),
+                            SqlAttentionReminder.updated_at < reminder_cutoff,
+                        )
+                    ),
+                ).rowcount
+                or 0
+            )
+            events_deleted = int(
+                cast(
+                    CursorResult[Any],
+                    session.execute(
+                        delete(SqlTaskBoardAttentionEvent).where(
+                            *ws_filter_e,
+                            SqlTaskBoardAttentionEvent.time < event_cutoff,
+                        )
+                    ),
+                ).rowcount
+                or 0
+            )
+
+            # Enforce at most 500 attention events per (workspace_id, owner_id, ref).
+            over_cap_refs = session.execute(
+                select(
+                    SqlTaskBoardAttentionEvent.workspace_id,
+                    SqlTaskBoardAttentionEvent.owner_id,
+                    SqlTaskBoardAttentionEvent.ref,
+                    func.count().label("cnt"),
+                )
+                .where(*ws_filter_e)
+                .group_by(
+                    SqlTaskBoardAttentionEvent.workspace_id,
+                    SqlTaskBoardAttentionEvent.owner_id,
+                    SqlTaskBoardAttentionEvent.ref,
+                )
+                .having(func.count() > ATTENTION_EVENT_MAX_PER_REF)
+            ).all()
+            for ws_id, owner_id, ref, count in over_cap_refs:
+                excess = int(count) - ATTENTION_EVENT_MAX_PER_REF
+                victim_ids = list(
+                    session.scalars(
+                        select(SqlTaskBoardAttentionEvent.event_id)
+                        .where(
+                            SqlTaskBoardAttentionEvent.workspace_id == ws_id,
+                            SqlTaskBoardAttentionEvent.owner_id == owner_id,
+                            SqlTaskBoardAttentionEvent.ref == ref,
+                        )
+                        .order_by(
+                            SqlTaskBoardAttentionEvent.time.asc(),
+                            SqlTaskBoardAttentionEvent.event_id.asc(),
+                        )
+                        .limit(excess)
+                    )
+                )
+                if victim_ids:
+                    events_deleted += int(
+                        cast(
+                            CursorResult[Any],
+                            session.execute(
+                                delete(SqlTaskBoardAttentionEvent).where(
+                                    SqlTaskBoardAttentionEvent.workspace_id == ws_id,
+                                    SqlTaskBoardAttentionEvent.owner_id == owner_id,
+                                    SqlTaskBoardAttentionEvent.ref == ref,
+                                    SqlTaskBoardAttentionEvent.event_id.in_(victim_ids),
+                                )
+                            ),
+                        ).rowcount
+                        or 0
+                    )
+
+            return {
+                "deliveries_pruned": deliveries_deleted,
+                "reminders_pruned": reminders_deleted,
+                "events_pruned": events_deleted,
+            }
+
+        return run_write_transaction(self._writes, "attention_hub_housekeeping", write)

@@ -2597,6 +2597,7 @@ def register_events_routes(
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
+            and not getattr(request.state, "runtime_notice", False)
             and not peer_message
             and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
@@ -3194,7 +3195,10 @@ def register_events_routes(
         if (
             (body.type == "message" and body.data.get("role", "user") == "user")
             or body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE, _CLEAR_TYPE)
-        ) and not (isinstance(request, StartupInputContext) and request.recovery_id is not None):
+        ) and not (
+            (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
+            or (isinstance(request, StartupInputContext) and request.recovery_id is not None)
+        ):
             from omnigent.server.turn_recovery import cancel_turn_recovery
 
             await cancel_turn_recovery(conversation_store, session_id)

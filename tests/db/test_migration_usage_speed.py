@@ -140,6 +140,6 @@ def test_speed_migration_roundtrip(db_uri):
                 sa.event.remove(engine, "before_cursor_execute", capture_ddl)
             assert ddl == []
             with engine.connect() as connection:
-                assert connection.scalar(sa.select(version.c.version_num)) == "a82c20261206"
+                assert connection.scalar(sa.select(version.c.version_num)) == heads[0]
     finally:
         _alembic_command(db_uri, migration_engine, "upgrade", "head")

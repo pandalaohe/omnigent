@@ -372,6 +372,7 @@ _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 _SESSION_CREATE_TOOLS = frozenset({"sys_session_create"})
 _CHILD_CAP_TOOLS = frozenset({"sys_child_cap"})
 _CHILD_CHECKIN_TOOLS = frozenset({"sys_child_checkin"})
+_SCHEDULE_TOOLS = frozenset({"sys_schedule"})
 _HOST_LOAD_TOOLS = frozenset({"sys_host_load"})
 _HOST_RESTART_TOOLS = frozenset({"sys_host_restart"})
 
@@ -789,6 +790,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
     | _SESSION_OPEN_TOOLS
@@ -1411,6 +1413,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
     | _SESSION_OPEN_TOOLS
@@ -12224,6 +12227,56 @@ async def _execute_child_checkin(
         return json.dumps({"error": f"sys_child_checkin failed: {exc}"})
 
 
+async def _execute_schedule(
+    args: _JsonObject, client: httpx.AsyncClient | None, conversation_id: str | None
+) -> str:
+    from omnigent.tools.builtins.schedule import validate_schedule_arguments
+
+    if client is None:
+        return json.dumps({"error": "sys_schedule requires server access"})
+    try:
+        action = validate_schedule_arguments(args)
+        if action == "list":
+            params = {"target": str(args["target"])} if "target" in args else None
+            response = await client.get("/v1/me/schedule", params=params, timeout=30)
+        elif action == "add":
+            target = args.get("target")
+            if target is None:
+                if not conversation_id:
+                    return json.dumps(
+                        {"error": "sys_schedule add requires target or a session id"}
+                    )
+                target = f"session:{conversation_id}"
+            body: _JsonObject = {
+                "target": target,
+                "text": args["text"],
+                "when": args["when"],
+            }
+            if "ref" in args:
+                body["ref"] = args["ref"]
+            response = await client.post("/v1/me/schedule/reminders", json=body, timeout=30)
+        elif action == "update":
+            rid = str(args["id"])
+            body = {key: value for key, value in args.items() if key not in {"action", "id"}}
+            response = await client.patch(
+                "/v1/me/schedule/reminders", params={"id": rid}, json=body, timeout=30
+            )
+        else:
+            rid = str(args["id"])
+            response = await client.delete(
+                "/v1/me/schedule/reminders", params={"id": rid}, timeout=30
+            )
+        if response.is_error:
+            try:
+                detail: object = response.json()
+            except ValueError:
+                detail = response.text
+            return json.dumps({"error": detail, "status_code": response.status_code})
+        return json.dumps(response.json())
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_schedule failed: {exc}"})
+
+
 async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None) -> str:
     if args:
         return json.dumps({"error": "sys_host_load takes no arguments"})
@@ -14157,6 +14210,8 @@ async def execute_tool(
             output = await _execute_child_cap(args, server_client, conversation_id)
         elif tool_name in _CHILD_CHECKIN_TOOLS:
             output = await _execute_child_checkin(args, server_client, conversation_id)
+        elif tool_name in _SCHEDULE_TOOLS:
+            output = await _execute_schedule(args, server_client, conversation_id)
         elif tool_name in _HOST_LOAD_TOOLS:
             output = await _execute_host_load(args, server_client)
         elif tool_name in _HOST_RESTART_TOOLS:

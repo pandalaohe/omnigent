@@ -236,6 +236,7 @@ class ToolManager:
         self._register_policy_tools()
         self._register_instruction_layer_tools()
         self._register_scheduled_task_tools()
+        self._register_task_board_tools()
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
@@ -335,6 +336,14 @@ class ToolManager:
             SysReminderSetTool(),
         ):
             self._tools[tool.name()] = tool
+
+    def _register_task_board_tools(self) -> None:
+        """Auto-register the task-board and attention schedule tools."""
+        if not self._spec.tool_groups.task_board:
+            return
+        from omnigent.tools.builtins.schedule import SysScheduleTool
+
+        self._tools[SysScheduleTool.name()] = SysScheduleTool()
 
     def _register_journal_tools(self) -> None:
         """

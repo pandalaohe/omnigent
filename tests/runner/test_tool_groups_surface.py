@@ -25,6 +25,7 @@ _ALL_OFF = ToolGroupsConfig(
     journal=False,
     memory=False,
     files=False,
+    task_board=False,
 )
 _ALL_ON = ToolGroupsConfig(files=True)
 _FILE_TOOL_NAMES = frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"})

@@ -3485,6 +3485,87 @@ class SqlTaskBoardAttentionEvent(OmnigentBase):
     )
 
 
+class SqlAttentionReminder(OmnigentBase):
+    __tablename__ = "attention_reminders"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), nullable=False)
+    target: Mapped[str] = mapped_column(_task_board_key(160), nullable=False)
+    ref: Mapped[str | None] = mapped_column(_task_board_key(320))
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    when: Mapped[dict[str, Any]] = mapped_column("when", JSON, nullable=False)
+    condition_kind: Mapped[str | None] = mapped_column(String(32))
+    condition_ref: Mapped[str | None] = mapped_column(_task_board_key(320))
+    next_due_at: Mapped[float | None] = mapped_column(Double)
+    active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_actor: Mapped[str] = mapped_column(String(256), nullable=False)
+    created_at: Mapped[float] = mapped_column(Double, nullable=False)
+    updated_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index("ix_attention_reminders_due", "workspace_id", "active", "next_due_at"),
+        Index("ix_attention_reminders_target", "workspace_id", "owner_id", "target", "active"),
+        Index("ix_attention_reminders_condition", "workspace_id", "active", "condition_ref"),
+    )
+
+
+class SqlAttentionDelivery(OmnigentBase):
+    __tablename__ = "attention_deliveries"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), nullable=False)
+    target: Mapped[str] = mapped_column(_task_board_key(160), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    reminder_id: Mapped[str | None] = mapped_column(_task_board_key(64))
+    ref: Mapped[str | None] = mapped_column(_task_board_key(320))
+    dedupe_key: Mapped[str | None] = mapped_column(_task_board_key(255))
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    due_at: Mapped[float] = mapped_column(Double, nullable=False)
+    window_at: Mapped[float] = mapped_column(Double, nullable=False)
+    urgency: Mapped[str] = mapped_column(String(16), nullable=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempts: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
+    next_attempt_at: Mapped[float] = mapped_column(Double, nullable=False)
+    lease_owner: Mapped[str | None] = mapped_column(String(128))
+    lease_token: Mapped[str | None] = mapped_column(String(64))
+    lease_until: Mapped[float | None] = mapped_column(Double)
+    delivered_at: Mapped[float | None] = mapped_column(Double)
+    batch_id: Mapped[str | None] = mapped_column(_task_board_key(64))
+    created_actor: Mapped[str] = mapped_column(String(256), nullable=False)
+    created_at: Mapped[float] = mapped_column(Double, nullable=False)
+    updated_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index(
+            "uq_attention_deliveries_dedupe",
+            "workspace_id",
+            "owner_id",
+            "dedupe_key",
+            unique=True,
+        ),
+        Index("ix_attention_deliveries_claim", "workspace_id", "state", "window_at"),
+        Index(
+            "ix_attention_deliveries_ride_along",
+            "workspace_id",
+            "target",
+            "mode",
+            "state",
+            "created_at",
+        ),
+        Index(
+            "ix_attention_deliveries_caps",
+            "workspace_id",
+            "target",
+            "mode",
+            "state",
+            "window_at",
+        ),
+    )
+
+
 class SqlUsageFeed(OmnigentBase):
     """Durable owner feed, sequence allocator, cursor key, and read budget."""
 

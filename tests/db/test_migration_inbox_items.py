@@ -126,10 +126,12 @@ def test_attention_downgrade_refuses_system_notices_before_ddl(db_uri: str) -> N
         sa.event.remove(engine, "before_cursor_execute", capture_ddl)
     assert ddl == []
     assert store.get(notice.id, "owner") == notice
+    from alembic.script import ScriptDirectory
+
+    heads = ScriptDirectory.from_config(_build_alembic_config(db_uri)).get_heads()
+    assert len(heads) == 1
     with engine.connect() as connection:
-        assert (
-            connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == "a82c20261206"
-        )
+        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == heads[0]
 
 
 def _row(**overrides: object) -> dict[str, object]:

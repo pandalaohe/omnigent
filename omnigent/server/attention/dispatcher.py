@@ -1,0 +1,584 @@
+"""Attention hub dispatcher: 60 s tick, lease CAS, host affinity, caps, idle gate, dead targets."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from collections import defaultdict
+from collections.abc import Awaitable, Callable, Collection, Sequence
+from contextlib import suppress
+from typing import Any
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.entities import Conversation
+from omnigent.errors import WrongReplicaError
+from omnigent.server.attention.hub import (
+    AttentionHub,
+    Delivery,
+    format_user_inbox_batch,
+    format_wake_batch,
+    in_quiet_hours,
+    next_quiet_end,
+)
+from omnigent.server.attention.reminders import Reminder, ReminderStore
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.peer_sweeper import PeerSweeper
+from omnigent.server.routes._sessions.helpers import (
+    Placement,
+    _effective_placement,
+    _inherited_placement,
+)
+from omnigent.server.routes.sessions.routes_peer import (
+    effective_owner_id,
+    resolve_succeeded_by,
+)
+from omnigent.server.scheduled.schedule import host_ownership_key
+from omnigent.server.schemas import SessionEventInput
+from omnigent.server.task_board.references import ItemRef, parse_ref
+from omnigent.server.task_board.settings import (
+    PersonalAttentionSettings,
+    ProjectAttentionSettings,
+)
+from omnigent.stores import ConversationStore
+from omnigent.stores.inbox_item_store import InboxItemStore
+from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.task_board_store import TaskBoardStore
+from omnigent.util.session_lifecycle import is_session_closed
+
+_logger = logging.getLogger(__name__)
+
+_DEFAULT_TICK_SECONDS = 60.0
+_HOUSEKEEPING_INTERVAL_SECONDS = 24 * 3600.0
+_DEFAULT_LEASE_SECONDS = 120
+
+TrueStateFn = Callable[[Conversation], Awaitable[tuple[str, bool | None]]]
+PostEventFn = Callable[..., Awaitable[Any]]
+OwnedHostsFn = Callable[[Sequence[str]], Awaitable[Collection[str]]]
+
+
+async def _owns_every_host(keys: Sequence[str]) -> Collection[str]:
+    return set(keys)
+
+
+def _is_live_session(conv: Conversation | None) -> bool:
+    return (
+        conv is not None
+        and not conv.archived
+        and conv.archived_at is None
+        and not is_session_closed(conv.labels, conv.title)
+    )
+
+
+def follow_successor(conversation_store: ConversationStore, session_id: str) -> str | None:
+    """Follow ``omnigent.succeeded_by`` links and return the final live session id, or ``None``."""
+    resolved = resolve_succeeded_by(conversation_store, session_id)
+    conv = conversation_store.get_conversation(resolved)
+    if conv is None or not _is_live_session(conv):
+        return None
+    return conv.id
+
+
+def resolve_star_target(
+    owner: str,
+    ref: str,
+    *,
+    task_board_store: TaskBoardStore | None,
+    project_store: ProjectStore | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None = None,
+) -> str | None:
+    """Resolve an item reference to a live session via coordinator -> newest workedBy -> None."""
+    del permission_store
+    parsed = parse_ref(ref)
+    if not isinstance(parsed, ItemRef) or task_board_store is None:
+        return None
+    items, _ = task_board_store.read_committed(
+        owner, {parsed.source_id}, refs={(parsed.source_id, parsed.uid)}
+    )
+    if not items:
+        return None
+    item = items[0]
+    worked_by = item.get("omnigent.ai:workedBy")
+    spans = (
+        [entry for entry in worked_by if isinstance(entry, dict)]
+        if isinstance(worked_by, list)
+        else []
+    )
+
+    def _span_session_id(entry: dict[str, Any]) -> str | None:
+        raw = entry.get("session") or entry.get("session_id")
+        if not isinstance(raw, str) or not raw:
+            return None
+        return raw.removeprefix("session:")
+
+    project_id: str | None = None
+    if parsed.source_id == "native":
+        group = item.get("omnigent.ai:group")
+        if isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]:
+            project_id = group["id"]
+    else:
+        for span in reversed(spans):
+            sid = _span_session_id(span)
+            if not sid:
+                continue
+            conv = conversation_store.get_conversation(sid)
+            if conv is not None and conv.project_id:
+                project_id = conv.project_id
+                break
+
+    if project_id and project_store is not None:
+        project = project_store.get(project_id, user_id=owner)
+        if project is None and owner == RESERVED_USER_LOCAL:
+            project = project_store.get(project_id, user_id=None)
+        if project is not None:
+            raw_att = (project.config or {}).get("orchestration", {}).get("attention") or {}
+            settings = ProjectAttentionSettings.model_validate(raw_att)
+            if settings.coordinator_session_id:
+                live_coord = follow_successor(conversation_store, settings.coordinator_session_id)
+                if live_coord is not None:
+                    return live_coord
+
+    for span in reversed(spans):
+        sid = _span_session_id(span)
+        if not sid:
+            continue
+        live = follow_successor(conversation_store, sid)
+        if live is not None:
+            return live
+    return None
+
+
+def effective_host_id(
+    conversation_store: ConversationStore, conv: Conversation | None
+) -> str | None:
+    """Return a session's effective host id, inheriting from its parent when absent."""
+    if conv is None:
+        return None
+    inherited = (
+        _inherited_placement(conversation_store, conv.parent_conversation_id)
+        if conv.parent_conversation_id is not None
+        else Placement(None, None, None)
+    )
+    return _effective_placement(conv, inherited).host_id
+
+
+class AttentionDispatcher:
+    """Periodic hub dispatcher with lease CAS, host affinity, caps, idle gate, and housekeeping."""
+
+    def __init__(
+        self,
+        *,
+        hub: AttentionHub,
+        reminders: ReminderStore,
+        conversation_store: ConversationStore,
+        permission_store: PermissionStore | None,
+        inbox_item_store: InboxItemStore | None,
+        user_preferences_store: Any | None,
+        task_board_store: TaskBoardStore | None = None,
+        project_store: ProjectStore | None = None,
+        true_state: TrueStateFn,
+        post_event: PostEventFn,
+        owned_hosts: OwnedHostsFn | None = None,
+        lease_owner: str | None = None,
+        interval: float = _DEFAULT_TICK_SECONDS,
+        lease_seconds: int = _DEFAULT_LEASE_SECONDS,
+        clock: Callable[[], float] = time.time,
+        all_workspaces: bool = True,
+    ) -> None:
+        self._hub = hub
+        self._reminders = reminders
+        self._conversation_store = conversation_store
+        self._permission_store = permission_store
+        self._inbox_item_store = inbox_item_store
+        self._user_preferences_store = user_preferences_store
+        self._task_board_store = task_board_store
+        self._project_store = project_store
+        self._true_state = true_state
+        self._post_event = post_event
+        self._owned_hosts: OwnedHostsFn = owned_hosts or _owns_every_host
+        self._lease_owner = lease_owner or f"attention-{uuid.uuid4().hex[:12]}"
+        self._interval = interval
+        self._lease_seconds = lease_seconds
+        self._clock = clock
+        self._all_workspaces = all_workspaces
+        self._last_housekeeping_at: float | None = None
+        self._app: Any | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self, app: Any) -> None:
+        self._app = app
+        if self._task is not None and not self._task.done():
+            return
+        self._task = asyncio.create_task(self._loop(), name="attention-hub-dispatcher")
+
+    async def shutdown(self) -> None:
+        if self._task is None:
+            return
+        self._task.cancel()
+        with suppress(asyncio.CancelledError):
+            await self._task
+        self._task = None
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.exception("Attention hub tick failed")
+            await asyncio.sleep(self._interval)
+
+    def _personal_settings(self, owner: str) -> PersonalAttentionSettings:
+        if self._user_preferences_store is None:
+            return PersonalAttentionSettings()
+        try:
+            envelope = self._user_preferences_store.get(owner)
+        except Exception:  # noqa: BLE001
+            _logger.warning("Could not read personal attention settings for %s", owner)
+            return PersonalAttentionSettings()
+        raw = (envelope or {}).get("settings", {}).get("attention", {})
+        try:
+            return PersonalAttentionSettings.model_validate(raw or {})
+        except Exception:  # noqa: BLE001
+            _logger.warning("Invalid personal attention settings for %s; using defaults", owner)
+            return PersonalAttentionSettings()
+
+    def _target_host_key(self, workspace_id: int, target: str) -> str:
+        if not target.startswith("session:"):
+            return host_ownership_key(workspace_id, None)
+        session_id = target.removeprefix("session:")
+        with workspace_scope(workspace_id):
+            conv = self._conversation_store.get_conversation(session_id)
+            host = effective_host_id(self._conversation_store, conv)
+        return host_ownership_key(workspace_id, host)
+
+    def _write_dead_target_inbox(
+        self, owner: str, *, title: str, body_md: str, dedupe_key: str
+    ) -> None:
+        if self._inbox_item_store is None:
+            return
+        try:
+            self._inbox_item_store.create_system(
+                owner,
+                title=title,
+                body_md=body_md,
+                dedupe_key=dedupe_key,
+            )
+        except Exception:
+            _logger.warning(
+                "Could not write dead-target Inbox notice %s", dedupe_key, exc_info=True
+            )
+
+    async def _process_due_reminders(self, now: float) -> int:
+        due = await asyncio.to_thread(
+            self._reminders.list_due_reminders, now, all_workspaces=self._all_workspaces
+        )
+        if not due:
+            return 0
+        key_by_id = await asyncio.to_thread(
+            lambda: {rem.id: self._target_host_key(rem.workspace_id, rem.target) for rem in due}
+        )
+        owned = set(await self._owned_hosts(sorted(set(key_by_id.values()))))
+        fired = 0
+        for rem in due:
+            if key_by_id[rem.id] not in owned:
+                continue
+            with workspace_scope(rem.workspace_id):
+                advanced = await asyncio.to_thread(self._advance_one_reminder, rem, now)
+                if advanced:
+                    fired += 1
+        return fired
+
+    def _advance_one_reminder(self, rem: Reminder, now: float) -> bool:
+        if rem.target.startswith("session:"):
+            session_id = rem.target.removeprefix("session:")
+            conv = self._conversation_store.get_conversation(session_id)
+            if not _is_live_session(conv):
+                successor = follow_successor(self._conversation_store, session_id)
+                if successor is not None and successor != session_id:
+                    new_target = f"session:{successor}"
+                    if self._reminders.move_target(
+                        rem.workspace_id, rem.id, rem.target, new_target, now=now
+                    ):
+                        rem = Reminder(
+                            id=rem.id,
+                            workspace_id=rem.workspace_id,
+                            owner_id=rem.owner_id,
+                            target=new_target,
+                            ref=rem.ref,
+                            text=rem.text,
+                            when=rem.when,
+                            condition_kind=rem.condition_kind,
+                            condition_ref=rem.condition_ref,
+                            next_due_at=rem.next_due_at,
+                            active=rem.active,
+                            created_actor=rem.created_actor,
+                            created_at=rem.created_at,
+                            updated_at=now,
+                        )
+                else:
+                    if self._reminders.deactivate_dead_target(
+                        rem.workspace_id, rem.id, rem.target, now=now
+                    ):
+                        self._write_dead_target_inbox(
+                            rem.owner_id,
+                            title="Reminder paused: target session closed",
+                            body_md=(
+                                f"Reminder `{rem.id}` for `{rem.target}` was deactivated because "
+                                f"the session is archived with no successor.\n\n{rem.text}"
+                            ),
+                            dedupe_key=f"dead-target:reminder:{rem.id}",
+                        )
+                    return False
+        settings = self._personal_settings(rem.owner_id)
+        created = self._reminders.advance_and_enqueue(
+            rem, now=now, window_minutes=settings.window_minutes
+        )
+        return created is not None
+
+    async def tick(self, now: float | None = None) -> dict[str, int]:
+        ts = self._clock() if now is None else float(now)
+        stats = {
+            "reminders_fired": 0,
+            "batches_delivered": 0,
+            "batches_deferred": 0,
+            "batches_failed": 0,
+            "batches_handed_back": 0,
+            "expired": 0,
+        }
+        stats["reminders_fired"] = await self._process_due_reminders(ts)
+
+        candidates = await asyncio.to_thread(
+            self._hub.list_due_wake_candidates, ts, all_workspaces=self._all_workspaces
+        )
+        if candidates:
+            target_keys = await asyncio.to_thread(
+                lambda: {
+                    (c.workspace_id, c.target): self._target_host_key(c.workspace_id, c.target)
+                    for c in candidates
+                }
+            )
+            owned = set(await self._owned_hosts(sorted(set(target_keys.values()))))
+            grouped: dict[tuple[int, str, str], list[str]] = defaultdict(list)
+            for item in candidates:
+                if target_keys[(item.workspace_id, item.target)] in owned:
+                    grouped[(item.workspace_id, item.owner_id, item.target)].append(item.id)
+
+            for (workspace_id, owner_id, target), ids in grouped.items():
+                token, batch = await asyncio.to_thread(
+                    self._hub.claim_group,
+                    workspace_id,
+                    ids,
+                    lease_owner=self._lease_owner,
+                    lease_seconds=self._lease_seconds,
+                    now=ts,
+                )
+                if not batch:
+                    continue
+                with workspace_scope(workspace_id):
+                    outcome = await self._deliver_batch(owner_id, target, batch, token, ts)
+                stats[outcome] += 1
+
+        stats["expired"] = await asyncio.to_thread(
+            self._hub.expire_stale, ts, all_workspaces=self._all_workspaces
+        )
+        if (
+            self._last_housekeeping_at is None
+            or ts - self._last_housekeeping_at >= _HOUSEKEEPING_INTERVAL_SECONDS
+        ):
+            await self.run_housekeeping(ts)
+            self._last_housekeeping_at = ts
+        return stats
+
+    async def run_housekeeping(self, now: float | None = None) -> dict[str, int]:
+        ts = self._clock() if now is None else float(now)
+        return await asyncio.to_thread(
+            self._hub.prune_housekeeping, ts, all_workspaces=self._all_workspaces
+        )
+
+    async def _deliver_batch(
+        self,
+        owner_id: str,
+        target: str,
+        batch: list[Delivery],
+        token: str,
+        now: float,
+    ) -> str:
+        ids = [item.id for item in batch]
+        any_decision = any(item.urgency == "decision" for item in batch)
+        settings = await asyncio.to_thread(self._personal_settings, owner_id)
+
+        if target == "user":
+            if not any_decision and in_quiet_hours(now, settings):
+                quiet_end = next_quiet_end(now, settings)
+                await asyncio.to_thread(
+                    self._hub.release, ids, token, window_at=quiet_end, now=now
+                )
+                return "batches_deferred"
+            return await self._deliver_user_inbox(owner_id, batch, token, now)
+
+        session_id = target.removeprefix("session:")
+        conv = await asyncio.to_thread(self._conversation_store.get_conversation, session_id)
+        if not _is_live_session(conv):
+            return await self._handle_dead_session_batch(owner_id, session_id, batch, token, now)
+        assert conv is not None
+
+        # Re-check host affinity on fresh conversation state before posting.
+        fresh_key = await asyncio.to_thread(
+            lambda: host_ownership_key(
+                batch[0].workspace_id, effective_host_id(self._conversation_store, conv)
+            )
+        )
+        if fresh_key not in set(await self._owned_hosts([fresh_key])):
+            await asyncio.to_thread(self._hub.release, ids, token, now=now)
+            return "batches_handed_back"
+
+        slot = max(item.window_at for item in batch)
+        if not any_decision:
+            quiet_now = in_quiet_hours(now, settings)
+            caps_pass = (
+                False
+                if quiet_now
+                else await asyncio.to_thread(self._hub.caps_ok, owner_id, target, slot, settings)
+            )
+            if quiet_now or not caps_pass:
+                deferred = await asyncio.to_thread(
+                    self._hub.next_eligible_slot, owner_id, target, slot, now, settings
+                )
+                await asyncio.to_thread(self._hub.release, ids, token, window_at=deferred, now=now)
+                return "batches_deferred"
+
+        state, runner_online = await self._true_state(conv)
+        if state != "idle":
+            await asyncio.to_thread(self._hub.release, ids, token, now=now)
+            return "batches_deferred"
+        if runner_online is False and not any_decision:
+            await asyncio.to_thread(self._hub.release, ids, token, now=now)
+            return "batches_deferred"
+
+        text = format_wake_batch(batch, slot, settings.timezone)
+        acting_user = await asyncio.to_thread(
+            effective_owner_id, conv, self._conversation_store, self._permission_store
+        )
+        request = PeerSweeper._synthetic_request(session_id, self._app, runtime_notice=True)
+        body = SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+                "delivery_mode": "queue",
+            },
+        )
+        try:
+            ack = await self._post_event(
+                request,
+                session_id,
+                body,
+                acting_user_id=acting_user or owner_id,
+            )
+        except WrongReplicaError:
+            await asyncio.to_thread(self._hub.release, ids, token, now=now)
+            return "batches_handed_back"
+        except Exception:
+            _logger.warning(
+                "Attention wake post failed for %s; releasing for backoff",
+                session_id,
+                exc_info=True,
+            )
+            ack = {}
+
+        forwarded = isinstance(ack, dict) and ack.get("forwarded") is True
+        batch_id = f"b-{uuid.uuid4().hex}" if forwarded else None
+        await asyncio.to_thread(
+            self._hub.finalize, ids, token, forwarded, batch_id=batch_id, now=now
+        )
+        return "batches_delivered" if forwarded else "batches_failed"
+
+    async def _deliver_user_inbox(
+        self,
+        owner_id: str,
+        batch: list[Delivery],
+        token: str,
+        now: float,
+    ) -> str:
+        ids = [item.id for item in batch]
+        if self._inbox_item_store is None:
+            await asyncio.to_thread(self._hub.finalize, ids, token, False, now=now)
+            return "batches_failed"
+        batch_id = f"b-{uuid.uuid4().hex}"
+        title, body_md = format_user_inbox_batch(batch)
+        dedupe = (
+            batch[0].dedupe_key
+            if len(batch) == 1 and batch[0].dedupe_key
+            else f"attention-user:{batch_id}"
+        )
+        try:
+            await asyncio.to_thread(
+                self._inbox_item_store.create_system,
+                owner_id,
+                title=title,
+                body_md=body_md,
+                dedupe_key=dedupe,
+            )
+        except Exception:
+            _logger.warning("Attention user Inbox post failed for %s", owner_id, exc_info=True)
+            await asyncio.to_thread(self._hub.finalize, ids, token, False, now=now)
+            return "batches_failed"
+        await asyncio.to_thread(self._hub.finalize, ids, token, True, batch_id=batch_id, now=now)
+        return "batches_delivered"
+
+    async def _handle_dead_session_batch(
+        self,
+        owner_id: str,
+        session_id: str,
+        batch: list[Delivery],
+        token: str,
+        now: float,
+    ) -> str:
+        ids = [item.id for item in batch]
+        successor = await asyncio.to_thread(follow_successor, self._conversation_store, session_id)
+        if successor is not None and successor != session_id:
+            await asyncio.to_thread(
+                self._hub.release, ids, token, new_target=f"session:{successor}", now=now
+            )
+            return "batches_deferred"
+
+        any_moved = False
+        any_failed = False
+        for item in batch:
+            resolved: str | None = None
+            if item.ref:
+                resolved = await asyncio.to_thread(
+                    resolve_star_target,
+                    owner_id,
+                    item.ref,
+                    task_board_store=self._task_board_store,
+                    project_store=self._project_store,
+                    conversation_store=self._conversation_store,
+                    permission_store=self._permission_store,
+                )
+            if resolved is not None and resolved != session_id:
+                await asyncio.to_thread(
+                    self._hub.release, [item.id], token, new_target=f"session:{resolved}", now=now
+                )
+                any_moved = True
+            else:
+                changed = await asyncio.to_thread(self._hub.fail_leased, [item.id], token, now=now)
+                if changed:
+                    any_failed = True
+                    await asyncio.to_thread(
+                        self._write_dead_target_inbox,
+                        owner_id,
+                        title="Attention delivery failed: target session closed",
+                        body_md=(
+                            f"Delivery `{item.id}` ({item.kind}) could not reach "
+                            f"`session:{session_id}` because it is archived with no successor.\n\n"
+                            f"{item.text}"
+                        ),
+                        dedupe_key=f"dead-target:delivery:{item.id}",
+                    )
+        return "batches_failed" if any_failed and not any_moved else "batches_deferred"
