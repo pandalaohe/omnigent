@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -159,6 +160,18 @@ def test_task_board_log_filters_and_sort(
     filters.get_by_role("combobox", name="Time window", exact=True).select_option("24h")
     expect(rows).to_have_count(2)
     filters.get_by_role("combobox", name="Time window", exact=True).select_option("")
+    # The group filter carries the source with the id, the value Routes writes, and
+    # narrowing leaves every group on offer.
+    group = filters.get_by_role("combobox", name="Group", exact=True)
+    # The value is JSON.stringify's output, which has no space after the comma.
+    qualified = json.dumps(["example", "reports"], separators=(",", ":"))
+    group.select_option(qualified)
+    expect(rows).to_have_count(1)
+    expect(rows.nth(0)).to_have_text("Archive old reports")
+    # Narrowing keeps both groups on offer: clear row plus the two groups.
+    expect(group.locator("option")).to_have_count(3)
+    group.select_option("")
+    expect(rows).to_have_count(3)
     # The existing kind filter and group-by still drive the same list.
     log.get_by_role("radio", name="By task group", exact=True).click()
     expect(log.get_by_role("radio", name="By task group", exact=True)).to_have_attribute(
