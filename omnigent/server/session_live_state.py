@@ -48,16 +48,35 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.entities.conversation import MessageData
 from omnigent.runtime import pending_elicitations
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.scheduled.schedule import next_scheduled_time
+from omnigent.server.session_reply_state import (
+    REPLY_STATE_FINAL_SOURCE_LABEL,
+    REPLY_STATE_GENERATION_LABEL,
+    REPLY_STATE_KEYS,
+    REPLY_STATE_LABEL,
+    REPLY_STATE_PENDING_LABEL,
+    REPLY_STATE_RESPONSE_LABEL,
+    REPLY_STATE_TURN_LABEL,
+    classify_reply_state,
+    reply_generation,
+)
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    LabelGroupChange,
 )
 
 if TYPE_CHECKING:
+    from omnigent.entities import Conversation, ConversationItem
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from omnigent.stores import ConversationStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
@@ -76,8 +95,12 @@ _host_session_recoverer: HostSessionRecoverer | None = None
 # alongside ``_store`` by :func:`configure`; ``None`` disables the hook (the
 # runner process and unit tests that never configure it are unaffected).
 _scheduled_task_store: ScheduledTaskStore | None = None
+_preferences_store: SqlAlchemyUserPreferencesStore | None = None
 # Single worker => writes apply in submission order (see module docstring).
 _executor: ThreadPoolExecutor | None = None
+# Reply classification may read preferences and transcript rows. Keep that work
+# off the worker that updates status, parked reasons and scheduled-run completion.
+_reply_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-reply-state")
 # Last status seen per session, for dedupe — the value whose write was
 # enqueued, or (for an unencodable status) the value whose warning was
 # already logged, so repeats of either are suppressed. Unbounded like the
@@ -118,6 +141,7 @@ def configure(
     scheduled_task_store: ScheduledTaskStore | None = None,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
 ) -> None:
     """
     Wire (or clear) the stores live-state writes go to.
@@ -129,11 +153,13 @@ def configure(
         (:func:`persist_scheduled_run_completion`); ``None`` disables it.
     :param host_session_recoverer: Configured recovery integration; ``None`` keeps
         recovery lifecycle writes disabled.
+    :param user_preferences_store: Owner preferences for reply-state classification.
     """
-    global _store, _scheduled_task_store, _host_session_recoverer
+    global _store, _scheduled_task_store, _host_session_recoverer, _preferences_store
     _store = store
     _host_session_recoverer = host_session_recoverer
     _scheduled_task_store = scheduled_task_store
+    _preferences_store = user_preferences_store
     _last_status.clear()
     _last_pending.clear()
     _last_blocked_on.clear()
@@ -411,6 +437,254 @@ def forget_live_status(session_id: str) -> None:
         _remove_active_child(session_id)
     _last_status.pop(session_id, None)
     _last_blocked_on.pop(session_id, None)
+
+
+def reply_state_session_eligible(conv: Conversation) -> bool:
+    """Only open top-level sessions can carry a reply state."""
+    return (
+        conv.parent_conversation_id is None
+        and conv.side_chat_parent_id is None
+        and conv.labels.get(SIDE_CHAT_LABEL_KEY) != "1"
+        and conv.kind != "sub_agent"
+        and not conv.archived
+    )
+
+
+def _has_scheduled_wake(store: ScheduledTaskStore, session_id: str, now: int) -> bool:
+    due_by = now + 24 * 60 * 60
+    for task in store.list_session_wakes(session_id, reminder_due_by=due_by):
+        if task.kind == "timer" or task.next_run_at is not None:
+            return True
+        due = next_scheduled_time(task, now - 1)
+        if due is not None and due <= due_by:
+            return True
+    return False
+
+
+def submit_reply_work(fn: Callable[[], None]) -> Future[None]:
+    """Run ordered reply work outside the shared live-state writer."""
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            fn()
+        except Exception:
+            _logger.warning("session reply-state update failed", exc_info=True)
+
+    return _reply_executor.submit(context.run, run)
+
+
+def _reply_message(
+    store: ConversationStore,
+    session_id: str,
+    response_id: str | None,
+    *,
+    final: bool,
+    source_id: str | None,
+) -> ConversationItem | None:
+    if source_id is not None:
+        item = store.find_idempotent_item(session_id, f"external:{source_id}")
+        items = [item] if item is not None else []
+    else:
+        items = store.list_items(
+            session_id, limit=8, order="desc", type="message", response_id=response_id
+        ).data
+    for item in items:
+        data = item.data
+        if not isinstance(data, MessageData) or data.is_meta or data.runtime_notice:
+            continue
+        if response_id is not None and item.response_id != response_id:
+            continue
+        if data.role == "user":
+            break
+        if data.interrupted:
+            continue
+        if (
+            source_id is not None
+            or data.phase == "final_answer"
+            or (not final and data.phase is None)
+        ):
+            return item
+    return None
+
+
+def persist_reply_state(
+    session_id: str,
+    *,
+    completed: bool = False,
+    mirrored: bool = False,
+    response_id: str | None = None,
+    turn_id: str | None = None,
+    output: str | None = None,
+    final_source_id: str | None = None,
+    await_final: bool = False,
+    background_task_count: int = 0,
+    blocked_on: str | None = None,
+    confirmed_idle: bool = False,
+    confirm_completion: Callable[[Conversation], bool] | None = None,
+) -> Future[None] | None:
+    """Check opt-in before queuing work. Call off the event loop."""
+    store, preferences, scheduled_tasks = _store, _preferences_store, _scheduled_task_store
+    if store is None or preferences is None or (not completed and not response_id):
+        return None
+    if response_id and len(response_id) > LABEL_VALUE_MAX_LEN:
+        return None
+    try:
+        owner = store.get_session_owner(session_id, owner_only=True) or RESERVED_USER_LOCAL
+        if not preferences.reply_tier_enabled(owner):
+            return None
+    except Exception:
+        _logger.warning("Could not read reply-state preference", exc_info=True)
+        return None
+    handoffs = handoff_count(session_id)
+
+    def write() -> None:
+        from omnigent.server.routes._sessions.common import _GOAL_STATE_LABEL_KEY
+        from omnigent.server.routes._sessions.helpers import _message_text
+
+        if handoff_count(session_id) != handoffs or not preferences.reply_tier_enabled(owner):
+            return
+        labels = store.get_conversation_labels(session_id, keys=tuple(REPLY_STATE_KEYS))
+        prior_generation = reply_generation(labels)
+        text = output
+        current_response = response_id
+        source = final_source_id
+        pending = labels.get(REPLY_STATE_PENDING_LABEL)
+        if mirrored:
+            if current_response != labels.get(REPLY_STATE_RESPONSE_LABEL) or not pending:
+                if current_response is not None and current_response != labels.get(
+                    REPLY_STATE_RESPONSE_LABEL
+                ):
+                    # Native starts can precede their first durable transcript item.
+                    apply_start(current_response)
+                return
+            source = labels.get(REPLY_STATE_FINAL_SOURCE_LABEL)
+
+        message = None
+        if current_response is None:
+            message = _reply_message(store, session_id, None, final=await_final, source_id=source)
+            if message is None:
+                return
+            current_response = message.response_id
+        if not completed and not mirrored:
+            apply_start(current_response)
+            return
+
+        position = position_for(current_response)
+        if position is None or position < prior_generation:
+            return
+        conv = store.get_conversation(session_id)
+        if conv is None or not reply_state_session_eligible(conv):
+            return
+        if confirm_completion is not None and not confirm_completion(conv):
+            return
+
+        updates = turn_labels(current_response, position)
+        identity = (pending if mirrored else turn_id) or current_response
+        if len(identity) > LABEL_VALUE_MAX_LEN:
+            return
+
+        if (
+            (not confirmed_idle and not mirrored and conv.live_status != "idle")
+            or conv.background_work_running
+            or (blocked_on if confirmed_idle or mirrored else conv.blocked_on)
+            or conv.labels.get(_GOAL_STATE_LABEL_KEY) == "active"
+            or background_task_count
+            or has_active_child(session_id)
+            or store.has_active_direct_child(session_id)
+            or pending_elicitations.count_for(session_id)
+            or conv.pending_elicitation_count
+            or (
+                scheduled_tasks is not None
+                and _has_scheduled_wake(scheduled_tasks, session_id, int(time.time()))
+            )
+        ):
+            # Keep the generation even when a wake signal suppresses the reply.
+            commit(position, updates, start=False)
+            return
+
+        if text is None:
+            if message is None:
+                message = _reply_message(
+                    store,
+                    session_id,
+                    current_response,
+                    final=await_final or mirrored,
+                    source_id=source,
+                )
+            if message is not None and isinstance(message.data, MessageData):
+                text = _message_text(message.data.content)
+        if text is None and (mirrored or not await_final):
+            return
+        if text is not None:
+            updates[REPLY_STATE_LABEL] = classify_reply_state(text)
+            updates[REPLY_STATE_TURN_LABEL] = identity
+        else:
+            updates[REPLY_STATE_PENDING_LABEL] = identity
+            if source is not None:
+                updates[REPLY_STATE_FINAL_SOURCE_LABEL] = source
+        if commit(position, updates, start=False) and text is None:
+            # Close the window where the final item lands between our read and commit.
+            item = _reply_message(
+                store, session_id, current_response, final=True, source_id=source
+            )
+            if item is not None and isinstance(item.data, MessageData):
+                final_text = _message_text(item.data.content)
+                if final_text is not None:
+                    updates = turn_labels(current_response, position) | {
+                        REPLY_STATE_LABEL: classify_reply_state(final_text),
+                        REPLY_STATE_TURN_LABEL: identity,
+                    }
+                    commit(position, updates, start=False)
+
+    def position_for(response: str) -> int | None:
+        return store.response_start_position(session_id, response)
+
+    def turn_labels(response: str, position: int) -> dict[str, str]:
+        return {
+            REPLY_STATE_GENERATION_LABEL: f"position:{position}",
+            REPLY_STATE_RESPONSE_LABEL: response,
+        }
+
+    def apply_start(response: str) -> None:
+        position = position_for(response)
+        if position is None:
+            return
+        conv = store.get_conversation(session_id)
+        if conv is not None and reply_state_session_eligible(conv):
+            commit(position, turn_labels(response, position), start=True)
+
+    def commit(position: int, updates: dict[str, str], *, start: bool) -> bool:
+        if handoff_count(session_id) != handoffs:
+            return False
+
+        def change(current: dict[str, str]) -> LabelGroupChange:
+            previous = reply_generation(current)
+            if position < previous or (start and position == previous):
+                return LabelGroupChange({}, set())
+            if position == previous:
+                if mirrored and not current.get(REPLY_STATE_PENDING_LABEL):
+                    return LabelGroupChange({}, set())
+                if current.get(REPLY_STATE_TURN_LABEL):
+                    return LabelGroupChange({}, set())
+                if REPLY_STATE_PENDING_LABEL in updates and current.get(REPLY_STATE_PENDING_LABEL):
+                    return LabelGroupChange({}, set())
+            return LabelGroupChange(updates, set(REPLY_STATE_KEYS) - updates.keys())
+
+        labels = store.mutate_label_group(session_id, REPLY_STATE_LABEL, change)
+        return all(labels.get(key) == value for key, value in updates.items())
+
+    return submit_reply_work(write)
+
+
+def observe_reply_transcript(session_id: str, item: ConversationItem) -> None:
+    """Advance or reconcile a turn only after its message reaches durable history."""
+    if isinstance(item.data, MessageData) and not (
+        item.data.is_meta or item.data.runtime_notice or item.data.interrupted
+    ):
+        persist_reply_state(
+            session_id, response_id=item.response_id, mirrored=item.data.role == "assistant"
+        )
 
 
 def persist_scheduled_run_completion(

@@ -4052,7 +4052,10 @@ def create_app(
     # run-completion hook (persist_scheduled_run_completion) fired from
     # _publish_status when a fired conversation's turn reaches terminal.
     session_live_state.configure(
-        conversation_store, scheduled_task_store, host_session_recoverer=host_session_recoverer
+        conversation_store,
+        scheduled_task_store,
+        host_session_recoverer=host_session_recoverer,
+        user_preferences_store=user_preferences_store,
     )
     # Extend a managed sandbox while its runner tunnel is live (the managed-path
     # caller for SandboxHostLauncher.keep_alive); no-op without a sandbox config.

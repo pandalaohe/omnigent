@@ -5318,6 +5318,7 @@ async def _persist_external_assistant_message(
         response_id=response_id,
         agent_name=agent_name,
     )
+    await asyncio.to_thread(session_live_state.observe_reply_transcript, session_id, persisted)
     return persisted.id
 
 
@@ -14543,6 +14544,7 @@ def _reject_server_reserved_label_seed(
         AUTO_TITLE_DISABLED_LABEL_KEY,
     )
     from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
+    from omnigent.server.session_reply_state import REPLY_STATE_LABEL
     from omnigent.server.startup_inputs import STARTUP_WITHDRAWN_MOVE_PREFIX
     from omnigent.stores.conversation_store import (
         HISTORY_CLEAR_AFTER_LABEL_KEY,
@@ -14569,6 +14571,16 @@ def _reject_server_reserved_label_seed(
 
     if not allow_model_resolution:
         _reject_model_resolution_label_seed(labels)
+
+    if any(
+        _may_collate_to(key, REPLY_STATE_LABEL, prefix=False)
+        or _may_collate_to(key, REPLY_STATE_LABEL + ".", prefix=True)
+        for key in labels
+    ):
+        raise OmnigentError(
+            "Reply-state labels are server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
     if any(
         _may_collate_to(key, reserved, prefix=False)

@@ -5449,6 +5449,47 @@ def _offset_after_last_main_reply(transcript_path: str) -> int | None:
     return found
 
 
+def stop_reply_source_id(transcript_path: Path, stop_offset: int) -> str | None:
+    """Resolve the final text item's mirror key at the Stop hook's transcript boundary."""
+    start = max(0, stop_offset - _TURN_END_SCAN_BYTES)
+    try:
+        with transcript_path.open("rb") as handle:
+            handle.seek(start)
+            tail = handle.read(stop_offset - start)
+            if len(tail) != stop_offset - start:
+                return None
+            if tail and not tail.endswith(b"\n"):
+                tail += handle.readline(_TURN_END_SCAN_BYTES)
+            if not tail.endswith(b"\n"):
+                return None
+    except OSError:
+        return None
+    offset = start + len(tail)
+    for line in reversed(tail.splitlines(keepends=True)):
+        offset -= len(line)
+        try:
+            entry = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(entry, dict) or entry.get("type") not in ("user", "assistant"):
+            continue
+        _, items = _transcript_items_from_entry(
+            entry,
+            line_number=0,
+            record_offset=offset,
+            agent_name="assistant",
+            current_response_id=None,
+        )
+        for item in reversed(items):
+            if item.item_type == "message" and item.data.get("role") == "assistant":
+                return item.source_id
+            if item.item_type in ("function_call", "function_call_output") or (
+                item.item_type == "message" and not item.data.get("is_meta")
+            ):
+                return None
+    return None
+
+
 def _main_conversation_entry_type(line: bytes) -> str | None:
     try:
         entry = json.loads(line)

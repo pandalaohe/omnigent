@@ -2806,6 +2806,24 @@ class SqlAlchemyUserPreferencesStore:
                 return None
             return _assemble_envelope(settings, validate_choice_size=False)
 
+    def reply_tier_enabled(self, user_id: str) -> bool:
+        """Read only the owner's opt-in task-board preference."""
+        with self._session("read_reply_tier") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == user_id,
+                    SqlPreference.key == _settings_key(TASK_BOARD_NAMESPACE),
+                )
+            )
+        if raw is None:
+            return False
+        try:
+            value = json.loads(decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "")
+        except (ValueError, zstandard.ZstdError):
+            return False
+        return isinstance(value, dict) and value.get("replyTier") is True
+
     def read_agent_controls(self, user_id: str) -> tuple[dict[str, Any] | None, bool]:
         """Return ``(document, unreadable)`` for ``agent_controls`` with decode isolation."""
         from omnigent.agent_controls import AGENT_CONTROLS_NAMESPACE
