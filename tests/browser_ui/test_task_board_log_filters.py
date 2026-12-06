@@ -165,6 +165,14 @@ def test_task_board_log_filters_and_sort(
         "aria-checked", "true"
     )
     expect(rows).to_have_count(3)
+    # Oldest first, the group holding the oldest displayed row leads: the
+    # "reports" group owns the 30-hour row, ahead of "uploads" (oldest 5 hours).
+    expect(rows.nth(0)).to_have_text("Archive old reports")
+    expect(log.locator(".l-g").nth(0)).to_contain_text("Archive old reports")
+    expect(log.locator(".l-g").nth(0)).not_to_contain_text("Retry failed uploads")
+    sort.select_option("newest")
+    # Newest first, the group holding the newest row leads again.
+    expect(log.locator(".l-g").nth(0)).to_contain_text("Retry failed uploads")
     output = Path(output_path)
     output.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(output / f"task-board-log-filters-{width}.png"), full_page=True)
