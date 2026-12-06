@@ -2309,7 +2309,7 @@ describe("Sidebar session list", () => {
     expect(useHostsMock).toHaveBeenCalledWith({ includeSandbox: true });
   });
 
-  it("shows the tooltip location by the configured alias, with the full name in its title", async () => {
+  it("shows the tooltip location by the configured alias, with the full name beside it", async () => {
     localStorage.setItem(
       "omnigent:task-board-preferences",
       JSON.stringify({ hostAliases: { host_remote: "lab" } }),
@@ -2326,7 +2326,8 @@ describe("Sidebar session list", () => {
     await waitFor(() => {
       const location = screen.getAllByTestId("session-tooltip-location")[0];
       expect(location).toHaveTextContent("lab");
-      expect(within(location).getByTitle("desktop-lab.example.test")).toBeVisible();
+      // The registered name is text in the focusable tooltip, not hover-only.
+      expect(location).toHaveTextContent("(desktop-lab.example.test)");
     });
   });
 
@@ -5943,11 +5944,10 @@ describe("Sidebar view options", () => {
     fireEvent.click(screen.getByTestId("session-show-environment"));
     fireEvent.click(screen.getByTestId("session-show-updated"));
 
-    // The environment names the host by its short name, visibly, with the
-    // full host name in the label's title.
+    // The environment names the host by its short name, visibly; the row's
+    // tooltip carries the registered name as text.
     expect(within(row).getByTestId("session-row-meta")).toHaveTextContent("Build Ma·fix/retries");
     expect(within(row).getByText("Build Ma")).not.toHaveClass("sr-only");
-    expect(within(row).getByText("Build Ma")).toHaveAttribute("title", "Build Mac");
     expect(within(row).getByTestId("session-row-updated")).toHaveTextContent("2m");
     // With a second line, the controls and the timestamp stay on the title line.
     expect(controls()).toHaveClass("top-4", "md:top-3.5");
@@ -6628,7 +6628,9 @@ describe("sidebar_grouping_ui release flag", () => {
       const tooltip = await screen.findByTestId("session-tooltip-content");
       expect(within(tooltip).getByTestId("session-tooltip-location")).toHaveTextContent("Build bo");
       // The short name keeps the full host name one hover away.
-      expect(within(tooltip).getByTitle("Build box")).toHaveTextContent("Build bo");
+      expect(within(tooltip).getByTestId("session-tooltip-location")).toHaveTextContent(
+        "Build bo (Build box)",
+      );
       expect(within(tooltip).queryByTestId("session-tooltip-harness")).toBeNull();
       expect(usePullRequestInfoMock).not.toHaveBeenCalled();
     },

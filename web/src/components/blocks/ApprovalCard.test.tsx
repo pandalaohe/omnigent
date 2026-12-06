@@ -3355,57 +3355,106 @@ describe("ApprovalCard — mirrored source line", () => {
     );
   });
 
-  it("resolves the configured alias through the child's host id", () => {
+  const HOST_ROWS = [
+    { host_id: "host1", name: "laptop", owner: "me", status: "online" as const },
+    { host_id: "host2", name: "buildbox.lab.example.test", owner: "me", status: "online" as const },
+  ];
+
+  function renderWithHosts(
+    client: QueryClient,
+    nextSource: typeof source,
+    ancestorId: string | null = null,
+  ) {
+    client.setQueryData(["hosts", { includeSandbox: false }], HOST_ROWS);
+    return render(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <ApprovalCard
+            {...props}
+            status="responded"
+            response={{ action: "accept" }}
+            targetSessionId="child1"
+            source={nextSource}
+            requester={ancestorId ? { sessionId: "child1", ancestorSessionId: ancestorId } : null}
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+  }
+
+  it("resolves the alias through the child's snapshot hostId", () => {
     localStorage.setItem(
       "omnigent:task-board-preferences",
       JSON.stringify({ hostAliases: { host1: "lab" } }),
     );
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    client.setQueryData(["session", "child1"], { host_id: "host1" });
-    render(
-      <QueryClientProvider client={client}>
-        <ApprovalCard
-          {...props}
-          status="responded"
-          response={{ action: "accept" }}
-          targetSessionId="child1"
-          source={{ ...source, host: "desktop-lab.example.test" }}
-        />
-      </QueryClientProvider>,
-    );
+    // Production shape: the snapshot stores the host as `hostId`.
+    client.setQueryData(["session", "child1"], { id: "child1", hostId: "host1" });
+    renderWithHosts(client, { ...source, host: "laptop" });
 
     const line = screen.getByTestId("approval-card-source");
-    expect(line.textContent).toContain("Claude Code @ lab");
-    // The stamped full host name stays reachable.
-    expect(within(line).getByTitle("Claude Code @ desktop-lab.example.test")).toBeVisible();
+    expect(line.textContent).toContain("· Claude Code @ lab");
+    // The full name rides along for assistive technology, not only a title.
+    expect(within(line).getByText("(host laptop)")).toHaveClass("sr-only");
   });
 
-  it("resolves the alias through the parent's cached child-session row too", () => {
-    localStorage.setItem(
-      "omnigent:task-board-preferences",
-      JSON.stringify({ hostAliases: { host2: "bench" } }),
-    );
+  it("falls back to the first DNS label for a corroborated host with no alias", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(
       ["conversation", "root1", "child_sessions"],
       [{ id: "child1", host_id: "host2" }],
     );
-    render(
-      <QueryClientProvider client={client}>
-        <ApprovalCard
-          {...props}
-          status="responded"
-          response={{ action: "accept" }}
-          targetSessionId="child1"
-          source={{ ...source, host: "buildbox" }}
-        />
-      </QueryClientProvider>,
-    );
+    renderWithHosts(client, { ...source, host: "buildbox.lab.example.test" }, "root1");
 
-    expect(screen.getByTestId("approval-card-source").textContent).toContain("Claude Code @ bench");
+    // Confirmed host, empty alias: the first DNS label, not the full stamp.
+    expect(screen.getByTestId("approval-card-source").textContent).toContain(
+      "Claude Code @ buildbox",
+    );
   });
 
-  it("shows an unresolved stamped host string untruncated", () => {
+  it("keeps the stamp verbatim when the cached host disagrees with it", () => {
+    localStorage.setItem(
+      "omnigent:task-board-preferences",
+      JSON.stringify({ hostAliases: { host1: "lab" } }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["session", "child1"], { id: "child1", hostId: "host1" });
+    // The card says another machine: a stale row must not rename it.
+    renderWithHosts(client, { ...source, host: "elsewhere.example.test" });
+
+    expect(screen.getByTestId("approval-card-source").textContent).toContain(
+      "Claude Code @ elsewhere.example.test",
+    );
+  });
+
+  it("keeps the stamp verbatim when no host row corroborates it", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["session", "child1"], { id: "child1", hostId: "host-unlisted" });
+    renderWithHosts(client, { ...source, host: "laptop" });
+
+    expect(screen.getByTestId("approval-card-source").textContent).toContain(
+      "Claude Code @ laptop",
+    );
+  });
+
+  it("follows a removal of the row that supplied the host id", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(
+      ["conversation", "root1", "child_sessions"],
+      [{ id: "child1", host_id: "host2" }],
+    );
+    renderWithHosts(client, { ...source, host: "buildbox.lab.example.test" }, "root1");
+    expect(screen.getByTestId("approval-card-source").textContent).toContain("buildbox");
+
+    act(() => {
+      client.setQueryData(["conversation", "root1", "child_sessions"], []);
+    });
+    expect(screen.getByTestId("approval-card-source").textContent).toContain(
+      "Claude Code @ buildbox.lab.example.test",
+    );
+  });
+
+  it("keeps a stamped host string untruncated when nothing resolves", () => {
     render(
       <ApprovalCard
         {...props}
@@ -3416,7 +3465,7 @@ describe("ApprovalCard — mirrored source line", () => {
       />,
     );
 
-    // No cached child snapshot, so no alias lookup: the id is all there is.
+    // No cached child row and no host row, so the id is all there is.
     expect(screen.getByTestId("approval-card-source").textContent).toContain(
       "Claude Code @ host_9f2c1b4d8e",
     );

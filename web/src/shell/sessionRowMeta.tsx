@@ -8,7 +8,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import type { Host } from "@/hooks/useHosts";
 import { matchWorktree } from "@/hooks/useHostWorktrees";
 import { useNow } from "@/hooks/useNow";
-import { hostShortLabel, NO_HOST_ALIASES, type HostAliases } from "@/hooks/useHostAliases";
+import { hostShortLabel } from "@/hooks/useHostAliases";
 import { useSessionWorktrees } from "@/hooks/useSessionWorktrees";
 import { sandboxOptionLabel } from "@/lib/capabilities";
 import {
@@ -36,13 +36,13 @@ import { getConversationAgentType } from "./sidebarNav";
 export function sessionLocationLabel(
   conversation: Conversation,
   hostsById: ReadonlyMap<string, Host>,
-  aliases: HostAliases = {},
+  hostAlias = "",
 ): string {
   if (!conversation.host_id) return "Local machine";
   const host = hostsById.get(conversation.host_id);
   return host?.sandbox_provider
     ? sandboxOptionLabel(host.sandbox_provider)
-    : hostShortLabel(host, aliases, conversation.host_id);
+    : hostShortLabel(host, hostAlias, conversation.host_id);
 }
 
 /**
@@ -63,13 +63,13 @@ function sessionEnvironmentLabel(
   conversation: Conversation,
   hostsById: ReadonlyMap<string, Host>,
   desktopHostId: string | null,
-  aliases: HostAliases,
+  hostAlias: string,
   aliasHostNames: boolean,
 ): string {
   const hostId = conversation.host_id;
   const host = hostId ? hostsById.get(hostId) : undefined;
   if (!hostId || host?.sandbox_provider) {
-    return sessionLocationLabel(conversation, hostsById, aliases);
+    return sessionLocationLabel(conversation, hostsById, hostAlias);
   }
   const onlineHostIds = [...hostsById.values()]
     .filter((h) => h.status === "online" && !h.sandbox_provider)
@@ -77,7 +77,7 @@ function sessionEnvironmentLabel(
   return hostId === resolveThisMachineHostId(desktopHostId, isCurrentServerLocal(), onlineHostIds)
     ? localMachineLabel(navigator.userAgent)
     : aliasHostNames
-      ? hostShortLabel(host, aliases, "Remote")
+      ? hostShortLabel(host, hostAlias, "Remote")
       : "Remote";
 }
 
@@ -119,15 +119,14 @@ export function useSessionBranch(conversation: Conversation, enabled: boolean): 
 export function useSessionEnvironment(
   conversation: Conversation,
   hostsById: ReadonlyMap<string, Host>,
-  hostAliases: HostAliases,
+  hostAlias: string,
   aliasHostNames = false,
 ): { label: string; title: string | undefined } {
-  const aliases = hostAliases;
   const label = sessionEnvironmentLabel(
     conversation,
     hostsById,
     useDesktopHostId(),
-    aliases,
+    hostAlias,
     aliasHostNames,
   );
   const host = conversation.host_id ? hostsById.get(conversation.host_id) : undefined;
@@ -144,7 +143,7 @@ export function SessionEnvironmentLabel({
 }) {
   // This label never resolves through an alias, so it subscribes to none: the
   // project board keeps the generic pre-alias wording.
-  return useSessionEnvironment(conversation, hostsById, NO_HOST_ALIASES).label;
+  return useSessionEnvironment(conversation, hostsById, "").label;
 }
 
 // Its own component so only rows showing the timestamp subscribe to the shared clock.

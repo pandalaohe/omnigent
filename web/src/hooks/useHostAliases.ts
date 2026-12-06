@@ -18,7 +18,13 @@ export type HostAliases = Record<string, string>;
 /** No aliases configured: every label keeps its fallback. */
 export const NO_HOST_ALIASES: HostAliases = {};
 
-const EMPTY_ALIASES = NO_HOST_ALIASES;
+const EMPTY_ALIAS = "";
+
+// `readTaskBoardCache` picks shared or tab-local storage from these two keys, so
+// a change in either makes the parsed map belong to someone else. Mirrors the
+// private constants in `lib/userPreferencesSync.ts`.
+const PREFERENCE_OWNER_KEY = "omnigent:user-preferences-owner";
+const BOARD_TAB_SCOPE_KEY = "omnigent:task-board-tab-owner";
 
 function parseAliases(): HostAliases {
   try {
@@ -27,14 +33,14 @@ function parseAliases(): HostAliases {
       saved && typeof saved === "object" && !Array.isArray(saved)
         ? (saved as { hostAliases?: unknown }).hostAliases
         : undefined;
-    if (!aliases || typeof aliases !== "object" || Array.isArray(aliases)) return EMPTY_ALIASES;
+    if (!aliases || typeof aliases !== "object" || Array.isArray(aliases)) return NO_HOST_ALIASES;
     return Object.fromEntries(
       Object.entries(aliases).filter(
         (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1] !== "",
       ),
     );
   } catch {
-    return EMPTY_ALIASES;
+    return NO_HOST_ALIASES;
   }
 }
 
@@ -44,72 +50,115 @@ function sameAliases(left: HostAliases, right: HostAliases): boolean {
   return keys.every((key) => Object.hasOwn(right, key) && left[key] === right[key]);
 }
 
-// One cache read serves every mounted row: one listener set, one parsed map,
-// and the same object identity while the aliases are unchanged, so a row only
-// re-renders when the alias it shows actually moved. Installed on first use.
-let aliases: HostAliases = EMPTY_ALIASES;
-let initialized = false;
+/** Which preference owner this tab would read the board cache for. */
+function ownerIdentity(): string {
+  return `${window.localStorage.getItem(PREFERENCE_OWNER_KEY) ?? ""}\u0000${
+    window.sessionStorage.getItem(BOARD_TAB_SCOPE_KEY) ?? ""
+  }`;
+}
+
+// One cache read serves every mounted surface: one listener set, one parsed map,
+// the same object identity while the aliases are unchanged, and one string per
+// host, so a row whose host was not edited does not re-render.
+let aliases: HostAliases = NO_HOST_ALIASES;
+let servedOwner: string | null = null;
+let stale = true;
 const listeners = new Set<() => void>();
 
+function read(): HostAliases {
+  servedOwner = ownerIdentity();
+  stale = false;
+  return parseAliases();
+}
+
 function refresh() {
-  const next = parseAliases();
-  if (!initialized) {
-    initialized = true;
-    aliases = next;
-  } else if (!sameAliases(aliases, next)) {
-    aliases = next;
-  }
+  const next = read();
+  if (sameAliases(aliases, next)) return;
+  aliases = next;
   for (const listener of listeners) listener();
 }
 
 function onStorage(event: StorageEvent) {
-  if (event.key === null || event.key === TASK_BOARD_STORAGE_KEY) refresh();
+  // Only the keys that can carry host aliases, or change which owner's cache is
+  // read. `key === null` is `clear()`.
+  if (
+    event.key === null ||
+    event.key === TASK_BOARD_STORAGE_KEY ||
+    event.key === PREFERENCE_OWNER_KEY ||
+    event.key === BOARD_TAB_SCOPE_KEY
+  ) {
+    refresh();
+  }
 }
 
 function subscribe(listener: () => void) {
-  if (listeners.size === 0) {
+  listeners.add(listener);
+  if (listeners.size === 1) {
     // Live board edits publish their own event; another tab's write arrives as
-    // storage. Both are filtered to the keys that can carry host aliases.
+    // storage. Installed for the first subscriber only, and read there: later
+    // subscribers reuse the map.
     window.addEventListener(TASK_BOARD_PREFERENCES_EVENT, refresh);
     window.addEventListener("storage", onStorage);
+    refresh();
   }
-  listeners.add(listener);
-  refresh();
   return () => {
     listeners.delete(listener);
     if (listeners.size === 0) {
       window.removeEventListener(TASK_BOARD_PREFERENCES_EVENT, refresh);
       window.removeEventListener("storage", onStorage);
+      // A remount must not serve a map parsed for the previous owner.
+      stale = true;
     }
   };
 }
 
-function getAliases(): HostAliases {
+function mapSnapshot(): HostAliases {
+  // Reading here keeps the first render after a remount, or after an owner
+  // switch, from showing the previous owner's aliases; the value is a plain
+  // cache read, so doing it in the snapshot is cheap and deterministic.
+  if (stale || servedOwner !== ownerIdentity()) aliases = read();
   return aliases;
+}
+
+function aliasSnapshot(hostId: string | null): string {
+  return mapSnapshot()[hostId ?? ""] ?? EMPTY_ALIAS;
 }
 
 /** Subscribe a surface to the board's host aliases; re-renders only on a real edit. */
 export function useHostAliases(): HostAliases {
-  return useSyncExternalStore(subscribe, getAliases, () => EMPTY_ALIASES);
+  return useSyncExternalStore(subscribe, mapSnapshot, () => NO_HOST_ALIASES);
 }
 
 /**
- * A host name as the user set it up. A registered host shows its alias or the
- * first DNS label; everything else keeps `fallback`, because an unresolved
- * host reaches these surfaces as a raw host id and still has to identify the
- * machine, and a sandbox host's label is a provider name, not a host name.
+ * One host's configured alias, or `""`. A row subscribes to its own host, so an
+ * edit to another host's alias leaves it alone.
  */
-export function hostShortLabel(
-  host: Host | undefined,
-  hostAliases: HostAliases,
-  fallback: string,
-): string {
+export function useHostAlias(hostId: string | null | undefined): string {
+  const id = hostId ?? null;
+  return useSyncExternalStore(
+    subscribe,
+    () => aliasSnapshot(id),
+    () => EMPTY_ALIAS,
+  );
+}
+
+/**
+ * A host name as the user set it up: the alias when they made one, else the
+ * first DNS label. `fallback` stands in only when the host itself is unknown (an
+ * id the client never resolved) or is a provider-managed sandbox, whose label
+ * names the provider rather than the machine.
+ */
+export function hostShortLabel(host: Host | undefined, alias: string, fallback: string): string {
   if (!host || host.sandbox_provider) return fallback;
-  return hostLabel({ id: host.host_id, name: host.name }, hostAliases) || fallback;
+  return (
+    hostLabel({ id: host.host_id, name: host.name }, alias ? { [host.host_id]: alias } : {}) ||
+    fallback
+  );
 }
 
 /** Drop the shared subscription state between tests. */
 export function resetHostAliasesForTest() {
-  aliases = EMPTY_ALIASES;
-  initialized = false;
+  aliases = NO_HOST_ALIASES;
+  servedOwner = null;
+  stale = true;
 }

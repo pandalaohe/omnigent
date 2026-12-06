@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
-import { hostShortLabel, resetHostAliasesForTest, useHostAliases } from "@/hooks/useHostAliases";
+import {
+  hostShortLabel,
+  resetHostAliasesForTest,
+  useHostAlias,
+  useHostAliases,
+} from "@/hooks/useHostAliases";
 import type { Host } from "@/hooks/useHosts";
 import { hostColor } from "@/lib/hostColors";
 import { TASK_BOARD_PREFERENCES_EVENT, TASK_BOARD_STORAGE_KEY } from "@/lib/userPreferencesSync";
@@ -71,6 +76,9 @@ function renderPanel() {
 
 beforeEach(() => {
   localStorage.clear();
+  // The owner test moves this tab's scope; leaving it set would make every
+  // later test read the tab-local cache.
+  sessionStorage.clear();
   resetHostAliasesForTest();
   CHILDREN.length = 0;
 });
@@ -81,20 +89,16 @@ afterEach(() => {
 
 describe("hostShortLabel", () => {
   it("uses the alias for a registered host and the first DNS label otherwise", () => {
-    expect(hostShortLabel(HOSTS[0], { "host-a": "lab" }, "fallback")).toBe("lab");
-    expect(hostShortLabel(HOSTS[0], {}, "fallback")).toBe("desktop");
-    expect(hostShortLabel(HOSTS[1], {}, "fallback")).toBe("buildbox");
+    expect(hostShortLabel(HOSTS[0], "lab", "fallback")).toBe("lab");
+    expect(hostShortLabel(HOSTS[0], "", "fallback")).toBe("desktop");
+    expect(hostShortLabel(HOSTS[1], "", "fallback")).toBe("buildbox");
   });
 
   it("keeps the fallback for unresolved hosts and sandbox provider names", () => {
-    expect(hostShortLabel(undefined, {}, "host-missing")).toBe("host-missing");
-    expect(
-      hostShortLabel(
-        { ...HOSTS[1], sandbox_provider: "modal" },
-        { "host-b": "ignored" },
-        "buildbox",
-      ),
-    ).toBe("buildbox");
+    expect(hostShortLabel(undefined, "", "host-missing")).toBe("host-missing");
+    expect(hostShortLabel({ ...HOSTS[1], sandbox_provider: "modal" }, "ignored", "buildbox")).toBe(
+      "buildbox",
+    );
   });
 });
 
@@ -113,8 +117,8 @@ describe("useHostAliases", () => {
 });
 
 function AliasProbe() {
-  const aliases = useHostAliases();
-  return <span data-testid="probe">{hostShortLabel(HOSTS[0], aliases, "fallback")}</span>;
+  const alias = useHostAlias(HOSTS[0].host_id);
+  return <span data-testid="probe">{hostShortLabel(HOSTS[0], alias, "fallback")}</span>;
 }
 
 describe("SubagentsPanel host names", () => {
@@ -123,12 +127,12 @@ describe("SubagentsPanel host names", () => {
     CHILDREN.push(child("conv_one", "host-a"), child("conv_two", "host-b"));
     renderPanel();
 
-    expect(screen.getAllByTestId("subagent-host-group").map((node) => node.textContent)).toEqual([
-      "lab1",
-      "buildbox1",
-    ]);
-    // The full host name stays one hover away on the short label.
-    expect(screen.getByTitle("desktop-lab.example.test")).toHaveTextContent("lab");
+    const groups = screen.getAllByTestId("subagent-host-group");
+    // The short label is the visible text; the registered name rides along for
+    // assistive technology, not only a hover title.
+    expect(groups[0]!.textContent).toBe("lab (desktop-lab.example.test)1");
+    expect(within(groups[0]!).getByText("(desktop-lab.example.test)")).toHaveClass("sr-only");
+    expect(groups[1]!.textContent).toBe("buildbox1");
   });
 });
 
@@ -166,6 +170,111 @@ describe("alias subscription", () => {
     });
     expect(seen.at(-1)).not.toBe(first);
     expect(seen.at(-1)!["host-a"]).toBe("bench");
+  });
+
+  it("notifies nobody when a relevant event changes no alias", () => {
+    seedAliases({ "host-a": "lab" });
+    let renders = 0;
+    function Probe() {
+      useHostAliases();
+      renders += 1;
+      return null;
+    }
+    render(<Probe />);
+    const baseline = renders;
+
+    act(() => {
+      // Same aliases, an unrelated field: a parse, but no change to publish.
+      localStorage.setItem(
+        TASK_BOARD_STORAGE_KEY,
+        JSON.stringify({ hostAliases: { "host-a": "lab" }, maxUnits: 3 }),
+      );
+      window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
+    });
+    expect(renders).toBe(baseline);
+  });
+
+  it("notifies no subscriber for an unrelated storage key", () => {
+    seedAliases({ "host-a": "lab" });
+    let renders = 0;
+    function Probe() {
+      useHostAliases();
+      renders += 1;
+      return null;
+    }
+    render(<Probe />);
+    const baseline = renders;
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "omnigent:sidebar-view",
+          newValue: JSON.stringify({ show: [] }),
+        }),
+      );
+    });
+    expect(renders).toBe(baseline);
+  });
+
+  it("drops the parsed map when the preference owner changes", () => {
+    // The shared cache is this tab's while both keys name the same account.
+    localStorage.setItem("omnigent:user-preferences-owner", "server-a:alice");
+    sessionStorage.setItem("omnigent:task-board-tab-owner", "server-a:alice");
+    seedAliases({ "host-a": "lab" });
+    render(<AliasProbe />);
+    expect(screen.getByTestId("probe")).toHaveTextContent("lab");
+
+    act(() => {
+      // Another account signs in: the shared cache belongs to them now, so
+      // this tab falls back to its own (empty) tab-local copy.
+      localStorage.setItem("omnigent:user-preferences-owner", "server-a:bob");
+      localStorage.setItem(
+        TASK_BOARD_STORAGE_KEY,
+        JSON.stringify({ hostAliases: { "host-a": "bobs-host" } }),
+      );
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:user-preferences-owner" }));
+    });
+    expect(screen.getByTestId("probe")).toHaveTextContent("desktop");
+  });
+
+  it("re-reads the cache when a surface remounts after teardown", () => {
+    seedAliases({ "host-a": "lab" });
+    const first = render(<AliasProbe />);
+    expect(screen.getByTestId("probe")).toHaveTextContent("lab");
+    first.unmount();
+
+    // Written while nothing was subscribed: the remount must not serve the
+    // map captured before teardown.
+    seedAliases({ "host-a": "bench" });
+    render(<AliasProbe />);
+    expect(screen.getByTestId("probe")).toHaveTextContent("bench");
+  });
+
+  it("re-renders only the rows whose host was edited", () => {
+    seedAliases({ "host-a": "lab" });
+    const aRenders = vi.fn();
+    const bRenders = vi.fn();
+    function Row({ hostId, log }: { hostId: string; log: () => void }) {
+      useHostAlias(hostId);
+      log();
+      return null;
+    }
+    render(
+      <>
+        <Row hostId="host-a" log={aRenders} />
+        <Row hostId="host-b" log={bRenders} />
+      </>,
+    );
+    const bBaseline = bRenders.mock.calls.length;
+
+    act(() => {
+      seedAliases({ "host-a": "bench" });
+      window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
+    });
+
+    expect(aRenders.mock.calls.length).toBeGreaterThan(1);
+    // host-b's alias never moved, so its row never re-rendered.
+    expect(bRenders.mock.calls.length).toBe(bBaseline);
   });
 
   it("uses one pair of window listeners for many subscribers", () => {
@@ -213,8 +322,7 @@ describe("sub-agent host markers", () => {
     renderPanel();
 
     const group = screen.getByTestId("subagent-host-group");
-    expect(group).toHaveTextContent("bench");
-    expect(within(group).getByTitle("buildbox")).toBeVisible();
+    expect(group).toHaveTextContent("bench (buildbox)");
   });
 });
 

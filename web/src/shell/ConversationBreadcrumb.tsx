@@ -6,7 +6,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { RailAgentBadge, childAgentDisplay } from "@/components/RailAgentBadge";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
 import { useHosts } from "@/hooks/useHosts";
-import { hostShortLabel, useHostAliases } from "@/hooks/useHostAliases";
+import { hostShortLabel, useHostAlias } from "@/hooks/useHostAliases";
 import { copyText } from "@/lib/clipboard";
 import { hostDisplayName } from "@/lib/hostColors";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
@@ -21,8 +21,8 @@ import { ProjectRowIcon } from "./ProjectPicker";
 import { useSessionNavigationPreferences } from "@/hooks/useSessionNavigationPreferences";
 
 /**
- * `agent @ host · cwd` chip for a child session's header. Hover shows the
- * full path; clicking copies it.
+ * `agent @ host · cwd` chip for a child session's header. Hover or focus shows
+ * the full path and the host's registered name; clicking copies the path.
  */
 function ChildPlacementChip({
   display,
@@ -38,6 +38,7 @@ function ChildPlacementChip({
 }) {
   const placement = `${display} @ ${hostName}`;
   const label = cwd ? `${placement} · ${shortenPath(cwd)}` : placement;
+  const distinctHost = Boolean(hostTitle && hostTitle !== hostName);
   const copy = () => {
     if (!cwd) return;
     void copyText(cwd).then(
@@ -46,19 +47,28 @@ function ChildPlacementChip({
     );
   };
   return (
-    <button
-      type="button"
-      data-testid="breadcrumb-child-placement"
-      title={cwd ?? undefined}
-      onClick={copy}
-      className={cn(
-        "min-w-0 shrink truncate rounded-[5px] border border-border px-1.5 py-px font-mono text-ui text-muted-foreground",
-        "hover:text-foreground max-md:basis-full max-md:text-left md:ml-auto",
-      )}
-    >
-      {label}
-      {hostTitle && hostTitle !== hostName && <span className="sr-only"> (host {hostTitle})</span>}
-    </button>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          data-testid="breadcrumb-child-placement"
+          onClick={copy}
+          className={cn(
+            "min-w-0 shrink truncate rounded-[5px] border border-border px-1.5 py-px font-mono text-ui text-muted-foreground",
+            "hover:text-foreground max-md:basis-full max-md:text-left md:ml-auto",
+          )}
+        >
+          {label}
+          {distinctHost && <span className="sr-only"> (host {hostTitle})</span>}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" align="end" className="max-w-80">
+        <div className="flex flex-col gap-0.5 text-left font-mono text-ui">
+          {cwd && <span className="break-all">{cwd}</span>}
+          {distinctHost && <span>host {hostTitle}</span>}
+        </div>
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -167,11 +177,10 @@ export function ConversationBreadcrumb({
       null)
     : null;
   const { data: hosts } = useHosts({ enabled: isChildSession && childSession != null });
-  const hostAliases = useHostAliases();
   const childHostId = childSession?.host_id ?? null;
   const childHost = childHostId ? hosts?.find((host) => host.host_id === childHostId) : undefined;
   const childHostFullName = hostDisplayName(childHostId, childHost);
-  const childHostName = hostShortLabel(childHost, hostAliases, childHostFullName);
+  const childHostName = hostShortLabel(childHost, useHostAlias(childHostId), childHostFullName);
   const childDisplay = childSession ? childAgentDisplay(childSession) : null;
   const compactBack = compact || isIOSShell() || isAndroidShell();
   const { nativeMobileHeaderMode } = useSessionNavigationPreferences();
