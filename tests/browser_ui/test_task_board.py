@@ -372,12 +372,11 @@ def test_task_board_display_switch_and_source_list(
     linked_session = detail.get_by_role("link", name="Transfer reliability", exact=True)
     expect(linked_session).to_be_visible()
     expect(linked_session).to_have_attribute("href", "/c/parent")
-    expect(detail.locator(".tb-dc-tiles")).to_be_visible()
-    expect(linked_session).to_have_attribute("target", "_blank")
-    if width >= 621:
-        expect(detail.locator(".tb-dc-body")).to_have_css(
-            "grid-template-columns", re.compile(r".+ .+")
-        )
+    expect(linked_session).to_have_js_property("target", "")
+    tiles = detail.locator(".tb-dc-tiles")
+    expect(tiles).to_be_hidden()
+    detail.get_by_text("More details", exact=True).click()
+    expect(tiles).to_be_visible()
     close_panel.click()
     expect(retry_row).to_be_focused()
     completed_lane = region.get_by_role("article").filter(
@@ -413,7 +412,8 @@ def test_task_board_display_switch_and_source_list(
     retry_stop = timeline.locator('.rt-stop[data-route-task="retry"]')
     retry_stop.click()
     expect(detail).to_be_visible()
-    expect(detail.locator(".tb-dc-tiles")).to_be_visible()
+    detail.get_by_text("More details", exact=True).click()
+    expect(tiles).to_be_visible()
     close_panel.click()
     expect(retry_stop).to_be_focused()
     overview = page.get_by_role(
@@ -634,6 +634,10 @@ def test_task_board_display_switch_and_source_list(
     units.locator("xpath=ancestor::section[1]").screenshot(
         path=str(output / f"task-board-settings-{width}-{theme}.png")
     )
+    detail_query = urlencode({"detail": json.dumps(["example", "retry"], separators=(",", ":"))})
+    page.goto(f"{appearance_url}/frame/task-board?{detail_query}")
+    expect(linked_session).to_have_attribute("href", "/c/parent")
+    expect(linked_session).to_have_attribute("target", "_blank")
     if width == 390:
         browser_contract.json(
             "/v1/me/tasks",
