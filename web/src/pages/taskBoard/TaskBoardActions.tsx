@@ -1,5 +1,5 @@
 import { t } from "./taskBoardText";
-import { isFramePath } from "@/lib/boardFrame";
+import { boardExitProps, isFramePath } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import { lazy, Suspense, useState } from "react";
 import { useProjects } from "@/hooks/useConversations";
@@ -35,23 +35,79 @@ export function taskActions(value: unknown): SessionAction[] {
   });
 }
 
-export function TaskBoardActions({ actions }: { actions: SessionAction[] }) {
+export function boardSessionLink(sessionId: string, elicitationId?: string) {
+  const path = `/c/${encodeURIComponent(sessionId)}`;
+  return elicitationId ? `${path}?${new URLSearchParams({ elicitation: elicitationId })}` : path;
+}
+
+export function BoardRequestLink({
+  sessionId,
+  elicitationId,
+}: {
+  sessionId: string;
+  elicitationId: string;
+}) {
+  return (
+    <Link {...boardExitProps()} to={boardSessionLink(sessionId, elicitationId)}>
+      {t("actions.goHandle")}
+    </Link>
+  );
+}
+
+export function TaskBoardActions({
+  actions,
+  fallbackPrompt,
+  actionLabel,
+}: {
+  actions: SessionAction[];
+  fallbackPrompt?: string;
+  actionLabel?: string;
+}) {
+  const available: SessionAction[] =
+    actions.length || fallbackPrompt === undefined
+      ? actions
+      : [{ kind: "new-session", label: t("actions.continueNew"), prompt: fallbackPrompt }];
+  const inFrame = isFramePath();
   const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState<{ label: string; project: string; prompt: string } | null>(
     null,
   );
   const { data: projects, isLoading } = useProjects({
-    enabled: !isFramePath() && (actions.length > 0 || draft !== null),
+    enabled: available.some((action) => !!action.project),
   });
-  if (isFramePath())
-    return actions.length ? (
-      <Link to="/" target="_blank" rel="noopener">
-        {t("actions.openInApp")}
-      </Link>
-    ) : null;
+  const projectName = (action: SessionAction) => {
+    if (!action.project || !Array.isArray(projects)) return "";
+    return (
+      (
+        projects.find((candidate) => candidate.id === action.project) ??
+        projects.find((candidate) => candidate.name === action.project)
+      )?.name ?? ""
+    );
+  };
+  if (inFrame)
+    return available.map((action, index) => {
+      const project = projectName(action);
+      if (action.project && isLoading) {
+        return (
+          <Button key={JSON.stringify([action, index])} size="sm" disabled>
+            {actionLabel ?? action.label}
+          </Button>
+        );
+      }
+      return (
+        <Link
+          key={JSON.stringify([action, index])}
+          to={`/?${new URLSearchParams({ prompt: action.prompt, ...(project ? { project } : {}) })}`}
+          target="_blank"
+          rel="noopener"
+        >
+          {actionLabel ?? action.label}
+        </Link>
+      );
+    });
   return (
     <>
-      {actions.map((action, index) => (
+      {available.map((action, index) => (
         <Button
           key={JSON.stringify([action, index])}
           variant="outline"
@@ -59,13 +115,14 @@ export function TaskBoardActions({ actions }: { actions: SessionAction[] }) {
           className="h-auto whitespace-normal break-words text-left"
           disabled={isLoading}
           onClick={() => {
-            const project =
-              projects?.find((candidate) => candidate.id === action.project) ??
-              projects?.find((candidate) => candidate.name === action.project);
-            setDraft({ label: action.label, project: project?.name ?? "", prompt: action.prompt });
+            setDraft({
+              label: actionLabel ?? action.label,
+              project: projectName(action),
+              prompt: action.prompt,
+            });
           }}
         >
-          {action.label}
+          {actionLabel ?? action.label}
         </Button>
       ))}
       <Dialog open={draft !== null} onOpenChange={(open) => !open && !creating && setDraft(null)}>

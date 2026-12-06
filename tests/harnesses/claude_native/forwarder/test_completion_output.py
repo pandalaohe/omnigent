@@ -210,7 +210,6 @@ async def test_stop_offset_inside_first_assistant_record_keeps_its_own_turn(
             "hook_event_name": "Stop",
             "session_id": "claude-child",
             "transcript_path": str(transcript),
-            "last_assistant_message": "Done",
         },
     )
     with transcript.open("a", encoding="utf-8") as stream:
@@ -226,3 +225,32 @@ async def test_stop_offset_inside_first_assistant_record_keeps_its_own_turn(
     )
     assert state.current_response_id is not None
     assert forwarder._response_at_stop(stop, state) == (state.current_response_id, False)
+    posted = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content)["data"])
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://ap"
+    ) as client:
+        hook_state = await forwarder._ensure_hook_state(
+            bridge_dir, start_at_end=False, session_id="conv_child"
+        )
+        await forwarder._forward_available_status_events(
+            client=client,
+            session_id="conv_child",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=forwarder._ForwardDedupeState(),
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+            response_id=state.current_response_id,
+            transcript_state=state,
+        )
+    [completion] = posted
+    assert completion["response_id"] == state.current_response_id
+    assert completion["final_item_source_id"] == "reply:0:message"
+    assert "output" not in completion

@@ -177,6 +177,47 @@ def _clean_environment(environment: Mapping[str, str]) -> dict[str, str]:
     return dict(sorted(cleaned.items()))
 
 
+def _posix_account_home() -> str | None:
+    """Return the current user's absolute account home directory, if known."""
+    env_home = os.environ.get("HOME", "")
+    if os.path.isabs(env_home):
+        return env_home
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(_current_uid()).pw_dir
+    except (HostServiceError, ImportError, KeyError, OSError):
+        return None
+    return pw_dir if os.path.isabs(pw_dir) else None
+
+
+def _persisted_posix_environment(
+    environment: Mapping[str, str],
+    *,
+    working_dir: str | Path | None,
+) -> dict[str, str]:
+    """Return *environment* with PATH narrowed to existing, unique directories."""
+    persisted = dict(environment)
+    path_value = persisted.get("PATH")
+    if path_value is None:
+        return persisted
+    existing = [
+        entry
+        for entry in dict.fromkeys(path_value.split(os.pathsep))
+        if entry
+        and (
+            os.path.isdir(entry)
+            if os.path.isabs(entry)
+            else working_dir is not None and os.path.isdir(os.path.join(working_dir, entry))
+        )
+    ]
+    # Keep the original PATH when nothing resolves so a wholly unmounted or
+    # synthetic PATH never collapses into an empty value.
+    if existing:
+        persisted["PATH"] = os.pathsep.join(existing)
+    return persisted
+
+
 def _launchd_payload(
     service: HostService,
     *,
@@ -188,7 +229,7 @@ def _launchd_payload(
     payload = {
         "Label": service.label,
         "ProgramArguments": list(command),
-        "EnvironmentVariables": dict(environment),
+        "EnvironmentVariables": _persisted_posix_environment(environment, working_dir="/"),
         "RunAtLoad": True,
         # service_entry maps permanent host failures to a successful exit.
         "KeepAlive": {"SuccessfulExit": False},
@@ -217,8 +258,12 @@ def _systemd_unit(
     environment: Mapping[str, str],
 ) -> bytes:
     """Render a systemd user service unit."""
+    persisted_environment = _persisted_posix_environment(
+        environment, working_dir=_posix_account_home()
+    )
     env_lines = [
-        f"Environment={_systemd_quote(f'{key}={value}')}" for key, value in environment.items()
+        f"Environment={_systemd_quote(f'{key}={value}')}"
+        for key, value in persisted_environment.items()
     ]
     lines = [
         "[Unit]",

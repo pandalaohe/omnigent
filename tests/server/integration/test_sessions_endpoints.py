@@ -7135,6 +7135,25 @@ async def test_get_session_replays_pending_elicitations(
     assert payload["params"]["message"] == "Allow tool **Bash**?"
     assert payload["params"]["content_preview"] == "Bash(ls -la)"
 
+    async def list_revision() -> str:
+        listing = await client.get("/v1/sessions")
+        row = next(row for row in listing.json()["data"] if row["id"] == session_id)
+        return row["pending_elicitation_key"]
+
+    original_key = await list_revision()
+    params = {"pending_prompt_id": payload["elicitation_id"]}
+    projected = await client.get(f"/v1/sessions/{session_id}", params=params)
+    assert projected.json()["pending_elicitation_key"] == original_key
+
+    pending_elicitations.record_publish(
+        session_id, {**payload, "params": {**payload["params"], "message": "Updated request"}}
+    )
+    revised_key = await list_revision()
+    assert revised_key != original_key
+    projected = await client.get(f"/v1/sessions/{session_id}", params=params)
+    assert projected.json()["pending_elicitation_key"] == revised_key
+    assert projected.json()["pending_elicitations"][0]["params"]["message"] == "Updated request"
+
     pending_elicitations.reset_for_tests()
 
 

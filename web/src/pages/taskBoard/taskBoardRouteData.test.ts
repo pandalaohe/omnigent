@@ -124,6 +124,84 @@ describe("generic task relationships and layout", () => {
     ).toBe(true);
     expect(edges.find((edge) => edge.uid === "missing")?.to).toBeUndefined();
   });
+  it("resolves qualified <source>/<uid> keys before literal UID fallback and avoids cross-source mislinks", () => {
+    const make = (source: string, uid: string, relatedTo?: BoardTask["relatedTo"]): BoardTask => ({
+      uid,
+      "omnigent.ai:source": source,
+      relatedTo,
+    });
+    const uriUid = "https://tracker.example.com/issues/7";
+    const betaTarget = make("beta", "target");
+    const alphaTarget = make("alpha", "target");
+    const literalPrefixed = make("gamma", "repo/item-1");
+    const literalMask = make("gamma", "beta/target");
+    const uriTask = make("beta", uriUid);
+    const alpha = make("alpha", "root", {
+      "beta/target": { relation: { "omnigent.ai:depends-on": true } },
+      "missing/target": { relation: { next: true } },
+      "repo/item-1": { relation: { next: true } },
+      [uriUid]: { relation: { parent: true } },
+    });
+
+    const edges = taskRelations([
+      alpha,
+      alphaTarget,
+      betaTarget,
+      literalPrefixed,
+      literalMask,
+      uriTask,
+    ]);
+    // Qualified hit targets (beta, target), not alpha's "target" or gamma's literal "beta/target".
+    expect(
+      edges.some(
+        (edge) =>
+          edge.kind === "dependency" &&
+          edge.uid === "beta/target" &&
+          edge.to === alpha &&
+          edge.from === betaTarget,
+      ),
+    ).toBe(true);
+    expect(edges.some((edge) => edge.from === literalMask || edge.to === literalMask)).toBe(false);
+    // Literal fallback resolves "repo/item-1" when ("repo", "item-1") is not loaded.
+    expect(
+      edges.some(
+        (edge) => edge.kind === "next" && edge.uid === "repo/item-1" && edge.to === literalPrefixed,
+      ),
+    ).toBe(true);
+    // URI-style UID resolves as a literal UID.
+    expect(
+      edges.some(
+        (edge) =>
+          edge.kind === "parent" &&
+          edge.uid === uriUid &&
+          edge.from === uriTask &&
+          edge.to === alpha,
+      ),
+    ).toBe(true);
+    // Missing qualified target does not mislink to alpha's same-named "target".
+    const missingEdge = edges.find((edge) => edge.uid === "missing/target");
+    expect(missingEdge?.to).toBeUndefined();
+  });
+  it("respects server-selected targets and does not fall back to a visible literal UID when qualified target is in an unloaded shadow source", () => {
+    const make = (source: string, uid: string, extra?: Partial<BoardTask>): BoardTask => ({
+      uid,
+      "omnigent.ai:source": source,
+      ...extra,
+    });
+    const literalMask = make("gamma", "shadow-src/target");
+    const alpha = make("alpha", "root", {
+      relatedTo: {
+        "shadow-src/target": { relation: { "omnigent.ai:depends-on": true } },
+      },
+      "omnigent.ai:relatedTargets": {
+        "shadow-src/target": { source: "shadow-src", uid: "target" },
+      },
+    });
+    const edges = taskRelations([alpha, literalMask]);
+    expect(edges).toHaveLength(1);
+    expect(edges[0].to).toBeUndefined();
+    expect(edges[0].target).toEqual({ source: "shadow-src", uid: "target" });
+  });
   it("keeps dropped labels available on their station and places shown labels clear of stations and rails", () => {
     const fixture = taskBoardFixture(1_800_000_000_000);
     const rows = routeRows(fixture.tasks, fixture.sources);

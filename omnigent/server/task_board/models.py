@@ -267,6 +267,7 @@ class _Group(_CalendarObject):
     title: str | None = Field(default=None, max_length=128)
     source: URI | None = None
     complete: Literal["open", "all"] | None = Field(default=None, alias="omnigent.ai:complete")
+    shadow: bool | None = Field(default=None, alias="omnigent.ai:shadow")
 
 
 @dataclass(frozen=True)
@@ -345,7 +346,7 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
         if group is not None and "@type" in task and task["@type"] != "Task":
             continue
         _validate(_Task, task, prefix)
-        for read_only in ("source", "gone", "closedSeen", "unresolved"):
+        for read_only in ("source", "gone", "closedSeen", "unresolved", "relatedTargets"):
             key = "omnigent.ai:" + read_only
             if key in task:
                 raise ReportError(

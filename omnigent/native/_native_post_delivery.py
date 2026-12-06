@@ -190,6 +190,7 @@ async def post_external_session_status(
     terminal: TerminalEnvelope | None = None,
     native_generation: int | None = None,
     superseded_response: bool = False,
+    final_item_source_id: str | None = None,
 ) -> None:
     """Post one ``external_session_status`` event to the Sessions API.
 
@@ -236,6 +237,7 @@ async def post_external_session_status(
         of display text. Older servers ignore this additive field.
     :param superseded_response: A newer response has started. Deliver this
         result without publishing its idle as the current session state.
+    :param final_item_source_id: Native source id of the final transcript item at Stop.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
     data: dict[str, object] = {"status": status}
@@ -256,6 +258,8 @@ async def post_external_session_status(
             data["terminal_error"] = terminal.error
     if output is not None:
         data["output"] = output
+    elif final_item_source_id is not None:
+        data["final_item_source_id"] = final_item_source_id
     if failure_detail:
         data["failure_detail"] = failure_detail
     if status == "failed" and (context := normalize_failure_context(failure_context)):

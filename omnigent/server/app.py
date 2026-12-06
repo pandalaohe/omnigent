@@ -4341,7 +4341,10 @@ def create_app(
     # run-completion hook (persist_scheduled_run_completion) fired from
     # _publish_status when a fired conversation's turn reaches terminal.
     session_live_state.configure(
-        conversation_store, scheduled_task_store, host_session_recoverer=host_session_recoverer
+        conversation_store,
+        scheduled_task_store,
+        host_session_recoverer=host_session_recoverer,
+        user_preferences_store=user_preferences_store,
     )
     # Extend a managed sandbox while its runner tunnel is live (the managed-path
     # caller for SandboxHostLauncher.keep_alive); no-op without a sandbox config.
@@ -5840,6 +5843,11 @@ def create_app(
         "properties": {
             "value": {},
             "terminal_keyboard": {"type": "object"},
+            "task_board_import": {"type": "object"},
+            "task_board_host_aliases": {
+                "type": "object",
+                "additionalProperties": {"type": ["string", "null"]},
+            },
             "usage_board_bands": {
                 "type": "object",
                 "required": ["expected", "next"],
@@ -5974,6 +5982,8 @@ def create_app(
                     body.value,
                     terminal_keyboard=body.terminal_keyboard,
                     usage_board_bands=body.usage_board_bands,
+                    task_board_import=body.task_board_import,
+                    task_board_host_aliases=body.task_board_host_aliases,
                     live_usage_pools=live_pools,
                     create_if_missing=create_if_missing,
                 )

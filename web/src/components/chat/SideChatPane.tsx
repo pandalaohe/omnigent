@@ -161,6 +161,7 @@ import {
   useSessionReviewComments,
 } from "@/lib/sessionDrafts";
 import { interrupt } from "@/lib/sessionsApi";
+import { forgetRestoredSend, peekRestoredSend } from "@/lib/unsentSends";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 
 /** The block field that marks it as copied into a side chat. */
@@ -957,7 +958,13 @@ function SideChatComposer({
     pending ? null : childId,
   );
   useEffect(() => {
-    if (!failedSendDraft || (!fullSession && !workspaceTab && !failedSendDraft.replaceComposer))
+    if (
+      !failedSendDraft ||
+      (!fullSession &&
+        !workspaceTab &&
+        !failedSendDraft.replaceComposer &&
+        !failedSendDraft.nativeDelivery)
+    )
       return;
     const current =
       useChatStore.getState().sideChatComposers[composerKey] ?? EMPTY_SIDE_CHAT_COMPOSER;
@@ -1036,7 +1043,11 @@ function SideChatComposer({
     info,
   ]);
   useEffect(() => {
-    if ((!fullSession && !workspaceTab) || !restoredSendDraft?.delivered) return;
+    if (
+      !restoredSendDraft?.delivered ||
+      (!fullSession && !workspaceTab && !restoredSendDraft.nativeDelivery)
+    )
+      return;
     const entry = conversationRegistry.peek(childId);
     const restored = entry?.getState().restoredSendDraft;
     // A reloaded send clears nothing until `/v1/me` names its sender.
@@ -1045,6 +1056,7 @@ function SideChatComposer({
     const current =
       useChatStore.getState().sideChatComposers[composerKey] ?? EMPTY_SIDE_CHAT_COMPOSER;
     entry!.setState({ restoredSendDraft: null });
+    if (peekRestoredSend(childId)?.stableId === restored.stableId) forgetRestoredSend(childId);
     if (!viewingEnabled) {
       if (current.quotes?.length) return;
       if (

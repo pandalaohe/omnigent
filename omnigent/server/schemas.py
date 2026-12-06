@@ -49,6 +49,7 @@ from omnigent.entities.session_startup import SessionStartupStatus
 from omnigent.entities.subagent_retry import InputExecutionClaim, RetryExecutionGuard
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.server.session_reply_state import ReplyState
 from omnigent.startup_protocol import StartupAttemptRef, StartupObservation
 
 # ── Shared ──────────────────────────────────────────────────────
@@ -145,6 +146,7 @@ UserPreferenceNamespace = Literal[
     "calling_last",
     "session_collab",
     "host_colors",
+    "task_board",
     "instruction_grid",
     "keep_warm",
     "child_idle",
@@ -186,6 +188,8 @@ class UserPreferenceNamespacePatchRequest(BaseModel):
     value: JsonValue | None
     terminal_keyboard: dict[str, JsonValue] | None = None
     usage_board_bands: dict[str, JsonValue] | None = None
+    task_board_import: dict[str, JsonValue] | None = None
+    task_board_host_aliases: dict[str, str | None] | None = None
 
 
 class CurrentUserResponse(BaseModel):
@@ -3179,6 +3183,8 @@ class SessionResponse(BaseModel):
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     pending_elicitations: list[dict[str, Any]] = Field(default_factory=list)
+    # Present on a snapshot scoped to the requested prompt IDs.
+    pending_elicitation_key: str | None = None
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
@@ -4519,6 +4525,7 @@ class SessionListItem(BaseModel):
         cannot be found.
     :param harness: Canonical effective harness, including per-session overrides.
     :param status: Derived session lifecycle status.
+    :param reply_state: Heuristic reply state for the most recently completed turn.
     :param foreground_status: Status of this session's own turn, excluding
         child-session rollup. This distinguishes a busy main turn from
         background-only activity while preserving ``status`` for compatibility.
@@ -4668,6 +4675,7 @@ class SessionListItem(BaseModel):
     agent_name: str | None = None
     harness: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
+    reply_state: ReplyState | None = None
     foreground_status: Literal["idle", "running", "failed"]
     background_activity_count: int = Field(ge=0)
     goal_state: Literal["active", "paused"] | None = None

@@ -2,15 +2,25 @@ import { Segmented } from "@/components/ui/segmented";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { MonitorIcon, MoonIcon, SunIcon } from "lucide-react";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import { PALETTES, PALETTE_TOKEN_CSS_NAMES } from "@/lib/themePalette";
-import { boardDefaults, boardViews, type BoardPreferences } from "./taskBoardPreferences";
+import {
+  boardDefaults,
+  boardViews,
+  type BoardPreferenceChange,
+  type BoardPreferences,
+} from "./taskBoardPreferences";
 import type { TaskSource } from "./taskBoardData";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { formatDate, t } from "./taskBoardText";
 import { BoardIdentityMark, BoardProjectBullet } from "./BoardIdentityMark";
 import { quotaAccounts } from "./TaskBoardQuota";
+import { hostLabel } from "./boardTags";
 
-type Update = (change: Partial<BoardPreferences>) => boolean | void;
+type Update = (change: BoardPreferenceChange) => boolean | void;
+const EMPTY_HOSTS: SystemStatusHost[] = [];
 export function useBoardAppearance(preferences: BoardPreferences) {
   const [systemDark, setDark] = useState(
     () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
@@ -129,12 +139,14 @@ export function TaskBoardDisplaySettings({
   storage,
   sources,
   accounts,
+  hosts = EMPTY_HOSTS,
 }: {
   preferences: BoardPreferences;
   update: Update;
   storage: string;
   sources: TaskSource[];
   accounts: UsageAccountView[];
+  hosts?: SystemStatusHost[];
 }) {
   const pick = (
     key: "lodStation" | "lodPhase" | "boardHours" | "watch",
@@ -164,6 +176,29 @@ export function TaskBoardDisplaySettings({
         ))}
       </select>
     );
+  const numberSetting = (key: "doneDays" | "doneMin" | "maxUnits", min: number, max: number) => (
+    <Row label={t(`display.${key}`)} hint={t(`display.${key}Hint`)}>
+      <Input
+        key={preferences[key]}
+        type="number"
+        aria-label={t(`display.${key}`)}
+        min={min}
+        max={max}
+        defaultValue={preferences[key]}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+        }}
+        onBlur={({ currentTarget }) => {
+          if (currentTarget.value && currentTarget.validity.valid) {
+            const value = currentTarget.valueAsNumber;
+            if (value !== preferences[key]) update({ [key]: value });
+          } else {
+            currentTarget.value = String(preferences[key]);
+          }
+        }}
+      />
+    </Row>
+  );
   return (
     <section className="tb-display-settings" aria-label={t("display.settings")}>
       <div>
@@ -181,9 +216,9 @@ export function TaskBoardDisplaySettings({
           <Row label={t("display.defaultMode")} hint={t("display.nextOpen")}>
             <Segmented
               label={t("display.defaultMode")}
-              value={preferences.defaultMode}
+              value={preferences.defaultMode === "time" ? "time" : "group"}
               onChange={(defaultMode) => update({ defaultMode })}
-              options={(["order", "time"] as const).map((value) => ({
+              options={(["group", "time"] as const).map((value) => ({
                 value,
                 label: t(`routes.${value}`),
               }))}
@@ -201,6 +236,9 @@ export function TaskBoardDisplaySettings({
           <Row label={t("display.boardHours")} hint={t("display.boardHint")}>
             {pick("boardHours", [12, 24, 48, 72], t("display.hours"))}
           </Row>
+          {numberSetting("doneDays", 0, 90)}
+          {numberSetting("doneMin", 0, 50)}
+          {numberSetting("maxUnits", 1, 50)}
         </section>
         <section>
           <h2>{t("display.appearance")}</h2>
@@ -229,6 +267,41 @@ export function TaskBoardDisplaySettings({
         </section>
       </div>
       <div>
+        <section>
+          <h2>{t("display.hostAliases")}</h2>
+          {hosts.length === 0 && <p>{t("display.noHosts")}</p>}
+          {hosts.map(({ host_id: id, name }) => (
+            <Row key={id} label={name} hint={t("display.hostAliasHint")}>
+              <Input
+                type="text"
+                key={preferences.hostAliases[id] ?? ""}
+                aria-label={t("display.hostAlias", { host: name })}
+                placeholder={hostLabel({ id, name }, {})}
+                defaultValue={preferences.hostAliases[id] ?? ""}
+                maxLength={24}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") event.currentTarget.blur();
+                }}
+                onBlur={({ currentTarget }) => {
+                  const value = currentTarget.value.trim();
+                  currentTarget.value = value;
+                  if (value === (preferences.hostAliases[id] ?? "")) return;
+                  update({ hostAliases: { [id]: value || null } });
+                }}
+              />
+            </Row>
+          ))}
+        </section>
+        <section>
+          <h2>{t("view.sessions")}</h2>
+          <Row label={t("display.replyTier")} hint={t("display.replyTierHint")}>
+            <Switch
+              aria-label={t("display.replyTier")}
+              checked={preferences.replyTier}
+              onCheckedChange={(replyTier) => update({ replyTier })}
+            />
+          </Row>
+        </section>
         <section>
           <h2>{t("band.quota")}</h2>
           <Row label={t("display.pins")} hint={t("display.pinsHint")}>
@@ -296,9 +369,18 @@ export function TaskBoardDisplaySettings({
         <span role="status">{t(`display.storage.${storage}`)}</span>
         <button
           type="button"
-          onClick={() =>
-            update({ ...boardDefaults, aliases: preferences.aliases, view: "settings" })
-          }
+          onClick={() => {
+            const {
+              aliases: _aliases,
+              hostAliases: _hostAliases,
+              pins: _pins,
+              laneOrder: _laneOrder,
+              savedViews: _savedViews,
+              savedFilters: _savedFilters,
+              ...display
+            } = boardDefaults;
+            update({ ...display, view: "settings" });
+          }}
         >
           {t("display.reset")}
         </button>

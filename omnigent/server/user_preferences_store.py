@@ -25,7 +25,16 @@ from functools import lru_cache
 from typing import Annotated, Any, Literal, TypeAlias
 
 import zstandard
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+    with_config,
+)
 from sqlalchemy import LargeBinary, delete, select, type_coerce
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -33,6 +42,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
+from typing_extensions import TypedDict
 
 from omnigent.db.account_authority import lock_account
 from omnigent.db.compression import decode
@@ -76,6 +86,7 @@ _TERMINAL_KEYBOARD_BINDINGS = {
     "newline": ("Send Shift+Enter", "shift", ("Enter", "NumpadEnter")),
 }
 _SHORTCUT_MODIFIERS = ("primary", "control", "meta", "alt", "shift")
+TASK_BOARD_NAMESPACE = "task_board"
 USER_PREFERENCE_NAMESPACES = frozenset(
     {
         "keyboard_shortcuts",
@@ -91,6 +102,7 @@ USER_PREFERENCE_NAMESPACES = frozenset(
         "calling_last",
         "session_collab",
         "host_colors",
+        TASK_BOARD_NAMESPACE,
         "instruction_grid",
         "keep_warm",
         "child_idle",
@@ -2276,6 +2288,105 @@ def _validate_json(value: Any, *, depth: int = 0) -> None:
     )
 
 
+_BoardRouteMode = Literal["group", "project", "host", "time", "order"]
+_BoardFilterField = Literal["project", "group", "state", "host", "agent", "window", "sort"]
+
+
+class _BoardSavedFilter(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: str
+    name: str
+    filters: dict[_BoardFilterField, str]
+
+
+class _BoardSavedView(_BoardSavedFilter):
+    mode: _BoardRouteMode
+    foldShelved: bool = False
+    foldedLanes: list[str] = Field(default_factory=list)
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class _BoardPreferences(TypedDict, total=False):
+    defaultView: Literal["sessions", "routes", "log", "history", "today"]
+    defaultMode: _BoardRouteMode
+    theme: Literal["system", "light", "dark"]
+    palette: Literal["omni", "dracula", "github", "catppuccin", "gruvbox", "solarized", "nord"]
+    refresh: int
+    lodStation: int
+    lodPhase: int
+    boardHours: int
+    watch: int
+    focus: list[str]
+    aliases: dict[str, str]
+    hiddenSources: list[str]
+    pinnedQuota: list[str]
+    hostAliases: dict[str, str]
+    pins: dict[Literal["groups", "tasks"], list[str]]
+    laneOrder: list[str]
+    savedViews: list[_BoardSavedView]
+    savedFilters: list[_BoardSavedFilter]
+    doneDays: Annotated[int, Field(ge=0, le=90)]
+    doneMin: Annotated[int, Field(ge=0, le=50)]
+    maxUnits: Annotated[int, Field(ge=1, le=50)]
+    replyTier: bool
+    routeScope: Literal["unfinished", "all"]
+    routeRows: Literal["compact", "final"]
+
+
+_BOARD_PREFERENCES_ADAPTER = TypeAdapter(_BoardPreferences)
+
+
+def _validate_task_board(value: Any) -> None:
+    try:
+        _BOARD_PREFERENCES_ADAPTER.validate_python(value)
+    except ValidationError as exc:
+        field = ".".join(str(part) for part in exc.errors(include_input=False)[0]["loc"])
+        raise UserPreferencesValidationError(
+            f"Invalid task board preference: {field or 'task_board'}"
+        ) from exc
+    for key, choices in (
+        ("refresh", (0, 30, 60, 300)),
+        ("lodStation", (1, 2, 3)),
+        ("lodPhase", (7, 14, 30)),
+        ("boardHours", (12, 24, 48, 72)),
+        ("watch", (60, 70, 75, 80, 85, 90)),
+    ):
+        if key in value and value[key] not in choices:
+            raise UserPreferencesValidationError(f"Invalid task board preference: {key}")
+
+
+def _normalize_legacy_task_board(value: Any) -> dict[str, Any]:
+    """Salvage valid fields from the earlier permissive preference format."""
+    if not isinstance(value, dict):
+        return {}
+    try:
+        _validate_task_board(value)
+    except UserPreferencesValidationError:
+        normalized = {}
+        for key, field in value.items():
+            try:
+                _validate_task_board({key: field})
+            except UserPreferencesValidationError:
+                continue
+            normalized[key] = field
+        return normalized
+    return value
+
+
+def _merge_task_board(
+    existing: Any,
+    value: dict[str, Any],
+    legacy: dict[str, Any],
+    alias_changes: dict[str, str | None] | None,
+) -> dict[str, Any]:
+    merged = {**legacy, **(existing if isinstance(existing, dict) else {}), **value}
+    if alias_changes:
+        aliases = {**merged.get("hostAliases", {}), **alias_changes}
+        merged["hostAliases"] = {key: alias for key, alias in aliases.items() if alias is not None}
+    return merged
+
+
 def validate_preferences_envelope(
     envelope: Any, *, validate_choice_size: bool = True
 ) -> PreferencesEnvelope:
@@ -2302,6 +2413,8 @@ def validate_preferences_envelope(
         )
     for value in settings.values():
         _validate_json(value)
+    if TASK_BOARD_NAMESPACE in settings:
+        _validate_task_board(settings[TASK_BOARD_NAMESPACE])
     if ALIASES_NAMESPACE in settings:
         try:
             alias_pairs(settings[ALIASES_NAMESPACE])
@@ -2463,9 +2576,11 @@ def _read_settings(
             value = json.loads(text or "")
             if namespace == AGENT_CONTROLS_NAMESPACE and not isinstance(value, dict):
                 raise ValueError("agent_controls must be a JSON object")
-            settings[namespace] = (
-                _approval_preference(value) if namespace == SESSION_COLLAB_NAMESPACE else value
-            )
+            if namespace == SESSION_COLLAB_NAMESPACE:
+                value = _approval_preference(value)
+            if namespace == TASK_BOARD_NAMESPACE:
+                value = _normalize_legacy_task_board(value)
+            settings[namespace] = value
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             if namespace == AGENT_CONTROLS_NAMESPACE:
                 logger.warning("Ignoring corrupt JSON in agent_controls row for user %s", user_id)
@@ -2690,6 +2805,24 @@ class SqlAlchemyUserPreferencesStore:
             if not initialized:
                 return None
             return _assemble_envelope(settings, validate_choice_size=False)
+
+    def reply_tier_enabled(self, user_id: str) -> bool:
+        """Read only the owner's opt-in task-board preference."""
+        with self._session("read_reply_tier") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == user_id,
+                    SqlPreference.key == _settings_key(TASK_BOARD_NAMESPACE),
+                )
+            )
+        if raw is None:
+            return False
+        try:
+            value = json.loads(decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "")
+        except (ValueError, zstandard.ZstdError):
+            return False
+        return isinstance(value, dict) and value.get("replyTier") is True
 
     def read_agent_controls(self, user_id: str) -> tuple[dict[str, Any] | None, bool]:
         """Return ``(document, unreadable)`` for ``agent_controls`` with decode isolation."""
@@ -2946,12 +3079,31 @@ class SqlAlchemyUserPreferencesStore:
         *,
         terminal_keyboard: dict[str, Any] | None = None,
         usage_board_bands: dict[str, Any] | None = None,
+        task_board_import: dict[str, Any] | None = None,
+        task_board_host_aliases: dict[str, str | None] | None = None,
         live_usage_pools: set[str] | None = None,
         create_if_missing: bool = True,
     ) -> PreferencesEnvelope:
         """Atomically update one namespace, or delete it with NULL."""
         if namespace not in USER_PREFERENCE_NAMESPACES:
             raise UserPreferencesValidationError(f"unsupported preferences namespace: {namespace}")
+        if task_board_import is not None or task_board_host_aliases is not None:
+            if namespace != TASK_BOARD_NAMESPACE or not isinstance(value, dict):
+                raise UserPreferencesValidationError(
+                    "Board import and alias changes require a task_board object patch"
+                )
+        if task_board_import is not None:
+            _validate_json(task_board_import)
+            task_board_import = _normalize_legacy_task_board(task_board_import)
+        if task_board_host_aliases is not None:
+            _validate_json(task_board_host_aliases)
+            if not isinstance(task_board_host_aliases, dict) or any(
+                alias is not None and not isinstance(alias, str)
+                for alias in task_board_host_aliases.values()
+            ):
+                raise UserPreferencesValidationError("Invalid task board alias changes")
+        if namespace == TASK_BOARD_NAMESPACE and value is not None:
+            _validate_task_board(value)
         if terminal_keyboard is not None:
             if namespace != "mobile_assistant" or not isinstance(value, dict):
                 raise UserPreferencesValidationError(
@@ -3062,6 +3214,10 @@ class SqlAlchemyUserPreferencesStore:
             elif namespace == "usage_context" and isinstance(value, dict):
                 settings[namespace] = _merge_usage_context(
                     existing, value, usage_board_bands, live_usage_pools
+                )
+            elif namespace == TASK_BOARD_NAMESPACE and isinstance(value, dict):
+                settings[namespace] = _merge_task_board(
+                    existing, value, task_board_import or {}, task_board_host_aliases
                 )
             else:
                 if (

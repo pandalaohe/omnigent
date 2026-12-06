@@ -85,7 +85,7 @@ export interface TaskDisplay {
     id: string;
     label: string;
     value: string;
-    file?: { name?: string; archived?: boolean; versionLabel?: string };
+    file?: { name?: string; archived?: boolean; versionLabel?: string; host?: string };
     monospace?: boolean;
   }[];
   links?: { id: string; label: string; href: string }[];
@@ -177,8 +177,14 @@ export function mergeDisplaySession(source: DisplaySession, native?: BoardSessio
   } = source;
   return {
     ...identity,
+    parentId: native.parent_session_id ?? undefined,
     nativeStatus: native.status,
-    status: native.archived ? "archived" : native.status === "running" ? "running" : "idle",
+    status:
+      native.archived || native.status === "archived"
+        ? "archived"
+        : native.status === "running"
+          ? "running"
+          : "idle",
     lastActivityAt: stamp(native.updated_at) ?? "",
     archivedAt: stamp(native.archived_at),
     runningSince: stamp(native.running_since),

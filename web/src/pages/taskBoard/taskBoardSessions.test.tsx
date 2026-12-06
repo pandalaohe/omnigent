@@ -2,7 +2,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
-import { TaskBoardSessions } from "./TaskBoardSessions";
+import { sessionIdForPanel, TaskBoardSessionDetail, TaskBoardSessions } from "./TaskBoardSessions";
+import { SidePanel, useBoardSidePanel } from "./SidePanel";
+import { TaskBoardDetail } from "./TaskBoardDetail";
+import { taskIdentity } from "./taskBoardData";
 import {
   archivedToday,
   boardSessionRows,
@@ -52,39 +55,71 @@ const task = (sessions: DisplaySession[]): BoardTask => ({
 function mount(
   tasks: BoardTask[],
   sessions: BoardSession[] = [],
-  options: { details?: BoardSession[]; sourceCaches?: Record<string, SourceCache> } = {},
+  options: {
+    details?: BoardSession[];
+    sourceCaches?: Record<string, SourceCache>;
+    projects?: { id: string; name: string }[];
+  } = {},
 ) {
   vi.spyOn(Date, "now").mockReturnValue(now);
   fetcher.mockImplementation(async (path: string) =>
     Response.json(
-      path.includes("/sessions/")
-        ? (options.details ?? sessions).find((row) => path.includes(`/sessions/${row.id}?`))
-        : tasks[0],
+      path === "/v1/sessions/projects"
+        ? (options.projects ?? [])
+        : path.includes("/sessions/")
+          ? (options.details ?? sessions).find((row) => path.includes(`/sessions/${row.id}?`))
+          : tasks[0],
     ),
   );
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   clients.push(client);
-  const select = vi.fn(),
-    view = vi.fn();
+  const view = vi.fn();
+  function Board({ currentSessions }: { currentSessions: BoardSession[] }) {
+    const sidePanel = useBoardSidePanel();
+    const sessionId = sessionIdForPanel(sidePanel.item);
+    const selectedTask = tasks.find((item) => taskIdentity(item) === sidePanel.item);
+    return (
+      <div className="tb-page">
+        <TaskBoardSessions
+          tasks={tasks}
+          sessions={currentSessions}
+          sourceCaches={options.sourceCaches}
+          sidePanel={sidePanel}
+          onView={view}
+        />
+        <SidePanel controller={sidePanel} title="Selected item details">
+          {sessionId ? (
+            <TaskBoardSessionDetail
+              sessionId={sessionId}
+              sessions={currentSessions}
+              tasks={tasks}
+              sourceCaches={options.sourceCaches}
+              sidePanel={sidePanel}
+            />
+          ) : selectedTask ? (
+            <TaskBoardDetail
+              task={selectedTask}
+              tasks={tasks}
+              sessions={currentSessions}
+              inSidePanel
+              onClose={sidePanel.close}
+              onSelect={(item) => sidePanel.open(taskIdentity(item))}
+            />
+          ) : null}
+        </SidePanel>
+      </div>
+    );
+  }
   const content = (currentSessions: BoardSession[]) => (
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <div className="tb-page">
-          <TaskBoardSessions
-            tasks={tasks}
-            sessions={currentSessions}
-            sourceCaches={options.sourceCaches}
-            onSelect={select}
-            onView={view}
-          />
-        </div>
+        <Board currentSessions={currentSessions} />
       </MemoryRouter>
     </QueryClientProvider>
   );
   const rendered = render(content(sessions));
   return {
     ...rendered,
-    select,
     view,
     client,
     updateSessions: (value: BoardSession[]) => rendered.rerender(content(value)),
@@ -103,6 +138,65 @@ it("moves detail-only archived transitions out of live groups and keeps the obse
   await act(async () => client.setQueryData(["taskBoard", "session", "transition"], detail));
   expect(container.querySelectorAll(".tb-session-group")).toHaveLength(0);
   expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it("groups sessions by registered project and keeps recent archives under the parent", async () => {
+  mount(
+    [],
+    [
+      {
+        id: "parent",
+        title: "Upload recovery",
+        status: "idle",
+        project_id: "transfers",
+        runner_online: false,
+      },
+      {
+        id: "recent",
+        title: "Recent check",
+        status: "archived",
+        parent_session_id: "parent",
+        archived_at: now / 1000 - 60,
+      },
+      {
+        id: "nested",
+        title: "Nested check",
+        status: "archived",
+        parent_session_id: "recent",
+        archived_at: now / 1000 - 37 * 3600,
+      },
+      {
+        id: "old",
+        title: "Older check",
+        status: "archived",
+        parent_session_id: "parent",
+        archived_at: now / 1000 - 96 * 3600,
+      },
+      { id: "other", title: "Unassigned", status: "idle" },
+    ],
+    { projects: [{ id: "transfers", name: "File transfers" }] },
+  );
+  const project = (await screen.findByRole("heading", { name: "File transfers" })).closest(
+    "section",
+  )!;
+  expect(project.querySelector('[data-state="disconnected"]')).toBeTruthy();
+  expect(
+    within(project).getByRole("button", { name: "Session details: Recent check" }),
+  ).toHaveClass("archived");
+  const nested = within(project).getByRole("button", { name: "Session details: Nested check" });
+  expect(nested.style.getPropertyValue("--tb-session-depth")).toBe("2");
+  fireEvent.click(screen.getByRole("button", { name: "1 archived today" }));
+  expect(
+    within(document.querySelector(".tb-session-archived")! as HTMLElement).getByRole("button", {
+      name: "Session details: Recent check",
+    }),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Session details: Older check" })).toBeNull();
+  expect(within(project).getByRole("link", { name: "Earlier archived sessions" })).toHaveAttribute(
+    "href",
+    "/settings/archived",
+  );
+  expect(screen.getByRole("heading", { name: "Without a project" })).toBeTruthy();
 });
 
 it("reorders a newly waiting child from refreshed detail without fetching hidden children", async () => {
@@ -183,20 +277,37 @@ it("keeps source-only tools and durations at the retained snapshot clock while n
   expect(sessionGroups(rows, asOf)[0].root.session.tool).toBeUndefined();
 });
 
+function measureFiveRootGroupsPerPane() {
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return this.classList.contains("tb-fixed-pane-body") ? 880 : 0;
+  });
+  const measure = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    return this.classList.contains("tb-session-group")
+      ? new DOMRect(0, 0, 600, 150)
+      : measure.call(this);
+  });
+}
+
 it("clamps the root page after the last visible root moves to archives", async () => {
-  const list = Array.from({ length: 7 }, (_, index) => ({
+  measureFiveRootGroupsPerPane();
+  const list = Array.from({ length: 6 }, (_, index) => ({
     id: `root-${index}`,
     status: "running",
   }));
   const { container } = mount([], list, {
     details: list.map((row, index) =>
-      index === 6 ? { ...row, archived: true, archived_at: now / 1000 } : row,
+      index === 5 ? { ...row, archived: true, archived_at: now / 1000 } : row,
     ),
   });
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   await screen.findByRole("button", { name: "1 archived today" });
-  expect(container.querySelectorAll(".tb-session-line.root")).toHaveLength(6);
-  expect(fetcher).toHaveBeenCalledTimes(7);
+  expect(container.querySelectorAll(".tb-session-line.root")).toHaveLength(5);
+  expect(fetcher).toHaveBeenCalledTimes(6);
 });
 
 it("lets a newer list observation replace a retained older archive detail", async () => {
@@ -248,7 +359,7 @@ it("shows passed, failed, flaky and missing recent check results without implyin
 });
 
 it("renders the recent task card on hover and keyboard focus, including state, handlers, relations and receipts", () => {
-  const supplied = task([]),
+  const supplied = task([session("preview-archive", { status: "archived", archivedAt: asOf })]),
     display = supplied["omnigent.ai:sourceDisplay"]!;
   display.state = "blocked";
   display.current = "Checking a slow connection";
@@ -294,7 +405,11 @@ it("renders the recent task card on hover and keyboard focus, including state, h
   expect(hover.textContent).toContain("worker failed · 4");
   fireEvent.mouseLeave(row);
   expect(screen.queryByRole("tooltip")).toBeNull();
-  fireEvent.focus(row);
+  fireEvent.click(screen.getByRole("button", { name: "1 archived today" }));
+  const archive = screen.getByRole("button", { name: "Session details: preview-archive" });
+  fireEvent.mouseEnter(archive);
+  act(() => row.focus());
+  fireEvent.mouseLeave(archive);
   expect(row.getAttribute("aria-describedby")).toBe(screen.getByRole("tooltip").id);
   fireEvent.keyDown(row, { key: "Escape" });
   expect(screen.queryByRole("tooltip")).toBeNull();
@@ -432,7 +547,7 @@ it("selects seven non-commit events and three eligible quotes by their supplied 
   ]);
   expect(facts.quotes.map(({ quote }) => quote.id)).toEqual(["quote-4", "quote-3", "quote-2"]);
 });
-it("opens source-only rows inline, keeps native exits separate, and returns focus on close", async () => {
+it("opens source-only rows in the side panel, keeps native exits separate, and returns focus on close", async () => {
   const source = task([
     session("external", {
       next: "Verify the recovery path",
@@ -450,8 +565,9 @@ it("opens source-only rows inline, keeps native exits separate, and returns focu
   expect(screen.getByRole("tooltip").textContent).toContain("42%");
   fireEvent.click(row);
   const details = await screen.findByRole("region", { name: "Details: Linked task" });
-  expect(row.parentElement?.nextElementSibling).toBe(details);
-  fireEvent.click(within(details).getByRole("button", { name: "Close" }));
+  const side = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(side).toContainElement(details);
+  fireEvent.click(within(side).getByRole("button", { name: "Close details panel" }));
   expect(document.activeElement).toBe(row);
   const link = screen.getByRole("link", { name: "Open session: Native row" });
   expect(link.getAttribute("href")).toBe("/c/native");
@@ -474,7 +590,8 @@ it("compacts more than eight steps, omits absent rails and uses source/native st
   fireEvent.focus(step);
   expect(screen.getByRole("tooltip").textContent).toContain("Step 5 of 10");
 });
-it("pages six roots, eight children and ten archives without stranding the last page", () => {
+it("packs roots by height, and pages eight children and ten archives without stranding the last page", () => {
+  measureFiveRootGroupsPerPane();
   const supplied = [
     ...Array.from({ length: 7 }, (_, index) => session(`root-${index}`)),
     ...Array.from({ length: 9 }, (_, index) =>
@@ -486,7 +603,7 @@ it("pages six roots, eight children and ten archives without stranding the last 
   ];
   mount([task(supplied)]);
   const region = screen.getByRole("region", { name: "Sessions" });
-  expect(region.querySelectorAll(".tb-session-line.root")).toHaveLength(6);
+  expect(region.querySelectorAll(".tb-session-line.root")).toHaveLength(5);
   const group = within(region.querySelector(".tb-session-group")! as HTMLElement);
   expect(group.getAllByRole("button", { name: /Session details: child-/ })).toHaveLength(8);
   fireEvent.click(group.getByRole("button", { name: "Next page" }));
@@ -516,11 +633,12 @@ it("routes recent facts to the right task and the Log/Today tabs", () => {
       date: "2026-11-12",
     },
   ];
-  const { select, view } = mount([source]);
+  const { view } = mount([source]);
   fireEvent.click(screen.getByRole("button", { name: /Started work/ }));
-  expect(select).toHaveBeenCalledWith(source);
+  expect(screen.getByRole("region", { name: "Details: Linked task" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Close details panel" }));
   fireEvent.click(screen.getByRole("button", { name: /Keep the recovery path available/ }));
-  expect(select).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("region", { name: "Details: Linked task" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "See all log" }));
   fireEvent.click(screen.getByRole("button", { name: "See today" }));
   expect(view.mock.calls).toEqual([["log"], ["today"]]);

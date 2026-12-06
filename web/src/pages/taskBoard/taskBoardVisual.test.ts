@@ -53,3 +53,19 @@ it("retains a placeholder-like relative path when the source explicitly declares
     { path: "n/a", name: "a", kind: "Notes" },
   ]);
 });
+
+it("keeps the same path on two hosts and deduplicates the resolved fallback host", () => {
+  const value = "/workspace/notes.md";
+  const files = boardFiles(
+    [
+      { id: "path-0", label: "Notes", value },
+      { id: "path-1", label: "Notes", value, file: { host: "workstation.example.test" } },
+      { id: "path-2", label: "Notes", value, file: { host: "desk.example.test" } },
+    ],
+    "workstation.example.test",
+  );
+  expect(files.map(({ host, path }) => [host, path])).toEqual([
+    ["workstation.example.test", value],
+    ["desk.example.test", value],
+  ]);
+});

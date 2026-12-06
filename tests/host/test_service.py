@@ -195,6 +195,157 @@ def test_enable_systemd_user_service(tmp_path: Path, monkeypatch: pytest.MonkeyP
     ]
 
 
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_service_filters_path_to_existing_directories_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, system: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(service.platform, "system", lambda: system)
+    monkeypatch.setattr(service.os, "getuid", lambda: 501, raising=False)
+    _capture_runs(monkeypatch)
+
+    first_dir = tmp_path / "bin-first"
+    second_dir = tmp_path / "bin-second"
+    missing_dir = tmp_path / "bin-missing"
+    regular_file = tmp_path / "bin-file"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    regular_file.write_text("", encoding="utf-8")
+    raw_path = os.pathsep.join(
+        [str(first_dir), "", str(missing_dir), str(regular_file), str(first_dir), str(second_dir)]
+    )
+
+    installed = service.enable_user_host_service(
+        None,
+        environment={"HOME": str(tmp_path), "PATH": raw_path, "CUSTOM_FLAG": "keep-me"},
+    )
+
+    expected_path = os.pathsep.join([str(first_dir), str(second_dir)])
+    if system == "Darwin":
+        persisted = plistlib.loads(installed.path.read_bytes())["EnvironmentVariables"]
+        assert persisted == {
+            "CUSTOM_FLAG": "keep-me",
+            "HOME": str(tmp_path),
+            "PATH": expected_path,
+        }
+    else:
+        unit_lines = installed.path.read_text().splitlines()
+        assert f'Environment="PATH={expected_path}"' in unit_lines
+        assert 'Environment="CUSTOM_FLAG=keep-me"' in unit_lines
+        assert f'Environment="HOME={tmp_path}"' in unit_lines
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_service_keeps_original_path_when_all_entries_are_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, system: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(service.platform, "system", lambda: system)
+    monkeypatch.setattr(service.os, "getuid", lambda: 501, raising=False)
+    _capture_runs(monkeypatch)
+
+    raw_path = os.pathsep.join([str(tmp_path / "missing-a"), "", str(tmp_path / "missing-b")])
+    installed = service.enable_user_host_service(
+        None,
+        environment={"PATH": raw_path, "OTHER": "unchanged"},
+    )
+
+    if system == "Darwin":
+        persisted = plistlib.loads(installed.path.read_bytes())["EnvironmentVariables"]
+        assert persisted == {"OTHER": "unchanged", "PATH": raw_path}
+    else:
+        unit_lines = installed.path.read_text().splitlines()
+        assert f'Environment="PATH={raw_path}"' in unit_lines
+        assert 'Environment="OTHER=unchanged"' in unit_lines
+
+
+def test_systemd_resolves_relative_path_entries_against_service_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    installer_cwd = tmp_path / "installer-cwd"
+    service_home = tmp_path / "service-home"
+    exported_home = tmp_path / "exported-home"
+    (installer_cwd / "cwd-only-bin").mkdir(parents=True)
+    (exported_home / "exported-only-bin").mkdir(parents=True)
+    (service_home / "home-bin").mkdir(parents=True)
+    abs_bin = tmp_path / "abs-bin"
+    abs_bin.mkdir()
+    monkeypatch.chdir(installer_cwd)
+    monkeypatch.setenv("HOME", str(service_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(service.platform, "system", lambda: "Linux")
+    _capture_runs(monkeypatch)
+
+    raw_path = os.pathsep.join(["cwd-only-bin", "exported-only-bin", "home-bin", str(abs_bin)])
+    installed = service.enable_user_host_service(
+        None,
+        environment={"HOME": str(exported_home), "PATH": raw_path},
+    )
+
+    unit_lines = installed.path.read_text().splitlines()
+    expected_path = os.pathsep.join(["home-bin", str(abs_bin)])
+    assert f'Environment="PATH={expected_path}"' in unit_lines
+
+
+def test_systemd_falls_back_to_account_home_when_process_home_is_relative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pwd
+    from types import SimpleNamespace
+
+    installer_cwd = tmp_path / "installer-cwd"
+    account_home = tmp_path / "account-home"
+    (installer_cwd / "cwd-only-bin").mkdir(parents=True)
+    (account_home / "account-bin").mkdir(parents=True)
+    abs_bin = tmp_path / "abs-bin"
+    abs_bin.mkdir()
+    monkeypatch.chdir(installer_cwd)
+    monkeypatch.setenv("HOME", ".")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(service.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(service.os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(account_home)))
+    _capture_runs(monkeypatch)
+
+    raw_path = os.pathsep.join(["cwd-only-bin", "account-bin", str(abs_bin)])
+    installed = service.enable_user_host_service(
+        None,
+        environment={"HOME": ".", "PATH": raw_path},
+    )
+
+    unit_lines = installed.path.read_text().splitlines()
+    expected_path = os.pathsep.join(["account-bin", str(abs_bin)])
+    assert f'Environment="PATH={expected_path}"' in unit_lines
+
+
+def test_launchd_ignores_installer_cwd_for_relative_path_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    installer_cwd = tmp_path / "installer-cwd"
+    (installer_cwd / "cwd-only-bin").mkdir(parents=True)
+    abs_bin = tmp_path / "abs-bin"
+    abs_bin.mkdir()
+    monkeypatch.chdir(installer_cwd)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(service.os, "getuid", lambda: 501, raising=False)
+    _capture_runs(monkeypatch)
+
+    raw_path = os.pathsep.join(["cwd-only-bin", str(abs_bin)])
+    installed = service.enable_user_host_service(
+        None,
+        environment={"HOME": str(tmp_path / "home"), "PATH": raw_path},
+    )
+
+    persisted = plistlib.loads(installed.path.read_bytes())["EnvironmentVariables"]
+    assert persisted["PATH"] == str(abs_bin)
+
+
 def _recorded_command(installed: service.HostService) -> list[str]:
     contents = installed.path.read_bytes()
     if installed.kind == "launchd":

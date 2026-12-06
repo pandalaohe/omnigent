@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -29,6 +29,7 @@ from omnigent.db.utils import (
 )
 from omnigent.server.task_board.models import (
     OPEN_PROGRESS,
+    SOURCE_ID_RE,
     Report,
     ReportError,
     TaskBoardLimits,
@@ -38,7 +39,13 @@ from omnigent.server.task_board.models import (
     utc_text,
     utc_timestamp,
 )
-from omnigent.stores.task_board_snapshots import apply_snapshot, digest, guard_sources, source_pin
+from omnigent.stores.task_board_snapshots import (
+    apply_snapshot,
+    digest,
+    guard_sources,
+    is_shadow,
+    source_pin,
+)
 
 _T = TypeVar("_T")
 
@@ -123,6 +130,15 @@ def _keyset(keys: Any, values: Any, *, descending: bool = False) -> Any:
             for i in range(len(keys))
         )
     )
+
+
+def _qualified_target(key: str) -> tuple[str, str] | None:
+    if "/" not in key:
+        return None
+    target_source, target_uid = key.split("/", 1)
+    if not target_uid or SOURCE_ID_RE.fullmatch(target_source) is None:
+        return None
+    return target_source, target_uid
 
 
 def _in_time_window(value: str | None, after: str | None, before: str | None) -> bool:
@@ -268,6 +284,7 @@ class TaskBoardStore:
                 lambda delta: self._apply_report(
                     session, owner, source_id, source, delta, timestamp
                 ),
+                timestamp=timestamp,
             )
 
         return run_write_transaction(self._writes, "report_tasks", apply)
@@ -412,16 +429,53 @@ class TaskBoardStore:
             statement = select(SqlTaskBoardItem).where(
                 *self._scope(SqlTaskBoardItem, owner),
             )
+            if query.source is not None:
+                statement = statement.where(SqlTaskBoardItem.source_id == query.source)
+            elif not pins:
+                return [], None
+            else:
+                statement = statement.where(SqlTaskBoardItem.source_id.in_(pins))
+            visible_since: dict[str, float] = {}
+            if query.source is None and changes and pins:
+                visible_since = {
+                    src_id: float(vs)
+                    for src_id, vs in session.execute(
+                        select(
+                            SqlTaskBoardSource.source_id,
+                            SqlTaskBoardSource.snapshot_state["visible_since"].as_float(),
+                        ).where(
+                            *self._scope(SqlTaskBoardSource, owner),
+                            SqlTaskBoardSource.source_id != "",
+                            SqlTaskBoardSource.snapshot_state["visible_since"]
+                            .as_float()
+                            .is_not(None),
+                        )
+                    )
+                    if src_id in pins and vs is not None
+                }
+            effective_changed_at: Any = SqlTaskBoardItem.changed_at
+            if visible_since:
+                visible_subq = (
+                    select(SqlTaskBoardSource.snapshot_state["visible_since"].as_float())
+                    .where(
+                        SqlTaskBoardSource.workspace_id == SqlTaskBoardItem.workspace_id,
+                        SqlTaskBoardSource.owner_id == SqlTaskBoardItem.owner_id,
+                        SqlTaskBoardSource.source_id == SqlTaskBoardItem.source_id,
+                    )
+                    .scalar_subquery()
+                )
+                effective_changed_at = case(
+                    (visible_subq > SqlTaskBoardItem.changed_at, visible_subq),
+                    else_=SqlTaskBoardItem.changed_at,
+                )
             legacy_ids = [key for key, pin in pins.items() if pin["phase"] == "legacy"]
             if legacy_ids:
                 statement = statement.where(
                     or_(
                         SqlTaskBoardItem.source_id.not_in(legacy_ids),
-                        SqlTaskBoardItem.changed_at <= utc_timestamp(through),
+                        effective_changed_at <= utc_timestamp(through),
                     )
                 )
-            if query.source is not None:
-                statement = statement.where(SqlTaskBoardItem.source_id == query.source)
             if query.group is not None:
                 statement = statement.where(SqlTaskBoardItem.group_id == query.group)
             if not query.include_gone and not changes:
@@ -431,9 +485,7 @@ class TaskBoardStore:
                 # A float timestamp cannot represent fractions finer than microseconds.
                 inclusive = utc_sort_key(utc_text(bound)) >= utc_sort_key(query.changed_after)
                 statement = statement.where(
-                    SqlTaskBoardItem.changed_at >= bound
-                    if inclusive
-                    else SqlTaskBoardItem.changed_at > bound
+                    effective_changed_at >= bound if inclusive else effective_changed_at > bound
                 )
             if query.state != "all":
                 is_open = SqlTaskBoardItem.progress.in_(OPEN_PROGRESS)
@@ -463,7 +515,7 @@ class TaskBoardStore:
                 func.replace(SqlTaskBoardItem.body["created"].as_string(), "Z", ""), ""
             )
             keys = (
-                (SqlTaskBoardItem.changed_at, SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid)
+                (effective_changed_at, SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid)
                 if changes
                 else (
                     SqlTaskBoardItem.source_id,
@@ -482,7 +534,10 @@ class TaskBoardStore:
 
             def position(row: SqlTaskBoardItem) -> tuple[str, ...]:
                 if changes:
-                    return utc_sort_key(utc_text(row.changed_at)), row.source_id, row.uid
+                    changed_at = max(
+                        row.changed_at, visible_since.get(row.source_id, row.changed_at)
+                    )
+                    return utc_sort_key(utc_text(changed_at)), row.source_id, row.uid
                 return (
                     row.source_id,
                     row.group_id,
@@ -533,19 +588,106 @@ class TaskBoardStore:
                     histories.setdefault((entry.source_id, entry.uid), []).append(entry.entry)
             for entries in histories.values():
                 entries.sort(key=lambda entry: (utc_sort_key(entry["time"]), entry["id"]))
-        targets = {uid for row in rows for uid in row.body.get("relatedTo", {})}
-        found: set[str] = set()
-        # Bound IN lists for SQLite and database-driver parameter limits.
-        target_list = sorted(targets)
-        for offset in range(0, len(target_list), 500):
-            found.update(
-                session.scalars(
-                    select(SqlTaskBoardItem.uid).where(
-                        *self._scope(SqlTaskBoardItem, owner),
-                        SqlTaskBoardItem.uid.in_(target_list[offset : offset + 500]),
-                    )
+        related_keys = {key for row in rows for key in row.body.get("relatedTo", {})}
+        qualified_by_key: dict[str, tuple[str, str]] = {}
+        shadow_sources: set[str] = set()
+        staging_sources: set[str] = set()
+        found_qualified: set[tuple[str, str]] = set()
+        bare_sources_by_uid: dict[str, set[str]] = {}
+        if related_keys:
+            for source_id, shadow, phase in session.execute(
+                select(
+                    SqlTaskBoardSource.source_id,
+                    SqlTaskBoardSource.snapshot_state["shadow"].as_boolean(),
+                    SqlTaskBoardSource.snapshot_state["phase"].as_string(),
+                ).where(
+                    *self._scope(SqlTaskBoardSource, owner),
+                    SqlTaskBoardSource.source_id != "",
                 )
+            ):
+                if shadow:
+                    shadow_sources.add(source_id)
+                if phase == "staging":
+                    staging_sources.add(source_id)
+            for key in related_keys:
+                qualified = _qualified_target(key)
+                if qualified is not None:
+                    qualified_by_key[key] = qualified
+
+            qualified_list = sorted(
+                {
+                    target
+                    for target in qualified_by_key.values()
+                    if target[0] not in staging_sources
+                }
             )
+            for offset in range(0, len(qualified_list), 250):
+                found_qualified.update(
+                    session.execute(
+                        select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
+                            *self._scope(SqlTaskBoardItem, owner),
+                            or_(
+                                *(
+                                    and_(
+                                        SqlTaskBoardItem.source_id == source_id,
+                                        SqlTaskBoardItem.uid == uid,
+                                    )
+                                    for source_id, uid in qualified_list[offset : offset + 250]
+                                )
+                            ),
+                        )
+                    ).tuples()
+                )
+
+            literal_list = sorted(
+                key
+                for key in related_keys
+                if key not in qualified_by_key or qualified_by_key[key] not in found_qualified
+            )
+            not_staging = (
+                ~select(SqlTaskBoardSource.source_id)
+                .where(
+                    SqlTaskBoardSource.workspace_id == SqlTaskBoardItem.workspace_id,
+                    SqlTaskBoardSource.owner_id == SqlTaskBoardItem.owner_id,
+                    SqlTaskBoardSource.source_id == SqlTaskBoardItem.source_id,
+                    SqlTaskBoardSource.snapshot_state["phase"].as_string() == "staging",
+                )
+                .exists()
+            )
+            # Bound IN lists for SQLite and database-driver parameter limits.
+            for offset in range(0, len(literal_list), 500):
+                literal_stmt = select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
+                    *self._scope(SqlTaskBoardItem, owner),
+                    SqlTaskBoardItem.uid.in_(literal_list[offset : offset + 500]),
+                )
+                if staging_sources:
+                    literal_stmt = literal_stmt.where(not_staging)
+                for target_source, target_uid in session.execute(literal_stmt):
+                    bare_sources_by_uid.setdefault(target_uid, set()).add(target_source)
+
+        def is_resolved(row_source: str, key: str) -> bool:
+            qualified = qualified_by_key.get(key)
+            if qualified is not None and qualified in found_qualified:
+                return True
+            sources_with_uid = bare_sources_by_uid.get(key)
+            if not sources_with_uid:
+                return False
+            return row_source in sources_with_uid or bool(sources_with_uid - shadow_sources)
+
+        def resolve_target(row_source: str, key: str) -> tuple[str, str] | None:
+            qualified = qualified_by_key.get(key)
+            if qualified is not None and qualified in found_qualified:
+                return qualified
+            sources_with_uid = bare_sources_by_uid.get(key)
+            if not sources_with_uid:
+                return None
+            if row_source in sources_with_uid:
+                return (row_source, key)
+            visible = sources_with_uid - shadow_sources
+            if len(visible) == 1:
+                return (next(iter(visible)), key)
+            return None
+
         result = []
         for row in rows:
             item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
@@ -553,9 +695,17 @@ class TaskBoardStore:
                 item["omnigent.ai:gone"] = {"at": utc_text(row.gone_at)}
             if row.closed_seen_at is not None and "progressUpdated" not in row.body:
                 item["omnigent.ai:closedSeen"] = utc_text(row.closed_seen_at)
-            unresolved = [uid for uid in row.body.get("relatedTo", {}) if uid not in found]
+            unresolved: list[str] = []
+            related_targets: dict[str, dict[str, str]] = {}
+            for key in row.body.get("relatedTo", {}):
+                if not is_resolved(row.source_id, key):
+                    unresolved.append(key)
+                elif (target := resolve_target(row.source_id, key)) is not None:
+                    related_targets[key] = {"source": target[0], "uid": target[1]}
             if unresolved:
                 item["omnigent.ai:unresolved"] = unresolved
+            if related_targets:
+                item["omnigent.ai:relatedTargets"] = related_targets
             if history:
                 item["omnigent.ai:history"] = histories.get((row.source_id, row.uid), [])
             result.append(item)
@@ -598,20 +748,38 @@ class TaskBoardStore:
                 snapshot=query.snapshot,
                 source_generation=query.source_generation,
                 cursor_pins=cursor.get("pins"),
+                changed_after=query.changed_after if query.source is None else None,
             )
             statement = select(SqlTaskBoardHistory).where(*self._scope(SqlTaskBoardHistory, owner))
             if query.source is not None:
                 statement = statement.where(SqlTaskBoardHistory.source_id == query.source)
+            elif not pins:
+                return [], None
+            else:
+                statement = statement.where(SqlTaskBoardHistory.source_id.in_(pins))
             if query.uid is not None:
                 statement = statement.where(SqlTaskBoardHistory.uid == query.uid)
             if query.changed_after is not None:
+                bound = utc_timestamp(query.changed_after)
+                item_changed: Any = SqlTaskBoardItem.changed_at >= bound
+                if query.source is None:
+                    visible_subq = (
+                        select(SqlTaskBoardSource.snapshot_state["visible_since"].as_float())
+                        .where(
+                            SqlTaskBoardSource.workspace_id == SqlTaskBoardItem.workspace_id,
+                            SqlTaskBoardSource.owner_id == SqlTaskBoardItem.owner_id,
+                            SqlTaskBoardSource.source_id == SqlTaskBoardItem.source_id,
+                        )
+                        .scalar_subquery()
+                    )
+                    item_changed = or_(item_changed, visible_subq >= bound)
                 statement = statement.where(
                     select(SqlTaskBoardItem.uid)
                     .where(
                         *self._scope(SqlTaskBoardItem, owner),
                         SqlTaskBoardItem.source_id == SqlTaskBoardHistory.source_id,
                         SqlTaskBoardItem.uid == SqlTaskBoardHistory.uid,
-                        SqlTaskBoardItem.changed_at >= utc_timestamp(query.changed_after),
+                        item_changed,
                     )
                     .exists()
                 )
@@ -667,9 +835,11 @@ class TaskBoardStore:
         source_generation: str | None = None,
     ) -> list[dict[str, Any]]:
         def read(session: Session) -> list[dict[str, Any]]:
-            guard_sources(
+            pins = guard_sources(
                 session, owner, source, snapshot=snapshot, source_generation=source_generation
             )
+            if source is None and not pins:
+                return []
             closed_text = SqlTaskBoardItem.body["progressUpdated"].as_string()
             statement = select(
                 SqlTaskBoardItem.source_id, closed_text, SqlTaskBoardItem.closed_seen_at
@@ -680,6 +850,8 @@ class TaskBoardStore:
             )
             if source is not None:
                 statement = statement.where(SqlTaskBoardItem.source_id == source)
+            else:
+                statement = statement.where(SqlTaskBoardItem.source_id.in_(pins))
             counts: dict[tuple[str, str], int] = {}
             for source_id, supplied, seen_at in session.execute(statement):
                 closed = (
@@ -724,8 +896,22 @@ class TaskBoardStore:
 
         return run_write_transaction(self._writes, "delete_task_source", remove)
 
-    def list_sources(self, owner: str) -> list[dict[str, Any]]:
+    def list_sources(self, owner: str, *, source: str | None = None) -> list[dict[str, Any]]:
         def read(session: Session) -> list[dict[str, Any]]:
+            statement = select(SqlTaskBoardSource).where(
+                *self._scope(SqlTaskBoardSource, owner),
+                SqlTaskBoardSource.source_id != "",
+            )
+            if source is not None:
+                statement = statement.where(SqlTaskBoardSource.source_id == source)
+            sources = [
+                row
+                for row in session.scalars(statement.order_by(SqlTaskBoardSource.source_id))
+                if source is not None or not is_shadow(row)
+            ]
+            if not sources:
+                return []
+            source_ids = [row.source_id for row in sources]
             counts: dict[str, dict[str, int]] = {}
             for source_id, progress, gone_at, count in session.execute(
                 select(
@@ -734,7 +920,10 @@ class TaskBoardStore:
                     SqlTaskBoardItem.gone_at,
                     func.count(),
                 )
-                .where(*self._scope(SqlTaskBoardItem, owner))
+                .where(
+                    *self._scope(SqlTaskBoardItem, owner),
+                    SqlTaskBoardItem.source_id.in_(source_ids),
+                )
                 .group_by(
                     SqlTaskBoardItem.source_id,
                     SqlTaskBoardItem.progress,
@@ -762,14 +951,7 @@ class TaskBoardStore:
                     "issues": row.issues,
                     "snapshot": source_pin(row),
                 }
-                for row in session.scalars(
-                    select(SqlTaskBoardSource)
-                    .where(
-                        *self._scope(SqlTaskBoardSource, owner),
-                        SqlTaskBoardSource.source_id != "",
-                    )
-                    .order_by(SqlTaskBoardSource.source_id)
-                )
+                for row in sources
             ]
 
         return self._read("read_task_sources", read)

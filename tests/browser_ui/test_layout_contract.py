@@ -56,6 +56,154 @@ _SETTINGS = {
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_task_board_status_and_detail_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    browser_contract.json(
+        "/v1/info", {"task_board_enabled": True, "single_user": True, "features": {}}
+    )
+    title = "Review the retry policy for uploads interrupted by a slow connection"
+    task = {
+        "uid": "retry",
+        "title": title,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:waiting": {
+            "on": "user",
+            "note": "Choose the maximum number of retry attempts.",
+        },
+        "omnigent.ai:sourceFields": {"team": {"label": "Team", "value": "File transfers"}},
+    }
+    browser_contract.json(
+        "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
+    )
+    browser_contract.json("/v1/me/tasks", {"entries": [task], "updated": task["updated"]})
+    browser_contract.json("/v1/me/tasks/item", task)
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+    band = page.get_by_role("region", name="Status", exact=True)
+    waiting = band.get_by_role("button", name="1 Waiting on me")
+    expect(waiting).to_have_css("cursor", "pointer")
+    expect(waiting.get_by_text("1 item", exact=True)).to_be_visible()
+    assert_layout(band, f"task-board-status-{width}", Path(output_path))
+    waiting.click()
+    panel = page.get_by_role("region", name="Waiting on me")
+    trigger = panel.get_by_role("button", name=re.compile("Choose the maximum number"))
+    trigger.click()
+    side = page.get_by_role("complementary", name="Selected item details")
+    detail = side.get_by_role("region", name=f"Details: {title}")
+    expect(detail.get_by_text("Choose the maximum number of retry attempts.")).to_be_visible()
+    detail.get_by_text("More details", exact=True).click()
+    expect(detail.get_by_text("File transfers")).to_be_visible()
+    close = detail.get_by_role("button", name=f"Close details for {title}")
+    expect(close).to_have_attribute("title", title)
+    expect(close).to_have_css("text-overflow", "ellipsis")
+    assert_layout(detail, f"task-board-detail-{width}", Path(output_path))
+    page.screenshot(
+        path=str(Path(output_path) / f"task-board-session-{width}.png"), full_page=True
+    )
+    close.click()
+    expect(detail).to_have_count(0)
+    expect(trigger).to_be_focused()
+
+    projects = [
+        {
+            "id": f"project-{index}",
+            "name": f"Transfer project {index} · "
+            "Release readiness, interrupted uploads and cross-environment recovery checks",
+        }
+        for index in range(7)
+    ]
+    reply_states = [
+        "needs_reply",
+        "done_for_review",
+        "unknown",
+        "background_running",
+        None,
+        None,
+        None,
+    ]
+    session_rows = [
+        {
+            "id": f"session-{index}",
+            "project_id": project["id"],
+            "title": f"Recovery {index}",
+            "status": "idle",
+            "reply_state": reply_state,
+        }
+        for index, (project, reply_state) in enumerate(zip(projects, reply_states, strict=True))
+    ]
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {"version": 1, "settings": {"task_board": {"replyTier": True}}},
+    }
+    task["omnigent.ai:workedBy"] = [{"session": "session-0", "from": task["updated"]}]
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    browser_contract.json("/v1/sessions/projects", projects)
+    browser_contract.json(
+        "/v1/sessions",
+        lambda request: list_payload([] if "archived_only" in request.url else session_rows),
+    )
+    for row in session_rows:
+        browser_contract.json(f"/v1/sessions/{row['id']}", row)
+    page.reload()
+    waiting = band.get_by_role("button", name="2 Waiting on me")
+    expect(waiting.get_by_text("2 items", exact=True)).to_be_visible()
+    waiting.click()
+    reply_name = re.compile("Recovery 0.*Waiting for your reply")
+    reply_row = panel.get_by_role("listitem").filter(has=page.get_by_role("link", name=reply_name))
+    reply = reply_row.get_by_role("link", name=reply_name)
+    expect(reply).to_have_attribute("href", "/c/session-0")
+    expect(reply).to_have_attribute("target", "_blank")
+    resume = reply_row.get_by_role("link", name="Resume in a new session")
+    expect(resume).to_have_attribute("href", re.compile(r"^/\?prompt=Review\+the\+retry\+policy"))
+    expect(resume).to_have_attribute("target", "_blank")
+    expect(panel.get_by_text("Ready for your review", exact=True)).to_have_count(2)
+    expect(panel.get_by_role("link", name=re.compile("Recovery 3"))).to_have_count(0)
+    assert_layout(panel, f"task-board-reply-tiers-{width}", Path(output_path))
+    panel.screenshot(path=str(Path(output_path) / f"task-board-reply-tiers-{width}.png"))
+    if width == 390:
+        panel.get_by_text("Ready for your review", exact=True).last.scroll_into_view_if_needed()
+        panel.screenshot(path=str(Path(output_path) / "task-board-reply-tiers-scrolled-390.png"))
+    waiting.click()
+    tree = page.get_by_role("region", name="Sessions", exact=True)
+    expect(tree.get_by_role("heading", name=projects[0]["name"])).to_be_visible()
+    expect(
+        tree.get_by_role("button", name="Session details: Recovery 0")
+    ).to_have_accessible_description("Waiting for your reply")
+    pane = tree.locator(".tb-fixed-pane-body").first
+    next_page = tree.get_by_role("button", name="Next page", exact=True)
+    page.mouse.move(0, 0)
+    tree.screenshot(path=str(Path(output_path) / f"task-board-session-tree-{width}.png"))
+    seen = set()
+    for _ in projects:
+        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1"), pane.evaluate(
+            "pane => [pane.scrollHeight, pane.clientHeight]"
+        )
+        seen.update(
+            pane.locator(".tb-session-line.root").evaluate_all(
+                "rows => rows.map(row => row.dataset.sessionId)"
+            )
+        )
+        if next_page.is_disabled():
+            break
+        next_page.click()
+    assert seen == {row["id"] for row in session_rows}
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 def test_usage_pool_spend_layout(
     page: Page,
     appearance_url: str,

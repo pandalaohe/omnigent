@@ -72,9 +72,9 @@ import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
 import { useSearchParams } from "@/lib/routing";
-import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
+import { MESSAGE_QUERY_PARAM, MESSAGE_REQUEST_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
-import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
+import { ELICITATION_QUERY_PARAM, useMessageDeepLink } from "@/hooks/useMessageDeepLink";
 import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
 import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import { ChatPlanAccordion } from "@/shell/ChatPlanAccordion";
@@ -552,6 +552,22 @@ function TranscriptImpl({
   const disableVirtualization = nativeFindConversationId === display.conversationId;
   const [searchParams] = useSearchParams();
   const messageId = searchParams.get(MESSAGE_QUERY_PARAM);
+  const elicitationId = searchParams.get(ELICITATION_QUERY_PARAM);
+  const pendingElicitationReady =
+    !!elicitationId &&
+    display.pendingElicitations.some((item) => item.elicitationId === elicitationId);
+
+  // Once a request is found, keep the restoration override until this URL/session changes.
+  const [jumpedRequest, setJumpedRequest] = useState<string | null>(null);
+  const requestKey = JSON.stringify([
+    conversationId,
+    messageId,
+    elicitationId,
+    searchParams.get(MESSAGE_REQUEST_PARAM),
+  ]);
+  if (jumpedRequest !== null && jumpedRequest !== requestKey) setJumpedRequest(null);
+  const onElicitationLocated = useCallback(() => setJumpedRequest(requestKey), [requestKey]);
+  const requestOverride = jumpedRequest === requestKey ? elicitationId : null;
 
   // Virtualizer-derived geometry (scroll handle, active turn, range nonce),
   // published by VirtualBubbleList. The rail reads the active turn and the
@@ -622,6 +638,8 @@ function TranscriptImpl({
     root: scroller?.el,
     ensureMessageVisible: ensureItemVisible,
     ready: display.conversationId === conversationId && !!scroller?.el && !!scrollToItemRef.current,
+    pendingElicitationReady,
+    onElicitationLocated,
     rangeNonce: spacerMeasureNonce,
   });
 
@@ -772,7 +790,7 @@ function TranscriptImpl({
                     hasTasks={display.hasTasks}
                     loadingMoreHistory={display.loadingMoreHistory}
                     disableVirtualization={disableVirtualization}
-                    messageId={messageId}
+                    messageId={messageId ?? requestOverride}
                     onGeometryChange={onGeometryChange}
                     pinRef={bottomPinRef}
                   />
@@ -790,20 +808,11 @@ function TranscriptImpl({
                 {/* Pending elicitation cards render last, below status rows, so a
                 status row appearing or disappearing never moves the question. */}
                 {display.pendingElicitations.map((item) => (
-                  <Message
+                  <PendingElicitationMessage
                     key={item.elicitationId}
-                    from="assistant"
-                    className="max-w-full"
-                    data-testid="bottom-elicitation"
-                    data-message-id={item.elicitationId}
-                  >
-                    <MessageContent className="w-full">
-                      <ElicitationCard
-                        item={item}
-                        keyboardActive={item.elicitationId === display.keyboardActiveElicitationId}
-                      />
-                    </MessageContent>
-                  </Message>
+                    item={item}
+                    keyboardActive={item.elicitationId === display.keyboardActiveElicitationId}
+                  />
                 ))}
               </>
             )}
@@ -2348,6 +2357,24 @@ export function useChatFindShortcut({
       window.removeEventListener(CHAT_FIND_REQUEST_EVENT, handleRequest);
     };
   }, [enabled, open, showTerminal, findInputRef, onChatFind, onCloseFind, onNativeFind]);
+}
+
+function PendingElicitationMessage(props: Parameters<typeof ElicitationCard>[0]) {
+  const id = props.item.elicitationId;
+  const flashing = useChatStore((state) => state.flashItemId === id);
+  return (
+    <Message
+      from="assistant"
+      className="max-w-full"
+      data-testid="bottom-elicitation"
+      data-message-id={id}
+      data-elicitation-id={id}
+    >
+      <MessageContent className={cn("w-full", flashing && "animate-message-highlight rounded-lg")}>
+        <ElicitationCard {...props} />
+      </MessageContent>
+    </Message>
+  );
 }
 
 export const Transcript = memo(TranscriptImpl);

@@ -23,6 +23,7 @@ import {
   useBoardQuotaCosts,
   useBoardSchedule,
   useBoardSessions,
+  useBoardPromptSessions,
   useBoardSilentSessions,
   useBoardSystem,
 } from "./taskBoardNative";
@@ -38,10 +39,18 @@ import { TaskBoardHostsBand, TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { TaskBoardDetail, BoardDate, taskTitle } from "./TaskBoardDetail";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
 import { TaskBoardSearch } from "./TaskBoardSearch";
-import { TaskBoardSessions } from "./TaskBoardSessions";
+import {
+  sessionPanelId,
+  sessionIdForPanel,
+  TaskBoardSessionDetail,
+  TaskBoardSessions,
+} from "./TaskBoardSessions";
 import { formatNumber, t } from "./taskBoardText";
 
 import { TaskBoardActivity } from "./TaskBoardActivity";
+import { useBoardFilters } from "./BoardFilterBar";
+import { SidePanel, useBoardSidePanel } from "./SidePanel";
+import { BoardLegend } from "./boardTags";
 
 function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
   return (
@@ -80,6 +89,10 @@ function TaskBoardContent({
     quota = useBoardQuota(),
     schedule = useBoardSchedule();
   const appearance = useBoardAppearance(preferences);
+  const boardFilters = useBoardFilters();
+  const detailReturnTarget = useRef<HTMLDivElement>(null);
+  const sidePanel = useBoardSidePanel(detailReturnTarget);
+  const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
   const [taskSelection, setTaskSelection] = useState<string[]>([]);
   const [panel, setPanel] = useState<
@@ -91,10 +104,23 @@ function TaskBoardContent({
     sessions = sessionsQuery.data ?? [];
   const selected =
     selectedTask && tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
+  const linkedIndex =
+    sidePanel.item === null ? -1 : tasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
+  const linkedTask = tasks[linkedIndex];
+  const panelSessionId = sessionIdForPanel(sidePanel.item);
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
-  const attention = boardAttention(tasks, sessions, silentIds);
-  const waiting = attention.waiting.length,
+  const prompts = useBoardPromptSessions(sessions);
+  const attention = boardAttention(
+    tasks,
+    prompts.sessions,
+    silentIds,
+    undefined,
+    preferences.replyTier,
+  );
+  const waiting = attention.waiting.filter(
+      (row) => !row.placeholder && row.state !== "forReview",
+    ).length,
     exceptions = attention.anomalies.length;
   const running = attention.running;
   const selectedRows =
@@ -124,8 +150,12 @@ function TaskBoardContent({
       onClose={closeDetail}
     />
   );
-  return (
-    <div className={`tb-page ${appearance.dark ? "dark" : ""}`} style={appearance.style}>
+  const board = (
+    <div
+      className={`tb-page ${appearance.dark ? "dark" : ""}`}
+      ref={detailReturnTarget}
+      tabIndex={-1}
+    >
       <header className="tb-page-header">
         <nav className="tb-view-tabs" aria-label={t("board.views")}>
           <Segmented
@@ -153,6 +183,7 @@ function TaskBoardContent({
           />
         </nav>
         <div className="tb-header-controls">
+          {preferences.view !== "settings" && <BoardLegend />}
           <BoardClock />
           <BoardAppearanceControls preferences={preferences} update={updatePreferences} />
           <button
@@ -176,38 +207,51 @@ function TaskBoardContent({
                 ["exceptions", CircleAlertIcon, exceptions, "tb-exceptions"],
                 ["running", ActivityIcon, running.length, "tb-running"],
               ] as const
-            ).map(([id, Icon, count, color]) => (
-              <button
-                type="button"
-                key={id}
-                className={count ? color : ""}
-                onClick={() => setPanel(panel === id ? null : id)}
-                aria-expanded={panel === id}
-                aria-label={t("band.count", { count, label: t(`band.${id}`) })}
-              >
-                <strong>{formatNumber(count)}</strong>
-                <span>
+            ).map(([id, Icon, count, color]) => {
+              const exception = attention.anomalies[0];
+              const preview =
+                sessionsQuery.isError || tasksQuery.isError || (id === "waiting" && prompts.failed)
+                  ? t("band.unavailable")
+                  : id === "waiting"
+                    ? attention.waiting[0]?.text ||
+                      t(prompts.loading ? "board.loading" : "band.noWaiting")
+                    : id === "exceptions"
+                      ? exception
+                        ? t("band.exceptionPreview", {
+                            title: exception.caption,
+                            text: exception.text,
+                          })
+                        : t("band.noExceptions")
+                      : running.length
+                        ? t("band.runningPreview", {
+                            tools: formatNumber(running.filter((row) => row.toolRunning).length),
+                            idle: formatNumber(attention.idle),
+                          })
+                        : t("band.noRunning");
+              return (
+                <button
+                  type="button"
+                  key={id}
+                  className={count ? color : ""}
+                  onClick={() => setPanel(panel === id ? null : id)}
+                  aria-expanded={panel === id}
+                  aria-label={t("band.count", { count, label: t(`band.${id}`) })}
+                  title={t(`band.help.${id}`)}
+                >
                   <b>
                     <Icon className="size-3.5" />
                     {t(`band.${id}`)}
                   </b>
-                  <small>
-                    {sessionsQuery.isError || tasksQuery.isError
-                      ? t("band.unavailable")
-                      : id === "waiting"
-                        ? attention.waiting[0]?.text || t("band.noWaiting")
-                        : id === "exceptions"
-                          ? attention.anomalies[0]?.text || t("band.noExceptions")
-                          : running.length
-                            ? t("band.runningPreview", {
-                                tools: running.filter((row) => row.toolRunning).length,
-                                idle: attention.idle,
-                              })
-                            : t("band.noRunning")}
-                  </small>
-                </span>
-              </button>
-            ))}
+                  <strong>
+                    {t(id === "running" ? "band.sessionTotal" : "band.itemTotal", {
+                      count,
+                      number: formatNumber(count),
+                    })}
+                  </strong>
+                  <small title={preview}>{preview}</small>
+                </button>
+              );
+            })}
           </div>
         </section>
         <TaskBoardQuotaBand
@@ -254,12 +298,14 @@ function TaskBoardContent({
               {t("detail.close")}
             </Button>
           </header>
-          {!selectedRows.length && <p>{t("waiting.empty")}</p>}
+          {!selectedRows.length && (
+            <p>{t(panel === "waiting" && prompts.loading ? "board.loading" : "waiting.empty")}</p>
+          )}
           <TaskBoardAttention
-            inlineDetail={inlineDetail}
             key={panel}
             rows={selectedRows}
-            onSelect={select}
+            sidePanel={sidePanel}
+            orderable={panel === "waiting"}
           />
         </section>
       )}
@@ -298,6 +344,7 @@ function TaskBoardContent({
             }
             key={view}
             view={view}
+            boardControls={boardControls}
             hiddenSources={view === "history" ? preferences.hiddenSources : []}
             sourceCaches={tasksQuery.data?.sourceCaches}
             sources={tasksQuery.data?.sources}
@@ -314,6 +361,7 @@ function TaskBoardContent({
           storage={storage}
           sources={sources}
           accounts={quota.data?.accounts ?? []}
+          hosts={system.data?.hosts ?? []}
         />
       )}
       {(preferences.view === "sessions" || preferences.view === "routes") &&
@@ -322,11 +370,11 @@ function TaskBoardContent({
             <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
           ) : (
             <TaskBoardSessions
-              inlineDetail={panel ? undefined : inlineDetail}
               sessions={sessions}
               tasks={tasks}
+              replyTier={preferences.replyTier}
               sourceCaches={tasksQuery.data?.sourceCaches}
-              onSelect={select}
+              sidePanel={sidePanel}
               onView={(view) => updatePreferences({ view })}
             />
           )
@@ -335,6 +383,7 @@ function TaskBoardContent({
           <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
         ) : (
           <TaskBoardRoutes
+            boardControls={boardControls}
             sourceCaches={tasksQuery.data?.sourceCaches}
             sessions={sessions}
             tasks={tasks.filter(
@@ -376,6 +425,62 @@ function TaskBoardContent({
             </ul>
           </section>
         )}
+    </div>
+  );
+  return (
+    <div
+      className={`tb-side-panel-layout ${appearance.dark ? "dark" : ""}`}
+      style={appearance.style}
+    >
+      {board}
+      <SidePanel
+        controller={sidePanel}
+        title={t("sidePanel.title")}
+        onStep={(direction) => {
+          if (panelSessionId) {
+            const visible = [
+              ...new Set(
+                Array.from(
+                  detailReturnTarget.current?.querySelectorAll<HTMLElement>(
+                    ".tb-session-line[data-session-id]",
+                  ) ?? [],
+                  (row) => row.dataset.sessionId!,
+                ),
+              ),
+            ];
+            const index = visible.indexOf(panelSessionId);
+            const next = index >= 0 ? visible[index + direction] : undefined;
+            if (next) sidePanel.open(sessionPanelId(next));
+          } else {
+            const task = tasks[linkedIndex + direction];
+            if (task) sidePanel.open(taskIdentity(task));
+          }
+        }}
+      >
+        {panelSessionId ? (
+          <TaskBoardSessionDetail
+            sessionId={panelSessionId}
+            sessions={prompts.sessions}
+            tasks={tasks}
+            sourceCaches={tasksQuery.data?.sourceCaches}
+            sidePanel={sidePanel}
+          />
+        ) : linkedTask ? (
+          <TaskBoardDetail
+            inSidePanel
+            task={linkedTask}
+            sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
+            tasks={tasks}
+            sessions={prompts.sessions}
+            onSelect={(task) => sidePanel.open(taskIdentity(task))}
+            onClose={sidePanel.close}
+          />
+        ) : tasksQuery.isPending ? (
+          <Spinner aria-label={t("board.loading")} />
+        ) : (
+          <p>{t("sidePanel.missing")}</p>
+        )}
+      </SidePanel>
     </div>
   );
 }

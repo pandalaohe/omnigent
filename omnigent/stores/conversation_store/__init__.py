@@ -1518,6 +1518,17 @@ class ConversationStore(ABC):
             for cid, conv in self.get_conversations(conversation_ids).items()
         }
 
+    def get_conversation_labels(
+        self, conversation_id: str, *, keys: tuple[str, ...]
+    ) -> dict[str, str]:
+        """Read selected labels without hydrating the conversation."""
+        conv = self.get_conversation(conversation_id)
+        return {key: conv.labels[key] for key in keys if key in conv.labels} if conv else {}
+
+    def response_start_position(self, conversation_id: str, response_id: str) -> int | None:
+        """Return the durable position of a response's first item."""
+        raise NotImplementedError
+
     @abstractmethod
     def list_child_conversation_ids_by_parent(
         self,
@@ -1551,6 +1562,16 @@ class ConversationStore(ABC):
         )
         return sum(
             child is not None and not child.archived and child.sub_agent_name is None
+            for child in self.get_conversations(ids).values()
+        )
+
+    def has_active_direct_child(self, parent_conversation_id: str) -> bool:
+        """Whether an unarchived direct child is durably running or waiting."""
+        ids = self.list_child_conversation_ids_by_parent([parent_conversation_id]).get(
+            parent_conversation_id, []
+        )
+        return any(
+            not child.archived and child.live_status in ("running", "waiting")
             for child in self.get_conversations(ids).values()
         )
 
@@ -1621,6 +1642,7 @@ class ConversationStore(ABC):
         type: str | None = None,
         *,
         before_position: int | None = None,
+        response_id: str | None = None,
     ) -> PagedList[ConversationItem]:
         """
         Return items in a conversation with cursor-based pagination.
@@ -1644,6 +1666,7 @@ class ConversationStore(ABC):
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
         :param before_position: Exclusive transcript position bound captured by a turn event.
+        :param response_id: Restrict items to this turn when provided.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         :raises omnigent.errors.StaleCursorError: If the ``after``/``before``

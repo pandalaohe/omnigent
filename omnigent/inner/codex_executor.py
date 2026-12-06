@@ -1502,6 +1502,7 @@ def _apply_codex_current_route(
         picker_keys = {
             "model",
             "model_catalog_json",
+            "openai_base_url",
             "profile",
             "profiles",
             "model_provider",

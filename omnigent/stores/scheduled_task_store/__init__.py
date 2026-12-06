@@ -290,6 +290,13 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
+    @abstractmethod
+    def list_session_wakes(
+        self, session_id: str, *, reminder_due_by: int
+    ) -> builtins.list[ScheduledTask]:
+        """Return active timers and potentially due reminders targeting one session."""
+        ...
+
     def list_inbox_failures(
         self,
         *,

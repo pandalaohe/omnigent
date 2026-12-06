@@ -278,7 +278,7 @@
       ],
       "propertyNames": {
         "not": {
-          "pattern": "^omnigent\\.ai:(?:source|gone|closedSeen|unresolved)$"
+          "pattern": "^omnigent\\.ai:(?:source|gone|closedSeen|unresolved|relatedTargets)$"
         }
       },
       "properties": {
@@ -830,6 +830,12 @@
         },
         "archived": {
           "type": "boolean"
+        },
+        "host": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string",
+          "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f])(?=[\\s\\S]*\\S)[\\s\\S]+$"
         },
         "versionLabel": {
           "maxLength": 128,

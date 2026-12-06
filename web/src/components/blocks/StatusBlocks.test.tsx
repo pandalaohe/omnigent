@@ -4,6 +4,7 @@ import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { copyText } from "@/lib/clipboard";
 import { getSessionSignInLink } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
 import { ErrorBanner, PolicyDeniedBanner, RoutingDecisionCard } from "./StatusBlocks";
@@ -59,6 +60,84 @@ const RATE_LIMIT_ERROR = [
 
 describe("ErrorBanner", () => {
   beforeEach(() => vi.mocked(copyText).mockClear());
+
+  it("turns a pending send into a neutral notice with one draft-restore action", () => {
+    vi.useFakeTimers();
+    const conversationId = "native-session";
+    const stableId = "send-1";
+    const deadline = Date.now() + 200;
+    useChatStore.setState({
+      conversationId,
+      blocks: [
+        {
+          type: "error",
+          ctx: { itemId: null, responseId: "", agent: null, turn: 0, depth: 0, timestamp: 0 },
+          code: "native_input_delivery_pending",
+          source: "",
+          message: "ship it",
+          level: "info",
+          unansweredSend: { stableId, deadline, draft: { text: "ship it", files: [] } },
+        },
+      ],
+    });
+    const onRetry = vi.fn();
+    try {
+      render(
+        <ErrorBanner
+          message="ship it"
+          code="native_input_delivery_pending"
+          source=""
+          title="Sending…"
+          level="info"
+          onRetry={onRetry}
+          sendRecovery={{ stableId, deadline, refused: false }}
+        />,
+      );
+      expect(screen.getByText("Sending…")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Restore draft" })).toBeNull();
+
+      act(() => vi.advanceTimersByTime(200));
+
+      expect(screen.getByTestId("error-pill")).toHaveAttribute("data-level", "info");
+      expect(screen.getByText("Message delivery is unconfirmed")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Restore draft" }));
+      expect(useChatStore.getState().failedSendDraft).toMatchObject({ stableId, text: "ship it" });
+      expect(onRetry).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+      useChatStore.setState({ conversationId: null, failedSendDraft: null, blocks: [] });
+      conversationRegistry.release(conversationId);
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates the recovery banner when its effect first runs after expiry", () => {
+    vi.useFakeTimers();
+    const deadline = Date.now() + 20;
+    const now = vi.spyOn(Date, "now");
+    now.mockReturnValueOnce(deadline - 1).mockReturnValue(deadline);
+    try {
+      useChatStore.setState({ conversationId: "restored-session" });
+      render(
+        <ErrorBanner
+          message="message"
+          code="native_input_delivery_pending"
+          source=""
+          title="Sending…"
+          level="info"
+          onRetry={vi.fn()}
+          sendRecovery={{ stableId: "message", deadline, refused: false }}
+        />,
+      );
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByRole("button", { name: "Restore draft" })).toBeInTheDocument();
+    } finally {
+      now.mockRestore();
+      useChatStore.setState({ conversationId: null });
+      conversationRegistry.release("restored-session");
+      vi.useRealTimers();
+    }
+  });
 
   it("renders compact by default and expands labeled message content", () => {
     render(

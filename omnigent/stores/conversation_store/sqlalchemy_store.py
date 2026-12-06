@@ -2772,6 +2772,23 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         return result
 
+    def get_conversation_labels(
+        self, conversation_id: str, *, keys: tuple[str, ...]
+    ) -> dict[str, str]:
+        with self._conv_session("read_conversation_labels") as session:
+            return _fetch_labels(session, conversation_id, keys=keys)
+
+    def response_start_position(self, conversation_id: str, response_id: str) -> int | None:
+        item = SqlConversationItem
+        with self._conv_session("read_response_start_position") as session:
+            return session.scalar(
+                select(func.min(item.position)).where(
+                    item.workspace_id == current_workspace_id(),
+                    item.conversation_id == conversation_id,
+                    item.response_id == response_id,
+                )
+            )
+
     def list_child_conversation_ids_by_parent(
         self,
         parent_conversation_ids: list[str],
@@ -2852,6 +2869,37 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Legacy AP rows with no metadata are unnamed by definition.
             count += len(batch) - len(rows)
         return count
+
+    def has_active_direct_child(self, parent_conversation_id: str) -> bool:
+        workspace_id = current_workspace_id()
+        children = select(SqlConversation.id).where(
+            SqlConversation.workspace_id == workspace_id,
+            SqlConversation.parent_conversation_id == parent_conversation_id,
+            SqlConversation.archived.is_(False),
+        )
+        active = select(SqlConversationMetadata.id).where(
+            SqlConversationMetadata.workspace_id == workspace_id,
+            SqlConversationMetadata.live_status.in_(
+                encode_session_live_status(status) for status in ("running", "waiting")
+            ),
+        )
+        if self._conv_engine is self._engine:
+            with self._session("has_active_direct_child") as session:
+                return (
+                    session.scalar(active.where(SqlConversationMetadata.id.in_(children)).limit(1))
+                    is not None
+                )
+
+        with self._conv_session("read_direct_child_ids") as ap_session:
+            ids = list(ap_session.scalars(children))
+        with self._session("has_active_direct_child") as session:
+            return any(
+                session.scalar(
+                    active.where(SqlConversationMetadata.id.in_(ids[start : start + 500])).limit(1)
+                )
+                is not None
+                for start in range(0, len(ids), 500)
+            )
 
     def list_child_conversation_ids_page(
         self,
@@ -6570,6 +6618,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         type: str | None = None,
         *,
         before_position: int | None = None,
+        response_id: str | None = None,
     ) -> PagedList[ConversationItem]:
         """
         List items in a conversation with cursor-based pagination.
@@ -6625,6 +6674,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversationItem.position < before_position)
             if type is not None:
                 stmt = stmt.where(SqlConversationItem.type == encode_item_type(type))
+            if response_id is not None:
+                stmt = stmt.where(SqlConversationItem.response_id == response_id)
             if after:
                 after_pos = self._resolve_item_cursor_position(session, conversation_id, after)
                 # "after" = further in sort direction
@@ -13116,6 +13167,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # it, and inheriting the repo labels would re-clone the source's
             # repos even into a fork asked for empty.
             source_labels = _fetch_labels(session, source_conversation_id)
+            from omnigent.server.session_reply_state import REPLY_STATE_KEYS
+
             source_workspace_missing = (
                 source_labels.get("omnigent.last_task_error_code") == ErrorCode.WORKSPACE_MISSING
             )
@@ -13129,6 +13182,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _INSTANCE_SCOPED_LABEL_KEYS
                     | _FORK_ONLY_DROPPED_LABEL_KEYS
                     | dropped_label_keys
+                    | REPLY_STATE_KEYS
                 )
                 and not key.startswith(f"{PINNED_LABEL_KEY}.")
                 and not key.startswith(f"{TOUCHED_LABEL_KEY}.")

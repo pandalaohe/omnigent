@@ -24,6 +24,7 @@ from omnigent.server.task_board.models import (
     WriteOutcome,
     task_progress,
     utc_sort_key,
+    utc_text,
     utc_timestamp,
 )
 
@@ -42,6 +43,26 @@ def digest(value: Any) -> str:
         return hashlib.sha256(rfc8785.dumps(value)).hexdigest()
     except (rfc8785.CanonicalizationError, UnicodeError):
         raise ReportError("bad_value", "snapshot", "Value cannot be canonicalized") from None
+
+
+def is_shadow(source: SqlTaskBoardSource) -> bool:
+    return bool((source.snapshot_state or {}).get("shadow"))
+
+
+def is_snapshot(source: SqlTaskBoardSource) -> bool:
+    return bool((source.snapshot_state or {}).get("phase"))
+
+
+def _apply_shadow(state: dict[str, Any], group: dict[str, Any] | None) -> dict[str, Any]:
+    if group is None or "omnigent.ai:shadow" not in group:
+        return state
+    updated = dict(state)
+    if group["omnigent.ai:shadow"] is True:
+        updated["shadow"] = True
+        updated.pop("visible_since", None)
+    elif group["omnigent.ai:shadow"] is False:
+        updated.pop("shadow", None)
+    return updated
 
 
 def source_pin(source: SqlTaskBoardSource) -> dict[str, Any]:
@@ -84,9 +105,14 @@ def guard_sources(
     pins = {}
     for row in rows:
         pin = source_pin(row)
+        if source_id is None:
+            if is_shadow(row):
+                continue
+            if is_snapshot(row) and (pin["phase"] != "published" or changed_after is not None):
+                continue
         if source_generation and pin["sourceGeneration"] != source_generation:
             conflict("source_generation_changed", "source_generation")
-        if row.snapshot_state:
+        if is_snapshot(row):
             if changed_after is not None:
                 raise ReportError("bad_value", "changed_after", "Snapshots require a full read")
             if pin["phase"] != "published":
@@ -155,15 +181,23 @@ def apply_snapshot(
     source: SqlTaskBoardSource,
     report: Report,
     apply_delta: Callable[[Report], WriteOutcome],
+    *,
+    timestamp: float | None = None,
 ) -> WriteOutcome:
     group = report.group or {}
     display = group.get("omnigent.ai:sourceDisplay", {})
     header = display.get("snapshot")
     state = dict(source.snapshot_state or {})
     if header is None:
-        if state:
+        if state.get("phase"):
             conflict("snapshot_required")
-        return apply_delta(report)
+        was_shadow = bool(state.get("shadow"))
+        outcome = apply_delta(report)
+        updated = _apply_shadow(state, report.group)
+        if was_shadow and not updated.get("shadow") and timestamp is not None:
+            updated["visible_since"] = utc_timestamp(utc_text(timestamp))
+        source.snapshot_state = updated or None
+        return outcome
     if "omnigent.ai:complete" in group:
         raise ReportError("bad_value", "omnigent.ai:complete", "Snapshots use explicit removals")
     pin = source_pin(source)
@@ -176,7 +210,9 @@ def apply_snapshot(
             and header.get("sourceGeneration") is None
         )
         if not initial_retry and (
-            operation != "begin" or state or header.get("sourceGeneration") is not None
+            operation != "begin"
+            or bool(state.get("phase"))
+            or header.get("sourceGeneration") is not None
         ):
             conflict("source_generation_changed", "snapshot.sourceGeneration")
     request_hash = digest(group)
@@ -224,6 +260,11 @@ def apply_snapshot(
                 raise ReportError(
                     "bad_value", "releases.source", "Release source must match report source"
                 )
+        shadow = (
+            group["omnigent.ai:shadow"] is True
+            if "omnigent.ai:shadow" in group
+            else bool(state.get("shadow"))
+        )
         state = {
             "phase": "staging",
             "id": header["id"],
@@ -234,6 +275,8 @@ def apply_snapshot(
             "published": published,
             "counts": state.get("counts"),
         }
+        if shadow:
+            state["shadow"] = True
         receipts = {}
         outcome = SnapshotOutcome()
     else:
@@ -249,6 +292,7 @@ def apply_snapshot(
             outcome = _append(session, source, report, header, state, apply_delta)
         else:
             outcome = _publish(session, source, report, state)
+        state = _apply_shadow(state, group)
     outcome.snapshot = {
         **source_pin(source),
         "id": header["id"],

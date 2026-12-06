@@ -473,6 +473,10 @@
   border-color: var(--tb-bad, #d32852);
   color: var(--tb-bad, #d32852);
 }
+.rt-failed > svg {
+  display: block;
+  margin: auto;
+}
 .rt-held {
   width: 22px;
   height: 22px;
@@ -496,8 +500,10 @@
   border: 4px solid var(--foreground);
   background: var(--card-solid);
   border-radius: 17px;
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
   padding: 0 5px;
 }
 .rt-capsule.queued {
@@ -1484,4 +1490,273 @@
 .rt-summary .user {
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 13%, var(--background));
+}
+.rt-board-routes {
+  container-type: inline-size;
+  min-width: 0;
+}
+
+.rt-board-toolbar,
+.rt-saved-views form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block: 6px;
+}
+
+.rt-board-toolbar label,
+.rt-saved-views input {
+  min-width: 0;
+}
+
+.rt-board-toolbar select {
+  max-width: min(15rem, 48cqi);
+}
+
+.rt-saved-views input {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  max-width: 100%;
+}
+
+.rt-pin-zone {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-block-size: 32px;
+  padding: 5px 8px;
+  margin-top: 8px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.rt-pin-zone .rt-route-stations {
+  flex-basis: 100%;
+}
+
+.rt-pin-zone[data-over],
+.rt-route-lane[data-pinned] {
+  background: var(--muted);
+}
+
+.rt-route-count {
+  margin: 3px 0 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.rt-route-lane {
+  position: relative;
+  min-width: 0;
+}
+
+.rt-route-resting {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(7rem, 12rem) minmax(0, 1fr);
+  align-items: center;
+  block-size: var(--tb-line-unit);
+  box-shadow: inset 0 -1px var(--border);
+}
+
+.rt-route-resting > .rt-route-stations {
+  min-block-size: 0;
+  block-size: 100%;
+  scrollbar-width: none;
+}
+
+.rt-route-label {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rt-route-label h3 {
+  flex: 1;
+  margin: 0 0 0 7px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  font-weight: 600;
+}
+
+.rt-route-stations,
+.rt-route-expanded {
+  display: flex;
+  min-width: 0;
+  gap: 4px;
+  align-items: center;
+  padding-inline: 4px;
+}
+
+.rt-route-stations {
+  overflow-x: auto;
+  scrollbar-width: thin;
+  min-block-size: var(--tb-line-unit);
+}
+
+.rt-route-expanded {
+  flex-wrap: wrap;
+  padding-block: 4px;
+  padding-inline-start: 8px;
+  background: color-mix(in srgb, var(--muted) 50%, transparent);
+}
+
+.rt-route-task {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "task actions" "tags actions";
+  align-items: center;
+  flex: 0 0 auto;
+  min-width: 9rem;
+  max-width: min(21rem, 87cqi);
+  padding-inline: 5px 2px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--background);
+  font-size: 12px;
+}
+
+.rt-route-task-detail {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  grid-area: task;
+  min-width: 0;
+  text-align: start;
+}
+
+.rt-route-task-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rt-route-task time {
+  flex: none;
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+.rt-route-tags {
+  grid-area: tags;
+  display: flex;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.rt-route-tags .tb-tag {
+  display: block;
+  min-width: 0;
+  padding: 0 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.1;
+  font-size: 10px;
+}
+
+.rt-task-actions {
+  display: flex;
+  grid-area: actions;
+  align-items: center;
+}
+
+.rt-drag-handle,
+.rt-route-fold {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-height: 28px;
+  min-width: 26px;
+  border-radius: 4px;
+}
+
+.rt-drag-handle:has(svg.lucide-grip-vertical) {
+  cursor: grab;
+  touch-action: none;
+}
+
+.rt-drag-handle:hover,
+.rt-route-task-detail:hover,
+.rt-route-fold:hover {
+  background: var(--muted);
+}
+
+.rt-route-fold {
+  gap: 4px;
+  padding-inline: 6px;
+  border: 1px dashed var(--border);
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.rt-route-lane[data-dragging],
+.rt-drag-handle[data-dragging] {
+  z-index: 1;
+  opacity: 0.65;
+}
+
+.rt-route-lane[data-dragging] {
+  background: var(--background);
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
+
+.rt-drag-preview {
+  display: inline-block;
+  max-width: min(22rem, 85vw);
+  padding: 4px 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  border: 1px solid var(--ring);
+  border-radius: 5px;
+  background: var(--background);
+  box-shadow: 0 2px 5px rgb(0 0 0 / 20%);
+}
+
+.rt-project-groups .rt-focus-list {
+  display: block;
+  max-height: 40dvh;
+  overflow: auto;
+}
+
+.rt-project-groups .rt-focus-list h3 button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  text-align: start;
+}
+
+.rt-project-groups small {
+  margin-inline-start: auto;
+  color: var(--muted-foreground);
+}
+
+.rt-timeline {
+  margin-top: 8px;
+}
+
+.rt-timeline summary {
+  cursor: pointer;
+}
+
+.rt-board-routes[data-narrow] .rt-route-resting {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(2, var(--tb-line-unit));
+  block-size: calc(2 * var(--tb-line-unit));
+}
+
+.rt-board-routes[data-narrow] .rt-route-resting[data-compact] {
+  grid-template-columns: minmax(5rem, 1fr) minmax(0, auto);
+  grid-template-rows: var(--tb-line-unit);
+  block-size: var(--tb-line-unit);
 }

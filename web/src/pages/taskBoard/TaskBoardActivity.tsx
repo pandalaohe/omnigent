@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { usageRangeQuery } from "@/pages/usageBoard/UsageRangeControl";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
-import { useBoardCadence } from "./taskBoardPreferences";
+import { useBoardCadence, type BoardViewControls } from "./taskBoardPreferences";
 import { sourceHistory, type SourceCache } from "./taskBoardSnapshotData";
 import { readBoardJson, type BoardData, type BoardTask, type TaskSource } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
@@ -26,6 +26,7 @@ export function TaskBoardActivity({
   sourceCaches,
   sources,
   hiddenSources = EMPTY_HIDDEN,
+  boardControls,
 }: {
   view: "log" | "history" | "today";
   tasks: BoardTask[];
@@ -36,6 +37,7 @@ export function TaskBoardActivity({
   sourceCaches?: Record<string, SourceCache>;
   sources?: TaskSource[];
   hiddenSources?: string[];
+  boardControls?: BoardViewControls;
 }) {
   const cadence = useBoardCadence(),
     info = useServerInfo(),
@@ -113,6 +115,9 @@ export function TaskBoardActivity({
           sessions={sessions}
           events={events}
           sourceLabels={sourceLabels}
+          filters={boardControls?.filters}
+          onFilterChange={boardControls?.onFilterChange}
+          savedFilters={boardControls?.preferences.savedFilters}
           onSelect={select}
         />
       ) : view === "history" ? (

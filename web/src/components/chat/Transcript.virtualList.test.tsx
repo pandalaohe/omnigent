@@ -9,6 +9,7 @@ import {
   Conversation,
   ConversationContent,
   QUESTION_CARD_SCROLL_CHANGE_EVENT,
+  CONVERSATION_RESUME_SCROLL_EVENT,
 } from "@/components/ai-elements/conversation";
 import { CodeBlockSendContext } from "@/components/ai-elements/message";
 import type { AnyBlock, BlockContext, ElicitationBlock } from "@/lib/blocks";
@@ -501,21 +502,34 @@ const pendingElicitation: ElicitationBlock = {
   response: null,
 };
 
-function renderTranscript(blocks: ElicitationBlock[], canCancelStartup = false) {
+function renderTranscript(
+  blocks: ElicitationBlock[],
+  canCancelStartup = false,
+  deepLink?: { el: HTMLElement },
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   useChatStore.setState({
     blocks,
     conversationId: "conv-test",
+    loadingConversation: false,
     sessionStatus: "running",
     startup: null,
   });
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[deepLink ? "/c/conv-test?elicitation=elic_1" : "/"]}>
       <Transcript
         hostId={null}
         setConversationEl={vi.fn()}
         containerEl={null}
-        scroller={null}
+        scroller={
+          deepLink
+            ? {
+                el: deepLink.el,
+                state: { isAtBottom: false, escapedFromLock: true },
+                stopScroll: vi.fn(),
+              }
+            : null
+        }
         setScroller={vi.fn()}
         sendScrollNonce={0}
         hasMoreHistory={false}
@@ -532,6 +546,7 @@ function renderTranscript(blocks: ElicitationBlock[], canCancelStartup = false) 
       />
     </MemoryRouter>,
     {
+      ...(deepLink && { container: document.body.appendChild(deepLink.el) }),
       wrapper: ({ children }) => (
         <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
       ),
@@ -839,6 +854,42 @@ it("keeps the pending elicitation card after the working indicator", () => {
     (lastCard.compareDocumentPosition(working) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
     "No working indicator should follow the last pending elicitation card",
   ).toBe(false);
+});
+
+it("does not restore the previous transcript position when a deep-linked request is answered", async () => {
+  const el = document.createElement("div");
+  const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+  const restore = vi.fn();
+  el.addEventListener(CONVERSATION_RESUME_SCROLL_EVENT, restore);
+  renderTranscript([pendingElicitation], false, { el });
+  expect(screen.getByTestId("bottom-elicitation")).toBeTruthy();
+  await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+  restore.mockClear();
+  await act(async () =>
+    useChatStore.setState({
+      blocks: [
+        {
+          ...pendingElicitation,
+          status: "responded",
+          response: { action: "accept" },
+        },
+      ],
+    }),
+  );
+  expect(screen.queryByTestId("bottom-elicitation")).toBeNull();
+  expect(restore).not.toHaveBeenCalled();
+});
+
+it("keeps normal restoration when a pending request cannot be located", async () => {
+  const el = document.createElement("div");
+  const restore = vi.fn();
+  el.addEventListener(CONVERSATION_RESUME_SCROLL_EVENT, restore);
+  // Simulate the pending block arriving before its scroll target is rendered.
+  vi.spyOn(el, "querySelector").mockImplementation(() => null);
+  renderTranscript([pendingElicitation], false, { el });
+  expect(screen.getByTestId("bottom-elicitation")).toBeTruthy();
+  await act(async () => useChatStore.setState({ blocks: [] }));
+  expect(restore).toHaveBeenCalled();
 });
 
 it("shows the working indicator when no elicitation is pending", () => {

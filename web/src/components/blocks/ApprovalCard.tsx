@@ -35,7 +35,15 @@
 //      `reason: "timed_out"` so this card hides.
 
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
-import { type ComponentProps, type ReactNode, useContext, useMemo } from "react";
+import {
+  type ComponentProps,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
+import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
@@ -68,7 +76,13 @@ import {
   useApprovalPromptOnScreen,
   useApprovesOnHotkey,
 } from "@/hooks/useApproveHotkey";
-import { useDescendantSession } from "@/hooks/useChildSessions";
+import {
+  findCachedDescendant,
+  MAX_TREE_DEPTH,
+  useDescendantSession,
+} from "@/hooks/useChildSessions";
+import { hostShortLabel, useHostAlias } from "@/hooks/useHostAliases";
+import type { Host } from "@/hooks/useHosts";
 import { useSession } from "@/hooks/useSession";
 import { BRAIN_HARNESS_LABELS } from "@/lib/agentLabels";
 import {
@@ -92,6 +106,7 @@ import type {
   ElicitationSource,
   FileEditRequest,
   RememberScope,
+  Session,
 } from "@/lib/types";
 import { type FileEditDiff, getFileEditDiff } from "@/lib/toolEditDiff";
 import { cn } from "@/lib/utils";
@@ -166,16 +181,104 @@ function questionPromptTitle(
 }
 
 /**
+ * The registered host behind a mirrored card, or null when its identity cannot
+ * be corroborated. Two cached views name the child's host: its own snapshot
+ * (`Session.hostId`) and the ancestor's child-session row (`host_id`), the
+ * latter read through the ancestor-scoped `findCachedDescendant` so a list from
+ * another tree can never supply it. The card's own stamp stays authoritative: a
+ * resolved host is returned only when it agrees with that stamp.
+ */
+function useCorroboratedHost(
+  queryClient: QueryClient | undefined,
+  ancestorSessionId: string | null,
+  source: ElicitationSource,
+): Host | null {
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      if (!queryClient) return () => {};
+      return queryClient.getQueryCache().subscribe((event) => {
+        // A child list can drop the row that supplied the id, so removals count
+        // too; `updated` covers a refetch and a stale-time refresh.
+        if (event.type === "updated" || event.type === "removed") onChange();
+      });
+    },
+    [queryClient],
+  );
+  const snapshot = useCallback(() => {
+    if (!queryClient) return null;
+    const hostId = cachedChildHostId(queryClient, ancestorSessionId, source.sessionId);
+    if (!hostId) return null;
+    const host = cachedHost(queryClient, hostId);
+    if (!host?.name) return null;
+    // An alias keyed by this id would rename a different machine.
+    return agreesWithStamp(host, source.host) ? host : null;
+  }, [queryClient, ancestorSessionId, source.sessionId, source.host]);
+  return useSyncExternalStore(subscribe, snapshot, () => null);
+}
+
+/** The child's cached host id, from whichever view has it. */
+function cachedChildHostId(
+  queryClient: QueryClient,
+  ancestorSessionId: string | null,
+  sessionId: string,
+): string | null {
+  const session = queryClient.getQueryData<Session>(["session", sessionId]);
+  if (session?.hostId) return session.hostId;
+  if (!ancestorSessionId) return null;
+  return (
+    findCachedDescendant(queryClient, ancestorSessionId, sessionId, MAX_TREE_DEPTH)?.host_id ?? null
+  );
+}
+
+/** A registered host from any cached `["hosts", …]` entry. */
+function cachedHost(queryClient: QueryClient, hostId: string): Host | undefined {
+  for (const query of queryClient.getQueryCache().getAll()) {
+    if (query.queryKey[0] !== "hosts") continue;
+    const host = (query.state.data as Host[] | undefined)?.find(
+      (entry) => entry?.host_id === hostId,
+    );
+    if (host) return host;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a resolved host is the one the server stamped onto the card. The stamp
+ * is either the registered name or the raw id, so either match counts; an
+ * unstamped card cannot corroborate anything.
+ */
+function agreesWithStamp(host: Host, stamp: string | undefined): boolean {
+  if (!stamp) return false;
+  return stamp === host.name || stamp === host.host_id;
+}
+
+/**
  * Provenance line for a card mirrored from a child session:
  * `From child session <label> · <agent> @ <host> · <cwd>`, dropping the parts
- * that could not be resolved. The cwd is monospace and carries the full
- * path in its `title` so a narrow card can truncate visually.
+ * that could not be resolved. A corroborated registered host shows its short
+ * name (alias, else first DNS label) with the full name beside it for assistive
+ * technology and in its title; any other card keeps the server's stamped string
+ * verbatim, because that stamp is the only identity the client can trust. The
+ * cwd is monospace with the full path in its `title` so a narrow card can
+ * truncate.
  */
-function ElicitationSourceLine({ source }: { source: ElicitationSource }) {
+function ElicitationSourceLine({
+  source,
+  ancestorSessionId,
+}: {
+  source: ElicitationSource;
+  ancestorSessionId: string | null;
+}) {
+  const queryClient = useContext(QueryClientContext);
+  const host = useCorroboratedHost(queryClient, ancestorSessionId, source);
+  const hostAlias = useHostAlias(host?.host_id);
+  const shortName = host ? hostShortLabel(host, hostAlias, source.host ?? host.name) : "";
+  const shownHost = shortName || source.host || "";
+  const fullName = host && host.name !== shownHost ? host.name : undefined;
   const provenance: string[] = [];
-  if (source.agent && source.host) provenance.push(`${source.agent} @ ${source.host}`);
+  if (source.agent && shownHost) provenance.push(`${source.agent} @ ${shownHost}`);
   else if (source.agent) provenance.push(source.agent);
-  else if (source.host) provenance.push(source.host);
+  else if (shownHost) provenance.push(shownHost);
   return (
     <p
       data-testid="approval-card-source"
@@ -183,7 +286,10 @@ function ElicitationSourceLine({ source }: { source: ElicitationSource }) {
     >
       <span>From child session {source.label}</span>
       {provenance.map((part) => (
-        <span key={part}>· {part}</span>
+        <span key={part} title={fullName ? `${source.agent ?? ""} @ ${fullName}` : undefined}>
+          · {part}
+          {fullName && <span className="sr-only"> (host {fullName})</span>}
+        </span>
       ))}
       {source.cwd && (
         <span>
@@ -591,6 +697,9 @@ export function ApprovalCard({
   // Mirrored child cards carry a source stamp; show it only when the card
   // is actually a mirror (targetSessionId set), never on a top-level card.
   const showSource = Boolean(targetSessionId && source);
+  // The mirrored card is read in the session whose view carries it: that
+  // session's cached children are the only rows that may corroborate its host.
+  const sourceAncestorId = requester?.ancestorSessionId ?? scopedConversationId ?? null;
   const submitVerdict: SubmitApprovalFn =
     onSubmit ??
     ((id, action, content, meta) => {
@@ -1188,7 +1297,9 @@ export function ApprovalCard({
         )}
         {hasBody && (
           <AlertDescription className="flex flex-col gap-1 text-sm">
-            {showSource && source && <ElicitationSourceLine source={source} />}
+            {showSource && source && (
+              <ElicitationSourceLine source={source} ancestorSessionId={sourceAncestorId} />
+            )}
             {requesterLine}
             {isCodexCommandApproval ? (
               <>
@@ -1330,7 +1441,9 @@ export function ApprovalCard({
         )}
       </AlertTitle>
       <AlertDescription className="flex flex-col gap-2">
-        {showSource && source && <ElicitationSourceLine source={source} />}
+        {showSource && source && (
+          <ElicitationSourceLine source={source} ancestorSessionId={sourceAncestorId} />
+        )}
         {requesterLine}
         {isExitPlanMode ? (
           <>

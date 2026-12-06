@@ -520,6 +520,7 @@ from omnigent.server.session_mcp_selection import (
     session_mcp_services,
     worker_sandbox,
 )
+from omnigent.server.session_reply_state import stored_reply_state
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
@@ -3055,6 +3056,7 @@ def _build_session_list_item(
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
     pending_revision: int = 0,
+    reply_tier_enabled: bool = False,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -3179,6 +3181,13 @@ def _build_session_list_item(
         agent_template_id=(agent_template_ids or {}).get(conv.agent_id),
         status=derived_status,
         foreground_status=own_status,
+        reply_state=(
+            stored_reply_state(conv.labels)
+            if reply_tier_enabled
+            and derived_status == "idle"
+            and session_live_state.reply_state_session_eligible(conv)
+            else None
+        ),
         background_activity_count=_session_background_activity_count(
             conv.id,
             child_session_ids,
@@ -6614,14 +6623,18 @@ async def _persist_external_conversation_item_unlocked(
                     source_less_successors = matched.same_text_successors
             if (
                 drained.stable_id is not None
-                and item.stable_id != drained.stable_id
-                and item.idempotency_key is not None
                 and delivery_confirmed
-                and match_method
-                in (
-                    "normalized_text",
-                    "attachment_normalized_text",
-                    "attachment_attempt",
+                and (
+                    item.stable_id == drained.stable_id
+                    or (
+                        item.idempotency_key is not None
+                        and match_method
+                        in (
+                            "normalized_text",
+                            "attachment_normalized_text",
+                            "attachment_attempt",
+                        )
+                    )
                 )
                 and isinstance(item.data, MessageData)
             ):
@@ -6853,7 +6866,7 @@ async def _persist_external_conversation_item_unlocked(
         await _seed_missing_title_from_user_message(conv, item, conversation_store)
     if pending_background_title is not None and not internal_input:
         pending_background_title.schedule(expected_seed_title=conv.title)
-    _publish_persisted_external_item(
+    await _publish_persisted_external_item(
         session_id,
         body,
         persisted,
@@ -6904,7 +6917,7 @@ def _new_external_conversation_item(
     return item
 
 
-def _publish_persisted_external_item(
+async def _publish_persisted_external_item(
     session_id: str,
     body: SessionEventInput,
     persisted: ConversationItem,
@@ -6922,6 +6935,7 @@ def _publish_persisted_external_item(
         delivery_confirmed=delivery_confirmed,
     )
     _drive_terminal_resolved_elicitation(session_id, persisted)
+    await asyncio.to_thread(session_live_state.observe_reply_transcript, session_id, persisted)
 
 
 async def _persist_external_conversation_items(
@@ -6965,7 +6979,7 @@ async def _persist_external_conversation_items(
             raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
         for body, persisted in zip(bodies[: len(items)], persisted_items, strict=True):
             if not (persisted.replayed or persisted.deduplicated):
-                _publish_persisted_external_item(session_id, body, persisted)
+                await _publish_persisted_external_item(session_id, body, persisted)
             if not (persisted.replayed or persisted.deduplicated):
                 await _drive_terminal_resolved_elicitation_from_store(
                     session_id, persisted, conversation_store
@@ -12416,6 +12430,17 @@ async def _forward_event_to_runner(
                 session_id,
                 [item],
             )
+        persisted = persisted_items[0]
+        if (
+            persisted.response_id != PENDING_INPUT_RESPONSE_ID
+            and not persisted.deduplicated
+            and not (
+                sdk_peer or approval_notice or retry_guard is not None or final_input is not None
+            )
+        ):
+            await asyncio.to_thread(
+                session_live_state.observe_reply_transcript, session_id, persisted
+            )
         return persisted_items
 
     strict_steer = body.data.get("delivery_mode") == "steer"
@@ -15616,11 +15641,14 @@ async def _relay_runner_stream_once(
 
                     if evt_type == "session.status":
                         status = event.get("status", "")
+                        reply_turn_id = None
                         if (
                             status in {"idle", "failed"}
                             and current_response_id is None
                             and pending_subagent_return_id is not None
                         ):
+                            if status == "idle" and pending_subagent_return_status == "completed":
+                                reply_turn_id = pending_subagent_return_id
                             await record_subagent_activity(
                                 session_id,
                                 "returned",
@@ -15764,6 +15792,20 @@ async def _relay_runner_stream_once(
                                     event.get("background_agents")
                                 ),
                             )
+                            if reply_turn_id is not None:
+                                await asyncio.to_thread(
+                                    session_live_state.persist_reply_state,
+                                    session_id,
+                                    completed=True,
+                                    response_id=reply_turn_id,
+                                    confirmed_idle=True,
+                                    blocked_on=raw_blocked_on
+                                    if isinstance(raw_blocked_on, str)
+                                    else None,
+                                    background_task_count=_session_background_task_count_cache.get(
+                                        session_id, 0
+                                    ),
+                                )
                         if status == "running":
                             text_acc.clear()
                             # A new turn invalidates any deny marker a prior
@@ -15797,6 +15839,12 @@ async def _relay_runner_stream_once(
                                 turn_last_item_id = None
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
+                            if _session_active_response_cache.get(session_id) != _rid:
+                                await asyncio.to_thread(
+                                    session_live_state.persist_reply_state,
+                                    session_id,
+                                    response_id=_rid,
+                                )
                             _session_active_response_cache[session_id] = _rid
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None

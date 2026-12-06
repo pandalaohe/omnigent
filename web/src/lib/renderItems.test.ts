@@ -1247,6 +1247,27 @@ describe("buildBubbles — bubble grouping", () => {
     ]);
   });
 
+  it("renders a distinct recovery action for each send in the same turn", () => {
+    const blocks: AnyBlock[] = ["first", "second"].map((stableId) => ({
+      type: "error",
+      ctx: ctx({ itemId: null, responseId: "resp_shared" }),
+      source: "",
+      code: "native_input_delivery_pending",
+      message: stableId,
+      level: "info",
+      unansweredSend: { stableId, draft: { text: stableId, files: [] }, deadline: 0 },
+    }));
+    const items = buildBubbles(blocks, null).flatMap((bubble) =>
+      bubble.kind === "assistant" ? bubble.items : [],
+    );
+    expect(items).toMatchObject(
+      ["first", "second"].map((stableId) => ({
+        kind: "error",
+        sendRecovery: { stableId },
+      })),
+    );
+  });
+
   it("keeps errors with different causal boundaries in separate bubbles", () => {
     const blocks: AnyBlock[] = [
       {

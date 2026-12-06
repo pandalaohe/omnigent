@@ -9,6 +9,7 @@ import {
   type BoardTask,
   type TaskSource,
 } from "./taskBoardData";
+import type { routeModes } from "./taskBoardPreferences";
 
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
@@ -17,7 +18,7 @@ export interface TimeWindow {
   from: number;
   to: number;
 }
-export type RouteMode = "order" | "time";
+export type RouteMode = (typeof routeModes)[number] | "order";
 export type DetailLevel = "station" | "phase" | "segment";
 export const detailLevel = (span: number, stationDays = 2, phaseDays = 14): DetailLevel =>
   span <= stationDays * DAY ? "station" : span <= phaseDays * DAY ? "phase" : "segment";
@@ -90,8 +91,20 @@ export interface RouteRow {
 export interface TaskRelation {
   from: BoardTask;
   to?: BoardTask;
+  target?: { source: string; uid: string };
   uid: string;
   kind: "parent" | "next" | "dependency";
+}
+
+const SOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+function qualifiedTarget(key: string): [string, string] | undefined {
+  const slash = key.indexOf("/");
+  if (slash <= 0) return undefined;
+  const targetSource = key.slice(0, slash);
+  const targetUid = key.slice(slash + 1);
+  if (!targetUid || !SOURCE_ID_RE.test(targetSource)) return undefined;
+  return [targetSource, targetUid];
 }
 
 export function taskRelations(tasks: BoardTask[]): TaskRelation[] {
@@ -101,9 +114,15 @@ export function taskRelations(tasks: BoardTask[]): TaskRelation[] {
   const edges = new Map<string, TaskRelation>();
   for (const task of tasks)
     for (const [uid, { relation }] of Object.entries(task.relatedTo ?? {})) {
-      const target =
-        bySource.get(JSON.stringify([task["omnigent.ai:source"], uid])) ??
-        (byUid.get(uid)?.length === 1 ? byUid.get(uid)![0] : undefined);
+      const serverTarget = task["omnigent.ai:relatedTargets"]?.[uid];
+      const qualified = qualifiedTarget(uid);
+      const target = serverTarget
+        ? bySource.get(JSON.stringify([serverTarget.source, serverTarget.uid]))
+        : task["omnigent.ai:unresolved"]?.includes(uid)
+          ? undefined
+          : ((qualified ? bySource.get(JSON.stringify(qualified)) : undefined) ??
+            bySource.get(JSON.stringify([task["omnigent.ai:source"], uid])) ??
+            (byUid.get(uid)?.length === 1 ? byUid.get(uid)![0] : undefined));
       for (const [key, enabled] of Object.entries(relation)) {
         if (!enabled) continue;
         const kind = ["parent", "child"].includes(key)
@@ -117,7 +136,13 @@ export function taskRelations(tasks: BoardTask[]): TaskRelation[] {
         const reverse = ["parent", "first", "omnigent.ai:depends-on"].includes(key);
         const from = reverse && target ? target : task;
         const to = reverse && target ? task : target;
-        const edge: TaskRelation = { from, to, uid, kind };
+        const edge: TaskRelation = {
+          from,
+          to,
+          ...(serverTarget ? { target: serverTarget } : {}),
+          uid,
+          kind,
+        };
         edges.set(JSON.stringify([taskIdentity(from), to ? taskIdentity(to) : uid, kind]), edge);
       }
     }
@@ -361,7 +386,7 @@ export function placeRouteLabels(
 /** Station clusters, pinned live stops and pale cross-row spans follow the accepted drawing. */
 export function routeLayout(
   rows: RouteRow[],
-  mode: RouteMode,
+  routeMode: RouteMode,
   window: TimeWindow,
   width: number,
   now: number,
@@ -369,6 +394,7 @@ export function routeLayout(
   thresholds = { station: 2, phase: 14 },
   detailGap?: { rowId: string; height: number },
 ): RouteLayout {
+  const mode = routeMode === "time" ? "time" : "order";
   const levelOf = (span: number) => detailLevel(span, thresholds.station, thresholds.phase);
   const rowHeight = levelOf(window.to - window.from) === "station" || mode === "order" ? 136 : 92;
   const gutter = width < 600 ? 14 : 190,

@@ -44,7 +44,7 @@ import hashlib
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal
 
 from cachetools import LRUCache
@@ -388,6 +388,49 @@ def counts_for(conversation_ids: list[str]) -> dict[str, int]:
         }
 
 
+def _prompt_revision(params: dict[str, Any]) -> str:
+    request = {
+        key: value
+        for key, value in params.items()
+        if key
+        not in {
+            "target_session_id",
+            "source",
+            "triage",
+            "approval_owner_reason",
+            "native_delivery",
+        }
+    }
+    return (
+        hashlib.sha256(json.dumps(request, sort_keys=True, default=str).encode()).hexdigest()
+        if request
+        else ""
+    )
+
+
+def prompt_revision_key(revisions: Mapping[str, str]) -> str | None:
+    """Fingerprint the actionable IDs and their request revisions."""
+    if not revisions:
+        return None
+    signature = ",".join(
+        f"{eid}:{revisions[eid]}" if revisions[eid] else eid for eid in sorted(revisions)
+    )
+    return hashlib.sha256(signature.encode()).hexdigest()[:16]
+
+
+def snapshot_revision_key(events: Iterable[dict[str, Any]]) -> str | None:
+    """Fingerprint the actionable requests actually carried in a snapshot."""
+    revisions: dict[str, str] = {}
+    for event in events:
+        elicitation_id = event.get("elicitation_id")
+        if isinstance(elicitation_id, str) and not _is_parent_owned(event):
+            params = event.get("params")
+            revisions[elicitation_id] = _prompt_revision(
+                params if isinstance(params, dict) else {}
+            )
+    return prompt_revision_key(revisions)
+
+
 def actionable_prompts_for(
     conversation_ids: list[str],
     *,
@@ -414,28 +457,9 @@ def actionable_prompts_for(
         for elicitation_id, raw_params in events.items():
             params = raw_params if isinstance(raw_params, dict) else {}
             target = params.get("target_session_id")
-            request = {
-                key: value
-                for key, value in params.items()
-                if key
-                not in {
-                    "target_session_id",
-                    "source",
-                    "triage",
-                    "approval_owner_reason",
-                    "native_delivery",
-                }
-            }
-            revision = (
-                hashlib.sha256(
-                    json.dumps(request, sort_keys=True, default=str).encode()
-                ).hexdigest()
-                if request
-                else ""
-            )
             row[elicitation_id] = (
                 target if isinstance(target, str) else conversation_id,
-                revision,
+                _prompt_revision(params),
             )
     return prompts
 

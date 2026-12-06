@@ -1,7 +1,8 @@
-import { useState } from "react";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import { BoardMeter } from "./TaskBoardQuota";
-import { BoardPager } from "./TaskBoardRoutes";
+import { FixedPane } from "./BoardPane";
+import { hostLabel } from "./boardTags";
+import { useBoardPreferences } from "./taskBoardPreferences";
 import { formatNumber, t } from "./taskBoardText";
 
 export function hostReading(host: SystemStatusHost) {
@@ -34,14 +35,15 @@ export function TaskBoardHostsBand({
   failed: boolean;
   retry: () => void;
 }) {
+  const [{ hostAliases }] = useBoardPreferences();
   const worst = rankedHosts(hosts).slice(0, 2);
   return (
     <section className="tb-host-band" aria-label={t("band.hosts")}>
       <h2>
         {t("band.hosts")}
         {hosts.length > 2 && (
-          <button type="button" onClick={onOpen}>
-            {t("band.more", { count: hosts.length - 2 })}
+          <button type="button" onClick={onOpen} title={t("band.moreHosts.help")}>
+            {t("band.moreHosts", { count: hosts.length - 2 })}
           </button>
         )}
       </h2>
@@ -50,7 +52,7 @@ export function TaskBoardHostsBand({
           {t("band.retryFailure", { message: t("hosts.failed"), retry: t("board.retry") })}
         </button>
       ) : !hosts.length ? (
-        <p className="tb-band-empty">{t(loading ? "board.loading" : "hosts.empty")}</p>
+        <p className="tb-band-empty">{t(loading ? "board.loading" : "display.noHosts")}</p>
       ) : (
         <button type="button" className="tb-hostbox" onClick={onOpen}>
           {worst.map((host) => {
@@ -65,7 +67,9 @@ export function TaskBoardHostsBand({
                   memory: memory == null ? t("quota.unknown") : formatNumber(memory),
                 })}
               >
-                <b>{host.name}</b>
+                <b title={host.name}>
+                  {hostLabel({ id: host.host_id, name: host.name }, hostAliases)}
+                </b>
                 <HostLoad host={host} />
               </span>
             );
@@ -76,9 +80,7 @@ export function TaskBoardHostsBand({
   );
 }
 export function TaskBoardHostsPanel({ hosts }: { hosts: SystemStatusHost[] }) {
-  const [page, setPage] = useState(0);
-  const pages = Math.max(1, Math.ceil(hosts.length / 8)),
-    current = Math.min(page, pages - 1);
+  const [{ hostAliases }] = useBoardPreferences();
   return (
     <div className="tb-resource-panel">
       <p>
@@ -87,34 +89,37 @@ export function TaskBoardHostsPanel({ hosts }: { hosts: SystemStatusHost[] }) {
           total: hosts.length,
         })}
       </p>
-      <div className="tb-host-grid">
-        {hosts.slice(current * 8, (current + 1) * 8).map((host) => {
-          const { load, heavy, memory } = hostReading(host);
-          return (
-            <article key={host.host_id}>
-              <h3>{host.name}</h3>
-              <div className="tb-host-load">
-                <b>
-                  {load == null
-                    ? t(host.state === "offline" ? "hosts.offline" : "quota.unknown")
-                    : formatNumber(load)}
-                </b>
+      <FixedPane label={t("band.hosts")}>
+        <div className="tb-host-grid">
+          {hosts.map((host) => {
+            const { load, heavy, memory } = hostReading(host);
+            return (
+              <article key={host.host_id}>
+                <h3 title={host.name}>
+                  {hostLabel({ id: host.host_id, name: host.name }, hostAliases)}
+                </h3>
+                <div className="tb-host-load">
+                  <b>
+                    {load == null
+                      ? t(host.state === "offline" ? "hosts.offline" : "quota.unknown")
+                      : formatNumber(load)}
+                  </b>
+                  <small>
+                    {heavy != null && t("hosts.perCore", { threshold: formatNumber(heavy) })}
+                  </small>
+                </div>
+                <HostLoad host={host} />
                 <small>
-                  {heavy != null && t("hosts.perCore", { threshold: formatNumber(heavy) })}
+                  {t("hosts.resources", {
+                    cores: host.cpu_count ?? t("quota.unknown"),
+                    memory: memory == null ? t("quota.unknown") : formatNumber(memory),
+                  })}
                 </small>
-              </div>
-              <HostLoad host={host} />
-              <small>
-                {t("hosts.resources", {
-                  cores: host.cpu_count ?? t("quota.unknown"),
-                  memory: memory == null ? t("quota.unknown") : formatNumber(memory),
-                })}
-              </small>
-            </article>
-          );
-        })}
-      </div>
-      <BoardPager page={current} pages={pages} onChange={setPage} />
+              </article>
+            );
+          })}
+        </div>
+      </FixedPane>
     </div>
   );
 }

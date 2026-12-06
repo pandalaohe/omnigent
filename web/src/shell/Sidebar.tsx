@@ -497,13 +497,15 @@ import {
   type PullRequestStatusSummary,
 } from "@/lib/pullRequestStatus";
 import {
-  SessionEnvironmentLabel,
   SessionHarnessIcon,
   sessionLocationLabel,
+  sessionLocationTitle,
   sessionRepoName,
   SessionUpdatedLabel,
   useSessionBranch,
+  useSessionEnvironment,
 } from "./sessionRowMeta";
+import { useHostAlias } from "@/hooks/useHostAliases";
 import { AutomationSourcesDeleteNotice } from "@/components/scheduled/AutomationSourceDeleteNotice";
 import {
   canCreateAutomationFromSession,
@@ -8721,7 +8723,7 @@ function SessionMetaLine({
           {i > 0 && <span aria-hidden>·</span>}
           <span className="flex min-w-0 items-center gap-1">
             {icon}
-            <span className={key === "environment" ? "sr-only" : "truncate"}>{value}</span>
+            <span className="truncate">{value}</span>
           </span>
         </Fragment>
       ))}
@@ -8916,16 +8918,20 @@ function SessionFamilyDetail({
 function LegacySessionTooltipContent({
   conversation,
   hostsById,
+  hostAlias,
   hasError,
   shared,
   familyDetail,
 }: {
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
+  hostAlias: string;
   hasError: boolean;
   shared: SessionSharing | null;
   familyDetail?: ReactNode;
 }) {
+  const location = sessionLocationLabel(conversation, hostsById, hostAlias);
+  const locationTitle = sessionLocationTitle(conversation, hostsById, location);
   return (
     <TooltipContent
       side="right"
@@ -8948,7 +8954,10 @@ function LegacySessionTooltipContent({
         className="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground"
       >
         <LaptopIcon aria-hidden className="size-3.5 shrink-0" />
-        <span className="truncate">{sessionLocationLabel(conversation, hostsById)}</span>
+        <span className="truncate">
+          {location}
+          {locationTitle && <span className="sr-only"> ({locationTitle})</span>}
+        </span>
       </p>
       {conversation.workspace && (
         <p
@@ -9040,6 +9049,7 @@ function SessionWorkspaceDetail({ workspace }: { workspace: string }) {
 function SessionTooltipContent({
   conversation,
   hostsById,
+  hostAlias,
   hasError,
   shared,
   familyDetail,
@@ -9047,17 +9057,21 @@ function SessionTooltipContent({
 }: {
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
+  hostAlias: string;
   hasError: boolean;
   shared: SessionSharing | null;
   familyDetail?: ReactNode;
   familyParentId?: string;
 }) {
   const serverInfo = useContext(ServerInfoContext);
+  const location = sessionLocationLabel(conversation, hostsById, hostAlias);
+  const locationTitle = sessionLocationTitle(conversation, hostsById, location);
   if (!isFeatureEnabled(serverInfo, "sidebar_grouping_ui")) {
     return (
       <LegacySessionTooltipContent
         conversation={conversation}
         hostsById={hostsById}
+        hostAlias={hostAlias}
         hasError={hasError}
         shared={shared}
         familyDetail={familyDetail}
@@ -9083,7 +9097,10 @@ function SessionTooltipContent({
         <SessionHarnessIcon conversation={conversation} testId="session-tooltip-harness" />
         <span data-testid="session-tooltip-location" className="flex min-w-0 items-center gap-1.5">
           <LaptopIcon aria-hidden className="size-3.5 shrink-0" />
-          <span className="truncate">{sessionLocationLabel(conversation, hostsById)}</span>
+          <span className="truncate">
+            {location}
+            {locationTitle && <span className="sr-only"> ({locationTitle})</span>}
+          </span>
         </span>
       </p>
       <SessionTooltipDetails
@@ -9205,6 +9222,9 @@ function ConversationRowImpl({
   const desktopCommands = useAvailableDesktopCommands();
   const sessionShortcuts = isActive ? desktopCommands : NO_DESKTOP_COMMANDS;
   const hostsById = useContext(HostsByIdContext);
+  // The row follows only its own host's alias: editing another host repaints
+  // nothing here. Served to the metadata label and both tooltips.
+  const hostAlias = useHostAlias(conversation.host_id);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   // A client-only `temp:` row (navigate-first create window): no server session
@@ -9486,9 +9506,10 @@ function ConversationRowImpl({
     show.includes("project") && !inOwnProjectFolder && currentProject !== null
       ? { name: currentProject, icon: projectFlyoutIcon }
       : null;
-  const metaEnvironment = show.includes("environment") ? (
-    <SessionEnvironmentLabel conversation={conversation} hostsById={hostsById} />
-  ) : null;
+  // The sidebar opts in to the board's host short names; the label's title
+  // keeps the full host name one hover away.
+  const environment = useSessionEnvironment(conversation, hostsById, hostAlias, true);
+  const metaEnvironment = show.includes("environment") ? environment.label : null;
   const metaRepo = show.includes("repo") ? sessionRepoName(conversation) : null;
   const metaBranch = useSessionBranch(conversation, show.includes("branch"));
   // Overlays (checkbox, badges, controls; each also `-translate-y-1/2`) center on
@@ -10004,6 +10025,7 @@ function ConversationRowImpl({
             <SessionTooltipContent
               conversation={conversation}
               hostsById={hostsById}
+              hostAlias={hostAlias}
               hasError={sessionState?.kind === "error"}
               shared={sharing}
               familyDetail={familyDetail}
@@ -10065,6 +10087,7 @@ function ConversationRowImpl({
           <SessionTooltipContent
             conversation={conversation}
             hostsById={hostsById}
+            hostAlias={hostAlias}
             hasError={sessionState?.kind === "error"}
             shared={sharing}
             familyDetail={familyDetail}

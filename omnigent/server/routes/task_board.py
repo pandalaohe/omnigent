@@ -291,9 +291,9 @@ def create_task_board_router(
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @router.get("/sources")
-    async def read_sources(request: Request) -> JSONResponse:
+    async def read_sources(request: Request, source: str | None = None) -> JSONResponse:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        sources = await asyncio.to_thread(store.list_sources, owner)
+        sources = await asyncio.to_thread(store.list_sources, owner, source=source)
         return JSONResponse({"sources": sources}, headers={"Cache-Control": "no-store"})
 
     return router

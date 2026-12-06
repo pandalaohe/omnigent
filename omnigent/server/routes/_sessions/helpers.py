@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import math
 import re
@@ -2170,12 +2169,7 @@ async def _apply_pending_approval_attention(
             )
         }
         item.pending_approval_ids = sorted(revisions)
-        if revisions:
-            signature = ",".join(
-                f"{eid}:{revisions[eid]}" if revisions[eid] else eid
-                for eid in item.pending_approval_ids
-            )
-            item.pending_elicitation_key = hashlib.sha256(signature.encode()).hexdigest()[:16]
+        item.pending_elicitation_key = pending_elicitations.prompt_revision_key(revisions)
 
 
 def _elicitation_source_label(conv: Conversation) -> str:
@@ -5370,6 +5364,7 @@ async def _persist_external_assistant_message(
         response_id=response_id,
         agent_name=agent_name,
     )
+    await asyncio.to_thread(session_live_state.observe_reply_transcript, session_id, persisted)
     return persisted.id
 
 
@@ -14668,6 +14663,7 @@ def _reject_server_reserved_label_seed(
         AUTO_TITLE_DISABLED_LABEL_KEY,
     )
     from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
+    from omnigent.server.session_reply_state import REPLY_STATE_LABEL
     from omnigent.server.startup_inputs import STARTUP_WITHDRAWN_MOVE_PREFIX
     from omnigent.stores.conversation_store import (
         HISTORY_CLEAR_AFTER_LABEL_KEY,
@@ -14694,6 +14690,16 @@ def _reject_server_reserved_label_seed(
 
     if not allow_model_resolution:
         _reject_model_resolution_label_seed(labels)
+
+    if any(
+        _may_collate_to(key, REPLY_STATE_LABEL, prefix=False)
+        or _may_collate_to(key, REPLY_STATE_LABEL + ".", prefix=True)
+        for key in labels
+    ):
+        raise OmnigentError(
+            "Reply-state labels are server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
 
     if any(
         _may_collate_to(key, reserved, prefix=False)
