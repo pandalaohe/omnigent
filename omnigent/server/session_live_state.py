@@ -56,7 +56,7 @@ from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.scheduled.schedule import next_scheduled_time
 from omnigent.server.session_reply_state import (
-    REPLY_STATE_ANCHOR_LABEL,
+    REPLY_STATE_FINAL_SOURCE_LABEL,
     REPLY_STATE_GENERATION_LABEL,
     REPLY_STATE_KEYS,
     REPLY_STATE_LABEL,
@@ -64,6 +64,7 @@ from omnigent.server.session_reply_state import (
     REPLY_STATE_RESPONSE_LABEL,
     REPLY_STATE_TURN_LABEL,
     classify_reply_state,
+    reply_generation,
 )
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
@@ -473,35 +474,38 @@ def submit_reply_work(fn: Callable[[], None]) -> Future[None]:
     return _reply_executor.submit(context.run, run)
 
 
-def _reply_messages(
+def _reply_message(
     store: ConversationStore,
     session_id: str,
     response_id: str | None,
     *,
-    after_item: str | None = None,
-) -> tuple[ConversationItem | None, ConversationItem | None]:
-    """Return the last candidate and the newest item marking the mirrored boundary."""
-    items = store.list_items(
-        session_id,
-        limit=8,
-        order="desc",
-        type="message",
-        response_id=response_id,
-        before=after_item,
-    ).data
+    final: bool,
+    source_id: str | None,
+) -> ConversationItem | None:
+    if source_id is not None:
+        item = store.find_idempotent_item(session_id, f"external:{source_id}")
+        items = [item] if item is not None else []
+    else:
+        items = store.list_items(
+            session_id, limit=8, order="desc", type="message", response_id=response_id
+        ).data
     for item in items:
         data = item.data
-        if (
-            not isinstance(data, MessageData)
-            or data.is_meta
-            or (response_id is not None and item.response_id != response_id)
-        ):
+        if not isinstance(data, MessageData) or data.is_meta or data.runtime_notice:
+            continue
+        if response_id is not None and item.response_id != response_id:
             continue
         if data.role == "user":
             break
-        if not data.interrupted and data.phase in (None, "final_answer"):
-            return item, items[0]
-    return None, items[0] if items else None
+        if data.interrupted:
+            continue
+        if (
+            source_id is not None
+            or data.phase == "final_answer"
+            or (not final and data.phase is None)
+        ):
+            return item
+    return None
 
 
 def persist_reply_state(
@@ -512,110 +516,78 @@ def persist_reply_state(
     response_id: str | None = None,
     turn_id: str | None = None,
     output: str | None = None,
+    final_source_id: str | None = None,
     await_final: bool = False,
     background_task_count: int = 0,
     blocked_on: str | None = None,
     confirmed_idle: bool = False,
     confirm_completion: Callable[[Conversation], bool] | None = None,
-    generation: int | None = None,
 ) -> Future[None] | None:
-    """Observe a start, a completion, or a mirrored assistant item of the current turn."""
+    """Check opt-in before queuing work. Call off the event loop."""
     store, preferences, scheduled_tasks = _store, _preferences_store, _scheduled_task_store
-    if store is None or preferences is None:
+    if store is None or preferences is None or (not completed and not response_id):
+        return None
+    if response_id and len(response_id) > LABEL_VALUE_MAX_LEN:
+        return None
+    try:
+        owner = store.get_session_owner(session_id, owner_only=True) or RESERVED_USER_LOCAL
+        if not preferences.reply_tier_enabled(owner):
+            return None
+    except Exception:
+        _logger.warning("Could not read reply-state preference", exc_info=True)
         return None
     handoffs = handoff_count(session_id)
-    observed_at = generation if generation is not None else time.time_ns()
-    if not response_id or len(response_id) > LABEL_VALUE_MAX_LEN:
-        response_id = None
 
     def write() -> None:
         from omnigent.server.routes._sessions.common import _GOAL_STATE_LABEL_KEY
         from omnigent.server.routes._sessions.helpers import _message_text
 
-        if handoff_count(session_id) != handoffs:
+        if handoff_count(session_id) != handoffs or not preferences.reply_tier_enabled(owner):
             return
         labels = store.get_conversation_labels(session_id, keys=tuple(REPLY_STATE_KEYS))
-        prior_generation = labels.get(REPLY_STATE_GENERATION_LABEL)
-        if (
-            prior_generation
-            and prior_generation.isdecimal()
-            and observed_at < int(prior_generation)
-        ):
-            return
-        prior_response = labels.get(REPLY_STATE_RESPONSE_LABEL)
-        pending_turn = labels.get(REPLY_STATE_PENDING_LABEL)
-        if mirrored and (not pending_turn or response_id is None or response_id != prior_response):
-            return
-        if completed and prior_response and response_id and response_id != prior_response:
-            return
-        if (
-            not completed
-            and not mirrored
-            and response_id is not None
-            and response_id == prior_response
-        ):
-            return
+        prior_generation = reply_generation(labels)
+        text = output
+        current_response = response_id
+        source = final_source_id
+        pending = labels.get(REPLY_STATE_PENDING_LABEL)
+        if mirrored:
+            if current_response != labels.get(REPLY_STATE_RESPONSE_LABEL) or not pending:
+                if current_response is not None and current_response != labels.get(
+                    REPLY_STATE_RESPONSE_LABEL
+                ):
+                    # Native starts can precede their first durable transcript item.
+                    apply_start(current_response)
+                return
+            source = labels.get(REPLY_STATE_FINAL_SOURCE_LABEL)
 
-        owner = store.get_session_owner(session_id, owner_only=True) or RESERVED_USER_LOCAL
-        enabled = preferences.reply_tier_enabled(owner)
-
-        def commit(updates: dict[str, str], deletes: set[str], *, start: bool = False) -> bool:
-            if handoff_count(session_id) != handoffs:
-                return False
-
-            def change(current: dict[str, str]) -> LabelGroupChange:
-                if start:
-                    newer = current.get(REPLY_STATE_GENERATION_LABEL, "")
-                    if newer.isdecimal() and int(newer) >= observed_at:
-                        return LabelGroupChange({}, set())
-                    if (
-                        response_id is not None
-                        and current.get(REPLY_STATE_RESPONSE_LABEL) == response_id
-                    ):
-                        return LabelGroupChange({}, set())
-                    return LabelGroupChange(updates, deletes)
-                if any(current.get(key) != labels.get(key) for key in REPLY_STATE_KEYS):
-                    return LabelGroupChange({}, set())
-                return LabelGroupChange(updates, deletes)
-
-            current = store.mutate_label_group(session_id, REPLY_STATE_LABEL, change)
-            return all(current.get(key) == value for key, value in updates.items())
-
-        result_keys = {REPLY_STATE_LABEL, REPLY_STATE_TURN_LABEL}
-        pending_keys = {REPLY_STATE_PENDING_LABEL, REPLY_STATE_ANCHOR_LABEL}
+        message = None
+        if current_response is None:
+            message = _reply_message(store, session_id, None, final=await_final, source_id=source)
+            if message is None:
+                return
+            current_response = message.response_id
         if not completed and not mirrored:
-            if enabled:
-                conv = store.get_conversation(session_id)
-                enabled = conv is not None and reply_state_session_eligible(conv)
-            if enabled or result_keys.intersection(labels) or pending_keys.intersection(labels):
-                updates = {REPLY_STATE_GENERATION_LABEL: str(observed_at)}
-                if enabled and response_id is not None:
-                    updates[REPLY_STATE_RESPONSE_LABEL] = response_id
-                commit(updates, set(REPLY_STATE_KEYS) - updates.keys(), start=True)
-            return
-        if not enabled:
-            if result_keys.intersection(labels) or pending_keys.intersection(labels):
-                commit({}, result_keys | pending_keys)
+            apply_start(current_response)
             return
 
-        if (
-            completed
-            and output is None
-            and await_final
-            and (pending_turn or labels.get(REPLY_STATE_TURN_LABEL))
-        ):
-            # A duplicate Stop must preserve the original mirror boundary.
+        position = position_for(current_response)
+        if position is None or position < prior_generation:
             return
         conv = store.get_conversation(session_id)
         if conv is None or not reply_state_session_eligible(conv):
             return
         if confirm_completion is not None and not confirm_completion(conv):
             return
+
+        updates = turn_labels(current_response, position)
+        identity = (pending if mirrored else turn_id) or current_response
+        if len(identity) > LABEL_VALUE_MAX_LEN:
+            return
+
         if (
             (not confirmed_idle and not mirrored and conv.live_status != "idle")
             or conv.background_work_running
-            or blocked_on
-            or conv.blocked_on
+            or (blocked_on if confirmed_idle or mirrored else conv.blocked_on)
             or conv.labels.get(_GOAL_STATE_LABEL_KEY) == "active"
             or background_task_count
             or has_active_child(session_id)
@@ -627,60 +599,92 @@ def persist_reply_state(
                 and _has_scheduled_wake(scheduled_tasks, session_id, int(time.time()))
             )
         ):
-            if result_keys.intersection(labels) or pending_keys.intersection(labels):
-                commit({}, result_keys | pending_keys)
+            # Keep the generation even when a wake signal suppresses the reply.
+            commit(position, updates, start=False)
             return
 
-        target_response = response_id or prior_response
-        text = output
-        identity = turn_id or pending_turn or target_response
-        generation_value = prior_generation or str(observed_at)
-        updates = {REPLY_STATE_GENERATION_LABEL: generation_value}
-        if target_response is not None:
-            updates[REPLY_STATE_RESPONSE_LABEL] = target_response
-        if text is None or identity is None:
-            item, newest = _reply_messages(
-                store,
-                session_id,
-                target_response,
-                after_item=labels.get(REPLY_STATE_ANCHOR_LABEL) if mirrored else None,
-            )
-            if item is not None and isinstance(item.data, MessageData):
-                identity = identity or item.response_id
-                if target_response is None:
-                    target_response = item.response_id
-                    updates[REPLY_STATE_RESPONSE_LABEL] = target_response
-                if not await_final or item.data.phase == "final_answer":
-                    text = text if text is not None else _message_text(item.data.content)
-
-            if text is None and not mirrored and await_final and identity and target_response:
-                # Record the Stop before waiting for matching items. Query again
-                # afterwards in case the mirror committed concurrently with Stop.
-                updates[REPLY_STATE_PENDING_LABEL] = identity
-                if newest is not None:
-                    updates[REPLY_STATE_ANCHOR_LABEL] = newest.id
-                if len(identity) <= LABEL_VALUE_MAX_LEN and commit(updates, result_keys):
-                    persist_reply_state(session_id, mirrored=True, response_id=target_response)
-                return
-
-        if text is not None and identity and len(identity) <= LABEL_VALUE_MAX_LEN:
+        if text is None:
+            if message is None:
+                message = _reply_message(
+                    store,
+                    session_id,
+                    current_response,
+                    final=await_final or mirrored,
+                    source_id=source,
+                )
+            if message is not None and isinstance(message.data, MessageData):
+                text = _message_text(message.data.content)
+        if text is None and (mirrored or not await_final):
+            return
+        if text is not None:
             updates[REPLY_STATE_LABEL] = classify_reply_state(text)
             updates[REPLY_STATE_TURN_LABEL] = identity
-            commit(updates, pending_keys)
+        else:
+            updates[REPLY_STATE_PENDING_LABEL] = identity
+            if source is not None:
+                updates[REPLY_STATE_FINAL_SOURCE_LABEL] = source
+        if commit(position, updates, start=False) and text is None:
+            # Close the window where the final item lands between our read and commit.
+            item = _reply_message(
+                store, session_id, current_response, final=True, source_id=source
+            )
+            if item is not None and isinstance(item.data, MessageData):
+                final_text = _message_text(item.data.content)
+                if final_text is not None:
+                    updates = turn_labels(current_response, position) | {
+                        REPLY_STATE_LABEL: classify_reply_state(final_text),
+                        REPLY_STATE_TURN_LABEL: identity,
+                    }
+                    commit(position, updates, start=False)
+
+    def position_for(response: str) -> int | None:
+        return store.response_start_position(session_id, response)
+
+    def turn_labels(response: str, position: int) -> dict[str, str]:
+        return {
+            REPLY_STATE_GENERATION_LABEL: f"position:{position}",
+            REPLY_STATE_RESPONSE_LABEL: response,
+        }
+
+    def apply_start(response: str) -> None:
+        position = position_for(response)
+        if position is None:
+            return
+        conv = store.get_conversation(session_id)
+        if conv is not None and reply_state_session_eligible(conv):
+            commit(position, turn_labels(response, position), start=True)
+
+    def commit(position: int, updates: dict[str, str], *, start: bool) -> bool:
+        if handoff_count(session_id) != handoffs:
+            return False
+
+        def change(current: dict[str, str]) -> LabelGroupChange:
+            previous = reply_generation(current)
+            if position < previous or (start and position == previous):
+                return LabelGroupChange({}, set())
+            if position == previous:
+                if mirrored and not current.get(REPLY_STATE_PENDING_LABEL):
+                    return LabelGroupChange({}, set())
+                if current.get(REPLY_STATE_TURN_LABEL):
+                    return LabelGroupChange({}, set())
+                if REPLY_STATE_PENDING_LABEL in updates and current.get(REPLY_STATE_PENDING_LABEL):
+                    return LabelGroupChange({}, set())
+            return LabelGroupChange(updates, set(REPLY_STATE_KEYS) - updates.keys())
+
+        labels = store.mutate_label_group(session_id, REPLY_STATE_LABEL, change)
+        return all(labels.get(key) == value for key, value in updates.items())
 
     return submit_reply_work(write)
 
 
 def observe_reply_transcript(session_id: str, item: ConversationItem) -> None:
-    """Reconcile a pending completion after a visible assistant item is mirrored."""
-    if (
-        isinstance(item.data, MessageData)
-        and item.data.role == "assistant"
-        and not item.data.is_meta
-        and not item.data.interrupted
-        and item.data.phase in (None, "final_answer")
+    """Advance or reconcile a turn only after its message reaches durable history."""
+    if isinstance(item.data, MessageData) and not (
+        item.data.is_meta or item.data.runtime_notice or item.data.interrupted
     ):
-        persist_reply_state(session_id, mirrored=True, response_id=item.response_id)
+        persist_reply_state(
+            session_id, response_id=item.response_id, mirrored=item.data.role == "assistant"
+        )
 
 
 def persist_scheduled_run_completion(

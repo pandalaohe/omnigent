@@ -5318,7 +5318,7 @@ async def _persist_external_assistant_message(
         response_id=response_id,
         agent_name=agent_name,
     )
-    session_live_state.observe_reply_transcript(session_id, persisted)
+    await asyncio.to_thread(session_live_state.observe_reply_transcript, session_id, persisted)
     return persisted.id
 
 
@@ -7125,7 +7125,6 @@ def _publish_status(
     disconnect_evidence: Mapping[str, str] | None = None,
     turn_completed: bool = False,
     background_agents: list[BackgroundTaskInfo] | None = None,
-    reply_generation: int | None = None,
 ) -> None:
     """
     Publish a typed :class:`SessionStatusEvent` to the live stream and
@@ -7195,7 +7194,6 @@ def _publish_status(
         _session_active_response_cache.pop(session_id, None)
         return
     previous_status = _session_status_cache.get(session_id)
-    previous_response_id = _session_active_response_cache.get(session_id)
     _note_running_edge(session_id, previous_status, status)
     _session_status_cache[session_id] = status
     if status not in ("running", "waiting"):
@@ -7316,17 +7314,6 @@ def _publish_status(
         _store_background_task_tally(session_id, background_task_count, background_tasks)
     elif status == "failed":
         _store_background_task_tally(session_id, 0, None)
-    if (
-        persist_live_status
-        and status == "running"
-        and (
-            previous_status != "running"
-            or (response_id is not None and response_id != previous_response_id)
-        )
-    ):
-        session_live_state.persist_reply_state(
-            session_id, response_id=response_id, generation=reply_generation
-        )
     event = SessionStatusEvent(
         type="session.status",
         conversation_id=session_id,

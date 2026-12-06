@@ -22,6 +22,7 @@ from omnigent.server.session_reply_state import (
     REPLY_STATE_GENERATION_LABEL,
     REPLY_STATE_KEYS,
     REPLY_STATE_LABEL,
+    REPLY_STATE_PENDING_LABEL,
     REPLY_STATE_RESPONSE_LABEL,
     REPLY_STATE_TURN_LABEL,
     classify_reply_state,
@@ -42,6 +43,7 @@ from tests.server.helpers import PERMISSION_TIERS_HEADERS
         ("改动已经完成。要继续跑完整测试吗？", "needs_reply"),
         ("Please confirm before I proceed.", "needs_reply"),
         ("請回覆「繼續」。", "needs_reply"),
+        ("回复「继续」。", "needs_reply"),
         ("Choose one\n**A.** Apply the patch\n**B.** Keep the current behavior", "needs_reply"),
         ("A、直接提交\nB、先跑测试", "unknown"),
         ("Please choose\nOption 1: apply the patch\nOption 2: defer the change", "needs_reply"),
@@ -56,6 +58,10 @@ from tests.server.helpers import PERMISSION_TIERS_HEADERS
         ("The background job finished. Ready for review.", "done_for_review"),
         ("The checks did not pass.", "unknown"),
         ("1. The route\n2. The tests", "unknown"),
+        ('The log contained "Please confirm" before the process exited.', "unknown"),
+        ("日志里显示「请确认」，检查已经完成。", "done_for_review"),
+        ("日志里助手回复「请确认」，检查已经完成。", "done_for_review"),
+        ("The log contains `` `action` Please confirm ``.", "unknown"),
         ("## What changed?\nThe route now returns a status.", "unknown"),
         ("**为什么会卡住？**\n因为进程已退出。", "unknown"),
         ("**Should I deploy?**\nThe release has already gone out.", "unknown"),
@@ -134,6 +140,207 @@ async def _drain_reply_work() -> None:
     await asyncio.wrap_future(session_live_state.submit_reply_work(lambda: None))
 
 
+async def _post_native(client, session_id, event_type, **data):
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events", json={"type": event_type, "data": data}
+    )
+    assert response.status_code == 202, response.text
+    await _drain_reply_work()
+
+
+@pytest.mark.parametrize("arrival", ["already-visible", "progress-first"])
+async def test_claude_stop_reconciles_only_its_confirmed_phaseless_item(native_session, arrival):
+    store, session_id, client = native_session
+    prefs = await client.patch(
+        "/v1/me/preferences/task_board", json={"value": {"replyTier": True}}
+    )
+    assert prefs.status_code == 200
+    _append_reply(store, session_id, "turn", "Please confirm.")
+
+    async def mirror(source_id, text):
+        await _post_native(
+            client,
+            session_id,
+            "external_conversation_item",
+            response_id="turn",
+            source_id=source_id,
+            item_type="message",
+            item_data={
+                "role": "assistant",
+                "agent": "test-agent",
+                "content": [{"type": "output_text", "text": text}],
+            },
+        )
+
+    if arrival == "already-visible":
+        await mirror("final:0:message", "Fixed the route.")
+    await _post_native(
+        client,
+        session_id,
+        "external_session_status",
+        status="idle",
+        response_id="turn",
+        turn_completed=True,
+        final_item_source_id="final:0:message",
+    )
+    if arrival == "progress-first":
+        await mirror("progress:0:message", "Please confirm.")
+        labels = store.get_conversation(session_id).labels
+        assert REPLY_STATE_LABEL not in labels
+        assert REPLY_STATE_PENDING_LABEL in labels
+        await mirror("final:0:message", "Fixed the route.")
+    labels = store.get_conversation(session_id).labels
+    assert labels[REPLY_STATE_LABEL] == "done_for_review"
+    assert REPLY_STATE_PENDING_LABEL not in labels
+
+
+@pytest.mark.parametrize("delayed_edge", ["completion-before-start", "start", "completion"])
+async def test_reply_order_uses_transcript_sequence_when_edges_reorder(
+    native_session, delayed_edge
+):
+    store, session_id, client = native_session
+    prefs = await client.patch(
+        "/v1/me/preferences/task_board", json={"value": {"replyTier": True}}
+    )
+    assert prefs.status_code == 200
+    _append_reply(store, session_id, "a")
+    await _post_native(
+        client, session_id, "external_session_status", status="running", response_id="a"
+    )
+    _append_reply(store, session_id, "b")
+    if delayed_edge != "completion-before-start":
+        await _post_native(
+            client, session_id, "external_session_status", status="running", response_id="b"
+        )
+    # Without running B above, A still owns the replica's active-response cache.
+    await _post_native(
+        client,
+        session_id,
+        "external_session_status",
+        status="idle",
+        response_id="b",
+        turn_completed=True,
+        output="Fixed the route.",
+    )
+    assert store.get_conversation(session_id).labels.get(REPLY_STATE_TURN_LABEL) == "b"
+    # Neither B's delayed start nor a stale edge for A may erase the completed B.
+    await _post_native(
+        client, session_id, "external_session_status", status="running", response_id="b"
+    )
+    if delayed_edge == "start":
+        await _post_native(
+            client, session_id, "external_session_status", status="running", response_id="a"
+        )
+    else:
+        await _post_native(
+            client,
+            session_id,
+            "external_session_status",
+            status="idle",
+            response_id="a",
+            turn_completed=True,
+            output="Please confirm.",
+        )
+    labels = store.get_conversation(session_id).labels
+    assert labels[REPLY_STATE_TURN_LABEL] == "b"
+    assert labels[REPLY_STATE_LABEL] == "done_for_review"
+
+
+async def test_idle_reply_uses_cleared_blocked_on_before_live_state_write(
+    native_session, monkeypatch
+):
+    store, session_id, client = native_session
+    prefs = await client.patch(
+        "/v1/me/preferences/task_board", json={"value": {"replyTier": True}}
+    )
+    assert prefs.status_code == 200
+    _append_reply(store, session_id, "turn")
+    store.set_blocked_on(session_id, "approval")
+    # Hold the status writer's parked-reason clear until after reply work runs.
+    pending_clear = Mock()
+    monkeypatch.setattr(session_live_state, "persist_blocked_on", pending_clear)
+    await _post_native(
+        client,
+        session_id,
+        "external_session_status",
+        status="idle",
+        response_id="turn",
+        turn_completed=True,
+        output="Fixed the route.",
+    )
+    pending_clear.assert_called_with(session_id, None)
+    current = store.get_conversation(session_id)
+    assert current.blocked_on == "approval"
+    assert current.labels[REPLY_STATE_LABEL] == "done_for_review"
+
+
+async def test_reply_tier_off_preserves_labels_without_queuing_work(native_session, monkeypatch):
+    store, session_id, client = native_session
+    prefs = await client.patch(
+        "/v1/me/preferences/task_board", json={"value": {"replyTier": True}}
+    )
+    assert prefs.status_code == 200
+    _append_reply(store, session_id, "a")
+    await _post_native(
+        client,
+        session_id,
+        "external_session_status",
+        status="idle",
+        response_id="a",
+        turn_completed=True,
+        output="Please confirm.",
+    )
+    original = store.get_conversation_labels(session_id, keys=tuple(REPLY_STATE_KEYS))
+    assert original[REPLY_STATE_LABEL] == "needs_reply"
+    prefs = await client.patch(
+        "/v1/me/preferences/task_board", json={"value": {"replyTier": False}}
+    )
+    assert prefs.status_code == 200
+    response = await client.get("/v1/sessions")
+    row = next(row for row in response.json()["data"] if row["id"] == session_id)
+    assert row.get("reply_state") is None
+    submit = session_live_state.submit_reply_work
+    read_labels = store.get_conversation_labels
+    queued = Mock(wraps=submit)
+    lookup = Mock(wraps=read_labels)
+    monkeypatch.setattr(session_live_state, "submit_reply_work", queued)
+    monkeypatch.setattr(store, "get_conversation_labels", lookup)
+    _append_reply(store, session_id, "b")
+    for status in ("running", "idle"):
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_session_status",
+                "data": {
+                    "status": status,
+                    "response_id": "b",
+                    "turn_completed": status == "idle",
+                    "output": "Fixed the route.",
+                },
+            },
+        )
+        assert response.status_code == 202
+    await asyncio.wrap_future(submit(lambda: None))
+    queued.assert_not_called()
+    lookup.assert_not_called()
+    assert read_labels(session_id, keys=tuple(REPLY_STATE_KEYS)) == original
+    prefs = await client.patch(
+        "/v1/me/preferences/task_board", json={"value": {"replyTier": True}}
+    )
+    assert prefs.status_code == 200
+    _append_reply(store, session_id, "c")
+    await _post_native(
+        client,
+        session_id,
+        "external_session_status",
+        status="idle",
+        response_id="c",
+        turn_completed=True,
+        output="Fixed the route.",
+    )
+    assert read_labels(session_id, keys=tuple(REPLY_STATE_KEYS))[REPLY_STATE_TURN_LABEL] == "c"
+
+
 async def test_native_stop_uses_confirmed_output_and_reconciles_a_late_final_item(native_session):
     store, session_id, client = native_session
     preference = await client.patch(
@@ -158,6 +365,7 @@ async def test_native_stop_uses_confirmed_output_and_reconciles_a_late_final_ite
         output="Fixed the route.",
     )
     assert store.get_conversation(session_id).labels[REPLY_STATE_LABEL] == "done_for_review"
+    assert REPLY_STATE_PENDING_LABEL not in store.get_conversation(session_id).labels
 
     await post("external_session_status", status="running", response_id="late-final")
     _append_reply(store, session_id, "late-final", text="Please reply before I continue.")
@@ -217,8 +425,8 @@ async def test_native_completion_lists_reply_state_and_start_clears_without_rece
             await _drain_reply_work()
 
         # The default completes without sampling the transcript.
-        inspect_reply = Mock(wraps=session_live_state._reply_messages)
-        monkeypatch.setattr(session_live_state, "_reply_messages", inspect_reply)
+        inspect_reply = Mock(wraps=session_live_state._reply_message)
+        monkeypatch.setattr(session_live_state, "_reply_message", inspect_reply)
         await post_status("idle", "first-turn", turn_completed=True)
         inspect_reply.assert_not_called()
         disabled = store.get_conversation(conv.id)
@@ -246,12 +454,13 @@ async def test_native_completion_lists_reply_state_and_start_clears_without_rece
             == "needs_reply"
         )
 
+        second = _append_reply(store, conv.id, "second-turn")
         await post_status("running", "second-turn")
         started = store.get_conversation(conv.id)
         assert started is not None
         assert REPLY_STATE_LABEL not in started.labels
         assert REPLY_STATE_TURN_LABEL not in started.labels
-        assert started.updated_at == before.updated_at
+        assert started.updated_at == second.updated_at
         await post_status("idle", "first-turn", turn_completed=True)
         stale = store.get_conversation(conv.id)
         assert stale is not None
@@ -401,8 +610,6 @@ def test_client_cannot_seed_reply_state_labels(key: str) -> None:
 def test_older_turn_cannot_mutate_newer_generation(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, completed: bool
 ) -> None:
-    from omnigent.db.utils import now_epoch
-
     store = SqlAlchemyConversationStore(db_uri)
     preferences = SqlAlchemyUserPreferencesStore(db_uri)
     preferences.initialize(
@@ -411,22 +618,22 @@ def test_older_turn_cannot_mutate_newer_generation(
     conv = store.create_conversation()
     store.set_session_live_status(conv.id, "idle")
     session_live_state.configure(store, user_preferences_store=preferences)
-    stamp = now_epoch() * 10**9
     try:
-        start = session_live_state.persist_reply_state(
-            conv.id, response_id="old-turn", generation=stamp
-        )
+        _append_reply(store, conv.id, "old-turn")
+        _append_reply(store, conv.id, "delayed-start")
+        _append_reply(store, conv.id, "new-turn")
+        start = session_live_state.persist_reply_state(conv.id, response_id="old-turn")
         assert start is not None
         start.result(timeout=5)
         assert store.get_conversation_labels(conv.id, keys=(REPLY_STATE_GENERATION_LABEL,)) == {
-            REPLY_STATE_GENERATION_LABEL: str(stamp)
+            REPLY_STATE_GENERATION_LABEL: "position:0"
         }
 
         newer = {
             REPLY_STATE_LABEL: "done_for_review",
             REPLY_STATE_TURN_LABEL: "new-turn",
             REPLY_STATE_RESPONSE_LABEL: "new-turn",
-            REPLY_STATE_GENERATION_LABEL: str(stamp + 2),
+            REPLY_STATE_GENERATION_LABEL: "position:2",
         }
         mutation = store.mutate_label_group
         replica = SqlAlchemyConversationStore(db_uri)
@@ -443,7 +650,6 @@ def test_older_turn_cannot_mutate_newer_generation(
             completed=completed,
             response_id="old-turn" if completed else "delayed-start",
             output="Please reply.",
-            generation=stamp + 1,
         )
         assert delayed is not None
         delayed.result(timeout=5)
@@ -452,11 +658,9 @@ def test_older_turn_cannot_mutate_newer_generation(
         session_live_state.configure(None)
 
 
-def test_disabled_reply_tier_does_not_read_hydrated_state_or_block_live_writer(
+def test_disabled_reply_tier_reads_only_its_namespace(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from threading import Event
-
     store = SqlAlchemyConversationStore(db_uri)
     preferences = SqlAlchemyUserPreferencesStore(db_uri)
     conv = store.create_conversation()
@@ -466,25 +670,11 @@ def test_disabled_reply_tier_does_not_read_hydrated_state_or_block_live_writer(
     monkeypatch.setattr(store, "get_conversation", sessions)
     monkeypatch.setattr(preferences, "get", old_envelope_read)
     monkeypatch.setattr(preferences, "reply_tier_enabled", namespace_read)
-    started, release = Event(), Event()
-
-    def wait_for_release(owner: str) -> bool:
-        started.set()
-        assert release.wait(10)
-        return SqlAlchemyUserPreferencesStore.reply_tier_enabled(preferences, owner)
-
-    namespace_read.side_effect = wait_for_release
     session_live_state.configure(store, user_preferences_store=preferences)
     try:
-        reply = session_live_state.persist_reply_state(conv.id, response_id="turn")
-        assert reply is not None
-        assert started.wait(5)
-        assert session_live_state.submit("unrelated live state", lambda: True).result(timeout=2)
-        release.set()
-        reply.result(timeout=5)
+        assert session_live_state.persist_reply_state(conv.id, response_id="turn") is None
         namespace_read.assert_called_once_with(RESERVED_USER_LOCAL)
         old_envelope_read.assert_not_called()
         sessions.assert_not_called()
     finally:
-        release.set()
         session_live_state.configure(None)

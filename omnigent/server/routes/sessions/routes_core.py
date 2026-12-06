@@ -392,6 +392,7 @@ from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_orchestration_source,
 )
+from omnigent.server.session_reply_state import stored_reply_state
 from omnigent.server.standing_approval import (
     STANDING_APPROVAL_ITEM_MAX_CHARS,
     STANDING_APPROVAL_MAX_KINDS,
@@ -6147,6 +6148,9 @@ def register_core_routes(
             )
             keep_warm_harnesses = _keep_warm_harnesses_for(list_batch, harnesses_by_id)
             cold_after_by_session = await _cold_after_by_session_for(list_batch, request.app.state)
+            reply_tier_sessions = await _reply_tier_sessions_for(
+                list_batch, perms_by_conv, request.app.state
+            )
             batch_items: list[SessionListItem] = [
                 _build_session_list_item(
                     conv,
@@ -6169,6 +6173,7 @@ def register_core_routes(
                     ),
                     keep_warm_harnesses=keep_warm_harnesses,
                     cold_after_by_session=cold_after_by_session,
+                    reply_tier_enabled=conv.id in reply_tier_sessions,
                 )
                 for conv in list_batch
                 if conv.agent_id is not None
@@ -6581,6 +6586,36 @@ def register_core_routes(
             getattr(app_state, "user_preferences_store", None),
         )
 
+    async def _reply_tier_sessions_for(
+        convs: Sequence[Conversation],
+        grants: Mapping[str, list[SessionPermission]],
+        app_state: Any,
+    ) -> set[str]:
+        owners: dict[str, str] = {}
+        for conv in convs:
+            if stored_reply_state(conv.labels) is not None:
+                owners[conv.id] = next(
+                    (
+                        grant.user_id
+                        for grant in grants.get(conv.id, [])
+                        if grant.level >= LEVEL_OWNER
+                    ),
+                    RESERVED_USER_LOCAL,
+                )
+        if not owners:
+            return set()
+
+        def enabled_sessions() -> set[str]:
+            preferences = getattr(app_state, "user_preferences_store", None)
+            if preferences is None:
+                return set()
+            enabled = {
+                owner for owner in set(owners.values()) if preferences.reply_tier_enabled(owner)
+            }
+            return {session_id for session_id, owner in owners.items() if owner in enabled}
+
+        return await asyncio.to_thread(enabled_sessions)
+
     def _comments_fingerprints_sync(
         conv_ids: list[str],
     ) -> dict[str, CommentsFingerprint]:
@@ -6861,6 +6896,7 @@ def register_core_routes(
         )
         keep_warm_harnesses = _keep_warm_harnesses_for(convs, harnesses_by_id)
         cold_after_by_session = await _cold_after_by_session_for(convs, app_state)
+        reply_tier_sessions = await _reply_tier_sessions_for(convs, perms_by_conv, app_state)
         items = [
             _build_session_list_item(
                 conv,
@@ -6880,6 +6916,7 @@ def register_core_routes(
                 cold_after_by_session=cold_after_by_session,
                 pull_request=pull_requests.get(conv.id, (None, None))[0],
                 pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
+                reply_tier_enabled=conv.id in reply_tier_sessions,
             )
             for conv in convs
         ]

@@ -382,6 +382,7 @@ async def test_skipped_admission_does_not_count_as_returned_activity(db_uri, rea
 
 @pytest.mark.asyncio
 async def test_sdk_reply_state_uses_final_idle_and_clears_on_next_response(db_uri: str) -> None:
+    from omnigent.entities.conversation import MessageData, NewConversationItem
     from omnigent.server import session_live_state
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
@@ -432,6 +433,18 @@ async def test_sdk_reply_state_uses_final_idle_and_clears_on_next_response(db_ur
         )
         assert finished.labels[REPLY_STATE_LABEL] == "background_running"
         assert finished.labels[REPLY_STATE_TURN_LABEL] == "idle-turn"
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="next-turn",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Continue."}]
+                    ),
+                )
+            ],
+        )
         started = await relay([{"type": "response.in_progress", "response": {"id": "next-turn"}}])
         assert REPLY_STATE_LABEL not in started.labels
         assert REPLY_STATE_TURN_LABEL not in started.labels

@@ -66,6 +66,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    stop_reply_source_id,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -7185,6 +7186,16 @@ async def _forward_available_status_events(
                     }
                 )
                 _logger.debug("Claude hook failure telemetry failed: %s", type(exc).__name__)
+        final_item_source_id = (
+            await asyncio.to_thread(
+                stop_reply_source_id, record.transcript_path, record.stop_transcript_offset
+            )
+            if status == "idle"
+            and record.completion_output is None
+            and record.transcript_path is not None
+            and record.stop_transcript_offset is not None
+            else None
+        )
         try:
             await post_external_session_status(
                 client,
@@ -7226,6 +7237,7 @@ async def _forward_available_status_events(
                 failure_context=failure_context,
                 # The Stop hook may arrive before its final transcript item is mirrored.
                 output=record.completion_output if status == "idle" else None,
+                final_item_source_id=final_item_source_id,
                 superseded_response=superseded,
             )
         except httpx.HTTPError as exc:

@@ -13,7 +13,7 @@ REPLY_STATE_TURN_LABEL = REPLY_STATE_LABEL + ".turn_id"
 REPLY_STATE_GENERATION_LABEL = REPLY_STATE_LABEL + ".generation"
 REPLY_STATE_RESPONSE_LABEL = REPLY_STATE_LABEL + ".response_id"
 REPLY_STATE_PENDING_LABEL = REPLY_STATE_LABEL + ".pending_turn"
-REPLY_STATE_ANCHOR_LABEL = REPLY_STATE_LABEL + ".pending_after_item"
+REPLY_STATE_FINAL_SOURCE_LABEL = REPLY_STATE_LABEL + ".final_source_id"
 REPLY_STATE_KEYS = frozenset(
     (
         REPLY_STATE_LABEL,
@@ -21,12 +21,14 @@ REPLY_STATE_KEYS = frozenset(
         REPLY_STATE_GENERATION_LABEL,
         REPLY_STATE_RESPONSE_LABEL,
         REPLY_STATE_PENDING_LABEL,
-        REPLY_STATE_ANCHOR_LABEL,
+        REPLY_STATE_FINAL_SOURCE_LABEL,
+        REPLY_STATE_LABEL + ".pending_after_item",
     )
 )
 
 _CODE_BLOCK = re.compile(r"(?ms)^\s*(````*|~~~~*)[^\n]*\n.*?(?:^\s*\1[ \t]*$|\Z)")
-_INLINE_CODE = re.compile(r"`[^`\n]*`")
+_INLINE_CODE = re.compile(r"(?s)(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+_QUOTED = re.compile(r""""[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』""")
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.!。！])\s*")
 _OPTION_LINE = re.compile(
     r"(?i)^(?:[-*]\s+)?\**(?:(?:option|choice|选项|選項|方案)\s*)?[A-Z0-9][.)、：:]"
@@ -46,8 +48,8 @@ _ASK = re.compile(
     r"(?:waiting|wait) for your (?:reply|response|confirmation|decision|approval))\b"
     r"|(?:请|請)\s*(?:回复|回覆|回答|确认|確認|选|選|批准|告诉我|告訴我)"
     r"|(?:等|等待)(?:你|您)(?:回复|回覆|确认|確認|决定|決定|选择|選擇)"
-    r"|(?:回复|回覆)\s*[「『“]",
-    re.IGNORECASE,
+    r"|(?:^|(?<=[.!?。！？]))[ \t]*(?:[-*][ \t]+)?\**(?:回复|回覆)[ \t]*[「『“]",
+    re.IGNORECASE | re.MULTILINE,
 )
 _BACKGROUND = re.compile(
     r"\b(?:running|still working|continuing|in progress)\s+in the background\b"
@@ -76,11 +78,12 @@ _DONE = re.compile(
 
 def classify_reply_state(last_message: str) -> ReplyState:
     """Use visible prose, giving explicit requests priority over status wording."""
-    prose = _INLINE_CODE.sub("", _CODE_BLOCK.sub("", last_message))
+    prose = _INLINE_CODE.sub(" ", _CODE_BLOCK.sub("", last_message))
     prose = "\n".join(line for line in prose.splitlines() if not line.lstrip().startswith(">"))
-    if _ASK.search(prose):
+    requests = _QUOTED.sub(lambda match: match[0][0] + " ", prose)
+    if _ASK.search(requests):
         return "needs_reply"
-    lines = [line.strip() for line in prose.splitlines() if line.strip()]
+    lines = [line.strip() for line in requests.splitlines() if line.strip()]
     # A question followed by ordinary prose is often a section the reply
     # answers itself. A choice prompt may be followed by its options.
     while lines and _OPTION_LINE.match(lines[-1]):
@@ -96,11 +99,17 @@ def classify_reply_state(last_message: str) -> ReplyState:
     return "unknown"
 
 
+def reply_generation(labels: Mapping[str, str]) -> int:
+    """Read the generation as a conversation item position."""
+    prefix, _, value = labels.get(REPLY_STATE_GENERATION_LABEL, "").partition(":")
+    return int(value) if prefix == "position" and value.isdecimal() and len(value) <= 20 else -1
+
+
 def stored_reply_state(labels: Mapping[str, str]) -> ReplyState | None:
     """Ignore incomplete or unrecognized label values."""
     state = labels.get(REPLY_STATE_LABEL)
     if (
-        labels.get(REPLY_STATE_GENERATION_LABEL, "").isdecimal()
+        reply_generation(labels) >= 0
         and labels.get(REPLY_STATE_TURN_LABEL)
         and state in ("needs_reply", "background_running", "done_for_review", "unknown")
     ):

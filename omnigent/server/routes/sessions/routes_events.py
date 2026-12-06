@@ -2409,7 +2409,6 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
-        reply_generation = time.time_ns() if body.type == _EXTERNAL_SESSION_STATUS_TYPE else None
         successor_id = await _subagent_wake_successor(request, session_id, body)
         if successor_id is None:
             return {"queued": False}
@@ -5283,7 +5282,6 @@ def register_events_routes(
                     )
                 await asyncio.to_thread(conversation_store.set_labels, session_id, identity_labels)
             if not superseded_response:
-                active_reply_turn = _session_active_response_cache.get(session_id)
                 _publish_status(
                     session_id,
                     public_status,
@@ -5296,18 +5294,17 @@ def register_events_routes(
                     background_task_count=bg_count,
                     background_tasks=bg_tasks,
                     blocked_on=blocked_on,
-                    reply_generation=reply_generation,
                 )
+                if status == "running" and reply_state_session_eligible(conv):
+                    await asyncio.to_thread(
+                        persist_reply_state, session_id, response_id=response_id
+                    )
                 turn_outcome = data.get("turn_outcome")
                 if (
                     not replayed
                     and public_status == "idle"
                     and status in ("idle", "completed")
                     and turn_outcome not in ("failed", "cancelled")
-                    and (
-                        response_id is None
-                        or active_reply_turn in (None, response_id, native_identity.turn_id)
-                    )
                     and reply_state_session_eligible(conv)
                 ):
 
@@ -5322,16 +5319,20 @@ def register_events_routes(
                     confirmed = (
                         turn_completed or status == "completed" or turn_outcome == "completed"
                     )
-                    persist_reply_state(
+                    final_source_id = body.data.get("final_item_source_id")
+                    await asyncio.to_thread(
+                        persist_reply_state,
                         session_id,
                         completed=True,
-                        response_id=response_id or native_identity.turn_id,
+                        response_id=response_id,
                         turn_id=native_identity.turn_id,
                         output=reported_output if isinstance(reported_output, str) else None,
+                        final_source_id=final_source_id
+                        if isinstance(final_source_id, str) and 0 < len(final_source_id) <= 256
+                        else None,
                         await_final=turn_completed,
                         confirmed_idle=_session_status_cache.get(session_id) == "idle",
                         blocked_on=blocked_on,
-                        generation=reply_generation,
                         background_task_count=_session_background_task_count_cache.get(
                             session_id, 0
                         ),

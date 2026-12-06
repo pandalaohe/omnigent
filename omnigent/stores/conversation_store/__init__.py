@@ -1481,6 +1481,10 @@ class ConversationStore(ABC):
         conv = self.get_conversation(conversation_id)
         return {key: conv.labels[key] for key in keys if key in conv.labels} if conv else {}
 
+    def response_start_position(self, conversation_id: str, response_id: str) -> int | None:
+        """Return the durable position of a response's first item."""
+        raise NotImplementedError
+
     @abstractmethod
     def list_child_conversation_ids_by_parent(
         self,

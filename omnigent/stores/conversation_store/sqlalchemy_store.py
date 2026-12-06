@@ -2742,6 +2742,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("read_conversation_labels") as session:
             return _fetch_labels(session, conversation_id, keys=keys)
 
+    def response_start_position(self, conversation_id: str, response_id: str) -> int | None:
+        item = SqlConversationItem
+        with self._conv_session("read_response_start_position") as session:
+            return session.scalar(
+                select(func.min(item.position)).where(
+                    item.workspace_id == current_workspace_id(),
+                    item.conversation_id == conversation_id,
+                    item.response_id == response_id,
+                )
+            )
+
     def list_child_conversation_ids_by_parent(
         self,
         parent_conversation_ids: list[str],

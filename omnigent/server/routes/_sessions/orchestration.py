@@ -3037,6 +3037,7 @@ def _build_session_list_item(
     harness: str | None = None,
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
+    reply_tier_enabled: bool = False,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -3155,7 +3156,9 @@ def _build_session_list_item(
         foreground_status=own_status,
         reply_state=(
             stored_reply_state(conv.labels)
-            if derived_status == "idle" and session_live_state.reply_state_session_eligible(conv)
+            if reply_tier_enabled
+            and derived_status == "idle"
+            and session_live_state.reply_state_session_eligible(conv)
             else None
         ),
         background_activity_count=_session_background_activity_count(
@@ -6795,7 +6798,7 @@ async def _persist_external_conversation_item_unlocked(
         await _seed_missing_title_from_user_message(conv, item, conversation_store)
     if pending_background_title is not None and not internal_input:
         pending_background_title.schedule(expected_seed_title=conv.title)
-    _publish_persisted_external_item(
+    await _publish_persisted_external_item(
         session_id,
         body,
         persisted,
@@ -6846,7 +6849,7 @@ def _new_external_conversation_item(
     return item
 
 
-def _publish_persisted_external_item(
+async def _publish_persisted_external_item(
     session_id: str,
     body: SessionEventInput,
     persisted: ConversationItem,
@@ -6864,7 +6867,7 @@ def _publish_persisted_external_item(
         delivery_confirmed=delivery_confirmed,
     )
     _drive_terminal_resolved_elicitation(session_id, persisted)
-    session_live_state.observe_reply_transcript(session_id, persisted)
+    await asyncio.to_thread(session_live_state.observe_reply_transcript, session_id, persisted)
 
 
 async def _persist_external_conversation_items(
@@ -6908,7 +6911,7 @@ async def _persist_external_conversation_items(
             raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
         for body, persisted in zip(bodies[: len(items)], persisted_items, strict=True):
             if not (persisted.replayed or persisted.deduplicated):
-                _publish_persisted_external_item(session_id, body, persisted)
+                await _publish_persisted_external_item(session_id, body, persisted)
             if not (persisted.replayed or persisted.deduplicated):
                 await _drive_terminal_resolved_elicitation_from_store(
                     session_id, persisted, conversation_store
@@ -12155,6 +12158,17 @@ async def _forward_event_to_runner(
                 session_id,
                 [item],
             )
+        persisted = persisted_items[0]
+        if (
+            persisted.response_id != PENDING_INPUT_RESPONSE_ID
+            and not persisted.deduplicated
+            and not (
+                sdk_peer or approval_notice or retry_guard is not None or final_input is not None
+            )
+        ):
+            await asyncio.to_thread(
+                session_live_state.observe_reply_transcript, session_id, persisted
+            )
         return persisted_items
 
     strict_steer = body.data.get("delivery_mode") == "steer"
@@ -15300,11 +15314,6 @@ async def _relay_runner_stream_once(
                         ):
                             continue
 
-                    reply_generation = (
-                        time.time_ns()
-                        if evt_type in ("session.status", "response.in_progress")
-                        else None
-                    )
                     turn_response = event.get("response")
                     turn_response_id = (
                         turn_response.get("id")
@@ -15480,15 +15489,14 @@ async def _relay_runner_stream_once(
                                 background_agents=_parse_background_tasks(
                                     event.get("background_agents")
                                 ),
-                                reply_generation=reply_generation,
                             )
                             if reply_turn_id is not None:
-                                session_live_state.persist_reply_state(
+                                await asyncio.to_thread(
+                                    session_live_state.persist_reply_state,
                                     session_id,
                                     completed=True,
                                     response_id=reply_turn_id,
                                     confirmed_idle=True,
-                                    generation=reply_generation,
                                     blocked_on=raw_blocked_on
                                     if isinstance(raw_blocked_on, str)
                                     else None,
@@ -15528,8 +15536,10 @@ async def _relay_runner_stream_once(
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             if _session_active_response_cache.get(session_id) != _rid:
-                                session_live_state.persist_reply_state(
-                                    session_id, response_id=_rid, generation=reply_generation
+                                await asyncio.to_thread(
+                                    session_live_state.persist_reply_state,
+                                    session_id,
+                                    response_id=_rid,
                                 )
                             _session_active_response_cache[session_id] = _rid
                         _model = resp_obj.get("model")
