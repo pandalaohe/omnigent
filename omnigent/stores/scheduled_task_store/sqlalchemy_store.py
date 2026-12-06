@@ -686,6 +686,25 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
 
+    def list_session_wakes(
+        self, session_id: str, *, reminder_due_by: int
+    ) -> builtins.list[ScheduledTask]:
+        task = SqlScheduledTask
+        statement = select(task).where(
+            task.workspace_id == current_workspace_id(),
+            task.session_id == session_id,
+            task.state == encode_scheduled_task_state("active"),
+            or_(
+                task.kind == encode_scheduled_task_kind("timer"),
+                and_(
+                    task.kind == encode_scheduled_task_kind("reminder"),
+                    or_(task.next_run_at.is_(None), task.next_run_at <= reminder_due_by),
+                ),
+            ),
+        )
+        with self._session("list_session_wakes") as session:
+            return [_to_entity(row) for row in session.scalars(statement)]
+
     def list_for_project_archive(
         self, project_id: str, *, owner_user_id: str | None, batch: str | None = None
     ) -> builtins.list[ScheduledTask]:

@@ -390,6 +390,8 @@ from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
     last_liveness_stamp,
+    persist_reply_state,
+    reply_state_session_eligible,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import require_orchestration_source
@@ -2407,6 +2409,7 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
+        reply_generation = time.time_ns() if body.type == _EXTERNAL_SESSION_STATUS_TYPE else None
         successor_id = await _subagent_wake_successor(request, session_id, body)
         if successor_id is None:
             return {"queued": False}
@@ -4915,6 +4918,7 @@ def register_events_routes(
             # StopFailure edge posts none). Enriched before the reason is
             # derived so the pill, ``last_task_error``, and the parent inbox
             # all see the same detail.
+            reported_output = body.data.get("output")
             data = await _enrich_terminal_status_with_subagent_output(
                 body.data, status, session_id, conversation_store
             )
@@ -5279,6 +5283,7 @@ def register_events_routes(
                     )
                 await asyncio.to_thread(conversation_store.set_labels, session_id, identity_labels)
             if not superseded_response:
+                active_reply_turn = _session_active_response_cache.get(session_id)
                 _publish_status(
                     session_id,
                     public_status,
@@ -5291,7 +5296,47 @@ def register_events_routes(
                     background_task_count=bg_count,
                     background_tasks=bg_tasks,
                     blocked_on=blocked_on,
+                    reply_generation=reply_generation,
                 )
+                turn_outcome = data.get("turn_outcome")
+                if (
+                    not replayed
+                    and public_status == "idle"
+                    and status in ("idle", "completed")
+                    and turn_outcome not in ("failed", "cancelled")
+                    and (
+                        response_id is None
+                        or active_reply_turn in (None, response_id, native_identity.turn_id)
+                    )
+                    and reply_state_session_eligible(conv)
+                ):
+
+                    def legacy_native_completion(current: Conversation) -> bool:
+                        harness = _resolve_harness(
+                            current, agent_store=agent_store, agent_cache=agent_cache
+                        )
+                        return is_native_harness(harness) and (
+                            native_subagent_terminal_status(status, harness=harness) == "completed"
+                        )
+
+                    confirmed = (
+                        turn_completed or status == "completed" or turn_outcome == "completed"
+                    )
+                    persist_reply_state(
+                        session_id,
+                        completed=True,
+                        response_id=response_id or native_identity.turn_id,
+                        turn_id=native_identity.turn_id,
+                        output=reported_output if isinstance(reported_output, str) else None,
+                        await_final=turn_completed,
+                        confirmed_idle=_session_status_cache.get(session_id) == "idle",
+                        blocked_on=blocked_on,
+                        generation=reply_generation,
+                        background_task_count=_session_background_task_count_cache.get(
+                            session_id, 0
+                        ),
+                        confirm_completion=None if confirmed else legacy_native_completion,
+                    )
             if force_native_child_fanout:
                 # A same-value cache edge is still a durable marker change;
                 # always send the latest DB projection to the parent rail.

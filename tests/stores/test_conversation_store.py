@@ -2478,6 +2478,38 @@ def test_list_items_after_cursor(
     assert page.data[0].id == items[2].id
 
 
+def test_list_items_filters_by_response_and_boundary(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    conv = conversation_store.create_conversation()
+    items = _make_5_items(conversation_store, conv.id)
+    conversation_store.append(
+        conv.id,
+        [NewConversationItem(type="message", response_id="another-turn", data=items[0].data)],
+    )
+    page = conversation_store.list_items(
+        conv.id, order="desc", before=items[1].id, type="message", response_id="resp_x", limit=2
+    )
+    assert [item.id for item in page.data] == [items[4].id, items[3].id]
+    assert page.has_more
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_has_active_direct_child_uses_open_children_only(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    parent = store.create_conversation()
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
+    unrelated = store.create_conversation()
+    store.set_session_live_status(unrelated.id, "running")
+    assert not store.has_active_direct_child(parent.id)
+    store.set_session_live_status(child.id, "waiting")
+    assert store.has_active_direct_child(parent.id)
+    store.update_conversation(child.id, archived=True)
+    assert not store.has_active_direct_child(parent.id)
+
+
 def test_list_items_desc_order(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

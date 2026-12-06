@@ -380,6 +380,65 @@ async def test_skipped_admission_does_not_count_as_returned_activity(db_uri, rea
         assert returned[0].response_id == f"subagent_{key}"
 
 
+@pytest.mark.asyncio
+async def test_sdk_reply_state_uses_final_idle_and_clears_on_next_response(db_uri: str) -> None:
+    from omnigent.server import session_live_state
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+    from omnigent.server.session_reply_state import REPLY_STATE_LABEL, REPLY_STATE_TURN_LABEL
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    preferences.initialize(
+        RESERVED_USER_LOCAL, {"version": 1, "settings": {"task_board": {"replyTier": True}}}
+    )
+    conv = store.create_conversation()
+    release = asyncio.Event()
+    release.set()
+    session_live_state.configure(store, user_preferences_store=preferences)
+
+    async def relay(events: list[dict[str, Any]]) -> Conversation:
+        client = cast(httpx.AsyncClient, _ScriptedRunnerClient(release, events))
+        await _relay_runner_stream_once(conv.id, client, store)
+        await asyncio.wrap_future(session_live_state.submit("test barrier", lambda: None))
+        await asyncio.wrap_future(session_live_state.submit_reply_work(lambda: None))
+        current = store.get_conversation(conv.id)
+        assert current is not None
+        return current
+
+    def response_events(turn: str, reply: str) -> list[dict[str, Any]]:
+        return [
+            {"type": "session.status", "status": "running"},
+            {"type": "response.in_progress", "response": {"id": turn}},
+            {"type": "response.output_text.delta", "delta": reply},
+            {"type": "response.completed", "response": {"id": turn}},
+        ]
+
+    try:
+        waiting = await relay(
+            [
+                *response_events("waiting-turn", "Should I stop?"),
+                {"type": "session.status", "status": "waiting"},
+            ]
+        )
+        assert REPLY_STATE_LABEL not in waiting.labels
+        finished = await relay(
+            [
+                *response_events("intermediate-turn", "Please reply now."),
+                *response_events("idle-turn", "后台检查还在运行，完成后会继续。"),
+                {"type": "session.status", "status": "idle"},
+            ]
+        )
+        assert finished.labels[REPLY_STATE_LABEL] == "background_running"
+        assert finished.labels[REPLY_STATE_TURN_LABEL] == "idle-turn"
+        started = await relay([{"type": "response.in_progress", "response": {"id": "next-turn"}}])
+        assert REPLY_STATE_LABEL not in started.labels
+        assert REPLY_STATE_TURN_LABEL not in started.labels
+    finally:
+        session_live_state.configure(None)
+
+
 @pytest.mark.parametrize("case", ["notice", "another_attempt", "user", "claimed", "unknown"])
 @pytest.mark.asyncio
 async def test_native_relay_discards_only_the_refused_runtime_notice(db_uri, case):

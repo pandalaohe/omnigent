@@ -513,6 +513,7 @@ from omnigent.server.session_mcp_selection import (
     session_mcp_services,
     worker_sandbox,
 )
+from omnigent.server.session_reply_state import stored_reply_state
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
@@ -3152,6 +3153,11 @@ def _build_session_list_item(
         agent_template_id=(agent_template_ids or {}).get(conv.agent_id),
         status=derived_status,
         foreground_status=own_status,
+        reply_state=(
+            stored_reply_state(conv.labels)
+            if derived_status == "idle" and session_live_state.reply_state_session_eligible(conv)
+            else None
+        ),
         background_activity_count=_session_background_activity_count(
             conv.id,
             child_session_ids,
@@ -6858,6 +6864,7 @@ def _publish_persisted_external_item(
         delivery_confirmed=delivery_confirmed,
     )
     _drive_terminal_resolved_elicitation(session_id, persisted)
+    session_live_state.observe_reply_transcript(session_id, persisted)
 
 
 async def _persist_external_conversation_items(
@@ -15293,6 +15300,11 @@ async def _relay_runner_stream_once(
                         ):
                             continue
 
+                    reply_generation = (
+                        time.time_ns()
+                        if evt_type in ("session.status", "response.in_progress")
+                        else None
+                    )
                     turn_response = event.get("response")
                     turn_response_id = (
                         turn_response.get("id")
@@ -15318,11 +15330,14 @@ async def _relay_runner_stream_once(
 
                     if evt_type == "session.status":
                         status = event.get("status", "")
+                        reply_turn_id = None
                         if (
                             status in {"idle", "failed"}
                             and current_response_id is None
                             and pending_subagent_return_id is not None
                         ):
+                            if status == "idle" and pending_subagent_return_status == "completed":
+                                reply_turn_id = pending_subagent_return_id
                             await record_subagent_activity(
                                 session_id,
                                 "returned",
@@ -15465,7 +15480,22 @@ async def _relay_runner_stream_once(
                                 background_agents=_parse_background_tasks(
                                     event.get("background_agents")
                                 ),
+                                reply_generation=reply_generation,
                             )
+                            if reply_turn_id is not None:
+                                session_live_state.persist_reply_state(
+                                    session_id,
+                                    completed=True,
+                                    response_id=reply_turn_id,
+                                    confirmed_idle=True,
+                                    generation=reply_generation,
+                                    blocked_on=raw_blocked_on
+                                    if isinstance(raw_blocked_on, str)
+                                    else None,
+                                    background_task_count=_session_background_task_count_cache.get(
+                                        session_id, 0
+                                    ),
+                                )
                         if status == "running":
                             text_acc.clear()
                             # A new turn invalidates any deny marker a prior
@@ -15497,6 +15527,10 @@ async def _relay_runner_stream_once(
                         if isinstance(_rid, str) and _rid:
                             current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
+                            if _session_active_response_cache.get(session_id) != _rid:
+                                session_live_state.persist_reply_state(
+                                    session_id, response_id=_rid, generation=reply_generation
+                                )
                             _session_active_response_cache[session_id] = _rid
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None

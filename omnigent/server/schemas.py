@@ -49,6 +49,7 @@ from omnigent.entities.session_startup import SessionStartupStatus
 from omnigent.entities.subagent_retry import InputExecutionClaim, RetryExecutionGuard
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.server.session_reply_state import ReplyState
 from omnigent.startup_protocol import StartupAttemptRef, StartupObservation
 
 # ── Shared ──────────────────────────────────────────────────────
@@ -4496,6 +4497,7 @@ class SessionListItem(BaseModel):
         cannot be found.
     :param harness: Canonical effective harness, including per-session overrides.
     :param status: Derived session lifecycle status.
+    :param reply_state: Heuristic reply state for the most recently completed turn.
     :param foreground_status: Status of this session's own turn, excluding
         child-session rollup. This distinguishes a busy main turn from
         background-only activity while preserving ``status`` for compatibility.
@@ -4641,6 +4643,7 @@ class SessionListItem(BaseModel):
     agent_name: str | None = None
     harness: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
+    reply_state: ReplyState | None = None
     foreground_status: Literal["idle", "running", "failed"]
     background_activity_count: int = Field(ge=0)
     goal_state: Literal["active", "paused"] | None = None
