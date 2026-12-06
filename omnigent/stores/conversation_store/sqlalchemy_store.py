@@ -1551,7 +1551,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         super().__init__(storage_location, conversation_storage_location)
         self._task_board_archive_hook: (
-            Callable[[Session, list[SqlConversation], int | None], None] | None
+            Callable[[Session, list[SqlConversation], int | None], int] | None
         ) = None
         self._host_binding_store = HostStore(storage_location)
         # Omnigent DB: agents, hosts, policies, files, user_daily_costs,
@@ -9226,6 +9226,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         # binding + per-session override blob) and Omnigent (metadata).
         archive_admission_session: Session | None = None
 
+        class _TaskSpansCommitted(Exception):
+            """Restart admission after a split-database span closure commits."""
+
         def update_ap(
             ap_sess: Session,
         ) -> (
@@ -9240,45 +9243,38 @@ class SqlAlchemyConversationStore(ConversationStore):
         ):
             guard_session = archive_admission_session or ap_sess
 
-            def lock_metadata_guards() -> list[str]:
-                archive_update_ids: list[str] = []
-                if archive_updates_project_or_pin:
-                    # Match family/project writes: lock project and membership before AP rows.
-                    if move_to_project is not None:
-                        assert_project_admits(guard_session, move_to_project or None)
-                    if expected_archive_family_id is not None:
-                        self._lock_session_family(guard_session, expected_archive_family_id)
-                    meta = guard_session.get(
-                        SqlConversationMetadata,
-                        (current_workspace_id(), conversation_id),
-                        with_for_update=self._meta_supports_for_update,
-                        populate_existing=True,
+            archive_update_ids: list[str] = []
+            if archive_updates_project_or_pin:
+                # Match family/project writes: lock project and membership before AP rows.
+                if move_to_project is not None:
+                    assert_project_admits(guard_session, move_to_project or None)
+                if expected_archive_family_id is not None:
+                    self._lock_session_family(guard_session, expected_archive_family_id)
+                meta = guard_session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=self._meta_supports_for_update,
+                )
+                if meta is None:
+                    raise ConversationNotFoundError(conversation_id)
+                if meta.family_id != expected_archive_family_id:
+                    raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                archive_update_ids = (
+                    self._family_member_ids(guard_session, expected_archive_family_id)
+                    if expected_archive_family_id is not None
+                    else [conversation_id]
+                )
+            if expected_binding is not None:
+                metadata = guard_session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=self._meta_supports_for_update,
+                )
+                binding = (metadata.runner_id, metadata.host_id) if metadata else (None, None)
+                if binding != (expected_binding.runner_id, expected_binding.host_id):
+                    raise OmnigentError(
+                        "ACP session binding changed; retry the selection", code=ErrorCode.CONFLICT
                     )
-                    if meta is None:
-                        raise ConversationNotFoundError(conversation_id)
-                    if meta.family_id != expected_archive_family_id:
-                        raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-                    archive_update_ids = (
-                        self._family_member_ids(guard_session, expected_archive_family_id)
-                        if expected_archive_family_id is not None
-                        else [conversation_id]
-                    )
-                if expected_binding is not None:
-                    metadata = guard_session.get(
-                        SqlConversationMetadata,
-                        (current_workspace_id(), conversation_id),
-                        with_for_update=self._meta_supports_for_update,
-                        populate_existing=True,
-                    )
-                    binding = (metadata.runner_id, metadata.host_id) if metadata else (None, None)
-                    if binding != (expected_binding.runner_id, expected_binding.host_id):
-                        raise OmnigentError(
-                            "ACP session binding changed; retry the selection",
-                            code=ErrorCode.CONFLICT,
-                        )
-                return archive_update_ids
-
-            archive_update_ids = lock_metadata_guards()
             if archived is not None and self._supports_for_update:
                 ancestors: list[str] = []
                 ancestor_parents: dict[str, str | None] = {}
@@ -9448,34 +9444,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and archive_admission_session is not None
                 and self._task_board_archive_hook is not None
             ):
-                # Persist closure before AP advances its archive state. The AP
-                # rows remain locked, so native writers cannot add a late span.
-                # No project or metadata mutation has been staged at this point.
-                self._task_board_archive_hook(
+                # Commit span closure before changing AP archive state. Release
+                # AP and metadata locks, then repeat admission in its original
+                # lock order. A late native write will be closed on the next pass.
+                if self._task_board_archive_hook(
                     archive_admission_session,
                     archive_targets
                     if archived
                     else [target for target in archive_targets if target.archived],
                     now if archived else None,
-                )
-                archive_admission_session.commit()
-                # Reacquire metadata admission guards released by the commit.
-                archive_update_ids = lock_metadata_guards()
-                if archive_project_id is not None and archive_op_id is not None:
-                    if not project_archive_op_is_current(
-                        guard_session,
-                        archive_project_id,
-                        archive_op_id,
-                        batch=project_archive_batch,
-                    ):
-                        raise OmnigentError(
-                            "Project archive operation changed",
-                            code=ErrorCode.CONFLICT,
-                        )
-                if archive_updates_project_or_pin and expected_archive_family_id is not None:
-                    self._require_family_representative(
-                        ap_sess, archive_update_ids, conversation_id, expected_archive_family_id
-                    )
+                ):
+                    archive_admission_session.commit()
+                    raise _TaskSpansCommitted
             if move_to_project is not None:
                 if expected_archive_family_id is not None and guard_session is ap_sess:
                     self._clear_family_project_labels(ap_sess, archive_update_ids)
@@ -9770,13 +9750,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     max_retries=0 if move_to_project is not None else 3,
                 )
 
-            ap_result = run_write_transaction(
-                self._session_immediate,
-                "check_conversation_settings_binding"
-                if expected_binding is not None
-                else "restore_conversation_project_admission",
-                update_with_metadata_lock,
-            )
+            ap_result = None
+            for attempt in range(4):
+                try:
+                    ap_result = run_write_transaction(
+                        self._session_immediate,
+                        "check_conversation_settings_binding"
+                        if expected_binding is not None
+                        else "restore_conversation_project_admission",
+                        update_with_metadata_lock,
+                    )
+                except _TaskSpansCommitted:
+                    if attempt == 3:
+                        raise OmnigentError(
+                            "Task work is still changing; retry the archive operation",
+                            code=ErrorCode.CONFLICT,
+                        ) from None
+                else:
+                    break
         else:
             ap_result = run_write_transaction(
                 self._conv_session_immediate,
@@ -9856,7 +9847,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
     def set_task_board_archive_hook(
-        self, callback: Callable[[Session, list[SqlConversation], int | None], None] | None
+        self, callback: Callable[[Session, list[SqlConversation], int | None], int] | None
     ) -> None:
         self._task_board_archive_hook = callback
 

@@ -294,7 +294,10 @@ def test_item_reference_parser_and_scope():
 
     assert parse_ref("feed/A/B") == ItemRef("feed", "A/B")
     assert parse_ref("bad prefix/A") == BareUid("bad prefix/A")
-    assert parse_ref("session:abc") == SessionRef("abc")
+    assert parse_ref("session:abc") == BareUid("session:abc")
+    assert parse_ref("session:710290ef-80a0-49d9-9194-752e4c4ea7e2") == SessionRef(
+        "710290ef80a049d99194752e4c4ea7e2"
+    )
     assert parse_ref("x" * 64 + "/" + "x" * 255) == ItemRef("x" * 64, "x" * 255)
     with pytest.raises(ReportError):
         parse_ref("x" * 321)

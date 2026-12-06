@@ -3637,7 +3637,7 @@ def create_app(
 
             def close_task_work_spans(
                 session: Session, rows: list[SqlConversation], archive_time: int | None
-            ) -> None:
+            ) -> int:
                 owners: dict[str, str] = {}
                 groups: dict[tuple[str, int], set[str]] = {}
                 for row in rows:
@@ -3650,8 +3650,10 @@ def create_app(
                             get_session_owner_id(root, permission_store) or RESERVED_USER_LOCAL
                         )
                     groups.setdefault((owners[root], archived_at), set()).add(row.id)
-                for (owner, archived_at), ids in sorted(groups.items()):
+                return sum(
                     task_board_store.close_worked_by(owner, ids, archived_at, transaction=session)
+                    for (owner, archived_at), ids in sorted(groups.items())
+                )
 
             task_board_store.session_lookup = owned_task_sessions
             if native_enabled:
