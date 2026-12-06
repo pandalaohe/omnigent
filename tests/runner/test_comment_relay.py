@@ -510,6 +510,7 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_policy_registry",
         "sys_timer_set",
         "sys_timer_cancel",
+        "sys_schedule",
         "open_in_panel",
         "ask_user_async",
     }
