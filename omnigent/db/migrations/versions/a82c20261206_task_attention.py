@@ -80,13 +80,53 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    connection = op.get_bind()
+    if connection.dialect.name == "mysql":
+        from omnigent.db.migrations.versions.a71c20261113_usage_renewal import (
+            validated_downgrade_cards,
+        )
+
+        context = op.get_context()
+        if (
+            context.script is None
+            or not {"destination_rev", "starting_heads"} <= context.opts.keys()
+        ):
+            raise RuntimeError("cannot validate subscription downgrade target")
+        steps = {
+            step.revision
+            for step in context.script.iterate_revisions(
+                context.opts["starting_heads"],
+                context.opts["destination_rev"],
+                select_for_downgrade=True,
+            )
+        }
+        # MySQL commits DDL independently of Alembic's revision transaction.
+        # Preserve the existing deep-downgrade refusal before removing our columns/tables.
+        if "a71c20261113" in steps:
+            validated_downgrade_cards(connection)
+        if "a80c20261202" in steps:
+            from omnigent.db.migrations.versions.a80c20261202_usage_speed_producer import (
+                _OLD_PK,
+            )
+
+            columns = [sa.column(column) for column in _OLD_PK]
+            collision = (
+                sa.select(*columns)
+                .select_from(sa.table("usage_speed_points", *columns))
+                .group_by(*columns)
+                .having(sa.func.count() > 1)
+                .limit(1)
+            )
+            if connection.execute(collision).first() is not None:
+                raise RuntimeError(
+                    "Cannot downgrade usage_speed_points: multiple producers share a legacy key; "
+                    "merge or remove those rows first"
+                )
     # Old builds cannot represent system notices. Refuse until they have been
     # exported or cleared explicitly by a deployment owner.
-    if (
-        op.get_bind()
-        .execute(sa.text("SELECT 1 FROM inbox_items WHERE origin = 'system' LIMIT 1"))
-        .first()
-    ):
+    if connection.execute(
+        sa.text("SELECT 1 FROM inbox_items WHERE origin = 'system' LIMIT 1")
+    ).first():
         raise RuntimeError("System Inbox notices must be cleared before downgrade")
     with op.batch_alter_table("inbox_items") as batch:
         for name in ("source_session_id", "agent_id"):

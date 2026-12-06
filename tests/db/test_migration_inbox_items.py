@@ -99,6 +99,39 @@ def test_attention_migration_preserves_agent_rows_and_allows_system_origin(tmp_p
         clear_engine_cache()
 
 
+def test_attention_downgrade_refuses_system_notices_before_ddl(db_uri: str) -> None:
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from tests.db.test_migration_usage_hours import _alembic_command
+
+    engine = get_or_create_engine(db_uri)
+    migration_engine = (
+        engine.execution_options(isolation_level="SERIALIZABLE")
+        if engine.dialect.name == "cockroachdb"
+        else engine
+    )
+    store = SqlAlchemyInboxItemStore(db_uri)
+    notice = store.create_system("owner", title="Notice", body_md="Keep it", dedupe_key="notice")
+    ddl = []
+
+    def capture_ddl(_connection, _cursor, statement, _parameters, context, _executemany):
+        if context.isddl or statement.lstrip().upper().startswith(("ALTER ", "DROP ", "CREATE ")):
+            ddl.append(statement)
+
+    sa.event.listen(engine, "before_cursor_execute", capture_ddl)
+    try:
+        with pytest.raises(RuntimeError, match="System Inbox notices"):
+            _alembic_command(db_uri, migration_engine, "downgrade", "a81c20261204")
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture_ddl)
+    assert ddl == []
+    assert store.get(notice.id, "owner") == notice
+    with engine.connect() as connection:
+        assert (
+            connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == "a82c20261206"
+        )
+
+
 def _row(**overrides: object) -> dict[str, object]:
     row: dict[str, object] = {
         "workspace_id": 0,
