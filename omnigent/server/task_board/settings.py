@@ -1,6 +1,6 @@
 """Typed personal and project attention settings and their defaults."""
 
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -75,6 +75,43 @@ class PersonalAttentionSettings(_Settings):
     @classmethod
     def zone(cls, value: str) -> str:
         return _timezone(value)
+
+    @field_validator("digests")
+    @classmethod
+    def unique_digest_ids(cls, digests: list[DigestSettings]) -> list[DigestSettings]:
+        if len({digest.id for digest in digests}) != len(digests):
+            raise ValueError("Digest IDs must be unique")
+        return digests
+
+
+def normalize_stored_attention(value: Any) -> Any:
+    """Keep the first legacy definition for each digest, preserving its run state."""
+    if not isinstance(value, dict) or not isinstance(value.get("digests"), list):
+        return value
+    digests = []
+    seen: set[str] = set()
+    for digest in value["digests"]:
+        identifier = digest.get("id") if isinstance(digest, dict) else None
+        if isinstance(identifier, str):
+            if identifier in seen:
+                continue
+            seen.add(identifier)
+        digests.append(digest)
+    return {**value, "digests": digests}
+
+
+def preserve_digest_run_state(
+    settings: PersonalAttentionSettings, previous: PersonalAttentionSettings, actor: str
+) -> None:
+    prior_by_id = {digest.id: digest for digest in previous.digests}
+    protected = {"last_run_at", "updated_actor"}
+    for digest in settings.digests:
+        prior = prior_by_id.get(digest.id)
+        unchanged = prior is not None and digest.model_dump(exclude=protected) == prior.model_dump(
+            exclude=protected
+        )
+        digest.last_run_at = prior.last_run_at if prior is not None else None
+        digest.updated_actor = prior.updated_actor if unchanged and prior is not None else actor
 
 
 class ProjectAttentionSettings(_Settings):

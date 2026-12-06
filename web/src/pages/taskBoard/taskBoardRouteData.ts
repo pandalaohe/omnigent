@@ -97,6 +97,8 @@ export interface TaskRelation {
 }
 
 const SOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SESSION_ID_RE =
+  /^(?:(?:ag|conv|host|pol|file|cmt|msg|fc|fco|err|rs|cmp|nt|rse|sc|tc|rd|agy_conv)_)?[0-9a-f]{32}$/i;
 
 function qualifiedTarget(key: string): [string, string] | undefined {
   const slash = key.indexOf("/");
@@ -118,7 +120,8 @@ export function taskRelations(tasks: BoardTask[]): TaskRelation[] {
       const qualified = qualifiedTarget(uid);
       const target = serverTarget
         ? bySource.get(JSON.stringify([serverTarget.source, serverTarget.uid]))
-        : task["omnigent.ai:unresolved"]?.includes(uid)
+        : (uid.startsWith("session:") && SESSION_ID_RE.test(uid.slice(8).replaceAll("-", ""))) ||
+            task["omnigent.ai:unresolved"]?.includes(uid)
           ? undefined
           : ((qualified ? bySource.get(JSON.stringify(qualified)) : undefined) ??
             bySource.get(JSON.stringify([task["omnigent.ai:source"], uid])) ??

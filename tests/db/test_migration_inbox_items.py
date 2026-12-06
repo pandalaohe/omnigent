@@ -134,6 +134,39 @@ def test_attention_downgrade_refuses_system_notices_before_ddl(db_uri: str) -> N
         assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == heads[0]
 
 
+def test_attention_upgrade_refuses_legacy_native_source_before_ddl(db_uri: str) -> None:
+    from omnigent.db.db_models import SqlTaskBoardSource
+    from omnigent.db.utils import get_or_create_engine
+    from tests.db.test_migration_usage_hours import _alembic_command
+
+    engine = get_or_create_engine(db_uri)
+    migration_engine = (
+        engine.execution_options(isolation_level="SERIALIZABLE")
+        if engine.dialect.name == "cockroachdb"
+        else engine
+    )
+    _alembic_command(db_uri, migration_engine, "downgrade", "a81c20261204")
+    with engine.begin() as connection:
+        connection.execute(
+            SqlTaskBoardSource.__table__.insert().values(
+                workspace_id=0, owner_id="owner", source_id="native", created_at=1, issues=[]
+            )
+        )
+    with pytest.raises(RuntimeError, match=r"Rename that feeder.*preserving its source"):
+        _alembic_command(db_uri, migration_engine, "upgrade", "a82c20261206")
+    assert "inbox_system_owners" not in sa.inspect(engine).get_table_names()
+    assert "task_board_attention" not in sa.inspect(engine).get_table_names()
+    with engine.begin() as connection:
+        assert connection.scalar(sa.text("SELECT source_id FROM task_board_sources")) == "native"
+        assert (
+            connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == "a81c20261204"
+        )
+        connection.execute(sa.text("UPDATE task_board_sources SET source_id = 'example'"))
+    _alembic_command(db_uri, migration_engine, "upgrade", "a82c20261206")
+    with engine.connect() as connection:
+        assert connection.scalar(sa.text("SELECT source_id FROM task_board_sources")) == "example"
+
+
 def _row(**overrides: object) -> dict[str, object]:
     row: dict[str, object] = {
         "workspace_id": 0,
