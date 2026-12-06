@@ -56,6 +56,62 @@ _SETTINGS = {
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_task_board_status_and_detail_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    browser_contract.json(
+        "/v1/info", {"task_board_enabled": True, "single_user": True, "features": {}}
+    )
+    title = "Review the retry policy for uploads interrupted by a slow connection"
+    task = {
+        "uid": "retry",
+        "title": title,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:waiting": {
+            "on": "user",
+            "note": "Choose the maximum number of retry attempts.",
+        },
+        "omnigent.ai:sourceFields": {"team": {"label": "Team", "value": "File transfers"}},
+    }
+    browser_contract.json(
+        "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
+    )
+    browser_contract.json("/v1/me/tasks", {"entries": [task], "updated": task["updated"]})
+    browser_contract.json("/v1/me/tasks/item", task)
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+    band = page.get_by_role("region", name="Status", exact=True)
+    waiting = band.get_by_role("button", name="1 Waiting on me")
+    expect(waiting).to_have_css("cursor", "pointer")
+    expect(waiting.get_by_text("1 item", exact=True)).to_be_visible()
+    assert_layout(band, f"task-board-status-{width}", Path(output_path))
+    waiting.click()
+    panel = page.get_by_role("region", name="Waiting on me")
+    trigger = panel.get_by_role("button", name=re.compile("Choose the maximum number"))
+    trigger.click()
+    detail = panel.get_by_role("region", name=f"Details: {title}")
+    expect(detail.get_by_text("File transfers")).to_be_visible()
+    close = detail.get_by_role("button", name=f"Close details for {title}")
+    expect(close).to_have_attribute("title", title)
+    expect(close).to_have_css("text-overflow", "ellipsis")
+    assert_layout(detail, f"task-board-detail-{width}", Path(output_path))
+    close.click()
+    expect(detail).to_have_count(0)
+    expect(trigger).to_be_focused()
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 def test_usage_pool_spend_layout(
     page: Page,
     appearance_url: str,

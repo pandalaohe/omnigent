@@ -1,4 +1,12 @@
-import { cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   boardDefaults,
@@ -8,6 +16,7 @@ import {
   useBoardPreferences,
 } from "./taskBoardPreferences";
 import { TaskBoardDisplaySettings } from "./TaskBoardDisplaySettings";
+import { readRouteView } from "./taskBoardRouteView";
 import { quotaAccounts, TaskBoardQuotaBand, TaskBoardQuotaPanel } from "./TaskBoardQuota";
 import { hostReading, rankedHosts, TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { boardAttention } from "./boardAttentionData";
@@ -18,11 +27,55 @@ import type { BoardTask } from "./taskBoardData";
 import { MemoryRouter } from "react-router-dom";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { PALETTES } from "@/lib/themePalette";
+import {
+  initializeUserPreferencesSync,
+  resetUserPreferencesSyncForTests,
+  LEGACY_BOARD_DISPLAY_KEY,
+  LEGACY_BOARD_ROUTE_VIEW_KEY,
+} from "@/lib/userPreferencesSync";
 
 beforeEach(() => localStorage.clear());
 afterEach(() => {
   cleanup();
+  resetUserPreferencesSyncForTests();
   vi.restoreAllMocks();
+});
+
+it("shows a failed server save while keeping the legacy display and pins after rejection", async () => {
+  vi.useFakeTimers();
+  localStorage.setItem(
+    LEGACY_BOARD_DISPLAY_KEY,
+    JSON.stringify({ theme: "dark", defaultView: "routes" }),
+  );
+  localStorage.setItem(
+    LEGACY_BOARD_ROUTE_VIEW_KEY,
+    JSON.stringify({ pins: { groups: [], tasks: ["first"] } }),
+  );
+  const server = { version: 1, settings: { task_board: { replyTier: true } } };
+  const fetcher = vi
+    .fn()
+    .mockResolvedValue(Response.json({ detail: "Invalid preference update" }, { status: 422 }));
+  await initializeUserPreferencesSync(server, fetcher, "owner");
+  const hook = renderHook(useBoardPreferences);
+  expect(hook.result.current[0].defaultView).toBe("routes");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(251);
+  });
+  expect(hook.result.current[2]).toBe("failed");
+  expect(hook.result.current[0].theme).toBe("dark");
+  expect(localStorage.getItem(LEGACY_BOARD_ROUTE_VIEW_KEY)).toContain("first");
+  expect(readRouteView().pins.tasks).toEqual(["first"]);
+  render(
+    <TaskBoardDisplaySettings
+      preferences={hook.result.current[0]}
+      update={hook.result.current[1]}
+      storage={hook.result.current[2]}
+      sources={[]}
+      accounts={[]}
+    />,
+  );
+  expect(screen.getByRole("status").textContent).toContain("The server could not save");
+  vi.useRealTimers();
 });
 it("keeps the opening default separate from the current tab and resets display only", () => {
   function Settings() {
@@ -201,7 +254,7 @@ it("ranks host load against its own threshold and reaches every paged host", () 
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   expect(screen.getByText("Host 9")).toBeTruthy();
 });
-it("renders individual archived questions and near-context facts without inventing observations", () => {
+it("ignores archived session questions and shows recent near-context facts", () => {
   const task: BoardTask = {
     uid: "task",
     "omnigent.ai:source": "source",
@@ -227,11 +280,7 @@ it("renders individual archived questions and near-context facts without inventi
       ],
     },
   };
-  expect(boardAttention([task], [], new Set()).waiting.map((row) => row.text)).toEqual([
-    "Choose A",
-    "Choose B",
-    "Approve the plan",
-  ]);
+  expect(boardAttention([task], [], new Set()).waiting).toEqual([]);
   const select = vi.fn();
   const { rerender } = render(
     <MemoryRouter>
@@ -239,8 +288,6 @@ it("renders individual archived questions and near-context facts without inventi
     </MemoryRouter>,
   );
   expect(screen.queryByRole("link")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /Choose A/ }));
-  expect(select).toHaveBeenCalledWith(task);
   const oldPath = window.location.pathname;
   window.history.replaceState({}, "", "/frame/task-board");
   try {
@@ -254,7 +301,10 @@ it("renders individual archived questions and near-context facts without inventi
                 {
                   id: "session",
                   status: "waiting",
-                  questions: [{ id: "native-q", text: "Native question" }],
+                  pending_approval_ids: ["native-q"],
+                  pending_elicitations: [
+                    { elicitation_id: "native-q", params: { message: "Native question" } },
+                  ],
                 },
               ],
               new Set(),
@@ -300,6 +350,107 @@ it("renders individual archived questions and near-context facts without inventi
     text: "Checking results",
     toolRunning: false,
   });
+});
+
+it("counts only open tasks waiting on the user or reporting a recent exception", () => {
+  const now = Date.parse("2026-11-12T04:00:00Z");
+  const fresh = "2026-11-12T03:00:00Z";
+  const stale = "2026-11-11T03:00:00Z";
+  const task = (
+    uid: string,
+    progress: BoardTask["progress"],
+    progressUpdated: string,
+  ): BoardTask => ({
+    uid,
+    progress,
+    progressUpdated,
+    updated: fresh,
+    "omnigent.ai:source": "source",
+    "omnigent.ai:waiting": { on: "user" },
+    "omnigent.ai:sourceDisplay": { version: 1, state: "failed" },
+  });
+  const result = boardAttention(
+    [
+      task("open-fresh", "in-process", fresh),
+      task("open-stale", "in-process", stale),
+      task("completed", "completed", fresh),
+      task("cancelled", "cancelled", fresh),
+      task("failed", "failed", fresh),
+    ],
+    [],
+    new Set(),
+    now,
+  );
+  expect(result.waiting.map((row) => row.task?.uid)).toEqual(["open-fresh", "open-stale"]);
+  expect(result.anomalies.map((row) => row.task?.uid)).toEqual(["open-fresh"]);
+});
+
+it("excludes unindexed prompts, closed links and unverifiable mirrors", () => {
+  const prompt = (id: string, target_session_id?: string) => ({
+    elicitation_id: id,
+    params: { message: id, target_session_id },
+  });
+  const result = boardAttention(
+    [
+      {
+        uid: "closed",
+        progress: "completed",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:workedBy": [{ session: "closed", from: "2026-11-11T04:00:00Z" }],
+      },
+    ],
+    [
+      {
+        id: "closed",
+        status: "idle",
+        pending_approval_ids: ["closed prompt"],
+        pending_elicitations: [prompt("closed prompt")],
+      },
+      { id: "archived", status: "idle", archived: true },
+      {
+        id: "parent",
+        status: "idle",
+        pending_approval_ids: ["archived mirror", "unknown mirror"],
+        pending_elicitations: [
+          prompt("archived mirror", "archived"),
+          prompt("unknown mirror", "unknown"),
+          prompt("new prompt"),
+        ],
+      },
+    ],
+    new Set(),
+  );
+  expect(result.waiting).toEqual([]);
+});
+
+it("uses a failure transition timestamp across later session and task edits", () => {
+  const now = Date.parse("2026-11-12T04:00:00Z");
+  const task: BoardTask = {
+    uid: "old-task",
+    "omnigent.ai:source": "example",
+    updated: new Date(now).toISOString(),
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      state: "failed",
+      lastActivity: new Date(now).toISOString(),
+    },
+  };
+  const result = boardAttention(
+    [task],
+    [
+      { id: "old", status: "failed", updated_at: now / 1000, ended_at: now / 1000 - 90_000 },
+      { id: "unknown", status: "failed", updated_at: now / 1000 },
+      {
+        id: "recent",
+        status: "failed",
+        updated_at: now / 1000,
+        labels: { "omnigent.last_task_error_at": String(now / 1000 - 60) },
+      },
+    ],
+    new Set(),
+    now,
+  );
+  expect(result.anomalies.map((row) => row.id)).toEqual(["recent:failed"]);
 });
 
 it("keeps same-brand quota accounts distinct only when both occupy a visible slot", () => {

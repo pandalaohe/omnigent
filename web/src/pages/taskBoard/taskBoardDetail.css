@@ -12,11 +12,6 @@
   background: color-mix(in srgb, var(--tb-dc) 10%, var(--background));
   border-bottom: 1px solid color-mix(in srgb, var(--tb-dc) 24%, var(--tb-dc-line));
 }
-.tb-dc-header > b {
-  font-size: 15.5px;
-  font-weight: 700;
-  min-width: 0;
-}
 .tb-dc-header > code {
   font-size: 12px;
   color: var(--muted-foreground);
@@ -287,7 +282,7 @@
 .tb-dc.state-failed {
   --tb-dc: var(--destructive);
 }
-.tb-dc-header button {
+.tb-dc-header button:not(.tb-dc-title) {
   margin-left: auto;
   cursor: pointer;
   color: var(--muted-foreground);
@@ -437,9 +432,6 @@
 .tb-dc {
   line-height: 1.5;
 }
-.tb-dc-header > b {
-  overflow-wrap: anywhere;
-}
 .tb-dc-next p {
   margin: 0;
 }
@@ -557,12 +549,34 @@
 .tb-dc.state-running {
   --tb-dc: var(--link);
 }
-.tb-dc-header > b {
+.tb-dc-title {
   font-size: 16px;
-  flex: 1;
+  font-weight: 700;
+  flex: 1 1 8rem;
+  min-width: 0;
+  text-align: start;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.tb-dc-source-fields {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.tb-dc-source-fields > div {
+  display: grid;
+  grid-template-columns: minmax(5rem, 1fr) minmax(0, 2fr);
+  gap: 8px;
+}
+.tb-dc-source-fields dt {
+  color: var(--muted-foreground);
+}
+.tb-dc-source-fields dd {
+  margin: 0;
+  white-space: pre-wrap;
 }
 .tb-dc-header > code,
 .tb-dc-relation button > b {

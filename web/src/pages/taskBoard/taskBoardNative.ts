@@ -1,14 +1,17 @@
 import type { DisplayTool } from "./taskBoardDisplay";
 import { useBoardCadence } from "./taskBoardPreferences";
 import { useEffect } from "react";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { resolveWebSocketUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { parseEvent } from "@/lib/sse";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
 import { usageRangeQuery } from "@/pages/usageBoard/UsageRangeControl";
 import { readBoardJson } from "./taskBoardData";
+
+export type ReplyState = "needs_reply" | "done_for_review" | "background_running" | "unknown";
 
 export interface BoardSession {
   agent_id?: string | null;
@@ -18,6 +21,7 @@ export interface BoardSession {
   running_seconds?: number;
   idle_seconds?: number;
   ended_at?: number;
+  labels?: Record<string, string>;
   current_tool?: DisplayTool;
   questions?: { id: string; text: string }[];
   need?: string;
@@ -30,9 +34,15 @@ export interface BoardSession {
   updated_at?: number;
   host_id?: string | null;
   host_online?: boolean | null;
+  runner_online?: boolean | null;
+  project_id?: string | null;
+  reply_state?: ReplyState | null;
   workspace?: string | null;
   git_branch?: string | null;
   pending_elicitations_count?: number;
+  pending_approval_ids?: string[];
+  pending_elicitation_key?: string;
+  pending_elicitations?: Record<string, unknown>[];
   total_cost_usd?: number;
   todos?: { content: string; status: string; activeForm?: string }[];
 }
@@ -41,6 +51,30 @@ export interface BoardSchedule {
   name: string;
   next_run_at?: string | null;
   state: string;
+}
+
+type PromptSnapshot = Pick<
+  BoardSession,
+  "pending_elicitations" | "pending_elicitation_key" | "archived"
+>;
+
+function currentPromptEvents(session: BoardSession, snapshot: PromptSnapshot | undefined) {
+  return session.pending_elicitation_key &&
+    session.pending_elicitation_key === snapshot?.pending_elicitation_key
+    ? snapshot.pending_elicitations
+    : undefined;
+}
+
+function hasPromptDetails(session: BoardSession, snapshot: PromptSnapshot | undefined) {
+  const visible = new Set(
+    currentPromptEvents(session, snapshot)?.flatMap((raw) => {
+      const event = parseEvent("response.elicitation_request", raw);
+      return event?.type === "elicitation_request" && event.triage?.state !== "offered"
+        ? [event.elicitationId]
+        : [];
+    }),
+  );
+  return session.pending_approval_ids?.every((id) => visible.has(id));
 }
 
 async function readSessions(
@@ -113,7 +147,31 @@ export function useBoardSessions() {
           return;
         }
         if (["snapshot", "changed", "removed"].includes(frame.type ?? "")) {
-          void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] });
+          void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] }).then(() => {
+            const sessions = client.getQueryData<BoardSession[]>(["taskBoard", "sessions"]);
+            const byId = new Map(sessions?.map((session) => [session.id, session]));
+            return client.refetchQueries(
+              {
+                queryKey: ["taskBoard", "prompts"],
+                type: "active",
+                predicate: (promptQuery) => {
+                  const session = byId.get(String(promptQuery.queryKey[2]));
+                  return (
+                    !!session &&
+                    !session.archived &&
+                    !!session.pending_approval_ids?.length &&
+                    promptQuery.queryKey[3] === session.pending_elicitation_key &&
+                    promptQuery.state.fetchStatus === "idle" &&
+                    !hasPromptDetails(
+                      session,
+                      client.getQueryData<PromptSnapshot>(promptQuery.queryKey),
+                    )
+                  );
+                },
+              },
+              { cancelRefetch: false },
+            );
+          });
           void client.invalidateQueries({ queryKey: ["taskBoard", "session"] });
         }
       };
@@ -132,6 +190,52 @@ export function useBoardSessions() {
     };
   }, [client, ids]);
   return query;
+}
+
+/** Read the same pending events as the Inbox, without transcript or usage. */
+export function useBoardPromptSessions(sessions: BoardSession[]) {
+  const cadence = useBoardCadence();
+  const candidates = sessions.filter(
+    (session) =>
+      !session.archived &&
+      session.status !== "archived" &&
+      !!session.pending_approval_ids?.length &&
+      !!session.pending_elicitation_key,
+  );
+  const queries = useQueries({
+    queries: candidates.map((session) => ({
+      queryKey: ["taskBoard", "prompts", session.id, session.pending_elicitation_key],
+      queryFn: () => {
+        const params = new URLSearchParams({
+          include_items: "false",
+          include_usage: "false",
+          include_liveness: "false",
+          include_live_status: "false",
+        });
+        for (const id of session.pending_approval_ids ?? []) params.append("pending_prompt_id", id);
+        return readBoardJson<PromptSnapshot>(
+          `/v1/sessions/${encodeURIComponent(session.id)}?${params}`,
+        );
+      },
+      staleTime: Infinity,
+      refetchInterval: (query: Query<PromptSnapshot>) =>
+        hasPromptDetails(session, query.state.data) ? false : cadence(),
+      retry: false,
+    })),
+  });
+  const snapshots = new Map(candidates.map((session, index) => [session.id, queries[index].data]));
+  return {
+    sessions: sessions.map((session) => {
+      const snapshot = snapshots.get(session.id);
+      return {
+        ...session,
+        archived: session.archived || snapshot?.archived,
+        pending_elicitations: currentPromptEvents(session, snapshot),
+      };
+    }),
+    loading: queries.some((query) => query.isPending),
+    failed: queries.some((query) => query.isError),
+  };
 }
 
 export function useBoardSessionDetails(ids: string[], visibleIds = ids) {

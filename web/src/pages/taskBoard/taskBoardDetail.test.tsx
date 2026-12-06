@@ -32,7 +32,7 @@ it("uses readable task names and agent names in selected-session headings and ti
     },
   };
   const { container } = mount(current, "source-session");
-  expect(container.querySelector(".tb-dc-header > b")?.textContent).toBe("Readable task");
+  expect(container.querySelector(".tb-dc-title")?.textContent).toBe("Readable task");
   const title = container.querySelector(".tb-dc-segment")?.getAttribute("title");
   expect(title).toContain("Agent");
   expect(title).not.toContain(internal);

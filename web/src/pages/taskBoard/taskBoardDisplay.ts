@@ -178,7 +178,12 @@ export function mergeDisplaySession(source: DisplaySession, native?: BoardSessio
   return {
     ...identity,
     nativeStatus: native.status,
-    status: native.archived ? "archived" : native.status === "running" ? "running" : "idle",
+    status:
+      native.archived || native.status === "archived"
+        ? "archived"
+        : native.status === "running"
+          ? "running"
+          : "idle",
     lastActivityAt: stamp(native.updated_at) ?? "",
     archivedAt: stamp(native.archived_at),
     runningSince: stamp(native.running_since),

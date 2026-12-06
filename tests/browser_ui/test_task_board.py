@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
 from playwright.sync_api import Page, Request, expect
@@ -29,6 +28,8 @@ def test_task_board_display_switch_and_source_list(
     theme: str,
     request: pytest.FixtureRequest,
 ) -> None:
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    page.clock.set_fixed_time(now)
     browser_contract.json(
         "/v1/info",
         {
@@ -39,12 +40,16 @@ def test_task_board_display_switch_and_source_list(
         },
     )
     settings: dict[str, object] = {"showTaskBoard": False}
+    board_settings: dict[str, object] = {}
 
     def preferences(_: Request) -> dict[str, object]:
         return {
             "user_id": "local",
             "is_admin": True,
-            "preferences": {"version": 1, "settings": {"session_navigation": settings}},
+            "preferences": {
+                "version": 1,
+                "settings": {"session_navigation": settings, "task_board": board_settings},
+            },
         }
 
     def save(request: Request) -> dict[str, bool]:
@@ -52,9 +57,15 @@ def test_task_board_display_switch_and_source_list(
         settings.update(request.post_data_json["value"] or {})
         return {"ok": True}
 
+    def save_board(request: Request) -> dict[str, object]:
+        board_settings.update(request.post_data_json["value"] or {})
+        return {"version": 1, "settings": {"task_board": board_settings}}
+
     browser_contract.json("/v1/me", preferences)
     browser_contract.json("/v1/me/preferences", preferences)
     browser_contract.json("/v1/me/preferences/session_navigation", save, method="PATCH")
+    browser_contract.json("/v1/me/preferences/task_board", save_board, method="PATCH")
+    browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": True})
     browser_contract.json(
         "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
     )
@@ -71,7 +82,7 @@ def test_task_board_display_switch_and_source_list(
             "title": "Transfer reliability",
             "status": "running",
             "host_id": "workstation",
-            "updated_at": time.time(),
+            "updated_at": now.timestamp(),
         },
         {
             "id": "child",
@@ -80,16 +91,18 @@ def test_task_board_display_switch_and_source_list(
             "parent_session_id": "parent",
             "host_id": "workstation",
             "pending_elicitations_count": 1,
-            "updated_at": time.time(),
+            "pending_approval_ids": ["retry-question"],
+            "pending_elicitation_key": "retry-revision",
+            "updated_at": now.timestamp(),
         },
         {
             "id": "archived",
             "title": "Document recovery",
             "status": "idle",
             "archived": True,
-            "archived_at": time.time(),
+            "archived_at": now.timestamp(),
             "host_id": "workstation",
-            "updated_at": time.time(),
+            "updated_at": now.timestamp(),
         },
     ]
     board_session_queries: list[dict[str, list[str]]] = []
@@ -112,6 +125,14 @@ def test_task_board_display_switch_and_source_list(
                 **session,
                 "total_cost_usd": 0.75,
                 "todos": [{"content": "Verify resumed chunks", "status": "in_progress"}],
+                "pending_elicitations": [
+                    {
+                        "elicitation_id": "retry-question",
+                        "params": {"message": "Check retry behaviour?"},
+                    }
+                ]
+                if session["id"] == "child"
+                else [],
             },
         )
     watch_frames: list[dict[str, object]] = []
@@ -176,7 +197,8 @@ def test_task_board_display_switch_and_source_list(
                 {
                     "@type": "Task",
                     "uid": "drop",
-                    "updated": datetime.now(UTC).isoformat(),
+                    "updated": now.isoformat(),
+                    "progressUpdated": now.isoformat(),
                     "title": "Drop the legacy endpoint",
                     "progress": "cancelled",
                     "omnigent.ai:source": "example",
@@ -194,7 +216,7 @@ def test_task_board_display_switch_and_source_list(
                     "progress": "completed",
                     "omnigent.ai:source": "example",
                     "omnigent.ai:group": {"id": "past", "name": "Earlier checks"},
-                    "progressUpdated": (datetime.now(UTC) - timedelta(days=180)).isoformat(),
+                    "progressUpdated": (now - timedelta(days=180)).isoformat(),
                 },
             ],
         },
@@ -216,7 +238,7 @@ def test_task_board_display_switch_and_source_list(
     )
     browser_contract.json(
         "/v1/me/tasks/closed-counts",
-        {"days": [{"day": "2020-01-01", "source": "example", "closed": 2}]},
+        {"days": [{"day": "2020-01-15", "source": "example", "closed": 2}]},
     )
     browser_contract.json(
         "/v1/me/tasks/item",
@@ -276,15 +298,30 @@ def test_task_board_display_switch_and_source_list(
             calls.append(request) if urlparse(request.url).path.startswith("/v1/") else None
         ),
     )
-    if width < 768:
-        page.get_by_role("button", name="Back to settings menu", exact=True).click()
-    page.get_by_role("link", name="Back", exact=True).click()
-    expect(page).to_have_url(appearance_url + "/task-board")
+    expect(toggle).to_be_checked()
+    page.goto(appearance_url + "/task-board")
     if width < 768:
         page.get_by_role("button", name="Open sidebar", exact=True).click()
     page.get_by_role("link", name="Task board", exact=True).click()
     native = page.get_by_role("region", name="Sessions", exact=True)
     expect(native.get_by_text("Transfer reliability", exact=True)).to_be_visible()
+    if width == 390:
+        query = urlencode({"detail": json.dumps(["example", "retry"], separators=(",", ":"))})
+        page.goto(f"{appearance_url}/task-board?{query}")
+        sheet = page.get_by_role("complementary", name="Selected item details")
+        expect(sheet).to_be_visible()
+        expect(sheet.locator(".tb-side-panel-body .tb-dc")).to_be_visible()
+        assert sheet.evaluate("""sheet => {
+            const rect = sheet.getBoundingClientRect();
+            const body = sheet.querySelector(".tb-side-panel-body");
+            return rect.left >= 0 && rect.right <= innerWidth &&
+                Math.abs(rect.bottom - innerHeight) <= 1 &&
+                body.scrollWidth <= body.clientWidth &&
+                document.documentElement.scrollWidth <= innerWidth;
+        }""")
+        expect(sheet.get_by_role("button", name="Close details panel", exact=True)).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(sheet).to_have_count(0)
     expect(native.locator('a[href="/c/child"]')).to_be_visible()
     if width >= 621:
         native.get_by_role(
@@ -336,6 +373,9 @@ def test_task_board_display_switch_and_source_list(
             "grid-template-columns", re.compile(r".+ .+")
         )
     detail.get_by_role("button", name="Close", exact=True).click()
+    scope = page.get_by_role("radiogroup", name="Rows shown", exact=True)
+    expect(scope.get_by_role("radio", name="Unfinished", exact=True)).to_be_checked()
+    scope.get_by_role("radio", name="All", exact=True).click()
     region.get_by_role(
         "button", name=re.compile(r"^Drop the legacy endpoint(?:\s+Completed.*)?$")
     ).first.click()
@@ -407,13 +447,16 @@ def test_task_board_display_switch_and_source_list(
         before_pinch = int(region.get_attribute("data-window-to")) - int(
             region.get_attribute("data-window-from")
         )
-        region.scroll_into_view_if_needed()
-        box = region.bounding_box()
+        # The overview shares the map's pinch handler. Its full strip accepts
+        # touch input even when the selected window has only a short density lane.
+        overview.scroll_into_view_if_needed()
+        box = overview.bounding_box()
         assert box
         cx = box["x"] + box["width"] / 2
-        cy = max(80, min(760, box["y"] + 80))
+        cy = box["y"] + box["height"] / 2
         cdp = page.context.new_cdp_session(page)
         try:
+            cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 2})
             cdp.send(
                 "Input.dispatchTouchEvent",
                 {
@@ -436,11 +479,14 @@ def test_task_board_display_switch_and_source_list(
             )
             cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
         finally:
+            cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
             cdp.detach()
-        assert (
-            int(region.get_attribute("data-window-to"))
-            - int(region.get_attribute("data-window-from"))
-            < before_pinch
+        page.wait_for_function(
+            """before => {
+                const { windowTo, windowFrom } = document.querySelector(".rt-map").dataset;
+                return Number(windowTo) - Number(windowFrom) < before;
+            }""",
+            arg=before_pinch,
         )
         page.locator(".rt-map").focus()
         page.locator(".rt-map").press("0")
@@ -461,13 +507,11 @@ def test_task_board_display_switch_and_source_list(
     expect(
         page.get_by_role("region", name="Log").get_by_text("Keep confirmed chunks")
     ).to_be_visible()
-    page.get_by_role("region", name="Log", exact=True).get_by_role(
-        "button", name="By root session", exact=True
-    ).click()
+    log = page.get_by_role("region", name="Log", exact=True)
+    log.get_by_role("radio", name="By root session", exact=True).click()
     expect(
         page.get_by_role("region", name="Log").get_by_role("heading", name="Transfer reliability")
     ).to_be_visible()
-    log = page.get_by_role("region", name="Log", exact=True)
     log.get_by_role("button", name="Retry failed uploads", exact=True).click()
     log_detail = log.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(log_detail).to_be_visible()
@@ -475,8 +519,11 @@ def test_task_board_display_switch_and_source_list(
     log_detail.get_by_role("button", name="Close", exact=True).click()
     page.get_by_role("radio", name="History", exact=True).click()
     history = page.get_by_role("region", name="History", exact=True)
+    history_source = history.locator(".h-list").get_by_role(
+        "button", name=re.compile(rf"\b{re.escape(source_name)}\b")
+    )
     history.get_by_role("radio", name="1 year", exact=True).click()
-    history.get_by_role("button", name=re.compile(r"\bexample\b")).click()
+    history_source.click()
     history.get_by_role("button", name=re.compile("Earlier checks")).click()
     expect(history.get_by_text("Earlier recovery check", exact=True)).to_be_visible()
     old_requests: list[dict[str, list[str]]] = []
@@ -497,8 +544,8 @@ def test_task_board_display_switch_and_source_list(
                         "omnigent.ai:source": "example",
                         "omnigent.ai:group": {"id": "archive", "name": "Archive checks"},
                         "progress": "completed",
-                        "created": "2020-01-01T00:00:00Z",
-                        "progressUpdated": "2020-01-01T02:00:00Z",
+                        "created": "2020-01-15T00:00:00Z",
+                        "progressUpdated": "2020-01-15T02:00:00Z",
                     }
                 ],
                 **({} if second else {"omnigent.ai:cursor": "second-page"}),
@@ -512,7 +559,7 @@ def test_task_board_display_switch_and_source_list(
     history.get_by_label("Find month", exact=True).fill("2020-01")
     history.get_by_role("button", name="Load month", exact=True).click()
     expect(history.locator(".h-stat>b").first).to_have_text("2")
-    history.get_by_role("button", name=re.compile(r"\bexample\b")).click()
+    history_source.click()
     history.get_by_role("button", name=re.compile("Archive checks")).click()
     expect(history.get_by_text("Archived first check", exact=True)).to_be_visible()
     expect(history.get_by_text("Archived second check", exact=True)).to_be_visible()
@@ -527,17 +574,15 @@ def test_task_board_display_switch_and_source_list(
     page.get_by_role("button", name="Settings", exact=True).click()
     display = page.get_by_role("region", name="Settings", exact=True)
     display.get_by_role("radio", name="Dark" if theme == "dark" else "Light", exact=True).click()
-    display.get_by_role("radio", name="Off", exact=True).click()
-    expect(display.get_by_role("radio", name="Off", exact=True)).to_have_attribute(
-        "aria-checked", "true"
+    refresh_off = display.get_by_role("radio", name="Off", exact=True)
+    refresh_off.click()
+    expect(refresh_off).to_have_attribute("aria-checked", "true")
+    expect(refresh_off).to_have_css(
+        "background-color", "rgb(232, 236, 240)" if theme == "dark" else "rgb(17, 23, 28)"
     )
-    assert display.get_by_role("radio", name="Off", exact=True).evaluate(
-        "el => getComputedStyle(el).backgroundColor"
-    ) == ("rgb(232, 236, 240)" if theme == "dark" else "rgb(17, 23, 28)")
-    assert display.locator(".tb-project-bullet").evaluate(
-        "el => getComputedStyle(el).borderRadius === '50%' && "
-        "getComputedStyle(el).backgroundColor === 'rgb(238, 53, 46)'"
-    )
+    project_bullet = display.locator(".tb-project-bullet")
+    expect(project_bullet).to_have_css("border-radius", "50%")
+    expect(project_bullet).to_have_css("background-color", "rgb(238, 53, 46)")
     display.get_by_label("Station level up to", exact=True).select_option("3")
     display.get_by_label("Board window", exact=True).select_option("72")
     display.get_by_role("button", name=source_name, exact=True).click()
@@ -547,26 +592,47 @@ def test_task_board_display_switch_and_source_list(
     expect(page.get_by_role("heading", name="Version two")).to_have_count(0)
     page.get_by_role("button", name="Settings", exact=True).click()
     display.get_by_role("button", name="Restore defaults", exact=True).click()
+    reply_tier = display.get_by_role("switch", name="Waiting for your reply")
+    reply_tier.click()
+    units = display.get_by_role("spinbutton", name="Row units per page")
+    with page.expect_response(
+        lambda response: (
+            urlparse(response.url).path == "/v1/me/preferences/task_board"
+            and response.request.method == "PATCH"
+            and response.request.post_data_json["value"].get("maxUnits") == 12
+        )
+    ):
+        units.fill("12")
+        units.press("Enter")
+    expect(units).to_have_value("12")
+    expect(reply_tier).to_be_checked()
     expect(display.get_by_role("status")).to_contain_text("Saved in this browser")
     expect(page.locator("main").last).to_be_visible()
     assert page.locator("main").last.evaluate(
         "element => element.scrollWidth <= element.clientWidth"
     )
-    assert calls and all(request.method == "GET" for request in calls)
+    # The app shell reports the browser's automation timezone on each page load.
+    board_api = re.compile(r"^/v1/(?:me/tasks|sessions)(?:/|$)")
+    board_calls = [
+        (call.method, path) for call in calls if board_api.match(path := urlparse(call.url).path)
+    ]
+    assert board_calls, "No task or session API requests observed"
+    bad = sorted({(method, path) for method, path in board_calls if method != "GET"})
+    assert not bad, f"Non-GET task or session API requests: {bad}"
     assert not errors
     output = Path(request.config.getoption("--output"))
     output.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(output / f"task-board-{width}-{theme}.png"), full_page=True)
+    units.locator("xpath=ancestor::section[1]").screenshot(
+        path=str(output / f"task-board-settings-{width}-{theme}.png")
+    )
     if width == 390:
         browser_contract.json(
             "/v1/me/tasks",
             {"entries": [], "updated": "2026-11-06T06:30:00Z"},
         )
         browser_contract.json("/v1/me/tasks/history", {"entries": []})
-        page.evaluate(
-            "localStorage.setItem('omnigent.taskBoard.display', "
-            "JSON.stringify({theme:'dark', defaultView:'log'}))"
-        )
+        board_settings.update(theme="dark", defaultView="log")
         for route in ("/task-board", "/frame/task-board"):
             page.goto(appearance_url + route)
             expect(page.get_by_text("No activity to show.", exact=True)).to_be_visible()
@@ -585,7 +651,7 @@ def test_task_board_display_switch_and_source_list(
             expect(navigation).to_have_css("background-color", "rgb(24, 31, 37)")
             navigation.get_by_role("radio", name="Sessions", exact=True).click()
             expect(page.get_by_role("region", name="Sessions", exact=True)).to_be_visible()
-    observed = datetime.now(UTC).isoformat()
+    observed = now.isoformat()
     ref = {"source": "example", "uid": "observations"}
     checks = [
         {"id": verdict, "host": f"host-{verdict}", "verdict": verdict, "count": 7, "at": observed}
@@ -663,10 +729,7 @@ def test_task_board_display_switch_and_source_list(
             "updated": observed,
         },
     )
-    page.evaluate(
-        "localStorage.setItem('omnigent.taskBoard.display', "
-        f"JSON.stringify({{theme:{json.dumps(theme)}, defaultView:'sessions'}}))"
-    )
+    board_settings.update(theme=theme, defaultView="sessions")
     page.goto(appearance_url + "/task-board")
     marker = page.locator('[data-session-id="source-stale"] .tb-session-station.current')
     danger = "rgb(231, 98, 125)" if theme == "dark" else "rgb(193, 49, 74)"
@@ -687,7 +750,7 @@ def test_task_board_display_switch_and_source_list(
         page.get_by_role("button", name="2 archived today", exact=True).click()
         page.get_by_role("button", name="Session details: Source archive", exact=True).hover()
         expect(page.get_by_role("tooltip")).to_contain_text("Archived")
-        expect(page.get_by_role("tooltip")).to_contain_text(str(datetime.now(UTC).year))
+        expect(page.get_by_role("tooltip")).to_contain_text(str(now.year))
         expect(page.get_by_role("tooltip").locator(".tb-session-context b.hot")).to_have_count(0)
         failed.focus()
         expect(page.get_by_role("tooltip")).to_contain_text("Recovery owner")
@@ -702,9 +765,11 @@ def test_task_board_display_switch_and_source_list(
             {
                 "uid": f"nav-{index}",
                 "title": f"Navigation task {index + 1}",
-                "created": observed,
+                "created": (now - timedelta(minutes=count - index)).isoformat(),
                 "updated": observed,
                 "progress": "in-process",
+                # Routes requires live work to give a task running priority.
+                "omnigent.ai:workedBy": [{"session": f"worker-{index}", "from": observed}],
                 "omnigent.ai:source": f"source-{index}" if boundary == "source" else "example",
                 "omnigent.ai:group": {
                     "id": "shared" if boundary == "phone" else f"group-{index}",
@@ -758,25 +823,35 @@ def test_task_board_display_switch_and_source_list(
         preferences = {
             "theme": theme,
             "defaultView": "routes",
-            "defaultMode": "order",
+            "defaultMode": "group",
             "refresh": 0,
+            "routeScope": "unfinished",
+            "focus": [],
         }
         if boundary == "focus":
             preferences["focus"] = [json.dumps(["example", "group-0"], separators=(",", ":"))]
-        page.evaluate(
-            "value => localStorage.setItem('omnigent.taskBoard.display', JSON.stringify(value))",
-            preferences,
-        )
+        board_settings.update(preferences)
         page.goto(appearance_url + "/task-board")
-        origin, target = (last, first) if boundary == "source" else (first, last)
-        trigger = page.locator(f'button[data-route-task="{origin["uid"]}"]')
+        routes = page.get_by_role("region", name="Routes", exact=True)
+        first_stop = routes.locator(f'button[data-route-task="{first["uid"]}"]')
+        last_stop = routes.locator(f'button[data-route-task="{last["uid"]}"]')
+        # The source pager is a sibling of the Routes map region.
+        pager = page.locator(".tb-routes").get_by_role("navigation", name="Pages", exact=True)
+        if boundary != "focus":
+            expect(pager).to_contain_text("1 / 2")
+        # Relation layout can put either endpoint on the first source or group page.
+        expect(first_stop.or_(last_stop)).to_have_count(1)
+        if first_stop.count():
+            origin, target, trigger, target_stop = first, last, first_stop, last_stop
+        else:
+            origin, target, trigger, target_stop = last, first, last_stop, first_stop
         expect(trigger).to_be_visible()
-        expect(page.locator(f'button[data-route-task="{target["uid"]}"]')).to_have_count(0)
+        expect(target_stop).to_have_count(0)
         trigger.click()
         current_detail = page.get_by_role("region", name=f"Details: {origin['title']}", exact=True)
         expect(current_detail).to_be_visible()
         anchor_top = current_detail.evaluate("el => el.closest('.rt-panel')?.style.top ?? null")
-        current_detail.get_by_role("button", name=re.compile(re.escape(target["title"]))).click()
+        current_detail.get_by_role("button", name=target["title"], exact=True).click()
         destination = page.get_by_role("region", name=f"Details: {target['title']}", exact=True)
         expect(destination).to_be_visible()
         if width == 390:
@@ -789,12 +864,17 @@ def test_task_board_display_switch_and_source_list(
         else:
             assert anchor_top != "0px"
             assert destination.evaluate("el => el.closest('.rt-panel').style.top") == anchor_top
-        expect(page.locator(f'button[data-route-task="{target["uid"]}"]')).to_have_count(0)
+        expect(target_stop).to_have_count(0)
         page.screenshot(
             path=str(output / f"route-related-{boundary}-{width}-{theme}.png"), full_page=True
         )
         destination.get_by_role("button", name="Close", exact=True).click()
         expect(trigger).to_be_focused()
+        if boundary != "focus":
+            pager.get_by_role("button", name="Next page", exact=True).click()
+            expect(pager).to_contain_text("2 / 2")
+            expect(target_stop).to_be_visible()
+            expect(trigger).to_have_count(0)
         navigation_checks.append(boundary)
     print("ROUTE_RELATED_NAVIGATION", width, theme, navigation_checks, flush=True)
     assert not errors
@@ -825,7 +905,10 @@ def test_task_board_history_source_names_and_scroll(
         "is_admin": True,
         "preferences": {
             "version": 1,
-            "settings": {"session_navigation": {"showTaskBoard": True}},
+            "settings": {
+                "session_navigation": {"showTaskBoard": True},
+                "task_board": {"theme": theme, "defaultView": "history", "refresh": 0},
+            },
         },
     }
     browser_contract.json("/v1/me", preferences)
@@ -879,11 +962,6 @@ def test_task_board_history_source_names_and_scroll(
         },
     )
     browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
-    page.add_init_script(
-        "localStorage.setItem('omnigent.taskBoard.display', "
-        + json.dumps(json.dumps({"theme": theme, "defaultView": "history", "refresh": 0}))
-        + ")"
-    )
     page.goto(appearance_url + "/task-board")
     names = page.locator(".h-p .h-name b")
     expect(names).to_have_text(source_ids)

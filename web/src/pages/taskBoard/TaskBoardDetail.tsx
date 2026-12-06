@@ -18,6 +18,7 @@ import { Link } from "@/lib/routing";
 import { useBoardCadence } from "./taskBoardPreferences";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import {
+  isOpenTask,
   readBoardJson,
   safeSourceLink,
   taskIdentity,
@@ -198,11 +199,12 @@ export function TaskBoardDetail({
       hourCycle: "h23",
     });
   const now = live?.now ?? display?.current;
-  const need =
-    live?.need ??
-    (live?.questions?.length ? live.questions.map((q) => q.text).join("；") : undefined) ??
-    display?.need ??
-    current["omnigent.ai:waiting"]?.note;
+  const need = isOpenTask(current)
+    ? (live?.need ??
+      (live?.questions?.length ? live.questions.map((q) => q.text).join("；") : undefined) ??
+      display?.need ??
+      current["omnigent.ai:waiting"]?.note)
+    : undefined;
   const tool = live?.tool;
   const toolClock = live && byId.has(live.id) ? new Date(Date.now()).toISOString() : asOf;
   const toolElapsed = tool
@@ -316,7 +318,16 @@ export function TaskBoardDetail({
           <StateIcon size={14} />
           {t(`detail.state.${state}`)}
         </span>
-        <b>{taskTitle(current)}</b>
+        <button
+          type="button"
+          className="tb-dc-title"
+          title={taskTitle(current)}
+          aria-label={t("detail.closeTitle", { title: taskTitle(current) })}
+          aria-expanded={true}
+          onClick={onClose}
+        >
+          {taskTitle(current)}
+        </button>
         {activityTaskKey(current) && <code>{activityTaskKey(current)}</code>}
         <span className="tb-dc-group">
           {display?.identity?.groupBadge && (
@@ -388,6 +399,16 @@ export function TaskBoardDetail({
                 <TaskBoardFoldText key={next} value={next} />
               </p>
             </div>
+          )}
+          {!!Object.keys(current["omnigent.ai:sourceFields"] ?? {}).length && (
+            <dl className="tb-dc-source-fields">
+              {Object.entries(current["omnigent.ai:sourceFields"] ?? {}).map(([key, field]) => (
+                <div key={key}>
+                  <dt>{field.label}</dt>
+                  <dd>{field.value}</dd>
+                </div>
+              ))}
+            </dl>
           )}
           <div className="tb-dc-tiles">
             {actors.size > 0 && (

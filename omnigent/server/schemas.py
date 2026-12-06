@@ -145,6 +145,7 @@ UserPreferenceNamespace = Literal[
     "calling_last",
     "session_collab",
     "host_colors",
+    "task_board",
     "instruction_grid",
     "keep_warm",
     "child_idle",
@@ -186,6 +187,8 @@ class UserPreferenceNamespacePatchRequest(BaseModel):
     value: JsonValue | None
     terminal_keyboard: dict[str, JsonValue] | None = None
     usage_board_bands: dict[str, JsonValue] | None = None
+    task_board_import: dict[str, JsonValue] | None = None
+    task_board_host_aliases: dict[str, str | None] | None = None
 
 
 class CurrentUserResponse(BaseModel):
@@ -3151,6 +3154,8 @@ class SessionResponse(BaseModel):
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     pending_elicitations: list[dict[str, Any]] = Field(default_factory=list)
+    # Present on a snapshot scoped to the requested prompt IDs.
+    pending_elicitation_key: str | None = None
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)

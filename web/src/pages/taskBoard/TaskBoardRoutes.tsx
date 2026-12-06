@@ -14,8 +14,6 @@ import {
 } from "react";
 import {
   ChevronDownIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
   ClockIcon,
@@ -35,11 +33,10 @@ import {
   Rows3Icon,
   Rows4Icon,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link } from "@/lib/routing";
 import { boardExitProps } from "@/lib/boardFrame";
-import { taskIdentity, type BoardTask, type TaskSource } from "./taskBoardData";
+import { isOpenTask, taskIdentity, type BoardTask, type TaskSource } from "./taskBoardData";
 import type { BoardSchedule, BoardSession } from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import {
@@ -61,6 +58,7 @@ import {
   mapRelations,
   mapScene,
   routeAttention,
+  routeClosureMoment,
   routeMoment,
   routeQueued,
   routeState,
@@ -68,7 +66,6 @@ import {
   mapAxisTicks,
   routeLabelLines,
   placeMapLabels,
-  type MapGroup,
   type MapRelation,
   type MapNode,
   type MapLane,
@@ -78,12 +75,11 @@ import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
 import { TaskBoardTaskHover } from "./TaskBoardTaskHover";
 import { TaskBoardRouteFocus } from "./TaskBoardRouteFocus";
 import { TaskBoardRoutePins } from "./TaskBoardRoutePins";
-import {
-  routeWorthShowing,
-  useRouteViewSettings,
-  useStableList,
-  type RoutePins,
-} from "./taskBoardRouteView";
+import { useRouteViewSettings, useStableList, type RoutePins } from "./taskBoardRouteView";
+import { BoardPager } from "./BoardPane";
+import type { BoardViewControls } from "./taskBoardPreferences";
+
+export { BoardPager } from "./BoardPane";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import "./taskBoardRoutes.css";
@@ -359,7 +355,7 @@ export function TaskBoardRoutes({
   tasks: suppliedTasks,
   sources: suppliedSources,
   aliases,
-  mode,
+  mode: routeMode,
   onMode,
   focus,
   onFocus,
@@ -384,7 +380,9 @@ export function TaskBoardRoutes({
   boardHours?: number;
   lodStation?: number;
   lodPhase?: number;
+  boardControls?: BoardViewControls;
 }) {
+  const mode = routeMode === "time" ? "time" : "order";
   // The page filters on every render; equal contents keep one identity so layouts stay cached.
   const tasks = useStableList(suppliedTasks),
     sources = useStableList(suppliedSources);
@@ -594,71 +592,69 @@ export function TaskBoardRoutes({
       .filter((item) => Number.isFinite(item.at))
       .sort((a, b) => a.at - b.at);
   }, [scheduled, caches, tasks, now]);
-  // The attention view keeps rows with something to look at; long time windows stay a history view.
-  const attentionView = settings.scope === "attention" && !(mode === "time" && level === "segment");
-  const worth = useMemo(
-    () => new Set(tasks.filter((task) => routeWorthShowing(task, now, pins)).map(taskIdentity)),
-    [tasks, now, pins],
-  );
+  const unfinished = settings.scope === "unfinished";
+  const densityCaches = unfinished ? emptyCaches : caches;
   const selectedGroups = useMemo(
     () =>
       groups
         .filter((group) => !focus.length || focus.includes(group.id))
         .map((group) => ({
           ...group,
-          tasks:
-            mode === "order"
-              ? // Pins, and recent changes in the attention view, outrank the board window.
-                pins.groups.includes(group.id)
-                ? group.tasks
-                : group.tasks.filter(
-                    (task) =>
-                      pins.tasks.includes(taskIdentity(task)) ||
-                      (attentionView && worth.has(taskIdentity(task))) ||
-                      ((task["omnigent.ai:sourceDisplay"]?.historyState?.active !== false ||
-                        routeAttention(task)) &&
-                        (routeState(task) !== "done" ||
-                          !(task.progressUpdated ?? task["omnigent.ai:closedSeen"]) ||
-                          Date.parse((task.progressUpdated ?? task["omnigent.ai:closedSeen"])!) >=
-                            now - boardHours * HOUR)),
-                  )
-              : level === "segment"
-                ? group.tasks
-                : group.tasks.filter((task) =>
-                    routeQueued(task)
-                      ? nowOn && level === "station"
-                      : (routeMoment(task, now) ?? 0) >= view.from &&
-                        (routeMoment(task, now) ?? 0) <= view.to,
-                  ),
+          tasks: group.tasks.filter((task) => {
+            const openTask = isOpenTask(task);
+            if (unfinished && !openTask) return false;
+            if (mode === "order") {
+              if (
+                openTask ||
+                pins.groups.includes(group.id) ||
+                pins.tasks.includes(taskIdentity(task))
+              )
+                return true;
+              const closed = routeClosureMoment(task);
+              return closed === undefined || closed >= now - boardHours * HOUR;
+            }
+            if (level === "segment") return true;
+            if (routeQueued(task)) return nowOn && level === "station";
+            const moment = routeMoment(task, now);
+            return moment !== undefined && moment >= view.from && moment <= view.to;
+          }),
         }))
-        .filter((group) => group.tasks.length > 0),
-    [groups, focus, mode, now, boardHours, level, nowOn, view, pins, attentionView, worth],
-  );
-  const important = useCallback(
-    (task: BoardTask) => routeAttention(task) || (attentionView && worth.has(taskIdentity(task))),
-    [worth, attentionView],
-  );
-  const groupWorth = useCallback(
-    (group: MapGroup) =>
-      pins.groups.includes(group.id) || group.tasks.some((task) => worth.has(taskIdentity(task))),
-    [pins.groups, worth],
+        .filter((group) =>
+          mode === "time" && level === "segment"
+            ? mapDensity(group.tasks, view, width - gutter, now).length > 0
+            : group.tasks.length > 0,
+        )
+        .sort((a, b) => Number(b.tasks.some(isOpenTask)) - Number(a.tasks.some(isOpenTask))),
+    [groups, focus, mode, now, boardHours, level, nowOn, view, pins, unfinished, width, gutter],
   );
   const isExpanded = useCallback(
     (source: string) =>
       expanded[source] ??
       allExpanded ??
       ((mode === "order" || level === "station") &&
-        (attentionView
-          ? selectedGroups.some((group) => group.source === source && groupWorth(group))
-          : groups.some((group) => group.source === source && group.tasks.some(routeAttention)))),
-    [expanded, allExpanded, mode, level, groups, attentionView, selectedGroups, groupWorth],
+        selectedGroups.some(
+          (group) =>
+            group.source === source &&
+            group.tasks.some((task) => isOpenTask(task) || routeAttention(task)),
+        )),
+    [expanded, allExpanded, mode, level, selectedGroups],
+  );
+  const visibleTasks = useMemo(
+    () => selectedGroups.flatMap((group) => group.tasks),
+    [selectedGroups],
   );
   const sourceIds = [
     ...new Set([
       ...selectedGroups.map((group) => group.source),
       ...(mode === "time" && level === "segment"
         ? sources
-            .filter((source) => caches[source.id]?.display.closedDays?.length)
+            .filter((source) => {
+              const cache = densityCaches[source.id];
+              return (
+                cache?.display.closedDays?.length &&
+                mapDensity([], view, width - gutter, now, cache).length
+              );
+            })
             .map((source) => source.id)
         : []),
     ]),
@@ -669,13 +665,12 @@ export function TaskBoardRoutes({
   const sourceSlice = useMemo<string[]>(() => JSON.parse(sourceSliceKey), [sourceSliceKey]);
   const model = useMemo(() => {
     const lanes: MapLane[] = [];
-    let top = 0,
-      folded = 0;
+    let top = 0;
     const countTasks = (items: BoardTask[], source?: string) =>
       mode === "order"
         ? items.length
         : level === "segment"
-          ? mapDensity(items, view, width, now, source ? caches[source] : undefined).reduce(
+          ? mapDensity(items, view, width, now, source ? densityCaches[source] : undefined).reduce(
               (sum, bucket) => sum + bucket.count,
               0,
             )
@@ -700,44 +695,22 @@ export function TaskBoardRoutes({
     };
     for (const source of sourceSlice) {
       const candidates = selectedGroups.filter((group) => group.source === source);
-      const live = (group: MapGroup) =>
-        attentionView
-          ? groupWorth(group)
-          : pins.groups.includes(group.id) ||
-            group.tasks.some((task) => pins.tasks.includes(taskIdentity(task))) ||
-            (mode === "order"
-              ? group.tasks.some(
-                  (task) =>
-                    routeAttention(task) ||
-                    (!routeQueued(task) &&
-                      (routeMoment(task, now) === undefined ||
-                        routeMoment(task, now)! >= now - boardHours * HOUR)),
-                )
-              : level === "segment"
-                ? mapDensity(group.tasks, view, width, now).some((bucket) => bucket.count > 0)
-                : group.tasks.some(
-                    (task) =>
-                      !routeQueued(task) &&
-                      (routeMoment(task, now) ?? 0) >= view.from &&
-                      (routeMoment(task, now) ?? 0) <= view.to,
-                  ));
-      const active = candidates.filter(live),
-        inactive = candidates.filter((group) => !live(group)),
-        list = quiet[source] ? [...active, ...inactive] : active;
-      const sourceTasks = candidates.flatMap((group) => group.tasks),
-        opened = isExpanded(source);
-      if (!sourceTasks.length && !caches[source]?.display.closedDays?.length) continue;
-      if (attentionView && !active.length) {
-        folded++;
-        continue;
-      }
-      if (
-        mode === "time" &&
-        level !== "segment" &&
-        !active.length &&
-        !(level === "station" && nowOn && sourceTasks.some(routeQueued))
-      )
-        continue;
+      const inactive =
+        mode === "time" && level === "station"
+          ? candidates.filter(
+              (group) =>
+                !pins.groups.includes(group.id) &&
+                group.tasks.every(
+                  (task) => routeQueued(task) && !pins.tasks.includes(taskIdentity(task)),
+                ),
+            )
+          : [];
+      const list = quiet[source]
+        ? candidates
+        : candidates.filter((group) => !inactive.includes(group));
+      const sourceTasks = candidates.flatMap((group) => group.tasks);
+      const opened = isExpanded(source);
+      if (!sourceTasks.length && !densityCaches[source]?.display.closedDays?.length) continue;
       append({
         id: `source:${source}`,
         source,
@@ -746,12 +719,8 @@ export function TaskBoardRoutes({
         color: sourceColor(source),
         tasks: sourceTasks,
         summary: (() => {
-          const all = groups
-            .filter((group) => group.source === source)
-            .flatMap((group) => group.tasks)
-            .filter((task) => task["omnigent.ai:sourceDisplay"]?.historyState?.active !== false);
           const counts = ["running", "user", "failed"].flatMap((state) => {
-            const count = all.filter((task) => routeState(task) === state).length;
+            const count = sourceTasks.filter((task) => routeState(task) === state).length;
             return count ? [t(`routes.summary.${state}`, { count })] : [];
           });
           return counts.join(" · ") || t("routes.groupCount", { count: candidates.length });
@@ -835,7 +804,7 @@ export function TaskBoardRoutes({
       level,
       relations,
       hubs,
-      caches,
+      densityCaches,
       (node) => {
         if (node.timeCluster) {
           const times = node.tasks.map((task) => routeMoment(task, now)!),
@@ -885,14 +854,13 @@ export function TaskBoardRoutes({
         };
       },
       measureLabel,
-      { compact, important },
+      {
+        compact,
+        important: (task) => routeAttention(task) || pins.tasks.includes(taskIdentity(task)),
+      },
     );
-    return { ...scene, height: top + scene.grown, folded };
+    return { ...scene, height: top + scene.grown };
   }, [
-    attentionView,
-    groupWorth,
-    pins,
-    important,
     compact,
     selectedGroups,
     groups,
@@ -902,7 +870,6 @@ export function TaskBoardRoutes({
     sourceColor,
     isExpanded,
     nowOn,
-    quiet,
     groupPages,
     mode,
     level,
@@ -910,8 +877,9 @@ export function TaskBoardRoutes({
     width,
     open?.lane,
     panelHeight,
-    boardHours,
-    caches,
+    densityCaches,
+    pins,
+    quiet,
     now,
     phone,
     relations,
@@ -1051,7 +1019,6 @@ export function TaskBoardRoutes({
       return;
     }
     setExpanded((current) => ({ ...current, [group.source]: true }));
-    setQuiet((current) => ({ ...current, [group.source]: true }));
     setOpen((current) =>
       current?.kind === "task" && taskIdentity(current.task) === taskIdentity(task)
         ? null
@@ -1298,16 +1265,7 @@ export function TaskBoardRoutes({
       onClick={() => setQuiet((current) => ({ ...current, [lane.source]: !current[lane.source] }))}
     >
       <ChevronDownIcon size={14} />
-      {t(
-        quiet[lane.source]
-          ? attentionView
-            ? "routes.hideCalm"
-            : "routes.hideQuiet"
-          : attentionView
-            ? "routes.showCalm"
-            : "routes.showQuiet",
-        { count: lane.quiet ?? 0 },
-      )}
+      {t(quiet[lane.source] ? "routes.hideQuiet" : "routes.showQuiet", { count: lane.quiet ?? 0 })}
     </button>
   );
   const groupPager = (lane: MapLane) => (
@@ -1479,7 +1437,7 @@ export function TaskBoardRoutes({
           label={t("routes.mode")}
           value={mode}
           onChange={(value) => {
-            onMode(value);
+            onMode(value === "order" ? "group" : value);
             setOpen(null);
             hoverStore.set({ hover: null, hub: null });
           }}
@@ -1561,7 +1519,7 @@ export function TaskBoardRoutes({
               updateSettings({ scope });
               setOpen(null);
             }}
-            options={(["attention", "all"] as const).map((value) => ({
+            options={(["unfinished", "all"] as const).map((value) => ({
               value,
               label: t(`routes.scope.${value}`),
             }))}
@@ -1641,7 +1599,7 @@ export function TaskBoardRoutes({
       </div>
       <div className="rt-legend rt-legend-always" aria-label={t("routes.legend")}>
         {["running", "user", "failed", "ready", "held", "queued"].map((state) => {
-          const count = tasks.filter((task) => routeState(task) === state).length;
+          const count = visibleTasks.filter((task) => routeState(task) === state).length;
           return (
             <span key={state} className={count ? "" : "zero"}>
               <i className={`rt-symbol rt-${state}`} />
@@ -1676,7 +1634,7 @@ export function TaskBoardRoutes({
               phase: lodPhase,
             })}
           </p>
-          <p>{t("routes.attentionHelp")}</p>
+          <p>{t("routes.scopeHelp")}</p>
           <p>{t("routes.gestureHelp")}</p>
         </section>
       )}
@@ -1830,9 +1788,13 @@ export function TaskBoardRoutes({
           }
         }}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            setOpen(null);
-            hoverStore.set({ hover: null, hub: null });
+          if (event.key === "Escape" && !event.defaultPrevented) {
+            const { hover, hub } = hoverStore.get();
+            if (open || hover || hub) {
+              event.preventDefault();
+              setOpen(null);
+              hoverStore.set({ hover: null, hub: null });
+            }
           }
           if (
             mode === "time" &&
@@ -1907,10 +1869,7 @@ export function TaskBoardRoutes({
                   </button>
                   {!band.collapsed &&
                     model.lanes
-                      .filter(
-                        (lane) =>
-                          lane.source === band.source && !lane.header && !lane.quiet && !lane.pager,
-                      )
+                      .filter((lane) => lane.source === band.source && !lane.header && !lane.pager)
                       .map((lane) => {
                         const sorted = [
                             ...lane.tasks.filter(routeAttention),
@@ -1985,10 +1944,6 @@ export function TaskBoardRoutes({
                           </section>
                         );
                       })}
-                  {!band.collapsed &&
-                    model.lanes
-                      .filter((lane) => lane.source === band.source && lane.quiet)
-                      .map((lane) => <Fragment key={lane.id}>{quietButton(lane)}</Fragment>)}
                   {!band.collapsed &&
                     model.lanes
                       .filter((lane) => lane.source === band.source && lane.pager)
@@ -2527,23 +2482,14 @@ export function TaskBoardRoutes({
             {renderPanel()}
           </div>
         )}
-        {attentionView && model.folded > 0 && (
-          <button
-            type="button"
-            className="rt-folded"
-            onClick={() => {
-              updateSettings({ scope: "all" });
-              setOpen(null);
-            }}
-          >
-            <ChevronDownIcon size={14} />
-            {t("routes.foldedSources", { count: model.folded })}
-          </button>
-        )}
         {!model.lanes.length && !scheduledVisible.length && (
           <div className="tb-empty">
             {tasks.length ? (
-              <p>{t(attentionView && model.folded ? "routes.attentionEmpty" : "search.empty")}</p>
+              <p>
+                {t(
+                  unfinished && !tasks.some(isOpenTask) ? "routes.unfinishedEmpty" : "search.empty",
+                )}
+              </p>
             ) : (
               <>
                 <h2>{t("board.empty")}</h2>
@@ -2741,47 +2687,5 @@ function RouteTooltip({
         </>
       )}
     </div>
-  );
-}
-
-export function BoardPager({
-  page,
-  pages,
-  onChange,
-  total,
-  formatValue = String,
-}: {
-  page: number;
-  pages: number;
-  onChange: (page: number) => void;
-  total?: number;
-  formatValue?: (value: number) => string;
-}) {
-  if (pages <= 1) return null;
-  return (
-    <nav className="tb-pager" aria-label={t("pager.title")}>
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        disabled={page === 0}
-        onClick={() => onChange(page - 1)}
-        aria-label={t("pager.previous")}
-      >
-        <ChevronLeftIcon className="size-4" />
-      </Button>
-      <span>{t("pager.page", { page: formatValue(page + 1), pages: formatValue(pages) })}</span>
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        disabled={page + 1 >= pages}
-        onClick={() => onChange(page + 1)}
-        aria-label={t("pager.next")}
-      >
-        <ChevronRightIcon className="size-4" />
-      </Button>
-      {total !== undefined && (
-        <small>{t("routes.pagerTotal", { count: formatValue(total) })}</small>
-      )}
-    </nav>
   );
 }

@@ -5602,6 +5602,7 @@ def register_core_routes(
         refresh_state: bool = Query(default=False),
         include_usage: bool = Query(default=True),
         include_preview: bool = Query(default=False),
+        pending_prompt_id: Annotated[list[str] | None, Query()] = None,
     ) -> SessionResponse:
         """
         Return a session snapshot: identity, status, and committed
@@ -5644,6 +5645,8 @@ def register_core_routes(
             read). The web chat never sets it; orchestrating callers use
             it to peek at a peer session without fetching the
             transcript.
+        :param pending_prompt_id: Limit the pending prompt snapshot to
+            these IDs and return its actionable prompt revision.
         :returns: The matching :class:`SessionResponse`.
         :raises OmnigentError: 404 if no session exists.
         """
@@ -5712,6 +5715,17 @@ def register_core_routes(
                     tail = _latest_assistant_tail(deeper.data)
             snapshot.last_message_tail = tail
         snapshot.side_chat_allowed = side_chat_ok
+        if pending_prompt_id is not None:
+            requested = set(pending_prompt_id)
+            snapshot.pending_elicitations = [
+                event
+                for event in snapshot.pending_elicitations
+                if isinstance(event_id := event.get("elicitation_id"), str)
+                and event_id in requested
+            ]
+            snapshot.pending_elicitation_key = pending_elicitations.snapshot_revision_key(
+                snapshot.pending_elicitations
+            )
         # The session list also reads the stored pending count, which stays stale
         # when a prompt is resolved on a replica that never recorded it.
         tunnel_registry = getattr(request.app.state, "tunnel_registry", None)
