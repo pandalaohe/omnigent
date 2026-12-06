@@ -612,7 +612,7 @@ describe("ChatHeader — conversation breadcrumb", () => {
 
   it.each(["/Users/<u>/projects/x", "/home/<u>/projects/x"])(
     "shows the child's name and shortened home placement without an unconfigured badge (%s)",
-    (childCwd) => {
+    async (childCwd) => {
       renderHeader({
         sidebarOpen: true,
         conversationId: "child-9",
@@ -632,7 +632,9 @@ describe("ChatHeader — conversation breadcrumb", () => {
       expect(screen.getByTestId("breadcrumb-child-label")).toHaveTextContent("auth");
       const chip = screen.getByTestId("breadcrumb-child-placement");
       expect(chip).toHaveTextContent("researcher @ laptop · ~/projects/x");
-      expect(chip).toHaveAttribute("title", childCwd);
+      // The path lives in the chip's focusable tooltip, not a hover-only title.
+      fireEvent.focus(chip);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(childCwd);
       expect(screen.queryByTestId("rail-agent-badge")).toBeNull();
     },
   );
@@ -691,6 +693,39 @@ describe("ChatHeader — conversation breadcrumb", () => {
     });
 
     expect(screen.queryByTestId("rail-agent-badge")).toBeNull();
+  });
+
+  it("uses the host alias in the child placement chip", async () => {
+    localStorage.setItem(
+      "omnigent:task-board-preferences",
+      JSON.stringify({ hostAliases: { h1: "lab" } }),
+    );
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "child-9",
+      isChildSession: true,
+      conversationTitle: "Peer relay",
+      titleLinkTo: "/c/parent-123",
+      childSession: {
+        id: "child-9",
+        title: "researcher:auth",
+        agent_name: "researcher",
+        host_id: "h1",
+        labels: {},
+      },
+      childCwd: "/opt/work/project/x/y/z",
+    });
+
+    const chip = screen.getByTestId("breadcrumb-child-placement");
+    expect(chip).toHaveTextContent("researcher @ lab · /opt/work/project/x/y/z");
+    // The registered host name is text for assistive technology…
+    expect(chip).toHaveTextContent("(host laptop)");
+
+    // …and the chip's focus/hover tooltip shows it beside the path.
+    fireEvent.focus(chip);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("/opt/work/project/x/y/z");
+    expect(tooltip).toHaveTextContent("host laptop");
   });
 
   it("copies the full child cwd when the placement chip is clicked", () => {

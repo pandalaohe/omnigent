@@ -65,6 +65,7 @@ import {
 } from "@/hooks/useChildSessions";
 import { useStopSession, type Conversation } from "@/hooks/useConversations";
 import { useHosts, type Host } from "@/hooks/useHosts";
+import { hostShortLabel, useHostAlias } from "@/hooks/useHostAliases";
 import { useHostColorPreferences } from "@/hooks/useHostColorPreferences";
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
@@ -203,8 +204,18 @@ function ChildRowActions({ childId, className }: { childId: string; className?: 
   );
 }
 
-function hostNameForHost(hostId: string | null | undefined, hosts: Map<string, Host>): string {
-  return hostDisplayName(hostId, hostId ? hosts.get(hostId) : undefined);
+/**
+ * A host's short label and the registered name behind it, resolved from the
+ * caller's own alias subscription: editing one host's alias re-renders only the
+ * rows that name that host.
+ */
+function useHostLabel(
+  hostId: string | null | undefined,
+  hosts: ReadonlyMap<string, Host>,
+): { name: string; fullName: string } {
+  const host = hostId ? hosts.get(hostId) : undefined;
+  const fullName = hostDisplayName(hostId, host);
+  return { name: hostShortLabel(host, useHostAlias(hostId), fullName), fullName };
 }
 
 type AgentRowIcon = ComponentType<SVGProps<SVGSVGElement>>;
@@ -299,7 +310,8 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
     () => new Map((hosts ?? []).map((host) => [host.host_id, host])),
     [hosts],
   );
-  const hostNameFor = (hostId: string | null | undefined) => hostNameForHost(hostId, hostsById);
+  // Host names and markers resolve inside each row, so an alias edit repaints
+  // only the rows that name that host.
   // The root's own harness-subagent mirrors get their own collapsed zone;
   // the ACTIVE zone, its counts, and the host/cwd grouping see real
   // sessions only.
@@ -410,7 +422,6 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
           <HostGroupRows
             key={group.hostId}
             group={group}
-            hostName={hostNameFor(group.hostId)}
             collapsed={collapsedHosts[group.hostId] ?? false}
             onToggleHost={() =>
               setCollapsedHosts((current) => ({
@@ -427,7 +438,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             onToggleCollapsed={toggleCollapsedRow}
             canStopChildren={rootSession != null && isOwnerLevel(rootSession.permissionLevel)}
             onRequestStop={(id, label) => setStopTarget({ id, label })}
-            hostNameFor={hostNameFor}
+            hostsById={hostsById}
             costs={costs}
           />
         ))}
@@ -473,7 +484,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
                   onToggleCollapsed={toggleCollapsedRow}
                   canStopChildren={rootSession != null && isOwnerLevel(rootSession.permissionLevel)}
                   onRequestStop={(id, label) => setStopTarget({ id, label })}
-                  hostNameFor={hostNameFor}
+                  hostsById={hostsById}
                   showHostBar={false}
                   costs={costs}
                 />
@@ -501,7 +512,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
                 key={child.id}
                 child={child}
                 conversationId={conversationId}
-                hostNameFor={hostNameFor}
+                hostsById={hostsById}
               />
             ))}
             {past.hasNextPage && (
@@ -527,7 +538,6 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
 
 function HostGroupRows({
   group,
-  hostName,
   collapsed,
   onToggleHost,
   collapsedCwds,
@@ -537,11 +547,10 @@ function HostGroupRows({
   onToggleCollapsed,
   canStopChildren,
   onRequestStop,
-  hostNameFor,
+  hostsById,
   costs,
 }: {
   group: ChildHostGroup;
-  hostName: string;
   collapsed: boolean;
   onToggleHost: () => void;
   collapsedCwds: Record<string, boolean>;
@@ -551,11 +560,14 @@ function HostGroupRows({
   onToggleCollapsed: (id: string) => void;
   canStopChildren: boolean;
   onRequestStop: (id: string, label: string) => void;
-  hostNameFor: (hostId: string | null | undefined) => string;
+  hostsById: ReadonlyMap<string, Host>;
   costs: AgentCosts | undefined;
 }) {
   const colorPreferences = useHostColorPreferences();
-  const color = hostColor(group.hostId, hostName, colorPreferences);
+  const { name: hostName, fullName } = useHostLabel(group.hostId, hostsById);
+  // The colour follows the host's full display name, so a short label (or an
+  // edited alias) never repaints the marker.
+  const color = hostColor(group.hostId, fullName, colorPreferences);
   return (
     <>
       <li>
@@ -578,7 +590,10 @@ function HostGroupRows({
             className="host-color size-2 shrink-0 rounded-full"
             style={{ ...hostColorStyle(color), backgroundColor: "var(--host-color)" }}
           />
-          <span className="truncate">{hostName}</span>
+          <span className="truncate">
+            {hostName}
+            {hostName !== fullName && <span className="sr-only"> ({fullName})</span>}
+          </span>
           <span className="shrink-0 font-normal text-muted-foreground">{group.count}</span>
         </button>
       </li>
@@ -619,7 +634,7 @@ function HostGroupRows({
                     onToggleCollapsed={onToggleCollapsed}
                     canStopChildren={canStopChildren}
                     onRequestStop={onRequestStop}
-                    hostNameFor={hostNameFor}
+                    hostsById={hostsById}
                     showHostBar
                     costs={costs}
                   />
@@ -867,11 +882,21 @@ function WarmStatePill({ state }: { state: ChildSessionInfo["warm_state"] }) {
  * Tooltip body shared by active and past rows: agent · host, the full cwd,
  * the branch when the session recorded one, and the task summary.
  */
-function ChildTooltipContent({ child, hostName }: { child: ChildSessionInfo; hostName: string }) {
+function ChildTooltipContent({
+  child,
+  hostName,
+  hostTitle,
+}: {
+  child: ChildSessionInfo;
+  hostName: string;
+  /** Full host name, kept visible beside a short label. */
+  hostTitle?: string;
+}) {
   const display = childAgentDisplay(child);
+  const host = hostTitle && hostTitle !== hostName ? `${hostName} (${hostTitle})` : hostName;
   return (
     <div className="flex flex-col gap-0.5 text-left">
-      <span>{[display, hostName].filter(Boolean).join(" · ")}</span>
+      <span>{[display, host].filter(Boolean).join(" · ")}</span>
       {child.cwd && <span className="break-all font-mono text-[11px]">{child.cwd}</span>}
       {child.git_branch && <span>branch {child.git_branch}</span>}
       {child.task_summary && <span>{child.task_summary}</span>}
@@ -1040,7 +1065,7 @@ function SubagentRow({
   onToggleCollapsed,
   canStopChildren,
   onRequestStop,
-  hostNameFor,
+  hostsById,
   showHostBar,
   costs,
 }: {
@@ -1055,7 +1080,7 @@ function SubagentRow({
   onToggleCollapsed: (id: string) => void;
   canStopChildren: boolean;
   onRequestStop: (id: string, label: string) => void;
-  hostNameFor: (hostId: string | null | undefined) => string;
+  hostsById: ReadonlyMap<string, Host>;
   /** Whether this row may draw the host-colour bar (ACTIVE zone, real rows). */
   showHostBar: boolean;
   costs: AgentCosts | undefined;
@@ -1068,9 +1093,10 @@ function SubagentRow({
   const harnessAgent = harnessAgentForChild(child);
   const RoleIcon = iconForAgentType(iconRoleForChild(child));
   const primary = childPrimaryLabel(child);
-  const hostName = hostNameFor(child.host_id);
+  const { name: hostName, fullName } = useHostLabel(child.host_id, hostsById);
   const colorPreferences = useHostColorPreferences();
-  const hostEntry = hostColor(child.host_id, hostName, colorPreferences);
+  // The marker hashes the registered display name, never the short label.
+  const hostEntry = hostColor(child.host_id, fullName, colorPreferences);
   const isActive = conversationId === child.id;
   const openInPanel = useOpenSubagentInPanel();
   // De-emphasize settled rows (done/idle) so working/failed agents dominate
@@ -1225,7 +1251,7 @@ function SubagentRow({
             </Link>
           </TooltipTrigger>
           <TooltipContent side="left" align="center">
-            <ChildTooltipContent child={child} hostName={hostName} />
+            <ChildTooltipContent child={child} hostName={hostName} hostTitle={fullName} />
           </TooltipContent>
         </Tooltip>
         <ChildRowActions
@@ -1259,7 +1285,7 @@ function SubagentRow({
             onToggleCollapsed={onToggleCollapsed}
             canStopChildren={canStopChildren}
             onRequestStop={onRequestStop}
-            hostNameFor={hostNameFor}
+            hostsById={hostsById}
             showHostBar={showHostBar}
             costs={costs}
           />
@@ -1292,18 +1318,18 @@ function formatArchivedTime(archivedAt: number | null | undefined): string | nul
 function PastChildRow({
   child,
   conversationId,
-  hostNameFor,
+  hostsById,
 }: {
   child: ChildSessionInfo;
   conversationId: string;
-  hostNameFor: (hostId: string | null | undefined) => string;
+  hostsById: ReadonlyMap<string, Host>;
 }) {
   const search = sessionNavigationSearch(useLocation().search);
   const harnessAgent = harnessAgentForChild(child);
   const RoleIcon = iconForAgentType(iconRoleForChild(child));
   const primary = childPrimaryLabel(child);
   const showBadge = useChildAgentBadge(child) != null;
-  const hostName = hostNameFor(child.host_id);
+  const { name: hostName, fullName } = useHostLabel(child.host_id, hostsById);
   const archivedLabel = formatArchivedTime(child.archived_at);
   const isActive = conversationId === child.id;
   const cwdLabel = child.cwd ? shortenPath(child.cwd) : UNKNOWN_DIRECTORY;
@@ -1346,7 +1372,7 @@ function PastChildRow({
           </Link>
         </TooltipTrigger>
         <TooltipContent side="left" align="center">
-          <ChildTooltipContent child={child} hostName={hostName} />
+          <ChildTooltipContent child={child} hostName={hostName} hostTitle={fullName} />
         </TooltipContent>
       </Tooltip>
       <ChildRowActions childId={child.id} className="absolute top-1/2 right-1 -translate-y-1/2" />

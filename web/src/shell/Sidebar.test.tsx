@@ -2309,12 +2309,34 @@ describe("Sidebar session list", () => {
     expect(useHostsMock).toHaveBeenCalledWith({ includeSandbox: true });
   });
 
+  it("shows the tooltip location by the configured alias, with the full name beside it", async () => {
+    localStorage.setItem(
+      "omnigent:task-board-preferences",
+      JSON.stringify({ hostAliases: { host_remote: "lab" } }),
+    );
+    useHostsMock.mockReturnValue({
+      data: [{ host_id: "host_remote", name: "desktop-lab.example.test", sandbox_provider: null }],
+    });
+    mockConversations([conv("conv_alias", "Codex", { host_id: "host_remote" })]);
+    renderSidebar();
+
+    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_alias" }), {
+      pointerType: "mouse",
+    });
+    await waitFor(() => {
+      const location = screen.getAllByTestId("session-tooltip-location")[0];
+      expect(location).toHaveTextContent("lab");
+      // The registered name is text in the focusable tooltip, not hover-only.
+      expect(location).toHaveTextContent("(desktop-lab.example.test)");
+    });
+  });
+
   it.each([
     {
-      title: "resolved remote host name",
+      title: "resolved remote host short name",
       hostId: "host_remote",
-      hosts: [{ host_id: "host_remote", name: "Build Mac", sandbox_provider: null }],
-      expected: "Build Mac",
+      hosts: [{ host_id: "host_remote", name: "desktop-lab.example.test", sandbox_provider: null }],
+      expected: "desktop",
     },
     {
       title: "sandbox provider label",
@@ -5922,9 +5944,10 @@ describe("Sidebar view options", () => {
     fireEvent.click(screen.getByTestId("session-show-environment"));
     fireEvent.click(screen.getByTestId("session-show-updated"));
 
-    // Environment text is available to screen readers without widening the metadata row.
-    expect(within(row).getByTestId("session-row-meta")).toHaveTextContent("Remote·fix/retries");
-    expect(within(row).getByText("Remote")).toHaveClass("sr-only");
+    // The environment names the host by its short name, visibly; the row's
+    // tooltip carries the registered name as text.
+    expect(within(row).getByTestId("session-row-meta")).toHaveTextContent("Build Ma·fix/retries");
+    expect(within(row).getByText("Build Ma")).not.toHaveClass("sr-only");
     expect(within(row).getByTestId("session-row-updated")).toHaveTextContent("2m");
     // With a second line, the controls and the timestamp stay on the title line.
     expect(controls()).toHaveClass("top-4", "md:top-3.5");
@@ -5932,7 +5955,7 @@ describe("Sidebar view options", () => {
     // A session without a branch omits that part rather than leaving a gap.
     const bare = screen.getByText("conv_no_branch").closest("li")!;
     expect(within(bare).getByTestId("session-row-meta")).toHaveTextContent(/^Local machine$/);
-    expect(within(bare).getByText("Local machine")).toHaveClass("sr-only");
+    expect(within(bare).getByText("Local machine")).not.toHaveClass("sr-only");
     expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).show).toEqual([
       "updated",
       "environment",
@@ -6074,7 +6097,7 @@ describe("Sidebar view options", () => {
       "session-row-meta",
     );
     expect(meta).toHaveTextContent(/^This /);
-    expect(within(meta).getByText(/^This /)).toHaveClass("sr-only");
+    expect(within(meta).getByText(/^This /)).not.toHaveClass("sr-only");
     expect(meta).not.toHaveTextContent("Build Mac");
   });
 
@@ -6603,8 +6626,10 @@ describe("sidebar_grouping_ui release flag", () => {
         pointerType: "mouse",
       });
       const tooltip = await screen.findByTestId("session-tooltip-content");
+      expect(within(tooltip).getByTestId("session-tooltip-location")).toHaveTextContent("Build bo");
+      // The short name keeps the full host name one hover away.
       expect(within(tooltip).getByTestId("session-tooltip-location")).toHaveTextContent(
-        "Build box",
+        "Build bo (Build box)",
       );
       expect(within(tooltip).queryByTestId("session-tooltip-harness")).toBeNull();
       expect(usePullRequestInfoMock).not.toHaveBeenCalled();
