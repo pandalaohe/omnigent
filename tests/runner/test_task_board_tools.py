@@ -16,7 +16,7 @@ from omnigent.inner._acp_omnigent_mcp import (
     _DEFAULT_AGY_TIER_INDEX,
     _classify_agy_tool,
 )
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import (
     build_native_relay_tool_schemas,
     execute_tool,
@@ -98,13 +98,41 @@ async def test_disabled_task_board_group_refuses_dispatch() -> None:
         ("sys_task", {"action": "list", "limit": True}),
         ("sys_task", {"action": "list", "limit": 0}),
         ("sys_task", {"action": "update", "ref": "ext/1", "title": "Cannot edit external"}),
+        (
+            "sys_task",
+            {
+                "action": "update",
+                "ref": "session:11111111-1111-1111-1111-111111111111",
+                "title": "Cannot edit session",
+            },
+        ),
         ("sys_task", {"action": "update", "ref": "native/n-1"}),
         ("sys_task", {"action": "update", "ref": "native/n-1", "title": None}),
         ("sys_task", {"action": "comment", "ref": "ext/1", "text": "Nope"}),
+        (
+            "sys_task",
+            {
+                "action": "comment",
+                "ref": "session:11111111-1111-1111-1111-111111111111",
+                "text": "Nope",
+            },
+        ),
         ("sys_task", {"action": "comment", "ref": "native/n-1", "text": "   "}),
         ("sys_task", {"action": "close", "ref": "native/n-1"}),
+        (
+            "sys_task",
+            {
+                "action": "close",
+                "ref": "session:11111111-1111-1111-1111-111111111111",
+                "disposition": "done",
+            },
+        ),
         ("sys_task", {"action": "close", "ref": "native/n-1", "disposition": "invalid"}),
         ("sys_task", {"action": "reopen", "ref": "ext/1"}),
+        (
+            "sys_task",
+            {"action": "reopen", "ref": "session:11111111-1111-1111-1111-111111111111"},
+        ),
         ("sys_attention", {}),
         ("sys_attention", {"action": "bad"}),
         ("sys_attention", {"action": "star", "ref": "native/n-1", "star": 1}),
@@ -270,6 +298,38 @@ async def test_task_list_filters_and_staging_partial_fallback() -> None:
             )
         )
         assert staging_only == {"items": [], "partial": ["feed-staging"], "truncated": False}
+
+
+async def test_task_get_slash_uid_propagates_ambiguous_ref_conflict() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/me/tasks/item":
+            return httpx.Response(404, json={"code": "not_found", "message": "Item not found"})
+        if request.url.path == "/v1/me/tasks/attention/item":
+            assert request.url.params["ref"] == "team/item-1"
+            return httpx.Response(
+                409,
+                json={
+                    "code": "ambiguous_ref",
+                    "field": "ref",
+                    "message": "Reference matches multiple sources; qualify as <source>/<uid>",
+                },
+            )
+        raise AssertionError(f"unexpected path: {request.url}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_task",
+                arguments=json.dumps({"action": "get", "ref": "team/item-1"}),
+                server_client=client,
+                conversation_id="root-1",
+                agent_spec=AgentSpec(spec_version=1),
+            )
+        )
+    assert result["status_code"] == 409
+    assert result["error"]["code"] == "ambiguous_ref"
 
 
 async def test_task_and_attention_end_to_end_with_root_and_child_sessions(
@@ -617,5 +677,3 @@ async def test_task_and_attention_end_to_end_with_root_and_child_sessions(
         notices = (await client.get("/v1/inbox/items")).json()["data"]
         assert len(notices) == 4
         assert all(notice["origin"] == "system" for notice in notices)
-        # Ensure header wasn't leaked into test state unexpectedly.
-        assert ORCHESTRATION_SOURCE_HEADER

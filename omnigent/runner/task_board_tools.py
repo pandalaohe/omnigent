@@ -177,6 +177,8 @@ async def _execute_task_get(args: dict[str, Any], client: httpx.AsyncClient) -> 
                         timeout=_TIMEOUT_S,
                     )
                     return _error_payload(retry) if retry.is_error else json.dumps(retry.json())
+        elif att.status_code != 404:
+            return _error_payload(att)
         return _error_payload(resp)
 
     att = await client.get(
