@@ -475,11 +475,11 @@ it("maps source tasks to routes and keeps unsafe source URLs as text", async () 
   expect(screen.getAllByRole("heading", { name: "Version two" }).length).toBeGreaterThan(0);
   fireEvent.click(screen.getAllByRole("button", { name: "Retry uploads" })[0]);
   const detail = await screen.findByRole("region", { name: "Details: Retry uploads" });
-  expect(await within(detail).findByRole("link", { name: "Open source" })).toBeTruthy();
+  expect(await within(detail).findByRole("link", { name: "Open report" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Lane complete (1 task)" }));
   fireEvent.click(screen.getAllByRole("button", { name: "Remove old endpoint" })[0]);
   const noPage = await screen.findByRole("region", { name: "Details: Remove old endpoint" });
-  expect(within(noPage).queryByRole("link", { name: "Open source" })).toBeNull();
+  expect(within(noPage).queryByRole("link", { name: "Open report" })).toBeNull();
   expect(await within(noPage).findByText("This task is closed.")).toBeTruthy();
   expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
   expect(mocks.fetch.mock.calls.every((call) => call.length === 1)).toBe(true);

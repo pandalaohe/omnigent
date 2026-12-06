@@ -369,9 +369,11 @@ def test_task_board_display_switch_and_source_list(
     detail = panel.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(detail.get_by_text("Check a slow connection")).to_be_visible()
     expect(detail.locator('a[href="https://tracker.example.com/retry"]')).to_be_visible()
-    expect(detail.locator('a[href="/c/parent"]')).to_be_visible()
+    linked_session = detail.get_by_role("link", name="Transfer reliability", exact=True)
+    expect(linked_session).to_be_visible()
+    expect(linked_session).to_have_attribute("href", "/c/parent")
     expect(detail.locator(".tb-dc-tiles")).to_be_visible()
-    expect(detail.locator('a[href="/c/parent"]')).to_have_attribute("target", "_blank")
+    expect(linked_session).to_have_attribute("target", "_blank")
     if width >= 621:
         expect(detail.locator(".tb-dc-body")).to_have_css(
             "grid-template-columns", re.compile(r".+ .+")
