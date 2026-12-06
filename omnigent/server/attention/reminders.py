@@ -711,29 +711,32 @@ def build_unified_schedule(
             }
         )
 
-    session_filter = (
-        target.removeprefix("session:") if target and target.startswith("session:") else None
-    )
-    for task in scheduled_tasks:
-        if task.session_mode != "continue" or not task.session_id:
-            continue
-        if session_filter is not None and task.session_id != session_filter:
-            continue
-        if task.state != "active":
-            continue
-        items.append(
-            {
-                "id": task.id,
-                "origin": "scheduled_task",
-                "kind": task.kind,
-                "target": f"session:{task.session_id}",
-                "ref": None,
-                "text": task.prompt,
-                "next_fire_at": float(task.next_run_at) if task.next_run_at is not None else None,
-                "state": task.state,
-                "can_merge": task.kind in {"reminder", "timer"},
-            }
+    if target != "user":
+        session_filter = (
+            target.removeprefix("session:") if target and target.startswith("session:") else None
         )
+        for task in scheduled_tasks:
+            if task.session_mode != "continue" or not task.session_id:
+                continue
+            if session_filter is not None and task.session_id != session_filter:
+                continue
+            if task.state != "active":
+                continue
+            items.append(
+                {
+                    "id": task.id,
+                    "origin": "scheduled_task",
+                    "kind": task.kind,
+                    "target": f"session:{task.session_id}",
+                    "ref": None,
+                    "text": task.prompt,
+                    "next_fire_at": (
+                        float(task.next_run_at) if task.next_run_at is not None else None
+                    ),
+                    "state": task.state,
+                    "can_merge": task.kind in {"reminder", "timer"},
+                }
+            )
 
     if conversation is not None:
         followups = checkin_followups(conversation.labels or {})

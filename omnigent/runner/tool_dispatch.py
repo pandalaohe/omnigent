@@ -1033,9 +1033,10 @@ def build_native_relay_tool_schemas(
                 function = _string_object_dict(fallback_schema.get("function"))
                 if function is not None:
                     _append(function)
+        from omnigent.tools.builtins.schedule import SysScheduleTool
         from omnigent.tools.builtins.timer import SysTimerCancelTool, SysTimerSetTool
 
-        for timer_cls in (SysTimerSetTool, SysTimerCancelTool):
+        for timer_cls in (SysTimerSetTool, SysTimerCancelTool, SysScheduleTool):
             function = _string_object_dict(timer_cls().get_schema().get("function"))
             if function is not None:
                 _append(function)
@@ -12236,6 +12237,7 @@ async def _execute_schedule(
         return json.dumps({"error": "sys_schedule requires server access"})
     try:
         action = validate_schedule_arguments(args)
+        headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None
         if action == "list":
             params = {"target": str(args["target"])} if "target" in args else None
             response = await client.get("/v1/me/schedule", params=params, timeout=30)
@@ -12254,17 +12256,23 @@ async def _execute_schedule(
             }
             if "ref" in args:
                 body["ref"] = args["ref"]
-            response = await client.post("/v1/me/schedule/reminders", json=body, timeout=30)
+            response = await client.post(
+                "/v1/me/schedule/reminders", json=body, headers=headers, timeout=30
+            )
         elif action == "update":
             rid = str(args["id"])
             body = {key: value for key, value in args.items() if key not in {"action", "id"}}
             response = await client.patch(
-                "/v1/me/schedule/reminders", params={"id": rid}, json=body, timeout=30
+                "/v1/me/schedule/reminders",
+                params={"id": rid},
+                json=body,
+                headers=headers,
+                timeout=30,
             )
         else:
             rid = str(args["id"])
             response = await client.delete(
-                "/v1/me/schedule/reminders", params={"id": rid}, timeout=30
+                "/v1/me/schedule/reminders", params={"id": rid}, headers=headers, timeout=30
             )
         if response.is_error:
             try:

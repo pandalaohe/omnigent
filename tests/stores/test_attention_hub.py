@@ -231,9 +231,13 @@ def test_lease_cas_and_retry_backoff_and_expiry(db_uri: str) -> None:
     assert failed.state == "failed"
     assert failed.attempts == MAX_DELIVERY_ATTEMPTS
 
-    # Expiry: non-decision wake and ride-along expire at 24h; decision wake does not.
+    # Expiry: overdue non-decision wake and ride-along expire at 24h;
+    # decision wake and future-scheduled wakes do not.
     base = _utc(12, 0)
     w_norm = hub.enqueue("alice", "session:s1", "reminder", "norm", due_at=base, now=base)
+    w_future = hub.enqueue(
+        "alice", "session:s1", "reminder", "future", due_at=base + 48 * 3600, now=base
+    )
     w_dec = hub.enqueue(
         "alice", "session:s1", "reminder", "dec", due_at=base, urgency="decision", now=base
     )
@@ -243,6 +247,7 @@ def test_lease_cas_and_retry_backoff_and_expiry(db_uri: str) -> None:
     assert hub.expire_stale(base + 24 * 3600) == 2
     assert hub.get_delivery("alice", w_norm.id).state == "expired"  # type: ignore[union-attr]
     assert hub.get_delivery("alice", ra.id).state == "expired"  # type: ignore[union-attr]
+    assert hub.get_delivery("alice", w_future.id).state == "pending"  # type: ignore[union-attr]
     assert hub.get_delivery("alice", w_dec.id).state == "pending"  # type: ignore[union-attr]
 
 

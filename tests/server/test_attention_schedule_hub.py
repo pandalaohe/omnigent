@@ -539,6 +539,11 @@ def test_schedule_rest_routes_merge_suggestions_tasks_scope_and_gate(
         fu_item = next(i for i in body["items"] if i["origin"] == "child_checkin_followup")
         assert fu_item["can_merge"] is False
 
+        # target=user must not leak session-targeted scheduled tasks.
+        user_schedule = client.get("/v1/me/schedule", params={"target": "user"})
+        assert user_schedule.status_code == 200
+        assert all(item["origin"] != "scheduled_task" for item in user_schedule.json()["items"])
+
         # Update & delete reminder.
         patched = client.patch(
             "/v1/me/schedule/reminders",
@@ -635,6 +640,9 @@ async def test_sys_schedule_tool_registration_permissions_catalog_and_dispatch(
     assert "sys_schedule" in default_names
     assert "sys_schedule" not in off_names
     assert should_dispatch_locally("sys_schedule")
+    from omnigent.runner.tool_dispatch import build_native_relay_tool_schemas
+
+    assert "sys_schedule" in {s["name"] for s in build_native_relay_tool_schemas(None)}
 
     # AGY catalog tier: optional settings tier beside sys_keep_warm_*, never core.
     assert "sys_schedule" not in CORE_TOOLS
@@ -690,6 +698,7 @@ async def test_sys_schedule_tool_registration_permissions_catalog_and_dispatch(
         assert "reminder" in added
         rid = added["reminder"]["id"]
         assert added["reminder"]["target"] == f"session:{sid}"
+        assert added["reminder"]["created_actor"] == f"session:{sid}"
 
         listed = json.loads(
             await _execute_schedule({"action": "list", "target": f"session:{sid}"}, client, sid)

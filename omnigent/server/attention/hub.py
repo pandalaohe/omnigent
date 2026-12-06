@@ -977,12 +977,15 @@ class AttentionHub:
                 update(SqlAttentionDelivery)
                 .where(
                     SqlAttentionDelivery.state == "pending",
-                    SqlAttentionDelivery.created_at <= cutoff,
                     or_(
-                        SqlAttentionDelivery.mode == "ride_along",
+                        and_(
+                            SqlAttentionDelivery.mode == "ride_along",
+                            SqlAttentionDelivery.created_at <= cutoff,
+                        ),
                         and_(
                             SqlAttentionDelivery.mode == "wake",
                             SqlAttentionDelivery.urgency != "decision",
+                            SqlAttentionDelivery.due_at <= cutoff,
                         ),
                     ),
                 )
