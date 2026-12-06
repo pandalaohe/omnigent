@@ -215,6 +215,32 @@ async def test_attention_settings_root_only_and_system_notices(stores, tmp_path)
         )
 
 
+async def test_attention_settings_local_header_project_owner(stores, tmp_path):
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    uri = stores.conversations.storage_location
+    projects = SqlAlchemyProjectStore(uri)
+    project_id = "f" * 32
+    projects.create(project_id, "Example", "local")
+    app = _app(
+        stores,
+        tmp_path,
+        user_preferences_store=SqlAlchemyUserPreferencesStore(uri),
+        project_store=projects,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=True),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.patch(
+            f"/v1/projects/{project_id}/attention", json={"close_gate": "block"}
+        )
+        assert response.status_code == 200
+        settings = await client.get("/v1/me/attention/settings", params={"project": project_id})
+        assert settings.json()["project"]["close_gate"] == "block"
+
+
 async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:
     session_id = _session(stores)
 

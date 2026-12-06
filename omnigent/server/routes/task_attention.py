@@ -132,11 +132,13 @@ def personal_settings(request: Request, owner: str) -> PersonalAttentionSettings
     )
 
 
-def _project(request: Request, owner: str, project_id: str) -> Project:
+def _project(
+    request: Request, owner: str, project_id: str, auth_provider: AuthProvider | None
+) -> Project:
     store = getattr(request.app.state, "project_store", None)
     if store is None:
         raise ReportError("not_found", "project", "Project not found", status=404)
-    project = store.get(project_id, user_id=owner if owner != RESERVED_USER_LOCAL else None)
+    project = store.get(project_id, user_id=owner if auth_provider is not None else None)
     if project is None:
         raise ReportError("not_found", "project", "Project not found", status=404)
     return project
@@ -161,10 +163,10 @@ def _session(
 
 
 def project_settings(
-    request: Request, owner: str, project_id: str | None
+    request: Request, owner: str, project_id: str | None, auth_provider: AuthProvider | None
 ) -> ProjectAttentionSettings:
     if project_id:
-        config = _project(request, owner, project_id).config or {}
+        config = _project(request, owner, project_id, auth_provider).config or {}
         return ProjectAttentionSettings.model_validate(
             config.get("orchestration", {}).get("attention") or {}
         )
@@ -203,7 +205,7 @@ def _native_fields(
         project_id = group.get("id")
         if not isinstance(project_id, str):
             raise ReportError("bad_value", "group.id", "Expected project id")
-        project = _project(request, owner, project_id)
+        project = _project(request, owner, project_id, auth_provider)
         fields["group"] = {"id": project.id, "name": project.name}
     assigned = fields.get("owner")
     if isinstance(assigned, str) and assigned.startswith("session:"):
@@ -294,7 +296,11 @@ def add_task_attention_routes(
             raise ReportError("not_found", "uid", "Task not found", status=404)
         try:
             settings = await asyncio.to_thread(
-                project_settings, request, owner, item.get("omnigent.ai:group", {}).get("id")
+                project_settings,
+                request,
+                owner,
+                item.get("omnigent.ai:group", {}).get("id"),
+                auth_provider,
             )
         except ReportError as exc:
             if exc.status != 404:
@@ -334,7 +340,7 @@ def add_task_attention_routes(
 
         def resolve(group: str | None) -> dict[str, Any]:
             try:
-                return project_settings(request, owner, group).model_dump()
+                return project_settings(request, owner, group, auth_provider).model_dump()
             except ReportError:
                 return ProjectAttentionSettings().model_dump()
 
@@ -365,7 +371,7 @@ def add_task_attention_routes(
             item = items[0] if items else None
             project_id = item.get("omnigent.ai:group", {}).get("id") if item else None
             try:
-                settings = project_settings(request, owner, project_id)
+                settings = project_settings(request, owner, project_id, auth_provider)
             except ReportError:
                 settings = ProjectAttentionSettings()
             return attention.effective_expected_by(data, item, settings.model_dump())
@@ -426,7 +432,7 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
         def read() -> dict[str, Any]:
             result = {
                 "personal": personal_settings(request, owner).model_dump(),
-                "project": project_settings(request, owner, project).model_dump(),
+                "project": project_settings(request, owner, project, auth_provider).model_dump(),
             }
             if ref is not None:
                 board = request.app.state.task_board_store
@@ -459,7 +465,7 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
 
         project = request.app.state.project_store.transform_config(
             project_id,
-            user_id=owner if owner != RESERVED_USER_LOCAL else None,
+            user_id=current.user_id,
             expected_revision=project_config_revision(current.config),
             transform=transform,
         )
@@ -474,7 +480,7 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
         )
         from omnigent.server.routes.sessions import announce_projects_changed
 
-        announce_projects_changed(owner if owner != RESERVED_USER_LOCAL else None)
+        announce_projects_changed(project.user_id)
         return new
 
     @router.patch("/projects/{project_id}/attention")
@@ -489,7 +495,7 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
         changes = body.model_dump(exclude_unset=True)
         if "coordinator_session_id" in changes:
             raise ReportError("bad_value", "coordinator_session_id", "Use the coordinator action")
-        current = await asyncio.to_thread(_project, request, owner, project_id)
+        current = await asyncio.to_thread(_project, request, owner, project_id, auth_provider)
         return await asyncio.to_thread(update_project, request, owner, current, actor, changes)
 
     @router.post("/projects/{project_id}/attention/coordinator")
@@ -503,7 +509,7 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
         )
 
         def change() -> dict[str, Any]:
-            project = _project(request, owner, project_id)
+            project = _project(request, owner, project_id, auth_provider)
             current = ProjectAttentionSettings.model_validate(
                 project.config.get("orchestration", {}).get("attention") or {}
             )
