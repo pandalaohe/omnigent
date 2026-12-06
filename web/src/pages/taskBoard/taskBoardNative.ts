@@ -27,6 +27,13 @@ interface LivenessObservation {
   hostOnline: boolean | null | undefined;
 }
 
+interface SessionFrameState {
+  receivedAt: number;
+  updatedAt?: number;
+  status: string;
+  replyState?: ReplyState | null;
+}
+
 /** Find the nearest host binding in the same snapshot as the session. */
 export function sessionHostId(
   session: SessionPlacement,
@@ -139,26 +146,31 @@ export function useBoardSessions() {
   const query = useQuery({
     queryKey: ["taskBoard", "sessions"],
     queryFn: async () => {
+      const startedAt = performance.now();
       const [active, archived] = await Promise.all([
         readSessions(false, (rows) => {
           if (!client.getQueryData(["taskBoard", "sessions"]))
-            client.setQueryData(["taskBoard", "sessions"], rows);
+            client.setQueryData(["taskBoard", "sessions"], { rows, startedAt });
         }),
         readSessions(true),
       ]);
-      return [...new Map([...active, ...archived].map((row) => [row.id, row])).values()];
+      const rows = [...new Map([...active, ...archived].map((row) => [row.id, row])).values()];
+      return { rows, startedAt };
     },
     refetchInterval: cadence,
     refetchOnWindowFocus: true,
     retry: false,
   });
   const ids = JSON.stringify(
-    (query.data ?? [])
+    (query.data?.rows ?? [])
       .filter((row) => !row.archived)
       .map((row) => row.id)
       .sort(),
   );
   const [observations, setObservations] = useState<ReadonlyMap<string, LivenessObservation>>(
+    () => new Map(),
+  );
+  const [frameStates, setFrameStates] = useState<ReadonlyMap<string, SessionFrameState>>(
     () => new Map(),
   );
   useEffect(() => {
@@ -185,6 +197,22 @@ export function useBoardSessions() {
           if (frame.type === "snapshot") placements.clear();
           const items = frame.type === "removed" ? [] : (frame.items ?? []);
           const removed = frame.type === "removed" ? (frame.ids ?? []) : [];
+          const receivedAt = performance.now();
+          setFrameStates((previous) => {
+            const next = new Map(previous);
+            for (const item of items) {
+              const { status, updated_at, reply_state } = item as typeof item &
+                Pick<BoardSession, "reply_state">;
+              if (status)
+                next.set(item.id, {
+                  receivedAt,
+                  updatedAt: updated_at,
+                  status,
+                  replyState: reply_state,
+                });
+            }
+            return next;
+          });
           for (const id of removed) placements.delete(id);
           for (const item of items) placements.set(item.id, item);
           const received = items.map((item): [string, LivenessObservation] => [
@@ -202,8 +230,11 @@ export function useBoardSessions() {
             return next;
           });
           void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] }).then(() => {
-            const sessions = client.getQueryData<BoardSession[]>(["taskBoard", "sessions"]);
-            const byId = new Map(sessions?.map((session) => [session.id, session]));
+            const sessions = client.getQueryData<{ rows: BoardSession[] }>([
+              "taskBoard",
+              "sessions",
+            ]);
+            const byId = new Map(sessions?.rows.map((session) => [session.id, session]));
             return client.refetchQueries(
               {
                 queryKey: ["taskBoard", "prompts"],
@@ -247,7 +278,7 @@ export function useBoardSessions() {
     };
   }, [client, ids]);
   const currentHosts = useMemo(() => {
-    const rows = new Map(query.data?.map((session) => [session.id, session]));
+    const rows = new Map(query.data?.rows.map((session) => [session.id, session]));
     return new Map([...rows.values()].map((session) => [session.id, sessionHostId(session, rows)]));
   }, [query.data]);
   const previousHosts = useRef(currentHosts);
@@ -267,15 +298,44 @@ export function useBoardSessions() {
       return next;
     });
   }, [currentHosts]);
-  const data = useMemo(() => {
-    return query.data?.map((session) => {
-      const observation = observations.get(session.id);
-      return observation && !session.archived && observation.hostId === currentHosts.get(session.id)
-        ? { ...session, liveness: observation }
-        : session;
+  useEffect(() => {
+    const list = query.data;
+    if (!list) return;
+    setFrameStates((previous) => {
+      const next = new Map<string, SessionFrameState>();
+      for (const session of list.rows) {
+        const frame = previous.get(session.id);
+        if (frame && !session.archived && isNewerFrame(frame, session, list.startedAt))
+          next.set(session.id, frame);
+      }
+      return next.size === previous.size ? previous : next;
     });
-  }, [currentHosts, observations, query.data]);
+  }, [query.data]);
+  const data = useMemo(() => {
+    const list = query.data;
+    return list?.rows.map((session) => {
+      if (session.archived) return session;
+      const observation = observations.get(session.id);
+      const frame = frameStates.get(session.id);
+      const current =
+        frame && isNewerFrame(frame, session, list.startedAt)
+          ? { ...session, status: frame.status, reply_state: frame.replyState }
+          : session;
+      return observation && observation.hostId === currentHosts.get(session.id)
+        ? { ...current, liveness: observation }
+        : current;
+    });
+  }, [currentHosts, frameStates, observations, query.data]);
   return { data, isError: query.isError, isPending: query.isPending, refetch: query.refetch };
+}
+
+function isNewerFrame(frame: SessionFrameState, session: BoardSession, listStartedAt: number) {
+  // A turn can clear the tier without moving updated_at. A list already in
+  // flight when the frame arrived can still carry the previous tier.
+  return (
+    frame.receivedAt >= listStartedAt ||
+    (frame.updatedAt != null && session.updated_at != null && frame.updatedAt > session.updated_at)
+  );
 }
 
 /** Read the same pending events as the Inbox, without transcript or usage. */

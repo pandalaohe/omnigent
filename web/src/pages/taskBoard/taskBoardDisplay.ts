@@ -177,6 +177,7 @@ export function mergeDisplaySession(source: DisplaySession, native?: BoardSessio
   } = source;
   return {
     ...identity,
+    parentId: native.parent_session_id ?? undefined,
     nativeStatus: native.status,
     status:
       native.archived || native.status === "archived"

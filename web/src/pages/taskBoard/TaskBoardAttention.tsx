@@ -80,7 +80,9 @@ export function TaskBoardAttention({
         <FixedPane units={maxUnits} label={t(orderable ? "waiting.title" : "band.status")}>
           <ul className="tb-attention-list">
             {entries.map(({ row, host, fullHost, project }) => {
-              const task = row.task;
+              const tier = row.state === "needsReply" || row.state === "forReview";
+              const sessionId = row.session?.id;
+              const task = tier && row.continuation?.id === sessionId ? undefined : row.task;
               const minutes =
                 row.at === undefined
                   ? undefined
@@ -98,7 +100,7 @@ export function TaskBoardAttention({
                         kind="kind"
                         text={t(
                           row.session
-                            ? row.native?.parent_session_id || row.session.parentId
+                            ? row.session.parentId
                               ? "tag.subAgentSession"
                               : "tag.parentSession"
                             : "tag.externalTask",
@@ -114,7 +116,7 @@ export function TaskBoardAttention({
                       {t("detail.ago", { time: t("detail.toolMinutes", { count: minutes }) })}
                     </time>
                   )}
-                  {row.session && (row.elicitationId || row.state === "needsReply") && (
+                  {!task && sessionId && (row.elicitationId || row.state === "needsReply") && (
                     <span className="tb-attention-request">{t("actions.goHandle")}</span>
                   )}
                   <ChevronRightIcon size={14} aria-hidden="true" />
@@ -135,10 +137,10 @@ export function TaskBoardAttention({
                     >
                       {content}
                     </button>
-                  ) : row.session ? (
+                  ) : sessionId ? (
                     <Link
                       {...boardExitProps()}
-                      to={boardSessionLink(row.session.id, row.elicitationId)}
+                      to={boardSessionLink(sessionId, row.elicitationId)}
                       title={row.text}
                     >
                       {content}

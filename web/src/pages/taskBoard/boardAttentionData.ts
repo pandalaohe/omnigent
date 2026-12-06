@@ -257,6 +257,7 @@ export function boardAttention(
             text: session.title,
             caption: t(`legend.task.${state}`),
             session,
+            task: sourceTasks.get(session.id) ?? linked.get(session.id)?.[0],
           },
           state,
         ),
@@ -303,7 +304,7 @@ export function boardAttention(
     while (cursor && !seen.has(cursor.id)) {
       seen.add(cursor.id);
       ancestors.unshift(cursor.title);
-      const parent = nativeById.get(cursor.id)?.parent_session_id ?? cursor.parentId;
+      const parent = cursor.parentId;
       cursor = parent ? supplied.get(parent) : undefined;
     }
     if (row.offeredTo && !seen.has(row.offeredTo)) {

@@ -177,9 +177,9 @@ def test_task_board_status_and_detail_layout(
     waiting.click()
     tree = page.get_by_role("region", name="Sessions", exact=True)
     expect(tree.get_by_role("heading", name=projects[0]["name"])).to_be_visible()
-    expect(tree.get_by_role("button", name="Session details: Recovery 0")).to_have_attribute(
-        "aria-description", "Waiting for your reply"
-    )
+    expect(
+        tree.get_by_role("button", name="Session details: Recovery 0")
+    ).to_have_accessible_description("Waiting for your reply")
     pane = tree.locator(".tb-fixed-pane-body").first
     next_page = tree.get_by_role("button", name="Next page", exact=True)
     page.mouse.move(0, 0)
