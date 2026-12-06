@@ -30,6 +30,7 @@ from omnigent.tools.builtins import (
     SysAgentDownloadTool,
     SysAgentGetTool,
     SysAgentListTool,
+    SysAttentionTool,
     SysCallAsyncTool,
     SysCancelAsyncTool,
     SysListModelsTool,
@@ -56,6 +57,7 @@ from omnigent.tools.builtins import (
     SysSessionShareTool,
     SysSessionUnarchiveTool,
     SysSessionUpdateTool,
+    SysTaskTool,
     SysTimerCancelTool,
     SysTimerSetTool,
     SysUserInboxListTool,
@@ -239,6 +241,7 @@ class ToolManager:
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
+        self._register_task_board_tools()
         self._register_browser_tools()
         # The artifact-relay panel tool is framework-owned too: always
         # auto-registered so any agent can open a file in the user's web
@@ -356,6 +359,13 @@ class ToolManager:
         if not self._spec.tool_groups.user_inbox:
             return
         for tool in (SysUserInboxPostTool(), SysUserInboxListTool()):
+            self._tools[tool.name()] = tool
+
+    def _register_task_board_tools(self) -> None:
+        """Register ``sys_task`` and ``sys_attention`` under ``tool_groups.task_board``."""
+        if not self._spec.tool_groups.task_board:
+            return
+        for tool in (SysTaskTool(), SysAttentionTool()):
             self._tools[tool.name()] = tool
 
     def _register_memory_tools(self) -> None:

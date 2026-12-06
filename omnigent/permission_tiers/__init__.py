@@ -559,6 +559,8 @@ def plan_visible_tool_names(
         *_CONTROL_TOOLS,
         "sys_child_cap",
         "sys_child_checkin",
+        "sys_task",
+        "sys_attention",
     }
     return tuple(dict.fromkeys(name for name in names if name in allowed))
 
@@ -1299,6 +1301,24 @@ def _adapt_unbound_call(
 
             action = validate_child_checkin_arguments(arguments)
             kind = ToolKind.READ if action == "read" else ToolKind.OTHER
+            return ToolIntent(kind, name, digest, context)
+        if name == "sys_task":
+            from omnigent.tools.builtins.task_board import (
+                TASK_READ_ACTIONS,
+                validate_task_arguments,
+            )
+
+            action = validate_task_arguments(arguments)
+            kind = ToolKind.READ if action in TASK_READ_ACTIONS else ToolKind.OTHER
+            return ToolIntent(kind, name, digest, context)
+        if name == "sys_attention":
+            from omnigent.tools.builtins.task_board import (
+                ATTENTION_READ_ACTIONS,
+                validate_attention_arguments,
+            )
+
+            action = validate_attention_arguments(arguments)
+            kind = ToolKind.READ if action in ATTENTION_READ_ACTIONS else ToolKind.OTHER
             return ToolIntent(kind, name, digest, context)
         if name in _OPERATIONAL_TOOLS:
             return ToolIntent(ToolKind.OTHER, name, digest, context)

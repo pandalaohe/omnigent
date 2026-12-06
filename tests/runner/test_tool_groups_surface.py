@@ -25,6 +25,7 @@ _ALL_OFF = ToolGroupsConfig(
     journal=False,
     memory=False,
     files=False,
+    task_board=False,
 )
 _ALL_ON = ToolGroupsConfig(files=True)
 _FILE_TOOL_NAMES = frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"})
@@ -51,6 +52,8 @@ def _gated() -> frozenset[str]:
         "browser_set_viewport",
         "browser_set_theme",
         "sys_reminder_set",
+        "sys_task",
+        "sys_attention",
         *_FILE_TOOL_NAMES,
         *JOURNAL_TOOL_NAMES,
         *MEMORY_TOOL_NAMES,

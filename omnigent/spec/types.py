@@ -913,6 +913,9 @@ class ToolGroupsConfig:
     :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
         which share workspace files through the session's file store. Off by
         default.
+    :param task_board: ``sys_task`` and ``sys_attention`` for native tasks,
+        board queries, attention annotations, checklists, settings and project
+        coordinators.
     """
 
     browser: bool = True
@@ -925,6 +928,7 @@ class ToolGroupsConfig:
     user_inbox: bool = True
     memory: bool = True
     files: bool = False
+    task_board: bool = True
 
 
 @dataclass
