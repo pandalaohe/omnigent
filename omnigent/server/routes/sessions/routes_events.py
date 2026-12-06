@@ -1790,10 +1790,13 @@ def register_events_routes(
                 return user_id, conv
             if _has_bound_runner_authority(request, conv):
                 return user_id, conv
+        require_owner = external_transcript or (
+            isinstance(request, Request) and getattr(request.state, "require_owner", False)
+        )
         access = await _require_access_and_level(
             user_id,
             session_id,
-            LEVEL_OWNER if external_transcript else LEVEL_EDIT,
+            LEVEL_OWNER if require_owner else LEVEL_EDIT,
             permission_store,
             conversation_store,
         )
@@ -2493,13 +2496,7 @@ def register_events_routes(
             answer_id = body.data.pop("workflow_answer", None)
             # Only the server's own notices and a bound runner may mark a runtime notice.
             claimed_notice = body.data.pop("runtime_notice", None) is True
-            if (
-                claimed_notice
-                and (
-                    _has_bound_runner_authority(request, conv)
-                    or isinstance(request, StartupInputContext)
-                )
-            ) or (
+            if (claimed_notice and _has_bound_runner_authority(request, conv)) or (
                 isinstance(request, Request) and getattr(request.state, "runtime_notice", False)
             ):
                 body.data["runtime_notice"] = True
@@ -3203,7 +3200,6 @@ def register_events_routes(
             or body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE, _CLEAR_TYPE)
         ) and not (
             (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
-            or body.data.get("runtime_notice") is True
             or (isinstance(request, StartupInputContext) and request.recovery_id is not None)
         ):
             from omnigent.server.turn_recovery import cancel_turn_recovery
@@ -3224,6 +3220,10 @@ def register_events_routes(
                         headers=request.headers,
                         first=False,
                         while_label=LABEL,
+                        runtime_notice=(
+                            isinstance(request, Request)
+                            and getattr(request.state, "runtime_notice", False)
+                        ),
                     )
                 except ConversationLabelConditionFailed:
                     refreshed = await asyncio.to_thread(
@@ -3347,6 +3347,10 @@ def register_events_routes(
                 headers=request.headers,
                 first=False,
                 held_runner_id=current.runner_id,
+                runtime_notice=(
+                    isinstance(request, Request)
+                    and getattr(request.state, "runtime_notice", False)
+                ),
             )
             if current.host_id is not None:
                 startup.host_changed(request.app, current.host_id)

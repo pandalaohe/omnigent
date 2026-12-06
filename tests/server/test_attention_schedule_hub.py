@@ -676,8 +676,28 @@ async def test_runtime_notice_skips_human_input_and_cancel_turn_recovery(tmp_pat
         assert ack_human["queued"] is True and ack_human["pending_id"]
         assert cancel_mock.await_count >= 1
 
-    # Held-input replay via StartupInputContext preserves server-saved runtime_notice
-    # without triggering cancel_turn_recovery.
+    # Client-authored runtime_notice=True on an ordinary Request (runtime_notice=False)
+    # is stripped and DOES cancel turn recovery.
+    spoof_body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "spoof"}],
+            "delivery_mode": "queue",
+            "runtime_notice": True,
+        },
+    )
+    with patch(
+        "omnigent.server.turn_recovery.cancel_turn_recovery", new_callable=AsyncMock
+    ) as cancel_mock:
+        req_spoof = PeerSweeper._synthetic_request(sid, app, runtime_notice=False)
+        ack_spoof = await post_event(
+            req_spoof, sid, spoof_body, acting_user_id=RESERVED_USER_LOCAL
+        )
+        assert ack_spoof["queued"] is True and ack_spoof["pending_id"]
+        assert cancel_mock.await_count >= 1
+
+    # Replay via StartupInputContext must NOT trust client-authored body.data["runtime_notice"].
     from starlette.datastructures import Headers
 
     from omnigent.server.startup_inputs import StartupInputContext
@@ -688,9 +708,7 @@ async def test_runtime_notice_skips_human_input_and_cancel_turn_recovery(tmp_pat
         type="message",
         data={
             "role": "user",
-            "content": [
-                {"type": "input_text", "text": "[System: attention 09:30]\n- [reminder] hi"}
-            ],
+            "content": [{"type": "input_text", "text": "client authored initial input"}],
             "delivery_mode": "queue",
             "runtime_notice": True,
         },
@@ -708,7 +726,7 @@ async def test_runtime_notice_skips_human_input_and_cancel_turn_recovery(tmp_pat
         with pytest.raises(OmnigentError) as exc_info:
             await post_event(replay_ctx, sid2, replay_body, acting_user_id=RESERVED_USER_LOCAL)
         assert exc_info.value.code == ErrorCode.RUNNER_UNAVAILABLE
-        cancel_mock.assert_not_awaited()
+        cancel_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -770,18 +788,17 @@ async def test_sys_schedule_tool_registration_permissions_catalog_and_dispatch(
             for idx in range(50)
         ),
     ]
+    from omnigent.harnesses.claude_native.bridge import _mcp_tool_schema_from_spec
+    from omnigent.inner._acp_omnigent_mcp import _json_size
+
     fitted = _fit_agy_mcp_catalog(pressured_catalog)
     fitted_names = {t["name"] for t in fitted}
     assert "sys_session_rename" in fitted_names
     assert "sys_schedule" not in fitted_names
-    small_catalog = [
-        t for t in full_catalog if t["name"] in {"sys_session_rename", "sys_schedule"}
-    ]
-    small_fitted = _fit_agy_mcp_catalog(small_catalog)
-    assert len(json.dumps(small_fitted, separators=(",", ":")).encode("utf-8")) <= (
-        _AGY_MCP_CATALOG_BUDGET_BYTES
+    assert (
+        _json_size({"tools": [_mcp_tool_schema_from_spec(t) for t in fitted]})
+        <= _AGY_MCP_CATALOG_BUDGET_BYTES
     )
-    assert {t["name"] for t in small_fitted} == {"sys_session_rename", "sys_schedule"}
 
     # Permission tiers: list is READ; add/update/cancel are OTHER (denied in plan, allowed auto).
     assert plan_visible_tool_names(("sys_schedule",)) == ("sys_schedule",)
@@ -959,6 +976,7 @@ async def test_lost_ack_reconciles_via_stable_batch_id_without_double_post(
     tmp_path: Path,
 ) -> None:
     from omnigent.entities.conversation import MessageData, NewConversationItem
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 
     uri = f"sqlite:///{tmp_path / 'lost-ack.db'}"
     hub = AttentionHub(uri)
@@ -970,25 +988,51 @@ async def test_lost_ack_reconciles_via_stable_batch_id_without_double_post(
     t0 = _utc(10, 0)
     deliv = hub.enqueue("alice", f"session:{sid}", "reminder", "once only", due_at=t0, now=t0)
     calls: list[str] = []
+    mode = "sdk_reject_after_persist"
 
-    async def _post_then_drop_ack(
+    async def _post_flaky(
         _req: Any, target_sid: str, body: SessionEventInput, **_kwargs: Any
     ) -> dict[str, Any]:
         stable_id = str(body.data["stable_id"])
         calls.append(stable_id)
-        # Simulate runner persisting the message before the HTTP ack is lost.
-        conv_store.append(
-            target_sid,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id=f"attention_{stable_id}",
-                    stable_id=stable_id,
-                    data=MessageData(role="user", content=body.data["content"]),
-                )
-            ],
-        )
-        raise RuntimeError("simulated lost ack")
+        if mode == "sdk_reject_after_persist":
+            # SDK path persists the user item BEFORE runner forwarding, then runner rejects.
+            conv_store.append(
+                target_sid,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=f"turn_{stable_id}",
+                        stable_id=stable_id,
+                        data=MessageData(role="user", content=body.data["content"]),
+                    )
+                ],
+            )
+            raise RuntimeError("runner rejected after pre-forward persist")
+        if mode == "accepted_then_reply_lost":
+            # Runner accepted and produced a following assistant item before HTTP reply was lost.
+            conv_store.append(
+                target_sid,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=f"turn_{stable_id}",
+                        stable_id=stable_id,
+                        data=MessageData(role="user", content=body.data["content"]),
+                    ),
+                    NewConversationItem(
+                        type="message",
+                        response_id=f"turn_{stable_id}",
+                        data=MessageData(
+                            role="assistant",
+                            agent="assistant",
+                            content=[{"type": "output_text", "text": "ack"}],
+                        ),
+                    ),
+                ],
+            )
+            raise RuntimeError("simulated lost ack after runner accepted")
+        return {"forwarded": True}
 
     async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
         return ("idle", True)
@@ -1001,7 +1045,7 @@ async def test_lost_ack_reconciles_via_stable_batch_id_without_double_post(
         inbox_item_store=None,
         user_preferences_store=None,
         true_state=_idle,
-        post_event=_post_then_drop_ack,
+        post_event=_post_flaky,
         lease_owner="replica-a",
     )
     dispatcher_b = AttentionDispatcher(
@@ -1012,21 +1056,69 @@ async def test_lost_ack_reconciles_via_stable_batch_id_without_double_post(
         inbox_item_store=None,
         user_preferences_store=None,
         true_state=_idle,
-        post_event=_post_then_drop_ack,
+        post_event=_post_flaky,
         lease_owner="replica-b",
     )
 
-    # First tick posts, persists stable_id, then loses the ack -> backs off preserving batch_id.
+    # 1. SDK pre-forward persistence followed by runner rejection must NOT reconcile as delivered.
     await dispatcher_a.tick(now=t0 + 1800)
     assert len(calls) == 1
     mid = hub.get_delivery("alice", deliv.id)
     assert mid is not None and mid.state == "pending" and mid.batch_id == calls[0]
 
-    # Second replica ticks after backoff: reconciles persisted stable_id WITHOUT posting again.
+    # 2. Next tick retries instead of falsely accepting the pre-forward item;
+    # this time the runner accepts and emits an assistant item before reply loss.
+    mode = "accepted_then_reply_lost"
     await dispatcher_b.tick(now=t0 + 1800 + 120)
-    assert len(calls) == 1
+    assert len(calls) == 2
+
+    # 3. Third tick reconciles the accepted turn WITHOUT posting again.
+    await dispatcher_a.tick(now=t0 + 1800 + 120 + 360)
+    assert len(calls) == 2
     done = hub.get_delivery("alice", deliv.id)
     assert done is not None and done.state == "delivered" and done.batch_id == calls[0]
+
+    # 4. A verified non-failed PENDING_INPUT_RESPONSE_ID hold also reconciles without re-posting.
+    sid2 = "33333333333333333333333333333334"
+    _make_conv(conv_store, sid2)
+    deliv2 = hub.enqueue("alice", f"session:{sid2}", "reminder", "held hold", due_at=t0, now=t0)
+    calls2: list[str] = []
+
+    async def _post_hold_then_drop(
+        _req: Any, target_sid: str, body: SessionEventInput, **_kwargs: Any
+    ) -> dict[str, Any]:
+        stable_id = str(body.data["stable_id"])
+        calls2.append(stable_id)
+        conv_store.append(
+            target_sid,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    stable_id=stable_id,
+                    status="incomplete",
+                    data=MessageData(role="user", content=body.data["content"]),
+                )
+            ],
+        )
+        raise RuntimeError("reply lost after hold persisted")
+
+    disp_hold = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=None,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_post_hold_then_drop,
+    )
+    await disp_hold.tick(now=t0 + 1800)
+    assert len(calls2) == 1
+    await disp_hold.tick(now=t0 + 1800 + 120)
+    assert len(calls2) == 1
+    done2 = hub.get_delivery("alice", deliv2.id)
+    assert done2 is not None and done2.state == "delivered" and done2.batch_id == calls2[0]
 
 
 @pytest.mark.asyncio
@@ -1317,3 +1409,167 @@ async def test_unowned_backlog_over_200_does_not_starve_owned_host(tmp_path: Pat
     assert posted == [sid_owned]
     after = hub.get_delivery("alice", owned_deliv.id)
     assert after is not None and after.state == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_event_route_require_owner_rejects_edit_shared_successor_redirect(
+    tmp_path: Path,
+) -> None:
+    from fastapi import HTTPException
+
+    from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    uri = f"sqlite:///{tmp_path / 'redirect-owner.db'}"
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conv_store = SqlAlchemyConversationStore(uri)
+    perm_store = SqlAlchemyPermissionStore(uri)
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(uri),
+        conversation_store=conv_store,
+        file_store=SqlAlchemyFileStore(uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifacts, tmp_path / "cache"),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=perm_store,
+        scheduled_task_store=SqlAlchemyScheduledTaskStore(uri),
+    )
+    old_sid = "cccc1111111111111111111111111111"
+    bob_sid = "cccc2222222222222222222222222222"
+    _make_conv(conv_store, old_sid, archived=True, labels={"omnigent.succeeded_by": bob_sid})
+    _make_conv(conv_store, bob_sid)
+    perm_store.grant("alice", old_sid, LEVEL_OWNER)
+    perm_store.grant("bob", bob_sid, LEVEL_OWNER)
+    perm_store.grant("alice", bob_sid, LEVEL_EDIT)
+
+    req = PeerSweeper._synthetic_request(old_sid, app, runtime_notice=True)
+    req.state.require_owner = True
+    body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "[System: attention 10:00]\n- hi"}],
+            "delivery_mode": "queue",
+        },
+    )
+    with pytest.raises((OmnigentError, HTTPException)) as exc_info:
+        await app.state.attention_post_event(req, old_sid, body, acting_user_id="alice")
+    exc = exc_info.value
+    if isinstance(exc, OmnigentError):
+        assert exc.code == ErrorCode.FORBIDDEN
+    else:
+        assert exc.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_reclaimed_and_fresh_normal_batches_each_check_wake_cap(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'per-batch-cap.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+    sid = "dddd1111111111111111111111111111"
+    _make_conv(conv_store, sid)
+
+    # Default wake_cap_hour is 2. Deliver 1 prior batch in the same hour so only 1 slot remains.
+    t0 = _utc(10, 0)
+    prior = hub.enqueue(
+        "alice", f"session:{sid}", "reminder", "prior", due_at=t0 - 1800, now=t0 - 1800
+    )
+    p_tok, _ = hub.claim_group(0, [prior.id], lease_owner="r0", now=t0 - 1800)
+    hub.finalize([prior.id], p_tok, True, batch_id="0" * 32, now=t0 - 1800)
+
+    # Seed 1 reclaimed stamped normal delivery + 1 fresh normal delivery due in the same window.
+    reclaimed = hub.enqueue("alice", f"session:{sid}", "reminder", "reclaimed", due_at=t0, now=t0)
+    r_tok, _ = hub.claim_group(0, [reclaimed.id], lease_owner="r0", now=t0 + 1800)
+    hub.prepare_dispatch([reclaimed.id], r_tok, "1" * 32, lease_seconds=60, now=t0 + 1800)
+    hub.finalize(
+        [reclaimed.id], r_tok, False, batch_id="1" * 32, preserve_batch_id=True, now=t0 + 1800
+    )
+
+    fresh = hub.enqueue("alice", f"session:{sid}", "reminder", "fresh", due_at=t0 - 1, now=t0 - 1)
+    posted_texts: list[str] = []
+
+    async def _post(
+        _req: Any, _sid: str, body: SessionEventInput, **_kwargs: Any
+    ) -> dict[str, Any]:
+        posted_texts.append(body.data["content"][0]["text"])
+        return {"forwarded": True}
+
+    async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=None,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_post,
+    )
+    await dispatcher.tick(now=t0 + 1800 + 120)
+
+    # Only 1 of the 2 normal batches may post (reaching 2/h cap); the 2nd must defer.
+    assert len(posted_texts) == 1
+    r_after = hub.get_delivery("alice", reclaimed.id)
+    f_after = hub.get_delivery("alice", fresh.id)
+    assert r_after is not None and f_after is not None
+    assert {r_after.state, f_after.state} == {"delivered", "pending"}
+
+
+@pytest.mark.asyncio
+async def test_dead_target_inbox_failure_on_final_attempt_stays_retryable(tmp_path: Path) -> None:
+    from omnigent.server.attention.hub import MAX_DELIVERY_ATTEMPTS
+
+    uri = f"sqlite:///{tmp_path / 'final-attempt-dead.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+    inbox_store = SqlAlchemyInboxItemStore(uri)
+    dead_sid = "eeee1111111111111111111111111111"
+    _make_conv(conv_store, dead_sid, archived=True)
+
+    t0 = _utc(9, 0)
+    deliv = hub.enqueue("alice", f"session:{dead_sid}", "star", "last chance", due_at=t0, now=t0)
+    # Burn MAX_DELIVERY_ATTEMPTS - 1 prior runner failures so attempts == 4.
+    ts = t0 + 1800
+    for _ in range(MAX_DELIVERY_ATTEMPTS - 1):
+        tok, _ = hub.claim_group(0, [deliv.id], lease_owner="r0", now=ts)
+        hub.finalize([deliv.id], tok, False, now=ts)
+        ts += 4000
+    pre = hub.get_delivery("alice", deliv.id)
+    assert pre is not None and pre.attempts == MAX_DELIVERY_ATTEMPTS - 1 and pre.state == "pending"
+
+    async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"forwarded": True}
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=inbox_store,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_noop,
+    )
+    with patch.object(
+        inbox_store,
+        "create_system_in_transaction",
+        side_effect=RuntimeError("transient inbox err"),
+    ):
+        await dispatcher.tick(now=ts)
+
+    # Must stay pending (retryable), NOT terminal failed without an Inbox notice!
+    mid = hub.get_delivery("alice", deliv.id)
+    assert mid is not None and mid.state == "pending"
+    assert inbox_store.get_by_dedupe_key("alice", f"dead-target:delivery:{deliv.id}") is None
+
+    await dispatcher.tick(now=ts + 120)
+    done = hub.get_delivery("alice", deliv.id)
+    assert done is not None and done.state == "failed"
+    assert inbox_store.get_by_dedupe_key("alice", f"dead-target:delivery:{deliv.id}") is not None

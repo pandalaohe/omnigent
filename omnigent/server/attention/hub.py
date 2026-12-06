@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import time
 import uuid
@@ -862,29 +863,50 @@ class AttentionHub:
         *,
         lease_seconds: int = 120,
         now: float | None = None,
-    ) -> int:
-        """Persist ``batch_id`` and renew lease via CAS before posting a wake batch."""
+    ) -> list[Delivery]:
+        """Persist ``batch_id``, renew lease via CAS, and return only the still-owned rows."""
         if not ids:
-            return 0
+            return []
         workspace_id = current_workspace_id()
         ts = time.time() if now is None else float(now)
         until = ts + lease_seconds
 
-        def write(session: Session) -> int:
-            result = cast(
-                CursorResult[Any],
-                session.execute(
-                    update(SqlAttentionDelivery)
+        def write(session: Session) -> list[Delivery]:
+            locked = list(
+                session.scalars(
+                    select(SqlAttentionDelivery)
                     .where(
                         SqlAttentionDelivery.workspace_id == workspace_id,
                         SqlAttentionDelivery.id.in_(list(ids)),
                         SqlAttentionDelivery.state == "leased",
                         SqlAttentionDelivery.lease_token == token,
                     )
-                    .values(batch_id=batch_id, lease_until=until, updated_at=ts)
-                ),
+                    .order_by(
+                        SqlAttentionDelivery.due_at,
+                        SqlAttentionDelivery.created_at,
+                        SqlAttentionDelivery.id,
+                    )
+                    .with_for_update()
+                )
             )
-            return int(result.rowcount or 0)
+            if not locked:
+                return []
+            locked_ids = [row.id for row in locked]
+            session.execute(
+                update(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.id.in_(locked_ids),
+                    SqlAttentionDelivery.state == "leased",
+                    SqlAttentionDelivery.lease_token == token,
+                )
+                .values(batch_id=batch_id, lease_until=until, updated_at=ts)
+            )
+            for row in locked:
+                row.batch_id = batch_id
+                row.lease_until = until
+                row.updated_at = ts
+            return [_to_delivery(row) for row in locked]
 
         return run_write_transaction(self._writes, "attention_delivery_prepare_dispatch", write)
 
@@ -1048,46 +1070,111 @@ class AttentionHub:
         batch_id: str,
         inbox_item_store: InboxItemStore,
         owner_id: str,
-        title: str,
-        body_md: str,
-        dedupe_key: str,
         now: float | None = None,
     ) -> int:
-        """Write one user Inbox chunk and mark its exact rows delivered (atomic on shared DB)."""
+        """Write one user Inbox chunk from only still-owned rows and mark them delivered."""
         if not ids:
             return 0
         workspace_id = current_workspace_id()
         ts = time.time() if now is None else float(now)
         same_engine = self._same_engine_inbox(inbox_item_store)
+
+        def _chunk_dedupe(rows: Sequence[Delivery]) -> str:
+            if len(rows) == 1 and rows[0].dedupe_key:
+                return rows[0].dedupe_key
+            digest = hashlib.sha256(
+                ",".join(sorted(r.id for r in rows)).encode("utf-8")
+            ).hexdigest()
+            return f"attention-user:{digest[:24]}"
+
         if same_engine is None:
             with self._reads("attention_delivery_inbox_check") as session:
-                held = session.scalar(
-                    select(func.count())
-                    .select_from(SqlAttentionDelivery)
+                held = [
+                    _to_delivery(row)
+                    for row in session.scalars(
+                        select(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == workspace_id,
+                            SqlAttentionDelivery.id.in_(list(ids)),
+                            SqlAttentionDelivery.state == "leased",
+                            SqlAttentionDelivery.lease_token == token,
+                        )
+                        .order_by(
+                            SqlAttentionDelivery.due_at,
+                            SqlAttentionDelivery.created_at,
+                            SqlAttentionDelivery.id,
+                        )
+                    )
+                ]
+            if not held:
+                return 0
+            title, body_md = _format_user_inbox_chunk(held)
+            inbox_item_store.create_system(
+                owner_id,
+                title=title,
+                body_md=body_md,
+                dedupe_key=_chunk_dedupe(held),
+            )
+            target_ids = [r.id for r in held]
+
+            def write_split(session: Session) -> int:
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == workspace_id,
+                            SqlAttentionDelivery.id.in_(target_ids),
+                            SqlAttentionDelivery.state == "leased",
+                            SqlAttentionDelivery.lease_token == token,
+                        )
+                        .values(
+                            state="delivered",
+                            delivered_at=ts,
+                            batch_id=batch_id,
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_until=None,
+                            updated_at=ts,
+                        )
+                    ),
+                )
+                return int(result.rowcount or 0)
+
+            return run_write_transaction(
+                self._writes, "attention_delivery_user_inbox", write_split
+            )
+
+        def write(session: Session) -> int:
+            locked = list(
+                session.scalars(
+                    select(SqlAttentionDelivery)
                     .where(
                         SqlAttentionDelivery.workspace_id == workspace_id,
                         SqlAttentionDelivery.id.in_(list(ids)),
                         SqlAttentionDelivery.state == "leased",
                         SqlAttentionDelivery.lease_token == token,
                     )
+                    .order_by(
+                        SqlAttentionDelivery.due_at,
+                        SqlAttentionDelivery.created_at,
+                        SqlAttentionDelivery.id,
+                    )
+                    .with_for_update()
                 )
-            if not held:
-                return 0
-            inbox_item_store.create_system(
-                owner_id,
-                title=title,
-                body_md=body_md,
-                dedupe_key=dedupe_key,
             )
-
-        def write(session: Session) -> int:
+            if not locked:
+                return 0
+            deliveries = [_to_delivery(row) for row in locked]
+            locked_ids = [row.id for row in locked]
+            title, body_md = _format_user_inbox_chunk(deliveries)
             result = cast(
                 CursorResult[Any],
                 session.execute(
                     update(SqlAttentionDelivery)
                     .where(
                         SqlAttentionDelivery.workspace_id == workspace_id,
-                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.id.in_(locked_ids),
                         SqlAttentionDelivery.state == "leased",
                         SqlAttentionDelivery.lease_token == token,
                     )
@@ -1103,13 +1190,13 @@ class AttentionHub:
                 ),
             )
             changed = int(result.rowcount or 0)
-            if changed > 0 and same_engine is not None:
+            if changed > 0:
                 same_engine.create_system_in_transaction(
                     session,
                     user_id=owner_id,
                     title=title,
                     body_md=body_md,
-                    dedupe_key=dedupe_key,
+                    dedupe_key=_chunk_dedupe(deliveries),
                 )
             return changed
 

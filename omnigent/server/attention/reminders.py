@@ -506,6 +506,10 @@ class ReminderStore:
             raise ReportError("bad_value", "active", "active must be a boolean")
 
         def write(session: Session) -> Reminder:
+            # Acquire owner lock before any reminder row lock to match create() and
+            # deactivate_dead_target() lock ordering (prevents PostgreSQL AB/BA deadlock).
+            if active is True:
+                self._lock_owner_admission(session, workspace_id, owner)
             row = session.scalar(
                 select(SqlAttentionReminder)
                 .where(
@@ -745,6 +749,11 @@ class ReminderStore:
             )
 
         def write(session: Session) -> bool:
+            # Lock the owner row before locking the reminder row so concurrent create()
+            # and deactivate_dead_target() always take locks in identical order.
+            if same_engine is not None:
+                assert inbox_owner_id is not None
+                self._lock_owner_admission(session, workspace_id, inbox_owner_id)
             res = cast(
                 CursorResult[Any],
                 session.execute(

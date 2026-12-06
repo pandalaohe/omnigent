@@ -587,3 +587,131 @@ def test_paged_due_scans_advance_past_unowned_backlog(db_uri: str) -> None:
     )
     assert len(d_page3) == 1
     assert len({d.id for d in d_page1 + d_page2 + d_page3}) == 5
+
+
+def test_prepare_dispatch_and_user_inbox_chunk_exclude_cancelled_rows(db_uri: str) -> None:
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+
+    hub = AttentionHub(db_uri)
+    reminders = ReminderStore(db_uri, hub=hub)
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    now = _utc(10, 0)
+
+    # 1. prepare_dispatch returns only still-leased rows (never a cancelled row).
+    r_keep = reminders.create(
+        "alice", "user:alice", target="session:s1", text="keep-wake", when={"at": now}, now=now
+    )
+    r_drop = reminders.create(
+        "alice", "user:alice", target="session:s1", text="drop-wake", when={"at": now}, now=now
+    )
+    d_keep = hub.enqueue(
+        "alice", "session:s1", "reminder", "keep-wake", reminder_id=r_keep.id, due_at=now, now=now
+    )
+    d_drop = hub.enqueue(
+        "alice", "session:s1", "reminder", "drop-wake", reminder_id=r_drop.id, due_at=now, now=now
+    )
+    token, claimed = hub.claim_group(0, [d_keep.id, d_drop.id], lease_owner="r1", now=now + 1800)
+    assert len(claimed) == 2
+    reminders.cancel("alice", r_drop.id, now=now + 1801)
+    prepared = hub.prepare_dispatch(
+        [d_keep.id, d_drop.id], token, uuid.uuid4().hex, lease_seconds=120, now=now + 1802
+    )
+    assert [d.id for d in prepared] == [d_keep.id]
+
+    # 2. finalize_user_inbox_chunk rebuilds body from only still-owned rows.
+    r_u_keep = reminders.create(
+        "alice", "user:alice", target="user", text="keep-inbox", when={"at": now}, now=now
+    )
+    r_u_drop = reminders.create(
+        "alice", "user:alice", target="user", text="drop-inbox", when={"at": now}, now=now
+    )
+    u_keep = hub.enqueue(
+        "alice", "user", "reminder", "keep-inbox", reminder_id=r_u_keep.id, due_at=now, now=now
+    )
+    u_drop = hub.enqueue(
+        "alice", "user", "reminder", "drop-inbox", reminder_id=r_u_drop.id, due_at=now, now=now
+    )
+    u_tok, u_claimed = hub.claim_group(0, [u_keep.id, u_drop.id], lease_owner="r1", now=now + 1800)
+    assert len(u_claimed) == 2
+    reminders.cancel("alice", r_u_drop.id, now=now + 1801)
+    changed = hub.finalize_user_inbox_chunk(
+        [u_keep.id, u_drop.id],
+        u_tok,
+        batch_id=uuid.uuid4().hex,
+        inbox_item_store=inbox,
+        owner_id="alice",
+        now=now + 1802,
+    )
+    assert changed == 1
+    items, _ = inbox.list_for_user("alice", limit=10)
+    assert len(items) == 1
+    assert "keep-inbox" in items[0].body_md
+    assert "drop-inbox" not in items[0].body_md
+
+
+def test_concurrent_create_reactivate_and_dead_target_deactivation_no_deadlock(
+    db_uri: str,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+
+    hub = AttentionHub(db_uri)
+    reminders = ReminderStore(db_uri, hub=hub)
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    now = _utc(10, 0)
+
+    dead_rems = [
+        reminders.create(
+            "lockorder",
+            "user:lockorder",
+            target=f"session:dead-{idx}",
+            text=f"dead-{idx}",
+            when={"at": now + 3600 + idx},
+            now=now,
+        )
+        for idx in range(4)
+    ]
+    inactive_rem = reminders.create(
+        "lockorder",
+        "user:lockorder",
+        target="user",
+        text="to-reactivate",
+        when={"at": now + 7200},
+        now=now,
+    )
+    reminders.cancel("lockorder", inactive_rem.id, now=now + 1)
+
+    def _run_op(idx: int) -> None:
+        if idx < 4:
+            rem = dead_rems[idx]
+            reminders.deactivate_dead_target(
+                rem.workspace_id,
+                rem.id,
+                rem.target,
+                now=now + 10,
+                inbox_item_store=inbox,
+                inbox_owner_id="lockorder",
+                inbox_title="Dead target",
+                inbox_body_md=f"Closed {rem.id}",
+                inbox_dedupe_key=f"dead-lock:{rem.id}",
+            )
+        elif idx == 4:
+            reminders.update("lockorder", inactive_rem.id, active=True, now=now + 10)
+        else:
+            reminders.create(
+                "lockorder",
+                "user:lockorder",
+                target="user",
+                text=f"new-{idx}",
+                when={"at": now + 9000 + idx},
+                now=now + 10,
+            )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_run_op, range(8)))
+
+    for rem in dead_rems:
+        assert inbox.get_by_dedupe_key("lockorder", f"dead-lock:{rem.id}") is not None
+    reactivated = reminders.get("lockorder", inactive_rem.id)
+    assert reactivated is not None and reactivated.active is True

@@ -13,7 +13,7 @@ from typing import Any
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
-from omnigent.errors import WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.server.attention.hub import (
     AttentionHub,
     Delivery,
@@ -43,6 +43,7 @@ from omnigent.server.task_board.settings import (
     normalize_stored_attention,
 )
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
@@ -455,7 +456,9 @@ class AttentionDispatcher:
             if not batch:
                 continue
             with workspace_scope(workspace_id):
-                outcome = await self._deliver_batch(owner_id, target, batch, token, ts)
+                outcome = await self._deliver_batch(
+                    owner_id, target, batch, token, ts, explicit_now=now
+                )
             stats[outcome] += 1
 
         if (
@@ -472,6 +475,18 @@ class AttentionDispatcher:
             self._hub.prune_housekeeping, ts, all_workspaces=self._all_workspaces
         )
 
+    def _batch_accepted_durably(self, session_id: str, batch_id: str) -> bool:
+        """Return True only when durable session state proves runner acceptance or a live hold."""
+        persisted = self._conversation_store.get_item(session_id, batch_id)
+        if persisted is None:
+            return False
+        if persisted.response_id == PENDING_INPUT_RESPONSE_ID:
+            return persisted.status != "failed"
+        # On the SDK path, the user item is persisted before runner forwarding; only a
+        # subsequent transcript item after it proves the runner actually accepted the wake.
+        following = self._conversation_store.list_items(session_id, after=persisted.id, limit=1)
+        return bool(following.data)
+
     async def _deliver_batch(
         self,
         owner_id: str,
@@ -479,12 +494,14 @@ class AttentionDispatcher:
         batch: list[Delivery],
         token: str,
         now: float,
+        *,
+        explicit_now: float | None = None,
     ) -> str:
         settings = await asyncio.to_thread(self._personal_settings, owner_id)
-        decisions = [item for item in batch if item.urgency == "decision"]
-        normals = [item for item in batch if item.urgency != "decision"]
 
         if target == "user":
+            decisions = [item for item in batch if item.urgency == "decision"]
+            normals = [item for item in batch if item.urgency != "decision"]
             if normals and in_quiet_hours(now, settings):
                 quiet_end = next_quiet_end(now, settings)
                 await asyncio.to_thread(
@@ -522,56 +539,83 @@ class AttentionDispatcher:
             await asyncio.to_thread(self._hub.release, [item.id for item in batch], token, now=now)
             return "batches_handed_back"
 
-        if normals:
-            normal_slot = max(item.window_at for item in normals)
-            quiet_now = in_quiet_hours(now, settings)
-            caps_pass = (
-                False
-                if quiet_now
-                else await asyncio.to_thread(
-                    self._hub.caps_ok, owner_id, target, normal_slot, settings
-                )
-            )
-            if quiet_now or not caps_pass:
-                deferred = await asyncio.to_thread(
-                    self._hub.next_eligible_slot, owner_id, target, normal_slot, now, settings
-                )
-                await asyncio.to_thread(
-                    self._hub.release,
-                    [item.id for item in normals],
-                    token,
-                    window_at=deferred,
-                    now=now,
-                )
-                if not decisions:
-                    return "batches_deferred"
-                batch = decisions
-                normals = []
-
-        state, runner_online = await self._true_state(conv)
-        if state != "idle":
-            await asyncio.to_thread(self._hub.release, [item.id for item in batch], token, now=now)
-            return "batches_deferred"
-        if runner_online is False and normals:
-            await asyncio.to_thread(
-                self._hub.release, [item.id for item in normals], token, now=now
-            )
-            if not decisions:
-                return "batches_deferred"
-            batch = decisions
-
-        # Reconcile previously-stamped batches separately from fresh rows so an
-        # accepted post whose ack/finalize was lost is never posted a second time.
+        # Partition stamped reclaimed batches (immutable membership) and fresh batches
+        # (keeping decision and normal rows separate so stamped batches are never mixed).
         reclaimed_by_batch: dict[str, list[Delivery]] = defaultdict(list)
-        fresh_rows: list[Delivery] = []
+        fresh_decisions: list[Delivery] = []
+        fresh_normals: list[Delivery] = []
         for item in batch:
             if item.batch_id:
                 reclaimed_by_batch[item.batch_id].append(item)
+            elif item.urgency == "decision":
+                fresh_decisions.append(item)
             else:
-                fresh_rows.append(item)
+                fresh_normals.append(item)
 
+        # Reconcile any already-accepted reclaimed batches immediately regardless of
+        # idle state or quiet hours/caps (no new post is issued).
         outcomes: list[str] = []
+        pending_groups: list[tuple[str | None, list[Delivery]]] = []
         for existing_batch_id, rows in reclaimed_by_batch.items():
+            accepted_prior = await asyncio.to_thread(
+                self._batch_accepted_durably, session_id, existing_batch_id
+            )
+            if accepted_prior:
+                await asyncio.to_thread(
+                    self._hub.finalize,
+                    [r.id for r in rows],
+                    token,
+                    True,
+                    batch_id=existing_batch_id,
+                    now=now,
+                )
+                outcomes.append("batches_delivered")
+            else:
+                pending_groups.append((existing_batch_id, rows))
+        if fresh_decisions:
+            pending_groups.append((None, fresh_decisions))
+        if fresh_normals:
+            pending_groups.append((None, fresh_normals))
+
+        if not pending_groups:
+            return "batches_delivered"
+
+        state, runner_online = await self._true_state(conv)
+        if state != "idle":
+            all_ids = [r.id for _, rows in pending_groups for r in rows]
+            await asyncio.to_thread(self._hub.release, all_ids, token, now=now)
+            return "batches_delivered" if "batches_delivered" in outcomes else "batches_deferred"
+
+        # Gate and dispatch each outgoing group independently so every normal batch
+        # checks wake caps against previously delivered batches and stamped groups
+        # keep their exact membership.
+        for existing_batch_id, rows in pending_groups:
+            has_normal = any(item.urgency != "decision" for item in rows)
+            row_ids = [item.id for item in rows]
+            if has_normal:
+                if runner_online is False:
+                    await asyncio.to_thread(self._hub.release, row_ids, token, now=now)
+                    outcomes.append("batches_deferred")
+                    continue
+                slot = max(item.window_at for item in rows)
+                quiet_now = in_quiet_hours(now, settings)
+                caps_pass = (
+                    False
+                    if quiet_now
+                    else await asyncio.to_thread(
+                        self._hub.caps_ok, owner_id, target, slot, settings
+                    )
+                )
+                if quiet_now or not caps_pass:
+                    deferred = await asyncio.to_thread(
+                        self._hub.next_eligible_slot, owner_id, target, slot, now, settings
+                    )
+                    await asyncio.to_thread(
+                        self._hub.release, row_ids, token, window_at=deferred, now=now
+                    )
+                    outcomes.append("batches_deferred")
+                    continue
+
             outcomes.append(
                 await self._dispatch_session_group(
                     owner_id,
@@ -580,25 +624,17 @@ class AttentionDispatcher:
                     token,
                     settings,
                     now,
+                    explicit_now=explicit_now,
                     existing_batch_id=existing_batch_id,
                 )
             )
-        if fresh_rows:
-            outcomes.append(
-                await self._dispatch_session_group(
-                    owner_id,
-                    session_id,
-                    fresh_rows,
-                    token,
-                    settings,
-                    now,
-                    existing_batch_id=None,
-                )
-            )
+
         if "batches_delivered" in outcomes:
             return "batches_delivered"
         if "batches_handed_back" in outcomes:
             return "batches_handed_back"
+        if "batches_deferred" in outcomes and "batches_failed" not in outcomes:
+            return "batches_deferred"
         return "batches_failed"
 
     async def _dispatch_session_group(
@@ -610,36 +646,29 @@ class AttentionDispatcher:
         settings: PersonalAttentionSettings,
         now: float,
         *,
+        explicit_now: float | None,
         existing_batch_id: str | None,
     ) -> str:
         ids = [item.id for item in rows]
-        if existing_batch_id is not None:
-            persisted = await asyncio.to_thread(
-                self._conversation_store.get_item, session_id, existing_batch_id
-            )
-            if persisted is not None:
-                await asyncio.to_thread(
-                    self._hub.finalize, ids, token, True, batch_id=existing_batch_id, now=now
-                )
-                return "batches_delivered"
-            batch_id = existing_batch_id
-        else:
-            batch_id = uuid.uuid4().hex
+        batch_id = existing_batch_id or uuid.uuid4().hex
+        prep_now = self._clock() if explicit_now is None else float(explicit_now)
 
-        prepared = await asyncio.to_thread(
+        prepared_rows = await asyncio.to_thread(
             self._hub.prepare_dispatch,
             ids,
             token,
             batch_id,
             lease_seconds=self._lease_seconds,
-            now=now,
+            now=prep_now,
         )
-        if prepared == 0:
+        if not prepared_rows:
             return "batches_handed_back"
 
-        slot = max(item.window_at for item in rows)
-        text = format_wake_batch(rows, slot, settings.timezone)
+        prepared_ids = [item.id for item in prepared_rows]
+        slot = max(item.window_at for item in prepared_rows)
+        text = format_wake_batch(prepared_rows, slot, settings.timezone)
         request = PeerSweeper._synthetic_request(session_id, self._app, runtime_notice=True)
+        request.state.require_owner = True
         body = SessionEventInput(
             type="message",
             data={
@@ -649,6 +678,7 @@ class AttentionDispatcher:
                 "stable_id": batch_id,
             },
         )
+        uncertain = False
         try:
             ack = await self._post_event(
                 request,
@@ -659,12 +689,27 @@ class AttentionDispatcher:
         except WrongReplicaError:
             await asyncio.to_thread(
                 self._hub.release,
-                ids,
+                prepared_ids,
                 token,
                 clear_batch_id=existing_batch_id is None,
                 now=now,
             )
             return "batches_handed_back"
+        except OmnigentError as exc:
+            _logger.warning(
+                "Attention wake rejected for %s (%s): %s",
+                session_id,
+                exc.code,
+                exc.message,
+            )
+            uncertain = exc.code not in {
+                ErrorCode.RUNNER_UNAVAILABLE,
+                ErrorCode.CONFLICT,
+                ErrorCode.FORBIDDEN,
+                ErrorCode.UNAUTHORIZED,
+                ErrorCode.INVALID_INPUT,
+            }
+            ack = {}
         except Exception:
             _logger.warning(
                 "Attention wake post failed for %s; preserving batch_id %s for reconciliation",
@@ -672,6 +717,7 @@ class AttentionDispatcher:
                 batch_id,
                 exc_info=True,
             )
+            uncertain = True
             ack = {}
 
         accepted = isinstance(ack, dict) and (
@@ -680,11 +726,11 @@ class AttentionDispatcher:
         )
         await asyncio.to_thread(
             self._hub.finalize,
-            ids,
+            prepared_ids,
             token,
             accepted,
             batch_id=batch_id,
-            preserve_batch_id=not accepted,
+            preserve_batch_id=not accepted and uncertain,
             now=now,
         )
         return "batches_delivered" if accepted else "batches_failed"
@@ -703,17 +749,12 @@ class AttentionDispatcher:
         chunks = split_user_inbox_batches(batch)
         delivered_any = False
         failed_ids: list[str] = []
-        for idx, (chunk, title, body_md) in enumerate(chunks):
+        for chunk, _title, _body_md in chunks:
             chunk_ids = [item.id for item in chunk]
             if failed_ids:
                 failed_ids.extend(chunk_ids)
                 continue
             batch_id = uuid.uuid4().hex
-            dedupe = (
-                chunk[0].dedupe_key
-                if len(chunk) == 1 and chunk[0].dedupe_key
-                else f"attention-user:{batch_id}:{idx}"
-            )
             try:
                 changed = await asyncio.to_thread(
                     self._hub.finalize_user_inbox_chunk,
@@ -722,9 +763,6 @@ class AttentionDispatcher:
                     batch_id=batch_id,
                     inbox_item_store=self._inbox_item_store,
                     owner_id=owner_id,
-                    title=title,
-                    body_md=body_md,
-                    dedupe_key=dedupe,
                     now=now,
                 )
             except Exception:
@@ -800,10 +838,18 @@ class AttentionDispatcher:
                         any_failed = True
                 except Exception:
                     _logger.warning(
-                        "Could not fail dead-target delivery %s with Inbox notice; backing off",
+                        "Could not fail dead-target delivery %s with Inbox notice; deferring",
                         item.id,
                         exc_info=True,
                     )
-                    await asyncio.to_thread(self._hub.finalize, [item.id], token, False, now=now)
+                    # Release with backoff rather than finalize(False) so a transient Inbox
+                    # failure on the final attempt never drops the dead-target notice.
+                    await asyncio.to_thread(
+                        self._hub.release,
+                        [item.id],
+                        token,
+                        next_attempt_at=now + 60.0,
+                        now=now,
+                    )
                     any_failed = True
         return "batches_failed" if any_failed and not any_moved else "batches_deferred"
