@@ -185,6 +185,8 @@ def test_builtin_names_size_matches_registry() -> None:
                 "sys_standing_pass",
                 "sys_approval_answer",
                 "ui_open_file",
+                "sys_task",
+                "sys_attention",
             }
             | ADVANCED_BROWSER_TOOL_NAMES
         )

@@ -87,6 +87,7 @@ from omnigent.runner.journal_tools import (
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
+from omnigent.runner.task_board_tools import execute_attention_tool, execute_task_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.server.session_open_rate import (
     CREATE_ORIGIN_AGENT,
@@ -167,6 +168,11 @@ from omnigent.tools.builtins.sys_terminal import (
     SysTerminalReadTool,
     SysTerminalRequestAccessTool,
     SysTerminalSendTool,
+)
+from omnigent.tools.builtins.task_board import (
+    TASK_BOARD_TOOL_NAMES,
+    SysAttentionTool,
+    SysTaskTool,
 )
 from omnigent.tools.builtins.timer import (
     # Shared with the in-process tool and the server's timer route, so every
@@ -709,6 +715,7 @@ _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
+_TASK_BOARD_TOOLS = TASK_BOARD_TOOL_NAMES
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -806,6 +813,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
     | _USER_INBOX_TOOLS
+    | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
     # ``browser_*`` must ride the native relay: the Omnigent desktop app
@@ -1002,6 +1010,8 @@ def build_native_relay_tool_schemas(
             SysPolicyRegistryTool,
             OpenInPanelTool,
             AskUserAsyncTool,
+            SysTaskTool,
+            SysAttentionTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
                 continue
@@ -1451,6 +1461,7 @@ _ALL_LOCAL_TOOLS = (
     | _ASK_USER_TOOLS
     | _JOURNAL_TOOLS
     | _USER_INBOX_TOOLS
+    | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
 )
 _PLACEHOLDER_CWDS = (None, "", ".", "./")
@@ -14478,6 +14489,15 @@ async def execute_tool(
                 server_client=server_client,
                 conversation_id=conversation_id,
             )
+        elif tool_name in _TASK_BOARD_TOOLS:
+            if tool_name == SysTaskTool.name():
+                output = await execute_task_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
+            else:
+                output = await execute_attention_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
         elif tool_name in _MEMORY_TOOLS and _memory_tool_on(agent_spec, tool_name):
             output = await _execute_memory_tool(
                 tool_name,

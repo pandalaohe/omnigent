@@ -30,6 +30,7 @@ from omnigent.tools.builtins import (
     SysAgentDownloadTool,
     SysAgentGetTool,
     SysAgentListTool,
+    SysAttentionTool,
     SysCallAsyncTool,
     SysCancelAsyncTool,
     SysListModelsTool,
@@ -56,6 +57,7 @@ from omnigent.tools.builtins import (
     SysSessionShareTool,
     SysSessionUnarchiveTool,
     SysSessionUpdateTool,
+    SysTaskTool,
     SysTimerCancelTool,
     SysTimerSetTool,
     SysUserInboxListTool,
@@ -236,10 +238,10 @@ class ToolManager:
         self._register_policy_tools()
         self._register_instruction_layer_tools()
         self._register_scheduled_task_tools()
-        self._register_task_board_tools()
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
+        self._register_task_board_tools()
         self._register_browser_tools()
         # The artifact-relay panel tool is framework-owned too: always
         # auto-registered so any agent can open a file in the user's web
@@ -337,14 +339,6 @@ class ToolManager:
         ):
             self._tools[tool.name()] = tool
 
-    def _register_task_board_tools(self) -> None:
-        """Auto-register the task-board and attention schedule tools."""
-        if not self._spec.tool_groups.task_board:
-            return
-        from omnigent.tools.builtins.schedule import SysScheduleTool
-
-        self._tools[SysScheduleTool.name()] = SysScheduleTool()
-
     def _register_journal_tools(self) -> None:
         """
         Auto-register the ``sys_journal_*`` tools for the session's journal.
@@ -365,6 +359,15 @@ class ToolManager:
         if not self._spec.tool_groups.user_inbox:
             return
         for tool in (SysUserInboxPostTool(), SysUserInboxListTool()):
+            self._tools[tool.name()] = tool
+
+    def _register_task_board_tools(self) -> None:
+        """Register task-board, attention, and schedule tools under ``tool_groups.task_board``."""
+        if not self._spec.tool_groups.task_board:
+            return
+        from omnigent.tools.builtins.schedule import SysScheduleTool
+
+        for tool in (SysTaskTool(), SysAttentionTool(), SysScheduleTool()):
             self._tools[tool.name()] = tool
 
     def _register_memory_tools(self) -> None:

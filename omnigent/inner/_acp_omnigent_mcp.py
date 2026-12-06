@@ -144,7 +144,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     _CatalogTier(("sys_session_open", "sys_session_share")),
     _CatalogTier(("sys_agent_list", "sys_agent_get", "sys_agent_download")),
     _CatalogTier(("*__*",)),
-    _CatalogTier(("*",)),
+    _CatalogTier(("sys_task", "sys_attention", "*")),
     _CatalogTier(("sys_flow_*",)),
     _CatalogTier(("browser_*",)),
     _CatalogTier(
