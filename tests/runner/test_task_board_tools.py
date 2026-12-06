@@ -94,7 +94,7 @@ async def test_disabled_task_board_group_refuses_dispatch() -> None:
         ("sys_task", {"action": "create", "title": "x", "keywords": {"bug": False}}),
         ("sys_task", {"action": "create", "title": "x", "owner": "someone"}),
         ("sys_task", {"action": "get"}),
-        ("sys_task", {"action": "get", "ref": "session:abc"}),
+        ("sys_task", {"action": "get", "ref": "session:11111111-1111-1111-1111-111111111111"}),
         ("sys_task", {"action": "list", "limit": True}),
         ("sys_task", {"action": "list", "limit": 0}),
         ("sys_task", {"action": "update", "ref": "ext/1", "title": "Cannot edit external"}),

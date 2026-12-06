@@ -485,7 +485,7 @@ def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:
 
     for tool_name, bad_args in (
         ("sys_task", {"action": "get"}),
-        ("sys_task", {"action": "get", "ref": "session:abc"}),
+        ("sys_task", {"action": "get", "ref": "session:11111111-1111-1111-1111-111111111111"}),
         ("sys_task", {"action": "update", "ref": "ext/1", "title": "Nope"}),
         ("sys_attention", {"action": "star", "ref": "native/n-1", "star": 1}),
         (
