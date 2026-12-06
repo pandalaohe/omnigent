@@ -1,10 +1,12 @@
-import { useRef } from "react";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import {
   LEGACY_BOARD_ROUTE_VIEW_KEY,
   hasTaskBoardLegacyFallback,
   readTaskBoardCache,
 } from "@/lib/userPreferencesSync";
 import { useBoardPreferences } from "./taskBoardPreferences";
+import { packPages } from "./boardPaging";
+import type { RouteLane } from "./taskBoardRouteModel";
 
 export const ROUTE_VIEW_KEY = LEGACY_BOARD_ROUTE_VIEW_KEY;
 export interface RoutePins {
@@ -56,6 +58,99 @@ export function useRouteViewSettings() {
     });
   };
   return [settings, update] as const;
+}
+
+export function toggleRoutePin(pins: RoutePins, kind: keyof RoutePins, id: string, pin: boolean) {
+  if (pins[kind].includes(id) === pin) return pins;
+  return {
+    ...pins,
+    [kind]: pin ? [...pins[kind], id] : pins[kind].filter((entry) => entry !== id),
+  };
+}
+
+/** Replace the reordered slots while leaving lanes from other pages, filters and modes in place. */
+export function mergeRouteLaneOrder(previous: string[], current: string[], reordered: string[]) {
+  const ids = new Set(reordered);
+  let index = 0;
+  return [...new Set([...previous, ...current])].map((id) =>
+    ids.has(id) ? reordered[index++] : id,
+  );
+}
+
+export function useNarrowRouteLanes(container: RefObject<HTMLDivElement | null>) {
+  const [narrow, setNarrow] = useState(false);
+  useLayoutEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const measure = () => {
+      const width = element.getBoundingClientRect().width;
+      if (width > 0) setNarrow(width <= 620);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [container]);
+  return narrow;
+}
+
+/** Hold lane membership while the selected page has an open fold or the side panel is open. */
+export function useRoutePages(
+  lanes: RouteLane[],
+  unitsOf: (lane: RouteLane) => number,
+  {
+    maxUnits,
+    key,
+    sidePanelOpen,
+    openLaneIds,
+  }: {
+    maxUnits: number;
+    key: string;
+    sidePanelOpen: boolean;
+    openLaneIds: ReadonlySet<string>;
+  },
+) {
+  const [snapshot, setSnapshot] = useState<{ key: string; slots: string[][] } | null>(null);
+  const [selection, setSelection] = useState<{ key: string; anchor: string | undefined }>({
+    key,
+    anchor: undefined,
+  });
+  const visible = new Set(lanes.map(({ id }) => id));
+  const locate = (slots: string[][]) => {
+    const anchorSlot =
+      selection.key === key
+        ? slots.findIndex((ids) => selection.anchor !== undefined && ids.includes(selection.anchor))
+        : -1;
+    const pages = slots
+      .map((ids, index) => ({ ids: ids.filter((id) => visible.has(id)), index }))
+      .filter(({ ids }) => ids.length);
+    const nextPage = pages.findIndex(({ index }) => index >= anchorSlot);
+    const page = nextPage >= 0 ? nextPage : Math.max(0, pages.length - 1);
+    return { pages, page, current: pages[page]?.ids ?? [], anchorSlot };
+  };
+  const previous = snapshot?.key === key ? locate(snapshot.slots) : null;
+  const isFrozen = (ids: string[]) => sidePanelOpen || ids.some((id) => openLaneIds.has(id));
+  const held =
+    previous && (!visible.size || previous.pages.length) && isFrozen(previous.current)
+      ? previous
+      : null;
+  const packed = () => packPages(lanes, unitsOf, maxUnits).map((page) => page.map(({ id }) => id));
+  const slots = held ? snapshot!.slots : packed();
+  const { pages, page, current, anchorSlot } = held ?? locate(slots);
+  if (!held && isFrozen(current)) setSnapshot({ key, slots });
+  else if (!held && snapshot) setSnapshot(null);
+  if (selection.key !== key || (anchorSlot < 0 && selection.anchor !== current[0]))
+    setSelection({ key, anchor: current[0] });
+  return {
+    current,
+    page,
+    pageCount: pages.length,
+    setPage: (index: number) => {
+      const anchor = pages[index]?.ids[0];
+      if (anchor !== undefined) setSelection({ key, anchor });
+    },
+  };
 }
 
 /** Keep the previous array while every element is the same object, so memoized work survives. */
