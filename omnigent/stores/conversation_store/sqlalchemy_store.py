@@ -1550,7 +1550,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``storage_location`` when ``None`` (single-DB mode).
         """
         super().__init__(storage_location, conversation_storage_location)
-        self._task_board_archive_hook: Callable[[Conversation], None] | None = None
+        self._task_board_archive_hook: Callable[[Session, list[SqlConversation]], None] | None = (
+            None
+        )
         self._host_binding_store = HostStore(storage_location)
         # Omnigent DB: agents, hosts, policies, files, user_daily_costs,
         # session_permissions, comments, omnigent_conversation_metadata,
@@ -9448,6 +9450,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                             and child.archive_revision == child_revision
                         ):
                             archive_targets.append(child)
+            if (
+                archived is False
+                and archive_admission_session is not None
+                and self._task_board_archive_hook is not None
+            ):
+                # Split storage derives closure from AP while archived. Persist it
+                # before the restore clears archived_at, using the metadata transaction.
+                self._task_board_archive_hook(
+                    archive_admission_session,
+                    [target for target in archive_targets if target.archived],
+                )
             for row in archive_targets:
                 if archived is None:
                     continue
@@ -9619,6 +9632,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ap_changed = True
                 row.updated_at = now
             row = root_row
+            if (
+                archived is True
+                and self._conv_engine is self._engine
+                and self._task_board_archive_hook is not None
+            ):
+                self._task_board_archive_hook(ap_sess, archive_targets)
             if archived is not None:
                 ap_sess.execute(
                     delete(SqlConversationLabel).where(
@@ -9738,8 +9757,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         row, labels, reasoning_effort_changed, model_override_changed, archive_outcome = ap_result
         if archive_outcome in ("conflict", "already"):
             conversation = _to_conversation(row, self._get_meta(conversation_id), labels)
-            if archive_outcome == "already" and archived is True and conversation.archived:
-                self._notify_task_board_archive(conversation)
             return ConversationUpdateResult(
                 conversation=conversation,
                 reasoning_effort_changed=False,
@@ -9800,8 +9817,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         else:
             meta = self._get_meta(conversation_id)
         conversation = _to_conversation(row, meta, labels)
-        if archived is True and conversation.archived:
-            self._notify_task_board_archive(conversation)
         return ConversationUpdateResult(
             conversation=conversation,
             reasoning_effort_changed=reasoning_effort_changed,
@@ -9809,16 +9824,53 @@ class SqlAlchemyConversationStore(ConversationStore):
             archive_outcome=archive_outcome,
         )
 
-    def set_task_board_archive_hook(self, callback: Callable[[Conversation], None] | None) -> None:
+    def set_task_board_archive_hook(
+        self, callback: Callable[[Session, list[SqlConversation]], None] | None
+    ) -> None:
         self._task_board_archive_hook = callback
 
-    def _notify_task_board_archive(self, conversation: Conversation) -> None:
-        if self._task_board_archive_hook is None:
-            return
-        try:
-            self._task_board_archive_hook(conversation)
-        except Exception:
-            _logger.exception("Could not close task-board work spans for %s", conversation.id)
+    @contextmanager
+    def fence_task_board_session(self, transaction: Session, session_id: str) -> Iterator[bool]:
+        """Hold the live-session check until the task writer commits."""
+        split = self._conv_engine is not self._engine
+        with ExitStack() as stack:
+            session = (
+                stack.enter_context(self._conv_session_immediate("fence_native_task_session"))
+                if split
+                else transaction
+            )
+            row = session.get(
+                SqlConversation, (current_workspace_id(), session_id), with_for_update=True
+            )
+            if row is None or row.archived:
+                raise OmnigentError("Unknown source session", code=ErrorCode.FORBIDDEN)
+            yield split
+
+    def task_board_session_rows(
+        self, transaction: Session, session_ids: set[str]
+    ) -> list[tuple[str, str, int | None]]:
+        """Fetch session identity and archived time for scoped task-board reads."""
+        with ExitStack() as stack:
+            session = (
+                stack.enter_context(self._conv_session("read_task_board_sessions"))
+                if self._conv_engine is not self._engine
+                else transaction
+            )
+            ids = sorted(session_ids)
+            return [
+                (session_id, root_id or session_id, archived_at)
+                for offset in range(0, len(ids), 500)
+                for session_id, root_id, archived_at in session.execute(
+                    select(
+                        SqlConversation.id,
+                        SqlConversation.root_conversation_id,
+                        SqlConversation.archived_at,
+                    ).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(ids[offset : offset + 500]),
+                    )
+                ).tuples()
+            ]
 
     def update_conversation(
         self,

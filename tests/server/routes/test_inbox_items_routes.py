@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -14,15 +15,17 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.errors import OmnigentError
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes.inbox_items import MAX_ITEMS_PER_SESSION
+from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.spec.types import ToolGroupsConfig
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -31,6 +34,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 _INBOX_AGENT = "1" * 32
 _PLAIN_AGENT = "2" * 32
@@ -141,9 +145,6 @@ def _body(**overrides: Any) -> dict[str, Any]:
 
 
 async def test_attention_settings_root_only_and_system_notices(stores, tmp_path):
-    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
-    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-
     uri = stores.conversations.storage_location
     projects = SqlAlchemyProjectStore(uri)
     project_id = "f" * 32
@@ -195,6 +196,24 @@ async def test_attention_settings_root_only_and_system_notices(stores, tmp_path)
         )
         assert claim.status_code == 200
         assert claim.json()["coordinator_session_id"] == root.id
+        generic = await client.patch(
+            f"/v1/projects/{project_id}", json={"config": {"orchestration": {"child_cap": 4}}}
+        )
+        assert generic.status_code == 200
+        assert (
+            generic.json()["config"]["orchestration"]["attention"]["coordinator_session_id"]
+            == root.id
+        )
+        new_project = await client.post(
+            "/v1/projects",
+            json={
+                "name": "Another",
+                "config": {"orchestration": {"attention": {"coordinator_session_id": root.id}}},
+            },
+            headers=_from(child.id),
+        )
+        assert new_project.status_code == 200
+        assert "attention" not in new_project.json()["config"].get("orchestration", {})
         created = await client.post(
             "/v1/me/tasks/native",
             headers=_from(root.id),
@@ -216,9 +235,6 @@ async def test_attention_settings_root_only_and_system_notices(stores, tmp_path)
 
 
 async def test_attention_settings_local_header_project_owner(stores, tmp_path):
-    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
-    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-
     uri = stores.conversations.storage_location
     projects = SqlAlchemyProjectStore(uri)
     project_id = "f" * 32
@@ -239,6 +255,227 @@ async def test_attention_settings_local_header_project_owner(stores, tmp_path):
         assert response.status_code == 200
         settings = await client.get("/v1/me/attention/settings", params={"project": project_id})
         assert settings.json()["project"]["close_gate"] == "block"
+
+
+def test_native_work_span_closure_rolls_back_with_archive(stores, tmp_path, monkeypatch):
+    board = _app(stores, tmp_path).state.task_board_store
+    source = _session(stores)
+    item = board.native_create("local", f"session:{source}", {"title": "Work"})
+    close_worked_by = board.close_worked_by
+
+    def fail_after_closing(*args, **kwargs):
+        assert close_worked_by(*args, **kwargs) == 1
+        raise RuntimeError("archive transaction interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(board, "close_worked_by", fail_after_closing)
+        with pytest.raises(RuntimeError, match="archive transaction interrupted"):
+            stores.conversations.update_conversation(source, archived=True)
+    assert not stores.conversations.get_conversation(source).archived
+    stored = board.get_item("local", "native", item["uid"])
+    assert "to" not in stored["omnigent.ai:workedBy"][0]
+    stores.conversations.update_conversation(source, archived=True)
+    stored = board.get_item("local", "native", item["uid"])
+    assert "to" in stored["omnigent.ai:workedBy"][0]
+    with pytest.raises(OmnigentError, match="Unknown source session"):
+        board.native_comment("local", f"session:{source}", item["uid"], "Too late")
+
+
+def test_split_storage_derives_work_span_closure_without_an_archive_callback(stores, tmp_path):
+    stores.conversations = SqlAlchemyConversationStore(
+        stores.conversations.storage_location,
+        conversation_storage_location=f"sqlite:///{tmp_path / 'conversations.db'}",
+    )
+    board = _app(stores, tmp_path).state.task_board_store
+    source = _session(stores)
+    actor = f"session:{source}"
+    item = board.native_create("local", actor, {"title": "Work"})
+    assert "to" not in item["omnigent.ai:workedBy"][0]
+    stores.conversations.update_conversation(source, archived=True)
+    stored = board.get_item("local", "native", item["uid"])
+    assert "to" in stored["omnigent.ai:workedBy"][0]
+    assert stored["sequence"] == item["sequence"]
+    with pytest.raises(OmnigentError, match="Unknown source session"):
+        board.native_comment("local", actor, item["uid"], "Too late")
+    stores.conversations.update_conversation(source, archived=False)
+    updated = board.native_comment("local", actor, item["uid"], "After restore")
+    assert "to" in updated["omnigent.ai:workedBy"][0]
+    assert "to" not in updated["omnigent.ai:workedBy"][1]
+
+
+async def test_attention_writes_reject_an_edit_shared_source(stores, tmp_path):
+    uri = stores.conversations.storage_location
+    owner = "alice@example.com"
+    project_id = "f" * 32
+    projects = SqlAlchemyProjectStore(uri)
+    projects.create(project_id, "Example", owner)
+    app = _app(
+        stores,
+        tmp_path,
+        auth=True,
+        user_preferences_store=SqlAlchemyUserPreferencesStore(uri),
+        project_store=projects,
+    )
+    root = _session(stores)
+    stores.permissions.grant(owner, root, LEVEL_OWNER)
+    stores.permissions.grant("collaborator@example.com", root, LEVEL_EDIT)
+    headers = {**_from(root), "X-Forwarded-Email": owner}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers
+    ) as client:
+        for path, body in (
+            ("/v1/me/preferences/attention", {"value": {"window_minutes": 20}}),
+            (f"/v1/projects/{project_id}/attention", {"close_gate": "block"}),
+            ("/v1/me/tasks/attention/item", {"star": 1}),
+        ):
+            assert (
+                await client.patch(path, params={"ref": f"session:{root}"}, json=body)
+            ).status_code == 403
+        assert (
+            await client.post("/v1/me/tasks/native", json={"title": "Private"})
+        ).status_code == 403
+    assert stores.inbox.list_for_user(owner) == ([], None)
+
+
+@pytest.mark.parametrize("scope", ["personal", "project"])
+async def test_attention_notice_failure_rolls_back_settings_and_retry_posts_once(
+    stores, tmp_path, monkeypatch, scope
+):
+    uri = stores.conversations.storage_location
+    project_id = "f" * 32
+    projects = SqlAlchemyProjectStore(uri)
+    projects.create(project_id, "Example", None)
+    app = _app(
+        stores,
+        tmp_path,
+        user_preferences_store=SqlAlchemyUserPreferencesStore(uri),
+        project_store=projects,
+    )
+    source = _session(stores)
+    path, body, key, before, after = (
+        (
+            "/v1/me/preferences/attention",
+            {"value": {"window_minutes": 20}},
+            "window_minutes",
+            30,
+            20,
+        )
+        if scope == "personal"
+        else (
+            f"/v1/projects/{project_id}/attention",
+            {"close_gate": "block"},
+            "close_gate",
+            "remind",
+            "block",
+        )
+    )
+    insert = stores.inbox.create_system_in_transaction
+
+    def fail_after_insert(*args, **kwargs):
+        insert(*args, **kwargs)
+        raise RuntimeError("notice transaction interrupted")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(stores.inbox, "create_system_in_transaction", fail_after_insert)
+            assert (await client.patch(path, headers=_from(source), json=body)).status_code == 500
+        read_path = "/v1/me/attention/settings"
+        params = {"project": project_id}
+        assert (await client.get(read_path, params=params)).json()[scope][key] == before
+        assert stores.inbox.list_for_user("local") == ([], None)
+        for _ in range(2):
+            assert (await client.patch(path, headers=_from(source), json=body)).status_code == 200
+        assert (await client.get(read_path, params=params)).json()[scope][key] == after
+    items, _ = stores.inbox.list_for_user("local")
+    assert len(items) == 1
+    assert f"session:{source}" in items[0].body_md
+
+
+async def test_session_ref_spellings_share_checklist_and_resolve_only_for_owner(stores, tmp_path):
+    app = _app(stores, tmp_path, auth=True)
+    owner, other = "alice@example.com", "bob@example.com"
+    owned, hidden = _session(stores), _session(stores)
+    stores.permissions.grant(owner, owned, LEVEL_OWNER)
+    stores.permissions.grant(other, hidden, LEVEL_OWNER)
+    dashed = f"session:{uuid.UUID(owned)}"
+    canonical = f"session:{owned}"
+    hidden_ref = f"session:{hidden}"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Forwarded-Email": owner},
+    ) as client:
+        added = await client.post(
+            "/v1/me/tasks/attention/checklist", params={"ref": dashed}, json={"text": "Check"}
+        )
+        assert added.status_code == 200
+        read = await client.get("/v1/me/tasks/attention/item", params={"ref": canonical})
+        assert read.json()["ref"] == canonical
+        assert [line["text"] for line in read.json()["checklist"]] == ["Check"]
+        relation = {"@type": "Relation", "relation": {"parent": True}}
+        result = await client.post(
+            "/v1/me/tasks/native",
+            json={
+                "title": "Related",
+                "relatedTo": {dashed: relation, canonical: relation, hidden_ref: relation},
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["omnigent.ai:relatedSessions"] == {dashed: owned, canonical: owned}
+        assert result.json()["omnigent.ai:unresolved"] == [hidden_ref]
+
+
+async def test_digest_run_state_is_server_owned_across_edits(stores, tmp_path):
+    preferences = SqlAlchemyUserPreferencesStore(stores.conversations.storage_location)
+    app = _app(stores, tmp_path, user_preferences_store=preferences)
+    digest = {
+        "id": "digest",
+        "name": "Morning",
+        "target": "user",
+        "include": ["watched"],
+        "schedule": {"rrule": "FREQ=DAILY"},
+        "last_run_at": 999,
+        "updated_actor": "other-user",
+    }
+    other = {**digest, "id": "other", "name": "Other"}
+    path = "/v1/me/preferences/attention"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.patch(path, json={"value": {"digests": [digest, other]}})
+        assert response.status_code == 200
+        initial, other_initial = response.json()["settings"]["attention"]["digests"]
+        assert initial["last_run_at"] is None
+        assert initial["updated_actor"] == "user:local"
+        with preferences._write_session("seed_digest_run") as session:
+            preferences._upsert_row(
+                session,
+                user_id="local",
+                key="settings.attention",
+                value=json.dumps(
+                    {
+                        "digests": [
+                            {**initial, "last_run_at": 123},
+                            {**other_initial, "last_run_at": 456, "updated_actor": "key:other"},
+                        ]
+                    }
+                ),
+            )
+        actor = _session(stores)
+        response = await client.patch(
+            path,
+            json={"value": {"digests": [other, {**digest, "name": "Evening"}]}},
+            headers=_from(actor),
+        )
+        assert response.status_code == 200
+        other_updated, updated = response.json()["settings"]["attention"]["digests"]
+        assert other_updated["last_run_at"] == 456
+        assert other_updated["updated_actor"] == "key:other"
+        assert updated["last_run_at"] == 123
+        assert updated["updated_actor"] == f"session:{actor}"
 
 
 async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:

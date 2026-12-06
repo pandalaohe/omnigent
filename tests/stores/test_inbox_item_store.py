@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
+    SYSTEM_INBOX_ITEMS_PER_USER,
     DuplicateInboxItemError,
     InboxItemTooLargeError,
     InboxSessionCapError,
@@ -111,6 +115,28 @@ def test_system_notices_own_cap_and_dedupe(store: SqlAlchemyInboxItemStore) -> N
     assert store.get(first.id, "alice") is None
     notice(51)
     assert len(store.list_for_user("alice", limit=100)[0]) == 60
+
+
+def test_system_notice_cap_with_concurrent_external_owner_writes(store: SqlAlchemyInboxItemStore):
+    owner = "external@example.com"
+    limit = SYSTEM_INBOX_ITEMS_PER_USER
+    ready = Barrier(3)
+
+    def notice(index: int, *, concurrent: bool = False):
+        if concurrent:
+            ready.wait(timeout=10)
+        return store.create_system(
+            owner, title="System notice", body_md="Attention", dedupe_key=f"notice:{index}"
+        )
+
+    for index in range(limit - 1):
+        notice(index)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(notice, index, concurrent=True) for index in (limit - 1, limit)]
+        ready.wait(timeout=10)
+        for write in writes:
+            assert store.get(write.result().id, owner) is not None
+    assert len(store.list_for_user(owner, limit=limit + 2)[0]) == limit
 
 
 def test_replacing_an_expired_item_in_a_full_session_reports_the_cap(

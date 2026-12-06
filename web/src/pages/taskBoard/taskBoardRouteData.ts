@@ -118,7 +118,7 @@ export function taskRelations(tasks: BoardTask[]): TaskRelation[] {
       const qualified = qualifiedTarget(uid);
       const target = serverTarget
         ? bySource.get(JSON.stringify([serverTarget.source, serverTarget.uid]))
-        : task["omnigent.ai:unresolved"]?.includes(uid)
+        : uid.startsWith("session:") || task["omnigent.ai:unresolved"]?.includes(uid)
           ? undefined
           : ((qualified ? bySource.get(JSON.stringify(qualified)) : undefined) ??
             bySource.get(JSON.stringify([task["omnigent.ai:source"], uid])) ??

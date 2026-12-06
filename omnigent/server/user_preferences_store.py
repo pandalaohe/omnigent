@@ -71,6 +71,10 @@ from omnigent.server.session_choice import (
     revalidate_drain_locks,
     validate_session_choice_size,
 )
+from omnigent.server.task_board.settings import (
+    PersonalAttentionSettings,
+    preserve_digest_run_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3014,6 +3018,7 @@ class SqlAlchemyUserPreferencesStore:
         envelope: PreferencesEnvelope,
         *,
         create_if_missing: bool = True,
+        attention_actor: str | None = None,
     ) -> PreferencesEnvelope:
         """Set the full envelope only when this user is still uninitialized.
 
@@ -3024,6 +3029,14 @@ class SqlAlchemyUserPreferencesStore:
         loser retries into the winner's envelope.
         """
         validated = validate_preferences_envelope(envelope)
+        if "attention" in validated["settings"]:
+            attention = PersonalAttentionSettings.model_validate(
+                validated["settings"]["attention"]
+            )
+            preserve_digest_run_state(
+                attention, PersonalAttentionSettings(), attention_actor or f"user:{user_id}"
+            )
+            validated["settings"]["attention"] = attention.model_dump()
         collab = validated["settings"].get(SESSION_COLLAB_NAMESPACE)
         if isinstance(collab, dict):
             collab.pop("sessionChoice", None)
@@ -3091,6 +3104,9 @@ class SqlAlchemyUserPreferencesStore:
         task_board_host_aliases: dict[str, str | None] | None = None,
         live_usage_pools: set[str] | None = None,
         create_if_missing: bool = True,
+        attention_actor: str | None = None,
+        on_attention_change: Callable[[Session, dict[str, Any], dict[str, Any]], None]
+        | None = None,
     ) -> PreferencesEnvelope:
         """Atomically update one namespace, or delete it with NULL."""
         if namespace not in USER_PREFERENCE_NAMESPACES:
@@ -3233,6 +3249,19 @@ class SqlAlchemyUserPreferencesStore:
                 for key in ("auto_watch", "quiet_hours"):
                     if isinstance(value.get(key), dict) and isinstance(prior.get(key), dict):
                         next_attention[key] = {**prior[key], **value[key]}
+                try:
+                    attention = PersonalAttentionSettings.model_validate(next_attention)
+                    if "digests" in value:
+                        preserve_digest_run_state(
+                            attention,
+                            PersonalAttentionSettings.model_validate(prior),
+                            attention_actor or f"user:{user_id}",
+                        )
+                        next_attention["digests"] = [
+                            digest.model_dump() for digest in attention.digests
+                        ]
+                except ValidationError as exc:
+                    raise UserPreferencesValidationError("Invalid attention settings") from exc
                 settings[namespace] = next_attention
             else:
                 if (
@@ -3377,6 +3406,14 @@ class SqlAlchemyUserPreferencesStore:
                     key: row for key, row in settings[namespace].items() if row is not None
                 }
             merged = _assemble_envelope(settings, validate_choice_size=False)
+            if namespace == "attention" and on_attention_change is not None:
+                on_attention_change(
+                    session,
+                    PersonalAttentionSettings.model_validate(existing or {}).model_dump(),
+                    PersonalAttentionSettings.model_validate(
+                        merged["settings"].get(namespace, {})
+                    ).model_dump(),
+                )
             if namespace in merged["settings"]:
                 self._upsert_row(
                     session,

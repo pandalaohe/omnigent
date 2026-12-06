@@ -77,6 +77,20 @@ class PersonalAttentionSettings(_Settings):
         return _timezone(value)
 
 
+def preserve_digest_run_state(
+    settings: PersonalAttentionSettings, previous: PersonalAttentionSettings, actor: str
+) -> None:
+    prior_by_id = {digest.id: digest for digest in previous.digests}
+    protected = {"last_run_at", "updated_actor"}
+    for digest in settings.digests:
+        prior = prior_by_id.get(digest.id)
+        unchanged = prior is not None and digest.model_dump(exclude=protected) == prior.model_dump(
+            exclude=protected
+        )
+        digest.last_run_at = prior.last_run_at if prior is not None else None
+        digest.updated_actor = prior.updated_actor if unchanged and prior is not None else actor
+
+
 class ProjectAttentionSettings(_Settings):
     coordinator_session_id: str | None = Field(default=None, min_length=1, max_length=128)
     expected_default_hours: int = Field(default=24, ge=1, le=8760)

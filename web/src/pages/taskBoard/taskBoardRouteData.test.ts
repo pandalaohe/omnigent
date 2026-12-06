@@ -202,6 +202,18 @@ describe("generic task relationships and layout", () => {
     expect(edges[0].to).toBeUndefined();
     expect(edges[0].target).toEqual({ source: "shadow-src", uid: "target" });
   });
+  it("does not resolve a session reference to a task with the same literal UID", () => {
+    const sessionRef = "session:710290ef80a049d99194752e4c4ea7e2";
+    const referring: BoardTask = {
+      uid: "root",
+      "omnigent.ai:source": "alpha",
+      relatedTo: { [sessionRef]: { relation: { parent: true } } },
+    };
+    const literal: BoardTask = { uid: sessionRef, "omnigent.ai:source": "alpha" };
+    const [edge] = taskRelations([referring, literal]);
+    expect(edge?.from).toBe(referring);
+    expect(edge?.to).toBeUndefined();
+  });
   it("keeps dropped labels available on their station and places shown labels clear of stations and rails", () => {
     const fixture = taskBoardFixture(1_800_000_000_000);
     const rows = routeRows(fixture.tasks, fixture.sources);

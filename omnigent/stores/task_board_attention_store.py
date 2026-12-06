@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -67,7 +67,7 @@ class AttentionStore:
     def resolve_ref(self, owner: str, ref: str) -> str:
         parsed = parse_ref(ref)
         if isinstance(parsed, SessionRef):
-            return ref
+            return f"session:{parsed.session_id}"
         if isinstance(parsed, ItemRef):
             items, partial = self.board.read_committed(
                 owner, {parsed.source_id}, refs={(parsed.source_id, parsed.uid)}
@@ -101,11 +101,11 @@ class AttentionStore:
                 utc_timestamp(item["created"]) + settings.get("expected_default_hours", 24) * 3600
             )
         if item.get("due"):
-            return (
-                datetime.fromisoformat(item["due"])
-                .replace(tzinfo=ZoneInfo(item.get("timeZone", "UTC")))
-                .timestamp()
-            )
+            try:
+                timezone = ZoneInfo(item.get("timeZone") or "UTC")
+            except (ValueError, ZoneInfoNotFoundError):
+                return None
+            return datetime.fromisoformat(item["due"]).replace(tzinfo=timezone).timestamp()
         return None
 
     def get(self, owner: str, ref: str) -> dict[str, Any]:

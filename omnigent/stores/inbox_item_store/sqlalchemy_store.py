@@ -9,11 +9,14 @@ from functools import partial
 from typing import Any, TypeVar
 
 from sqlalchemy import ColumnElement, Select, and_, func, or_, select, tuple_
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
-from omnigent.db.account_authority import lock_account, require_active_account
-from omnigent.db.db_models import SqlInboxItem, current_workspace_id
+from omnigent.db.account_authority import require_active_account
+from omnigent.db.db_models import SqlInboxItem, SqlInboxSystemOwner, current_workspace_id
 from omnigent.db.enum_codecs import decode_inbox_item_status, encode_inbox_item_status
 from omnigent.db.utils import (
     get_or_create_engine,
@@ -187,71 +190,15 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         kind: str = "info",
         topic: str = "attention",
     ) -> InboxItem:
-        if len(body_md.encode("utf-8")) > 12 * 1024:
-            raise InboxItemTooLargeError("System notice body exceeds 12 KB")
-
-        def write(session: Session) -> InboxItem:
-            require_active_account(session, user_id)
-            lock_account(session, user_id)
-            scope = (
-                SqlInboxItem.workspace_id == current_workspace_id(),
-                SqlInboxItem.user_id == user_id,
-                SqlInboxItem.origin == "system",
-            )
-            previous = session.scalar(
-                select(SqlInboxItem).where(
-                    SqlInboxItem.workspace_id == current_workspace_id(),
-                    SqlInboxItem.user_id == user_id,
-                    SqlInboxItem.dedupe_key == dedupe_key,
-                )
-            )
-            if previous is not None:
-                if previous.origin != "system":
-                    raise DuplicateInboxItemError(dedupe_key)
-                return _to_entity(previous)
-            count = (
-                session.scalar(select(func.count()).select_from(SqlInboxItem).where(*scope)) or 0
-            )
-            if count >= SYSTEM_INBOX_ITEMS_PER_USER:
-                victims = list(
-                    session.scalars(
-                        select(SqlInboxItem)
-                        .where(*scope)
-                        .order_by(
-                            SqlInboxItem.status == encode_inbox_item_status("unread"),
-                            SqlInboxItem.created_at,
-                            SqlInboxItem.id,
-                        )
-                        .limit(count - SYSTEM_INBOX_ITEMS_PER_USER + 1)
-                        .with_for_update()
-                    )
-                )
-                for victim in victims:
-                    session.delete(victim)
-            row = SqlInboxItem(
-                id=uuid.uuid4().hex,
-                user_id=user_id,
-                origin="system",
-                source_session_id=None,
-                agent_id=None,
-                dedupe_key=dedupe_key,
-                status=encode_inbox_item_status("unread"),
-                created_at=now_epoch(),
-                content={
-                    "kind": kind,
-                    "title": title,
-                    "body_md": body_md,
-                    "links": [],
-                    "actions": [],
-                    "media": [],
-                    "topic": topic,
-                    "primary_link": None,
-                },
-            )
-            session.add(row)
-            session.flush()
-            return _to_entity(row)
-
+        write = partial(
+            self.create_system_in_transaction,
+            user_id=user_id,
+            title=title,
+            body_md=body_md,
+            dedupe_key=dedupe_key,
+            kind=kind,
+            topic=topic,
+        )
         try:
             return _sized(
                 lambda: run_write_transaction(
@@ -263,6 +210,99 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             if existing is not None and existing.origin == "system":
                 return existing
             raise
+
+    def create_system_in_transaction(
+        self,
+        session: Session,
+        *,
+        user_id: str,
+        title: str,
+        body_md: str,
+        dedupe_key: str,
+        kind: str = "info",
+        topic: str = "attention",
+    ) -> InboxItem:
+        """Insert a notice atomically with its originating write."""
+        if session.get_bind().engine is not self._engine:
+            raise ValueError("System notices must use the Inbox database")
+        if len(body_md.encode("utf-8")) > 12 * 1024:
+            raise InboxItemTooLargeError("System notice body exceeds 12 KB")
+        require_active_account(session, user_id)
+        workspace_id = current_workspace_id()
+        values = {"workspace_id": workspace_id, "user_id": user_id}
+        dialect = session.get_bind().dialect.name
+        if dialect == "mysql":
+            statement = mysql_insert(SqlInboxSystemOwner).values(**values)
+            session.execute(statement.on_duplicate_key_update(user_id=statement.inserted.user_id))
+        elif dialect == "sqlite":
+            session.execute(
+                sqlite_insert(SqlInboxSystemOwner).values(**values).on_conflict_do_nothing()
+            )
+        else:
+            statement = pg_insert(SqlInboxSystemOwner).values(**values)
+            session.execute(
+                statement.on_conflict_do_update(
+                    index_elements=["workspace_id", "user_id"], set_={"user_id": user_id}
+                )
+            )
+        scope = (
+            SqlInboxItem.workspace_id == current_workspace_id(),
+            SqlInboxItem.user_id == user_id,
+            SqlInboxItem.origin == "system",
+        )
+        previous = session.scalar(
+            select(SqlInboxItem)
+            .where(
+                SqlInboxItem.workspace_id == workspace_id,
+                SqlInboxItem.user_id == user_id,
+                SqlInboxItem.dedupe_key == dedupe_key,
+            )
+            .with_for_update()
+        )
+        if previous is not None:
+            if previous.origin != "system":
+                raise DuplicateInboxItemError(dedupe_key)
+            return _to_entity(previous)
+        # A locking read sees current rows on MySQL even if the caller already
+        # established its consistent-read snapshot while reading settings.
+        items = list(
+            session.scalars(
+                select(SqlInboxItem)
+                .where(*scope)
+                .order_by(
+                    SqlInboxItem.status == encode_inbox_item_status("unread"),
+                    SqlInboxItem.created_at,
+                    SqlInboxItem.id,
+                )
+                .with_for_update()
+            )
+        )
+        excess = len(items) - SYSTEM_INBOX_ITEMS_PER_USER + 1
+        for victim in items[: max(0, excess)]:
+            session.delete(victim)
+        row = SqlInboxItem(
+            id=uuid.uuid4().hex,
+            user_id=user_id,
+            origin="system",
+            source_session_id=None,
+            agent_id=None,
+            dedupe_key=dedupe_key,
+            status=encode_inbox_item_status("unread"),
+            created_at=now_epoch(),
+            content={
+                "kind": kind,
+                "title": title,
+                "body_md": body_md,
+                "links": [],
+                "actions": [],
+                "media": [],
+                "topic": topic,
+                "primary_link": None,
+            },
+        )
+        session.add(row)
+        session.flush()
+        return _to_entity(row)
 
     def _live_duplicate(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItem | None:
         """The item holding *item*'s key, unless it is the expired item being replaced."""

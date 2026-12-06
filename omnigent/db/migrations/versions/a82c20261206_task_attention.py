@@ -29,6 +29,21 @@ def _identity() -> list[sa.Column]:
 
 
 def upgrade() -> None:
+    connection = op.get_bind()
+    if connection.execute(
+        sa.text("SELECT 1 FROM task_board_sources WHERE source_id = 'native' LIMIT 1")
+    ).first():
+        raise RuntimeError(
+            "Cannot upgrade task attention: a legacy feeder uses the reserved source ID "
+            "'native'. Rename that feeder to an unused ID, preserving its source, tasks, "
+            "history and references, before retrying the upgrade."
+        )
+    op.create_table(
+        "inbox_system_owners",
+        sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
+        sa.Column("user_id", _key(128), nullable=False),
+        sa.PrimaryKeyConstraint("workspace_id", "user_id"),
+    )
     op.create_table(
         "task_board_attention",
         *_identity(),
@@ -139,3 +154,4 @@ def downgrade() -> None:
         batch.drop_column("origin")
     op.drop_table("task_board_attention_events")
     op.drop_table("task_board_attention")
+    op.drop_table("inbox_system_owners")
