@@ -186,19 +186,17 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         )
         await _file(auth_client, db_uri, source["id"], project_id)
 
-    runner_headers = None
-    if factory:
-        flags = "factory," + (
-            "sibling_sessions" if orchestration_environment else "-sibling_sessions"
-        )
-        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
-        runner_headers = _bind_runner(db_uri, source["id"])
-        auth_client.headers.update(runner_headers)
+    runner_headers = _bind_runner(db_uri, source["id"]) if factory else None
     sender = source
     if child_sender:
+        # An unfiled child can predate Factory's source-project enforcement.
         response = await auth_client.post(
             "/v1/sessions",
-            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+            json={
+                "agent_id": source["agent_id"],
+                "parent_session_id": source["id"],
+                "project_id": None,
+            },
         )
         assert response.status_code == 201, response.text
         sender = response.json()
@@ -206,6 +204,13 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         assert child.project_id is None
         assert child.workspace != "/project-default"
         assert child.git_branch is None
+
+    if factory:
+        flags = "factory," + (
+            "sibling_sessions" if orchestration_environment else "-sibling_sessions"
+        )
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
+        auth_client.headers.update(runner_headers or {})
     worker_id = await _start_worker(
         auth_client, auth_app, db_uri, monkeypatch, sender, runner_headers=runner_headers
     )
@@ -246,8 +251,17 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
                 conversation_id=sender["id"],
             )
         )
-        assert "error" not in launched, launched
-        worker_id = launched["conversation_id"]
+        assert launched["error"] == "child_session_create_refused", launched
+        placed = await auth_client.post(
+            "/v1/sessions/orchestrated",
+            headers={ORCHESTRATION_SOURCE_HEADER: sender["id"]},
+            json={
+                "agent_id": source["agent_id"],
+                "host_type": "external",
+            },
+        )
+        assert placed.status_code == 201, placed.text
+        worker_id = placed.json()["id"]
         same_host = store.get_conversation(worker_id)
         assert same_host.project_id == project_id
         assert same_host.workspace == "/work/agent" and same_host.git_branch is None

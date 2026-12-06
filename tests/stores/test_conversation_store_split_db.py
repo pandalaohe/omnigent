@@ -14,6 +14,8 @@ from typing import Any
 
 import pytest
 
+from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, STARTUP_LABEL
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -53,6 +55,25 @@ def _col(db: Path, table: str, col: str, where: str = "") -> list:
         rows = [r[0] for r in conn.execute(q).fetchall()]
         # id columns are 16-byte blobs; present them as bare hex.
         return [v.hex() if isinstance(v, bytes) else v for v in rows]
+
+
+def test_stop_settles_pending_inputs_without_an_annotation_table(store):
+    conversation = store.create_conversation()
+    store.set_labels(conversation.id, {STARTUP_LABEL: "pending"})
+    store.append(
+        conversation.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "queued"}]),
+            )
+        ],
+    )
+    assert store.settle_pending_inputs(conversation.id, cancel=True) == []
+    assert store.list_pending_inputs(conversation.id) == []
+    assert store.get_labels(conversation.id, (STARTUP_LABEL,)) == {}
 
 
 # ── Table placement ────────────────────────────────────

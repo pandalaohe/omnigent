@@ -521,6 +521,23 @@ async def test_startup_withdrawal_keeps_annotation_retriable(db_uri: str) -> Non
     assert saved["dispatch_phase"] == "ready" and saved["retry_required"] is True
 
 
+@pytest.mark.asyncio
+async def test_stop_keeps_ready_annotation_for_explicit_retry(db_uri: str) -> None:
+    store = _ready_store(db_uri)
+    batch = _batch()
+    receipt, _ = store.admit_annotation_batch(
+        USER_ID, GRANT_ID, GENERATION, SESSION_ID, batch, target_live=True
+    )
+
+    await ManagedStartupInputs(store, HostRegistry()).cancel(SESSION_ID)
+
+    (pending,) = store.list_pending_inputs(SESSION_ID)
+    assert (pending.id, pending.status) == (receipt["item_id"], "in_progress")
+    saved = store.get_annotation_receipt(USER_ID, GRANT_ID, batch.batch_id)
+    assert saved is not None
+    assert (saved["dispatch_phase"], saved["retry_required"]) == ("ready", True)
+
+
 def test_old_grant_lookup_is_owner_scoped_and_absence_is_definitive_only_after_close(
     db_uri: str,
 ) -> None:

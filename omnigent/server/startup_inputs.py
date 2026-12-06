@@ -1770,50 +1770,24 @@ class ManagedStartupInputs:
         cancelled_before_dispatch = (
             conv is not None and conv.labels.get(STARTUP_LABEL) == "pending"
         )
-        await asyncio.to_thread(
-            self.conversations.set_labels, session_id, {STARTUP_LABEL: "cancelled"}
-        )
         key = (current_workspace_id(), session_id)
+        interrupted = await to_thread_joined(
+            self.conversations.settle_pending_inputs, session_id, cancel=True
+        )
         task = self._deliveries.get(key)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        annotation_store = (
-            self.conversations
-            if isinstance(self.conversations, SqlAlchemyConversationStore)
-            else None
-        )
-        for item in items:
-            if (
-                annotation_store is not None
-                and await asyncio.to_thread(
-                    annotation_store.annotation_receipt_for_item, session_id, item.id
-                )
-                is not None
-            ):
-                await asyncio.to_thread(
-                    annotation_store.defer_annotation_input, session_id, item.id
-                )
-                cancelled_before_dispatch = False
-                continue
-            if item.status == "incomplete":
-                cancelled_before_dispatch = False
-                pending_inputs.mark_interrupted(
-                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
-                )
-                self._watch_receipt(session_id, item.id)
-            else:
-                removed = await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected=item.status,
-                    status=None,
-                )
-                cancelled_before_dispatch &= removed
+        for item_id in interrupted:
+            pending_inputs.mark_interrupted(
+                session_id, [pending_inputs.make_pending_id(session_id, item_id)]
+            )
+            self._watch_receipt(session_id, item_id)
         if (drain := self._drains.get(key)) is not None:
             drain[1].set()
-        return cancelled_before_dispatch
+        return cancelled_before_dispatch and not await asyncio.to_thread(
+            self.conversations.list_pending_inputs, session_id
+        )
 
     async def _report_failure(
         self, session_id: str, failure_id: str, message: str, *, publish_status: bool = True

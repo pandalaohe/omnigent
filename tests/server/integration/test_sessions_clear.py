@@ -362,9 +362,10 @@ async def test_claude_sdk_clear_moves_to_a_fresh_session_on_the_same_placement(
     selection_labels = {
         "omnigent.mcp_service.tracker": "1",
         "omnigent.mcp_service.disabled": "0",
-        LOOP_TIMER_LABEL_KEY: "st_loop",
     }
-    store.set_labels(source_id, {**sandbox_labels, **selection_labels})
+    store.set_labels(
+        source_id, {**sandbox_labels, **selection_labels, LOOP_TIMER_LABEL_KEY: "st_loop"}
+    )
     store.update_conversation(
         source_id, cost_control_mode_override="on", subagent_routing_override="on"
     )

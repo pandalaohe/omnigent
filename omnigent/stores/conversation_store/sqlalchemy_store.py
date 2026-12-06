@@ -6451,12 +6451,33 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if len(rows) > MAX_PENDING_INPUTS:
                 raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
-            submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
+            incomplete = encode_item_status("incomplete")
+            submitted = [row.id for row in rows if row.status == incomplete]
             remaining = rows
-            if cancel:
+            if cancel and rows:
+                receipts = {}
+                # Annotation admission requires metadata and inputs in the same database.
+                if self._engine is self._conv_engine:
+                    receipts = {
+                        receipt.item_id: receipt
+                        for receipt in session.scalars(
+                            select(SqlAnnotationReceipt)
+                            .where(
+                                SqlAnnotationReceipt.workspace_id == current_workspace_id(),
+                                SqlAnnotationReceipt.session_id == conversation_id,
+                                SqlAnnotationReceipt.item_id.in_([row.id for row in rows]),
+                            )
+                            .with_for_update()
+                        )
+                    }
+                submitted = [item_id for item_id in submitted if item_id not in receipts]
                 remaining = []
                 for row in rows:
-                    if row.status == encode_item_status("incomplete"):
+                    if (receipt := receipts.get(row.id)) is not None:
+                        if receipt.dispatch_phase == "ready":
+                            receipt.retry_required = True
+                        remaining.append(row)
+                    elif row.status == incomplete:
                         remaining.append(row)
                     else:
                         session.delete(row)
@@ -6467,8 +6488,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if label is not None:
                     session.delete(label)
             else:
-                cancelled = submitted and (
-                    cancel or (label is not None and label.value == "cancelled")
+                cancelled = cancel or (
+                    submitted and label is not None and label.value == "cancelled"
                 )
                 _upsert_labels(
                     session,

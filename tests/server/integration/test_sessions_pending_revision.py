@@ -16,6 +16,9 @@ import pytest
 
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_elicitation_resolve_url import (
+    _blocking_approvals_by_default as _blocking_approvals_by_default,
+)
+from tests.server.integration.test_sessions_elicitation_resolve_url import (
     _create_session,
     _park_permission_hook,
 )
