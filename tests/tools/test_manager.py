@@ -111,6 +111,8 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # list and update review comments without the spec opting in.
         "list_comments",
         "update_comment",
+        "sys_task",
+        "sys_attention",
         # Read-only session discovery tools are registered for every
         # agent (a user-added agent that declares no sub-agents still
         # needs to list/peek/get-info on its session-mates); the
@@ -2082,6 +2084,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
         {"sys_project_list", "sys_session_update", "sys_project_update", "sys_session_link_pr"}
     ),
     "files": frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"}),
+    "task_board": frozenset({"sys_task", "sys_attention", "sys_schedule"}),
 }
 
 
@@ -2124,7 +2127,7 @@ def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 24
+    assert len(gated) == 27
     assert not (gated & names)
     assert {
         "sys_session_list",

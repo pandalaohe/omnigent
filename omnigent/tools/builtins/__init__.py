@@ -90,6 +90,10 @@ from omnigent.tools.builtins.spawn import (
     SysSessionSendTool,
     SysSessionShareTool,
 )
+from omnigent.tools.builtins.task_board import (
+    SysAttentionTool,
+    SysTaskTool,
+)
 from omnigent.tools.builtins.timer import (
     SysTimerCancelTool,
     SysTimerSetTool,
@@ -116,6 +120,7 @@ __all__ = [
     "SysAgentDownloadTool",
     "SysAgentGetTool",
     "SysAgentListTool",
+    "SysAttentionTool",
     "SysCallAsyncTool",
     "SysCancelAsyncTool",
     "SysJournalReadTool",
@@ -146,6 +151,7 @@ __all__ = [
     "SysSessionShareTool",
     "SysSessionUnarchiveTool",
     "SysSessionUpdateTool",
+    "SysTaskTool",
     "SysTimerCancelTool",
     "SysTimerSetTool",
     "SysUserInboxListTool",
@@ -331,6 +337,8 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     # here so user specs cannot shadow it. Execution is runner-dispatched.
     "open_in_panel": None,
     "ui_open_file": None,
+    "sys_task": None,
+    "sys_attention": None,
 }
 
 # Hindsight long-term memory (optional ``hindsight`` extra). Registered only

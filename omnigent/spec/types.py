@@ -913,7 +913,9 @@ class ToolGroupsConfig:
     :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
         which share workspace files through the session's file store. Off by
         default.
-    :param task_board: Task-board, attention and schedule tools (``sys_schedule``).
+    :param task_board: ``sys_task``, ``sys_attention``, and ``sys_schedule`` for
+        native tasks, board queries, attention annotations, checklists, settings,
+        project coordinators, and schedule hub reminders.
     """
 
     browser: bool = True
