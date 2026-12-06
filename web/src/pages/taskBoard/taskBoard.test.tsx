@@ -725,6 +725,95 @@ it("drops answered IDs, shows uncounted placeholders and retries mismatched revi
   expect(waiting.getByRole("link", { name: /Details loading.*Session 0/ })).toBeTruthy();
   expect(screen.getByRole("button", { name: "6 Waiting on me" })).toBeTruthy();
 });
+it("counts reply-needed sessions alongside cards and shows review tiers without counting them", async () => {
+  enableBoard();
+  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+  mocks.sessions = [
+    { id: "reply", title: "Request a decision", status: "idle", reply_state: "needs_reply" },
+    { id: "done", title: "Delivered work", status: "idle", reply_state: "done_for_review" },
+    { id: "unclear", title: "Unclear outcome", status: "idle", reply_state: "unknown" },
+    { id: "worker", title: "Background work", status: "idle", reply_state: "background_running" },
+    {
+      id: "child-tier",
+      title: "Child question",
+      status: "idle",
+      parent_session_id: "reply",
+      reply_state: "needs_reply",
+    },
+    {
+      id: "archived-tier",
+      title: "Archived question",
+      status: "idle",
+      archived: true,
+      reply_state: "needs_reply",
+    },
+    {
+      id: "card",
+      title: "Confirm the upload",
+      status: "waiting",
+      pending_approval_ids: ["upload"],
+      pending_elicitation_key: "upload",
+    },
+  ];
+  mocks.prompts.card = [{ elicitation_id: "upload", params: { message: "Approve the upload?" } }];
+  mocks.promptRevisions.card = "upload";
+  renderBoard();
+
+  fireEvent.click(await screen.findByRole("button", { name: "2 Waiting on me" }));
+  const waiting = within(screen.getByRole("region", { name: "Waiting on me" }));
+  expect(waiting.getByRole("link", { name: /Approve the upload/ })).toHaveAttribute(
+    "href",
+    "/c/card?elicitation=upload",
+  );
+  expect(
+    waiting.getByRole("link", {
+      name: /Request a decision.*Waiting for your reply.*Go to request/,
+    }),
+  ).toHaveAttribute("href", "/c/reply");
+  expect(
+    waiting.getByRole("link", { name: /Delivered work.*Ready for your review/ }),
+  ).toHaveAttribute("href", "/c/done");
+  expect(
+    waiting.getByRole("link", { name: /Unclear outcome.*Ready for your review/ }),
+  ).toHaveAttribute("href", "/c/unclear");
+  expect(
+    waiting.queryByRole("link", { name: /Background work|Child question|Archived question/ }),
+  ).toBeNull();
+  const tree = within(await screen.findByRole("region", { name: "Sessions" }));
+  expect(tree.getAllByText("Waiting for your reply")).toHaveLength(1);
+  expect(tree.getAllByText("Ready for your review")).toHaveLength(2);
+  expect(tree.getByText("Child question")).toBeVisible();
+  expect(tree.getByText("Background work")).toBeVisible();
+
+  // A list refresh can clear the tier without changing a session's updated_at.
+  mocks.sessions[0].reply_state = null;
+  mocks.sessions[6].pending_approval_ids = [];
+  act(() => sockets.at(-1)?.onmessage?.({ data: JSON.stringify({ type: "changed" }) }));
+  await screen.findByRole("button", { name: "0 Waiting on me" });
+  expect(waiting.getByRole("link", { name: /Delivered work/ })).toBeVisible();
+  expect(waiting.queryByRole("link", { name: /Request a decision/ })).toBeNull();
+  expect(tree.queryByText("Waiting for your reply")).toBeNull();
+});
+
+it("hides both reply tiers with the preference off even when the session list carries them", async () => {
+  enableBoard();
+  mocks.sessions = [
+    { id: "reply", title: "Request a decision", status: "idle", reply_state: "needs_reply" },
+    { id: "done", title: "Delivered work", status: "idle", reply_state: "done_for_review" },
+  ];
+  renderBoard();
+
+  const tree = within(await screen.findByRole("region", { name: "Sessions" }));
+  expect(await tree.findByText("Request a decision")).toBeVisible();
+  expect(tree.getByText("Delivered work")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "0 Waiting on me" }));
+  expect(
+    within(screen.getByRole("region", { name: "Waiting on me" })).queryByRole("link"),
+  ).toBeNull();
+  expect(tree.queryByText("Waiting for your reply")).toBeNull();
+  expect(tree.queryByText("Ready for your review")).toBeNull();
+});
+
 it("keeps native sessions usable with no source and retries a failed source read", async () => {
   enableBoard();
   mocks.tasks.mockResolvedValue(Response.json({}, { status: 503 }));

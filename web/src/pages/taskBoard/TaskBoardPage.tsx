@@ -111,8 +111,16 @@ function TaskBoardContent({
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
   const prompts = useBoardPromptSessions(sessions);
-  const attention = boardAttention(tasks, prompts.sessions, silentIds);
-  const waiting = attention.waiting.filter((row) => !row.placeholder).length,
+  const attention = boardAttention(
+    tasks,
+    prompts.sessions,
+    silentIds,
+    undefined,
+    preferences.replyTier,
+  );
+  const waiting = attention.waiting.filter(
+      (row) => !row.placeholder && row.state !== "forReview",
+    ).length,
     exceptions = attention.anomalies.length;
   const running = attention.running;
   const selectedRows =
@@ -364,6 +372,7 @@ function TaskBoardContent({
             <TaskBoardSessions
               sessions={sessions}
               tasks={tasks}
+              replyTier={preferences.replyTier}
               sourceCaches={tasksQuery.data?.sourceCaches}
               sidePanel={sidePanel}
               onView={(view) => updatePreferences({ view })}

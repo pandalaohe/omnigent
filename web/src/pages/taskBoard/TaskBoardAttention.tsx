@@ -47,6 +47,9 @@ export function TaskBoardAttention({
   });
   if (orderable)
     entries.sort((left, right) => {
+      const reviewOrder =
+        Number(left.row.state === "forReview") - Number(right.row.state === "forReview");
+      if (reviewOrder) return reviewOrder;
       const newest = (right.row.at ?? 0) - (left.row.at ?? 0);
       if (order === "byTime") return newest;
       if (order === "byHost") return left.host.localeCompare(right.host) || newest;
@@ -111,7 +114,7 @@ export function TaskBoardAttention({
                       {t("detail.ago", { time: t("detail.toolMinutes", { count: minutes }) })}
                     </time>
                   )}
-                  {row.elicitationId && row.session && (
+                  {row.session && (row.elicitationId || row.state === "needsReply") && (
                     <span className="tb-attention-request">{t("actions.goHandle")}</span>
                   )}
                   <ChevronRightIcon size={14} aria-hidden="true" />
