@@ -99,6 +99,7 @@ def _make_conv(
     cid: str,
     *,
     host_id: str | None = None,
+    runner_id: str | None = None,
     parent_id: str | None = None,
     project_id: str | None = None,
     archived: bool = False,
@@ -109,6 +110,7 @@ def _make_conv(
         title=f"Session {cid}",
         conversation_id=cid,
         host_id=host_id,
+        runner_id=runner_id,
         workspace="/opt/work/project" if host_id else None,
         parent_conversation_id=parent_id,
         project_id=project_id,
@@ -685,7 +687,7 @@ async def test_sys_schedule_tool_registration_permissions_catalog_and_dispatch(
     uri = f"sqlite:///{tmp_path / 'dispatch.db'}"
     app = _build_app(uri, tmp_path)
     sid = "88888888888888888888888888888888"
-    _make_conv(app.state.conversation_store, sid)
+    _make_conv(app.state.conversation_store, sid, runner_id="runner-test")
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
