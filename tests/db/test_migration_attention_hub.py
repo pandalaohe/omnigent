@@ -124,3 +124,33 @@ def test_attention_hub_lineage_single_head(db_uri: str) -> None:
     rev = script.get_revision(_REVISION)
     assert rev is not None
     assert rev.down_revision == _PREVIOUS
+
+
+def test_attention_hub_upgrade_repairs_missing_inbox_system_owners(db_uri: str) -> None:
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from tests.db.test_migration_usage_hours import _alembic_command
+
+    engine = get_or_create_engine(db_uri)
+    migration_engine = (
+        engine.execution_options(isolation_level="SERIALIZABLE")
+        if engine.dialect.name == "cockroachdb"
+        else engine
+    )
+    # Simulate a database stamped at a82c20261206 before inbox_system_owners was added there.
+    _alembic_command(db_uri, migration_engine, "downgrade", _PREVIOUS)
+    with engine.begin() as conn:
+        if sa.inspect(conn).has_table("inbox_system_owners"):
+            conn.execute(sa.text("DROP TABLE inbox_system_owners"))
+    assert not sa.inspect(engine).has_table("inbox_system_owners")
+
+    _alembic_command(db_uri, migration_engine, "upgrade", _REVISION)
+    assert sa.inspect(engine).has_table("inbox_system_owners")
+
+    store = SqlAlchemyInboxItemStore(db_uri)
+    notice = store.create_system(
+        "alice",
+        title="Repaired owner lock",
+        body_md="System notice after a83 repair",
+        dedupe_key="repair-check",
+    )
+    assert notice.origin == "system"

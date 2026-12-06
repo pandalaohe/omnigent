@@ -417,3 +417,173 @@ def test_housekeeping_prunes_old_deliveries_reminders_and_attention_events(db_ur
     assert hub.get_delivery("alice", d_new.id) is not None
     assert reminders.get("alice", r_old.id) is None
     assert reminders.get("alice", r_new.id) is not None
+
+
+def test_one_shot_cancel_cancels_already_enqueued_pending_delivery(db_uri: str) -> None:
+    hub = AttentionHub(db_uri)
+    reminders = ReminderStore(db_uri, hub=hub)
+    t_due = _utc(10, 5)
+    rem = reminders.create(
+        "alice",
+        "user:alice",
+        target="user",
+        text="one-shot reminder",
+        when={"at": t_due},
+        now=_utc(9, 0),
+    )
+    created = reminders.advance_and_enqueue(rem, now=t_due, window_minutes=30)
+    assert created is not None
+    # One-shot is already inactive after advancing, while its delivery is still pending.
+    after_fire = reminders.get("alice", rem.id)
+    assert after_fire is not None and after_fire.active is False
+    pending = hub.get_delivery("alice", created.id)
+    assert pending is not None and pending.state == "pending"
+
+    reminders.cancel("alice", rem.id, now=t_due + 10)
+    cancelled = hub.get_delivery("alice", created.id)
+    assert cancelled is not None and cancelled.state == "cancelled"
+
+
+def test_concurrent_reminder_create_respects_200_active_cap(db_uri: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.server.attention.reminders import MAX_ACTIVE_REMINDERS_PER_OWNER
+
+    hub = AttentionHub(db_uri)
+    reminders = ReminderStore(db_uri, hub=hub)
+    now = _utc(10, 0)
+    for idx in range(MAX_ACTIVE_REMINDERS_PER_OWNER - 1):
+        reminders.create(
+            "caprace",
+            "user:caprace",
+            target="user",
+            text=f"existing-{idx}",
+            when={"at": now + 3600 + idx},
+            now=now,
+        )
+
+    def _try_create(idx: int) -> str:
+        try:
+            reminders.create(
+                "caprace",
+                "user:caprace",
+                target="user",
+                text=f"race-{idx}",
+                when={"at": now + 7200 + idx},
+                now=now,
+            )
+            return "ok"
+        except ReportError as exc:
+            assert exc.status == 409
+            return "limit"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_try_create, range(4)))
+
+    assert results.count("ok") == 1
+    assert results.count("limit") == 3
+    assert len(reminders.list("caprace")) == MAX_ACTIVE_REMINDERS_PER_OWNER
+
+
+def test_expired_pending_and_reclaimable_leases_cannot_be_claimed(db_uri: str) -> None:
+    hub = AttentionHub(db_uri)
+    t0 = _utc(8, 0)
+    t_stale = t0 + 25 * 3600
+
+    d_pending = hub.enqueue("alice", "user", "reminder", "stale pending", due_at=t0, now=t0)
+    d_leased = hub.enqueue("alice", "user", "reminder", "stale leased", due_at=t0, now=t0)
+    d_decision = hub.enqueue(
+        "alice", "user", "star", "stale decision", due_at=t0, urgency="decision", now=t0
+    )
+    # Lease d_leased with an expiry before t_stale.
+    hub.claim_group(0, [d_leased.id], lease_owner="r1", lease_seconds=60, now=t0 + 1800)
+
+    # Normal rows past 24h are excluded from candidates and claims; decision stays claimable.
+    due_ids = {d.id for d in hub.list_due_wake_candidates(t_stale)}
+    assert d_pending.id not in due_ids
+    assert d_leased.id not in due_ids
+    assert d_decision.id in due_ids
+
+    _, claimed = hub.claim_group(
+        0, [d_pending.id, d_leased.id, d_decision.id], lease_owner="r2", now=t_stale
+    )
+    assert [d.id for d in claimed] == [d_decision.id]
+
+    expired = hub.expire_stale(t_stale)
+    assert expired == 2
+    d1 = hub.get_delivery("alice", d_pending.id)
+    d2 = hub.get_delivery("alice", d_leased.id)
+    assert d1 is not None and d1.state == "expired"
+    assert d2 is not None and d2.state == "expired" and d2.lease_token is None
+
+
+def test_split_user_inbox_batches_preserves_all_20_reminders_under_12kb(db_uri: str) -> None:
+    from omnigent.server.attention.hub import MAX_USER_INBOX_BODY_BYTES, split_user_inbox_batches
+
+    hub = AttentionHub(db_uri)
+    now = _utc(10, 0)
+    deliveries = [
+        hub.enqueue(
+            "alice",
+            "user",
+            "reminder",
+            f"item-{idx:02d}-" + ("x" * 900),
+            due_at=now + idx,
+            now=now,
+        )
+        for idx in range(20)
+    ]
+    chunks = split_user_inbox_batches(deliveries)
+    assert len(chunks) >= 2
+    seen_ids: set[str] = set()
+    combined_bodies = []
+    for chunk_items, _title, body in chunks:
+        assert len(body.encode("utf-8")) <= MAX_USER_INBOX_BODY_BYTES
+        seen_ids.update(item.id for item in chunk_items)
+        combined_bodies.append(body)
+    assert seen_ids == {d.id for d in deliveries}
+    joined = "\n".join(combined_bodies)
+    for idx in range(20):
+        assert f"item-{idx:02d}-" in joined
+
+
+def test_paged_due_scans_advance_past_unowned_backlog(db_uri: str) -> None:
+    hub = AttentionHub(db_uri)
+    reminders = ReminderStore(db_uri, hub=hub)
+    now = _utc(10, 0)
+    for idx in range(5):
+        reminders.create(
+            "alice",
+            "user:alice",
+            target="user",
+            text=f"r-{idx}",
+            when={"at": now - 100 + idx},
+            now=now - 200,
+        )
+        hub.enqueue("alice", "user", "reminder", f"d-{idx}", due_at=now - 100 + idx, now=now - 200)
+
+    r_page1 = reminders.list_due_reminders(now, limit=2)
+    assert len(r_page1) == 2
+    assert r_page1[-1].next_due_at is not None
+    r_page2 = reminders.list_due_reminders(
+        now, limit=2, after=(r_page1[-1].next_due_at, r_page1[-1].id)
+    )
+    assert len(r_page2) == 2
+    assert r_page2[-1].next_due_at is not None
+    r_page3 = reminders.list_due_reminders(
+        now, limit=2, after=(r_page2[-1].next_due_at, r_page2[-1].id)
+    )
+    assert len(r_page3) == 1
+    assert len({r.id for r in r_page1 + r_page2 + r_page3}) == 5
+
+    d_page1 = hub.list_due_wake_candidates(now, limit=2)
+    assert len(d_page1) == 2
+    d_page2 = hub.list_due_wake_candidates(
+        now, limit=2, after=(d_page1[-1].window_at, d_page1[-1].created_at, d_page1[-1].id)
+    )
+    assert len(d_page2) == 2
+    d_page3 = hub.list_due_wake_candidates(
+        now, limit=2, after=(d_page2[-1].window_at, d_page2[-1].created_at, d_page2[-1].id)
+    )
+    assert len(d_page3) == 1
+    assert len({d.id for d in d_page1 + d_page2 + d_page3}) == 5

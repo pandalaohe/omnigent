@@ -2493,7 +2493,13 @@ def register_events_routes(
             answer_id = body.data.pop("workflow_answer", None)
             # Only the server's own notices and a bound runner may mark a runtime notice.
             claimed_notice = body.data.pop("runtime_notice", None) is True
-            if (claimed_notice and _has_bound_runner_authority(request, conv)) or (
+            if (
+                claimed_notice
+                and (
+                    _has_bound_runner_authority(request, conv)
+                    or isinstance(request, StartupInputContext)
+                )
+            ) or (
                 isinstance(request, Request) and getattr(request.state, "runtime_notice", False)
             ):
                 body.data["runtime_notice"] = True
@@ -3197,6 +3203,7 @@ def register_events_routes(
             or body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE, _CLEAR_TYPE)
         ) and not (
             (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
+            or body.data.get("runtime_notice") is True
             or (isinstance(request, StartupInputContext) and request.recovery_id is not None)
         ):
             from omnigent.server.turn_recovery import cancel_turn_recovery

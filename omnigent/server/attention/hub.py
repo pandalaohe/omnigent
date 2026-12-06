@@ -30,6 +30,8 @@ from omnigent.db.utils import (
 from omnigent.server.task_board.models import ReportError
 from omnigent.server.task_board.references import parse_ref
 from omnigent.server.task_board.settings import PersonalAttentionSettings
+from omnigent.stores.inbox_item_store import InboxItemStore
+from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 
 DELIVERY_KINDS = frozenset(
     {"reminder", "condition", "stall", "star", "star_list", "digest", "done_unticked"}
@@ -208,39 +210,71 @@ def format_wake_batch(batch: Sequence[Delivery], slot: float, timezone_name: str
     return "\n".join(lines)
 
 
-def format_user_inbox_batch(batch: Sequence[Delivery]) -> tuple[str, str]:
-    """Format a user-targeted delivery batch for system Inbox posting within the 12 KB limit."""
-    ordered = sorted(batch, key=lambda item: (item.due_at, item.created_at, item.id))
+def _truncate_utf8(text: str, limit: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    return encoded[: max(0, limit - 4)].decode("utf-8", errors="ignore") + "…"
+
+
+def _format_user_inbox_chunk(ordered: Sequence[Delivery]) -> tuple[str, str]:
     if len(ordered) == 1:
         item = ordered[0]
         title = f"Attention {item.kind}"
-        if item.ref:
-            body = f"[{item.kind}] `{item.ref}`: {item.text}"
-        else:
-            body = item.text
-        encoded = body.encode("utf-8")
-        if len(encoded) > MAX_USER_INBOX_BODY_BYTES:
-            body = encoded[: MAX_USER_INBOX_BODY_BYTES - 16].decode("utf-8", errors="ignore") + "…"
-        return title, body
+        body = f"[{item.kind}] `{item.ref}`: {item.text}" if item.ref else item.text
+        return title, _truncate_utf8(body, MAX_USER_INBOX_BODY_BYTES)
+    lines = [
+        f"- [{item.kind}] `{item.ref}`: {item.text}"
+        if item.ref
+        else f"- [{item.kind}] {item.text}"
+        for item in ordered
+    ]
+    return f"Attention updates ({len(ordered)})", "\n".join(lines)
 
-    title = f"Attention updates ({len(ordered)})"
-    kept: list[str] = []
+
+def split_user_inbox_batches(
+    batch: Sequence[Delivery],
+) -> list[tuple[list[Delivery], str, str]]:
+    """Split user deliveries into Inbox-sized chunks so no delivery is silently omitted."""
+    ordered = sorted(batch, key=lambda item: (item.due_at, item.created_at, item.id))
+    if not ordered:
+        return []
+    chunks: list[tuple[list[Delivery], str, str]] = []
+    current: list[Delivery] = []
     used_bytes = 0
-    for index, item in enumerate(ordered):
+    for item in ordered:
         line = (
             f"- [{item.kind}] `{item.ref}`: {item.text}"
             if item.ref
             else f"- [{item.kind}] {item.text}"
         )
-        line_bytes = len((line + "\n").encode("utf-8"))
-        remaining = len(ordered) - index
-        trailer_budget = len(f"+{remaining} more".encode()) + 2
-        if used_bytes + line_bytes + trailer_budget > MAX_USER_INBOX_BODY_BYTES:
-            kept.append(f"+{remaining} more")
-            break
-        kept.append(line)
-        used_bytes += line_bytes
-    return title, "\n".join(kept)
+        line_bytes = len(line.encode("utf-8"))
+        sep = 1 if current else 0
+        if current and used_bytes + sep + line_bytes > MAX_USER_INBOX_BODY_BYTES:
+            title, body = _format_user_inbox_chunk(current)
+            chunks.append((current, title, body))
+            current = []
+            used_bytes = 0
+            sep = 0
+        if not current and line_bytes > MAX_USER_INBOX_BODY_BYTES:
+            title, body = _format_user_inbox_chunk([item])
+            chunks.append(([item], title, body))
+            continue
+        current.append(item)
+        used_bytes += sep + line_bytes
+    if current:
+        title, body = _format_user_inbox_chunk(current)
+        chunks.append((current, title, body))
+    return chunks
+
+
+def format_user_inbox_batch(batch: Sequence[Delivery]) -> tuple[str, str]:
+    """Format a user-targeted delivery batch for system Inbox posting within the 12 KB limit."""
+    chunks = split_user_inbox_batches(batch)
+    if not chunks:
+        return "Attention updates (0)", ""
+    _, title, body = chunks[0]
+    return title, body
 
 
 def validate_target(target: str) -> str:
@@ -263,7 +297,7 @@ class AttentionHub:
             self._engine, query_name_prefix="attention_hub"
         )
         self._writes = make_named_managed_session_maker(
-            self._engine, query_name_prefix="attention_hub"
+            self._engine, query_name_prefix="attention_hub", immediate=True
         )
 
     def enqueue(
@@ -523,8 +557,14 @@ class AttentionHub:
         return run_write_transaction(self._writes, "attention_delivery_cancel_reminder", write)
 
     def list_due_wake_candidates(
-        self, now: float, *, all_workspaces: bool = True, limit: int = 200
+        self,
+        now: float,
+        *,
+        all_workspaces: bool = True,
+        limit: int = 200,
+        after: tuple[float, float, str] | None = None,
     ) -> list[Delivery]:
+        cutoff = float(now) - EXPIRY_SECONDS
         with self._reads("attention_delivery_due_candidates") as session:
             claimable_state = or_(
                 SqlAttentionDelivery.state == "pending",
@@ -544,14 +584,35 @@ class AttentionHub:
                     SqlAttentionDelivery.window_at <= now,
                 ),
             )
+            not_expired = or_(
+                SqlAttentionDelivery.urgency == "decision",
+                SqlAttentionDelivery.due_at > cutoff,
+            )
             stmt = select(SqlAttentionDelivery).where(
                 SqlAttentionDelivery.mode == "wake",
                 claimable_state,
                 SqlAttentionDelivery.next_attempt_at <= now,
                 due_filter,
+                not_expired,
             )
             if not all_workspaces:
                 stmt = stmt.where(SqlAttentionDelivery.workspace_id == current_workspace_id())
+            if after is not None:
+                after_window, after_created, after_id = after
+                stmt = stmt.where(
+                    or_(
+                        SqlAttentionDelivery.window_at > after_window,
+                        and_(
+                            SqlAttentionDelivery.window_at == after_window,
+                            SqlAttentionDelivery.created_at > after_created,
+                        ),
+                        and_(
+                            SqlAttentionDelivery.window_at == after_window,
+                            SqlAttentionDelivery.created_at == after_created,
+                            SqlAttentionDelivery.id > after_id,
+                        ),
+                    )
+                )
             stmt = stmt.order_by(
                 SqlAttentionDelivery.window_at,
                 SqlAttentionDelivery.created_at,
@@ -572,6 +633,7 @@ class AttentionHub:
         if not delivery_ids:
             return "", []
         ts = time.time() if now is None else float(now)
+        cutoff = ts - EXPIRY_SECONDS
         token = uuid.uuid4().hex
         until = ts + lease_seconds
 
@@ -594,6 +656,10 @@ class AttentionHub:
                     SqlAttentionDelivery.window_at <= ts,
                 ),
             )
+            not_expired = or_(
+                SqlAttentionDelivery.urgency == "decision",
+                SqlAttentionDelivery.due_at > cutoff,
+            )
             session.execute(
                 update(SqlAttentionDelivery)
                 .where(
@@ -603,6 +669,7 @@ class AttentionHub:
                     claimable,
                     SqlAttentionDelivery.next_attempt_at <= ts,
                     due_filter,
+                    not_expired,
                 )
                 .values(
                     state="leased",
@@ -787,6 +854,40 @@ class AttentionHub:
             candidate += step
         return candidate
 
+    def prepare_dispatch(
+        self,
+        ids: Sequence[str],
+        token: str,
+        batch_id: str,
+        *,
+        lease_seconds: int = 120,
+        now: float | None = None,
+    ) -> int:
+        """Persist ``batch_id`` and renew lease via CAS before posting a wake batch."""
+        if not ids:
+            return 0
+        workspace_id = current_workspace_id()
+        ts = time.time() if now is None else float(now)
+        until = ts + lease_seconds
+
+        def write(session: Session) -> int:
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.state == "leased",
+                        SqlAttentionDelivery.lease_token == token,
+                    )
+                    .values(batch_id=batch_id, lease_until=until, updated_at=ts)
+                ),
+            )
+            return int(result.rowcount or 0)
+
+        return run_write_transaction(self._writes, "attention_delivery_prepare_dispatch", write)
+
     def release(
         self,
         ids: Sequence[str],
@@ -795,6 +896,7 @@ class AttentionHub:
         window_at: float | None = None,
         next_attempt_at: float | None = None,
         new_target: str | None = None,
+        clear_batch_id: bool = False,
         now: float | None = None,
     ) -> int:
         """Release a lease back to ``pending`` without incrementing attempts (CAS on token)."""
@@ -809,6 +911,8 @@ class AttentionHub:
             "lease_until": None,
             "updated_at": ts,
         }
+        if clear_batch_id:
+            values["batch_id"] = None
         if window_at is not None:
             values["window_at"] = float(window_at)
         if next_attempt_at is not None:
@@ -835,12 +939,69 @@ class AttentionHub:
 
         return run_write_transaction(self._writes, "attention_delivery_release", write)
 
-    def fail_leased(self, ids: Sequence[str], token: str, *, now: float | None = None) -> int:
-        """Mark leased deliveries ``failed`` via compare-and-set on the lease token."""
+    def _same_engine_inbox(
+        self, inbox_item_store: InboxItemStore | None
+    ) -> SqlAlchemyInboxItemStore | None:
+        if (
+            isinstance(inbox_item_store, SqlAlchemyInboxItemStore)
+            and inbox_item_store._engine is self._engine
+        ):
+            return inbox_item_store
+        return None
+
+    def fail_leased(
+        self,
+        ids: Sequence[str],
+        token: str,
+        *,
+        now: float | None = None,
+        inbox_item_store: InboxItemStore | None = None,
+        inbox_owner_id: str | None = None,
+        inbox_title: str | None = None,
+        inbox_body_md: str | None = None,
+        inbox_dedupe_key: str | None = None,
+    ) -> int:
+        """Mark leased deliveries ``failed`` via CAS, optionally writing an Inbox notice."""
         if not ids:
             return 0
         workspace_id = current_workspace_id()
         ts = time.time() if now is None else float(now)
+        want_inbox = (
+            inbox_item_store is not None
+            and inbox_owner_id is not None
+            and inbox_title is not None
+            and inbox_body_md is not None
+            and inbox_dedupe_key is not None
+        )
+        same_engine = self._same_engine_inbox(inbox_item_store) if want_inbox else None
+
+        if want_inbox and same_engine is None:
+            # Split database or non-SQL Inbox store: verify lease is still active,
+            # persist the deduplicated Inbox notice first so failures stay retryable.
+            with self._reads("attention_delivery_fail_check") as session:
+                held = session.scalar(
+                    select(func.count())
+                    .select_from(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.state == "leased",
+                        SqlAttentionDelivery.lease_token == token,
+                    )
+                )
+            if not held:
+                return 0
+            assert inbox_item_store is not None
+            assert inbox_owner_id is not None
+            assert inbox_title is not None
+            assert inbox_body_md is not None
+            assert inbox_dedupe_key is not None
+            inbox_item_store.create_system(
+                inbox_owner_id,
+                title=inbox_title,
+                body_md=inbox_body_md,
+                dedupe_key=inbox_dedupe_key,
+            )
 
         def write(session: Session) -> int:
             result = cast(
@@ -862,9 +1023,97 @@ class AttentionHub:
                     )
                 ),
             )
-            return int(result.rowcount or 0)
+            changed = int(result.rowcount or 0)
+            if changed > 0 and same_engine is not None:
+                assert inbox_owner_id is not None
+                assert inbox_title is not None
+                assert inbox_body_md is not None
+                assert inbox_dedupe_key is not None
+                same_engine.create_system_in_transaction(
+                    session,
+                    user_id=inbox_owner_id,
+                    title=inbox_title,
+                    body_md=inbox_body_md,
+                    dedupe_key=inbox_dedupe_key,
+                )
+            return changed
 
         return run_write_transaction(self._writes, "attention_delivery_fail", write)
+
+    def finalize_user_inbox_chunk(
+        self,
+        ids: Sequence[str],
+        token: str,
+        *,
+        batch_id: str,
+        inbox_item_store: InboxItemStore,
+        owner_id: str,
+        title: str,
+        body_md: str,
+        dedupe_key: str,
+        now: float | None = None,
+    ) -> int:
+        """Write one user Inbox chunk and mark its exact rows delivered (atomic on shared DB)."""
+        if not ids:
+            return 0
+        workspace_id = current_workspace_id()
+        ts = time.time() if now is None else float(now)
+        same_engine = self._same_engine_inbox(inbox_item_store)
+        if same_engine is None:
+            with self._reads("attention_delivery_inbox_check") as session:
+                held = session.scalar(
+                    select(func.count())
+                    .select_from(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.state == "leased",
+                        SqlAttentionDelivery.lease_token == token,
+                    )
+                )
+            if not held:
+                return 0
+            inbox_item_store.create_system(
+                owner_id,
+                title=title,
+                body_md=body_md,
+                dedupe_key=dedupe_key,
+            )
+
+        def write(session: Session) -> int:
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.state == "leased",
+                        SqlAttentionDelivery.lease_token == token,
+                    )
+                    .values(
+                        state="delivered",
+                        delivered_at=ts,
+                        batch_id=batch_id,
+                        lease_owner=None,
+                        lease_token=None,
+                        lease_until=None,
+                        updated_at=ts,
+                    )
+                ),
+            )
+            changed = int(result.rowcount or 0)
+            if changed > 0 and same_engine is not None:
+                same_engine.create_system_in_transaction(
+                    session,
+                    user_id=owner_id,
+                    title=title,
+                    body_md=body_md,
+                    dedupe_key=dedupe_key,
+                )
+            return changed
+
+        return run_write_transaction(self._writes, "attention_delivery_user_inbox", write)
 
     def finalize(
         self,
@@ -873,6 +1122,7 @@ class AttentionHub:
         forwarded: bool,
         *,
         batch_id: str | None = None,
+        preserve_batch_id: bool = False,
         now: float | None = None,
     ) -> int:
         """Finalize leased deliveries using compare-and-set on ``token``."""
@@ -880,7 +1130,7 @@ class AttentionHub:
             return 0
         workspace_id = current_workspace_id()
         ts = time.time() if now is None else float(now)
-        effective_batch = batch_id or f"b-{uuid.uuid4().hex}"
+        effective_batch = batch_id or uuid.uuid4().hex
 
         def write(session: Session) -> int:
             if forwarded:
@@ -950,6 +1200,8 @@ class AttentionHub:
                             "lease_until": None,
                             "updated_at": ts,
                         }
+                    if not preserve_batch_id:
+                        values["batch_id"] = None
                 res = cast(
                     CursorResult[Any],
                     session.execute(
@@ -969,14 +1221,23 @@ class AttentionHub:
         return run_write_transaction(self._writes, "attention_delivery_finalize", write)
 
     def expire_stale(self, now: float, *, all_workspaces: bool = True) -> int:
-        """Expire pending non-decision wakes and ride-alongs older than 24 hours."""
-        cutoff = float(now) - EXPIRY_SECONDS
+        """Expire pending or reclaimably-leased non-decision wakes and ride-alongs past 24 h."""
+        ts = float(now)
+        cutoff = ts - EXPIRY_SECONDS
 
         def write(session: Session) -> int:
+            expirable_state = or_(
+                SqlAttentionDelivery.state == "pending",
+                and_(
+                    SqlAttentionDelivery.state == "leased",
+                    SqlAttentionDelivery.lease_until.is_not(None),
+                    SqlAttentionDelivery.lease_until <= ts,
+                ),
+            )
             stmt = (
                 update(SqlAttentionDelivery)
                 .where(
-                    SqlAttentionDelivery.state == "pending",
+                    expirable_state,
                     or_(
                         and_(
                             SqlAttentionDelivery.mode == "ride_along",
@@ -989,7 +1250,13 @@ class AttentionHub:
                         ),
                     ),
                 )
-                .values(state="expired", updated_at=float(now))
+                .values(
+                    state="expired",
+                    lease_owner=None,
+                    lease_token=None,
+                    lease_until=None,
+                    updated_at=ts,
+                )
             )
             if not all_workspaces:
                 stmt = stmt.where(SqlAttentionDelivery.workspace_id == current_workspace_id())

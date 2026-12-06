@@ -11,10 +11,18 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import CursorResult, and_, or_, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlAttentionReminder, current_workspace_id
+from omnigent.db.db_models import (
+    SqlAttentionDelivery,
+    SqlAttentionReminder,
+    SqlInboxSystemOwner,
+    current_workspace_id,
+)
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -36,6 +44,8 @@ from omnigent.server.scheduled.rrule import (
 )
 from omnigent.server.task_board.models import ReportError
 from omnigent.server.task_board.references import parse_ref
+from omnigent.stores.inbox_item_store import InboxItemStore
+from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 
 MAX_ACTIVE_REMINDERS_PER_OWNER = 200
 MIN_INTERVAL_MINUTES = 30
@@ -341,8 +351,48 @@ class ReminderStore:
             self._engine, query_name_prefix="attention_reminders"
         )
         self._writes = make_named_managed_session_maker(
-            self._engine, query_name_prefix="attention_reminders"
+            self._engine, query_name_prefix="attention_reminders", immediate=True
         )
+
+    @staticmethod
+    def _lock_owner_admission(session: Session, workspace_id: int, owner: str) -> None:
+        """Serialize per-owner active-reminder cap admission across concurrent connections."""
+        values = {"workspace_id": workspace_id, "user_id": owner}
+        dialect = session.get_bind().dialect.name
+        if dialect == "mysql":
+            session.execute(
+                mysql_insert(SqlInboxSystemOwner)
+                .values(**values)
+                .on_duplicate_key_update(workspace_id=workspace_id)
+            )
+        elif dialect == "sqlite":
+            session.execute(
+                sqlite_insert(SqlInboxSystemOwner).values(**values).on_conflict_do_nothing()
+            )
+        else:
+            session.execute(
+                pg_insert(SqlInboxSystemOwner)
+                .values(**values)
+                .on_conflict_do_update(
+                    index_elements=["workspace_id", "user_id"], set_={"user_id": owner}
+                )
+            )
+
+    def _active_cap_reached(self, session: Session, workspace_id: int, owner: str) -> bool:
+        self._lock_owner_admission(session, workspace_id, owner)
+        active_ids = list(
+            session.scalars(
+                select(SqlAttentionReminder.id)
+                .where(
+                    SqlAttentionReminder.workspace_id == workspace_id,
+                    SqlAttentionReminder.owner_id == owner,
+                    SqlAttentionReminder.active.is_(True),
+                )
+                .limit(MAX_ACTIVE_REMINDERS_PER_OWNER)
+                .with_for_update()
+            )
+        )
+        return len(active_ids) >= MAX_ACTIVE_REMINDERS_PER_OWNER
 
     def create(
         self,
@@ -367,19 +417,7 @@ class ReminderStore:
         workspace_id = current_workspace_id()
 
         def write(session: Session) -> Reminder:
-            active_count = (
-                session.scalar(
-                    select(func.count())
-                    .select_from(SqlAttentionReminder)
-                    .where(
-                        SqlAttentionReminder.workspace_id == workspace_id,
-                        SqlAttentionReminder.owner_id == owner,
-                        SqlAttentionReminder.active.is_(True),
-                    )
-                )
-                or 0
-            )
-            if active_count >= MAX_ACTIVE_REMINDERS_PER_OWNER:
+            if self._active_cap_reached(session, workspace_id, owner):
                 raise ReportError(
                     "limit_exceeded",
                     "reminders",
@@ -467,33 +505,20 @@ class ReminderStore:
         if active is not _UNSET and type(active) is not bool:
             raise ReportError("bad_value", "active", "active must be a boolean")
 
-        deactivated = False
-
         def write(session: Session) -> Reminder:
-            nonlocal deactivated
             row = session.scalar(
-                select(SqlAttentionReminder).where(
+                select(SqlAttentionReminder)
+                .where(
                     SqlAttentionReminder.workspace_id == workspace_id,
                     SqlAttentionReminder.owner_id == owner,
                     SqlAttentionReminder.id == reminder_id,
                 )
+                .with_for_update()
             )
             if row is None:
                 raise ReportError("not_found", "id", "Reminder not found", status=404)
             if active is True and not row.active:
-                active_count = (
-                    session.scalar(
-                        select(func.count())
-                        .select_from(SqlAttentionReminder)
-                        .where(
-                            SqlAttentionReminder.workspace_id == workspace_id,
-                            SqlAttentionReminder.owner_id == owner,
-                            SqlAttentionReminder.active.is_(True),
-                        )
-                    )
-                    or 0
-                )
-                if active_count >= MAX_ACTIVE_REMINDERS_PER_OWNER:
+                if self._active_cap_reached(session, workspace_id, owner):
                     raise ReportError(
                         "limit_exceeded",
                         "reminders",
@@ -515,9 +540,26 @@ class ReminderStore:
                 row.condition_ref = cond_ref
                 row.next_due_at = next_due
             if active is not _UNSET:
-                if row.active and not active:
-                    deactivated = True
+                if not active:
                     row.next_due_at = None
+                    # Cancel pending or not-yet-dispatched occurrences in the same
+                    # transaction, even when a one-shot already became inactive on fire.
+                    session.execute(
+                        update(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == workspace_id,
+                            SqlAttentionDelivery.owner_id == owner,
+                            SqlAttentionDelivery.reminder_id == reminder_id,
+                            SqlAttentionDelivery.state.in_(("pending", "leased")),
+                        )
+                        .values(
+                            state="cancelled",
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_until=None,
+                            updated_at=ts,
+                        )
+                    )
                 elif not row.active and active and when is _UNSET and row.next_due_at is None:
                     row.next_due_at = compute_next_due_at(
                         row.when, after=ts, created_at=row.created_at
@@ -527,16 +569,18 @@ class ReminderStore:
             session.flush()
             return _to_reminder(row)
 
-        updated = run_write_transaction(self._writes, "attention_reminder_update", write)
-        if deactivated:
-            self.hub.cancel_for_reminder(owner, reminder_id, now=ts)
-        return updated
+        return run_write_transaction(self._writes, "attention_reminder_update", write)
 
     def cancel(self, owner: str, reminder_id: str, *, now: float | None = None) -> Reminder:
         return self.update(owner, reminder_id, active=False, now=now)
 
     def list_due_reminders(
-        self, now: float, *, all_workspaces: bool = True, limit: int = 200
+        self,
+        now: float,
+        *,
+        all_workspaces: bool = True,
+        limit: int = 200,
+        after: tuple[float, str] | None = None,
     ) -> builtins.list[Reminder]:
         """List active non-condition reminders whose ``next_due_at <= now``."""
         with self._reads("attention_reminder_list_due") as session:
@@ -548,6 +592,17 @@ class ReminderStore:
             )
             if not all_workspaces:
                 stmt = stmt.where(SqlAttentionReminder.workspace_id == current_workspace_id())
+            if after is not None:
+                after_due, after_id = after
+                stmt = stmt.where(
+                    or_(
+                        SqlAttentionReminder.next_due_at > after_due,
+                        and_(
+                            SqlAttentionReminder.next_due_at == after_due,
+                            SqlAttentionReminder.id > after_id,
+                        ),
+                    )
+                )
             stmt = stmt.order_by(SqlAttentionReminder.next_due_at, SqlAttentionReminder.id).limit(
                 limit
             )
@@ -645,7 +700,50 @@ class ReminderStore:
         old_target: str,
         *,
         now: float,
+        inbox_item_store: InboxItemStore | None = None,
+        inbox_owner_id: str | None = None,
+        inbox_title: str | None = None,
+        inbox_body_md: str | None = None,
+        inbox_dedupe_key: str | None = None,
     ) -> bool:
+        want_inbox = (
+            inbox_item_store is not None
+            and inbox_owner_id is not None
+            and inbox_title is not None
+            and inbox_body_md is not None
+            and inbox_dedupe_key is not None
+        )
+        same_engine = (
+            inbox_item_store
+            if want_inbox
+            and isinstance(inbox_item_store, SqlAlchemyInboxItemStore)
+            and inbox_item_store._engine is self._engine
+            else None
+        )
+        if want_inbox and same_engine is None:
+            with self._reads("attention_reminder_dead_check") as session:
+                still_active = session.scalar(
+                    select(SqlAttentionReminder.id).where(
+                        SqlAttentionReminder.workspace_id == workspace_id,
+                        SqlAttentionReminder.id == reminder_id,
+                        SqlAttentionReminder.target == old_target,
+                        SqlAttentionReminder.active.is_(True),
+                    )
+                )
+            if still_active is None:
+                return False
+            assert inbox_item_store is not None
+            assert inbox_owner_id is not None
+            assert inbox_title is not None
+            assert inbox_body_md is not None
+            assert inbox_dedupe_key is not None
+            inbox_item_store.create_system(
+                inbox_owner_id,
+                title=inbox_title,
+                body_md=inbox_body_md,
+                dedupe_key=inbox_dedupe_key,
+            )
+
         def write(session: Session) -> bool:
             res = cast(
                 CursorResult[Any],
@@ -660,7 +758,20 @@ class ReminderStore:
                     .values(active=False, next_due_at=None, updated_at=now)
                 ),
             )
-            return int(res.rowcount or 0) == 1
+            changed = int(res.rowcount or 0) == 1
+            if changed and same_engine is not None:
+                assert inbox_owner_id is not None
+                assert inbox_title is not None
+                assert inbox_body_md is not None
+                assert inbox_dedupe_key is not None
+                same_engine.create_system_in_transaction(
+                    session,
+                    user_id=inbox_owner_id,
+                    title=inbox_title,
+                    body_md=inbox_body_md,
+                    dedupe_key=inbox_dedupe_key,
+                )
+            return changed
 
         return run_write_transaction(self._writes, "attention_reminder_deactivate_dead", write)
 

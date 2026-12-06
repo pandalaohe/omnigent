@@ -471,7 +471,8 @@ class ManagedStartupInputs:
                 cancel_generation = admitted_gen
             if not first and held_runner_id is None:
                 held_runner_id = current.runner_id
-        await cancel_turn_recovery(self.conversations, session_id)
+        if event.data.get("runtime_notice") is not True:
+            await cancel_turn_recovery(self.conversations, session_id)
         raw_id = event.data.get("stable_id")
         input_id = (
             initial_input_id(session_id)

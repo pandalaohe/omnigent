@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,8 +17,12 @@ from omnigent.db.db_models import SqlHost
 from omnigent.db.enum_codecs import encode_host_status
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker
 from omnigent.entities import Conversation
-from omnigent.errors import WrongReplicaError
-from omnigent.inner._acp_omnigent_mcp import _AGY_TOOL_PRIORITY_TIERS
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.inner._acp_omnigent_mcp import (
+    _AGY_MCP_CATALOG_BUDGET_BYTES,
+    _AGY_TOOL_PRIORITY_TIERS,
+    _fit_agy_mcp_catalog,
+)
 from omnigent.permission_tiers import (
     PermissionTier,
     ResolvedPath,
@@ -566,17 +569,71 @@ def test_schedule_rest_routes_merge_suggestions_tasks_scope_and_gate(
         assert gated_client.get("/v1/me/schedule").status_code == 404
 
 
-def test_tasks_api_key_allows_schedule_read_and_refuses_reminder_writes(tmp_path: Path) -> None:
-    from omnigent.server.auth import scope_allows
+def test_tasks_api_key_allows_schedule_read_and_refuses_reminder_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import APIRouter, FastAPI, Request
+    from fastapi.responses import JSONResponse
+
+    from omnigent.db.account_authority import account_authority_scope
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.api_key_store import UserApiKeyStore
+    from omnigent.server.auth import AccountAuthenticationMiddleware, scope_allows
+    from omnigent.server.routes.attention_schedule import add_attention_schedule_routes
+    from tests.server.routes.test_usage_read_auth import _provider
 
     assert scope_allows("tasks", "GET", "/v1/me/schedule") is True
     assert scope_allows("tasks", "POST", "/v1/me/schedule/reminders") is False
     assert scope_allows("tasks", "PATCH", "/v1/me/schedule/reminders") is False
     assert scope_allows("tasks", "DELETE", "/v1/me/schedule/reminders") is False
 
+    uri = f"sqlite:///{tmp_path / 'tasks-key.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    accounts = SqlAlchemyAccountStore(uri)
+    accounts.create_user_with_password("owner", "synthetic-hash")
+    key_store = UserApiKeyStore(uri)
+    with account_authority_scope(None, None):
+        _, token = key_store.create(
+            "owner", name="schedule-reader", scopes=("tasks",), expires_at=None, now=1
+        )
+    provider = _provider()
+    provider.set_account_check(accounts.accepts_generation)
+    provider.set_api_key_store(key_store.resolve, key_store.touch)
+
+    app = FastAPI()
+    app.state.conversation_store = SqlAlchemyConversationStore(uri)
+    app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(uri)
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_error(_request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"code": exc.code})
+
+    app.add_middleware(AccountAuthenticationMiddleware, auth_provider=provider)
+    router = APIRouter()
+    add_attention_schedule_routes(router, hub, reminders, provider)
+    app.include_router(router, prefix="/v1")
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", "")
+    with TestClient(
+        app, base_url="https://omni.example.test", headers={"Authorization": "Bearer " + token}
+    ) as client:
+        assert client.get("/v1/me/schedule").status_code == 200
+        assert client.post(
+            "/v1/me/schedule/reminders",
+            json={"target": "user", "text": "denied", "when": {"at": _utc(10, 0)}},
+        ).status_code in (401, 403)
+        assert client.patch(
+            "/v1/me/schedule/reminders", params={"id": "r-1"}, json={"text": "denied"}
+        ).status_code in (401, 403)
+        assert client.delete("/v1/me/schedule/reminders", params={"id": "r-1"}).status_code in (
+            401,
+            403,
+        )
+
 
 @pytest.mark.asyncio
 async def test_runtime_notice_skips_human_input_and_cancel_turn_recovery(tmp_path: Path) -> None:
+    from omnigent.server.host_load_queue import LABEL as HOST_LOAD_LABEL
     from omnigent.server.scheduled.fire import SCHEDULED_TASK_RUN_LABEL_KEY
 
     uri = f"sqlite:///{tmp_path / 'notice.db'}"
@@ -586,7 +643,7 @@ async def test_runtime_notice_skips_human_input_and_cancel_turn_recovery(tmp_pat
     _make_conv(
         conv_store,
         sid,
-        labels={SCHEDULED_TASK_RUN_LABEL_KEY: "run-abc"},
+        labels={SCHEDULED_TASK_RUN_LABEL_KEY: "run-abc", HOST_LOAD_LABEL: f"queued@{_HOST_A}"},
     )
     post_event = app.state.attention_post_event
     body = SessionEventInput(
@@ -604,8 +661,8 @@ async def test_runtime_notice_skips_human_input_and_cancel_turn_recovery(tmp_pat
         "omnigent.server.turn_recovery.cancel_turn_recovery", new_callable=AsyncMock
     ) as cancel_mock:
         req = PeerSweeper._synthetic_request(sid, app, runtime_notice=True)
-        with contextlib.suppress(Exception):
-            await post_event(req, sid, body, acting_user_id=RESERVED_USER_LOCAL)
+        ack = await post_event(req, sid, body, acting_user_id=RESERVED_USER_LOCAL)
+        assert ack["queued"] is True and ack["pending_id"]
         cancel_mock.assert_not_awaited()
         conv = conv_store.get_conversation(sid)
         assert conv is not None
@@ -615,9 +672,43 @@ async def test_runtime_notice_skips_human_input_and_cancel_turn_recovery(tmp_pat
         "omnigent.server.turn_recovery.cancel_turn_recovery", new_callable=AsyncMock
     ) as cancel_mock:
         req_human = PeerSweeper._synthetic_request(sid, app, runtime_notice=False)
-        with contextlib.suppress(Exception):
-            await post_event(req_human, sid, body, acting_user_id=RESERVED_USER_LOCAL)
-        cancel_mock.assert_awaited_once()
+        ack_human = await post_event(req_human, sid, body, acting_user_id=RESERVED_USER_LOCAL)
+        assert ack_human["queued"] is True and ack_human["pending_id"]
+        assert cancel_mock.await_count >= 1
+
+    # Held-input replay via StartupInputContext preserves server-saved runtime_notice
+    # without triggering cancel_turn_recovery.
+    from starlette.datastructures import Headers
+
+    from omnigent.server.startup_inputs import StartupInputContext
+
+    sid2 = "77777777777777777777777777777778"
+    _make_conv(conv_store, sid2, labels={SCHEDULED_TASK_RUN_LABEL_KEY: "run-def"})
+    replay_body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "[System: attention 09:30]\n- [reminder] hi"}
+            ],
+            "delivery_mode": "queue",
+            "runtime_notice": True,
+        },
+    )
+    with patch(
+        "omnigent.server.turn_recovery.cancel_turn_recovery", new_callable=AsyncMock
+    ) as cancel_mock:
+        replay_ctx = StartupInputContext(
+            app=app,
+            headers=Headers(),
+            user_id=RESERVED_USER_LOCAL,
+            input_id="a" * 32,
+            recovery_id=None,
+        )
+        with pytest.raises(OmnigentError) as exc_info:
+            await post_event(replay_ctx, sid2, replay_body, acting_user_id=RESERVED_USER_LOCAL)
+        assert exc_info.value.code == ErrorCode.RUNNER_UNAVAILABLE
+        cancel_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -646,11 +737,51 @@ async def test_sys_schedule_tool_registration_permissions_catalog_and_dispatch(
 
     assert "sys_schedule" in {s["name"] for s in build_native_relay_tool_schemas(None)}
 
-    # AGY catalog tier: optional settings tier beside sys_keep_warm_*, never core.
+    # AGY catalog tier: optional settings tier beside sys_keep_warm_*, never core,
+    # and the real catalog fitter stays within budget and sheds sys_schedule before core tools.
     assert "sys_schedule" not in CORE_TOOLS
     last_tier = _AGY_TOOL_PRIORITY_TIERS[-1]
     assert not last_tier.core
     assert "sys_schedule" in last_tier.patterns
+    full_catalog: list[dict[str, Any]] = [
+        dict(s["function"])
+        for s in ToolManager(AgentSpec(spec_version=1, skills_filter="none")).get_tool_schemas()
+    ]
+    from omnigent.inner._acp_omnigent_mcp import _advertised_tools, _prepare_tools
+
+    allowed = _prepare_tools(full_catalog, compact_for_agy=True)
+    advertised = _advertised_tools(allowed, compact_for_agy=True)
+    assert "sys_schedule" in {t["name"] for t in allowed}
+    assert "sys_schedule" not in {t["name"] for t in advertised}
+    # Under legacy budget pressure, sys_schedule is shed before core tools.
+    pressured_catalog = [
+        *full_catalog,
+        *(
+            {
+                "name": f"mcp__ext__tool_{idx:02d}",
+                "description": f"External tool {idx}",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        f"arg_{k}": {"type": "string", "description": "p" * 80} for k in range(12)
+                    },
+                },
+            }
+            for idx in range(50)
+        ),
+    ]
+    fitted = _fit_agy_mcp_catalog(pressured_catalog)
+    fitted_names = {t["name"] for t in fitted}
+    assert "sys_session_rename" in fitted_names
+    assert "sys_schedule" not in fitted_names
+    small_catalog = [
+        t for t in full_catalog if t["name"] in {"sys_session_rename", "sys_schedule"}
+    ]
+    small_fitted = _fit_agy_mcp_catalog(small_catalog)
+    assert len(json.dumps(small_fitted, separators=(",", ":")).encode("utf-8")) <= (
+        _AGY_MCP_CATALOG_BUDGET_BYTES
+    )
+    assert {t["name"] for t in small_fitted} == {"sys_session_rename", "sys_schedule"}
 
     # Permission tiers: list is READ; add/update/cancel are OTHER (denied in plan, allowed auto).
     assert plan_visible_tool_names(("sys_schedule",)) == ("sys_schedule",)
@@ -718,3 +849,471 @@ async def test_sys_schedule_tool_registration_permissions_catalog_and_dispatch(
             await _execute_schedule({"action": "cancel", "id": rid}, client, sid)
         )
         assert cancelled["reminder"]["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_dead_target_fallback_rejects_cross_owner_worked_by_and_successor(
+    tmp_path: Path,
+) -> None:
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    uri = f"sqlite:///{tmp_path / 'cross-owner.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+    perm_store = SqlAlchemyPermissionStore(uri)
+    inbox_store = SqlAlchemyInboxItemStore(uri)
+    board_store = TaskBoardStore(uri)
+
+    # Alice owns dead_sid; Bob owns bob_live_sid.
+    dead_sid = "11111111111111111111111111111111"
+    bob_live_sid = "22222222222222222222222222222222"
+    _make_conv(
+        conv_store,
+        dead_sid,
+        archived=True,
+        labels={"omnigent.succeeded_by": bob_live_sid},
+    )
+    _make_conv(conv_store, bob_live_sid)
+    perm_store.grant("alice", dead_sid, LEVEL_OWNER)
+    perm_store.grant("bob", bob_live_sid, LEVEL_OWNER)
+
+    # External feeder item owned by Alice carries a workedBy pointing at Bob's live session.
+    from omnigent.server.task_board.models import TaskBoardLimits, parse_report
+
+    board_store.write(
+        "alice",
+        "feeder",
+        parse_report(
+            json.dumps(
+                {
+                    "@type": "Group",
+                    "uid": "g-feeder-1",
+                    "updated": "2026-12-06T00:00:00Z",
+                    "entries": [
+                        {
+                            "@type": "Task",
+                            "uid": "t-1",
+                            "updated": "2026-12-06T00:00:00Z",
+                            "title": "Cross-owner ref",
+                            "omnigent.ai:workedBy": [
+                                {
+                                    "session": f"session:{bob_live_sid}",
+                                    "from": "2026-12-06T00:00:00Z",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ).encode("utf-8"),
+            "application/jscalendar+json",
+            TaskBoardLimits(),
+        ),
+    )
+
+    t0 = _utc(9, 0)
+    deliv = hub.enqueue(
+        "alice",
+        f"session:{dead_sid}",
+        "star",
+        "check cross-owner guard",
+        ref="feeder/t-1",
+        due_at=t0,
+        now=t0,
+    )
+    posted: list[tuple[str, str]] = []
+
+    async def _post(
+        _req: Any, sid: str, _body: SessionEventInput, **kwargs: Any
+    ) -> dict[str, Any]:
+        posted.append((sid, str(kwargs.get("acting_user_id"))))
+        return {"forwarded": True}
+
+    async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=perm_store,
+        inbox_item_store=inbox_store,
+        user_preferences_store=None,
+        task_board_store=board_store,
+        true_state=_idle,
+        post_event=_post,
+    )
+    await dispatcher.tick(now=t0 + 1800)
+
+    # Bob's session must NEVER receive Alice's wake; Alice receives a dead-target Inbox notice.
+    assert posted == []
+    after = hub.get_delivery("alice", deliv.id)
+    assert after is not None and after.state == "failed"
+    notice = inbox_store.get_by_dedupe_key("alice", f"dead-target:delivery:{deliv.id}")
+    assert notice is not None and notice.origin == "system"
+
+
+@pytest.mark.asyncio
+async def test_lost_ack_reconciles_via_stable_batch_id_without_double_post(
+    tmp_path: Path,
+) -> None:
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+
+    uri = f"sqlite:///{tmp_path / 'lost-ack.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+    sid = "33333333333333333333333333333333"
+    _make_conv(conv_store, sid)
+
+    t0 = _utc(10, 0)
+    deliv = hub.enqueue("alice", f"session:{sid}", "reminder", "once only", due_at=t0, now=t0)
+    calls: list[str] = []
+
+    async def _post_then_drop_ack(
+        _req: Any, target_sid: str, body: SessionEventInput, **_kwargs: Any
+    ) -> dict[str, Any]:
+        stable_id = str(body.data["stable_id"])
+        calls.append(stable_id)
+        # Simulate runner persisting the message before the HTTP ack is lost.
+        conv_store.append(
+            target_sid,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=f"attention_{stable_id}",
+                    stable_id=stable_id,
+                    data=MessageData(role="user", content=body.data["content"]),
+                )
+            ],
+        )
+        raise RuntimeError("simulated lost ack")
+
+    async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    dispatcher_a = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=None,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_post_then_drop_ack,
+        lease_owner="replica-a",
+    )
+    dispatcher_b = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=None,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_post_then_drop_ack,
+        lease_owner="replica-b",
+    )
+
+    # First tick posts, persists stable_id, then loses the ack -> backs off preserving batch_id.
+    await dispatcher_a.tick(now=t0 + 1800)
+    assert len(calls) == 1
+    mid = hub.get_delivery("alice", deliv.id)
+    assert mid is not None and mid.state == "pending" and mid.batch_id == calls[0]
+
+    # Second replica ticks after backoff: reconciles persisted stable_id WITHOUT posting again.
+    await dispatcher_b.tick(now=t0 + 1800 + 120)
+    assert len(calls) == 1
+    done = hub.get_delivery("alice", deliv.id)
+    assert done is not None and done.state == "delivered" and done.batch_id == calls[0]
+
+
+@pytest.mark.asyncio
+async def test_startup_held_pending_id_marks_delivered_with_single_owner(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'startup-hold.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+    sid = "44444444444444444444444444444444"
+    _make_conv(conv_store, sid)
+
+    t0 = _utc(10, 0)
+    deliv = hub.enqueue(
+        "alice", f"session:{sid}", "reminder", "held behind startup", due_at=t0, now=t0
+    )
+    calls = 0
+
+    async def _post_held(
+        _req: Any, _sid: str, _body: SessionEventInput, **_kwargs: Any
+    ) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"queued": True, "pending_id": "pending-xyz"}
+
+    async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=None,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_post_held,
+    )
+    stats = await dispatcher.tick(now=t0 + 1800)
+    assert stats["batches_delivered"] == 1
+    assert calls == 1
+    done = hub.get_delivery("alice", deliv.id)
+    assert done is not None and done.state == "delivered"
+
+    # Subsequent tick does not re-post.
+    await dispatcher.tick(now=t0 + 3600)
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_mixed_decision_and_normal_batch_does_not_let_normal_bypass_gates(
+    tmp_path: Path,
+) -> None:
+    uri = f"sqlite:///{tmp_path / 'mixed-batch.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+    sid = "55555555555555555555555555555555"
+    _make_conv(conv_store, sid)
+
+    # 23:00 UTC is inside default quiet hours (22:00-08:00), and runner is offline.
+    t_quiet = _utc(23, 0)
+    d_dec = hub.enqueue(
+        "alice",
+        f"session:{sid}",
+        "star",
+        "decision item",
+        due_at=t_quiet,
+        urgency="decision",
+        now=t_quiet,
+    )
+    d_norm = hub.enqueue(
+        "alice",
+        f"session:{sid}",
+        "reminder",
+        "normal item",
+        due_at=t_quiet - 1800,
+        urgency="normal",
+        now=t_quiet - 1800,
+    )
+    posted_texts: list[str] = []
+
+    async def _post(
+        _req: Any, _sid: str, body: SessionEventInput, **_kwargs: Any
+    ) -> dict[str, Any]:
+        posted_texts.append(body.data["content"][0]["text"])
+        return {"forwarded": True}
+
+    async def _cold_idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", False)
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=None,
+        user_preferences_store=None,
+        true_state=_cold_idle,
+        post_event=_post,
+    )
+    await dispatcher.tick(now=t_quiet)
+
+    assert len(posted_texts) == 1
+    assert "decision item" in posted_texts[0]
+    assert "normal item" not in posted_texts[0]
+    after_dec = hub.get_delivery("alice", d_dec.id)
+    after_norm = hub.get_delivery("alice", d_norm.id)
+    assert after_dec is not None and after_dec.state == "delivered"
+    assert after_norm is not None and after_norm.state == "pending"
+
+
+@pytest.mark.asyncio
+async def test_dead_target_inbox_failure_does_not_lose_delivery_or_reminder(
+    tmp_path: Path,
+) -> None:
+    uri = f"sqlite:///{tmp_path / 'dead-atomic.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+    inbox_store = SqlAlchemyInboxItemStore(uri)
+    dead_sid = "66666666666666666666666666666666"
+    _make_conv(conv_store, dead_sid, archived=True)
+
+    t0 = _utc(9, 0)
+    rem = reminders.create(
+        "alice",
+        "user:alice",
+        target=f"session:{dead_sid}",
+        text="dead rem",
+        when={"at": t0},
+        now=t0 - 60,
+    )
+    deliv = hub.enqueue("alice", f"session:{dead_sid}", "star", "dead deliv", due_at=t0, now=t0)
+
+    async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"forwarded": True}
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=inbox_store,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_noop,
+    )
+
+    # First tick fails inside create_system_in_transaction -> transaction rolls back completely.
+    with patch.object(
+        inbox_store, "create_system_in_transaction", side_effect=RuntimeError("transient db error")
+    ):
+        await dispatcher.tick(now=t0 + 1800)
+
+    rem_after_err = reminders.get("alice", rem.id)
+    deliv_after_err = hub.get_delivery("alice", deliv.id)
+    assert rem_after_err is not None and rem_after_err.active is True
+    assert deliv_after_err is not None and deliv_after_err.state == "pending"
+    assert inbox_store.get_by_dedupe_key("alice", f"dead-target:reminder:{rem.id}") is None
+    assert inbox_store.get_by_dedupe_key("alice", f"dead-target:delivery:{deliv.id}") is None
+
+    # Next tick succeeds atomically: both transitions AND both Inbox notices commit.
+    await dispatcher.tick(now=t0 + 1800 + 120)
+    rem_done = reminders.get("alice", rem.id)
+    deliv_done = hub.get_delivery("alice", deliv.id)
+    assert rem_done is not None and rem_done.active is False
+    assert deliv_done is not None and deliv_done.state == "failed"
+    assert inbox_store.get_by_dedupe_key("alice", f"dead-target:reminder:{rem.id}") is not None
+    assert inbox_store.get_by_dedupe_key("alice", f"dead-target:delivery:{deliv.id}") is not None
+
+
+@pytest.mark.asyncio
+async def test_large_user_inbox_batch_splits_and_delivers_all_20_reminders(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'user-split.db'}"
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+    inbox_store = SqlAlchemyInboxItemStore(uri)
+
+    t0 = _utc(10, 0)
+    ids = [
+        hub.enqueue(
+            "alice",
+            "user",
+            "reminder",
+            f"rem-{idx:02d}-" + ("z" * 900),
+            due_at=t0 + idx,
+            now=t0,
+        ).id
+        for idx in range(20)
+    ]
+
+    async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"forwarded": True}
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=inbox_store,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_noop,
+    )
+    await dispatcher.tick(now=t0 + 1800)
+
+    for did in ids:
+        row = hub.get_delivery("alice", did)
+        assert row is not None and row.state == "delivered"
+    items, _ = inbox_store.list_for_user("alice", limit=50)
+    assert len(items) >= 2
+    combined = "\n".join(item.body_md for item in items)
+    for idx in range(20):
+        assert f"rem-{idx:02d}-" in combined
+
+
+@pytest.mark.asyncio
+async def test_unowned_backlog_over_200_does_not_starve_owned_host(tmp_path: Path) -> None:
+    from omnigent.server.scheduled.schedule import host_ownership_key
+
+    uri = f"sqlite:///{tmp_path / 'starvation.db'}"
+    _seed_host(uri, _HOST_A, "host-a")
+    _seed_host(uri, _HOST_B, "host-b")
+    hub = AttentionHub(uri)
+    reminders = ReminderStore(uri, hub=hub)
+    conv_store = SqlAlchemyConversationStore(uri)
+
+    sid_other = "aaaa1111111111111111111111111111"
+    sid_owned = "bbbb2222222222222222222222222222"
+    _make_conv(conv_store, sid_other, host_id=_HOST_B)
+    _make_conv(conv_store, sid_owned, host_id=_HOST_A)
+
+    t0 = _utc(9, 0)
+    # Seed 210 older due deliveries on unowned _HOST_B, then 1 newer due delivery on owned _HOST_A.
+    for idx in range(210):
+        hub.enqueue(
+            "alice",
+            f"session:{sid_other}",
+            "reminder",
+            f"unowned-{idx}",
+            due_at=t0 - 3600 + idx,
+            now=t0 - 3600,
+        )
+    owned_deliv = hub.enqueue(
+        "alice",
+        f"session:{sid_owned}",
+        "reminder",
+        "owned-work",
+        due_at=t0,
+        now=t0,
+    )
+    posted: list[str] = []
+
+    async def _post(
+        _req: Any, sid: str, _body: SessionEventInput, **_kwargs: Any
+    ) -> dict[str, Any]:
+        posted.append(sid)
+        return {"forwarded": True}
+
+    async def _idle(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    owned_key = host_ownership_key(0, _HOST_A)
+
+    async def _only_host_a(keys: Any) -> set[str]:
+        return {k for k in keys if k == owned_key}
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=None,
+        user_preferences_store=None,
+        true_state=_idle,
+        post_event=_post,
+        owned_hosts=_only_host_a,
+    )
+    stats = await dispatcher.tick(now=t0 + 1800)
+    assert stats["batches_delivered"] == 1
+    assert posted == [sid_owned]
+    after = hub.get_delivery("alice", owned_deliv.id)
+    assert after is not None and after.state == "delivered"
