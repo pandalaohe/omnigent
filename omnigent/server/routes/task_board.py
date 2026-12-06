@@ -20,6 +20,7 @@ from omnigent.server.task_board.models import (
     SOURCE_ID_RE,
     ReportError,
     parse_report,
+    reject_reserved_source,
     utc_text,
     utc_timestamp,
 )
@@ -80,7 +81,10 @@ class _TaskBoardRoute(APIRoute):
 
 
 def create_task_board_router(
-    store: TaskBoardStore, *, auth_provider: AuthProvider | None
+    store: TaskBoardStore,
+    *,
+    auth_provider: AuthProvider | None,
+    native_attention: bool = True,
 ) -> APIRouter:
     router = APIRouter(prefix="/me/tasks", route_class=_TaskBoardRoute)
 
@@ -88,6 +92,7 @@ def create_task_board_router(
     async def report_tasks(source_id: str, request: Request) -> JSONResponse:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         require_trusted_origin(request)
+        reject_reserved_source(source_id)
         if SOURCE_ID_RE.fullmatch(source_id) is None:
             return JSONResponse(
                 ReportError("bad_value", "source_id", "Invalid source id").payload(),
@@ -286,6 +291,7 @@ def create_task_board_router(
     async def delete_source(source_id: str, request: Request) -> Response:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         require_trusted_origin(request)
+        reject_reserved_source(source_id)
         if not await asyncio.to_thread(store.delete_source, owner, source_id):
             raise ReportError("not_found", "source_id", "Source not found", status=404)
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
@@ -296,4 +302,9 @@ def create_task_board_router(
         sources = await asyncio.to_thread(store.list_sources, owner, source=source)
         return JSONResponse({"sources": sources}, headers={"Cache-Control": "no-store"})
 
+    if native_attention:
+        from omnigent.server.routes.task_attention import add_task_attention_routes
+        from omnigent.stores.task_board_attention_store import AttentionStore
+
+        add_task_attention_routes(router, store, AttentionStore("", board=store), auth_provider)
     return router

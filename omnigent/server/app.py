@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
 import yaml
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -383,6 +383,7 @@ class ServerInfoResponse(BaseModel):
     # absent on older servers, which clients read as off.
     usage_board_enabled: bool = False
     task_board_enabled: bool = False
+    task_board_native_attention_enabled: bool = False
     worktree_status: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
     session_search_scope: bool = True
@@ -2634,6 +2635,7 @@ def create_app(
     from omnigent.server.routes.agent_quota import create_agent_quota_router
     from omnigent.server.server_config import (
         task_board_enabled,
+        task_board_native_attention_enabled,
         usage_evidence_body_limit,
         usage_evidence_retention_days,
         usage_import_body_limit,
@@ -3565,6 +3567,7 @@ def create_app(
     app.state.user_preferences_store = user_preferences_store
     app.state.standing_approval_service = standing_approval_service
     app.state.agent_quota_service = agent_quota_service
+    app.state.inbox_item_store = inbox_item_store
     app.include_router(
         create_agent_quota_router(
             agent_quota_service,
@@ -3584,21 +3587,48 @@ def create_app(
         prefix="/v1",
     )
     app.state.host_model_catalog_cache_store = host_model_catalog_cache_store
+    if isinstance(conversation_store, SqlAlchemyConversationStore):
+        conversation_store.set_task_board_archive_hook(None)
     if task_board_enabled(resolved_server_config):
-        from omnigent.server.routes.task_board import create_task_board_router
+        from omnigent.server.routes.task_attention import add_attention_settings_routes
+        from omnigent.server.routes.task_board import _TaskBoardRoute, create_task_board_router
         from omnigent.server.task_board.models import TaskBoardLimits
         from omnigent.stores.task_board_store import TaskBoardStore
 
+        task_board_store = TaskBoardStore(
+            conversation_store.storage_location,
+            TaskBoardLimits.from_config(resolved_server_config),
+        )
+        native_enabled = task_board_native_attention_enabled(resolved_server_config)
         app.include_router(
             create_task_board_router(
-                TaskBoardStore(
-                    conversation_store.storage_location,
-                    TaskBoardLimits.from_config(resolved_server_config),
-                ),
+                task_board_store,
                 auth_provider=auth_provider,
+                native_attention=native_enabled,
             ),
             prefix="/v1",
         )
+        if native_enabled:
+            app.state.task_board_store = task_board_store
+            if isinstance(conversation_store, SqlAlchemyConversationStore):
+                from omnigent.server.routes._auth_helpers import get_session_owner_id
+                from omnigent.stores.conversation_store import archive_cascade_members
+
+                def close_task_work_spans(conversation: Conversation) -> None:
+                    owner = (
+                        get_session_owner_id(conversation.root_conversation_id, permission_store)
+                        or RESERVED_USER_LOCAL
+                    )
+                    task_board_store.close_worked_by(
+                        owner,
+                        {conversation.id, *archive_cascade_members(conversation)},
+                        float(conversation.archived_at or time.time()),
+                    )
+
+                conversation_store.set_task_board_archive_hook(close_task_work_spans)
+            attention_router = APIRouter(route_class=_TaskBoardRoute)
+            add_attention_settings_routes(attention_router, auth_provider)
+            app.include_router(attention_router, prefix="/v1")
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider
@@ -5265,6 +5295,9 @@ def create_app(
                 "automations_enabled": automations_enabled,
                 "usage_board_enabled": agent_quota_service.usage_enabled,
                 "task_board_enabled": task_board_enabled(resolved_server_config),
+                "task_board_native_attention_enabled": task_board_native_attention_enabled(
+                    resolved_server_config
+                ),
                 "inbox_items_available": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
@@ -5557,6 +5590,16 @@ def create_app(
         _check_preference_write_rate(owner)
         body = await _read_preferences_body(request, UserPreferencesEnvelope)
         assert isinstance(body, UserPreferencesEnvelope)
+        if "attention" in body.settings:
+            from omnigent.server.routes.task_attention import get_attention_actor
+
+            actor = await asyncio.to_thread(
+                get_attention_actor, request, owner, auth_provider, root_only=True
+            )
+            if actor.session is not None:
+                raise StarletteHTTPException(
+                    status_code=403, detail="Use the attention namespace PATCH"
+                )
         try:
             persisted = await asyncio.to_thread(
                 store.initialize,
@@ -5603,6 +5646,23 @@ def create_app(
             invalid_detail="Invalid preference update",
         )
         assert isinstance(body, UserPreferenceNamespacePatchRequest)
+        attention_actor = None
+        old_attention: dict[str, Any] = {}
+        if namespace == "attention":
+            from omnigent.server.routes.task_attention import (
+                get_attention_actor,
+                personal_settings,
+            )
+
+            if getattr(app.state, "task_board_store", None) is None:
+                raise StarletteHTTPException(status_code=404, detail="Attention is disabled")
+            attention_actor = await asyncio.to_thread(
+                get_attention_actor, request, owner, auth_provider, root_only=True
+            )
+            if attention_actor.session is not None:
+                old_attention = (
+                    await asyncio.to_thread(personal_settings, request, owner)
+                ).model_dump()
 
         def write() -> dict[str, Any]:
             pools = (
@@ -5647,6 +5707,27 @@ def create_app(
             ) from exc
         except UserPreferencesValidationError as exc:
             raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc
+        if attention_actor is not None and attention_actor.session is not None:
+            from omnigent.server.routes.task_attention import (
+                notify_settings_change,
+                personal_settings,
+            )
+
+            updated_attention = (
+                await asyncio.to_thread(personal_settings, request, owner)
+            ).model_dump()
+            await asyncio.to_thread(
+                notify_settings_change,
+                request,
+                owner,
+                attention_actor,
+                "personal",
+                {
+                    key: value
+                    for key, value in updated_attention.items()
+                    if old_attention.get(key) != value
+                },
+            )
         return UserPreferencesEnvelope.model_validate(persisted)
 
     class WorktreeArchiveMigrationRequest(BaseModel):

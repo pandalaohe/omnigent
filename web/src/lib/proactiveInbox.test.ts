@@ -100,6 +100,18 @@ describe("API calls", () => {
     expect(result.unreadCountCapped).toBe(false);
   });
 
+  it("decodes system notices with no posting session or agent", async () => {
+    mockFetch.mockResolvedValue(
+      response({
+        data: [{ ...wire, origin: "system", source_session_id: null, agent_id: null }],
+        next_cursor: null,
+        unread_count: 1,
+      }),
+    );
+    const result = await listSuggestions(null);
+    expect(result.data[0]).toMatchObject({ origin: "system", sourceSessionId: null, agentId: "" });
+  });
+
   it.each([
     [{ status: "read" as const }, { status: "read" }],
     [

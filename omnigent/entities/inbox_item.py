@@ -46,8 +46,8 @@ class InboxItem:
 
     id: str
     user_id: str
-    source_session_id: str
-    agent_id: str
+    source_session_id: str | None
+    agent_id: str | None
     kind: str
     title: str
     body_md: str
@@ -64,3 +64,4 @@ class InboxItem:
     resolved_at: int | None = None
     expires_at: int | None = None
     resolution_action: int | None = None
+    origin: str = "agent"

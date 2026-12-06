@@ -147,6 +147,7 @@ UserPreferenceNamespace = Literal[
     "session_collab",
     "host_colors",
     "task_board",
+    "attention",
     "instruction_grid",
     "keep_warm",
     "child_idle",

@@ -19,6 +19,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
 from omnigent.server.task_board.models import ReportError, TaskBoardLimits, parse_report, utc_text
+from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import ItemQuery, TaskBoardStore
 
 STAMP = "2026-11-06T06:30:00Z"
@@ -74,6 +75,179 @@ async def test_query_accepts_iso_fraction_with_trailing_zero(board_client, fract
         "/v1/me/tasks", params={"changed_after": f"2026-11-06T06:30:00.{fraction}Z"}
     )
     assert response.status_code == 200
+
+
+async def test_native_source_is_reserved(board_client, store):
+    response = await board_client.put(
+        "/v1/me/tasks/sources/native",
+        content=b"invalid JSON",
+        headers={"Content-Type": "application/jscalendar+json"},
+    )
+    assert response.status_code == 409
+    assert store.list_sources("owner@example.com") == []
+    assert (await board_client.delete("/v1/me/tasks/sources/native")).status_code == 409
+
+
+def test_native_task_lifecycle_and_refresh(store):
+    item = store.native_create("owner", "user:owner", {"title": "Write tests"})
+    uid = item["uid"]
+    assert uid.startswith("n-") and len(uid) == 28
+    assert item["sequence"] == 0
+    assert item["progress"] == "needs-action"
+    first_write = store.list_sources("owner")[0]["last_write"]
+    edited = store.native_patch("owner", "user:owner", uid, {"title": "Review tests"}, 0)
+    assert edited["sequence"] == 1
+    with pytest.raises(ReportError):
+        store.native_patch("owner", "user:owner", uid, {"title": "Stale"}, 0)
+    store.native_comment("owner", "user:owner", uid, "Checked")
+    store.native_close("owner", "user:owner", uid, "done")
+    assert store.get_item("owner", "native", uid)["progress"] == "completed"
+    assert store.get_item("different", "native", uid) is None
+    store.native_reopen("owner", "user:owner", uid)
+    restored = store.get_item("owner", "native", uid)
+    assert restored["progress"] == "in-process"
+    assert [entry["kind"] for entry in restored["omnigent.ai:history"]] == [
+        "created",
+        "field",
+        "comment",
+        "closed",
+        "reopened",
+    ]
+    assert store.list_sources("owner")[0]["last_write"] != first_write
+
+
+async def test_native_attention_rest_roundtrip(board_client, store):
+    created = await board_client.post("/v1/me/tasks/native", json={"title": "Test it"})
+    assert created.status_code == 200
+    uid = created.json()["uid"]
+    ref = f"native/{uid}"
+    attention = (await board_client.get("/v1/me/tasks/attention/item", params={"ref": ref})).json()
+    assert attention["watch"] is True and attention["watch_reason"] == "created"
+    added = await board_client.post(
+        "/v1/me/tasks/attention/checklist", params={"ref": ref}, json={"text": "Check output"}
+    )
+    assert added.status_code == 200
+    line = added.json()["checklist"][0]["id"]
+    refused = await board_client.post(
+        "/v1/me/tasks/native/close", params={"uid": uid}, json={"disposition": "done"}
+    )
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "checklist_incomplete"
+    closed = await board_client.post(
+        "/v1/me/tasks/native/close",
+        params={"uid": uid},
+        json={"disposition": "done", "reason": "Deferred"},
+    )
+    assert closed.json()["progress"] == "completed"
+    listed = await board_client.get("/v1/me/tasks/attention", params={"filter": "closed_unticked"})
+    assert [row["ref"] for row in listed.json()["items"]] == [ref]
+    ticked = await board_client.patch(
+        "/v1/me/tasks/attention/checklist",
+        params={"ref": ref, "line": line},
+        json={"done": True, "evidence": "Verified"},
+    )
+    assert ticked.status_code == 200
+    assert ticked.json()["checklist"][0]["evidence"] == "Verified"
+    assert (await board_client.get("/v1/me/tasks/attention/item", params={"ref": ref})).json()[
+        "events"
+    ][-2]["kind"] == "close_reason"
+
+
+def test_attention_survives_gone_and_isolated_by_workspace(store, db_uri):
+    attention = AttentionStore(db_uri, board=store)
+    store.write("owner", "feed", parse(task("One")), NOW)
+    attention.set("owner", "user:owner", "feed/One", star=1, pinned_note="Watch this")
+    store.write(
+        "owner",
+        "feed",
+        parse(group(**{"omnigent.ai:complete": "all"})),
+        NOW + timedelta(minutes=1),
+    )
+    listed = attention.list("owner", "starred")
+    assert listed["items"][0]["gone"] is True
+    assert listed["items"][0]["pinned_note"] == "Watch this"
+    assert attention.get("other", "feed/One")["star"] == 0
+    with workspace_scope(42):
+        assert attention.get("owner", "feed/One")["star"] == 0
+    store.write("owner", "feed", parse(task("One")), NOW + timedelta(minutes=2))
+    assert attention.list("owner", "starred")["items"][0]["gone"] is False
+
+
+def test_native_work_spans_close_on_owner_change_and_archive(store):
+    actor = "session:one"
+    item = store.native_create(
+        "owner", actor, {"title": "Work", "owner": actor}, label="agent", host="host"
+    )
+    uid = item["uid"]
+    store.native_comment("owner", actor, uid, "More")
+    item = store.native_patch("owner", "user:owner", uid, {"owner": "session:two"})
+    assert len(item["omnigent.ai:workedBy"]) == 1
+    assert item["omnigent.ai:workedBy"][0]["to"]
+    store.native_comment("owner", "session:two", uid, "New owner")
+    assert store.close_worked_by("owner", {"two"}, NOW.timestamp()) == 1
+    assert store.close_worked_by("owner", {"two"}, NOW.timestamp()) == 0
+    archived = store.get_item("owner", "native", uid)
+    assert archived["omnigent.ai:workedBy"][-1]["to"]
+    assert archived["omnigent.ai:history"][-1]["field"] == "omnigent.ai:workedBy"
+
+
+def test_native_limits_and_close_gate(db_uri):
+    board = TaskBoardStore(
+        db_uri, TaskBoardLimits(max_sources=1, max_entries=1, max_history_per_task=2)
+    )
+    board.write("owner", "feed", parse(task()), NOW)
+    item = board.native_create("owner", "user:owner", {"title": "Work"})
+    uid = item["uid"]
+    with pytest.raises(ReportError, match="Native task limit"):
+        board.native_create("owner", "user:owner", {"title": "Overflow"})
+    with pytest.raises(ReportError, match="Reserved source"):
+        board.write("owner", "native", parse(task()))
+    with pytest.raises(ReportError, match="Reserved source"):
+        board.delete_source("owner", "native")
+    attention = AttentionStore(db_uri, board)
+    attention.checklist_add("owner", "user:owner", f"native/{uid}", "Test")
+    with pytest.raises(ReportError, match="Checklist"):
+        board.native_close("owner", "user:owner", uid, "done", "Reason", close_gate="block")
+    board.native_close("owner", "user:owner", uid, "done", close_gate="off")
+    with pytest.raises(ReportError, match="Task history limit"):
+        board.native_reopen("owner", "user:owner", uid)
+
+
+def test_item_reference_parser_and_scope():
+    from omnigent.server.auth import scope_allows
+    from omnigent.server.task_board.references import BareUid, ItemRef, SessionRef, parse_ref
+
+    assert parse_ref("feed/A/B") == ItemRef("feed", "A/B")
+    assert parse_ref("bad prefix/A") == BareUid("bad prefix/A")
+    assert parse_ref("session:abc") == SessionRef("abc")
+    assert parse_ref("x" * 64 + "/" + "x" * 255) == ItemRef("x" * 64, "x" * 255)
+    with pytest.raises(ReportError):
+        parse_ref("x" * 321)
+    allowed = {
+        ("POST", "/v1/me/tasks/native"),
+        ("PATCH", "/v1/me/tasks/native"),
+        ("POST", "/v1/me/tasks/native/comment"),
+        ("POST", "/v1/me/tasks/native/close"),
+        ("POST", "/v1/me/tasks/native/reopen"),
+        ("GET", "/v1/me/tasks/attention"),
+        ("GET", "/v1/me/tasks/attention/item"),
+        ("PATCH", "/v1/me/tasks/attention/item"),
+        ("POST", "/v1/me/tasks/attention/checklist"),
+        ("PATCH", "/v1/me/tasks/attention/checklist"),
+        ("DELETE", "/v1/me/tasks/attention/checklist"),
+        ("GET", "/v1/me/schedule"),
+    }
+    paths = {path for _, path in allowed} | {
+        "/v1/me/schedule/reminders",
+        "/v1/me/schedule/merge",
+        "/v1/me/attention/settings",
+        "/v1/projects/p/attention",
+        "/v1/me/preferences/attention",
+        "/v1/me/digests/preview",
+    }
+    for path in paths:
+        for method in ("GET", "POST", "PATCH", "DELETE", "PUT"):
+            assert scope_allows("tasks", method, path) == ((method, path) in allowed)
 
 
 def test_read_endpoints_do_not_acquire_owner_write_lock(store, monkeypatch):

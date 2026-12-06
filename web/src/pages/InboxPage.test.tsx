@@ -2018,6 +2018,27 @@ describe("agent suggestions", () => {
     expect(screen.getByTestId("inbox-suggestion-origin")).toHaveTextContent("Posted from");
   });
 
+  it("renders a system notice without a posting session", () => {
+    stub({
+      items: [
+        suggestion({
+          origin: "system",
+          agentId: "",
+          sourceSessionId: null,
+          links: [],
+          actions: [],
+        }),
+      ],
+      unreadCount: 1,
+    });
+    renderPage();
+    fireEvent.click(
+      screen.getByRole("button", { name: "System · Suggested follow-up: Ramp up the flag" }),
+    );
+    expect(screen.queryByTestId("inbox-suggestion-origin")).toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+  });
+
   it("has no Omni Advisor tab while it is off for the viewer", () => {
     window.localStorage.setItem("omnigent:inbox-filter", "advisor");
     advisor.settings = { enabled: false };

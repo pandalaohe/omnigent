@@ -12,7 +12,7 @@ from sqlalchemy import ColumnElement, Select, and_, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
-from omnigent.db.account_authority import require_active_account
+from omnigent.db.account_authority import lock_account, require_active_account
 from omnigent.db.db_models import SqlInboxItem, current_workspace_id
 from omnigent.db.enum_codecs import decode_inbox_item_status, encode_inbox_item_status
 from omnigent.db.utils import (
@@ -24,6 +24,7 @@ from omnigent.db.utils import (
 from omnigent.entities import InboxItem
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
+    SYSTEM_INBOX_ITEMS_PER_USER,
     DuplicateInboxItemError,
     InboxItemStore,
     InboxItemTooLargeError,
@@ -81,6 +82,7 @@ def _to_entity(row: SqlInboxItem) -> InboxItem:
         resolved_at=row.resolved_at,
         expires_at=row.expires_at,
         resolution_action=action,
+        origin=row.origin,
     )
 
 
@@ -174,6 +176,93 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 # inserted after the caller's duplicate check.
                 retire_item_id = holder.id
         raise AssertionError("unreachable")
+
+    def create_system(
+        self,
+        user_id: str,
+        *,
+        title: str,
+        body_md: str,
+        dedupe_key: str,
+        kind: str = "info",
+        topic: str = "attention",
+    ) -> InboxItem:
+        if len(body_md.encode("utf-8")) > 12 * 1024:
+            raise InboxItemTooLargeError("System notice body exceeds 12 KB")
+
+        def write(session: Session) -> InboxItem:
+            require_active_account(session, user_id)
+            lock_account(session, user_id)
+            scope = (
+                SqlInboxItem.workspace_id == current_workspace_id(),
+                SqlInboxItem.user_id == user_id,
+                SqlInboxItem.origin == "system",
+            )
+            previous = session.scalar(
+                select(SqlInboxItem).where(
+                    SqlInboxItem.workspace_id == current_workspace_id(),
+                    SqlInboxItem.user_id == user_id,
+                    SqlInboxItem.dedupe_key == dedupe_key,
+                )
+            )
+            if previous is not None:
+                if previous.origin != "system":
+                    raise DuplicateInboxItemError(dedupe_key)
+                return _to_entity(previous)
+            count = (
+                session.scalar(select(func.count()).select_from(SqlInboxItem).where(*scope)) or 0
+            )
+            if count >= SYSTEM_INBOX_ITEMS_PER_USER:
+                victims = list(
+                    session.scalars(
+                        select(SqlInboxItem)
+                        .where(*scope)
+                        .order_by(
+                            SqlInboxItem.status == encode_inbox_item_status("unread"),
+                            SqlInboxItem.created_at,
+                            SqlInboxItem.id,
+                        )
+                        .limit(count - SYSTEM_INBOX_ITEMS_PER_USER + 1)
+                        .with_for_update()
+                    )
+                )
+                for victim in victims:
+                    session.delete(victim)
+            row = SqlInboxItem(
+                id=uuid.uuid4().hex,
+                user_id=user_id,
+                origin="system",
+                source_session_id=None,
+                agent_id=None,
+                dedupe_key=dedupe_key,
+                status=encode_inbox_item_status("unread"),
+                created_at=now_epoch(),
+                content={
+                    "kind": kind,
+                    "title": title,
+                    "body_md": body_md,
+                    "links": [],
+                    "actions": [],
+                    "media": [],
+                    "topic": topic,
+                    "primary_link": None,
+                },
+            )
+            session.add(row)
+            session.flush()
+            return _to_entity(row)
+
+        try:
+            return _sized(
+                lambda: run_write_transaction(
+                    self._session_immediate, "insert_system_inbox_item", write
+                )
+            )
+        except IntegrityError:
+            existing = self.get_by_dedupe_key(user_id, dedupe_key)
+            if existing is not None and existing.origin == "system":
+                return existing
+            raise
 
     def _live_duplicate(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItem | None:
         """The item holding *item*'s key, unless it is the expired item being replaced."""

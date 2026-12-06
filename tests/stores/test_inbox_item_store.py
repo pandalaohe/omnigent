@@ -90,6 +90,29 @@ def test_session_cap_is_enforced_in_the_insert(store: SqlAlchemyInboxItemStore) 
     store.create(_new(dedupe_key="v1:other-session", source_session_id="f" * 32))
 
 
+def test_system_notices_own_cap_and_dedupe(store: SqlAlchemyInboxItemStore) -> None:
+    for n in range(INBOX_ITEMS_PER_SESSION):
+        store.create(_new(dedupe_key=f"agent:{n}"))
+
+    def notice(n):
+        return store.create_system(
+            "alice", title="System notice", body_md="Attention", dedupe_key=f"digest:example:{n}"
+        )
+
+    first = notice(0)
+    assert notice(0) == first
+    assert first.origin == "system"
+    assert first.source_session_id is None and first.agent_id is None
+    for n in range(1, 50):
+        notice(n)
+    assert len(store.list_for_user("alice", limit=100)[0]) == 60
+    store.update(first.id, "alice", status="read", now=2)
+    notice(50)
+    assert store.get(first.id, "alice") is None
+    notice(51)
+    assert len(store.list_for_user("alice", limit=100)[0]) == 60
+
+
 def test_replacing_an_expired_item_in_a_full_session_reports_the_cap(
     store: SqlAlchemyInboxItemStore,
 ) -> None:

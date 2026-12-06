@@ -1550,6 +1550,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``storage_location`` when ``None`` (single-DB mode).
         """
         super().__init__(storage_location, conversation_storage_location)
+        self._task_board_archive_hook: Callable[[Conversation], None] | None = None
         self._host_binding_store = HostStore(storage_location)
         # Omnigent DB: agents, hosts, policies, files, user_daily_costs,
         # session_permissions, comments, omnigent_conversation_metadata,
@@ -9736,8 +9737,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             return None
         row, labels, reasoning_effort_changed, model_override_changed, archive_outcome = ap_result
         if archive_outcome in ("conflict", "already"):
+            conversation = _to_conversation(row, self._get_meta(conversation_id), labels)
+            if archive_outcome == "already" and archived is True and conversation.archived:
+                self._notify_task_board_archive(conversation)
             return ConversationUpdateResult(
-                conversation=_to_conversation(row, self._get_meta(conversation_id), labels),
+                conversation=conversation,
                 reasoning_effort_changed=False,
                 model_override_changed=False,
                 archive_outcome=archive_outcome,
@@ -9795,12 +9799,26 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         else:
             meta = self._get_meta(conversation_id)
+        conversation = _to_conversation(row, meta, labels)
+        if archived is True and conversation.archived:
+            self._notify_task_board_archive(conversation)
         return ConversationUpdateResult(
-            conversation=_to_conversation(row, meta, labels),
+            conversation=conversation,
             reasoning_effort_changed=reasoning_effort_changed,
             model_override_changed=model_override_changed,
             archive_outcome=archive_outcome,
         )
+
+    def set_task_board_archive_hook(self, callback: Callable[[Conversation], None] | None) -> None:
+        self._task_board_archive_hook = callback
+
+    def _notify_task_board_archive(self, conversation: Conversation) -> None:
+        if self._task_board_archive_hook is None:
+            return
+        try:
+            self._task_board_archive_hook(conversation)
+        except Exception:
+            _logger.exception("Could not close task-board work spans for %s", conversation.id)
 
     def update_conversation(
         self,

@@ -103,6 +103,7 @@ USER_PREFERENCE_NAMESPACES = frozenset(
         "session_collab",
         "host_colors",
         TASK_BOARD_NAMESPACE,
+        "attention",
         "instruction_grid",
         "keep_warm",
         "child_idle",
@@ -2415,6 +2416,13 @@ def validate_preferences_envelope(
         _validate_json(value)
     if TASK_BOARD_NAMESPACE in settings:
         _validate_task_board(settings[TASK_BOARD_NAMESPACE])
+    if "attention" in settings:
+        from omnigent.server.task_board.settings import PersonalAttentionSettings
+
+        try:
+            PersonalAttentionSettings.model_validate(settings["attention"])
+        except ValueError as exc:
+            raise UserPreferencesValidationError("Invalid attention settings") from exc
     if ALIASES_NAMESPACE in settings:
         try:
             alias_pairs(settings[ALIASES_NAMESPACE])
@@ -3219,6 +3227,13 @@ class SqlAlchemyUserPreferencesStore:
                 settings[namespace] = _merge_task_board(
                     existing, value, task_board_import or {}, task_board_host_aliases
                 )
+            elif namespace == "attention" and isinstance(value, dict):
+                prior = existing if isinstance(existing, dict) else {}
+                next_attention = {**prior, **deepcopy(value)}
+                for key in ("auto_watch", "quiet_hours"):
+                    if isinstance(value.get(key), dict) and isinstance(prior.get(key), dict):
+                        next_attention[key] = {**prior[key], **value[key]}
+                settings[namespace] = next_attention
             else:
                 if (
                     namespace not in {WORKTREE_ARCHIVE_NAMESPACE, "agent_controls"}

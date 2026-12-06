@@ -23,6 +23,7 @@ from pydantic import (
 )
 
 SOURCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+NATIVE_SOURCE = "native"
 OPEN_PROGRESS = frozenset({"needs-action", "in-process"})
 Progress = Literal["needs-action", "in-process", "completed", "failed", "cancelled"]
 
@@ -244,6 +245,7 @@ class _Task(_CalendarObject):
     worked_by: list[_WorkSpan] = Field(
         default_factory=list, max_length=200, alias="omnigent.ai:workedBy"
     )
+    owner: str | None = Field(default=None, max_length=136, alias="omnigent.ai:owner")
     source_fields: dict[str, _SourceField] = Field(
         default_factory=dict, alias="omnigent.ai:sourceFields"
     )
@@ -316,6 +318,20 @@ def _validate(model: type[BaseModel], value: dict[str, Any], prefix: str) -> Non
         elif kind.endswith("_type"):
             code = "bad_type"
         raise ReportError(code, path, "Invalid property", params={"path": path}) from None
+
+
+def validate_native_task(value: dict[str, Any]) -> None:
+    _validate(_Task, value, "")
+    owner = value.get("omnigent.ai:owner")
+    if owner is not None and (
+        owner != "user" and not (owner.startswith("session:") and len(owner) > 8)
+    ):
+        raise ReportError("bad_value", "owner", "Expected user or a session reference")
+
+
+def reject_reserved_source(source_id: str) -> None:
+    if source_id == NATIVE_SOURCE:
+        raise ReportError("reserved_source", "source_id", "Reserved source", status=409)
 
 
 def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Report:

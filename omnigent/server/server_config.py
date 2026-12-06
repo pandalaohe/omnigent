@@ -203,6 +203,13 @@ def task_board_enabled(config: Mapping[str, Any]) -> bool:
     return not isinstance(raw, Mapping) or raw.get("enabled", True) is not False
 
 
+def task_board_native_attention_enabled(config: Mapping[str, Any]) -> bool:
+    raw = config.get("task_board")
+    return task_board_enabled(config) and (
+        not isinstance(raw, Mapping) or raw.get("native_attention", True) is not False
+    )
+
+
 def usage_evidence_retention_days(config: Mapping[str, Any]) -> int:
     """Keep evidence intake and the daily prune on the same configured horizon."""
     raw: Any = config

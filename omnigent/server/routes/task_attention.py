@@ -1,0 +1,545 @@
+"""Native task and attention endpoints, scoped to the authenticated owner."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from omnigent.db.db_models import normalize_uuid
+from omnigent.entities import Conversation, Project
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.routes._agent_origin import require_agent_origin
+from omnigent.server.routes._auth_helpers import is_session_owner, require_user
+from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.task_board.models import ReportError
+from omnigent.server.task_board.references import ItemRef, parse_ref
+from omnigent.server.task_board.settings import PersonalAttentionSettings, ProjectAttentionSettings
+from omnigent.stores.project_store import project_config_revision
+from omnigent.stores.task_board_attention_store import AttentionStore
+from omnigent.stores.task_board_store import TaskBoardStore
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class NativeFields(_Body):
+    title: str | None = Field(default=None, max_length=500)
+    description: str | None = Field(default=None, max_length=20000)
+    progress: Literal["needs-action", "in-process"] | None = None
+    keywords: dict[str, bool] | None = None
+    relatedTo: dict[str, Any] | None = None
+    links: dict[str, Any] | None = None
+    group: dict[str, Any] | None = None
+    owner: str | None = None
+
+
+class NativePatch(NativeFields):
+    expected_sequence: int | None = Field(default=None, ge=0)
+
+
+class CommentBody(_Body):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class CloseBody(_Body):
+    disposition: Literal["done", "cancelled", "duplicate"]
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+class AttentionPatch(_Body):
+    star: Literal[-1, 0, 1] | None = None
+    reason: str | None = Field(default=None, max_length=500)
+    watch: bool | None = None
+    watch_reason: Literal["created", "dispatched", "replied", "manual"] | None = None
+    expected_by: float | None = None
+    snooze_until: float | None = None
+    snooze_on_activity: bool | None = None
+    pinned_note: str | None = Field(default=None, max_length=2000)
+
+
+class ChecklistAdd(_Body):
+    text: str = Field(min_length=1, max_length=300)
+
+
+class ChecklistTick(_Body):
+    done: bool
+    evidence: str | None = Field(default=None, max_length=500)
+
+
+class CoordinatorAction(_Body):
+    action: Literal["claim", "release"]
+    session_id: str | None = Field(default=None, max_length=128)
+
+
+@dataclass(frozen=True)
+class Actor:
+    id: str
+    session: Conversation | None = None
+    label: str | None = None
+
+    def native_args(self) -> dict[str, Any]:
+        return {"label": self.label, "host": self.session.host_id if self.session else None}
+
+
+def get_attention_actor(
+    request: Request, owner: str, auth_provider: AuthProvider | None, *, root_only: bool = False
+) -> Actor:
+    state = request.app.state
+    if (
+        ORCHESTRATION_SOURCE_HEADER in request.headers
+        or RUNNER_TUNNEL_TOKEN_HEADER in request.headers
+        or getattr(request.state, "auth_purpose", None) == "runner"
+    ):
+        conversation_store = state.conversation_store
+        source_id = require_agent_origin(
+            request,
+            action="Attention changes",
+            owner=owner,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=state.permission_store,
+            required=True,
+        )
+        assert source_id is not None
+        session = conversation_store.get_conversation(source_id)
+        if session is None or session.archived:
+            raise OmnigentError("Unknown source session", code=ErrorCode.FORBIDDEN)
+        if root_only and session.parent_conversation_id is not None:
+            raise OmnigentError(
+                "Only root sessions may change attention settings", code=ErrorCode.FORBIDDEN
+            )
+        agent_store = getattr(state, "agent_store", None)
+        agent = agent_store.get(session.agent_id) if agent_store and session.agent_id else None
+        return Actor(f"session:{source_id}", session, agent.name if agent else None)
+    key = getattr(request.state, "api_key_actor_id", None)
+    return Actor(f"key:{key}" if key else f"user:{owner}")
+
+
+def personal_settings(request: Request, owner: str) -> PersonalAttentionSettings:
+    store = getattr(request.app.state, "user_preferences_store", None)
+    envelope = store.get(owner) if store is not None else None
+    return PersonalAttentionSettings.model_validate(
+        (envelope or {}).get("settings", {}).get("attention", {})
+    )
+
+
+def _project(request: Request, owner: str, project_id: str) -> Project:
+    store = getattr(request.app.state, "project_store", None)
+    if store is None:
+        raise ReportError("not_found", "project", "Project not found", status=404)
+    project = store.get(project_id, user_id=owner if owner != RESERVED_USER_LOCAL else None)
+    if project is None:
+        raise ReportError("not_found", "project", "Project not found", status=404)
+    return project
+
+
+def _session(
+    request: Request, owner: str, identifier: str, auth_provider: AuthProvider | None
+) -> Conversation | None:
+    store = getattr(request.app.state, "conversation_store", None)
+    session_id = normalize_uuid(identifier)
+    if store is None or session_id is None:
+        return None
+    session = store.get_conversation(session_id)
+    if session is None or not is_session_owner(
+        owner,
+        session,
+        auth_provider=auth_provider if owner != RESERVED_USER_LOCAL else None,
+        permission_store=getattr(request.app.state, "permission_store", None),
+    ):
+        return None
+    return session
+
+
+def project_settings(
+    request: Request, owner: str, project_id: str | None
+) -> ProjectAttentionSettings:
+    if project_id:
+        config = _project(request, owner, project_id).config or {}
+        return ProjectAttentionSettings.model_validate(
+            config.get("orchestration", {}).get("attention") or {}
+        )
+    return ProjectAttentionSettings()
+
+
+def notify_settings_change(
+    request: Request,
+    owner: str,
+    actor: Actor,
+    scope: str,
+    changes: dict[str, Any],
+) -> None:
+    if actor.session is None or not changes:
+        return
+    store = getattr(request.app.state, "inbox_item_store", None)
+    if store is None:
+        return
+    detail = json.dumps(changes, ensure_ascii=False, sort_keys=True)
+    body = f"{actor.id} changed {scope} attention settings.\n\n{detail}"
+    if len(body.encode()) > 12 * 1024:
+        body = body.encode()[:12000].decode(errors="ignore") + "\n…"
+    store.create_system(
+        owner,
+        title="Attention settings changed",
+        body_md=body,
+        dedupe_key=f"attention-settings:{uuid.uuid4().hex}",
+    )
+
+
+def _native_fields(
+    request: Request, owner: str, fields: dict[str, Any], auth_provider: AuthProvider | None
+) -> dict[str, Any]:
+    group = fields.get("group")
+    if group is not None:
+        project_id = group.get("id")
+        if not isinstance(project_id, str):
+            raise ReportError("bad_value", "group.id", "Expected project id")
+        project = _project(request, owner, project_id)
+        fields["group"] = {"id": project.id, "name": project.name}
+    assigned = fields.get("owner")
+    if isinstance(assigned, str) and assigned.startswith("session:"):
+        session = _session(request, owner, assigned.removeprefix("session:"), auth_provider)
+        if session is None or session.archived:
+            raise ReportError("bad_value", "owner", "Choose a live owned session")
+        fields["owner"] = f"session:{session.id}"
+    return fields
+
+
+def add_task_attention_routes(
+    router: APIRouter,
+    store: TaskBoardStore,
+    attention: AttentionStore,
+    auth_provider: AuthProvider | None,
+) -> None:
+    def owner_of(request: Request) -> str:
+        return require_user(request, auth_provider) or RESERVED_USER_LOCAL
+
+    async def mutation(request: Request) -> tuple[str, Actor]:
+        owner = owner_of(request)
+        require_trusted_origin(request)
+        return owner, await asyncio.to_thread(get_attention_actor, request, owner, auth_provider)
+
+    @router.post("/native")
+    async def create_native(request: Request, body: NativeFields) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        fields = await asyncio.to_thread(
+            _native_fields, request, owner, body.model_dump(exclude_unset=True), auth_provider
+        )
+        settings = await asyncio.to_thread(personal_settings, request, owner)
+        return await asyncio.to_thread(
+            store.native_create,
+            owner,
+            actor.id,
+            fields,
+            auto_watch=actor.session is None and settings.auto_watch.created,
+            **actor.native_args(),
+        )
+
+    @router.patch("/native")
+    async def patch_native(
+        request: Request, body: NativePatch, uid: str = Query(max_length=255)
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        fields = await asyncio.to_thread(
+            _native_fields,
+            request,
+            owner,
+            body.model_dump(exclude={"expected_sequence"}, exclude_unset=True),
+            auth_provider,
+        )
+        settings = await asyncio.to_thread(personal_settings, request, owner)
+        return await asyncio.to_thread(
+            store.native_patch,
+            owner,
+            actor.id,
+            uid,
+            fields,
+            body.expected_sequence,
+            auto_watch=actor.session is None and settings.auto_watch.dispatched,
+            **actor.native_args(),
+        )
+
+    @router.post("/native/comment")
+    async def comment_native(
+        request: Request, body: CommentBody, uid: str = Query(max_length=255)
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        settings = await asyncio.to_thread(personal_settings, request, owner)
+        return await asyncio.to_thread(
+            store.native_comment,
+            owner,
+            actor.id,
+            uid,
+            body.text,
+            auto_watch=actor.session is None and settings.auto_watch.replied,
+            **actor.native_args(),
+        )
+
+    @router.post("/native/close")
+    async def close_native(
+        request: Request, body: CloseBody, uid: str = Query(max_length=255)
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        item = await asyncio.to_thread(store.get_item, owner, "native", uid)
+        if item is None:
+            raise ReportError("not_found", "uid", "Task not found", status=404)
+        try:
+            settings = await asyncio.to_thread(
+                project_settings, request, owner, item.get("omnigent.ai:group", {}).get("id")
+            )
+        except ReportError as exc:
+            if exc.status != 404:
+                raise
+            settings = ProjectAttentionSettings()
+        return await asyncio.to_thread(
+            store.native_close,
+            owner,
+            actor.id,
+            uid,
+            body.disposition,
+            body.reason,
+            close_gate=settings.close_gate,
+            expected_sequence=item["sequence"],
+            **actor.native_args(),
+        )
+
+    @router.post("/native/reopen")
+    async def reopen_native(request: Request, uid: str = Query(max_length=255)) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        return await asyncio.to_thread(
+            store.native_reopen, owner, actor.id, uid, **actor.native_args()
+        )
+
+    @router.get("/attention")
+    async def list_attention(
+        request: Request,
+        filter: Literal[
+            "starred", "watched", "stalled", "overdue", "waiting_on_me", "closed_unticked", "stuck"
+        ]
+        | None = None,
+        project: str | None = None,
+        cursor: str | None = Query(default=None, max_length=320),
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        owner = owner_of(request)
+
+        def resolve(group: str | None) -> dict[str, Any]:
+            try:
+                return project_settings(request, owner, group).model_dump()
+            except ReportError:
+                return ProjectAttentionSettings().model_dump()
+
+        return await asyncio.to_thread(
+            attention.list,
+            owner,
+            filter,
+            project,
+            cursor,
+            limit=limit,
+            project_settings=resolve,
+            session_lookup=lambda session_id: _session(request, owner, session_id, auth_provider),
+        )
+
+    @router.get("/attention/item")
+    async def get_attention(request: Request, ref: str = Query(max_length=320)) -> dict[str, Any]:
+        owner = owner_of(request)
+        data = await asyncio.to_thread(attention.get, owner, ref)
+        events = await asyncio.to_thread(attention.events, owner, data["ref"])
+
+        def expected() -> float | None:
+            parsed = parse_ref(data["ref"])
+            if not isinstance(parsed, ItemRef):
+                return data["expected_by"]
+            items, _ = store.read_committed(
+                owner, {parsed.source_id}, refs={(parsed.source_id, parsed.uid)}
+            )
+            item = items[0] if items else None
+            project_id = item.get("omnigent.ai:group", {}).get("id") if item else None
+            try:
+                settings = project_settings(request, owner, project_id)
+            except ReportError:
+                settings = ProjectAttentionSettings()
+            return attention.effective_expected_by(data, item, settings.model_dump())
+
+        return {
+            **data,
+            "events": events,
+            "effective_expected_by": await asyncio.to_thread(expected),
+        }
+
+    @router.patch("/attention/item")
+    async def set_attention(
+        request: Request, body: AttentionPatch, ref: str = Query(max_length=320)
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        return await asyncio.to_thread(
+            attention.set, owner, actor.id, ref, **body.model_dump(exclude_unset=True)
+        )
+
+    @router.post("/attention/checklist")
+    async def add_line(
+        request: Request, body: ChecklistAdd, ref: str = Query(max_length=320)
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        return await asyncio.to_thread(attention.checklist_add, owner, actor.id, ref, body.text)
+
+    @router.patch("/attention/checklist")
+    async def tick_line(
+        request: Request,
+        body: ChecklistTick,
+        ref: str = Query(max_length=320),
+        line: str = Query(max_length=128),
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        if body.done:
+            return await asyncio.to_thread(
+                attention.checklist_tick, owner, actor.id, ref, line, body.evidence
+            )
+        return await asyncio.to_thread(attention.checklist_untick, owner, actor.id, ref, line)
+
+    @router.delete("/attention/checklist")
+    async def remove_line(
+        request: Request, ref: str = Query(max_length=320), line: str = Query(max_length=128)
+    ) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        return await asyncio.to_thread(attention.checklist_remove, owner, actor.id, ref, line)
+
+
+def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider | None) -> None:
+    @router.get("/me/attention/settings")
+    async def get_settings(
+        request: Request,
+        project: str | None = None,
+        ref: str | None = Query(default=None, max_length=320),
+    ) -> dict[str, Any]:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+
+        def read() -> dict[str, Any]:
+            result = {
+                "personal": personal_settings(request, owner).model_dump(),
+                "project": project_settings(request, owner, project).model_dump(),
+            }
+            if ref is not None:
+                board = request.app.state.task_board_store
+                result["item"] = AttentionStore("", board=board).get(owner, ref)
+            return result
+
+        return await asyncio.to_thread(read)
+
+    def update_project(
+        request: Request, owner: str, current: Project, actor: Actor, changes: dict[str, Any]
+    ) -> dict[str, Any]:
+        project_id = current.id
+        old = ProjectAttentionSettings.model_validate(
+            current.config.get("orchestration", {}).get("attention") or {}
+        ).model_dump()
+        try:
+            new = ProjectAttentionSettings.model_validate({**old, **changes}).model_dump()
+        except ValidationError:
+            raise ReportError(
+                "bad_value", "attention", "Invalid project attention settings"
+            ) from None
+        if old == new:
+            return new
+
+        def transform(config: dict[str, Any]) -> dict[str, Any]:
+            return {
+                **config,
+                "orchestration": {**config.get("orchestration", {}), "attention": new},
+            }
+
+        project = request.app.state.project_store.transform_config(
+            project_id,
+            user_id=owner if owner != RESERVED_USER_LOCAL else None,
+            expected_revision=project_config_revision(current.config),
+            transform=transform,
+        )
+        if project is None:
+            raise ReportError("not_found", "project", "Project not found", status=404)
+        notify_settings_change(
+            request,
+            owner,
+            actor,
+            f"project {project.name}",
+            {key: value for key, value in new.items() if value != old[key]},
+        )
+        from omnigent.server.routes.sessions import announce_projects_changed
+
+        announce_projects_changed(owner if owner != RESERVED_USER_LOCAL else None)
+        return new
+
+    @router.patch("/projects/{project_id}/attention")
+    async def patch_project_attention(
+        request: Request, project_id: str, body: ProjectAttentionSettings
+    ) -> dict[str, Any]:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        require_trusted_origin(request)
+        actor = await asyncio.to_thread(
+            get_attention_actor, request, owner, auth_provider, root_only=True
+        )
+        changes = body.model_dump(exclude_unset=True)
+        if "coordinator_session_id" in changes:
+            raise ReportError("bad_value", "coordinator_session_id", "Use the coordinator action")
+        current = await asyncio.to_thread(_project, request, owner, project_id)
+        return await asyncio.to_thread(update_project, request, owner, current, actor, changes)
+
+    @router.post("/projects/{project_id}/attention/coordinator")
+    async def coordinator(
+        request: Request, project_id: str, body: CoordinatorAction
+    ) -> dict[str, Any]:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        require_trusted_origin(request)
+        actor = await asyncio.to_thread(
+            get_attention_actor, request, owner, auth_provider, root_only=True
+        )
+
+        def change() -> dict[str, Any]:
+            project = _project(request, owner, project_id)
+            current = ProjectAttentionSettings.model_validate(
+                project.config.get("orchestration", {}).get("attention") or {}
+            )
+            session_id = actor.session.id if actor.session else body.session_id
+            if body.action == "claim":
+                if actor.session is not None and body.session_id not in {None, actor.session.id}:
+                    raise ReportError(
+                        "forbidden", "session_id", "Claim for your own session", status=403
+                    )
+                session = (
+                    _session(request, owner, session_id, auth_provider) if session_id else None
+                )
+                if (
+                    session is None
+                    or session.archived
+                    or session.parent_conversation_id
+                    or session.project_id != project_id
+                ):
+                    raise ReportError(
+                        "bad_value", "session_id", "Choose a live root session in the project"
+                    )
+                session_id = session.id
+            else:
+                if (
+                    actor.session is not None
+                    and current.coordinator_session_id != actor.session.id
+                ):
+                    raise ReportError(
+                        "forbidden",
+                        "session_id",
+                        "Release your own coordinator marker",
+                        status=403,
+                    )
+                session_id = None
+            return update_project(
+                request, owner, project, actor, {"coordinator_session_id": session_id}
+            )
+
+        return await asyncio.to_thread(change)

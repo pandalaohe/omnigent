@@ -140,6 +140,81 @@ def _body(**overrides: Any) -> dict[str, Any]:
     return body
 
 
+async def test_attention_settings_root_only_and_system_notices(stores, tmp_path):
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    uri = stores.conversations.storage_location
+    projects = SqlAlchemyProjectStore(uri)
+    project_id = "f" * 32
+    projects.create(project_id, "Example", None, {"orchestration": {"child_cap": 2}})
+    app = _app(
+        stores,
+        tmp_path,
+        user_preferences_store=SqlAlchemyUserPreferencesStore(uri),
+        project_store=projects,
+    )
+    root = stores.conversations.create_conversation(
+        agent_id=_INBOX_AGENT, runner_id=token_bound_runner_id(_TOKEN), project_id=project_id
+    )
+    child = stores.conversations.create_conversation(
+        parent_conversation_id=root.id,
+        agent_id=_INBOX_AGENT,
+        runner_id=token_bound_runner_id(_TOKEN),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        settings = (
+            await client.get("/v1/me/attention/settings", params={"project": project_id})
+        ).json()
+        assert settings["personal"]["window_minutes"] == 30
+        assert settings["project"]["close_gate"] == "remind"
+        path = "/v1/me/preferences/attention"
+        body = {"value": {"window_minutes": 20}}
+        assert (await client.patch(path, json=body, headers=_from(child.id))).status_code == 403
+        assert (await client.patch(path, json=body, headers=_from(root.id))).status_code == 200
+        assert (await client.patch(path, json=body, headers=_from(root.id))).status_code == 200
+        assert (
+            await client.patch(path, json={"value": {"timezone": "invalid"}})
+        ).status_code == 422
+        project_path = f"/v1/projects/{project_id}/attention"
+        assert (
+            await client.patch(project_path, json={"close_gate": "block"}, headers=_from(child.id))
+        ).status_code == 403
+        assert (
+            await client.patch(project_path, json={"close_gate": "block"}, headers=_from(root.id))
+        ).status_code == 200
+        assert projects.get(project_id, user_id=None).config["orchestration"]["child_cap"] == 2
+        coordinator_path = project_path + "/coordinator"
+        assert (
+            await client.post(coordinator_path, json={"action": "claim"}, headers=_from(child.id))
+        ).status_code == 403
+        claim = await client.post(
+            coordinator_path, json={"action": "claim"}, headers=_from(root.id)
+        )
+        assert claim.status_code == 200
+        assert claim.json()["coordinator_session_id"] == root.id
+        created = await client.post(
+            "/v1/me/tasks/native",
+            headers=_from(root.id),
+            json={"title": "Review", "owner": f"session:{root.id}", "group": {"id": project_id}},
+        )
+        assert created.status_code == 200
+        item = created.json()
+        assert item["omnigent.ai:group"]["name"] == "Example"
+        assert item["omnigent.ai:workedBy"][0]["session"] == root.id
+        stores.conversations.update_conversation(root.id, archived=True)
+        archived_task = app.state.task_board_store.get_item("local", "native", item["uid"])
+        assert archived_task["omnigent.ai:workedBy"][0]["to"]
+        notices = (await client.get("/v1/inbox/items")).json()["data"]
+        assert len(notices) == 3
+        assert all(
+            notice["origin"] == "system" and notice["source_session_id"] is None
+            for notice in notices
+        )
+
+
 async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:
     session_id = _session(stores)
 

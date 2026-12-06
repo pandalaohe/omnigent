@@ -74,6 +74,31 @@ def test_upgrade_creates_table_and_downgrade_drops_it(tmp_path: Path) -> None:
     clear_engine_cache()
 
 
+def test_attention_migration_preserves_agent_rows_and_allows_system_origin(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'attention.db'}"
+    engine = sa.create_engine(uri)
+    try:
+        _migrate(uri, engine, "a81c20261204")
+        with engine.begin() as conn:
+            conn.execute(_INSERT, _row())
+        _migrate(uri, engine, "a82c20261206")
+        with engine.begin() as conn:
+            assert conn.scalar(sa.text("SELECT origin FROM inbox_items")) == "agent"
+            conn.execute(_INSERT, _second(source_session_id=None, agent_id=None))
+            conn.execute(
+                sa.text("UPDATE inbox_items SET origin='system' WHERE source_session_id IS NULL")
+            )
+            assert (
+                conn.scalar(sa.text("SELECT count(*) FROM inbox_items WHERE origin='system'")) == 1
+            )
+        assert {"task_board_attention", "task_board_attention_events"} <= set(
+            sa.inspect(engine).get_table_names()
+        )
+    finally:
+        engine.dispose()
+        clear_engine_cache()
+
+
 def _row(**overrides: object) -> dict[str, object]:
     row: dict[str, object] = {
         "workspace_id": 0,

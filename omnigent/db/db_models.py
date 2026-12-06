@@ -3443,6 +3443,48 @@ class SqlTaskBoardHistory(OmnigentBase):
     __table_args__ = (Index("ix_task_board_history_time", "workspace_id", "owner_id", "time"),)
 
 
+class SqlTaskBoardAttention(OmnigentBase):
+    __tablename__ = "task_board_attention"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    ref: Mapped[str] = mapped_column(_task_board_key(320), primary_key=True)
+    star: Mapped[int] = mapped_column(SmallInteger, default=0, nullable=False)
+    star_actor: Mapped[str | None] = mapped_column(String(256))
+    star_at: Mapped[float | None] = mapped_column(Double)
+    watch: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    watch_reason: Mapped[str | None] = mapped_column(String(16))
+    expected_by: Mapped[float | None] = mapped_column(Double)
+    snooze_until: Mapped[float | None] = mapped_column(Double)
+    snooze_on_activity: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    pinned_note: Mapped[str | None] = mapped_column(Text)
+    pinned_actor: Mapped[str | None] = mapped_column(String(256))
+    checklist: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    updated_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index("ix_task_board_attention_star", "workspace_id", "owner_id", "star"),
+        Index("ix_task_board_attention_watch", "workspace_id", "owner_id", "watch"),
+    )
+
+
+class SqlTaskBoardAttentionEvent(OmnigentBase):
+    __tablename__ = "task_board_attention_events"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    ref: Mapped[str] = mapped_column(_task_board_key(320), primary_key=True)
+    event_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    time: Mapped[float] = mapped_column(Double, nullable=False)
+    actor: Mapped[str] = mapped_column(String(256), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    __table_args__ = (
+        Index("ix_task_board_attention_events_time", "workspace_id", "owner_id", "time"),
+    )
+
+
 class SqlUsageFeed(OmnigentBase):
     """Durable owner feed, sequence allocator, cursor key, and read budget."""
 
@@ -4172,9 +4214,12 @@ class SqlInboxItem(OmnigentBase):
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     # The reserved "local" user in single-user mode, so the unique index applies there too.
     user_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    # The session whose agent posted the item, and that agent.
-    source_session_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
-    agent_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    # System notices have no posting session or agent.
+    source_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    origin: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="agent", server_default="agent"
+    )
     # Versioned duplicate key: a hash of the kind, primary link, and topic.
     dedupe_key: Mapped[str] = mapped_column(String(128), nullable=False)
     # INBOX_ITEM_STATUS code: unread, read, done, or dismissed.
@@ -4235,11 +4280,11 @@ class SqlInboxItem(OmnigentBase):
             name="ck_inbox_items_id_uuid",
         ).ddl_if(callable_=_on_sqlite_family),
         CheckConstraint(
-            "length(CAST(source_session_id AS BLOB)) = 16",
+            "source_session_id IS NULL OR length(CAST(source_session_id AS BLOB)) = 16",
             name="ck_inbox_items_source_session_id_uuid",
         ).ddl_if(callable_=_on_sqlite_family),
         CheckConstraint(
-            "length(CAST(agent_id AS BLOB)) = 16",
+            "agent_id IS NULL OR length(CAST(agent_id AS BLOB)) = 16",
             name="ck_inbox_items_agent_id_uuid",
         ).ddl_if(callable_=_on_sqlite_family),
         # Newest-first list of all of an owner's items.
