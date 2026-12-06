@@ -8,6 +8,7 @@ import json
 import secrets
 import uuid
 from collections.abc import Callable
+from contextlib import AbstractContextManager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
@@ -45,7 +46,7 @@ from omnigent.server.task_board.models import (
     utc_timestamp,
     validate_native_task,
 )
-from omnigent.server.task_board.references import ItemRef, parse_ref
+from omnigent.server.task_board.references import ItemRef, SessionRef, parse_ref
 from omnigent.stores.task_board_snapshots import (
     apply_snapshot,
     digest,
@@ -53,6 +54,7 @@ from omnigent.stores.task_board_snapshots import (
     is_shadow,
     source_pin,
 )
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _T = TypeVar("_T")
 
@@ -139,12 +141,16 @@ def _keyset(keys: Any, values: Any, *, descending: bool = False) -> Any:
     )
 
 
-def _qualified_target(key: str) -> tuple[str, str] | None:
+def _relation_ref(key: str) -> ItemRef | SessionRef | None:
     try:
         ref = parse_ref(key)
     except ReportError:
         return None
-    return (ref.source_id, ref.uid) if isinstance(ref, ItemRef) else None
+    return ref if isinstance(ref, (ItemRef, SessionRef)) else None
+
+
+def _work_span_end(start: str, archived_at: float) -> str:
+    return max(start, utc_text(archived_at), key=utc_sort_key)
 
 
 _NATIVE_FIELDS = {
@@ -177,6 +183,10 @@ class TaskBoardStore:
     def __init__(self, storage_location: str, limits: TaskBoardLimits | None = None) -> None:
         engine = get_or_create_engine(storage_location)
         self.limits = limits or TaskBoardLimits()
+        self.session_lookup: Callable[[Session, str, set[str]], dict[str, int | None]] | None = (
+            None
+        )
+        self.session_fence: Callable[[Session, str], AbstractContextManager[bool]] | None = None
         self._reads = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.task_board"
         )
@@ -218,6 +228,10 @@ class TaskBoardStore:
         )
         source = session.scalar(select(SqlTaskBoardSource).where(*scope).with_for_update())
         if source is not None:
+            if source_id == NATIVE_SOURCE and not (source.snapshot_state or {}).get("native"):
+                raise ReportError(
+                    "reserved_source", "source", "Rename the legacy native source", status=409
+                )
             return source
         count = session.scalar(
             select(func.count())
@@ -229,13 +243,15 @@ class TaskBoardStore:
         )
         if source_id != NATIVE_SOURCE and count is not None and count >= self.limits.max_sources:
             raise ReportError("source_limit", "", "Source limit reached", status=409)
-        values = {
+        values: dict[str, Any] = {
             "workspace_id": current_workspace_id(),
             "owner_id": owner,
             "source_id": source_id,
             "created_at": now if now is not None else datetime.now(UTC).timestamp(),
             "issues": [],
         }
+        if source_id == NATIVE_SOURCE:
+            values["snapshot_state"] = {"native": True}
         self._insert_source(session, values)
         return session.scalars(select(SqlTaskBoardSource).where(*scope).with_for_update()).one()
 
@@ -613,21 +629,34 @@ class TaskBoardStore:
     ) -> dict[str, Any]:
         return self._native_write(owner, actor, uid, "reopened", label=label, host=host)
 
-    def close_worked_by(self, owner: str, session_ids: set[str], archived_at: float) -> int:
+    def close_worked_by(
+        self,
+        owner: str,
+        session_ids: set[str],
+        archived_at: float,
+        *,
+        transaction: Session | None = None,
+    ) -> int:
         """End open workedBy spans when their sessions archive."""
 
         def write(session: Session) -> int:
             self._lock_owner(session, owner)
             source = session.get(
-                SqlTaskBoardSource, (current_workspace_id(), owner, NATIVE_SOURCE)
+                SqlTaskBoardSource,
+                (current_workspace_id(), owner, NATIVE_SOURCE),
+                with_for_update=True,
+                populate_existing=True,
             )
-            if source is None:
+            if source is None or not (source.snapshot_state or {}).get("native"):
                 return 0
             rows = session.scalars(
-                select(SqlTaskBoardItem).where(
+                select(SqlTaskBoardItem)
+                .where(
                     *self._scope(SqlTaskBoardItem, owner),
                     SqlTaskBoardItem.source_id == NATIVE_SOURCE,
                 )
+                .with_for_update()
+                .execution_options(populate_existing=True)
             )
             count = 0
             now = datetime.now(UTC).timestamp()
@@ -643,7 +672,7 @@ class TaskBoardStore:
                 now = max(now, row.changed_at + 0.000001)
                 stamp = utc_text(now)
                 for span in active:
-                    span["to"] = max(utc_text(archived_at), span["from"])
+                    span["to"] = _work_span_end(span["from"], archived_at)
                 row.sequence += 1
                 row.body = {
                     **row.body,
@@ -652,17 +681,19 @@ class TaskBoardStore:
                     "sequence": row.sequence,
                 }
                 row.changed_at = row.source_updated = now
-                history_count = (
-                    session.scalar(
-                        select(func.count())
-                        .select_from(SqlTaskBoardHistory)
-                        .where(
-                            *self._scope(SqlTaskBoardHistory, owner),
-                            SqlTaskBoardHistory.source_id == NATIVE_SOURCE,
-                            SqlTaskBoardHistory.uid == row.uid,
+                history_count = len(
+                    list(
+                        session.scalars(
+                            select(SqlTaskBoardHistory.entry_id)
+                            .where(
+                                *self._scope(SqlTaskBoardHistory, owner),
+                                SqlTaskBoardHistory.source_id == NATIVE_SOURCE,
+                                SqlTaskBoardHistory.uid == row.uid,
+                            )
+                            .limit(self.limits.max_history_per_task)
+                            .with_for_update()
                         )
                     )
-                    or 0
                 )
                 if history_count < self.limits.max_history_per_task:
                     entry_id = uuid.uuid4().hex
@@ -690,6 +721,8 @@ class TaskBoardStore:
                 source.last_write = {"time": utc_text(now), **asdict(WriteOutcome(applied=count))}
             return count
 
+        if transaction is not None:
+            return write(transaction)
         return run_write_transaction(self._writes, "close_native_work_spans", write)
 
     def _native_write(
@@ -912,7 +945,17 @@ class TaskBoardStore:
             session.flush()
             return self._entries(session, owner, [row], history=True)[0]
 
-        return run_write_transaction(self._writes, "write_native_task", write)
+        def fenced_write(session: Session) -> dict[str, Any]:
+            if self.session_fence is None or not actor.startswith("session:"):
+                return write(session)
+            with self.session_fence(session, actor.removeprefix("session:")) as split:
+                result = write(session)
+                if split:
+                    # The separate conversation row lock must outlast the task commit.
+                    session.commit()
+                return result
+
+        return run_write_transaction(self._writes, "write_native_task", fenced_write)
 
     def list_items(self, owner: str, query: ItemQuery) -> tuple[list[dict[str, Any]], str | None]:
         changes = query.changed_after is not None
@@ -1098,6 +1141,7 @@ class TaskBoardStore:
                 entries.sort(key=lambda entry: (utc_sort_key(entry["time"]), entry["id"]))
         related_keys = {key for row in rows for key in row.body.get("relatedTo", {})}
         qualified_by_key: dict[str, tuple[str, str]] = {}
+        sessions_by_key: dict[str, str] = {}
         shadow_sources: set[str] = set()
         staging_sources: set[str] = set()
         found_qualified: set[tuple[str, str]] = set()
@@ -1118,9 +1162,11 @@ class TaskBoardStore:
                 if phase == "staging":
                     staging_sources.add(source_id)
             for key in related_keys:
-                qualified = _qualified_target(key)
-                if qualified is not None:
-                    qualified_by_key[key] = qualified
+                reference = _relation_ref(key)
+                if isinstance(reference, ItemRef):
+                    qualified_by_key[key] = (reference.source_id, reference.uid)
+                elif isinstance(reference, SessionRef):
+                    sessions_by_key[key] = reference.session_id
 
             qualified_list = sorted(
                 {
@@ -1150,7 +1196,8 @@ class TaskBoardStore:
             literal_list = sorted(
                 key
                 for key in related_keys
-                if key not in qualified_by_key or qualified_by_key[key] not in found_qualified
+                if key not in sessions_by_key
+                and (key not in qualified_by_key or qualified_by_key[key] not in found_qualified)
             )
             not_staging = (
                 ~select(SqlTaskBoardSource.source_id)
@@ -1172,6 +1219,24 @@ class TaskBoardStore:
                     literal_stmt = literal_stmt.where(not_staging)
                 for target_source, target_uid in session.execute(literal_stmt):
                     bare_sources_by_uid.setdefault(target_uid, set()).add(target_source)
+
+        session_ids = set(sessions_by_key.values())
+        for row in rows:
+            if row.source_id == NATIVE_SOURCE:
+                session_ids.update(
+                    span["session"]
+                    for span in row.body.get("omnigent.ai:workedBy", [])
+                    if "to" not in span
+                )
+        valid_ids = set()
+        for session_id in session_ids:
+            with suppress(InvalidUuidError):
+                valid_ids.add(uuid_to_bytes(session_id).hex())
+        sessions = (
+            self.session_lookup(session, owner, valid_ids)
+            if self.session_lookup is not None and valid_ids
+            else {}
+        )
 
         def is_resolved(row_source: str, key: str) -> bool:
             qualified = qualified_by_key.get(key)
@@ -1199,14 +1264,32 @@ class TaskBoardStore:
         result = []
         for row in rows:
             item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
+            item.pop("omnigent.ai:relatedSessions", None)
+            work_spans = row.body.get("omnigent.ai:workedBy")
+            if row.source_id == NATIVE_SOURCE and work_spans:
+                spans = [
+                    {**span, "to": _work_span_end(span["from"], archived_at)}
+                    if "to" not in span
+                    and (archived_at := sessions.get(span["session"])) is not None
+                    else span
+                    for span in work_spans
+                ]
+                item["omnigent.ai:workedBy"] = spans
             if row.gone_at is not None:
                 item["omnigent.ai:gone"] = {"at": utc_text(row.gone_at)}
             if row.closed_seen_at is not None and "progressUpdated" not in row.body:
                 item["omnigent.ai:closedSeen"] = utc_text(row.closed_seen_at)
             unresolved: list[str] = []
             related_targets: dict[str, dict[str, str]] = {}
+            related_sessions: dict[str, str] = {}
             for key in row.body.get("relatedTo", {}):
-                if not is_resolved(row.source_id, key):
+                if key in sessions_by_key:
+                    session_id = sessions_by_key.get(key)
+                    if session_id is not None and session_id in sessions:
+                        related_sessions[key] = session_id
+                    else:
+                        unresolved.append(key)
+                elif not is_resolved(row.source_id, key):
                     unresolved.append(key)
                 elif (target := resolve_target(row.source_id, key)) is not None:
                     related_targets[key] = {"source": target[0], "uid": target[1]}
@@ -1214,6 +1297,8 @@ class TaskBoardStore:
                 item["omnigent.ai:unresolved"] = unresolved
             if related_targets:
                 item["omnigent.ai:relatedTargets"] = related_targets
+            if related_sessions:
+                item["omnigent.ai:relatedSessions"] = related_sessions
             if history:
                 item["omnigent.ai:history"] = histories.get((row.source_id, row.uid), [])
             result.append(item)

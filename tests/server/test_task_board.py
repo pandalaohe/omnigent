@@ -14,7 +14,12 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import event, select, update
 
-from omnigent.db.db_models import SqlTaskBoardHistory, SqlTaskBoardItem, workspace_scope
+from omnigent.db.db_models import (
+    SqlTaskBoardHistory,
+    SqlTaskBoardItem,
+    SqlTaskBoardSource,
+    workspace_scope,
+)
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
@@ -191,6 +196,76 @@ def test_native_work_spans_close_on_owner_change_and_archive(store):
     assert archived["omnigent.ai:history"][-1]["field"] == "omnigent.ai:workedBy"
 
 
+def test_native_work_span_uses_timestamp_order_within_one_second(store):
+    item = store.native_create("owner", "session:one", {"title": "Work"})
+    start = "2026-11-06T06:30:00.5Z"
+    with store._writes("set_work_span_start") as session:
+        row = session.get(SqlTaskBoardItem, (0, "owner", "native", item["uid"]))
+        row.body = {**row.body, "omnigent.ai:workedBy": [{"session": "one", "from": start}]}
+    seconds = datetime.fromisoformat(STAMP).timestamp()
+    assert store.close_worked_by("owner", {"one"}, seconds) == 1
+    assert store.get_item("owner", "native", item["uid"])["omnigent.ai:workedBy"][0]["to"] == start
+
+
+def test_native_writer_refuses_unmarked_legacy_source(store):
+    with store._writes("seed_legacy_native_source") as session:
+        session.add(SqlTaskBoardSource(owner_id="owner", source_id="native", created_at=1))
+    with pytest.raises(ReportError, match="Rename the legacy native source"):
+        store.native_create("owner", "user:owner", {"title": "Work"})
+
+
+def test_session_prefix_with_literal_uid_is_still_an_item_relation(store):
+    reference = "session:backlog"
+    store.write(
+        "owner",
+        "feed",
+        parse(
+            group(
+                task(reference),
+                task(
+                    "related",
+                    relatedTo={
+                        reference: {"@type": "Relation", "relation": {"parent": True}},
+                    },
+                ),
+            )
+        ),
+        NOW,
+    )
+    item = store.get_item("owner", "feed", "related")
+    assert item["omnigent.ai:relatedTargets"] == {reference: {"source": "feed", "uid": reference}}
+    assert "omnigent.ai:unresolved" not in item
+
+
+def test_unknown_mirrored_timezone_leaves_other_deadlines_available(store, db_uri):
+    attention = AttentionStore(db_uri, board=store)
+    due = "2026-11-06T10:00:00"
+    store.write(
+        "owner",
+        "feed",
+        parse(
+            group(
+                task("unknown", due=due, timeZone="UTC"),
+                task("known", due=due, timeZone="UTC"),
+            )
+        ),
+        NOW,
+    )
+    with store._writes("seed_legacy_timezone") as session:
+        row = session.get(SqlTaskBoardItem, (0, "owner", "feed", "unknown"))
+        row.body = {**row.body, "timeZone": "Example/Unknown"}
+    for uid in ("unknown", "known"):
+        attention.set("owner", "user:owner", f"feed/{uid}", star=1)
+    items = {
+        item["ref"]: item["effective_expected_by"]
+        for item in attention.list("owner", "starred")["items"]
+    }
+    assert items == {
+        "feed/unknown": None,
+        "feed/known": datetime.fromisoformat(due).replace(tzinfo=UTC).timestamp(),
+    }
+
+
 def test_native_limits_and_close_gate(db_uri):
     board = TaskBoardStore(
         db_uri, TaskBoardLimits(max_sources=1, max_entries=1, max_history_per_task=2)
@@ -219,7 +294,10 @@ def test_item_reference_parser_and_scope():
 
     assert parse_ref("feed/A/B") == ItemRef("feed", "A/B")
     assert parse_ref("bad prefix/A") == BareUid("bad prefix/A")
-    assert parse_ref("session:abc") == SessionRef("abc")
+    assert parse_ref("session:abc") == BareUid("session:abc")
+    assert parse_ref("session:710290ef-80a0-49d9-9194-752e4c4ea7e2") == SessionRef(
+        "710290ef80a049d99194752e4c4ea7e2"
+    )
     assert parse_ref("x" * 64 + "/" + "x" * 255) == ItemRef("x" * 64, "x" * 255)
     with pytest.raises(ReportError):
         parse_ref("x" * 321)

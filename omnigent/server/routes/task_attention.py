@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import normalize_uuid
 from omnigent.entities import Conversation, Project
@@ -22,7 +24,7 @@ from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.task_board.models import ReportError
 from omnigent.server.task_board.references import ItemRef, parse_ref
 from omnigent.server.task_board.settings import PersonalAttentionSettings, ProjectAttentionSettings
-from omnigent.stores.project_store import project_config_revision
+from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import TaskBoardStore
 
@@ -108,6 +110,7 @@ def get_attention_actor(
             conversation_store=conversation_store,
             permission_store=state.permission_store,
             required=True,
+            private=True,
         )
         assert source_id is not None
         session = conversation_store.get_conversation(source_id)
@@ -173,28 +176,38 @@ def project_settings(
     return ProjectAttentionSettings()
 
 
-def notify_settings_change(
+def settings_notice(
     request: Request,
     owner: str,
     actor: Actor,
-    scope: str,
-    changes: dict[str, Any],
-) -> None:
-    if actor.session is None or not changes:
-        return
+) -> Callable[[str, Session, dict[str, Any], dict[str, Any]], None] | None:
+    if actor.session is None:
+        return None
     store = getattr(request.app.state, "inbox_item_store", None)
-    if store is None:
-        return
-    detail = json.dumps(changes, ensure_ascii=False, sort_keys=True)
-    body = f"{actor.id} changed {scope} attention settings.\n\n{detail}"
-    if len(body.encode()) > 12 * 1024:
-        body = body.encode()[:12000].decode(errors="ignore") + "\n…"
-    store.create_system(
-        owner,
-        title="Attention settings changed",
-        body_md=body,
-        dedupe_key=f"attention-settings:{uuid.uuid4().hex}",
-    )
+    if not isinstance(store, SqlAlchemyInboxItemStore):
+        raise HTTPException(status_code=503, detail="Transactional Inbox is unavailable")
+    # Allocate the write's revision once so a database retry uses the same key.
+    revision = uuid.uuid4().hex
+
+    def notify(
+        scope: str, session: Session, previous: dict[str, Any], current: dict[str, Any]
+    ) -> None:
+        changes = {key: value for key, value in current.items() if value != previous.get(key)}
+        if not changes:
+            return
+        detail = json.dumps(changes, ensure_ascii=False, sort_keys=True)
+        body = f"{actor.id} changed {scope} attention settings.\n\n{detail}"
+        if len(body.encode()) > 12 * 1024:
+            body = body.encode()[:12000].decode(errors="ignore") + "\n…"
+        store.create_system_in_transaction(
+            session,
+            user_id=owner,
+            title="Attention settings changed",
+            body_md=body,
+            dedupe_key=f"attention-settings:{revision}",
+        )
+
+    return notify
 
 
 def _native_fields(
@@ -442,46 +455,68 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
         return await asyncio.to_thread(read)
 
     def update_project(
-        request: Request, owner: str, current: Project, actor: Actor, changes: dict[str, Any]
+        request: Request,
+        owner: str,
+        current: Project,
+        actor: Actor,
+        changes: dict[str, Any],
+        *,
+        releasing: bool = False,
     ) -> dict[str, Any]:
         project_id = current.id
-        old = ProjectAttentionSettings.model_validate(
-            current.config.get("orchestration", {}).get("attention") or {}
-        ).model_dump()
-        try:
-            new = ProjectAttentionSettings.model_validate({**old, **changes}).model_dump()
-        except ValidationError:
-            raise ReportError(
-                "bad_value", "attention", "Invalid project attention settings"
-            ) from None
-        if old == new:
-            return new
+
+        def settings(config: dict[str, Any]) -> dict[str, Any]:
+            return ProjectAttentionSettings.model_validate(
+                config.get("orchestration", {}).get("attention") or {}
+            ).model_dump()
 
         def transform(config: dict[str, Any]) -> dict[str, Any]:
+            old = settings(config)
+            if (
+                releasing
+                and actor.session is not None
+                and old["coordinator_session_id"] != actor.session.id
+            ):
+                raise ReportError(
+                    "forbidden", "session_id", "Release your own coordinator marker", status=403
+                )
+            try:
+                new = ProjectAttentionSettings.model_validate({**old, **changes}).model_dump()
+            except ValidationError:
+                raise ReportError(
+                    "bad_value", "attention", "Invalid project attention settings"
+                ) from None
+            if old == new:
+                return config
             return {
                 **config,
                 "orchestration": {**config.get("orchestration", {}), "attention": new},
             }
 
+        notice = settings_notice(request, owner, actor)
+
+        def on_change(session: Session, previous: Project, updated: Project) -> None:
+            if notice is not None:
+                notice(
+                    f"project {updated.name}",
+                    session,
+                    settings(previous.config),
+                    settings(updated.config),
+                )
+
         project = request.app.state.project_store.transform_config(
             project_id,
             user_id=current.user_id,
-            expected_revision=project_config_revision(current.config),
+            expected_revision=None,
             transform=transform,
+            on_change=on_change,
         )
         if project is None:
             raise ReportError("not_found", "project", "Project not found", status=404)
-        notify_settings_change(
-            request,
-            owner,
-            actor,
-            f"project {project.name}",
-            {key: value for key, value in new.items() if value != old[key]},
-        )
         from omnigent.server.routes.sessions import announce_projects_changed
 
         announce_projects_changed(project.user_id)
-        return new
+        return settings(project.config)
 
     @router.patch("/projects/{project_id}/attention")
     async def patch_project_attention(
@@ -510,9 +545,6 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
 
         def change() -> dict[str, Any]:
             project = _project(request, owner, project_id, auth_provider)
-            current = ProjectAttentionSettings.model_validate(
-                project.config.get("orchestration", {}).get("attention") or {}
-            )
             session_id = actor.session.id if actor.session else body.session_id
             if body.action == "claim":
                 if actor.session is not None and body.session_id not in {None, actor.session.id}:
@@ -533,19 +565,14 @@ def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider
                     )
                 session_id = session.id
             else:
-                if (
-                    actor.session is not None
-                    and current.coordinator_session_id != actor.session.id
-                ):
-                    raise ReportError(
-                        "forbidden",
-                        "session_id",
-                        "Release your own coordinator marker",
-                        status=403,
-                    )
                 session_id = None
             return update_project(
-                request, owner, project, actor, {"coordinator_session_id": session_id}
+                request,
+                owner,
+                project,
+                actor,
+                {"coordinator_session_id": session_id},
+                releasing=body.action == "release",
             )
 
         return await asyncio.to_thread(change)

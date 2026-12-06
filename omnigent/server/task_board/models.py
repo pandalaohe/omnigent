@@ -362,7 +362,14 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
         if group is not None and "@type" in task and task["@type"] != "Task":
             continue
         _validate(_Task, task, prefix)
-        for read_only in ("source", "gone", "closedSeen", "unresolved", "relatedTargets"):
+        for read_only in (
+            "source",
+            "gone",
+            "closedSeen",
+            "unresolved",
+            "relatedTargets",
+            "relatedSessions",
+        ):
             key = "omnigent.ai:" + read_only
             if key in task:
                 raise ReportError(

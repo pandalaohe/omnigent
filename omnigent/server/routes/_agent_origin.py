@@ -22,6 +22,7 @@ def require_agent_origin(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     required: bool = False,
+    private: bool = False,
 ) -> str | None:
     """Bind a runner-marked request to the owner's source session and runner.
 
@@ -34,6 +35,7 @@ def require_agent_origin(
     :param required: Reject requests without a verified source session,
         including on servers without auth. Otherwise UI/API callers and older
         runners, which never send the header, skip verification.
+    :param private: Reject sources with inherited edit sharing in authenticated mode.
     :returns: The source session's canonical id, or ``None`` when verification
         was skipped.
     :raises OmnigentError: 403 when verification fails.
@@ -58,6 +60,7 @@ def require_agent_origin(
                 owner,
                 conversation_store,
                 permission_store,
+                private=private,
             )
         except OmnigentError as exc:
             raise OmnigentError(

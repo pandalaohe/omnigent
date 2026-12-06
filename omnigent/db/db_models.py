@@ -4194,6 +4194,16 @@ class SqlWorkflowShare(OmnigentBase):
 _INBOX_MAX_STORED_BYTES = 16_383
 
 
+class SqlInboxSystemOwner(OmnigentBase):
+    """Transaction lock for a user's system Inbox, including external-auth users."""
+
+    __tablename__ = "inbox_system_owners"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+
+
 class SqlInboxItem(OmnigentBase):
     """Agent-posted Inbox suggestions, scoped to a workspace and owner.
 
