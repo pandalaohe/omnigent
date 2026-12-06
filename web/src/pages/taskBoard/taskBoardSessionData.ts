@@ -10,6 +10,8 @@ export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSessio
   return {
     ...list,
     ...detail,
+    status: list.statusFromFrame ? list.status : detail.status,
+    parent_session_id: list.parent_session_id,
     runner_online: list.runner_online,
     host_online: list.host_online,
     liveness: list.liveness,
@@ -197,7 +199,7 @@ export function sessionGroups(rows: SessionRow[], asOf: string) {
     .sort((a, b) => rank(a.row) - rank(b.row) || a.index - b.index);
   const tree = sessionTree(
     ordered.map(({ row }) => {
-      const parentId = row.native?.parent_session_id ?? row.session.parentId;
+      const parentId = row.session.parentId;
       // A live child must remain visible when its parent has been archived.
       const keepParent = row.session.status === "archived" || (parentId && liveIds.has(parentId));
       return {

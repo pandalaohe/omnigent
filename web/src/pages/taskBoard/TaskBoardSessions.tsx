@@ -47,6 +47,7 @@ import { TaskBoardTaskHover } from "./TaskBoardTaskHover";
 import { BoardPager, FixedPane, PinnedPager } from "./BoardPane";
 import { useBoardPagination } from "./boardPaging";
 import { BoardStateGlyph, hostLabel, Tag } from "./boardTags";
+import { sessionReplyTier } from "./boardAttentionData";
 import { useBoardPreferences } from "./taskBoardPreferences";
 import type { useBoardSidePanel } from "./SidePanel";
 import "./taskBoardSessions.css";
@@ -270,6 +271,7 @@ function SessionLine({
   depth,
   host,
   fullHost,
+  replyTier,
 }: {
   row: SessionRow;
   kind: "root" | "child" | "archived";
@@ -284,6 +286,7 @@ function SessionLine({
   depth: number;
   host: string;
   fullHost?: string;
+  replyTier?: ReturnType<typeof sessionReplyTier>;
 }) {
   const { session, task, native } = row,
     observation = sessionObservation(session, asOf);
@@ -303,6 +306,7 @@ function SessionLine({
           ? t("sessions.toolFor", { duration: duration(observation.runningSeconds) })
           : "";
   const hoverContent = <SessionHover session={session} asOf={asOf} />;
+  const tierLabel = replyTier && t(`legend.task.${replyTier}`);
   const state =
     kind === "archived"
       ? "archived"
@@ -321,6 +325,7 @@ function SessionLine({
       tabIndex={0}
       aria-expanded={open}
       aria-label={t("sessions.details", { title: session.label })}
+      aria-description={tierLabel}
       data-session-id={session.id}
       onClick={(event) => onOpen(event.currentTarget)}
       onKeyDown={(event) => {
@@ -408,6 +413,11 @@ function SessionLine({
               .join(" · ")}
           </span>
           <Tag kind="host" text={host} title={fullHost} />
+          {replyTier && (
+            <u className={replyTier === "needsReply" ? "waiting" : undefined}>
+              <BoardStateGlyph kind="task" state={replyTier} /> {tierLabel}
+            </u>
+          )}
           {tag && kind !== "archived" && <u className={observation.state}>{tag}</u>}
         </small>
       </div>
@@ -510,12 +520,14 @@ export function TaskBoardSessionDetail({
 export function TaskBoardSessions({
   sessions,
   tasks,
+  replyTier = false,
   sourceCaches,
   sidePanel,
   onView,
 }: {
   sessions: BoardSession[];
   tasks: BoardTask[];
+  replyTier?: boolean;
   sourceCaches?: Record<string, SourceCache>;
   sidePanel: ReturnType<typeof useBoardSidePanel>;
   onView: (view: "log" | "today") => void;
@@ -546,6 +558,10 @@ export function TaskBoardSessions({
   const [{ maxUnits, hostAliases }] = useBoardPreferences();
   const now = Date.now(),
     asOf = new Date(now).toISOString();
+  // The list owns reply_state. A turn can clear it without advancing updated_at.
+  const replyTiers = replyTier
+    ? new Map(sessions.map((session) => [session.id, sessionReplyTier(session)] as const))
+    : undefined;
   const hydrated = sessions.map((session) => {
     const detail = client.getQueryData<BoardSession>(["taskBoard", "session", session.id]);
     return mergeBoardSessionDetail(session, detail);
@@ -661,6 +677,7 @@ export function TaskBoardSessions({
         depth={depth}
         host={hostLabel({ id: hostId, name: fullHost }, hostAliases)}
         fullHost={fullHost}
+        replyTier={kind === "root" ? replyTiers?.get(id) : undefined}
         expanded={!closed.includes(id)}
         onToggle={
           kind === "root" && childrenCount

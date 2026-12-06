@@ -8,6 +8,21 @@ import { boardSessionLiveness } from "./taskBoardSessionData";
 import { t } from "./taskBoardText";
 import type { BoardTaskState } from "./boardTags";
 
+export function sessionReplyTier(session: BoardSession) {
+  if (
+    session.parent_session_id ||
+    session.archived ||
+    session.status !== "idle" ||
+    session.pending_approval_ids?.length ||
+    session.pending_elicitations_count
+  )
+    return undefined;
+  if (session.reply_state === "needs_reply") return "needsReply";
+  if (session.reply_state === "done_for_review" || session.reply_state === "unknown")
+    return "forReview";
+  return undefined;
+}
+
 export interface AttentionRow {
   id: string;
   text: string;
@@ -20,6 +35,7 @@ export interface AttentionRow {
   offeredTo?: string;
   native?: BoardSession;
   continuation?: BoardSession;
+  continuationLive?: boolean;
   group?: string;
   from?: string;
   at?: number;
@@ -31,6 +47,7 @@ export function boardAttention(
   native: BoardSession[],
   silent: Set<string>,
   now = Date.now(),
+  replyTier = false,
 ) {
   const nativeById = new Map(native.map((session) => [session.id, session]));
   const supplied = new Map<string, DisplaySession>();
@@ -228,8 +245,32 @@ export function boardAttention(
         task,
       });
   }
+  const tiers: AttentionRow[] = [];
+  if (replyTier) {
+    for (const row of nativeById.values()) {
+      const state = sessionReplyTier(row);
+      if (!state) continue;
+      const session = supplied.get(row.id)!;
+      tiers.push(
+        describe(
+          {
+            id: `${session.id}:reply-tier`,
+            text: session.title,
+            caption: t(`legend.task.${state}`),
+            session,
+            task: sourceTasks.get(session.id) ?? linked.get(session.id)?.[0],
+          },
+          state,
+        ),
+      );
+    }
+  }
   return {
-    waiting: waiting.map((row) => describe(row, "waiting")),
+    waiting: [
+      ...waiting.map((row) => describe(row, "waiting")),
+      ...tiers.filter((row) => row.state === "needsReply"),
+      ...tiers.filter((row) => row.state === "forReview"),
+    ],
     anomalies: anomalies.map((row) =>
       describe(row, row.id.endsWith(":failed") ? "failed" : "blocked"),
     ),
@@ -246,12 +287,14 @@ export function boardAttention(
     linkedIds.reverse();
     if (row.session) linkedIds.unshift(row.session.id);
     let continuation: BoardSession | undefined;
+    let continuationLive = false;
     for (const id of linkedIds) {
       const candidate = nativeById.get(id);
       if (!candidate || supplied.get(id)?.status === "archived") continue;
       const liveness = boardSessionLiveness(candidate, nativeById);
       if (liveness === "live") {
         continuation = candidate;
+        continuationLive = true;
         break;
       }
       if (liveness === "unknown") continuation ??= candidate;
@@ -264,7 +307,7 @@ export function boardAttention(
     while (cursor && !seen.has(cursor.id)) {
       seen.add(cursor.id);
       ancestors.unshift(cursor.title);
-      const parent = nativeById.get(cursor.id)?.parent_session_id ?? cursor.parentId;
+      const parent = cursor.parentId;
       cursor = parent ? supplied.get(parent) : undefined;
     }
     if (row.offeredTo && !seen.has(row.offeredTo)) {
@@ -286,6 +329,7 @@ export function boardAttention(
       ...row,
       native: session,
       continuation,
+      continuationLive,
       group:
         task?.["omnigent.ai:sourceDisplay"]?.identity?.groupLabel ??
         task?.["omnigent.ai:group"]?.name,

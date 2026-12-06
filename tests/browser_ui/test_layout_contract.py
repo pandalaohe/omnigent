@@ -124,15 +124,33 @@ def test_task_board_status_and_detail_layout(
         }
         for index in range(7)
     ]
+    reply_states = [
+        "needs_reply",
+        "done_for_review",
+        "unknown",
+        "background_running",
+        None,
+        None,
+        None,
+    ]
     session_rows = [
         {
             "id": f"session-{index}",
             "project_id": project["id"],
             "title": f"Recovery {index}",
             "status": "idle",
+            "reply_state": reply_state,
         }
-        for index, project in enumerate(projects)
+        for index, (project, reply_state) in enumerate(zip(projects, reply_states, strict=True))
     ]
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {"version": 1, "settings": {"task_board": {"replyTier": True}}},
+    }
+    task["omnigent.ai:workedBy"] = [{"session": "session-0", "from": task["updated"]}]
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
     browser_contract.json("/v1/sessions/projects", projects)
     browser_contract.json(
         "/v1/sessions",
@@ -141,10 +159,33 @@ def test_task_board_status_and_detail_layout(
     for row in session_rows:
         browser_contract.json(f"/v1/sessions/{row['id']}", row)
     page.reload()
+    waiting = band.get_by_role("button", name="2 Waiting on me")
+    expect(waiting.get_by_text("2 items", exact=True)).to_be_visible()
+    waiting.click()
+    reply_name = re.compile("Recovery 0.*Waiting for your reply")
+    reply_row = panel.get_by_role("listitem").filter(has=page.get_by_role("link", name=reply_name))
+    reply = reply_row.get_by_role("link", name=reply_name)
+    expect(reply).to_have_attribute("href", "/c/session-0")
+    expect(reply).to_have_attribute("target", "_blank")
+    resume = reply_row.get_by_role("link", name="Resume in a new session")
+    expect(resume).to_have_attribute("href", re.compile(r"^/\?prompt=Review\+the\+retry\+policy"))
+    expect(resume).to_have_attribute("target", "_blank")
+    expect(panel.get_by_text("Ready for your review", exact=True)).to_have_count(2)
+    expect(panel.get_by_role("link", name=re.compile("Recovery 3"))).to_have_count(0)
+    assert_layout(panel, f"task-board-reply-tiers-{width}", Path(output_path))
+    panel.screenshot(path=str(Path(output_path) / f"task-board-reply-tiers-{width}.png"))
+    if width == 390:
+        panel.get_by_text("Ready for your review", exact=True).last.scroll_into_view_if_needed()
+        panel.screenshot(path=str(Path(output_path) / "task-board-reply-tiers-scrolled-390.png"))
+    waiting.click()
     tree = page.get_by_role("region", name="Sessions", exact=True)
     expect(tree.get_by_role("heading", name=projects[0]["name"])).to_be_visible()
+    expect(
+        tree.get_by_role("button", name="Session details: Recovery 0")
+    ).to_have_accessible_description("Waiting for your reply")
     pane = tree.locator(".tb-fixed-pane-body").first
     next_page = tree.get_by_role("button", name="Next page", exact=True)
+    page.mouse.move(0, 0)
     tree.screenshot(path=str(Path(output_path) / f"task-board-session-tree-{width}.png"))
     seen = set()
     for _ in projects:

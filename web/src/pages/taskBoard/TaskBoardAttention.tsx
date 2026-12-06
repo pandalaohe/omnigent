@@ -47,6 +47,9 @@ export function TaskBoardAttention({
   });
   if (orderable)
     entries.sort((left, right) => {
+      const reviewOrder =
+        Number(left.row.state === "forReview") - Number(right.row.state === "forReview");
+      if (reviewOrder) return reviewOrder;
       const newest = (right.row.at ?? 0) - (left.row.at ?? 0);
       if (order === "byTime") return newest;
       if (order === "byHost") return left.host.localeCompare(right.host) || newest;
@@ -77,7 +80,12 @@ export function TaskBoardAttention({
         <FixedPane units={maxUnits} label={t(orderable ? "waiting.title" : "band.status")}>
           <ul className="tb-attention-list">
             {entries.map(({ row, host, fullHost, project }) => {
-              const task = row.task;
+              const tier = row.state === "needsReply" || row.state === "forReview";
+              const sessionId = row.session?.id;
+              const task = tier && row.continuation?.id === sessionId ? undefined : row.task;
+              const resumeTask =
+                !row.continuation || (tier && !row.continuationLive) ? row.task : undefined;
+              const continuation = task && row.continuation;
               const minutes =
                 row.at === undefined
                   ? undefined
@@ -95,7 +103,7 @@ export function TaskBoardAttention({
                         kind="kind"
                         text={t(
                           row.session
-                            ? row.native?.parent_session_id || row.session.parentId
+                            ? row.session.parentId
                               ? "tag.subAgentSession"
                               : "tag.parentSession"
                             : "tag.externalTask",
@@ -111,7 +119,7 @@ export function TaskBoardAttention({
                       {t("detail.ago", { time: t("detail.toolMinutes", { count: minutes }) })}
                     </time>
                   )}
-                  {row.elicitationId && row.session && (
+                  {!task && sessionId && (row.elicitationId || row.state === "needsReply") && (
                     <span className="tb-attention-request">{t("actions.goHandle")}</span>
                   )}
                   <ChevronRightIcon size={14} aria-hidden="true" />
@@ -132,10 +140,10 @@ export function TaskBoardAttention({
                     >
                       {content}
                     </button>
-                  ) : row.session ? (
+                  ) : sessionId ? (
                     <Link
                       {...boardExitProps()}
-                      to={boardSessionLink(row.session.id, row.elicitationId)}
+                      to={boardSessionLink(sessionId, row.elicitationId)}
                       title={row.text}
                     >
                       {content}
@@ -143,18 +151,19 @@ export function TaskBoardAttention({
                   ) : (
                     content
                   )}
-                  {task && (
+                  {(continuation || resumeTask) && (
                     <div className="tb-attention-actions">
-                      {row.continuation ? (
-                        <Link {...boardExitProps()} to={boardSessionLink(row.continuation.id)}>
+                      {continuation && (
+                        <Link {...boardExitProps()} to={boardSessionLink(continuation.id)}>
                           {t("sessions.open", {
-                            title: row.continuation.title || row.continuation.id,
+                            title: continuation.title || continuation.id,
                           })}
                         </Link>
-                      ) : (
+                      )}
+                      {resumeTask && (
                         <TaskBoardActions
-                          actions={taskActions(task["omnigent.ai:actions"]).slice(0, 1)}
-                          fallbackPrompt={taskTitle(task)}
+                          actions={taskActions(resumeTask["omnigent.ai:actions"]).slice(0, 1)}
+                          fallbackPrompt={taskTitle(resumeTask)}
                           actionLabel={t("actions.continueNew")}
                         />
                       )}
