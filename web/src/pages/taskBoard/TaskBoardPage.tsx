@@ -39,7 +39,12 @@ import { TaskBoardHostsBand, TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { TaskBoardDetail, BoardDate, taskTitle } from "./TaskBoardDetail";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
 import { TaskBoardSearch } from "./TaskBoardSearch";
-import { TaskBoardSessions } from "./TaskBoardSessions";
+import {
+  sessionPanelId,
+  sessionIdForPanel,
+  TaskBoardSessionDetail,
+  TaskBoardSessions,
+} from "./TaskBoardSessions";
 import { formatNumber, t } from "./taskBoardText";
 
 import { TaskBoardActivity } from "./TaskBoardActivity";
@@ -102,6 +107,7 @@ function TaskBoardContent({
   const linkedIndex =
     sidePanel.item === null ? -1 : tasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
   const linkedTask = tasks[linkedIndex];
+  const panelSessionId = sessionIdForPanel(sidePanel.item);
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
   const prompts = useBoardPromptSessions(sessions);
@@ -288,10 +294,10 @@ function TaskBoardContent({
             <p>{t(panel === "waiting" && prompts.loading ? "board.loading" : "waiting.empty")}</p>
           )}
           <TaskBoardAttention
-            inlineDetail={inlineDetail}
             key={panel}
             rows={selectedRows}
-            onSelect={select}
+            sidePanel={sidePanel}
+            orderable={panel === "waiting"}
           />
         </section>
       )}
@@ -356,11 +362,10 @@ function TaskBoardContent({
             <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
           ) : (
             <TaskBoardSessions
-              inlineDetail={panel ? undefined : inlineDetail}
               sessions={sessions}
               tasks={tasks}
               sourceCaches={tasksQuery.data?.sourceCaches}
-              onSelect={select}
+              sidePanel={sidePanel}
               onView={(view) => updatePreferences({ view })}
             />
           )
@@ -423,16 +428,41 @@ function TaskBoardContent({
         controller={sidePanel}
         title={t("sidePanel.title")}
         onStep={(direction) => {
-          const task = tasks[linkedIndex + direction];
-          if (task) sidePanel.open(taskIdentity(task));
+          if (panelSessionId) {
+            const visible = [
+              ...new Set(
+                Array.from(
+                  detailReturnTarget.current?.querySelectorAll<HTMLElement>(
+                    ".tb-session-line[data-session-id]",
+                  ) ?? [],
+                  (row) => row.dataset.sessionId!,
+                ),
+              ),
+            ];
+            const index = visible.indexOf(panelSessionId);
+            const next = index >= 0 ? visible[index + direction] : undefined;
+            if (next) sidePanel.open(sessionPanelId(next));
+          } else {
+            const task = tasks[linkedIndex + direction];
+            if (task) sidePanel.open(taskIdentity(task));
+          }
         }}
       >
-        {linkedTask ? (
+        {panelSessionId ? (
+          <TaskBoardSessionDetail
+            sessionId={panelSessionId}
+            sessions={prompts.sessions}
+            tasks={tasks}
+            sourceCaches={tasksQuery.data?.sourceCaches}
+            sidePanel={sidePanel}
+          />
+        ) : linkedTask ? (
           <TaskBoardDetail
+            inSidePanel
             task={linkedTask}
             sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
             tasks={tasks}
-            sessions={sessions}
+            sessions={prompts.sessions}
             onSelect={(task) => sidePanel.open(taskIdentity(task))}
             onClose={sidePanel.close}
           />

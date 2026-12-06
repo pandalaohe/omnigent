@@ -45,6 +45,45 @@
 .tb-dc-body > :only-child {
   grid-column: 1/-1;
 }
+.tb-dc.in-side-panel .tb-dc-body {
+  display: block;
+}
+.tb-dc.in-side-panel .tb-dc-side {
+  border-left: 0;
+  padding-top: 0;
+}
+.tb-dc-tags,
+.tb-dc-linked,
+.tb-dc-more {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--tb-dc-line);
+}
+.tb-dc-linked h4,
+.tb-dc-main h4,
+.tb-dc-more summary {
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.tb-dc-more summary {
+  cursor: pointer;
+}
+.tb-dc-linked li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 6px 10px;
+  padding-block: 3px;
+  overflow-wrap: anywhere;
+}
+.tb-dc-linked li small {
+  display: block;
+  color: var(--muted-foreground);
+}
+.tb-dc-linked a,
+.tb-file-row > a {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .tb-dc-main {
   padding: 16px 20px 18px;
   min-width: 0;
@@ -652,7 +691,17 @@
   display: grid;
   gap: 5px;
 }
-.tb-files > button {
+.tb-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-block: 4px;
+  font-size: 12px;
+}
+.tb-file-row > button {
+  flex: 1 1 240px;
+  max-width: 100%;
   text-align: left;
   font-size: 12px;
 }
@@ -677,6 +726,20 @@
   color: var(--link);
   font-size: 12px;
   font-weight: 600;
+}
+.tb-file-host {
+  max-width: 12ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@container (max-width: 420px) {
+  .tb-file {
+    flex-wrap: wrap;
+  }
+  .tb-file-name {
+    flex-basis: 10ch;
+  }
 }
 .tb-file small,
 .tb-file [role="status"] {

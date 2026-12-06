@@ -24,6 +24,9 @@ import { usageBoardData } from "@/pages/usageBoard/usageBoardFixtures";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import { detailLevel } from "./taskBoardRouteData";
 import type { BoardTask } from "./taskBoardData";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useBoardSidePanel } from "./SidePanel";
+import type { AttentionRow } from "./boardAttentionData";
 import { MemoryRouter } from "react-router-dom";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { PALETTES } from "@/lib/themePalette";
@@ -234,10 +237,11 @@ it("uses pin order then fullest window and excludes expired readings", () => {
     ),
   ).toEqual([]);
 });
-it("ranks host load against its own threshold and reaches every paged host", () => {
+it("ranks host load against its own threshold and keeps all short names in the host pane", () => {
+  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ hostAliases: { h9: "bench" } }));
   const hosts: SystemStatusHost[] = Array.from({ length: 10 }, (_, i) => ({
     host_id: `h${i}`,
-    name: `Host ${i}`,
+    name: `workstation${i}.example.test`,
     owner: null,
     state: "online",
     since: null,
@@ -251,8 +255,12 @@ it("ranks host load against its own threshold and reaches every paged host", () 
   expect(rankedHosts(hosts)[0].host_id).toBe("h8");
   expect(hostReading({ ...hosts[8], state: "offline" }).load).toBeNull();
   render(<TaskBoardHostsPanel hosts={hosts} />);
-  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  expect(screen.getByText("Host 9")).toBeTruthy();
+  const pane = screen.getByRole("region", { name: "Hosts" });
+  expect(within(pane).getAllByRole("article")).toHaveLength(10);
+  expect(within(pane).getByRole("heading", { name: "bench" }).title).toBe(
+    "workstation9.example.test",
+  );
+  expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
 });
 it("ignores archived session questions and shows recent near-context facts", () => {
   const task: BoardTask = {
@@ -281,41 +289,43 @@ it("ignores archived session questions and shows recent near-context facts", () 
     },
   };
   expect(boardAttention([task], [], new Set()).waiting).toEqual([]);
-  const select = vi.fn();
-  const { rerender } = render(
-    <MemoryRouter>
-      <TaskBoardAttention rows={boardAttention([task], [], new Set()).waiting} onSelect={select} />
-    </MemoryRouter>,
+  const client = new QueryClient();
+  function Fixture({ rows }: { rows: AttentionRow[] }) {
+    const sidePanel = useBoardSidePanel();
+    return <TaskBoardAttention rows={rows} sidePanel={sidePanel} />;
+  }
+  const mountRows = (rows: AttentionRow[]) => (
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <Fixture rows={rows} />
+      </MemoryRouter>
+    </QueryClientProvider>
   );
+  const { rerender } = render(mountRows(boardAttention([task], [], new Set()).waiting));
   expect(screen.queryByRole("link")).toBeNull();
   const oldPath = window.location.pathname;
   window.history.replaceState({}, "", "/frame/task-board");
   try {
     rerender(
-      <MemoryRouter>
-        <TaskBoardAttention
-          rows={
-            boardAttention(
-              [task],
-              [
-                {
-                  id: "session",
-                  status: "waiting",
-                  pending_approval_ids: ["native-q"],
-                  pending_elicitations: [
-                    { elicitation_id: "native-q", params: { message: "Native question" } },
-                  ],
-                },
+      mountRows(
+        boardAttention(
+          [task],
+          [
+            {
+              id: "session",
+              status: "waiting",
+              pending_approval_ids: ["native-q"],
+              pending_elicitations: [
+                { elicitation_id: "native-q", params: { message: "Native question" } },
               ],
-              new Set(),
-            ).waiting
-          }
-          onSelect={select}
-        />
-      </MemoryRouter>,
+            },
+          ],
+          new Set(),
+        ).waiting,
+      ),
     );
-    const link = screen.getAllByRole("link")[0];
-    expect(link.getAttribute("href")).toBe("/c/session");
+    const link = screen.getByRole("link", { name: /Go to request/ });
+    expect(link.getAttribute("href")).toBe("/c/session?elicitation=native-q");
     expect(link.getAttribute("target")).toBe("_blank");
     expect(link.getAttribute("rel")).toBe("noopener");
   } finally {
@@ -481,4 +491,34 @@ it("keeps same-brand quota accounts distinct only when both occupy a visible slo
   expect(screen.getByRole("button", { name: /Claude Code.*Team/ })).toBeTruthy();
   expect(screen.getByRole("button", { name: /Claude Code.*Personal/ })).toBeTruthy();
   expect(screen.getByRole("button", { name: /Codex/ }).textContent).not.toContain("Work");
+});
+
+it("picks an online linked session over a later disconnected one for a waiting task", () => {
+  const task: BoardTask = {
+    uid: "task",
+    title: "Waiting work",
+    "omnigent.ai:source": "example",
+    "omnigent.ai:waiting": { on: "user" },
+    "omnigent.ai:workedBy": [
+      { session: "live", from: "" },
+      { session: "offline", from: "" },
+    ],
+  };
+  const result = boardAttention(
+    [task],
+    [
+      {
+        id: "live",
+        status: "idle",
+        liveness: { hostId: undefined, runnerOnline: true, hostOnline: null },
+      },
+      {
+        id: "offline",
+        status: "idle",
+        liveness: { hostId: undefined, runnerOnline: false, hostOnline: null },
+      },
+    ],
+    new Set(),
+  );
+  expect(result.waiting[0].native?.id).toBe("live");
 });

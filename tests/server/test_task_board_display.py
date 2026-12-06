@@ -55,7 +55,12 @@ def test_legacy_and_rich_display_preserve_input():
                 "id": "artifact",
                 "label": "Design",
                 "value": "/opt/work/releases/plan.md",
-                "file": {"name": "Release plan", "archived": True, "versionLabel": "v1"},
+                "file": {
+                    "name": "Release plan",
+                    "archived": True,
+                    "versionLabel": "v1",
+                    "host": "workstation.example.test",
+                },
             },
             {"id": "reference", "label": "Reference", "value": "ENG-42", "monospace": True},
             {"id": "path-0", "label": "Notes", "value": "/opt/work/notes.txt"},
@@ -87,6 +92,11 @@ def test_legacy_and_rich_display_preserve_input():
     legacy = task()
     assert report(legacy).tasks == [legacy]
     jsonschema.validate(legacy, SCHEMA)
+    display["rows"][0]["file"]["host"] = "x" * 129
+    with pytest.raises(ReportError):
+        report(item)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(item, SCHEMA)
 
 
 def test_source_and_declared_accounts():

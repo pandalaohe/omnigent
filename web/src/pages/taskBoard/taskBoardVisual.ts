@@ -32,28 +32,32 @@ export function isFileDetailRow(row: DetailRows[number]) {
   return row.file !== undefined || /^path(?:[._-]|$)/.test(row.id);
 }
 
-export function boardFiles(rows: DetailRows) {
+export function boardFiles(rows: DetailRows, fallbackHost?: string) {
   const seen = new Set<string>();
   const files = rows
     .filter(
-      (row) =>
-        isFileDetailRow(row) &&
-        (row.file !== undefined || !isBlankDetailValue(row.value)) &&
-        !seen.has(row.value) &&
-        !!seen.add(row.value),
+      (row) => isFileDetailRow(row) && (row.file !== undefined || !isBlankDetailValue(row.value)),
     )
-    .map((row) => {
+    .flatMap((row) => {
       const path = row.value;
+      const host = row.file?.host ?? fallbackHost;
+      const key = JSON.stringify([host ?? null, path]);
+      if (seen.has(key)) return [];
+      seen.add(key);
       const base = path.split(/[\\/]/).at(-1) || path;
       const ext = base.match(/\.([a-z0-9]+)$/i)?.[1] ?? "";
-      return {
-        path,
-        name: row.file?.name ?? base,
-        kind: row.label,
-        ext,
-        old: row.file?.archived ?? false,
-        version: row.file?.versionLabel,
-      };
+      return [
+        {
+          key,
+          host,
+          path,
+          name: row.file?.name ?? base,
+          kind: row.label,
+          ext,
+          old: row.file?.archived ?? false,
+          version: row.file?.versionLabel,
+        },
+      ];
     });
   return files.map((file) => ({
     ...file,

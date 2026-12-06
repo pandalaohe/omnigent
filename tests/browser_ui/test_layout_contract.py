@@ -100,15 +100,66 @@ def test_task_board_status_and_detail_layout(
     panel = page.get_by_role("region", name="Waiting on me")
     trigger = panel.get_by_role("button", name=re.compile("Choose the maximum number"))
     trigger.click()
-    detail = panel.get_by_role("region", name=f"Details: {title}")
+    side = page.get_by_role("complementary", name="Selected item details")
+    detail = side.get_by_role("region", name=f"Details: {title}")
+    expect(detail.get_by_text("Choose the maximum number of retry attempts.")).to_be_visible()
+    detail.get_by_text("More details", exact=True).click()
     expect(detail.get_by_text("File transfers")).to_be_visible()
     close = detail.get_by_role("button", name=f"Close details for {title}")
     expect(close).to_have_attribute("title", title)
     expect(close).to_have_css("text-overflow", "ellipsis")
     assert_layout(detail, f"task-board-detail-{width}", Path(output_path))
+    page.screenshot(
+        path=str(Path(output_path) / f"task-board-session-{width}.png"), full_page=True
+    )
     close.click()
     expect(detail).to_have_count(0)
     expect(trigger).to_be_focused()
+
+    projects = [
+        {
+            "id": f"project-{index}",
+            "name": f"Transfer project {index} · "
+            "Release readiness, interrupted uploads and cross-environment recovery checks",
+        }
+        for index in range(7)
+    ]
+    session_rows = [
+        {
+            "id": f"session-{index}",
+            "project_id": project["id"],
+            "title": f"Recovery {index}",
+            "status": "idle",
+        }
+        for index, project in enumerate(projects)
+    ]
+    browser_contract.json("/v1/sessions/projects", projects)
+    browser_contract.json(
+        "/v1/sessions",
+        lambda request: list_payload([] if "archived_only" in request.url else session_rows),
+    )
+    for row in session_rows:
+        browser_contract.json(f"/v1/sessions/{row['id']}", row)
+    page.reload()
+    tree = page.get_by_role("region", name="Sessions", exact=True)
+    expect(tree.get_by_role("heading", name=projects[0]["name"])).to_be_visible()
+    pane = tree.locator(".tb-fixed-pane-body").first
+    next_page = tree.get_by_role("button", name="Next page", exact=True)
+    tree.screenshot(path=str(Path(output_path) / f"task-board-session-tree-{width}.png"))
+    seen = set()
+    for _ in projects:
+        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1"), pane.evaluate(
+            "pane => [pane.scrollHeight, pane.clientHeight]"
+        )
+        seen.update(
+            pane.locator(".tb-session-line.root").evaluate_all(
+                "rows => rows.map(row => row.dataset.sessionId)"
+            )
+        )
+        if next_page.is_disabled():
+            break
+        next_page.click()
+    assert seen == {row["id"] for row in session_rows}
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)

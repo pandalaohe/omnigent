@@ -8,10 +8,18 @@ import type { BoardTask } from "./taskBoardData";
 import type { DisplaySession } from "./taskBoardDisplay";
 import { boardGroupColors, boardSessionRows } from "./taskBoardSessionData";
 import type { BoardSession } from "./taskBoardNative";
+import type * as TaskBoardNative from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
 
-vi.mock("./taskBoardNative", () => ({ useBoardSessionDetails: () => [] }));
-afterEach(cleanup);
+const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
+vi.mock("./taskBoardNative", async (importOriginal) => ({
+  ...(await importOriginal<typeof TaskBoardNative>()),
+  useBoardSessionDetails: () => detailRows.rows.map((data) => ({ data })),
+}));
+afterEach(() => {
+  cleanup();
+  detailRows.rows = [];
+});
 it("uses readable task names and agent names in selected-session headings and timeline tooltips", () => {
   const internal = "abcdef0123456789abcdef0123456789";
   const current: BoardTask = {
@@ -118,17 +126,26 @@ function mount(
   selectedSessionId?: string,
   native: boolean | BoardSession[] = false,
   allTasks = [current, other],
+  inSidePanel = false,
 ) {
   const cache = {
     display: { version: 1, asOf, timeZone: "UTC", checkHosts: ["workstation", "other-host"] },
   } as SourceCache;
   const onSelect = vi.fn(),
     onClose = vi.fn();
+  const client = new QueryClient();
+  client.setQueryData(["taskBoard", "system"], {
+    hosts: [
+      { host_id: "station", name: "station.example.test" },
+      { host_id: "other", name: "other.example.test" },
+    ],
+  });
   const view = render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={client}>
       <MemoryRouter>
         <TaskBoardDetail
           task={current}
+          inSidePanel={inSidePanel}
           tasks={allTasks}
           sessions={
             Array.isArray(native)
@@ -426,20 +443,20 @@ it("shows file short names, deduplicates paths, folds old versions and reports c
       }}
     />,
   );
-  const file = screen.getByTitle(path);
+  const file = screen.getByTitle(`Unknown host:${path}`);
   expect(file.textContent).toContain("task placement");
-  expect(screen.getAllByTitle(path)).toHaveLength(1);
+  expect(screen.getAllByTitle(`Unknown host:${path}`)).toHaveLength(1);
   expect(screen.getByText("ENG-42").closest("dd")?.className).toBe("tb-source-monospace");
   expect(screen.queryByText("Snapshot event age")).toBeNull();
-  expect(screen.queryByTitle(previous)).toBeNull();
+  expect(screen.queryByTitle(`Unknown host:${previous}`)).toBeNull();
   fireEvent.click(file);
   await screen.findByText("Copied");
-  expect(writeText).toHaveBeenCalledWith(path);
+  expect(writeText).toHaveBeenCalledWith(`Unknown host:${path}`);
   writeText.mockRejectedValueOnce(Error("denied"));
   fireEvent.click(file);
   await screen.findByText("Copy failed — try again");
   fireEvent.click(screen.getByRole("button", { name: "Older versions (1)" }));
-  expect(within(screen.getByTitle(previous)).getByText("v1")).toBeTruthy();
+  expect(within(screen.getByTitle(`Unknown host:${previous}`)).getByText("v1")).toBeTruthy();
 });
 
 it("activates artifact copy by keyboard and hides placeholder path actions", async () => {
@@ -463,10 +480,147 @@ it("activates artifact copy by keyboard and hides placeholder path actions", asy
   await user.tab();
   expect(screen.getByRole("textbox", { name: "Search files" })).toHaveFocus();
   await user.tab();
-  expect(document.activeElement).toBe(screen.getByTitle(path));
+  expect(document.activeElement).toBe(screen.getByTitle(`Unknown host:${path}`));
   await user.keyboard("{Enter}");
   await screen.findByText("Copied");
-  expect(writeText).toHaveBeenCalledWith(path);
+  expect(writeText).toHaveBeenCalledWith(`Unknown host:${path}`);
   await user.keyboard(" ");
   expect(writeText).toHaveBeenCalledTimes(2);
+});
+
+it("offers file-panel navigation only on the matching linked session and copies the full host", async () => {
+  const { TaskSourceDetails } = await import("./TaskSourceDetails");
+  const host = "workstation.example.test";
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  render(
+    <MemoryRouter>
+      <TaskSourceDetails
+        aliases={{ "station-id": "bench" }}
+        hosts={[{ host_id: "station-id", name: host }]}
+        openSessions={new Map([[host, "linked"]])}
+        fallbackHost="desk.example.test"
+        display={{
+          version: 1,
+          rows: [
+            { id: "path-0", label: "Notes", value: "/workspace/notes.md", file: { host } },
+            { id: "path-1", label: "Notes", value: "/workspace/notes.md" },
+          ],
+        }}
+      />
+    </MemoryRouter>,
+  );
+  const panelLink = screen.getByRole("link", { name: "Open file in panel" });
+  expect(panelLink).toHaveAttribute("href", "/c/linked?file=%2Fworkspace%2Fnotes.md");
+  const matching = screen.getByTitle(`${host}:/workspace/notes.md`);
+  expect(within(matching).getByText("bench")).toHaveAttribute("title", host);
+  expect(screen.getByTitle("desk.example.test:/workspace/notes.md")).toBeTruthy();
+  fireEvent.click(matching);
+  await screen.findByText("Copied");
+  expect(writeText).toHaveBeenCalledWith(`${host}:/workspace/notes.md`);
+});
+
+it("keeps the indexed mirrored request after loading detail and rejects file links on stale placement", () => {
+  const current = {
+    ...task,
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      sessions: [{ ...sessions[0], host: "station.example.test" }],
+      rows: [
+        {
+          id: "file",
+          label: "Notes",
+          value: "/workspace/a.md",
+          file: { host: "station.example.test" },
+        },
+        {
+          id: "other",
+          label: "Notes",
+          value: "/workspace/b.md",
+          file: { host: "other.example.test" },
+        },
+      ],
+    },
+  };
+  const list: BoardSession[] = [
+    {
+      id: "session-0",
+      status: "running",
+      host_id: "station",
+      liveness: { hostId: "station", runnerOnline: true, hostOnline: true },
+      pending_approval_ids: ["question"],
+      pending_elicitations: [
+        {
+          elicitation_id: "question",
+          params: { message: "Continue?", target_session_id: "child" },
+        },
+      ],
+    },
+    {
+      id: "child",
+      status: "waiting",
+      parent_session_id: "session-0",
+      pending_approval_ids: ["question"],
+    },
+  ];
+  detailRows.rows = [
+    {
+      id: "session-0",
+      status: "running",
+      host_id: "other",
+      runner_online: null,
+      host_online: null,
+      pending_elicitations: [],
+    },
+  ];
+  mount(current, undefined, list, [current], true);
+  expect(screen.getByRole("link", { name: "Go to request" })).toHaveAttribute(
+    "href",
+    "/c/child?elicitation=question",
+  );
+  expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  expect(screen.getByTitle("station.example.test:/workspace/a.md")).toBeTruthy();
+  expect(screen.getByTitle("other.example.test:/workspace/b.md")).toBeTruthy();
+});
+it("does not open files via an explicitly disconnected session after fetching detail", () => {
+  const current = {
+    ...task,
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      sessions: [{ ...sessions[0], host: "station.example.test" }],
+      rows: [
+        {
+          id: "file",
+          label: "Notes",
+          value: "/workspace/a.md",
+          file: { host: "station.example.test" },
+        },
+      ],
+    },
+  };
+  detailRows.rows = [
+    {
+      id: "session-0",
+      status: "running",
+      host_id: "station",
+      runner_online: null,
+      host_online: null,
+    },
+  ];
+  mount(
+    current,
+    undefined,
+    [
+      {
+        id: "session-0",
+        status: "running",
+        host_id: "station",
+        liveness: { hostId: "station", runnerOnline: false, hostOnline: false },
+      },
+    ],
+    [current],
+    true,
+  );
+  expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  expect(screen.getByTitle("station.example.test:/workspace/a.md")).toBeTruthy();
 });

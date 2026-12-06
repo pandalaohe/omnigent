@@ -328,6 +328,8 @@ def test_task_board_display_switch_and_source_list(
             "button", name="Collapse child sessions: Transfer reliability", exact=True
         ).click()
         expect(native.locator('a[href="/c/child"]')).to_have_count(0)
+        pane = native.locator(".tb-fixed-pane-body").first
+        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1")
         native.get_by_role(
             "button", name="Expand child sessions: Transfer reliability", exact=True
         ).click()
@@ -335,24 +337,25 @@ def test_task_board_display_switch_and_source_list(
     native.get_by_role("button", name="1 archived today", exact=True).click()
     expect(native.locator('a[href="/c/archived"]')).to_be_visible()
     native.get_by_role("button", name="Session details: Transfer reliability", exact=True).click()
-    session_detail = native.get_by_role(
+    side = page.get_by_role("complementary", name="Selected item details")
+    session_detail = side.get_by_role(
         "region", name="Session details: Transfer reliability", exact=True
     )
     expect(
         session_detail.get_by_text("No linked task was supplied for this session.")
     ).to_be_visible()
-    session_detail.get_by_role("button", name="Close", exact=True).click()
+    side.get_by_role("button", name="Close details panel", exact=True).click()
     expect(native.get_by_text("Verify resumed chunks").first).to_be_visible()
     page.get_by_role("button", name="2 Waiting on me", exact=True).click()
     waiting = page.get_by_role("region", name="Waiting on me", exact=True)
     expect(waiting.get_by_text("Approve the retry budget")).to_be_visible()
-    expect(waiting.locator('a[href="/c/child"]')).to_be_visible()
-    waiting.get_by_role("button", name=re.compile("Approve the retry budget")).click()
-    waiting_detail = waiting.get_by_role(
-        "region", name="Details: Retry failed uploads", exact=True
+    expect(waiting.get_by_role("link", name=re.compile("Go to request"))).to_have_attribute(
+        "href", re.compile(r"^/c/child\?elicitation=")
     )
+    waiting.get_by_role("button", name=re.compile("Approve the retry budget")).click()
+    waiting_detail = side.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(waiting_detail).to_be_visible()
-    waiting_detail.get_by_role("button", name="Close", exact=True).click()
+    side.get_by_role("button", name="Close details panel", exact=True).click()
     waiting.get_by_role("button", name="Close", exact=True).click()
     page.get_by_role("navigation", name="Board views").get_by_role(
         "radio", name="Routes", exact=True

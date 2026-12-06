@@ -105,13 +105,15 @@ it("opens the app instead of a composer inside a frame", () => {
     render(
       <MemoryRouter>
         <TaskBoardActions
-          actions={taskActions([{ kind: "new-session", label: "Continue", prompt: "Review" }])}
+          actions={taskActions([
+            { kind: "new-session", label: "Continue", prompt: "Review", project: "project-id" },
+          ])}
         />
       </MemoryRouter>,
     );
-    expect(screen.getByRole("link", { name: "Open in Omnigent" }).getAttribute("target")).toBe(
-      "_blank",
-    );
+    const action = screen.getByRole("link", { name: "Continue" });
+    expect(action).toHaveAttribute("target", "_blank");
+    expect(action).toHaveAttribute("href", "/?prompt=Review&project=Example");
     expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
   } finally {
     window.history.replaceState({}, "", "/");

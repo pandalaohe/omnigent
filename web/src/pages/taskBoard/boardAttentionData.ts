@@ -4,7 +4,9 @@ import { parseEvent } from "@/lib/sse";
 import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./taskBoardDisplay";
 import type { BoardSession } from "./taskBoardNative";
 import { DAY, HOUR } from "./taskBoardRouteData";
+import { boardSessionLiveness } from "./taskBoardSessionData";
 import { t } from "./taskBoardText";
+import type { BoardTaskState } from "./boardTags";
 
 export interface AttentionRow {
   id: string;
@@ -14,6 +16,14 @@ export interface AttentionRow {
   task?: BoardTask;
   toolRunning?: boolean;
   placeholder?: boolean;
+  elicitationId?: string;
+  offeredTo?: string;
+  native?: BoardSession;
+  continuation?: BoardSession;
+  group?: string;
+  from?: string;
+  at?: number;
+  state?: BoardTaskState;
 }
 /** Source identity is explicit; native observations replace the runtime tuple as a unit. */
 export function boardAttention(
@@ -84,13 +94,21 @@ export function boardAttention(
   }
   const waitingById = new Map<string, AttentionRow>();
   const invalidOrigins = new Set<string>();
-  const addPrompt = (id: string, text: string, session: DisplaySession, placeholder = false) =>
+  const addPrompt = (
+    id: string,
+    text: string,
+    session: DisplaySession,
+    placeholder = false,
+    offeredTo?: string,
+  ) =>
     waitingById.set(id, {
       id,
       text,
       caption: [session.title, session.host].filter(Boolean).join(" · "),
       session,
       placeholder,
+      elicitationId: id,
+      offeredTo,
     });
   for (const row of native) {
     if (supplied.get(row.id)?.status === "archived") continue;
@@ -101,7 +119,14 @@ export function boardAttention(
       const id = event.elicitationId;
       if (waitingById.has(id) || event.triage?.state === "offered") continue;
       const origin = promptSession(event.targetSessionId ?? row.id);
-      if (origin) addPrompt(id, event.message || t("session.waiting"), origin);
+      if (origin)
+        addPrompt(
+          id,
+          event.message || t("session.waiting"),
+          origin,
+          false,
+          event.triage && "rootSessionId" in event.triage ? event.triage.rootSessionId : undefined,
+        );
       else invalidOrigins.add(id);
     }
   }
@@ -204,9 +229,72 @@ export function boardAttention(
       });
   }
   return {
-    waiting,
-    anomalies,
-    running,
+    waiting: waiting.map((row) => describe(row, "waiting")),
+    anomalies: anomalies.map((row) =>
+      describe(row, row.id.endsWith(":failed") ? "failed" : "blocked"),
+    ),
+    running: running.map((row) => describe(row, "running")),
     idle: [...supplied.values()].filter((session) => session.status === "idle").length,
   };
+
+  function describe(row: AttentionRow, state: BoardTaskState): AttentionRow {
+    const task = row.task ?? (row.session && sourceTasks.get(row.session.id));
+    const linkedIds = [
+      ...(task?.["omnigent.ai:sourceDisplay"]?.sessions ?? []).map((session) => session.id),
+      ...(task?.["omnigent.ai:workedBy"] ?? []).map((work) => work.session),
+    ];
+    linkedIds.reverse();
+    if (row.session) linkedIds.unshift(row.session.id);
+    let continuation: BoardSession | undefined;
+    for (const id of linkedIds) {
+      const candidate = nativeById.get(id);
+      if (!candidate || supplied.get(id)?.status === "archived") continue;
+      const liveness = boardSessionLiveness(candidate, nativeById);
+      if (liveness === "live") {
+        continuation = candidate;
+        break;
+      }
+      if (liveness === "unknown") continuation ??= candidate;
+    }
+    const linkedSession = row.session ?? (continuation && supplied.get(continuation.id));
+    const session = linkedSession && nativeById.get(linkedSession.id);
+    const ancestors: string[] = [];
+    const seen = new Set<string>();
+    let cursor = linkedSession;
+    while (cursor && !seen.has(cursor.id)) {
+      seen.add(cursor.id);
+      ancestors.unshift(cursor.title);
+      const parent = nativeById.get(cursor.id)?.parent_session_id ?? cursor.parentId;
+      cursor = parent ? supplied.get(parent) : undefined;
+    }
+    if (row.offeredTo && !seen.has(row.offeredTo)) {
+      const offer = supplied.get(row.offeredTo);
+      if (offer) ancestors.push(offer.title);
+    }
+    const parent =
+      task &&
+      tasks.find(
+        (candidate) =>
+          candidate["omnigent.ai:source"] === task["omnigent.ai:source"] &&
+          task.relatedTo?.[candidate.uid]?.relation.parent,
+      );
+    if (parent?.title) ancestors.unshift(parent.title);
+    const at = Date.parse(
+      task?.["omnigent.ai:waiting"]?.since ?? linkedSession?.lastActivityAt ?? task?.updated ?? "",
+    );
+    return {
+      ...row,
+      native: session,
+      continuation,
+      group:
+        task?.["omnigent.ai:sourceDisplay"]?.identity?.groupLabel ??
+        task?.["omnigent.ai:group"]?.name,
+      from:
+        ancestors.length > 1 || (state === "waiting" && ancestors.length)
+          ? ancestors.join(" → ")
+          : undefined,
+      at: Number.isFinite(at) ? at : undefined,
+      state,
+    };
+  }
 }

@@ -85,7 +85,7 @@ export interface TaskDisplay {
     id: string;
     label: string;
     value: string;
-    file?: { name?: string; archived?: boolean; versionLabel?: string };
+    file?: { name?: string; archived?: boolean; versionLabel?: string; host?: string };
     monospace?: boolean;
   }[];
   links?: { id: string; label: string; href: string }[];

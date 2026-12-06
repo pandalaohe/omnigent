@@ -158,6 +158,7 @@ class FileDisplay(Closed):
     name: Sentence | None = None
     archived: bool | None = None
     versionLabel: Label | None = None
+    host: Label | None = None
 
 
 class DetailRow(Closed):

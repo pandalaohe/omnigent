@@ -1,7 +1,37 @@
 import { taskIdentity, type BoardTask } from "./taskBoardData";
 import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./taskBoardDisplay";
-import { sessionTree, type BoardSession } from "./taskBoardNative";
+import { sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative";
+import { DAY } from "./taskBoardRouteData";
 import type { SourceCache } from "./taskBoardSnapshotData";
+
+/** The session stream and prompt snapshots own liveness and indexed approvals. */
+export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSession): BoardSession {
+  if (!detail || (detail.updated_at ?? 0) < (list.updated_at ?? 0)) return list;
+  return {
+    ...list,
+    ...detail,
+    runner_online: list.runner_online,
+    host_online: list.host_online,
+    liveness: list.liveness,
+    pending_approval_ids: list.pending_approval_ids,
+    pending_elicitation_key: list.pending_elicitation_key,
+    pending_elicitations: list.pending_elicitations,
+  };
+}
+
+/** Liveness belongs to the placement at observation time. */
+export function boardSessionLiveness(
+  session: BoardSession,
+  rows: ReadonlyMap<string, BoardSession>,
+) {
+  const host = sessionHostId(session, rows);
+  const observation = session.liveness;
+  if (!observation || observation.hostId !== host) return "unknown";
+  if (observation.runnerOnline === false || observation.hostOnline === false) return "offline";
+  return observation.runnerOnline === true && (observation.hostOnline === true || !host)
+    ? "live"
+    : "unknown";
+}
 
 const colors = [
   "#ee352e",
@@ -149,26 +179,44 @@ export function boardSessionRows(
 /** The incumbent cycle-safe tree keeps orphaned and cyclic components reachable. */
 export function sessionGroups(rows: SessionRow[], asOf: string) {
   const live = rows.filter((row) => row.session.status !== "archived");
+  const cutoff = Date.parse(asOf) - 3 * DAY;
+  const recent = rows.filter(
+    ({ session }) =>
+      session.status === "archived" &&
+      Date.parse(session.archivedAt ?? session.lastActivityAt) >= cutoff,
+  );
+  const liveIds = new Set(live.map((row) => row.session.id));
   const rank = (row: SessionRow) =>
     ({ waiting: 0, stale: 1, failed: 1, running: 2, idle: 3, archived: 4 })[
       sessionObservation(row.session, row.asOf ?? asOf).state
     ] ?? 3;
-  const byId = new Map(live.map((row) => [row.session.id, row]));
-  const ordered = live
+  const retained = [...live, ...recent];
+  const byId = new Map(retained.map((row) => [row.session.id, row]));
+  const ordered = retained
     .map((row, index) => ({ row, index }))
     .sort((a, b) => rank(a.row) - rank(b.row) || a.index - b.index);
   const tree = sessionTree(
-    ordered.map(({ row }) => ({
-      id: row.session.id,
-      status: row.session.status,
-      parent_session_id: row.session.parentId,
-    })),
+    ordered.map(({ row }) => {
+      const parentId = row.native?.parent_session_id ?? row.session.parentId;
+      // A live child must remain visible when its parent has been archived.
+      const keepParent = row.session.status === "archived" || (parentId && liveIds.has(parentId));
+      return {
+        id: row.session.id,
+        status: row.session.status,
+        parent_session_id: keepParent ? parentId : undefined,
+      };
+    }),
   );
   const groups: { root: SessionRow; children: { row: SessionRow; depth: number }[] }[] = [];
+  let visibleRoot: (typeof groups)[number] | undefined;
   for (const entry of tree) {
     const row = byId.get(entry.session.id)!;
-    if (!entry.depth) groups.push({ root: row, children: [] });
-    else groups.at(-1)!.children.push({ row, depth: entry.depth });
+    if (!entry.depth) {
+      visibleRoot = row.session.status === "archived" ? undefined : { root: row, children: [] };
+      if (visibleRoot) groups.push(visibleRoot);
+    } else {
+      visibleRoot?.children.push({ row, depth: entry.depth });
+    }
   }
   const order = new Map(live.map((row, index) => [row.session.id, index]));
   groups.sort(
