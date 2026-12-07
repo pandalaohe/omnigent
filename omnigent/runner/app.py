@@ -7170,6 +7170,44 @@ def create_runner_app(
         )
         return state
 
+    async def _codex_pane_status_is_stale(conv_id: str) -> bool:
+        """
+        Report whether a Codex-native session is marked in flight while nothing runs.
+
+        Only Codex's turn edges close that status, so a lost terminal edge leaves it
+        set after Codex and the runner have finished every turn.
+
+        :param conv_id: Session to check.
+        :returns: ``True`` when the status is in flight but Codex runs no turn, shell
+            command or helper turn and the runner holds no turn for the session.
+        """
+        if (
+            _session_harness_name(conv_id) != _CODEX_NATIVE_HARNESS
+            or conv_id in _active_turns
+            or _native_pane_status.get(conv_id) not in _IN_FLIGHT_SESSION_STATUSES
+        ):
+            return False
+        from omnigent.harnesses.codex_native.bridge import read_active_child_turns
+
+        try:
+            state, bridge_dir = await _codex_native_bridge_state_and_dir_for_session(
+                conv_id, action="stale status check", missing_state_log_level=logging.DEBUG
+            )
+            child_turns = read_active_child_turns(bridge_dir) if state is not None else {}
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if (
+            state is None
+            or state.active_turn_id is not None
+            or state.active_shell_turn_id is not None
+            or child_turns
+        ):
+            return False
+        return (
+            conv_id not in _active_turns
+            and _native_pane_status.get(conv_id) in _IN_FLIGHT_SESSION_STATUSES
+        )
+
     async def _codex_native_bridge_dir_for_session(conv_id: str) -> Path:
         """
         Bridge directory for a codex-native session.
@@ -8800,7 +8838,7 @@ def create_runner_app(
         if known:
             _publish_turn_status(conv_id, "idle")
 
-    async def _settle_codex_native_stop(conv_id: str) -> None:
+    async def _settle_codex_native_stop(conv_id: str, *, turn_ended: bool = True) -> None:
         """
         Publish ``idle`` once a Stop has ended a Codex-native turn that Codex itself never ran.
 
@@ -8809,13 +8847,27 @@ def create_runner_app(
         nothing else to close it. A turn Codex accepted keeps its own lifecycle.
 
         :param conv_id: Session whose turn the Stop ended.
+        :param turn_ended: ``False`` when the Stop found no turn at all: a running
+            status left by a lost terminal edge then clears, while a failed status,
+            shell or helper work and a session without Codex state are kept.
         """
+        from omnigent.harnesses.codex_native.bridge import read_active_child_turns
+
         if _session_harness_name(conv_id) != "codex-native":
             return
-        state = await _codex_native_bridge_state_for_session(
+        state, bridge_dir = await _codex_native_bridge_state_and_dir_for_session(
             conv_id, action="stop", missing_state_log_level=logging.DEBUG
         )
         if state is not None and state.active_turn_id is not None:
+            return
+        if not turn_ended and (
+            _native_pane_status.get(conv_id) == "failed"
+            or state is None
+            or state.active_shell_turn_id is not None
+            or state.pending_shell_command_id is not None
+            or state.helper_stop_pending
+            or read_active_child_turns(bridge_dir)
+        ):
             return
         # Checked after the await, with no await before the publish: a turn that
         # started meanwhile keeps its own status.
@@ -9224,6 +9276,7 @@ def create_runner_app(
         ):
             await _settle_codex_native_stop(session_id)
             return Response(status_code=204)
+        await _settle_codex_native_stop(session_id, turn_ended=False)
         _settle_stop_without_turn(session_id)
         return JSONResponse(status_code=200, content={"interrupted": False, "reason": "idle"})
 
@@ -15368,6 +15421,22 @@ def create_runner_app(
                         },
                     )
 
+                if await _codex_pane_status_is_stale(conversation_id):
+                    _logger.info(
+                        "post_session_events: Codex runs no turn; clearing stale in-flight "
+                        "status conv=%s",
+                        conversation_id,
+                        extra={"session_id": conversation_id},
+                    )
+                    _record_native_pane_status(conversation_id, "idle")
+                    if _session_message_buffers.get(conversation_id):
+                        # Input queued behind the ended turn runs first; this message joins it.
+                        _drain_task = asyncio.create_task(
+                            _check_and_start_next_turn(conversation_id)
+                        )
+                        _drain_task.add_done_callback(_background_tasks.discard)
+                        _background_tasks.add(_drain_task)
+
                 if (
                     _delivery_mode == "queue"
                     and _is_native_harness(conversation_id)
@@ -16076,6 +16145,7 @@ def create_runner_app(
             if not await _cancel_inprocess_turn(
                 conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
             ):
+                await _settle_codex_native_stop(conversation_id, turn_ended=False)
                 _settle_stop_without_turn(conversation_id)
             else:
                 await _settle_codex_native_stop(conversation_id)
@@ -16204,10 +16274,12 @@ def create_runner_app(
                         if _cancels_turn:
                             await _cancel_inprocess_turn(conversation_id)
                     else:
-                        if await _cancel_inprocess_turn(
-                            conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
-                        ):
-                            await _settle_codex_native_stop(conversation_id)
+                        await _settle_codex_native_stop(
+                            conversation_id,
+                            turn_ended=await _cancel_inprocess_turn(
+                                conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+                            ),
+                        )
                 else:
                     _int_resp = await _native_interrupt_runner.interrupt(_harness, conversation_id)
                     if _int_resp is not None:
@@ -16216,10 +16288,12 @@ def create_runner_app(
                         if _int_resp.status_code == 204:
                             await _settle_codex_native_stop(conversation_id)
                     else:
-                        if await _cancel_inprocess_turn(
-                            conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
-                        ):
-                            await _settle_codex_native_stop(conversation_id)
+                        await _settle_codex_native_stop(
+                            conversation_id,
+                            turn_ended=await _cancel_inprocess_turn(
+                                conversation_id, settle_grace_s=_INTERRUPTED_TURN_SETTLE_GRACE_S
+                            ),
+                        )
                 # Step 6: settle hold, waiter, confirmed generation, and publish idle.
                 _, held_items = _cancel_hold.pop(conversation_id, (g, []))
                 discarded = _collect_held_pending_ids(held_items)

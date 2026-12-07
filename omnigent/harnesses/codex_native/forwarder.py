@@ -69,6 +69,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_config_model,
     read_mcp_startup,
     record_child_usage_baseline,
+    record_failed_turn,
     record_resumed_terminal,
     resolve_codex_auto_compact_token_limit,
     settle_pending_mcp_startup,
@@ -6651,7 +6652,7 @@ async def _maybe_fail_turn_on_certificate_failure(
             _logger.warning(
                 "Codex turn interrupt after a certificate failure failed", exc_info=True
             )
-    clear_active_turn_id_if_matches(bridge_dir, turn_id)
+    _, settled_bridge = record_failed_turn(bridge_dir, turn_id, thread_id)
     _logger.warning(
         "Codex forwarder failing turn on launcher certificate failure: turn_id=%s evidence=%s",
         turn_id,
@@ -6668,6 +6669,11 @@ async def _maybe_fail_turn_on_certificate_failure(
                 status="failed",
                 turn_id=turn_id,
                 source="error:certificate",
+                terminal_outcome="failed" if settled_bridge is not None else None,
+                bridge_revision=(
+                    settled_bridge.active_turn_revision if settled_bridge is not None else None
+                ),
+                bridge_thread_id=settled_bridge.thread_id if settled_bridge is not None else None,
                 error=_CodexTerminalError(
                     message=(
                         f"{certificate_failure_message(failure, model=model)}\n\n"
@@ -6742,6 +6748,7 @@ async def _maybe_handle_turn_event(
                 _logger.warning("Codex forwarder ignored malformed error notification")
                 return True
             turn_id = _turn_id_from_payload(params)
+            settled_bridge: CodexNativeBridgeState | None = None
             if forwarder_state is not None:
                 if turn_id in forwarder_state.surfaced_terminal_error_turns:
                     _logger.info(
@@ -6750,15 +6757,12 @@ async def _maybe_handle_turn_event(
                     )
                     return True
                 # Child threads have no on-disk bridge to correlate against.
-                if bridge_dir is not None and (
-                    turn_id is None
-                    or (
-                        not clear_active_turn_id_if_matches(bridge_dir, turn_id)
-                        and not _terminal_turn_boundary_matches_idle_bridge(
-                            bridge_dir, params, turn_id
-                        )
+                recorded = False
+                if bridge_dir is not None and turn_id is not None:
+                    recorded, settled_bridge = record_failed_turn(
+                        bridge_dir, turn_id, _thread_id_from_params(params)
                     )
-                ):
+                if bridge_dir is not None and not recorded:
                     _logger.info(
                         "Codex forwarder ignored stale terminal error",
                         extra=debug_event(
@@ -6796,6 +6800,12 @@ async def _maybe_handle_turn_event(
                 turn_id=turn_id,
                 source="error",
                 error=error,
+                # The server orders terminals by this revision; without it the failure is stale.
+                terminal_outcome="failed" if settled_bridge is not None else None,
+                bridge_revision=(
+                    settled_bridge.active_turn_revision if settled_bridge is not None else None
+                ),
+                bridge_thread_id=settled_bridge.thread_id if settled_bridge is not None else None,
                 compaction_model=compaction_model,
                 selected_model=selected_model if compaction_model else None,
                 parent_turn_consumed=bool(

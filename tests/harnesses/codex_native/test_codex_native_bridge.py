@@ -46,6 +46,7 @@ from omnigent.harnesses.codex_native.bridge import (
     record_app_server_stopped,
     record_certificate_failure,
     record_child_usage_baseline,
+    record_failed_turn,
     settle_pending_mcp_startup,
     update_active_turn_id,
     update_mcp_server_startup,
@@ -669,6 +670,74 @@ def test_clear_active_turn_id_if_matches(
     # The cleared/preserved active turn id also governs steering: a turn
     # wrongly cleared here means later web messages stop steering it.
     assert state.active_turn_id == expected_active_after
+
+
+@pytest.mark.parametrize(
+    ("seed", "thread_id", "expected", "revision_after", "shell_after"),
+    [
+        pytest.param({"active_turn_id": "failed"}, "thread_test", (True, 1), 1, None, id="live"),
+        pytest.param(
+            {"active_shell_turn_id": "failed"}, "thread_test", (True, 1), 1, None, id="shell-turn"
+        ),
+        pytest.param(
+            {"active_turn_id": "newer"}, "thread_test", (False, None), 0, None, id="newer-live"
+        ),
+        pytest.param(
+            {"last_terminal_turn_id": "newer", "last_terminal_outcome": "completed"},
+            "thread_test",
+            (True, None),
+            0,
+            None,
+            id="late-error-after-newer-terminal",
+        ),
+        pytest.param(
+            {"active_shell_turn_id": "shell"},
+            "thread_test",
+            (True, None),
+            0,
+            "shell",
+            id="other-shell",
+        ),
+        pytest.param({}, "thread_other", (False, None), 0, None, id="other-thread"),
+        pytest.param(
+            {"last_terminal_turn_id": "failed", "last_terminal_outcome": "failed"},
+            "thread_test",
+            (True, 0),
+            0,
+            None,
+            id="already-recorded",
+        ),
+    ],
+)
+def test_record_failed_turn_versions_only_the_turn_it_ends(
+    bridge_dir: Path,
+    seed: dict[str, str],
+    thread_id: str,
+    expected: tuple[bool, int | None],
+    revision_after: int,
+    shell_after: str | None,
+) -> None:
+    """A standalone failure takes a terminal revision only for the turn it ends."""
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState(
+            session_id="conv_test",
+            socket_path=str(bridge_dir / "app-server.sock"),
+            thread_id="thread_test",
+            codex_home=str(bridge_dir / "codex-home"),
+            **seed,
+        ),
+    )
+
+    recorded, state = record_failed_turn(bridge_dir, "failed", thread_id)
+
+    assert (recorded, state.active_turn_revision if state else None) == expected
+    after = read_bridge_state(bridge_dir)
+    assert after is not None
+    assert (after.active_turn_revision, after.active_shell_turn_id) == (
+        revision_after,
+        shell_after,
+    )
 
 
 @pytest.mark.parametrize(

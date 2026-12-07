@@ -8450,6 +8450,80 @@ async def test_codex_producer_rejects_old_success_after_new_failure(client, tmp_
     assert (await client.get(f"/v1/sessions/{sid}")).json()["last_task_error"] is not None
 
 
+async def test_codex_standalone_error_fails_a_session_with_a_settled_turn(
+    client, tmp_path, monkeypatch
+):
+    """An upstream stream break Codex reports as a standalone error ends the turn as failed."""
+    from omnigent.harnesses.codex_native import forwarder as fwd
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+    from tests.harnesses.codex_native.forwarder._support import (
+        _RecordingClient,
+        _turn_completed,
+        _turn_started,
+    )
+
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "codex-native"}}
+    )
+    sid = (await _create_session(client, agent["id"]))["id"]
+    forwarded = []
+
+    async def forward(_sid, _router, body):
+        forwarded.append(body["data"])
+        return {"forwarded": True}
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._forward_session_change_to_runner", forward
+    )
+    write_bridge_state(
+        tmp_path,
+        CodexNativeBridgeState(
+            session_id=sid,
+            thread_id="thread_123",
+            socket_path=str(tmp_path / "rpc.sock"),
+            codex_home=str(tmp_path / "codex-home"),
+            active_turn_id="settled",
+        ),
+    )
+    stream_break = {
+        "method": "error",
+        "params": {
+            "threadId": "thread_123",
+            "turnId": "broken",
+            "willRetry": False,
+            "error": {"message": "stream disconnected before completion: upstream unavailable"},
+        },
+    }
+    # The earlier turn persists the server's terminal generation fence.
+    events = [
+        _turn_completed("settled", "completed"),
+        _turn_started("broken"),
+        stream_break,
+        _turn_completed("broken", "failed"),
+    ]
+    recorder = _RecordingClient()
+    state = fwd._CodexForwarderState()
+    for event in events:
+        await fwd._handle_event(
+            recorder,  # type: ignore[arg-type]
+            session_id=sid,
+            bridge_dir=tmp_path,
+            event=event,
+            usage_coalescer=fwd._SessionUsageCoalescer(recorder, sid),  # type: ignore[arg-type]
+            elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+            expected_thread_id="thread_123",
+            forwarder_state=state,
+        )
+    for url, body in recorder.posts:
+        assert (await client.post(url, json=body)).status_code == 202
+
+    snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
+    assert snapshot["status"] == "failed"
+    assert "upstream unavailable" in snapshot["last_task_error"]["message"]
+    # The runner settles the turn and wakes a waiting parent from this forward.
+    assert (forwarded[-1]["status"], forwarded[-1]["response_id"]) == ("failed", "codex_broken")
+
+
 @pytest.mark.parametrize("park_at", ["request", "retry", "transport_retry"])
 async def test_codex_parked_success_cannot_erase_new_failure(
     client, tmp_path, monkeypatch, park_at
