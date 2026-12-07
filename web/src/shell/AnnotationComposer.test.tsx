@@ -240,6 +240,17 @@ describe("AnnotationComposer dictation", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     expect(onCancel).not.toHaveBeenCalled();
 
+    // A held or modified Escape the take ignores is still kept from the panel.
+    const held = new KeyboardEvent("keydown", {
+      key: "Escape",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    screen.getByRole("button", { name: "Voice dictation" }).dispatchEvent(held);
+    expect(held.defaultPrevented).toBe(true);
+    expect(onCancel).not.toHaveBeenCalled();
+
     act(() => dictation.props!.onListeningChange!(false));
     expect(screen.getByRole("button", { name: "Send ↵" })).toBeEnabled();
     fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });

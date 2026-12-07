@@ -3,7 +3,7 @@
 // undelivered element drafts as one batch. Picks run one at a time per hook.
 
 import { QueryClientContext } from "@tanstack/react-query";
-import { useCallback, useContext, useEffect, useRef } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef } from "react";
 import { showToast } from "@/components/ui/toast";
 import { useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { commentsQueryKey, type Comment } from "@/hooks/useComments";
@@ -171,9 +171,10 @@ export function useAnnotationSubmit({
   senderRef.current = sender;
   const onStackedRef = useRef(onStacked);
   onStackedRef.current = onStacked;
-  // A remounted preview is a different view even on the same session and path.
+  // A remounted preview is a different view even on the same session and path;
+  // layout cleanup clears this before the replacement view's effects run.
   const mountedRef = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;

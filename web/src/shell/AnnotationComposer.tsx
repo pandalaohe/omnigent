@@ -146,9 +146,10 @@ export function AnnotationComposer({
   // Escape from any control in the box cancels it, so it never reaches the
   // panel's own Escape (close the tab).
   const handleBoxKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (listening || event.key !== "Escape") return;
+    if (event.key !== "Escape") return;
+    // A live take owns Escape; one it lets through (held, modified) is only kept.
     event.preventDefault();
-    onCancel();
+    if (!listening) onCancel();
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
