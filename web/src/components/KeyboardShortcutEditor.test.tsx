@@ -15,8 +15,13 @@ import {
   writeShortcutPreference,
 } from "@/lib/keyboardShortcutPreferences";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+import {
+  readMobileAssistantPreferences,
+  writeMobileAssistantPreferences,
+} from "@/lib/mobileAssistantPreferences";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { readTerminalKeyboardPreferences } from "@/lib/terminalKeyboardPreferences";
+import { resolveTerminalKeys } from "@/lib/terminalKeys";
 import { SHORTCUT_CATEGORIES_ENTRY } from "@/pages/settings/search/catalog/shortcuts";
 import {
   initializeUserPreferencesSync,
@@ -178,6 +183,109 @@ describe("KeyboardShortcutEditor", () => {
       document.activeElement as HTMLElement,
     );
   });
+
+  it("restores both saved filters on a history entry that has its own reveal hash", () => {
+    const first = "/settings/shortcuts#shortcut.session.new";
+    const second = "/settings/shortcuts#shortcut.view.mode";
+    renderEditor(first);
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    const changed = screen.getByRole("switch", { name: "Changed only" });
+    fireEvent.change(search, { target: { value: "model" } });
+    fireEvent.click(changed);
+
+    act(() => navigate(second));
+    expect(search).toHaveValue("");
+    expect(changed).not.toBeChecked();
+    act(() => navigate(-1));
+    expect(location.hash).toBe("#shortcut.session.new");
+    expect(search).toHaveValue("model");
+    expect(changed).toBeChecked();
+    act(() => navigate(1));
+    expect(search).toHaveValue("");
+    expect(changed).not.toBeChecked();
+  });
+
+  it("closes a hidden mobile key sheet and stops recording when Back restores a shortcut", async () => {
+    renderEditor("/settings/shortcuts#shortcut.view.mode");
+    act(() => navigate("/settings/shortcuts?tab=mobile"));
+    await userEvent.click(screen.getByRole("tab", { name: "Native terminal" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Add key" }).at(-1)!);
+    const dialog = screen.getByRole("dialog", { name: "Add terminal key" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Record" }));
+    expect(isShortcutRecordingActive()).toBe(true);
+
+    act(() => navigate(-1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(isShortcutRecordingActive()).toBe(false);
+    expect(screen.getByTestId("shortcut-editor-row-toggleViewMode")).toHaveFocus();
+    act(() => navigate(1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("tab", { name: "Native terminal", selected: true })).toBeVisible();
+  });
+
+  it("finds a saved mobile key by its label, decoded chord, or displayed sequence", () => {
+    const preferences = readMobileAssistantPreferences();
+    const { keys } = resolveTerminalKeys({ ...preferences });
+    keys.shell.bottom.keys.push({
+      id: "build",
+      label: "Build",
+      width: 2,
+      display: "text",
+      action: { type: "send", send: "^B" },
+    });
+    keys.native.bottom.keys.push({
+      id: "native-check",
+      label: "Native Check",
+      width: 2,
+      display: "text",
+      action: { type: "send", send: "^G" },
+    });
+    writeMobileAssistantPreferences({ ...preferences, terminalKeys: keys });
+    renderEditor();
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    for (const query of ["Build", "Ctrl+B", "^B"]) {
+      fireEvent.change(search, { target: { value: query } });
+      expect(screen.getByRole("heading", { name: "All results" })).toBeVisible();
+      expect(screen.getByRole("button", { name: /^Edit Build, / })).toBeVisible();
+    }
+    fireEvent.change(search, { target: { value: "Ctrl+G" } });
+    expect(screen.getByRole("tab", { name: "Native terminal", selected: true })).toBeVisible();
+    expect(screen.getByRole("button", { name: /^Edit Native Check, / })).toBeVisible();
+    fireEvent.change(search, { target: { value: "nonexistent mobile key" } });
+    expect(screen.queryByRole("button", { name: /^Edit Build, / })).toBeNull();
+  });
+
+  it("ignores object field order for Changed only but detects a reordered mobile key row", () => {
+    const preferences = readMobileAssistantPreferences();
+    const { keys } = resolveTerminalKeys({ ...preferences });
+    const { top, bottom, enabled } = keys.shell;
+    keys.shell = { bottom, top, enabled };
+    writeMobileAssistantPreferences({ ...preferences, terminalKeys: keys });
+    renderEditor();
+    fireEvent.click(screen.getByRole("switch", { name: "Changed only" }));
+    expect(screen.queryByRole("heading", { name: "Mobile controls" })).toBeNull();
+
+    act(() => {
+      keys.shell.top = { ...top, keys: [...top.keys].reverse() };
+      writeMobileAssistantPreferences({ ...preferences, terminalKeys: keys });
+    });
+    expect(screen.getByRole("heading", { name: "Mobile controls" })).toBeVisible();
+  });
+
+  it.each(["click", "Enter", "Space"])(
+    "normalizes the URL when reactivating a revealed tab with %s",
+    async (activation) => {
+      renderEditor("/settings/shortcuts?host=example-host&tab=chats#shortcut.view.mode");
+      const tab = screen.getByRole("tab", { name: /^View \d+$/, selected: true });
+      if (activation === "click") await userEvent.click(tab);
+      else {
+        tab.focus();
+        await userEvent.keyboard(activation === "Enter" ? "{Enter}" : " ");
+      }
+      expect(location.search).toBe("?host=example-host&tab=view");
+      expect(location.hash).toBe("");
+    },
+  );
 
   it("matches by name, group or typed chord, keeps IME Escape safe, and reveals Settings search targets", async () => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");

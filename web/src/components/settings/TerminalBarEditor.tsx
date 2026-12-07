@@ -64,6 +64,7 @@ import { TerminalKeySheet } from "./TerminalKeySheet";
 type RowName = "top" | "bottom";
 type StoredKey = TerminalKeyRowV2["keys"][number];
 const SURFACE_LABELS = { shell: "Shell", native: "Native terminal" } as const;
+const SURFACES = ["shell", "native"] as const;
 
 const PREFERENCE_SIZE_ERROR = `Too large to save: preferences are limited to ${MAX_PREFERENCE_ENVELOPE_BYTES / 1024} KiB. Shorten or remove some keys.`;
 
@@ -214,27 +215,40 @@ function PinnedCopy({ barKey }: { barKey: StoredKey }) {
 
 export interface TerminalBarEditorProps {
   preferences: ResolvedMobileAssistantPreferences;
+  visible?: boolean;
+  matchingSurfaces?: readonly KeySurface[];
 }
 
-export function TerminalBarEditor({ preferences }: TerminalBarEditorProps) {
+export function TerminalBarEditor({
+  preferences,
+  visible = true,
+  matchingSurfaces,
+}: TerminalBarEditorProps) {
   const resolved = useMemo(() => resolveTerminalKeys({ ...preferences }), [preferences]);
+  const [selectedSurface, setSelectedSurface] = useState<KeySurface>("shell");
+  const surfaces = matchingSurfaces?.length ? matchingSurfaces : SURFACES;
+  const activeSurface = surfaces.includes(selectedSurface) ? selectedSurface : surfaces[0];
   return (
-    <Tabs defaultValue="shell" className="mt-4">
+    <Tabs
+      value={activeSurface}
+      onValueChange={(value) => setSelectedSurface(value as KeySurface)}
+      className="mt-4"
+    >
       <TabsList aria-label="Terminal key bar page" className="h-11!">
-        <TabsTrigger value="shell" className="px-3">
-          Shell
-        </TabsTrigger>
-        <TabsTrigger value="native" className="px-3">
-          Native terminal
-        </TabsTrigger>
+        {surfaces.map((id) => (
+          <TabsTrigger key={id} value={id} className="px-3">
+            {SURFACE_LABELS[id]}
+          </TabsTrigger>
+        ))}
       </TabsList>
-      {(["shell", "native"] as const).map((surface) => (
+      {surfaces.map((surface) => (
         <TabsContent value={surface} key={surface}>
           <SurfaceEditor
             surface={surface}
             layout={resolved.keys[surface]}
             preset={resolved.preset[surface]}
             fallback={resolved.source === "fallback"}
+            visible={visible}
           />
         </TabsContent>
       ))}
@@ -247,11 +261,13 @@ function SurfaceEditor({
   layout,
   preset,
   fallback,
+  visible,
 }: {
   surface: KeySurface;
   layout: SurfaceKeys;
   preset?: SurfaceKeys | "invalid";
   fallback: boolean;
+  visible: boolean;
 }) {
   const [bar, setBar] = useState(layout);
   const otherSurface = surface === "shell" ? "native" : "shell";
@@ -263,6 +279,9 @@ function SurfaceEditor({
     index: number;
     error: string | null;
   } | null>(null);
+  // The parent category can be hidden while this editor stays mounted.
+  // Unmount the portalled sheet on that same render to end its key capture.
+  if (!visible && sheet) setSheet(null);
   const [rejection, setRejection] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const dragStartedRef = useRef(false);

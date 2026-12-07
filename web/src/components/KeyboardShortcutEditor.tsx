@@ -21,10 +21,17 @@ import { SettingRow } from "@/components/SettingsFields";
 import { SessionNavigationSettings } from "@/components/SessionNavigationSettings";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { interfaceText } from "@/lib/interfaceText";
+import { unescapeFromDisplay } from "@/lib/keySequence";
 import { useMobileAssistantPreferences } from "@/lib/mobileAssistantPreferences";
 import { useLocation, useNavigate, useNavigationType } from "@/lib/routing";
 import { currentShortcutEnvironment } from "@/lib/shortcuts/registry";
-import { resolveTerminalKeys } from "@/lib/terminalKeys";
+import { canonicalJsonValue } from "@/lib/terminalKeyBar";
+import {
+  availableAction,
+  chordForSequence,
+  resolveTerminalKeys,
+  type TerminalKeyRowV2,
+} from "@/lib/terminalKeys";
 import {
   DEFAULT_TERMINAL_PASTE_BOX_MODE,
   defaultTerminalModifierMap,
@@ -122,6 +129,36 @@ function shortcutCategoryForGroup(groupId: string): ShortcutCategory {
 const EMPTY_FILTERS = { search: "", changedOnly: false };
 const MOBILE_KEY_SURFACES = ["shell", "native"] as const;
 const DEFAULT_MOBILE_KEYS = resolveTerminalKeys({}).keys;
+
+function mobileKeySearchTerms(
+  key: TerminalKeyRowV2["keys"][number],
+  platform: ShortcutPlatform,
+): string[] {
+  const action = availableAction(key);
+  const bindingNames = (chord: ShortcutChord) => [
+    shortcutAriaKeys(chord, platform),
+    shortcutBindingLabels(chord, platform).join(" "),
+  ];
+  switch (action?.type) {
+    case "send": {
+      const chord = chordForSequence(unescapeFromDisplay(action.send));
+      return [key.label, action.send, ...(chord ? bindingNames(chord) : [])];
+    }
+    case "combo":
+      return [key.label, ...bindingNames(action.chord)];
+    case "legacy":
+      return [
+        key.label,
+        ...(action.key.kind === "key" ? bindingNames(action.key.chord) : [action.key.text]),
+      ];
+    case "special":
+      return [key.label, action.special === "esc" ? "Escape" : action.special];
+    case "clipboard":
+      return [key.label, action.op];
+    default:
+      return [key.label];
+  }
+}
 
 function remappedTerminalBindingLabels(
   binding: ShortcutChord,
@@ -294,10 +331,11 @@ export function KeyboardShortcutEditor() {
     if (moved) {
       setSearchFoldedGroups(EMPTY_FOLDED_GROUPS);
       setRecording(null);
-      if ((hashTarget || navigationType === "REPLACE") && filtersByLocation.size > 0) {
+      // Fresh reveals use a new location key. A POP may revisit a hash whose
+      // entry already has local filters, so keep the incoming entry's snapshot.
+      if (navigationType === "REPLACE" && filtersByLocation.has(revealed.key)) {
         const filters = new Map(filtersByLocation);
-        if (hashTarget) filters.delete(location.key);
-        if (navigationType === "REPLACE") filters.delete(revealed.key);
+        filters.delete(revealed.key);
         setFiltersByLocation(filters);
       }
     }
@@ -495,14 +533,28 @@ export function KeyboardShortcutEditor() {
     () => resolveTerminalKeys({ ...mobilePreferences }).keys,
     [mobilePreferences],
   );
-  const mobileControlsMatch =
-    !forceOpen ||
-    (matchesText([mobileControlsLabel, mobileControlsDescription]) &&
-      (!changedOnly ||
-        MOBILE_KEY_SURFACES.some(
-          (surface) =>
-            JSON.stringify(mobileKeys[surface]) !== JSON.stringify(DEFAULT_MOBILE_KEYS[surface]),
-        )));
+  const categoryTerms = [mobileControlsLabel, mobileControlsDescription];
+  const mobileSearchPlatform = currentShortcutPlatform();
+  const matchingMobileSurfaces = forceOpen
+    ? MOBILE_KEY_SURFACES.filter((surface) => {
+        const layout = mobileKeys[surface];
+        if (
+          changedOnly &&
+          JSON.stringify(canonicalJsonValue(layout)) ===
+            JSON.stringify(canonicalJsonValue(DEFAULT_MOBILE_KEYS[surface]))
+        )
+          return false;
+        return (
+          matchesText(categoryTerms) ||
+          [layout.top, layout.bottom].some((row) =>
+            row.keys.some((key) =>
+              matchesText([...categoryTerms, ...mobileKeySearchTerms(key, mobileSearchPlatform)]),
+            ),
+          )
+        );
+      })
+    : undefined;
+  const mobileControlsMatch = !matchingMobileSurfaces || matchingMobileSurfaces.length > 0;
   const showMacKeyPositions =
     currentShortcutPlatform() === "macos" &&
     (!forceOpen ||
@@ -1156,8 +1208,9 @@ export function KeyboardShortcutEditor() {
   );
 
   const selectCategory = (id: string) => {
-    stopRecording();
     const params = new URLSearchParams(location.search);
+    if (!location.hash && params.get("tab") === id) return;
+    stopRecording();
     params.set("tab", id);
     navigate({ search: params.toString(), hash: "" }, { replace: true, state: location.state });
   };
@@ -1195,6 +1248,9 @@ export function KeyboardShortcutEditor() {
                   key={id}
                   ref={category === id ? selectedTabRef : undefined}
                   value={id}
+                  onClick={() => {
+                    if (id === category) selectCategory(id);
+                  }}
                   className="h-auto min-h-8 flex-none px-2.5 phone:min-h-11"
                 >
                   {label}{" "}
@@ -1215,12 +1271,13 @@ export function KeyboardShortcutEditor() {
               (id === "general" && showMacKeyPositions) ||
               (id === "menus" && showTerminalGroup) ||
               (id === "mobile" && mobileControlsMatch);
+            const visible = forceOpen ? hasContent : category === id;
             return (
               <TabsContent
                 key={id}
                 value={id}
                 forceMount
-                hidden={forceOpen ? !hasContent : category !== id}
+                hidden={!visible}
                 tabIndex={-1}
                 {...(forceOpen && {
                   role: undefined,
@@ -1235,7 +1292,11 @@ export function KeyboardShortcutEditor() {
                     <p className="mt-1 text-sm text-muted-foreground">
                       {mobileControlsDescription}
                     </p>
-                    <TerminalBarEditor preferences={mobilePreferences} />
+                    <TerminalBarEditor
+                      preferences={mobilePreferences}
+                      visible={visible}
+                      matchingSurfaces={matchingMobileSurfaces}
+                    />
                   </div>
                 )}
               </TabsContent>
