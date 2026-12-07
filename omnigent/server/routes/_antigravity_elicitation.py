@@ -17,20 +17,130 @@ Two functions are exported:
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from typing import Any
+import re
+from typing import Any, Literal
 
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 _logger = logging.getLogger(__name__)
 
+# Wire keys for AG native step-bound auto-reviewer verdicts.
+AGY_WAITING_STEP_ID_KEY = "waiting_step_id"
+AGY_REQUIRE_CARD_KEY = "require_card"
+AGY_REVIEWER_SOURCE_META_KEY = "source"
+AGY_REVIEWER_SOURCE_VALUE = "auto_reviewer"
+AGY_REVIEWER_TARGET_STEP_ID_META_KEY = "target_step_id"
+_AGY_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\Z")
+_AGY_CANONICAL_ELICITATION_ID_RE = re.compile(r"^elicit_agy_[0-9a-f]{32}\Z")
+_AGY_CANONICAL_STEP_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:[0-9]{1,8}\Z"
+)
+_AGY_MAX_STEP_INDEX = 10_000_000
 
-def to_elicitation_params(pending: dict[str, Any]) -> ElicitationRequestParams:
+
+def is_safe_reviewer_elicitation_id(elicitation_id: object) -> bool:
+    """Return True when *elicitation_id* passes syntax checks for AG reviewer routing."""
+    return isinstance(elicitation_id, str) and bool(_AGY_SAFE_ID_RE.fullmatch(elicitation_id))
+
+
+def opaque_review_elicitation_id(elicitation_id: str) -> str:
+    """Return a canonical AG elicitation id verbatim or an opaque digest for non-canonical ids."""
+    if _AGY_CANONICAL_ELICITATION_ID_RE.fullmatch(elicitation_id):
+        return elicitation_id
+    digest = hashlib.sha256(elicitation_id.encode("utf-8")).hexdigest()[:16]
+    return f"opaque_elicit_{digest}"
+
+
+def opaque_review_step_id(step_id: str) -> str:
+    """Return a canonical UUID:index step id verbatim or an opaque digest for non-canonical ids."""
+    if _AGY_CANONICAL_STEP_ID_RE.fullmatch(step_id):
+        return step_id
+    digest = hashlib.sha256(step_id.encode("utf-8")).hexdigest()[:16]
+    return f"opaque_step_{digest}"
+
+
+def requires_manual_card(params: ElicitationRequestParams) -> bool:
+    """Return True when the bridge marked this prompt as requiring a manual user card."""
+    extra = params.model_extra or {}
+    return extra.get(AGY_REQUIRE_CARD_KEY) is True
+
+
+def agy_waiting_step_id(trajectory_id: object, step_index: object) -> str | None:
+    """Return the canonical WAITING step id ``"<trajectory_id>:<step_index>"``."""
+    if (
+        isinstance(trajectory_id, str)
+        and bool(_AGY_SAFE_ID_RE.fullmatch(trajectory_id))
+        and type(step_index) is int
+        and 0 <= step_index <= _AGY_MAX_STEP_INDEX
+    ):
+        return f"{trajectory_id}:{step_index}"
+    return None
+
+
+def extract_echoed_waiting_step_id(params: ElicitationRequestParams) -> str | None:
+    """Return the echoed WAITING step id when it matches ``trajectory_id`` and ``step_index``."""
+    extra = params.model_extra or {}
+    echoed = extra.get(AGY_WAITING_STEP_ID_KEY)
+    if not isinstance(echoed, str) or not echoed:
+        return None
+    expected = agy_waiting_step_id(extra.get("trajectory_id"), extra.get("step_index"))
+    if expected is None or echoed != expected:
+        return None
+    return echoed
+
+
+def reviewer_elicitation_result(
+    action: Literal["accept", "decline"], *, step_id: str
+) -> ElicitationResult:
+    """Build a step-bound auto-reviewer ``ElicitationResult`` for one AG WAITING step."""
+    return ElicitationResult.model_validate(
+        {
+            "action": action,
+            "_meta": {
+                AGY_REVIEWER_SOURCE_META_KEY: AGY_REVIEWER_SOURCE_VALUE,
+                AGY_REVIEWER_TARGET_STEP_ID_META_KEY: step_id,
+            },
+        }
+    )
+
+
+def is_reviewer_elicitation_result(result: ElicitationResult) -> bool:
+    """Return True when *result* originated from the central auto reviewer."""
+    return bool(
+        isinstance(result.meta, dict)
+        and result.meta.get(AGY_REVIEWER_SOURCE_META_KEY) == AGY_REVIEWER_SOURCE_VALUE
+    )
+
+
+def extract_reviewer_target_step_id(result: ElicitationResult) -> str | None:
+    """Return the target WAITING step id bound on a reviewer verdict, or ``None``."""
+    if not isinstance(result.meta, dict):
+        return None
+    step_id = result.meta.get(AGY_REVIEWER_TARGET_STEP_ID_META_KEY)
+    if isinstance(step_id, str) and step_id:
+        return step_id
+    return None
+
+
+def to_elicitation_params(
+    pending: dict[str, Any],
+    *,
+    echo_waiting_step_id: bool = False,
+    require_card: bool = False,
+) -> ElicitationRequestParams:
     """
     Convert an agy WAITING pending-interaction dict into elicitation params.
 
     :param pending: A ``PendingInteraction`` dict with keys ``kind``,
         ``trajectory_id``, ``step_index``, and ``spec``.
+    :param echo_waiting_step_id: When True (bridges that enforce exact-step
+        delivery), include ``waiting_step_id`` on permission params so the
+        server knows the bridge can receive step-bound auto-reviewer verdicts.
+    :param require_card: When True (e.g. replacement step after a reviewed step
+        was superseded), explicitly instruct the server to open a manual card
+        rather than auto-allowing via rules or the reviewer.
     :returns: AP/MCP-shaped elicitation params for the web UI.
     :raises ValueError: When ``kind`` is not ``"ask_question"`` or
         ``"permission"``.
@@ -52,6 +162,8 @@ def to_elicitation_params(pending: dict[str, Any]) -> ElicitationRequestParams:
             step_index=step_index,
             spec=spec,
             single_use=type(pending.get("permission_tier_revision")) is int,
+            echo_waiting_step_id=echo_waiting_step_id and not require_card,
+            require_card=require_card,
         )
     raise ValueError(f"Unsupported agy interaction kind: {kind!r}")
 
@@ -185,6 +297,8 @@ def _agy_permission_params(
     spec: object,
     *,
     single_use: bool = False,
+    echo_waiting_step_id: bool = False,
+    require_card: bool = False,
 ) -> ElicitationRequestParams:
     """
     Build elicitation params for a ``permission`` pending interaction.
@@ -240,6 +354,12 @@ def _agy_permission_params(
         extras["trajectory_id"] = trajectory_id
     if isinstance(step_index, int):
         extras["step_index"] = step_index
+    if echo_waiting_step_id and not require_card:
+        waiting_step_id = agy_waiting_step_id(trajectory_id, step_index)
+        if waiting_step_id is not None:
+            extras[AGY_WAITING_STEP_ID_KEY] = waiting_step_id
+    if require_card:
+        extras[AGY_REQUIRE_CARD_KEY] = True
     return ElicitationRequestParams(
         mode="form",
         message=message,

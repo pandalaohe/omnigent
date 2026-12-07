@@ -415,8 +415,9 @@ def test_answer_native_permission_omni_auto_rules() -> None:
         },
         terminal_launch_args=["--mode", "accept-edits"],
     )
-    decision, reason = answer_native_permission(unconfirmed_conv, None, benign_params)
-    assert decision == "ask_user" and reason == "base_not_confirmed"
+    verdict = answer_native_permission(unconfirmed_conv, None, benign_params)
+    assert verdict.decision == "ask_user" and verdict.reason == "base_not_confirmed"
+    assert verdict.severe_floor_ask is None
 
     switching_labels = ConfirmedPermissionState("accept-edits", 1, "switching", "tx1").labels(
         "antigravity-native"
@@ -430,12 +431,14 @@ def test_answer_native_permission_omni_auto_rules() -> None:
         },
         terminal_launch_args=["--mode", "accept-edits"],
     )
-    decision, reason = answer_native_permission(switching_conv, None, benign_params)
-    assert decision == "ask_user" and reason == "base_not_confirmed"
+    verdict = answer_native_permission(switching_conv, None, benign_params)
+    assert verdict.decision == "ask_user" and verdict.reason == "base_not_confirmed"
+    assert verdict.severe_floor_ask is None
 
     # 1. Normal workspace command on confirmed ready base -> allow_once
-    decision, reason = answer_native_permission(conv, None, benign_params)
-    assert decision == "allow_once", reason
+    verdict = answer_native_permission(conv, None, benign_params)
+    assert verdict.decision == "allow_once", verdict.reason
+    assert verdict.severe_floor_ask is None
 
     # 1b. URL-mode or non-empty requestedSchema elicitation -> ask_user
     url_params = {
@@ -443,17 +446,19 @@ def test_answer_native_permission_omni_auto_rules() -> None:
         "mode": "url",
         "url": "https://example.com/auth",
     }
-    decision, reason = answer_native_permission(conv, None, url_params)
-    assert decision == "ask_user" and reason == "non_form_elicitation"
+    verdict = answer_native_permission(conv, None, url_params)
+    assert verdict.decision == "ask_user" and verdict.reason == "non_form_elicitation"
+    assert verdict.severe_floor_ask is None
 
     schema_params = {
         **benign_params.model_dump(),
         "requestedSchema": {"type": "object", "properties": {"a": {"type": "string"}}},
     }
-    decision, reason = answer_native_permission(conv, None, schema_params)
-    assert decision == "ask_user" and reason == "structured_schema"
+    verdict = answer_native_permission(conv, None, schema_params)
+    assert verdict.decision == "ask_user" and verdict.reason == "structured_schema"
+    assert verdict.severe_floor_ask is None
 
-    # 2. Severe floor-matched command -> ask_user
+    # 2. Severe floor-matched command on omni-automatic composite -> typed ask_severe_floor
     severe_params = to_elicitation_params(
         {
             "kind": "permission",
@@ -465,8 +470,19 @@ def test_answer_native_permission_omni_auto_rules() -> None:
             },
         }
     )
-    decision, _ = answer_native_permission(conv, None, severe_params)
-    assert decision == "ask_user"
+    verdict = answer_native_permission(conv, None, severe_params)
+    assert verdict.decision == "ask_severe_floor"
+    assert verdict.reason == "severe_floor_match"
+    assert verdict.severe_floor_ask is not None
+    assert verdict.severe_floor_ask.tier_id == "omni-auto"
+    assert verdict.severe_floor_ask.base_tier == "accept-edits"
+    assert verdict.severe_floor_ask.recipe_digest == omni.recipe_digest
+    assert verdict.severe_floor_ask.tier_revision == 1
+    assert verdict.severe_floor_ask.concept == "omni-automatic"
+    assert verdict.severe_floor_ask.command == "rm -rf /"
+    assert verdict.severe_floor_ask.action_description == "Deleting root"
+    # Recipe answerer and digest remain unchanged for backwards compatibility.
+    assert omni.answerer == "rules"
 
     # 3. Ask question -> ask_user (not on positive list)
     ask_params = to_elicitation_params(
@@ -479,8 +495,9 @@ def test_answer_native_permission_omni_auto_rules() -> None:
             },
         }
     )
-    decision, _ = answer_native_permission(conv, None, ask_params)
-    assert decision == "ask_user"
+    verdict = answer_native_permission(conv, None, ask_params)
+    assert verdict.decision == "ask_user"
+    assert verdict.severe_floor_ask is None
 
     # 4. Non-command permission prompt -> ask_user
     edit_params = to_elicitation_params(
@@ -494,8 +511,9 @@ def test_answer_native_permission_omni_auto_rules() -> None:
             },
         }
     )
-    decision, _ = answer_native_permission(conv, None, edit_params)
-    assert decision == "ask_user"
+    verdict = answer_native_permission(conv, None, edit_params)
+    assert verdict.decision == "ask_user"
+    assert verdict.severe_floor_ask is None
 
     # 5. Scenario 12: tier edited while session in use -> digest/base mismatch -> ask_user
     changed_doc = {
@@ -504,9 +522,10 @@ def test_answer_native_permission_omni_auto_rules() -> None:
             "antigravity-native": {"permission": {"entries": {"omni-auto": {"base": "ask"}}}}
         },
     }
-    decision, reason = answer_native_permission(conv, changed_doc, benign_params)
-    assert decision == "ask_user"
-    assert reason in {"composite_recipe_changed", "recipe_digest_mismatch"}
+    verdict = answer_native_permission(conv, changed_doc, benign_params)
+    assert verdict.decision == "ask_user"
+    assert verdict.reason in {"composite_recipe_changed", "recipe_digest_mismatch"}
+    assert verdict.severe_floor_ask is None
 
     # 5b. Base native entry changed while base id stayed "accept-edits" -> recipe_digest_mismatch
     digest_changed_doc = {
@@ -517,9 +536,10 @@ def test_answer_native_permission_omni_auto_rules() -> None:
             }
         },
     }
-    decision, reason = answer_native_permission(conv, digest_changed_doc, benign_params)
-    assert decision == "ask_user"
-    assert reason == "recipe_digest_mismatch"
+    verdict = answer_native_permission(conv, digest_changed_doc, benign_params)
+    assert verdict.decision == "ask_user"
+    assert verdict.reason == "recipe_digest_mismatch"
+    assert verdict.severe_floor_ask is None
 
     # 6. Confirmed native mode mismatch -> ask_user
     mismatched_conv = SimpleNamespace(
@@ -529,8 +549,29 @@ def test_answer_native_permission_omni_auto_rules() -> None:
         },
         terminal_launch_args=["--mode", "plan"],
     )
-    decision, _ = answer_native_permission(mismatched_conv, None, benign_params)
-    assert decision == "ask_user"
+    verdict = answer_native_permission(mismatched_conv, None, benign_params)
+    assert verdict.decision == "ask_user"
+    assert verdict.severe_floor_ask is None
+
+    # 7. Corrupted/missing/bool revision -> base_not_confirmed (never defaults to 1)
+    for bad_state in (
+        json.dumps({"tier": "accept-edits", "status": "ready"}),
+        json.dumps({"tier": "accept-edits", "revision": "bad", "status": "ready"}),
+        json.dumps({"tier": "accept-edits", "revision": 0, "status": "ready"}),
+        json.dumps({"tier": "accept-edits", "revision": True, "status": "ready"}),
+    ):
+        bad_rev_conv = SimpleNamespace(
+            id="conv_bad_rev",
+            labels={
+                "omnigent.permission_tier.state": bad_state,
+                "omnigent.antigravity_native.permission_tier": "accept-edits",
+                PERMISSION_ENTRY_LABEL_KEY: encode_permission_entry_label(omni),
+            },
+            terminal_launch_args=["--mode", "accept-edits"],
+        )
+        verdict = answer_native_permission(bad_rev_conv, None, severe_params)
+        assert verdict.decision == "ask_user" and verdict.reason == "base_not_confirmed"
+        assert verdict.severe_floor_ask is None
 
 
 def test_agent_controls_utf8_size_boundary_and_malformed_answerer() -> None:

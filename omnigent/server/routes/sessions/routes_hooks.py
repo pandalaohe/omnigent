@@ -11,8 +11,9 @@ import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
+from cachetools import LRUCache
 from fastapi import (
     APIRouter,
     Depends,
@@ -22,6 +23,7 @@ from fastapi import (
 from fastapi.responses import Response
 from starlette.datastructures import State
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Agent, Conversation
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
@@ -162,6 +164,521 @@ from omnigent.stores.policy_store import PolicyStore
 #: ``POLICY_NAME_VENDORS`` in ``web/src/lib/nativeCodingAgents.ts``, which resolves
 #: a card's glyph and name from the ``<vendor>_native_`` prefix.
 _NATIVE_POLICY_VENDORS: dict[str, str] = {"antigravity": "agy"}
+
+# Workspace-scoped single-settlement state for AG native elicitation hooks (D11).
+# Active settlements are keyed by (session_id, elicitation_id) matching the shared
+# elicitation registry so concurrent retries join atomically before any await and
+# conflicting requests can never clobber an active card Future.
+_AgyInflightKey = tuple[str, str]
+_AgySettledKey = tuple[str, str, str]
+_AGY_SETTLED_VERDICTS_MAX = 2048
+
+
+class _AgySettlementSnapshot(NamedTuple):
+    host_id: str
+    tier_id: str
+    base_tier: str
+    tier_revision: int
+    recipe_digest: str
+    args_digest: str
+    request_fingerprint: str
+
+
+_agy_inflight_settlements: WorkspaceScopedCache[
+    _AgyInflightKey,
+    tuple[Any, asyncio.Task[tuple[ElicitationResult | None, bool]], str],
+] = WorkspaceScopedCache()
+_agy_settled_verdicts: WorkspaceScopedCache[
+    _AgySettledKey, tuple[ElicitationResult, bool, _AgySettlementSnapshot]
+] = WorkspaceScopedCache(lambda: LRUCache(maxsize=_AGY_SETTLED_VERDICTS_MAX))
+
+
+def clear_agy_review_settlements() -> None:
+    """Clear in-memory AG native reviewer settlement caches (for tests)."""
+    _agy_inflight_settlements.clear()
+    _agy_settled_verdicts.clear()
+
+
+def _agy_review_arguments_from_params(
+    params: ElicitationRequestParams,
+) -> dict[str, object] | None:
+    """Extract normalized command review arguments from AG permission params, or None."""
+    extra = params.model_extra or {}
+    spec = extra.get("permission_spec")
+    if not isinstance(spec, dict):
+        return None
+    resource = spec.get("resource")
+    if not isinstance(resource, dict) or resource.get("action") != "command":
+        return None
+    command = resource.get("target")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    review_args: dict[str, object] = {"command": command}
+    raw_description = spec.get("actionDescription")
+    if isinstance(raw_description, str) and raw_description:
+        review_args["action_description"] = raw_description
+    return review_args
+
+
+def _agy_recheck_state_before_allow(
+    *,
+    session_id: str,
+    params: ElicitationRequestParams,
+    snapshot: _AgySettlementSnapshot,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    prefs_store: Any,
+) -> Literal["ok", "stale"]:
+    """Re-verify live session state, host, revision, controls readability, and owner access."""
+    from omnigent.agent_controls import answer_native_permission
+    from omnigent.server.permission_tiers import permission_execution_host_id
+    from omnigent.server.session_collab import collab_owner_for
+
+    fresh = conversation_store.get_conversation(session_id)
+    if fresh is None:
+        return "stale"
+    fresh_host = (
+        permission_execution_host_id(host_id=fresh.host_id, runner_id=fresh.runner_id)
+        if (fresh.host_id or fresh.runner_id)
+        else "local"
+    )
+    if fresh_host != snapshot.host_id:
+        return "stale"
+    owner_now = collab_owner_for(fresh, conversation_store, permission_store)
+    if (
+        permission_store is not None
+        and owner_now
+        and owner_now != RESERVED_USER_LOCAL
+        and not check_session_access(
+            owner_now,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            fresh,
+        )
+    ):
+        return "stale"
+    owner_doc_now: dict[str, Any] | None = None
+    if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
+        owner_doc_now, unreadable = prefs_store.read_agent_controls(owner_now)
+        if unreadable:
+            return "stale"
+    fresh_verdict = answer_native_permission(fresh, owner_doc_now, params)
+    fresh_ask = fresh_verdict.severe_floor_ask
+    if (
+        fresh_verdict.decision != "ask_severe_floor"
+        or fresh_ask is None
+        or fresh_ask.tier_id != snapshot.tier_id
+        or fresh_ask.base_tier != snapshot.base_tier
+        or fresh_ask.recipe_digest != snapshot.recipe_digest
+        or fresh_ask.tier_revision != snapshot.tier_revision
+        or fresh_ask.concept != "omni-automatic"
+    ):
+        return "stale"
+    return "ok"
+
+
+async def _settle_agy_elicitation_request(
+    *,
+    request: Request,
+    session_id: str,
+    elicitation_id: str,
+    params: ElicitationRequestParams,
+    hook_started: float,
+    hook_timeout_s: float,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> ElicitationResult | None:
+    """Atomically claim or join one AG elicitation settlement with strict end-to-end deadline."""
+    from omnigent.agent_controls import answer_native_permission
+    from omnigent.server.permission_gate import _JoinedRequestGroup
+    from omnigent.server.permission_reviewer import (
+        REVIEWER_CALLER_RESERVE_S,
+        REVIEWER_MAX_BUDGET_S,
+        ReviewAsk,
+        ReviewBinding,
+        ReviewerSettings,
+        _arguments_fingerprint,
+        answer_with_reviewer,
+        format_reviewer_card_reason,
+        get_default_breaker,
+        read_owner_reviewer_settings,
+    )
+    from omnigent.server.permission_tiers import permission_execution_host_id
+    from omnigent.server.routes._antigravity_elicitation import (
+        extract_echoed_waiting_step_id,
+        is_safe_reviewer_elicitation_id,
+        opaque_review_elicitation_id,
+        opaque_review_step_id,
+        requires_manual_card,
+        reviewer_elicitation_result,
+    )
+    from omnigent.server.routes._sessions.orchestration import (
+        _harness_elicitation_request_fingerprint,
+    )
+    from omnigent.server.session_collab import collab_owner_for
+
+    effective_deadline = hook_started + hook_timeout_s
+    if time.monotonic() >= effective_deadline:
+        return None
+
+    request_fingerprint = _harness_elicitation_request_fingerprint(params)
+    inflight_key: _AgyInflightKey = (session_id, elicitation_id)
+
+    async def _finalize_for_caller(result: ElicitationResult | None) -> ElicitationResult | None:
+        if result is None or time.monotonic() >= effective_deadline:
+            return None
+        if result.action == "accept":
+            remaining_access = effective_deadline - time.monotonic()
+            if remaining_access <= 0:
+                return None
+            try:
+                async with asyncio.timeout(remaining_access):
+                    await _require_access(
+                        user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+                    )
+            except TimeoutError:
+                return None
+        if time.monotonic() >= effective_deadline:
+            return None
+        return result
+
+    # Synchronous check-or-claim before any await: prevents concurrent retries from racing
+    # across preference reads and replacing the active card Future in the shared registry.
+    existing_entry = _agy_inflight_settlements.get(inflight_key)
+    if existing_entry is not None:
+        existing_group, existing_task, existing_fp = existing_entry
+        if existing_fp != request_fingerprint:
+            raise OmnigentError(
+                "Conflicting Antigravity elicitation request for an active elicitation_id.",
+                code=ErrorCode.CONFLICT,
+            )
+        if existing_group is not None:
+            existing_group.add(request)
+        remaining_join = effective_deadline - time.monotonic()
+        if remaining_join <= 0:
+            return None
+        try:
+            async with asyncio.timeout(remaining_join):
+                settled_result, _is_reviewer = await asyncio.shield(existing_task)
+        except TimeoutError:
+            return None
+        return await _finalize_for_caller(settled_result)
+
+    req_group = _JoinedRequestGroup(request)
+    prefs_store = getattr(request.app.state, "user_preferences_store", None)
+    hosts = getattr(request.app.state, "host_registry", None)
+
+    async def _open_manual_card(
+        *,
+        reviewer_reason: str | None = None,
+        cache_key: _AgySettledKey | None = None,
+        cache_snapshot: _AgySettlementSnapshot | None = None,
+    ) -> tuple[ElicitationResult | None, bool]:
+        remaining_card = effective_deadline - time.monotonic()
+        if remaining_card <= 0:
+            return None, False
+        card_params = (
+            params.model_copy(update={"reviewer_reason": reviewer_reason})
+            if reviewer_reason
+            else params
+        )
+        card_timeout_s = min(hook_timeout_s, remaining_card)
+        # Let _publish_and_wait_for_harness_elicitation enforce card_timeout_s
+        # internally so its finally block always runs deferred resolution cleanup;
+        # the outer caller timeout still bounds the HTTP response to effective_deadline.
+        card_result = await _publish_and_wait_for_harness_elicitation(
+            req_group,  # type: ignore[arg-type]
+            session_id=session_id,
+            params=card_params,
+            timeout_s=card_timeout_s,
+            conversation_store=conversation_store,
+            elicitation_id=elicitation_id,
+        )
+        if card_result is None:
+            return None, False
+        get_default_breaker().card_answered(session_id)
+        if card_result.action == "decline":
+            remaining_post = effective_deadline - time.monotonic()
+            if remaining_post <= 0:
+                return None, False
+            try:
+                async with asyncio.timeout(remaining_post):
+                    await _forward_session_change_to_runner(
+                        session_id,
+                        get_server_runner_router(),
+                        {"type": "interrupt"},
+                    )
+            except TimeoutError:
+                return None, False
+        if time.monotonic() >= effective_deadline:
+            return None, False
+        if cache_key is not None and cache_snapshot is not None:
+            _agy_settled_verdicts[cache_key] = (card_result, False, cache_snapshot)
+        return card_result, False
+
+    async def _settle() -> tuple[ElicitationResult | None, bool]:
+        try:
+            if requires_manual_card(params):
+                return await _open_manual_card()
+
+            remaining_conv = effective_deadline - time.monotonic()
+            if remaining_conv <= 0:
+                return None, False
+            try:
+                async with asyncio.timeout(remaining_conv):
+                    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            except TimeoutError:
+                return None, False
+
+            if conv is None:
+                return await _open_manual_card()
+
+            echoed_step_id = (
+                extract_echoed_waiting_step_id(params)
+                if is_safe_reviewer_elicitation_id(elicitation_id)
+                else None
+            )
+            resolved_host = (
+                permission_execution_host_id(host_id=conv.host_id, runner_id=conv.runner_id)
+                if (conv.host_id or conv.runner_id)
+                else "local"
+            )
+            review_args_from_params = _agy_review_arguments_from_params(params)
+
+            # Check retained step-bound settlement before re-classifying so a retry after
+            # settlement replays cleanly, and a stale cached allow routes directly to the
+            # shared manual card rather than restarting automated review.
+            if echoed_step_id is not None and review_args_from_params is not None:
+                settled_key: _AgySettledKey = (session_id, elicitation_id, echoed_step_id)
+                prior = _agy_settled_verdicts.get(settled_key)
+                if prior is not None:
+                    prior_result, prior_is_reviewer, prior_snapshot = prior
+                    args_digest = _arguments_fingerprint(review_args_from_params)
+                    if (
+                        prior_snapshot.args_digest,
+                        prior_snapshot.request_fingerprint,
+                    ) == (args_digest, request_fingerprint):
+                        if prior_result.action == "accept" and prior_is_reviewer:
+                            remaining_recheck = effective_deadline - time.monotonic()
+                            if remaining_recheck <= 0:
+                                return None, False
+                            try:
+                                async with asyncio.timeout(remaining_recheck):
+                                    recheck = await asyncio.to_thread(
+                                        _agy_recheck_state_before_allow,
+                                        session_id=session_id,
+                                        params=params,
+                                        snapshot=prior_snapshot,
+                                        conversation_store=conversation_store,
+                                        permission_store=permission_store,
+                                        prefs_store=prefs_store,
+                                    )
+                            except (TimeoutError, Exception):
+                                recheck = "stale"
+                            if recheck == "ok" and time.monotonic() < effective_deadline:
+                                return prior_result, True
+                            _agy_settled_verdicts.pop(settled_key, None)
+                            return await _open_manual_card(
+                                reviewer_reason=(
+                                    "Permission state changed during auto review; "
+                                    "manual approval required."
+                                ),
+                                cache_key=settled_key,
+                                cache_snapshot=prior_snapshot,
+                            )
+                        if prior_snapshot.host_id == resolved_host:
+                            if time.monotonic() >= effective_deadline:
+                                return None, False
+                            return prior_result, prior_is_reviewer
+
+            owner_doc: dict[str, Any] | None = None
+            controls_loaded = True
+            if prefs_store is not None:
+                remaining_controls = effective_deadline - time.monotonic()
+                if remaining_controls <= 0:
+                    return None, False
+                try:
+
+                    def _load_controls() -> tuple[dict[str, Any] | None, bool]:
+                        owner_id = collab_owner_for(conv, conversation_store, permission_store)
+                        return prefs_store.read_agent_controls(
+                            owner_id or user_id or RESERVED_USER_LOCAL
+                        )
+
+                    async with asyncio.timeout(remaining_controls):
+                        owner_doc, unreadable = await asyncio.to_thread(_load_controls)
+                    if unreadable:
+                        controls_loaded = False
+                except TimeoutError:
+                    return None, False
+                except Exception:
+                    _logger.warning(
+                        "Failed to load agent controls for AG session=%s; falling back to card",
+                        session_id,
+                        exc_info=True,
+                    )
+                    controls_loaded = False
+
+            if not controls_loaded:
+                return await _open_manual_card()
+
+            verdict = answer_native_permission(conv, owner_doc, params)
+            if verdict.decision == "allow_once":
+                if time.monotonic() >= effective_deadline:
+                    return None, False
+                return ElicitationResult(action="accept"), False
+
+            if (
+                verdict.decision == "ask_severe_floor"
+                and verdict.severe_floor_ask is not None
+                and echoed_step_id is not None
+            ):
+                severe_ask = verdict.severe_floor_ask
+                review_arguments: dict[str, object] = {"command": severe_ask.command}
+                if severe_ask.action_description:
+                    review_arguments["action_description"] = severe_ask.action_description
+                args_digest = _arguments_fingerprint(review_arguments)
+                settled_key = (session_id, elicitation_id, echoed_step_id)
+                snapshot = _AgySettlementSnapshot(
+                    host_id=resolved_host,
+                    tier_id=severe_ask.tier_id,
+                    base_tier=severe_ask.base_tier,
+                    tier_revision=severe_ask.tier_revision,
+                    recipe_digest=severe_ask.recipe_digest,
+                    args_digest=args_digest,
+                    request_fingerprint=request_fingerprint,
+                )
+
+                reviewer_card_reason: str | None = None
+                review_started = time.monotonic()
+                review_budget = min(
+                    REVIEWER_MAX_BUDGET_S,
+                    (effective_deadline - review_started) - REVIEWER_CALLER_RESERVE_S,
+                )
+                review_deadline = review_started + max(0.0, review_budget)
+                reviewer_settings = ReviewerSettings()
+                if review_budget > 0:
+
+                    def _load_settings() -> ReviewerSettings:
+                        owner_id = collab_owner_for(conv, conversation_store, permission_store)
+                        return read_owner_reviewer_settings(prefs_store, owner_id)
+
+                    remaining_load = review_deadline - time.monotonic()
+                    if remaining_load > 0:
+                        try:
+                            async with asyncio.timeout(remaining_load):
+                                reviewer_settings = await asyncio.to_thread(_load_settings)
+                        except (TimeoutError, Exception):
+                            _logger.warning(
+                                "Failed to load auto reviewer settings for AG session=%s; "
+                                "falling back to card",
+                                session_id,
+                                exc_info=True,
+                            )
+                            reviewer_settings = ReviewerSettings()
+
+                if reviewer_settings.enabled and review_deadline > time.monotonic():
+                    ask = ReviewAsk(
+                        source="agy_native",
+                        binding=ReviewBinding(
+                            call_id=None,
+                            tier_revision=severe_ask.tier_revision,
+                            elicitation_id=opaque_review_elicitation_id(elicitation_id),
+                            step_id=opaque_review_step_id(echoed_step_id),
+                            host_id=resolved_host,
+                        ),
+                        tool="run_command",
+                        arguments=review_arguments,
+                        cwd=conv.worktree or conv.workspace,
+                        turn_id="",
+                        caller_deadline=min(
+                            effective_deadline, review_deadline + REVIEWER_CALLER_RESERVE_S
+                        ),
+                    )
+                    outcome = await answer_with_reviewer(
+                        conv,
+                        ask,
+                        conversation_store=conversation_store,
+                        user_preferences_store=prefs_store,
+                        permission_store=permission_store,
+                        host_registry=hosts,
+                        settings_override=reviewer_settings,
+                    )
+                    if outcome.decision == "allow":
+                        remaining_recheck = review_deadline - time.monotonic()
+                        if remaining_recheck <= 0:
+                            recheck: Literal["ok", "stale"] = "stale"
+                        else:
+                            try:
+                                async with asyncio.timeout(remaining_recheck):
+                                    recheck = await asyncio.to_thread(
+                                        _agy_recheck_state_before_allow,
+                                        session_id=session_id,
+                                        params=params,
+                                        snapshot=snapshot,
+                                        conversation_store=conversation_store,
+                                        permission_store=permission_store,
+                                        prefs_store=prefs_store,
+                                    )
+                            except (TimeoutError, Exception):
+                                _logger.warning(
+                                    "Auto reviewer allow re-check failed for AG session=%s; "
+                                    "falling back to card",
+                                    session_id,
+                                    exc_info=True,
+                                )
+                                recheck = "stale"
+                        if recheck == "ok" and time.monotonic() <= review_deadline:
+                            if time.monotonic() >= effective_deadline:
+                                return None, False
+                            allow_res = reviewer_elicitation_result(
+                                "accept", step_id=echoed_step_id
+                            )
+                            _agy_settled_verdicts[settled_key] = (allow_res, True, snapshot)
+                            return allow_res, True
+                        reviewer_card_reason = (
+                            "Permission state changed during auto review; "
+                            "manual approval required."
+                        )
+                    elif outcome.decision == "block":
+                        if time.monotonic() >= effective_deadline:
+                            return None, False
+                        # One-step native rejection: never interrupt the harness.
+                        block_res = reviewer_elicitation_result("decline", step_id=echoed_step_id)
+                        _agy_settled_verdicts[settled_key] = (block_res, True, snapshot)
+                        return block_res, True
+                    else:
+                        reviewer_card_reason = format_reviewer_card_reason(
+                            outcome, forbidden_arguments=review_arguments
+                        )
+
+                return await _open_manual_card(
+                    reviewer_reason=reviewer_card_reason,
+                    cache_key=settled_key,
+                    cache_snapshot=snapshot,
+                )
+
+            return await _open_manual_card()
+        finally:
+            req_group.close()
+            current_entry = _agy_inflight_settlements.get(inflight_key)
+            if current_entry is not None and current_entry[1] is asyncio.current_task():
+                _agy_inflight_settlements.pop(inflight_key, None)
+
+    task = asyncio.create_task(_settle())
+    _agy_inflight_settlements[inflight_key] = (req_group, task, request_fingerprint)
+    remaining_wait = effective_deadline - time.monotonic()
+    if remaining_wait <= 0:
+        return None
+    try:
+        async with asyncio.timeout(remaining_wait):
+            settled_result, _is_reviewer = await asyncio.shield(task)
+    except TimeoutError:
+        return None
+    return await _finalize_for_caller(settled_result)
 
 
 def _normalize_async_question_options(
@@ -3358,6 +3875,7 @@ def register_hooks_routes(
         :raises OmnigentError: 404 if the session does not exist, 400 if
             the request body is malformed.
         """
+        hook_started = time.monotonic()
         user_id = _get_user_id(request, auth_provider)
         await _require_access(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
@@ -3394,52 +3912,23 @@ def register_hooks_routes(
                 f"Invalid 'params' in antigravity elicitation hook body: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
-        from omnigent.agent_controls import answer_native_permission
-        from omnigent.server.auth import RESERVED_USER_LOCAL
         from omnigent.server.routes import sessions as _sf
-        from omnigent.server.session_collab import collab_owner_for
 
-        conv_for_answerer = await asyncio.to_thread(
-            conversation_store.get_conversation, session_id
-        )
-        if conv_for_answerer is not None:
-            prefs_store = getattr(request.app.state, "user_preferences_store", None)
-            owner_doc: dict[str, Any] | None = None
-            if prefs_store is not None:
-                owner_id = await asyncio.to_thread(
-                    collab_owner_for, conv_for_answerer, conversation_store, permission_store
-                )
-                owner_doc, _ = await asyncio.to_thread(
-                    prefs_store.read_agent_controls, owner_id or user_id or RESERVED_USER_LOCAL
-                )
-            decision, _reason = answer_native_permission(conv_for_answerer, owner_doc, params)
-            if decision == "allow_once":
-                auto_result = ElicitationResult(action="accept")
-                return Response(
-                    content=auto_result.model_dump_json(),
-                    media_type="application/json",
-                )
-
-        result = await _publish_and_wait_for_harness_elicitation(
-            request,
+        settled = await _settle_agy_elicitation_request(
+            request=request,
             session_id=session_id,
-            params=params,
-            timeout_s=_sf._ANTIGRAVITY_NATIVE_ELICITATION_HOOK_TIMEOUT_S,
-            conversation_store=conversation_store,
             elicitation_id=elicitation_id,
+            params=params,
+            hook_started=hook_started,
+            hook_timeout_s=_sf._ANTIGRAVITY_NATIVE_ELICITATION_HOOK_TIMEOUT_S,
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
         )
-        if result is None:
+        if settled is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
-            # Explicit user decline: interrupt the native harness before
-            # returning the decline so the abort signal arrives first.
-            await _forward_session_change_to_runner(
-                session_id,
-                get_server_runner_router(),
-                {"type": "interrupt"},
-            )
         return Response(
-            content=result.model_dump_json(),
+            content=settled.model_dump_json(),
             media_type="application/json",
         )
 

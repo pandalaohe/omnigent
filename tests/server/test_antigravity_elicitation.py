@@ -8,6 +8,15 @@ from __future__ import annotations
 import pytest
 
 from omnigent.server.routes._antigravity_elicitation import (
+    agy_waiting_step_id,
+    extract_echoed_waiting_step_id,
+    extract_reviewer_target_step_id,
+    is_reviewer_elicitation_result,
+    is_safe_reviewer_elicitation_id,
+    opaque_review_elicitation_id,
+    opaque_review_step_id,
+    requires_manual_card,
+    reviewer_elicitation_result,
     to_elicitation_params,
     to_interaction_payload,
     to_tui_selection_keys,
@@ -593,3 +602,78 @@ class TestUnknownKind:
         result = ElicitationResult(action="accept")
         with pytest.raises(ValueError, match="unknown_kind"):
             to_interaction_payload("unknown_kind", result, {})
+
+
+class TestWaitingStepIdAndReviewerResult:
+    """Step-id echo and step-bound reviewer verdict helpers."""
+
+    def test_waiting_step_id_formatting_and_validation(self) -> None:
+        assert agy_waiting_step_id("traj-1", 0) == "traj-1:0"
+        assert agy_waiting_step_id("traj-1", 7) == "traj-1:7"
+        assert agy_waiting_step_id("", 1) is None
+        assert agy_waiting_step_id("traj-1", -1) is None
+        assert agy_waiting_step_id("traj-1", True) is None
+        assert agy_waiting_step_id("traj-1", "7") is None
+        assert agy_waiting_step_id("traj with space", 1) is None
+        assert agy_waiting_step_id("traj:colon", 1) is None
+        assert agy_waiting_step_id("a" * 129, 1) is None
+        assert is_safe_reviewer_elicitation_id("elicit_agy_0123456789abcdef") is True
+        assert is_safe_reviewer_elicitation_id("elicit with space") is False
+        assert is_safe_reviewer_elicitation_id("elicit/secret=123") is False
+        assert is_safe_reviewer_elicitation_id("a" * 129) is False
+
+    def test_to_elicitation_params_echoes_waiting_step_id_only_when_opted_in(self) -> None:
+        old_bridge_params = to_elicitation_params(_PERMISSION_PENDING)
+        assert extract_echoed_waiting_step_id(old_bridge_params) is None
+
+        new_bridge_params = to_elicitation_params(_PERMISSION_PENDING, echo_waiting_step_id=True)
+        expected = f"{_PERMISSION_PENDING['trajectory_id']}:{_PERMISSION_PENDING['step_index']}"
+        assert (new_bridge_params.model_extra or {}).get("waiting_step_id") == expected
+        assert extract_echoed_waiting_step_id(new_bridge_params) == expected
+
+        ask_params = to_elicitation_params(_ASK_QUESTION_PENDING, echo_waiting_step_id=True)
+        assert extract_echoed_waiting_step_id(ask_params) is None
+        assert requires_manual_card(new_bridge_params) is False
+
+        card_only = to_elicitation_params(
+            _PERMISSION_PENDING, echo_waiting_step_id=True, require_card=True
+        )
+        assert requires_manual_card(card_only) is True
+        assert extract_echoed_waiting_step_id(card_only) is None
+
+    def test_opaque_review_correlation_ids_hide_non_canonical_markers(self) -> None:
+        canonical_eid = "elicit_agy_" + "a" * 32
+        assert opaque_review_elicitation_id(canonical_eid) == canonical_eid
+        marker = "sk-" + "SyntheticSecretToken1234567890AbCd"
+        opaque_eid = opaque_review_elicitation_id(marker)
+        assert opaque_eid.startswith("opaque_elicit_")
+        assert marker not in opaque_eid
+
+        canonical_step = "12345678-1234-5678-9abc-123456789abc:5"
+        assert opaque_review_step_id(canonical_step) == canonical_step
+        opaque_step = opaque_review_step_id(f"{marker}:5")
+        assert opaque_step.startswith("opaque_step_")
+        assert marker not in opaque_step
+
+    def test_extract_echoed_waiting_step_id_rejects_mismatch(self) -> None:
+        params = to_elicitation_params(_PERMISSION_PENDING, echo_waiting_step_id=True)
+        tampered = params.model_copy(update={"waiting_step_id": "traj-xyz:999"})
+        assert extract_echoed_waiting_step_id(tampered) is None
+
+    def test_reviewer_elicitation_result_round_trip(self) -> None:
+        allow_res = reviewer_elicitation_result("accept", step_id="traj-xyz:5")
+        assert allow_res.action == "accept"
+        assert is_reviewer_elicitation_result(allow_res) is True
+        assert extract_reviewer_target_step_id(allow_res) == "traj-xyz:5"
+        dumped = allow_res.model_dump()
+        assert dumped["_meta"] == {"source": "auto_reviewer", "target_step_id": "traj-xyz:5"}
+        assert "persist" not in dumped["_meta"]
+
+        block_res = reviewer_elicitation_result("decline", step_id="traj-xyz:5")
+        assert block_res.action == "decline"
+        assert is_reviewer_elicitation_result(block_res) is True
+        assert extract_reviewer_target_step_id(block_res) == "traj-xyz:5"
+
+        human = ElicitationResult(action="accept")
+        assert is_reviewer_elicitation_result(human) is False
+        assert extract_reviewer_target_step_id(human) is None
