@@ -71,6 +71,7 @@ export interface FunctionCallItem extends BaseItem {
   arguments: string;
   call_id: string;
   model?: string;
+  permission_review?: unknown;
 }
 
 export interface FunctionCallOutputItem extends BaseItem {

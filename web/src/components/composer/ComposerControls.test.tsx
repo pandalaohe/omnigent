@@ -753,6 +753,36 @@ describe("shared composer controls", () => {
       }
     },
   );
+
+  it("shows the reviewer summary line under omni-automatic options and links to settings without changing mode", () => {
+    const onSelect = vi.fn();
+    const onOpenReviewerSettings = vi.fn();
+    render(
+      <ComposerPermissionPicker
+        label="Permission mode"
+        value="Auto"
+        harness="pi-native"
+        selectedValue="auto"
+        options={[
+          { value: "plan", label: "Plan", concept: "read-only" },
+          { value: "auto", label: "Auto", concept: "omni-automatic" },
+          { value: "full", label: "Full access", concept: "full-access" },
+        ]}
+        reviewerSummary="Reviewer: LiteLLM Gateway · ark-seed-2.0-mini-nothink"
+        onOpenReviewerSettings={onOpenReviewerSettings}
+        onSelect={onSelect}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Permission mode: Auto" });
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+
+    expect(screen.getByTestId("composer-permission-reviewer-line")).toHaveTextContent(
+      "Reviewer: LiteLLM Gateway · ark-seed-2.0-mini-nothink·Settings ›",
+    );
+    fireEvent.click(screen.getByTestId("composer-permission-reviewer-settings-link"));
+    expect(onOpenReviewerSettings).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
 });
 
 describe("workspace bar label collapse", () => {

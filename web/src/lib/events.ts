@@ -1,6 +1,7 @@
 import type { AssistantMessagePhase } from "./conversationItems";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
+import type { PermissionReviewRecord } from "./permissionReview";
 import type { TerminalAccessRequest } from "./terminalAccess";
 import type { JournalEntry } from "./sessionJournal";
 // Mirrors sdks/python-client/omnigent_client/_events.py.
@@ -191,8 +192,16 @@ export interface PolicyDenied {
   phase: string;
 }
 
+/** Verdict emitted by the central auto-permission reviewer (no argument excerpts). */
+export interface PermissionReviewEvent {
+  type: "permission_review";
+  conversationId: string;
+  review: PermissionReviewRecord;
+}
+
 export interface ElicitationRequest {
   triage?: ApprovalTriage;
+  reviewerReason?: string | null;
   terminalAccess?: TerminalAccessRequest | null;
   nativeDelivery?: NativePermissionDelivery;
   type: "elicitation_request";
@@ -1191,6 +1200,7 @@ export type StreamEvent =
   | ElicitationRequest
   | ElicitationResolved
   | PolicyDenied
+  | PermissionReviewEvent
   | SessionStatusEvent
   | SessionUsageEvent
   | SessionModelEvent

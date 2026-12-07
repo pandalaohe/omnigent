@@ -2035,3 +2035,120 @@ async def test_joined_caller_access_checked_per_caller_and_shared_client_drops_c
     finally:
         shared._transport = orig_transport
         await pr.close_reviewer_client()
+
+
+@pytest.mark.asyncio
+async def test_session_items_attach_permission_reviews_by_call_id() -> None:
+    """GET /v1/sessions/{id}/items attaches sanitized verdicts per call_id across reload."""
+    from omnigent.entities import FunctionCallData
+    from omnigent.server.routes.sessions.routes_items import _serialize_session_items
+
+    conv = Conversation(
+        id="conv_items_review",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="conv_items_review",
+        labels={
+            "omnigent.pi.permission_tier": "auto",
+            "omnigent.pi.permission_tier_revision": "2",
+        },
+    )
+    first = ConversationItem(
+        id="item_call_1",
+        type="function_call",
+        status="completed",
+        response_id="resp_1",
+        created_at=1,
+        data=FunctionCallData(
+            agent="pi-agent",
+            name="bash",
+            arguments='{"command": "rm -rf tmp/pytest-runs"}',
+            call_id="call_bash_1",
+        ),
+    )
+    second = ConversationItem(
+        id="item_call_2",
+        type="function_call",
+        status="completed",
+        response_id="resp_1",
+        created_at=2,
+        data=FunctionCallData(
+            agent="pi-agent",
+            name="bash",
+            arguments='{"command": "git push --force origin main"}',
+            call_id="call_bash_2",
+        ),
+    )
+    unreviewed = ConversationItem(
+        id="item_call_3",
+        type="function_call",
+        status="completed",
+        response_id="resp_1",
+        created_at=3,
+        data=FunctionCallData(
+            agent="pi-agent",
+            name="bash",
+            arguments='{"command": "ls -la"}',
+            call_id="call_bash_3",
+        ),
+    )
+
+    pr.record_review_verdict(
+        conv.id,
+        "pi_tier",
+        pr.ReviewBinding(
+            call_id="call_bash_1",
+            tier_revision=2,
+            elicitation_id=None,
+            step_id=None,
+        ),
+        pr.ReviewOutcome(
+            "allow",
+            "Workspace temp cleanup.",
+            "ark-seed-2.0-mini-nothink",
+            870,
+            "abc",
+        ),
+        tool="bash",
+    )
+    pr.record_review_verdict(
+        conv.id,
+        "pi_tier",
+        pr.ReviewBinding(
+            call_id="call_bash_2",
+            tier_revision=2,
+            elicitation_id=None,
+            step_id=None,
+        ),
+        pr.ReviewOutcome(
+            "block",
+            "Force push to main is destructive.",
+            "ark-seed-2.0-mini-nothink",
+            910,
+            "abc",
+        ),
+        tool="bash",
+    )
+
+    serialized = _serialize_session_items([first, second, unreviewed], conv)
+    by_call = {row["call_id"]: row for row in serialized}
+
+    assert by_call["call_bash_1"]["permission_review"] == {
+        "binding": {
+            "call_id": "call_bash_1",
+            "tier_revision": 2,
+            "elicitation_id": None,
+            "step_id": None,
+        },
+        "decision": "allow",
+        "reason": "Workspace temp cleanup.",
+        "model": "ark-seed-2.0-mini-nothink",
+        "latency_ms": 870,
+        "prompt_digest": "abc",
+    }
+    assert by_call["call_bash_2"]["permission_review"]["decision"] == "block"
+    assert (
+        by_call["call_bash_2"]["permission_review"]["reason"]
+        == "Force push to main is destructive."
+    )
+    assert "permission_review" not in by_call["call_bash_3"]

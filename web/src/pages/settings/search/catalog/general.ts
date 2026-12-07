@@ -291,7 +291,17 @@ export const SESSION_CHOICE_ENTRY = settingsEntry({
   },
 });
 
+export const AUTO_REVIEWER_ENTRY = settingsEntry({
+  id: "auto-reviewer",
+  section: "general",
+  label: "Auto reviewer",
+  description:
+    "Configure the central auto-permission reviewer used by Omnigent auto (provider, model, fallback, reasoning effort, and review rules).",
+  keywords: ["auto reviewer", "permission reviewer", "approvals", "omni auto", "pi", "自动审查员"],
+});
+
 export const GENERAL_SETTINGS = [
+  AUTO_REVIEWER_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   ALWAYS_STEER_ENTRY,
   SEND_VIEWING_MARKER_ENTRY,

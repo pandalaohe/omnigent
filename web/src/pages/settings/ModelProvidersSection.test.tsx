@@ -74,6 +74,43 @@ it("opens a provider named new, renders fixed columns and compact accessible sta
   expect(screen.queryByText("Voice input · Speech to text: 2 users")).toBeNull();
 });
 
+it("labels Permission reviewer primary and fallback slots distinctly in Used by", async () => {
+  const reviewerRow: api.ModelConnection = {
+    ...row,
+    models: [
+      {
+        key: "primary",
+        display_name: "ark-seed-2.0-mini-nothink",
+        model_id: "ark-seed-2.0-mini-nothink",
+        status: "listed",
+        used_by: {
+          users: 2,
+          slots: [
+            { feature: "Voice input", slot: "Cleanup", users: 1 },
+            { feature: "Permission reviewer", slot: "Model", users: 1 },
+            { feature: "Permission reviewer", slot: "Fallback", users: 1 },
+          ],
+        },
+      },
+    ],
+  };
+  vi.mocked(api.listModelConnections).mockResolvedValue({
+    connections: [reviewerRow],
+    can_manage: true,
+  });
+  await page();
+  expect(
+    screen.getByRole("button", {
+      name: /In use: Cleanup, 1 users; Auto reviewer · Model, 1 users; Auto reviewer · Fallback, 1 users/,
+    }),
+  ).toBeDisabled();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Used by 2 users" }));
+  expect(screen.getByText("Voice input · Cleanup: 1 users")).toBeVisible();
+  expect(screen.getByText("Auto reviewer · Model: 1 users")).toBeVisible();
+  expect(screen.getByText("Auto reviewer · Fallback: 1 users")).toBeVisible();
+});
+
 it("clears filters, focuses the added model and removes an empty new row on blur", async () => {
   await page();
   fireEvent.change(screen.getByLabelText("Filter models"), { target: { value: "missing" } });

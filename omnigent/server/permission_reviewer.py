@@ -1410,6 +1410,29 @@ def get_review_verdict(
     return _verdict_records.get(key)
 
 
+def session_call_review_verdicts(session_id: str) -> dict[str, dict[str, Any]]:
+    """Return latest sanitized reviewer verdicts keyed by ``call_id`` for *session_id*."""
+    by_call_id: dict[str, dict[str, Any]] = {}
+    for key, outcome in list(_verdict_records.items()):
+        key_session_id, _host_id, _source, binding, _tool, _args_digest = key
+        if key_session_id != session_id or not binding.call_id:
+            continue
+        by_call_id[binding.call_id] = {
+            "binding": {
+                "call_id": binding.call_id,
+                "tier_revision": binding.tier_revision,
+                "elicitation_id": binding.elicitation_id,
+                "step_id": binding.step_id,
+            },
+            "decision": outcome.decision,
+            "reason": sanitize_reviewer_reason(outcome.reason),
+            "model": outcome.model,
+            "latency_ms": outcome.latency_ms,
+            "prompt_digest": outcome.prompt_digest,
+        }
+    return by_call_id
+
+
 def clear_review_state() -> None:
     """Clear in-memory verdict records, breaker, and key-rejected cache (for tests)."""
     _verdict_records.clear()

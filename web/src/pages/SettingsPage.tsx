@@ -154,6 +154,7 @@ import {
 import {
   ADMIN_VIEW_ENTRY,
   ALWAYS_STEER_ENTRY,
+  AUTO_REVIEWER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
@@ -210,6 +211,7 @@ import {
 import { SessionTitleInstructionsControl } from "@/components/SessionTitleInstructionsControl";
 import { ModelProvidersSection } from "@/pages/settings/ModelProvidersSection";
 import { VoiceInputSettings } from "@/components/VoiceInputSettings";
+import { PermissionReviewerSettings } from "@/components/PermissionReviewerSettings";
 import { McpRegistryConnections } from "@/components/McpRegistry";
 import { ThemeColorPicker } from "@/components/theme/ThemeColorPicker";
 import { CardRadioGroup } from "@/components/theme/CardRadioGroup";
@@ -2766,6 +2768,9 @@ function GeneralSection() {
         )}
         <SettingsGroup title="Approvals & Questions" testId="settings-group-approvals">
           <ApprovalTimeoutSettings />
+          <SettingsItem entry={AUTO_REVIEWER_ENTRY} className="mt-5 border-t border-border pt-5">
+            <PermissionReviewerSettings />
+          </SettingsItem>
         </SettingsGroup>
         <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
           <SoundAlertSettings />

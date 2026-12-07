@@ -19,6 +19,7 @@ import {
   type FileBlock,
   type HandoverNoteBlock,
   type NativeToolBlock,
+  type PermissionReviewBlock,
   type PolicyDeniedBlock,
   type ReasoningBlock,
   type ReasoningChunk,
@@ -961,6 +962,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
             : ctx(state),
         elicitationId: event.elicitationId,
         triage: event.triage,
+        ...(event.reviewerReason ? { reviewerReason: event.reviewerReason } : {}),
         ...(event.nativeDelivery ? { nativeDelivery: event.nativeDelivery } : {}),
         ...(event.isBlocking === false ? { isBlocking: false as const } : {}),
         targetSessionId: event.targetSessionId,
@@ -1005,6 +1007,16 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         reason: event.reason ?? "Denied by policy",
         phase: event.phase ?? "",
       } satisfies PolicyDeniedBlock;
+      return;
+    }
+
+    // ── Auto-permission reviewer verdict ─────────────
+    case "permission_review": {
+      yield {
+        type: "permission_review",
+        ctx: ctx(state),
+        review: event.review,
+      } satisfies PermissionReviewBlock;
       return;
     }
 

@@ -1,4 +1,5 @@
 import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
+import { parsePermissionReviewRecord } from "./permissionReview";
 import { mcpAppFromItem } from "./mcpAppResource";
 import { parseTerminalAccess } from "./terminalAccess";
 // Mirrors sdks/python-client/omnigent_client/_sse.py.
@@ -32,6 +33,7 @@ import type {
   ReasoningDone,
   NativeToolCall,
   OutputFileDone,
+  PermissionReviewEvent,
   PolicyDenied,
   ReasoningDelta,
   ReasoningStarted,
@@ -1216,6 +1218,18 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     return { type: "ui_open_file", path: data.path };
   }
 
+  if (eventType === "permission.review") {
+    const conversationId = data.conversation_id;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    const review = parsePermissionReviewRecord(data);
+    if (!review) return null;
+    return {
+      type: "permission_review",
+      conversationId,
+      review,
+    } satisfies PermissionReviewEvent;
+  }
+
   // Embedded-browser action request: asks the desktop relay to run the agent's
   // browser_* action against the view. Ignored by non-Electron renderers.
   if (eventType === "browser.action_request") {
@@ -1359,6 +1373,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     return {
       type: "elicitation_request",
       ...(triage ? { triage } : {}),
+      ...(typeof p.reviewer_reason === "string" && p.reviewer_reason.trim()
+        ? { reviewerReason: p.reviewer_reason.trim() }
+        : {}),
       ...(parseTerminalAccess(p) ? { terminalAccess: parseTerminalAccess(p) } : {}),
       ...(p.native_delivery
         ? { nativeDelivery: parseNativePermissionDelivery(p.native_delivery) }

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -13,7 +14,7 @@ from fastapi import (
 )
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.entities.pagination import PagedList
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
@@ -32,6 +33,7 @@ from omnigent.server.auth import (
     AuthProvider,
 )
 from omnigent.server.handover_notes import annotate_handover_note
+from omnigent.server.permission_reviewer import session_call_review_verdicts
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -84,6 +86,22 @@ _subagent_reconcile_locks: WorkspaceScopedCache[str, asyncio.Lock] = WorkspaceSc
 _native_lazy_reconcile_after: WorkspaceScopedCache[str, float] = WorkspaceScopedCache()
 _NATIVE_LAZY_RECONCILE_INTERVAL_S = 300.0
 _NATIVE_LAZY_RECONCILE_RETRY_S = 30.0
+
+
+def _serialize_session_items(
+    items: Sequence[ConversationItem], conv: Conversation
+) -> list[dict[str, Any]]:
+    """Serialize session items and attach sanitized reviewer verdicts by ``call_id``."""
+    call_reviews = session_call_review_verdicts(conv.id)
+    serialized: list[dict[str, Any]] = []
+    for item in items:
+        item_dict = annotate_handover_note(item, conv).to_api_dict()
+        if call_reviews and item_dict.get("type") == "function_call":
+            call_id = item_dict.get("call_id")
+            if isinstance(call_id, str) and call_id in call_reviews:
+                item_dict["permission_review"] = call_reviews[call_id]
+        serialized.append(item_dict)
+    return serialized
 
 
 async def _lazy_reconcile_native_children(
@@ -322,7 +340,7 @@ def register_items_routes(
             order=order,
             type=type,
         )
-        data = [annotate_handover_note(item, conv).to_api_dict() for item in page.data]
+        data = _serialize_session_items(page.data, conv)
         return PaginatedList(
             data=data,
             first_id=page.first_id,
@@ -457,7 +475,7 @@ def register_items_routes(
         has_more = len(matches) > limit
         visible = matches[:limit]
         return PaginatedList(
-            data=[annotate_handover_note(item, conv).to_api_dict() for item in visible],
+            data=_serialize_session_items(visible, conv),
             first_id=visible[0].id if visible else None,
             last_id=visible[-1].id if visible else None,
             has_more=has_more,
@@ -524,7 +542,7 @@ def register_items_routes(
 
         items = [*reversed(older_page.data), anchor_page.data[0], *newer_page.data]
         return SessionItemsWindow(
-            data=[annotate_handover_note(item, conv).to_api_dict() for item in items],
+            data=_serialize_session_items(items, conv),
             anchor_id=anchor_id,
             first_id=items[0].id if items else None,
             last_id=items[-1].id if items else None,

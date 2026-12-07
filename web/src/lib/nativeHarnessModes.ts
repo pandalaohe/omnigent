@@ -11,6 +11,7 @@ import {
   CLAUDE_NATIVE_PERMISSION_MODES,
 } from "@/lib/claudePermissionMode";
 import { CODEX_APPROVAL_PRESETS } from "@/lib/codexApprovalMode";
+import { interfaceText } from "@/lib/interfaceText";
 
 /** One selectable mode: value + label + blurb + the CLI flags it maps to. */
 export interface NativeHarnessMode {
@@ -63,17 +64,13 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     full: "full-access",
   },
   pi: {
-    ask: "manual",
     plan: "read-only",
-    "accept-edits": "edit-automatic",
     auto: "omni-automatic",
     "omni-auto": "omni-automatic",
     full: "full-access",
   },
   "pi-native": {
-    ask: "manual",
     plan: "read-only",
-    "accept-edits": "edit-automatic",
     auto: "omni-automatic",
     "omni-auto": "omni-automatic",
     full: "full-access",
@@ -109,13 +106,13 @@ export function permissionModeConcept(
 ): PermissionModeConcept {
   if (!harness || !value) return "default";
   const canonicalHarness = canonicalNativeHarness(harness);
-  return (
-    PERMISSION_MODE_CONCEPTS[canonicalHarness]?.[
-      canonicalHarness === "antigravity-native"
-        ? (normalizeAgyPermissionTier(value) ?? value)
-        : value
-    ] ?? "default"
-  );
+  const normalizedValue =
+    canonicalHarness === "antigravity-native"
+      ? (normalizeAgyPermissionTier(value) ?? value)
+      : canonicalHarness === "pi" || canonicalHarness === "pi-native"
+        ? normalizePiPermissionTier(value)
+        : value;
+  return PERMISSION_MODE_CONCEPTS[canonicalHarness]?.[normalizedValue] ?? "default";
 }
 
 // The server owns tier launch flags; create sends the tier label instead.
@@ -144,18 +141,37 @@ export const AGY_NATIVE_PERMISSION_TIERS: NativeHarnessMode[] = [
     args: [],
   },
 ];
-export const PI_PERMISSION_TIERS: NativeHarnessMode[] = AGY_NATIVE_PERMISSION_TIERS.map((option) =>
-  option.value === "auto"
-    ? {
-        ...option,
-        label: "Omni auto",
-        description: "Allow tools by default and ask on severe-risk actions; no OS sandbox",
-      }
-    : option,
-);
+export type PiPermissionTier = "plan" | "auto" | "full";
+export const PI_PERMISSION_TIERS: NativeHarnessMode[] = [
+  {
+    value: "plan",
+    label: interfaceText("piModePlanLabel"),
+    description: interfaceText("piModePlanDesc"),
+    args: [],
+  },
+  {
+    value: "auto",
+    label: interfaceText("piModeAutoLabel"),
+    description: interfaceText("piModeAutoDesc"),
+    args: [],
+  },
+  {
+    value: "full",
+    label: interfaceText("piModeFullLabel"),
+    description: interfaceText("piModeFullDesc"),
+    args: [],
+  },
+];
 export const HOST_TIER_AUTO_DESCRIPTION =
   PI_PERMISSION_TIERS.find((option) => option.value === "auto")?.description ?? "";
-export const PI_DEFAULT_PERMISSION_TIER = AGY_NATIVE_DEFAULT_PERMISSION_TIER;
+export const PI_DEFAULT_PERMISSION_TIER: PiPermissionTier = "auto";
+
+/** Map stored or legacy Pi permission tier names (ask, accept-edits, omni-auto, auto-*) onto plan/auto/full. */
+export function normalizePiPermissionTier(value: string | null | undefined): PiPermissionTier {
+  if (value === "plan") return "plan";
+  if (value === "full" || value === "skip") return "full";
+  return "auto";
+}
 
 export function agyPermissionTierFromSession(
   session:
@@ -366,6 +382,9 @@ export function nativePermissionOptions(harness: string | null | undefined) {
       return CURSOR_NATIVE_EXEC_MODES;
     case "antigravity-native":
       return AGY_NATIVE_PERMISSION_TIERS;
+    case "pi":
+    case "pi-native":
+      return PI_PERMISSION_TIERS;
     case "devin-native":
       return DEVIN_NATIVE_PERMISSION_MODES;
     default:

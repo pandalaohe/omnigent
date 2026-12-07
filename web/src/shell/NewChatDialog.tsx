@@ -371,6 +371,8 @@ import {
   normalizeAgyPermissionTier,
   AGY_NATIVE_PERMISSION_TIERS,
   AGY_NATIVE_FULL_PERMISSION_TIER,
+  PI_PERMISSION_TIERS,
+  normalizePiPermissionTier,
   AUTO_PERMISSION_MODE,
   CODEX_NATIVE_APPROVAL_MODES,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
@@ -5055,15 +5057,17 @@ function NewChatLandingContent({
       return [{ label: "Mode", value: modeValue }, ...routingRow];
     }
     if (supportsAgyPermissionTier) {
+      const isPiSelection = selectionHarness === "pi" || selectionHarness === "pi-native";
+      const fallbackTierOptions = isPiSelection ? PI_PERMISSION_TIERS : AGY_NATIVE_PERMISSION_TIERS;
       const agyOptions = effectivePermissionOptions(
         selectionHarness ?? "antigravity-native",
         agentControls,
-        AGY_NATIVE_PERMISSION_TIERS,
+        fallbackTierOptions,
         "create",
       );
       const skipValue =
         agyOptions.find((m) => m.value === agySkipMode)?.label ??
-        AGY_NATIVE_PERMISSION_TIERS.find((m) => m.value === agySkipMode)?.label ??
+        fallbackTierOptions.find((m) => m.value === agySkipMode)?.label ??
         agySkipMode;
       const modelOptions =
         sdkHarness === "pi"
@@ -6029,7 +6033,9 @@ function NewChatLandingContent({
             : supportsCursorMode
               ? CURSOR_NATIVE_EXEC_MODES
               : supportsAgyPermissionTier
-                ? AGY_NATIVE_PERMISSION_TIERS
+                ? selectionHarness === "pi" || selectionHarness === "pi-native"
+                  ? PI_PERMISSION_TIERS
+                  : AGY_NATIVE_PERMISSION_TIERS
                 : supportsDevinPermission
                   ? DEVIN_NATIVE_PERMISSION_MODES
                   : [];
@@ -6295,11 +6301,14 @@ function NewChatLandingContent({
     } else if (supportsCursorMode) {
       setCursorExecMode(resolve(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE));
     } else if (supportsAgyPermissionTier) {
-      const savedTier = normalizeAgyPermissionTier(seededPermission ?? stored.mode);
+      const isPiSelection = selectionHarness === "pi" || selectionHarness === "pi-native";
+      const savedTier = isPiSelection
+        ? normalizePiPermissionTier(seededPermission ?? stored.mode)
+        : normalizeAgyPermissionTier(seededPermission ?? stored.mode);
       const validTiers = effectivePermissionOptions(
         selectionHarness,
         agentControls,
-        AGY_NATIVE_PERMISSION_TIERS,
+        isPiSelection ? PI_PERMISSION_TIERS : AGY_NATIVE_PERMISSION_TIERS,
         "create",
       );
       setAgySkipMode(
