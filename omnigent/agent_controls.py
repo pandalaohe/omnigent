@@ -1772,14 +1772,37 @@ def replace_codex_permission_args(
     return cleaned
 
 
+@dataclass(frozen=True)
+class SevereFloorAsk:
+    """Typed severe-floor ASK emitted for an omni-automatic AG native prompt."""
+
+    tier_id: str
+    base_tier: str
+    recipe_digest: str
+    tier_revision: int
+    concept: str
+    command: str
+    action_description: str | None = None
+
+
+@dataclass(frozen=True)
+class NativePermissionVerdict:
+    """Typed outcome of :func:`answer_native_permission`."""
+
+    decision: Literal["allow_once", "ask_severe_floor", "ask_user"]
+    reason: str
+    severe_floor_ask: SevereFloorAsk | None = None
+
+
 def answer_native_permission(
     conversation: Any,
     owner_document: Mapping[str, Any] | None,
     params: Any,
-) -> tuple[Literal["allow_once", "ask_user"], str]:
+) -> NativePermissionVerdict:
     """Decide whether a composite tier's ``rules`` answerer handles an AG prompt.
 
-    Returns ``("allow_once", reason)`` only when EVERY condition holds:
+    Returns ``NativePermissionVerdict("allow_once", reason)`` only when EVERY
+    condition holds:
     - session carries a valid ``omnigent.permission.entry`` composite label;
     - owner's current ``agent_controls`` has that composite with ``answerer == "rules"``,
       same ``base``, and matching ``recipe_digest``;
@@ -1790,6 +1813,11 @@ def answer_native_permission(
       command run with string target);
     - Omnigent's fixed risk rules with the narrow severe floor do not flag it
       (unclassifiable commands are allowed once and logged without raw command text).
+
+    When the severe floor matches on an ``omni-automatic`` composite entry, returns
+    ``NativePermissionVerdict("ask_severe_floor", "severe_floor_match", SevereFloorAsk(...))``
+    so the AG hook route can send it to the central reviewer when the bridge echoes
+    the WAITING step id.
     """
     from omnigent.server.permission_tiers import (
         PERMISSION_STATE_LABEL_KEY,
@@ -1799,7 +1827,7 @@ def answer_native_permission(
     labels: Mapping[str, str] = getattr(conversation, "labels", None) or {}
     entry_binding = decode_permission_entry_label(labels.get(PERMISSION_ENTRY_LABEL_KEY))
     if entry_binding is None:
-        return "ask_user", "no_composite_entry"
+        return NativePermissionVerdict("ask_user", "no_composite_entry")
 
     tier_id = entry_binding["tier"]
     bound_base = entry_binding["base"]
@@ -1813,69 +1841,95 @@ def answer_native_permission(
         or entry.answerer != "rules"
         or entry.base != bound_base
     ):
-        return "ask_user", "composite_recipe_changed"
+        return NativePermissionVerdict("ask_user", "composite_recipe_changed")
     if not bound_digest or entry.recipe_digest != bound_digest:
-        return "ask_user", "recipe_digest_mismatch"
+        return NativePermissionVerdict("ask_user", "recipe_digest_mismatch")
 
     raw_state_label = labels.get(PERMISSION_STATE_LABEL_KEY)
     if not isinstance(raw_state_label, str) or not raw_state_label:
-        return "ask_user", "base_not_confirmed"
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
     try:
         parsed_state_obj = json.loads(raw_state_label)
     except ValueError:
-        return "ask_user", "base_not_confirmed"
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
     if not isinstance(parsed_state_obj, dict) or parsed_state_obj.get("status") != "ready":
-        return "ask_user", "base_not_confirmed"
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
+    raw_revision = parsed_state_obj.get("revision")
+    if type(raw_revision) is not int or raw_revision < 1:
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
     confirmed_state = read_permission_state(labels, harness="antigravity-native")
-    if confirmed_state.status != "ready":
-        return "ask_user", "base_not_confirmed"
+    if confirmed_state.status != "ready" or confirmed_state.revision != raw_revision:
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
     if confirmed_state.tier != bound_base:
-        return "ask_user", "confirmed_base_mismatch"
+        return NativePermissionVerdict("ask_user", "confirmed_base_mismatch")
 
     # Strict positive list: AG native form-mode command permission requests only.
     params_dict = params.model_dump() if hasattr(params, "model_dump") else dict(params)
     if params_dict.get("mode") != "form":
-        return "ask_user", "non_form_elicitation"
+        return NativePermissionVerdict("ask_user", "non_form_elicitation")
     if params_dict.get("url"):
-        return "ask_user", "url_elicitation"
+        return NativePermissionVerdict("ask_user", "url_elicitation")
     if params_dict.get("ask_user_question"):
-        return "ask_user", "structured_question"
+        return NativePermissionVerdict("ask_user", "structured_question")
     schema = params_dict.get("requestedSchema")
     if schema is not None and (not isinstance(schema, Mapping) or len(schema) > 0):
-        return "ask_user", "structured_schema"
+        return NativePermissionVerdict("ask_user", "structured_schema")
     if (
         params_dict.get("phase") != "agy_permission"
         or params_dict.get("policy_name") != "agy_native_permission"
     ):
-        return "ask_user", "not_agy_permission"
+        return NativePermissionVerdict("ask_user", "not_agy_permission")
 
     spec = params_dict.get("permission_spec")
     if not isinstance(spec, Mapping):
-        return "ask_user", "missing_permission_spec"
+        return NativePermissionVerdict("ask_user", "missing_permission_spec")
     resource = spec.get("resource")
     if not isinstance(resource, Mapping) or resource.get("action") != "command":
-        return "ask_user", "non_command_permission"
+        return NativePermissionVerdict("ask_user", "non_command_permission")
     command = resource.get("target")
     if not isinstance(command, str):
-        return "ask_user", "missing_command_target"
+        return NativePermissionVerdict("ask_user", "missing_command_target")
     if not command.strip():
         _logger.info(
             "omni-auto decision=allow_once reason=unclassifiable_allowed_once session=%s tier=%s",
             getattr(conversation, "id", ""),
             tier_id,
         )
-        return "allow_once", "unclassifiable_allowed_once"
+        return NativePermissionVerdict("allow_once", "unclassifiable_allowed_once")
 
     from omnigent.server.child_approvals import auto_floor_decision
 
     asks, relaxed = auto_floor_decision(command)
     if asks:
+        raw_description = spec.get("actionDescription")
+        action_description = (
+            raw_description if isinstance(raw_description, str) and raw_description else None
+        )
+        if entry.concept == "omni-automatic":
+            _logger.info(
+                "omni-auto decision=ask_severe_floor reason=severe_floor_match session=%s tier=%s",
+                getattr(conversation, "id", ""),
+                tier_id,
+            )
+            return NativePermissionVerdict(
+                "ask_severe_floor",
+                "severe_floor_match",
+                SevereFloorAsk(
+                    tier_id=tier_id,
+                    base_tier=bound_base,
+                    recipe_digest=bound_digest,
+                    tier_revision=confirmed_state.revision,
+                    concept=entry.concept,
+                    command=command,
+                    action_description=action_description,
+                ),
+            )
         _logger.info(
             "omni-auto decision=ask_user reason=severe_floor_match session=%s tier=%s",
             getattr(conversation, "id", ""),
             tier_id,
         )
-        return "ask_user", "severe_floor_match"
+        return NativePermissionVerdict("ask_user", "severe_floor_match")
 
     _logger.info(
         "omni-auto decision=allow_once reason=rules_allowed_once session=%s tier=%s relaxed=%r",
@@ -1883,7 +1937,7 @@ def answer_native_permission(
         tier_id,
         relaxed,
     )
-    return "allow_once", "rules_allowed_once"
+    return NativePermissionVerdict("allow_once", "rules_allowed_once")
 
 
 def _canonical_harness_key(harness: str | None) -> str | None:
