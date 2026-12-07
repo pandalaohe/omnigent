@@ -5326,12 +5326,6 @@ def register_core_routes(
                 host_id=parsed_metadata.host_id,
             )
         create_presentation(request, result, hold.host_id if hold else parsed_metadata.host_id)
-        from omnigent.server.routes._session_create_validation import session_prompt_warnings
-
-        if created_conversation is not None:
-            result.warnings = await session_prompt_warnings(
-                request, created_conversation, spec_harness(spec)
-            )
         result.warnings.extend(calling_warnings)
         if created_conversation is not None:
             from omnigent.server.model_resolution import (

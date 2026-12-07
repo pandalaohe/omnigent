@@ -13,37 +13,7 @@ from omnigent.server.user_preferences_store import (
     UserPreferencesValidationError,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from tests.server.helpers import build_agent_bundle, create_test_agent
-
-
-@pytest.mark.asyncio
-async def test_session_prompt_create_fork_and_utf8_limit(client, db_uri):
-    agent = await create_test_agent(client)
-    response = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "本次会话\n追加"}
-    )
-    assert response.status_code == 201, response.text
-    store = SqlAlchemyConversationStore(db_uri)
-    source = store.get_conversation(response.json()["id"])
-    assert source.session_prompt == "本次会话\n追加"
-    fork = store.fork_conversation(source.id)
-    assert fork.session_prompt == source.session_prompt
-    at_limit = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 20480}
-    )
-    assert at_limit.status_code == 201, at_limit.text
-    at_ascii_limit = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "a" * 61440}
-    )
-    assert at_ascii_limit.status_code == 201, at_ascii_limit.text
-    too_big = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "中" * 20480 + "a"}
-    )
-    assert too_big.status_code == 422
-    too_big_ascii = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "session_prompt": "a" * 61441}
-    )
-    assert too_big_ascii.status_code == 422
+from tests.server.helpers import build_agent_bundle
 
 
 @pytest.mark.asyncio
@@ -283,5 +253,40 @@ def test_session_prompt_sqlite_roundtrip_keeps_parent_index_ddl(tmp_path):
                     )
                     == original
                 )
+    finally:
+        engine.dispose()
+
+
+def test_drop_session_prompt_migration_upgrade_and_downgrade(tmp_path):
+    import sqlalchemy as sa
+    from alembic import command
+
+    from omnigent.db.utils import _build_alembic_config
+
+    uri = f"sqlite:///{tmp_path / 'drop-session-prompt.db'}"
+    config = _build_alembic_config(uri)
+    engine = sa.create_engine(uri)
+    try:
+        command.upgrade(config, "a83c20261207")
+        assert "session_prompt" in {
+            c["name"] for c in sa.inspect(engine).get_columns("conversations")
+        }
+        command.upgrade(config, "a84c20261207")
+        assert "session_prompt" not in {
+            c["name"] for c in sa.inspect(engine).get_columns("conversations")
+        }
+        with engine.connect() as connection:
+            index_sql = connection.scalar(
+                sa.text(
+                    "SELECT sql FROM sqlite_master WHERE type='index' "
+                    "AND name='idx_conversations_parent'"
+                )
+            )
+        assert index_sql is not None
+        assert "created_at DESC" in index_sql and "id DESC" in index_sql
+        command.downgrade(config, "a83c20261207")
+        assert "session_prompt" in {
+            c["name"] for c in sa.inspect(engine).get_columns("conversations")
+        }
     finally:
         engine.dispose()

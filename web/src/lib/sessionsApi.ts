@@ -1198,7 +1198,6 @@ export async function createBundledSession(
     terminal_launch_args?: string[];
     git?: { branch_name: string; base_branch?: string; existing_worktree?: boolean } | null;
     mcp_registry_services?: string[];
-    session_prompt?: string;
   } = {},
   initialFiles: File[] = [],
 ): Promise<{ id: string; agentId?: string; warnings?: string[] }> {
