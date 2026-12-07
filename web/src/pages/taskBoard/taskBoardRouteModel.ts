@@ -190,7 +190,8 @@ export function routeEntries(
       const latest = links[0];
       const project =
         latest?.session?.project_id ??
-        links.find((link) => link.session?.project_id)?.session?.project_id;
+        links.find((link) => link.session?.project_id)?.session?.project_id ??
+        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined);
       const reportedHost = latest?.host ?? "";
       const host = latest?.session?.host_id || hostIds.get(reportedHost) || reportedHost;
       const parent = latest?.session?.parent_session_id;
@@ -255,6 +256,7 @@ export function routeLanes(
   laneOrder: string[],
   pins: RoutePins,
   sort: string | undefined,
+  starByRef?: ReadonlyMap<string, number>,
 ): RouteLane[] {
   const lanes = new Map<string, RouteLane>();
   for (const entry of entries) {
@@ -290,12 +292,19 @@ export function routeLanes(
     lane.entries.push(entry);
   }
   const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task));
+  const starRank = ({ task }: RouteEntry) => {
+    if (!starByRef) return 1;
+    const star = starByRef.get(`${task["omnigent.ai:source"]}/${task.uid}`) ?? 0;
+    return star === 1 ? 0 : star === -1 ? 2 : 1;
+  };
   const orderTime = (entry: RouteEntry) =>
     (boardRouteState(entry.task) === "done" ? entry.at : (entry.activityAt ?? entry.at)) ??
     -Infinity;
   const firstRank = (lane: RouteLane) => rank(lane.entries[0]);
   for (const lane of lanes.values())
-    lane.entries.sort((a, b) => rank(a) - rank(b) || orderTime(b) - orderTime(a));
+    lane.entries.sort(
+      (a, b) => starRank(a) - starRank(b) || rank(a) - rank(b) || orderTime(b) - orderTime(a),
+    );
   const pinRank = new Map(pins.groups.map((id, index) => [id, index]));
   const customRank = new Map(laneOrder.map((id, index) => [id, index]));
   return [...lanes.values()].sort(

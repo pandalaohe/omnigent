@@ -901,6 +901,15 @@ export function TaskBoardDetail({
         </details>
       ) : (
         <>
+          <TaskAttentionBlocks
+            task={current}
+            sessions={sessions}
+            silent={Boolean(
+              primary &&
+              sessionObservation(primary.session, primary.native ? new Date().toISOString() : asOf)
+                .state === "stale",
+            )}
+          />
           {footer}
           {actions}
         </>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
+    SqlAttentionDelivery,
     SqlHost,
     SqlPreference,
     SqlScheduledTask,
@@ -343,6 +345,35 @@ def merge_scheduled_tasks(
                 when=when,
                 initial_next_due_at=initial_next_due,
                 now=ts,
+            )
+            merge_note = f"Merged {task_snap.kind} {task_snap.id}: {text}"[:MAX_DELIVERY_TEXT_LEN]
+            session.add(
+                SqlAttentionDelivery(
+                    id=uuid.uuid4().hex,
+                    workspace_id=ws_id,
+                    owner_id=owner,
+                    target=f"session:{conv.id}",
+                    kind="merge",
+                    reminder_id=created.id,
+                    ref=None,
+                    dedupe_key=None,
+                    text=merge_note,
+                    due_at=ts,
+                    window_at=ts,
+                    urgency="normal",
+                    mode="ride_along",
+                    state="delivered",
+                    attempts=0,
+                    next_attempt_at=ts,
+                    lease_owner=None,
+                    lease_token=None,
+                    lease_until=None,
+                    delivered_at=ts,
+                    batch_id=None,
+                    created_actor=actor_id,
+                    created_at=ts,
+                    updated_at=ts,
+                )
             )
             row.state = encode_scheduled_task_state("deleted")
             row.next_run_at = None

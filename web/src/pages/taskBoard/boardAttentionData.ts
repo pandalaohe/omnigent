@@ -7,7 +7,7 @@ import { DAY, HOUR } from "./taskBoardRouteData";
 import { boardSessionLiveness } from "./taskBoardSessionData";
 import { t } from "./taskBoardText";
 import type { BoardTaskState } from "./boardTags";
-import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
+import { isWatchedAttentionEligible, taskRef, type AttentionRowRecord } from "./taskAttentionApi";
 
 export function sessionReplyTier(session: BoardSession) {
   if (
@@ -279,12 +279,9 @@ export function boardAttention(
     );
     const nowSec = now / 1000;
     for (const record of watchedAttention) {
-      if (!record.watched || record.gone || record.star === -1) continue;
-      if (record.snooze_until && record.snooze_until > nowSec) continue;
-      if (!record.overdue && !record.stalled) continue;
-      if (alreadyWaitingRefs.has(record.ref)) continue;
       const task = taskByRef.get(record.ref) ?? record.item ?? undefined;
-      if (!task || !isOpenTask(task)) continue;
+      if (!task || !isWatchedAttentionEligible(record, nowSec, task)) continue;
+      if (alreadyWaitingRefs.has(record.ref)) continue;
       const watchedKind: "overdue" | "stalled" = record.overdue ? "overdue" : "stalled";
       const display = task["omnigent.ai:sourceDisplay"];
       const title = display?.identity?.label || task.title || task.uid;

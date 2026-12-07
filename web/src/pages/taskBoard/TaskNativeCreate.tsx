@@ -8,6 +8,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   addChecklistLine,
   createNativeTask,
+  formatAttentionError,
   patchAttentionItem,
   taskRef,
   useInvalidateAttention,
@@ -25,7 +26,7 @@ export function TaskNativeCreate({
 }: {
   sessions: BoardSession[];
   defaultProjectId?: string;
-  createRequest?: { projectId: string; seq: number } | null;
+  createRequest?: { projectId: string; projectName?: string; seq: number } | null;
   onCreated?: (task: BoardTask) => void;
 }) {
   const info = useServerInfo();
@@ -41,6 +42,14 @@ export function TaskNativeCreate({
   );
 }
 
+interface PendingCreateCommit {
+  task: BoardTask;
+  ref: string;
+  expectedPending: boolean;
+  expectedSec: number | null;
+  remainingLines: string[];
+}
+
 function TaskNativeCreateBody({
   sessions,
   defaultProjectId,
@@ -49,27 +58,32 @@ function TaskNativeCreateBody({
 }: {
   sessions: BoardSession[];
   defaultProjectId?: string;
-  createRequest?: { projectId: string; seq: number } | null;
+  createRequest?: { projectId: string; projectName?: string; seq: number } | null;
   onCreated?: (task: BoardTask) => void;
 }) {
-  const { data: projectsData } = useProjects({ enabled: true });
+  const { data: projectsData, isSuccess: projectsLoaded } = useProjects({ enabled: true });
   const invalidate = useInvalidateAttention();
   const titleInputRef = useRef<HTMLInputElement | null>(null);
 
   const [quickTitle, setQuickTitle] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [projectId, setProjectId] = useState(defaultProjectId ?? "");
+  const [requestedProjectName, setRequestedProjectName] = useState<string | undefined>(undefined);
   const [owner, setOwner] = useState("user");
   const [expectedPreset, setExpectedPreset] = useState("default");
   const [expectedCustom, setExpectedCustom] = useState("");
   const [tagsText, setTagsText] = useState("");
   const [checklistText, setChecklistText] = useState("");
+  const [pendingCommit, setPendingCommit] = useState<PendingCreateCommit | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!createRequest) return;
     setProjectId(createRequest.projectId);
+    setRequestedProjectName(createRequest.projectName);
+    setPendingCommit(null);
+    setError(null);
     setExpanded(true);
     titleInputRef.current?.focus();
   }, [createRequest]);
@@ -80,62 +94,141 @@ function TaskNativeCreateBody({
   );
   const liveSessions = sessions.filter((s) => !s.archived);
 
+  const resetForm = () => {
+    setQuickTitle("");
+    setTagsText("");
+    setChecklistText("");
+    setExpectedPreset("default");
+    setExpectedCustom("");
+    setPendingCommit(null);
+    setError(null);
+    setExpanded(false);
+  };
+
   const submitCreate = async (titleInput: string, full: boolean) => {
     const title = titleInput.trim();
-    if (!title) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const selectedProjectId = projectId || defaultProjectId || "";
-      const projectObj = projects.find((p) => p.id === selectedProjectId);
-      const keywords = full
-        ? Object.fromEntries(
-            tagsText
-              .split(",")
-              .map((tag) => tag.trim())
-              .filter(Boolean)
-              .map((tag) => [tag, true]),
-          )
-        : undefined;
-      const created = await createNativeTask({
-        title,
-        ...(projectObj ? { group: { id: projectObj.id, name: projectObj.name } } : {}),
-        ...(full && owner ? { owner } : {}),
-        ...(keywords && Object.keys(keywords).length > 0 ? { keywords } : {}),
-      });
+    if (!title && !pendingCommit) return;
 
-      const ref = taskRef(created);
+    // Validate complete draft before issuing any write.
+    if (!pendingCommit) {
+      if (title.length > 256) {
+        setError(t("attn.create.titleTooLong"));
+        return;
+      }
+      if (full && expectedPreset === "custom") {
+        const parsed = expectedCustom ? Date.parse(expectedCustom) : NaN;
+        if (!Number.isFinite(parsed)) {
+          setError(t("attn.create.invalidExpected"));
+          return;
+        }
+      }
       if (full) {
-        let expectedSec: number | null = null;
-        if (expectedPreset === "4h") expectedSec = Math.floor(Date.now() / 1000) + 4 * 3600;
-        else if (expectedPreset === "24h") expectedSec = Math.floor(Date.now() / 1000) + 24 * 3600;
-        else if (expectedPreset === "72h") expectedSec = Math.floor(Date.now() / 1000) + 72 * 3600;
-        else if (expectedPreset === "custom" && expectedCustom) {
-          expectedSec = Math.floor(new Date(expectedCustom).getTime() / 1000);
-        }
-        if (expectedSec !== null && Number.isFinite(expectedSec)) {
-          await patchAttentionItem(ref, { expected_by: expectedSec });
-        }
-        const lines = checklistText
+        const draftLines = checklistText
           .split("\n")
           .map((line) => line.trim())
           .filter(Boolean);
-        for (const line of lines) {
-          // eslint-disable-next-line no-await-in-loop
-          await addChecklistLine(ref, line);
+        if (draftLines.some((line) => line.length > 300)) {
+          setError(t("attn.create.checklistTooLong"));
+          return;
         }
       }
+    }
 
-      setQuickTitle("");
-      setTagsText("");
-      setChecklistText("");
-      setExpectedPreset("default");
-      setExpectedCustom("");
-      setExpanded(false);
-      invalidate(ref);
-      onCreated?.(created);
+    const selectedProjectId = projectId || defaultProjectId || "";
+    const projectObj = projects.find((p) => p.id === selectedProjectId);
+    const fallbackProjectName =
+      selectedProjectId && requestedProjectName && createRequest?.projectId === selectedProjectId
+        ? requestedProjectName
+        : undefined;
+    if (!pendingCommit && selectedProjectId && !projectObj && !fallbackProjectName) {
+      if (projectsLoaded) {
+        setError(t("attn.create.invalidProject"));
+        return;
+      }
+    }
+
+    setBusy(true);
+    setError(null);
+    let commitState: PendingCreateCommit | null = pendingCommit;
+    try {
+      if (!commitState) {
+        const keywords = full
+          ? Object.fromEntries(
+              tagsText
+                .split(",")
+                .map((tag) => tag.trim())
+                .filter(Boolean)
+                .map((tag) => [tag, true]),
+            )
+          : undefined;
+        const group = selectedProjectId
+          ? {
+              id: selectedProjectId,
+              name: projectObj?.name ?? fallbackProjectName ?? selectedProjectId,
+            }
+          : undefined;
+        const created = await createNativeTask({
+          title,
+          ...(group ? { group } : {}),
+          ...(full && owner ? { owner } : {}),
+          ...(keywords && Object.keys(keywords).length > 0 ? { keywords } : {}),
+        });
+
+        let expectedSec: number | null = null;
+        if (full) {
+          if (expectedPreset === "4h") expectedSec = Math.floor(Date.now() / 1000) + 4 * 3600;
+          else if (expectedPreset === "24h")
+            expectedSec = Math.floor(Date.now() / 1000) + 24 * 3600;
+          else if (expectedPreset === "72h")
+            expectedSec = Math.floor(Date.now() / 1000) + 72 * 3600;
+          else if (expectedPreset === "custom" && expectedCustom) {
+            expectedSec = Math.floor(new Date(expectedCustom).getTime() / 1000);
+          }
+        }
+        const remainingLines = full
+          ? checklistText
+              .split("\n")
+              .map((line) => line.trim())
+              .filter(Boolean)
+          : [];
+        commitState = {
+          task: created,
+          ref: taskRef(created),
+          expectedPending: expectedSec !== null && Number.isFinite(expectedSec),
+          expectedSec,
+          remainingLines,
+        };
+        setPendingCommit(commitState);
+      }
+
+      if (commitState.expectedPending && commitState.expectedSec !== null) {
+        await patchAttentionItem(commitState.ref, { expected_by: commitState.expectedSec });
+        commitState = { ...commitState, expectedPending: false };
+        setPendingCommit(commitState);
+      }
+
+      while (commitState.remainingLines.length > 0) {
+        const [nextLine, ...rest] = commitState.remainingLines;
+        // eslint-disable-next-line no-await-in-loop
+        await addChecklistLine(commitState.ref, nextLine);
+        commitState = { ...commitState, remainingLines: rest };
+        setPendingCommit(commitState);
+      }
+
+      const finalTask = commitState.task;
+      const finalRef = commitState.ref;
+      resetForm();
+      invalidate(finalRef);
+      onCreated?.(finalTask);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      if (commitState) {
+        invalidate(commitState.ref);
+        setError(
+          `${formatAttentionError(err)} ${t("attn.create.partialResume", { uid: commitState.task.uid })}`,
+        );
+      } else {
+        setError(formatAttentionError(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -178,6 +271,9 @@ function TaskNativeCreateBody({
               {t("attn.create.project")}
               <select value={projectId} onChange={(event) => setProjectId(event.target.value)}>
                 <option value="">{t("tag.noProject")}</option>
+                {projectId && !projects.some((p) => p.id === projectId) && requestedProjectName && (
+                  <option value={projectId}>{requestedProjectName}</option>
+                )}
                 {projects.map((project) => (
                   <option key={project.id} value={project.id}>
                     {project.name}
@@ -239,16 +335,22 @@ function TaskNativeCreateBody({
             />
           </label>
           <div className="tb-qadd-actions">
-            <Button size="sm" variant="ghost" type="button" onClick={() => setExpanded(false)}>
-              {t("attn.cancel")}
-            </Button>
+            {pendingCommit ? (
+              <Button size="sm" variant="ghost" type="button" onClick={resetForm}>
+                {t("attn.create.startNew")}
+              </Button>
+            ) : (
+              <Button size="sm" variant="ghost" type="button" onClick={() => setExpanded(false)}>
+                {t("attn.cancel")}
+              </Button>
+            )}
             <Button
               size="sm"
               type="button"
-              disabled={busy || !quickTitle.trim()}
+              disabled={busy || (!pendingCommit && !quickTitle.trim())}
               onClick={() => void submitCreate(quickTitle, true)}
             >
-              {t("attn.create.submit")}
+              {pendingCommit ? t("attn.create.retryRemaining") : t("attn.create.submit")}
             </Button>
           </div>
         </div>

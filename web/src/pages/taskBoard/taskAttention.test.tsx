@@ -1,19 +1,22 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import {
+  TASK_BOARD_WAITING_COUNT_KEY,
   ageChipState,
   checklistSummary,
   formatAgeChip,
   mapScheduleToLogEvents,
-  publishTaskBoardWaitingCount,
   type AttentionItemDetail,
   type AttentionRowRecord,
   type UnifiedScheduleResponse,
 } from "./taskAttentionApi";
 import { boardAttention } from "./boardAttentionData";
+import { mapGroups, routeEntries, routeLanes } from "./taskBoardRouteModel";
+import { TaskBoardRoutes } from "./TaskBoardRoutes";
 import {
   HistoryUntickedBadge,
   TaskBoardNavBadge,
@@ -155,15 +158,35 @@ describe("age chip and attention helpers", () => {
           created_actor: "user:local",
           created_at: 1_700_000_000,
         },
+        {
+          id: "d3",
+          target: "session:s1",
+          kind: "merge",
+          reminder_id: "r2",
+          ref: null,
+          text: "Merged timer t-1: Check nightly results",
+          due_at: 1_700_000_100,
+          window_at: 1_700_000_100,
+          urgency: "normal",
+          mode: "ride_along",
+          state: "delivered",
+          attempts: 0,
+          delivered_at: 1_700_000_100,
+          batch_id: null,
+          created_actor: "user:local",
+          created_at: 1_700_000_100,
+        },
       ],
       items: [],
       excluded_sources: ["flows"],
       notes: "",
+      window_minutes: 30,
     };
     const events = mapScheduleToLogEvents(schedule);
     expect(events.map((e) => [e.source, e.uid, e.kind])).toEqual([
       ["native", "n-1", "reminder_deferred"],
       ["native", "n-2", "reminder_expired"],
+      ["schedule", "d3", "reminder_merged"],
     ]);
   });
 
@@ -423,16 +446,37 @@ describe("TaskAttentionBlocks", () => {
         });
       }
       if (url.startsWith("/v1/me/schedule/merge") && init?.method === "POST") {
-        return Response.json({ merged: ["timer-1"] });
+        return Response.json({
+          merged: [{ scheduled_task_id: "timer-1", kind: "timer", reminder: { id: "rem-m1" } }],
+          skipped: [],
+        });
+      }
+      if (url.startsWith("/v1/me/schedule/reminders") && init?.method === "PATCH") {
+        return Response.json({ reminder: { id: "rem-existing", active: false } });
       }
       if (url.startsWith("/v1/me/schedule")) {
         return Response.json({
           target: null,
-          reminders: [],
+          reminders: [
+            {
+              id: "rem-existing",
+              target: "session:sess-1",
+              ref: "native/n-42",
+              text: "Existing check",
+              when: { every_minutes: 60 },
+              condition_kind: null,
+              condition_ref: null,
+              next_due_at: Date.now() / 1000 + 1800,
+              active: true,
+              created_actor: "user:local",
+              created_at: Date.now() / 1000 - 100,
+            },
+          ],
           deliveries: [],
           items: [],
           excluded_sources: ["flows"],
           notes: "",
+          window_minutes: 30,
         });
       }
       if (url.startsWith("/v1/me/tasks/native/close") && init?.method === "POST") {
@@ -537,10 +581,74 @@ describe("TaskAttentionBlocks", () => {
     expect(container.textContent).toBe("");
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
+
+  it("honors explicit owner=user (never falls back to former worker) and retains draft on denied postEvent", async () => {
+    mockAttentionEndpoints("remind");
+    const userOwnedTask = {
+      ...nativeTask,
+      "omnigent.ai:owner": "user",
+    } as BoardTask;
+    const { unmount } = renderWithQuery(
+      <TaskAttentionBlocks task={userOwnedTask} sessions={sessions} />,
+    );
+    await screen.findByText("Ship with 390px layout proof");
+    expect(screen.queryByLabelText("Feedback message")).toBeNull();
+    expect(
+      screen.getByText("Assigned to you — assign a session owner to queue feedback."),
+    ).toBeTruthy();
+    unmount();
+
+    // Denied postEvent retains draft and alerts error instead of reporting Queued.
+    mocks.postEvent.mockResolvedValueOnce({
+      queued: false,
+      denied: true,
+      reason: "Blocked by policy",
+    });
+    renderWithQuery(<TaskAttentionBlocks task={nativeTask} sessions={sessions} />);
+    await screen.findByText("Ship with 390px layout proof");
+    const input = screen.getByLabelText("Feedback message") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Keep this draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Blocked by policy");
+    expect(input.value).toBe("Keep this draft");
+  });
+
+  it("completes unticked checklist with evidence in one PATCH and edits/pauses reminders", async () => {
+    mockAttentionEndpoints("remind");
+    renderWithQuery(<TaskAttentionBlocks task={nativeTask} sessions={sessions} />);
+    await screen.findByText(/Existing check/);
+
+    // Complete unticked line with evidence in one request
+    fireEvent.click(screen.getByRole("button", { name: "Complete with evidence" }));
+    fireEvent.change(screen.getByLabelText("Evidence"), { target: { value: "layout 68/68" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/v1/me/tasks/attention/checklist"),
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ done: true, evidence: "layout 68/68" }),
+        }),
+      ),
+    );
+
+    // Pause existing reminder via PATCH
+    fireEvent.click(screen.getByRole("button", { name: "Pause reminder" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/v1/me/schedule/reminders?id=rem-existing"),
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ active: false }),
+        }),
+      ),
+    );
+  });
 });
 
 describe("TaskScheduleList and TaskNativeCreate", () => {
-  it("renders session Next up table with deferred/expired items and merge flow", async () => {
+  it("renders session Next up table with live merge_suggestions contract and skipped handling", async () => {
+    let mergeCalls = 0;
     mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.startsWith("/v1/me/schedule?target=")) {
         return Response.json({
@@ -575,6 +683,7 @@ describe("TaskScheduleList and TaskNativeCreate", () => {
           ],
           excluded_sources: ["flows"],
           notes: "",
+          window_minutes: 30,
         });
       }
       if (url.startsWith("/v1/me/attention/settings")) {
@@ -600,11 +709,40 @@ describe("TaskScheduleList and TaskNativeCreate", () => {
       }
       if (url === "/v1/me/schedule/suggest" && init?.method === "POST") {
         return Response.json({
-          suggestions: [{ target: "session:sess-1", anchor_id: "t-1", ids: ["t-1"], items: [] }],
+          target: "session:sess-1",
+          merge_suggestions: [
+            {
+              id: "t-1",
+              origin: "scheduled_task",
+              kind: "timer",
+              target: "session:sess-1",
+              ref: null,
+              text: "Close stale branch",
+              next_fire_at: Date.now() / 1000 + 600,
+              proposed_window_at: Date.now() / 1000 + 1800,
+              nearby_ids: ["r-1"],
+              state: "active",
+              can_merge: true,
+            },
+          ],
+          other_mergeable: [],
+          non_mergeable: [],
+          excluded_sources: ["flows"],
+          notes: "",
         });
       }
       if (url === "/v1/me/schedule/merge" && init?.method === "POST") {
-        return Response.json({ merged: ["t-1"] });
+        mergeCalls += 1;
+        if (mergeCalls === 1) {
+          return Response.json({
+            merged: [],
+            skipped: [{ id: "t-1", reason: "already_deleted" }],
+          });
+        }
+        return Response.json({
+          merged: [{ scheduled_task_id: "t-1", kind: "timer", reminder: { id: "r-new" } }],
+          skipped: [],
+        });
       }
       return Response.json({});
     });
@@ -616,13 +754,68 @@ describe("TaskScheduleList and TaskNativeCreate", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Check mergeable timers" }));
     expect(await screen.findByText("Merge nearby timers")).toBeTruthy();
+
+    // First merge returns skipped-only -> must show alert, not success
     fireEvent.click(screen.getByRole("button", { name: "Merge into window" }));
-    await waitFor(() =>
-      expect(mocks.fetch).toHaveBeenCalledWith(
-        "/v1/me/schedule/merge",
-        expect.objectContaining({ method: "POST" }),
-      ),
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not merge (1 skipped).");
+
+    // Second merge succeeds
+    fireEvent.click(screen.getByRole("button", { name: "Merge into window" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Timers merged into the schedule window",
     );
+  });
+
+  it("validates checklist length before create and resumes unfinished writes without duplicating task", async () => {
+    let createCalls = 0;
+    let checkCalls = 0;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        createCalls += 1;
+        return Response.json({
+          uid: "n-once",
+          title: "No duplicate task",
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+        });
+      }
+      if (url.startsWith("/v1/me/tasks/attention/checklist") && init?.method === "POST") {
+        checkCalls += 1;
+        if (checkCalls === 1) {
+          return new Response(JSON.stringify({ code: "bad_value", reason: "Transient failure" }), {
+            status: 500,
+          });
+        }
+        return Response.json({});
+      }
+      return Response.json({});
+    });
+
+    renderWithQuery(<TaskNativeCreate sessions={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), {
+      target: { value: "No duplicate task" },
+    });
+
+    // Rejects >300 char checklist before any POST
+    fireEvent.change(screen.getByLabelText("Checklist items (one per line)"), {
+      target: { value: "x".repeat(301) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("300 characters");
+    expect(createCalls).toBe(0);
+
+    // Valid checklist fails on phase 2 -> retry finishes checklist without calling create again
+    fireEvent.change(screen.getByLabelText("Checklist items (one per line)"), {
+      target: { value: "Check A" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("n-once");
+    expect(createCalls).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry remaining fields" }));
+    await waitFor(() => expect(checkCalls).toBe(2));
+    expect(createCalls).toBe(1);
   });
 
   it("creates a native task via quick-add Enter", async () => {
@@ -698,11 +891,17 @@ describe("Personal and Project attention settings", () => {
     await waitFor(() =>
       expect(mocks.fetch).toHaveBeenCalledWith(
         "/v1/me/preferences/attention",
-        expect.objectContaining({ method: "PATCH" }),
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ value: { window_minutes: 15 } }),
+        }),
       ),
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Add morning digest" }));
+    fireEvent.change(screen.getByLabelText("Sources (comma-separated, empty = all)"), {
+      target: { value: "native" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
     expect(await screen.findByText(/Fix PATH lookup/)).toBeTruthy();
 
@@ -712,7 +911,7 @@ describe("Personal and Project attention settings", () => {
         "/v1/me/preferences/attention",
         expect.objectContaining({
           method: "PATCH",
-          body: expect.stringContaining("attention_digest_upsert"),
+          body: expect.stringContaining('"sources":["native"]'),
         }),
       ),
     );
@@ -781,10 +980,52 @@ describe("Personal and Project attention settings", () => {
         "/v1/projects/proj-1/attention",
         expect.objectContaining({
           method: "PATCH",
-          body: expect.stringContaining('"close_gate":"block"'),
+          body: JSON.stringify({ close_gate: "block" }),
         }),
       ),
     );
+  });
+
+  it("reverts displayed project field when PATCH fails", async () => {
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url.startsWith("/v1/sessions")) return Response.json({ data: [] });
+      if (url.endsWith("/attention") && init?.method === "PATCH") {
+        return new Response(JSON.stringify({ code: "forbidden", reason: "Denied" }), {
+          status: 403,
+        });
+      }
+      return Response.json({});
+    });
+
+    renderWithQuery(<ProjectAttentionSettingsSection projectId="proj-1" />);
+    const gate = (await screen.findByLabelText(
+      "Close with unticked checklist",
+    )) as HTMLSelectElement;
+    expect(gate.value).toBe("remind");
+    fireEvent.change(gate, { target: { value: "block" } });
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(gate.value).toBe("remind");
   });
 
   it("returns null gracefully when rendered without a QueryClientProvider", () => {
@@ -793,22 +1034,125 @@ describe("Personal and Project attention settings", () => {
   });
 });
 
-describe("TaskBoardNavBadge and project create request", () => {
-  afterEach(() => {
-    publishTaskBoardWaitingCount(null);
-  });
-
-  it("syncs the sidebar nav badge from published waiting count", async () => {
-    publishTaskBoardWaitingCount(3);
-    renderWithQuery(<TaskBoardNavBadge isTaskBoardPage={false} />);
-    expect(screen.getByTestId("task-board-nav-badge").textContent).toBe("3");
-  });
-
-  it("expands and pre-selects the requested project in TaskNativeCreate", () => {
-    renderWithQuery(
-      <TaskNativeCreate sessions={[]} createRequest={{ projectId: "proj-1", seq: 1 }} />,
+describe("TaskBoardNavBadge, route star ordering, and real project-lane create", () => {
+  it("reads QueryClient waiting count and hides when flag turns off", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    clients.push(client);
+    client.setQueryData(TASK_BOARD_WAITING_COUNT_KEY, 4);
+    const { rerender, container } = render(
+      <QueryClientProvider client={client}>
+        <TaskBoardNavBadge isTaskBoardPage={false} />
+      </QueryClientProvider>,
     );
-    const select = screen.getByLabelText("Project") as HTMLSelectElement;
-    expect(select.value).toBe("proj-1");
+    expect(screen.getByTestId("task-board-nav-badge").textContent).toBe("4");
+
+    mocks.info = { task_board_enabled: true, task_board_native_attention_enabled: false };
+    rerender(
+      <QueryClientProvider client={client}>
+        <TaskBoardNavBadge isTaskBoardPage={false} />
+      </QueryClientProvider>,
+    );
+    expect(container.textContent).toBe("");
+  });
+
+  it("orders +1 before 0 before -1 inside routeLanes regardless of newer timestamps", () => {
+    const tLow: BoardTask = {
+      uid: "low",
+      title: "Low prio newer",
+      progress: "in-process",
+      updated: "2026-12-07T09:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+    };
+    const tStar: BoardTask = {
+      uid: "star",
+      title: "Starred older",
+      progress: "in-process",
+      updated: "2026-12-07T01:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+    };
+    const tNorm: BoardTask = {
+      uid: "norm",
+      title: "Normal middle",
+      progress: "in-process",
+      updated: "2026-12-07T05:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+    };
+    const entries = routeEntries(
+      mapGroups([tLow, tStar, tNorm], [{ id: "native", name: "Omnigent", source: null }], {}),
+      new Map(),
+    );
+    expect(entries.every((e) => e.project === "proj-1")).toBe(true);
+    const lanes = routeLanes(
+      entries,
+      "project",
+      {
+        project: (id) => (id === "proj-1" ? "Omnigent Core" : id),
+        host: (id) => id,
+        day: (at) => String(at),
+        undated: "Undated",
+        defaultGroup: "General",
+      },
+      [],
+      { groups: [], tasks: [] },
+      undefined,
+      new Map([
+        ["native/star", 1],
+        ["native/low", -1],
+      ]),
+    );
+    expect(lanes[0].entries.map((e) => e.task.uid)).toEqual(["star", "norm", "low"]);
+  });
+
+  it("creates a native task with real project group after clicking a project lane + button", async () => {
+    mocks.fetch.mockResolvedValue(
+      Response.json({
+        uid: "n-proj-1",
+        title: "Grouped from lane",
+        progress: "needs-action",
+        "omnigent.ai:source": "native",
+        "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+      }),
+    );
+    const seedTask: BoardTask = {
+      uid: "seed",
+      title: "Existing project task",
+      progress: "in-process",
+      updated: "2026-12-07T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+    };
+    renderWithQuery(
+      <MemoryRouter>
+        <TaskBoardRoutes
+          tasks={[seedTask]}
+          sources={[{ id: "native", name: "Omnigent", source: null }]}
+          sessions={[]}
+          aliases={{}}
+          mode="project"
+          onMode={() => {}}
+          focus={[]}
+          onFocus={() => {}}
+          onSelect={() => {}}
+          scheduled={[]}
+        />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "New task in Omnigent Core" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), {
+      target: { value: "Grouped from lane" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/tasks/native",
+        expect.objectContaining({
+          method: "POST",
+          body: expect.stringContaining('"group":{"id":"proj-1","name":"Omnigent Core"}'),
+        }),
+      ),
+    );
   });
 });

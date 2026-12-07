@@ -35,7 +35,7 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 
 DELIVERY_KINDS = frozenset(
-    {"reminder", "condition", "stall", "star", "star_list", "digest", "done_unticked"}
+    {"reminder", "condition", "stall", "star", "star_list", "digest", "done_unticked", "merge"}
 )
 DELIVERY_URGENCIES = frozenset({"normal", "decision"})
 DELIVERY_MODES = frozenset({"wake", "ride_along"})
@@ -673,6 +673,7 @@ class AttentionHub:
         states: Collection[str] | None = None,
         mode: str | None = None,
         limit: int = 200,
+        newest_first: bool = False,
     ) -> list[Delivery]:
         workspace_id = current_workspace_id()
         with self._reads("attention_delivery_list") as session:
@@ -686,11 +687,18 @@ class AttentionHub:
                 stmt = stmt.where(SqlAttentionDelivery.state.in_(sorted(states)))
             if mode is not None:
                 stmt = stmt.where(SqlAttentionDelivery.mode == mode)
-            stmt = stmt.order_by(
-                SqlAttentionDelivery.window_at,
-                SqlAttentionDelivery.created_at,
-                SqlAttentionDelivery.id,
-            ).limit(limit)
+            if newest_first:
+                stmt = stmt.order_by(
+                    SqlAttentionDelivery.created_at.desc(),
+                    SqlAttentionDelivery.window_at.desc(),
+                    SqlAttentionDelivery.id.desc(),
+                ).limit(limit)
+            else:
+                stmt = stmt.order_by(
+                    SqlAttentionDelivery.window_at,
+                    SqlAttentionDelivery.created_at,
+                    SqlAttentionDelivery.id,
+                ).limit(limit)
             return [_to_delivery(row) for row in session.scalars(stmt)]
 
     def cancel_for_reminder(

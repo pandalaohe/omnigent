@@ -49,11 +49,16 @@ export function TaskBoardAttention({
       )?.name,
     };
   });
+  const waitingTierRank = (row: AttentionRow) => {
+    if (row.state === "forReview") return 3;
+    if (row.watchedKind) return 2;
+    if (row.state === "needsReply") return 1;
+    return 0;
+  };
   if (orderable)
     entries.sort((left, right) => {
-      const reviewOrder =
-        Number(left.row.state === "forReview") - Number(right.row.state === "forReview");
-      if (reviewOrder) return reviewOrder;
+      const tierOrder = waitingTierRank(left.row) - waitingTierRank(right.row);
+      if (tierOrder) return tierOrder;
       const newest = (right.row.at ?? 0) - (left.row.at ?? 0);
       if (order === "byTime") return newest;
       if (order === "byHost") return left.host.localeCompare(right.host) || newest;

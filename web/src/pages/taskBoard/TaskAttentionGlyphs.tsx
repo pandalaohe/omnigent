@@ -1,6 +1,8 @@
 import { useContext } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
 import { ArrowDownIcon, ClockIcon, ListChecksIcon, StarIcon } from "lucide-react";
+import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import {
   ageChipState,
@@ -118,8 +120,9 @@ export function HistoryUntickedBadge({ attention }: { attention?: AttentionRowDa
 }
 
 export function TaskBoardNavBadge({ isTaskBoardPage }: { isTaskBoardPage: boolean }) {
+  const info = useServerInfo();
   const queryClient = useContext(QueryClientContext);
-  if (!queryClient) return null;
+  if (!taskBoardNativeAttentionAvailable(info) || !queryClient) return null;
   return <TaskBoardNavBadgeBody isTaskBoardPage={isTaskBoardPage} />;
 }
 

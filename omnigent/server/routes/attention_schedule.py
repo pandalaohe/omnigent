@@ -116,6 +116,7 @@ def add_attention_schedule_routes(
     async def list_schedule(
         request: Request,
         target: str | None = Query(default=None, max_length=160),
+        include_history: bool = Query(default=False),
     ) -> JSONResponse:
         owner = owner_of(request)
 
@@ -126,20 +127,29 @@ def add_attention_schedule_routes(
                 resolved_target, conv = _resolve_target(
                     request, owner, target, auth_provider, require_live=False
                 )
+            settings = personal_settings(request, owner)
             rem_rows = reminders.list(owner, target=resolved_target)
+            deliv_states = (
+                {"pending", "leased", "delivered", "expired", "failed", "cancelled"}
+                if include_history
+                else {"pending", "leased", "expired", "failed"}
+            )
             deliv_rows = hub.list_deliveries(
                 owner,
                 target=resolved_target,
-                states={"pending", "leased", "expired", "failed"},
+                states=deliv_states,
+                newest_first=include_history,
             )
             scheduled_tasks = _list_continue_scheduled_tasks(request, owner, auth_provider)
-            return build_unified_schedule(
+            payload = build_unified_schedule(
                 reminders=rem_rows,
                 deliveries=deliv_rows,
                 scheduled_tasks=scheduled_tasks,
                 conversation=conv,
                 target=resolved_target,
             )
+            payload["window_minutes"] = settings.window_minutes
+            return payload
 
         payload = await asyncio.to_thread(read)
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})

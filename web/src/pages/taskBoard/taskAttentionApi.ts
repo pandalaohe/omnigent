@@ -1,12 +1,12 @@
-import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { authenticatedFetch } from "@/lib/identity";
 import { postEvent } from "@/lib/sessionsApi";
 import type { BoardEvent } from "./taskBoardActivityData";
-import type { BoardTask } from "./taskBoardData";
+import { isOpenTask, type BoardTask } from "./taskBoardData";
 import { useBoardCadence } from "./taskBoardPreferences";
+import { t } from "./taskBoardText";
 
 export type AttentionFilter =
   "starred" | "watched" | "stalled" | "overdue" | "waiting_on_me" | "closed_unticked" | "stuck";
@@ -203,19 +203,26 @@ export interface UnifiedScheduleResponse {
   items: UnifiedScheduleItem[];
   excluded_sources: string[];
   notes: string;
+  window_minutes?: number;
 }
 
-export interface MergeSuggestionCluster {
-  target: string;
-  window_slot?: number;
-  anchor_id?: string;
-  items: UnifiedScheduleItem[];
-  ids: string[];
+export interface MergeSuggestionEntry extends UnifiedScheduleItem {
+  proposed_window_at?: number;
+  nearby_ids?: string[];
 }
 
 export interface ScheduleSuggestResponse {
-  suggestions: MergeSuggestionCluster[];
+  target?: string | null;
+  merge_suggestions: MergeSuggestionEntry[];
+  other_mergeable?: MergeSuggestionEntry[];
   non_mergeable?: UnifiedScheduleItem[];
+  excluded_sources?: string[];
+  notes?: string;
+}
+
+export interface ScheduleMergeResponse {
+  merged: { scheduled_task_id: string; kind: string; reminder: ReminderRecord }[];
+  skipped: { id: string; reason: string; kind?: string }[];
 }
 
 export interface DigestPreviewResponse {
@@ -319,24 +326,132 @@ export function formatActorName(actor: string | null | undefined, fallbackUser: 
   return actor;
 }
 
-async function readApiError(response: Response): Promise<string> {
+export class AttentionApiError extends Error {
+  status: number;
+  code?: string;
+  path?: string;
+  reason?: string;
+  params?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    opts: {
+      status: number;
+      code?: string;
+      path?: string;
+      reason?: string;
+      params?: Record<string, unknown>;
+    },
+  ) {
+    super(message);
+    this.name = "AttentionApiError";
+    this.status = opts.status;
+    this.code = opts.code;
+    this.path = opts.path;
+    this.reason = opts.reason;
+    this.params = opts.params;
+  }
+}
+
+export function formatAttentionError(err: unknown): string {
+  if (err instanceof AttentionApiError) {
+    switch (err.code) {
+      case "conflict":
+      case "sequence_conflict":
+        return t("attn.error.conflict");
+      case "close_gate_blocked":
+        return t("attn.error.closeBlocked");
+      case "close_gate_reason_required":
+        return t("attn.error.closeReason");
+      case "too_long":
+        return t("attn.error.tooLong");
+      case "bad_rrule":
+        return t("attn.error.badRrule");
+      case "bad_value":
+      case "bad_type":
+        return err.reason || t("attn.error.badValue");
+      case "not_found":
+        return t("attn.error.notFound");
+      case "root_only":
+        return t("attn.error.rootOnly");
+      case "forbidden":
+        return t("attn.error.forbidden");
+      case "denied":
+        return err.reason || t("attn.error.denied");
+      default:
+        return err.reason || err.message || t("attn.error.generic");
+    }
+  }
+  if (err instanceof Error && err.message) return err.message;
+  return t("attn.error.generic");
+}
+
+async function readApiError(response: Response): Promise<AttentionApiError> {
   try {
     const body = (await response.json()) as {
-      detail?: string | { message?: string; code?: string };
-      error?: string | { message?: string };
+      code?: string;
+      path?: string;
+      reason?: string;
+      params?: Record<string, unknown>;
+      detail?:
+        | string
+        | {
+            message?: string;
+            code?: string;
+            reason?: string;
+            path?: string;
+            params?: Record<string, unknown>;
+          };
+      error?: string | { message?: string; code?: string; reason?: string };
       message?: string;
     };
-    if (typeof body.detail === "string" && body.detail) return body.detail;
-    if (body.detail && typeof body.detail === "object" && body.detail.message)
-      return body.detail.message;
-    if (typeof body.error === "string" && body.error) return body.error;
-    if (body.error && typeof body.error === "object" && body.error.message)
-      return body.error.message;
-    if (body.message) return body.message;
+    if (typeof body.code === "string" || typeof body.reason === "string") {
+      const msg = body.reason || body.message || response.statusText || `HTTP ${response.status}`;
+      return new AttentionApiError(msg, {
+        status: response.status,
+        code: body.code,
+        path: body.path,
+        reason: body.reason,
+        params: body.params,
+      });
+    }
+    if (body.detail && typeof body.detail === "object") {
+      const msg =
+        body.detail.reason ||
+        body.detail.message ||
+        response.statusText ||
+        `HTTP ${response.status}`;
+      return new AttentionApiError(msg, {
+        status: response.status,
+        code: body.detail.code,
+        path: body.detail.path,
+        reason: body.detail.reason ?? body.detail.message,
+        params: body.detail.params,
+      });
+    }
+    if (typeof body.detail === "string" && body.detail) {
+      return new AttentionApiError(body.detail, { status: response.status, reason: body.detail });
+    }
+    if (body.error && typeof body.error === "object") {
+      const msg =
+        body.error.reason || body.error.message || response.statusText || `HTTP ${response.status}`;
+      return new AttentionApiError(msg, {
+        status: response.status,
+        code: body.error.code,
+        reason: body.error.reason ?? body.error.message,
+      });
+    }
+    if (typeof body.error === "string" && body.error) {
+      return new AttentionApiError(body.error, { status: response.status, reason: body.error });
+    }
+    if (body.message) {
+      return new AttentionApiError(body.message, { status: response.status, reason: body.message });
+    }
   } catch {
     // Non-JSON response; fall through to HTTP status text.
   }
-  return response.statusText || `HTTP ${response.status}`;
+  const fallback = response.statusText || `HTTP ${response.status}`;
+  return new AttentionApiError(fallback, { status: response.status });
 }
 
 async function attentionRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -348,9 +463,41 @@ async function attentionRequest<T>(path: string, init?: RequestInit): Promise<T>
     },
   });
   if (!response.ok) {
-    throw new Error(await readApiError(response));
+    throw await readApiError(response);
   }
   return (await response.json()) as T;
+}
+
+const MAX_ATTENTION_PAGES = 10;
+
+async function fetchAllAttentionPages(
+  filter?: AttentionFilter,
+  project?: string,
+): Promise<AttentionListResponse> {
+  const items: AttentionRowRecord[] = [];
+  const partialSet = new Set<string>();
+  let cursor: string | null | undefined = null;
+  let lastCursor: string | null = null;
+  for (let page = 0; page < MAX_ATTENTION_PAGES; page += 1) {
+    const params = new URLSearchParams();
+    if (filter) params.set("filter", filter);
+    if (project) params.set("project", project);
+    params.set("limit", "500");
+    if (cursor) params.set("cursor", cursor);
+    // eslint-disable-next-line no-await-in-loop
+    const res = await attentionRequest<AttentionListResponse>(`/v1/me/tasks/attention?${params}`);
+    if (Array.isArray(res.items)) items.push(...res.items);
+    for (const part of res.partial ?? []) partialSet.add(part);
+    lastCursor = res.next_cursor ?? null;
+    if (!lastCursor) break;
+    cursor = lastCursor;
+  }
+  if (lastCursor) partialSet.add("pagination_limit");
+  return {
+    items,
+    next_cursor: lastCursor,
+    partial: [...partialSet],
+  };
 }
 
 export function useAttentionList(
@@ -363,13 +510,7 @@ export function useAttentionList(
   const enabled = enabledOverride ?? taskBoardNativeAttentionAvailable(info);
   return useQuery({
     queryKey: ["taskBoard", "attention", filter ?? "all", project ?? ""],
-    queryFn: () => {
-      const params = new URLSearchParams();
-      if (filter) params.set("filter", filter);
-      if (project) params.set("project", project);
-      params.set("limit", "500");
-      return attentionRequest<AttentionListResponse>(`/v1/me/tasks/attention?${params}`);
-    },
+    queryFn: () => fetchAllAttentionPages(filter, project),
     enabled,
     staleTime: 15_000,
     refetchInterval: cadence,
@@ -413,43 +554,62 @@ export function useAttentionSettings(projectId?: string, enabledOverride?: boole
   });
 }
 
-export function useLiveSessions(enabled: boolean) {
-  return useQuery({
-    queryKey: ["taskBoard", "liveSessions"],
-    queryFn: async () => {
+export interface LiveSessionOption {
+  id: string;
+  title?: string | null;
+  archived?: boolean;
+  parent_session_id?: string | null;
+  project_id?: string | null;
+}
+
+export function useLiveSessions(enabled: boolean, projectId?: string) {
+  const query = useInfiniteQuery({
+    queryKey: ["taskBoard", "liveSessions", projectId ?? "all"],
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) => {
+      const params = new URLSearchParams({ limit: "100", kind: "default" });
+      if (projectId) params.set("project", projectId);
+      if (pageParam) params.set("after", pageParam);
       const payload = await attentionRequest<{
-        data?: {
-          id: string;
-          title?: string | null;
-          archived?: boolean;
-          parent_session_id?: string | null;
-          project_id?: string | null;
-        }[];
-        sessions?: {
-          id: string;
-          title?: string | null;
-          archived?: boolean;
-          parent_session_id?: string | null;
-          project_id?: string | null;
-        }[];
-      }>("/v1/sessions?archived=false&limit=100");
-      return payload.data ?? payload.sessions ?? [];
+        data?: LiveSessionOption[];
+        sessions?: LiveSessionOption[];
+        has_more?: boolean;
+        last_id?: string | null;
+      }>(`/v1/sessions?${params}`);
+      const rows = (payload.data ?? payload.sessions ?? []).filter((s) => !s.archived);
+      return {
+        rows,
+        nextCursor: payload.has_more && payload.last_id ? payload.last_id : undefined,
+      };
     },
+    getNextPageParam: (lastPage) => lastPage.nextCursor,
     enabled,
     staleTime: 30_000,
     retry: false,
   });
+  const data = query.data ? query.data.pages.flatMap((page) => page.rows) : [];
+  return {
+    data,
+    hasMore: Boolean(query.hasNextPage),
+    loadingMore: query.isFetchingNextPage,
+    loadMore: () => void query.fetchNextPage(),
+  };
 }
 
-export function useUnifiedSchedule(target?: string, enabledOverride?: boolean) {
+export function useUnifiedSchedule(
+  target?: string,
+  enabledOverride?: boolean,
+  includeHistory = false,
+) {
   const info = useServerInfo();
   const cadence = useBoardCadence();
   const enabled = enabledOverride ?? attentionHubAvailable(info);
   return useQuery({
-    queryKey: ["taskBoard", "schedule", target ?? "all"],
+    queryKey: ["taskBoard", "schedule", target ?? "all", includeHistory ? "history" : "upcoming"],
     queryFn: () => {
       const params = new URLSearchParams();
       if (target) params.set("target", target);
+      if (includeHistory) params.set("include_history", "true");
       const query = params.toString();
       return attentionRequest<UnifiedScheduleResponse>(
         `/v1/me/schedule${query ? `?${query}` : ""}`,
@@ -556,9 +716,25 @@ export async function createReminder(body: {
   text: string;
   when: ReminderWhen;
   ref?: string;
-}): Promise<{ reminder: ReminderRecord; merge_suggestions: UnifiedScheduleItem[] }> {
+}): Promise<{ reminder: ReminderRecord; merge_suggestions: MergeSuggestionEntry[] }> {
   return attentionRequest("/v1/me/schedule/reminders", {
     method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function patchReminder(
+  id: string,
+  body: {
+    target?: string;
+    text?: string;
+    when?: ReminderWhen;
+    ref?: string | null;
+    active?: boolean;
+  },
+): Promise<{ reminder: ReminderRecord }> {
+  return attentionRequest(`/v1/me/schedule/reminders?${new URLSearchParams({ id })}`, {
+    method: "PATCH",
     body: JSON.stringify(body),
   });
 }
@@ -576,8 +752,8 @@ export async function suggestScheduleMerges(target?: string): Promise<ScheduleSu
   });
 }
 
-export async function mergeScheduleItems(ids: string[]): Promise<Record<string, unknown>> {
-  return attentionRequest("/v1/me/schedule/merge", {
+export async function mergeScheduleItems(ids: string[]): Promise<ScheduleMergeResponse> {
+  return attentionRequest<ScheduleMergeResponse>("/v1/me/schedule/merge", {
     method: "POST",
     body: JSON.stringify({ ids }),
   });
@@ -623,7 +799,7 @@ export async function previewAttentionDigest(
 
 export async function patchProjectAttentionSettings(
   projectId: string,
-  settings: Omit<ProjectAttentionSettings, "coordinator_session_id">,
+  settings: Partial<Omit<ProjectAttentionSettings, "coordinator_session_id">>,
 ): Promise<ProjectAttentionSettings> {
   return attentionRequest<ProjectAttentionSettings>(
     `/v1/projects/${encodeURIComponent(projectId)}/attention`,
@@ -653,14 +829,21 @@ export async function sendTaskFeedback(
   ref: string,
 ): Promise<void> {
   const content = `[Task feedback · ${kind}] ${taskLabel} (${ref})\n${text.trim()}`;
-  await postEvent(sessionId, {
+  const result = (await postEvent(sessionId, {
     type: "message",
     data: {
       role: "user",
       content: [{ type: "input_text", text: content }],
       delivery_mode: "queue",
     } as { role: "user"; content: { type: "input_text"; text: string }[] },
-  });
+  })) as { queued?: boolean; denied?: boolean; reason?: string } | undefined;
+  if (result?.denied === true || result?.queued === false) {
+    throw new AttentionApiError(result.reason || t("attn.error.denied"), {
+      status: 403,
+      code: "denied",
+      reason: result.reason,
+    });
+  }
 }
 
 export function useInvalidateAttention() {
@@ -677,6 +860,7 @@ export function mapScheduleToLogEvents(
   schedule: UnifiedScheduleResponse | undefined,
 ): BoardEvent[] {
   if (!schedule) return [];
+  const windowSec = Math.max(60, (schedule.window_minutes ?? 30) * 60);
   const events: BoardEvent[] = [];
   for (const delivery of schedule.deliveries ?? []) {
     const ref = delivery.ref ?? "";
@@ -686,16 +870,21 @@ export function mapScheduleToLogEvents(
     const tsSec =
       delivery.delivered_at ?? delivery.window_at ?? delivery.due_at ?? delivery.created_at;
     const time = new Date(tsSec * 1000).toISOString();
-    const deferred =
-      delivery.state === "pending" &&
-      (delivery.attempts > 0 || delivery.window_at - delivery.due_at > 1800);
-    const stateTag = deferred ? "deferred" : delivery.state;
+    let kindTag: string;
+    if (delivery.kind === "merge") {
+      kindTag = "reminder_merged";
+    } else {
+      const deferred =
+        delivery.state === "pending" &&
+        (delivery.attempts > 0 || delivery.window_at - delivery.due_at > windowSec);
+      kindTag = `reminder_${deferred ? "deferred" : delivery.state}`;
+    }
     events.push({
       id: `deliv:${delivery.id}`,
       time,
       source,
       uid,
-      kind: `reminder_${stateTag}`,
+      kind: kindTag,
       label: delivery.text,
       note: `${delivery.kind} · ${delivery.target}`,
       actor: delivery.created_actor,
@@ -704,38 +893,46 @@ export function mapScheduleToLogEvents(
   return events;
 }
 
-/** Shared live waiting count published by TaskBoardPage so the sidebar badge stays in sync. */
-let publishedWaitingCount: number | null = null;
-const waitingListeners = new Set<() => void>();
+export const TASK_BOARD_WAITING_COUNT_KEY = ["taskBoard", "waitingCount"] as const;
 
-export function publishTaskBoardWaitingCount(count: number | null) {
-  if (publishedWaitingCount === count) return;
-  publishedWaitingCount = count;
-  for (const listener of waitingListeners) listener();
+export function isWatchedAttentionEligible(
+  record: AttentionRowRecord,
+  nowSec: number,
+  task?: BoardTask,
+): boolean {
+  if (!record.watched || record.gone || record.star === -1) return false;
+  if (record.snooze_until && record.snooze_until > nowSec) return false;
+  if (!record.overdue && !record.stalled) return false;
+  const resolvedTask = task ?? record.item ?? undefined;
+  if (resolvedTask && !isOpenTask(resolvedTask)) return false;
+  return true;
 }
 
+/**
+ * Capability-gated, QueryClient-scoped waiting count for the sidebar Task Board badge.
+ * Uses the live board's exact waiting count when mounted, falling back to the same
+ * eligibility rules over attention items when away from the board.
+ */
 export function useTaskBoardBadgeCount(enabled: boolean): number {
-  const [liveCount, setLiveCount] = useState<number | null>(() => publishedWaitingCount);
-  useEffect(() => {
-    const sync = () => setLiveCount(publishedWaitingCount);
-    waitingListeners.add(sync);
-    sync();
-    return () => {
-      waitingListeners.delete(sync);
-    };
-  }, []);
-  const watchedQuery = useQuery({
-    queryKey: ["taskBoard", "attention", "watched", ""],
-    queryFn: () =>
-      attentionRequest<AttentionListResponse>("/v1/me/tasks/attention?filter=watched&limit=200"),
-    enabled: enabled && liveCount === null,
-    staleTime: 60_000,
-    refetchInterval: 60_000,
-    retry: false,
+  const boardCountQuery = useQuery<number | null>({
+    queryKey: TASK_BOARD_WAITING_COUNT_KEY,
+    queryFn: () => null,
+    enabled: false,
+    staleTime: Infinity,
   });
+  const liveBoardCount =
+    enabled && typeof boardCountQuery.data === "number" ? boardCountQuery.data : null;
+  const watchedQuery = useAttentionList("watched", undefined, enabled && liveBoardCount === null);
   if (!enabled) return 0;
-  if (liveCount !== null) return liveCount;
+  if (liveBoardCount !== null) return liveBoardCount;
+  const nowSec = Date.now() / 1000;
   return (watchedQuery.data?.items ?? []).filter(
-    (row) => !row.gone && (row.stalled || row.overdue || row.waiting_on_me),
+    (row) =>
+      isWatchedAttentionEligible(row, nowSec) ||
+      (!row.gone &&
+        row.star !== -1 &&
+        !(row.snooze_until && row.snooze_until > nowSec) &&
+        row.waiting_on_me &&
+        (!row.item || isOpenTask(row.item))),
   ).length;
 }

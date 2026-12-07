@@ -1219,6 +1219,16 @@ async def test_suggest_merge_root_only_tool_dispatch_and_descriptions(
     # Attention reminders exist for the converted items.
     all_rems = reminders.list(RESERVED_USER_LOCAL, target=f"session:{root_sid}")
     assert len(all_rems) == 3  # 1 created + 2 merged
+    # History query includes delivered merges + window_minutes; default omits delivered.
+    default_sched = client.get(f"/v1/me/schedule?target=session:{root_sid}")
+    assert default_sched.status_code == 200
+    assert default_sched.json()["window_minutes"] == 30
+    assert not any(d["kind"] == "merge" for d in default_sched.json()["deliveries"])
+    hist_sched = client.get(f"/v1/me/schedule?target=session:{root_sid}&include_history=true")
+    assert hist_sched.status_code == 200
+    merge_delivs = [d for d in hist_sched.json()["deliveries"] if d["kind"] == "merge"]
+    assert len(merge_delivs) == 2
+    assert all(d["state"] == "delivered" and d["batch_id"] is None for d in merge_delivs)
 
     # 5. Tool validation, permission tiers, runner dispatch, and two description lines.
     assert (

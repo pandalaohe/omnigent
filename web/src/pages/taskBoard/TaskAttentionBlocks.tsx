@@ -7,7 +7,10 @@ import {
   EyeIcon,
   GitMergeIcon,
   ListChecksIcon,
+  PauseIcon,
+  PencilIcon,
   PinIcon,
+  PlayIcon,
   PlusIcon,
   RotateCcwIcon,
   SendIcon,
@@ -18,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
+  AttentionApiError,
   addChecklistLine,
   ageChipState,
   checklistSummary,
@@ -25,9 +29,11 @@ import {
   createReminder,
   deleteReminder,
   formatActorName,
+  formatAttentionError,
   mergeScheduleItems,
   patchAttentionItem,
   patchNativeTask,
+  patchReminder,
   removeChecklistLine,
   reopenNativeTask,
   sendTaskFeedback,
@@ -38,8 +44,9 @@ import {
   useAttentionSettings,
   useInvalidateAttention,
   useUnifiedSchedule,
+  type MergeSuggestionEntry,
+  type ReminderRecord,
   type ReminderWhen,
-  type UnifiedScheduleItem,
 } from "./taskAttentionApi";
 import { TaskAgeChip } from "./TaskAttentionGlyphs";
 import { isOpenTask, type BoardTask } from "./taskBoardData";
@@ -50,6 +57,75 @@ import "./taskAttention.css";
 type WhenKind = "at" | "every" | "rrule" | "condition" | "condition_every";
 type FeedbackKind = "change" | "question" | "approve";
 type CloseDisposition = "done" | "cancelled" | "duplicate";
+
+const KNOWN_EVENT_KINDS = new Set([
+  "star",
+  "watch",
+  "expect",
+  "snooze",
+  "pin",
+  "check_add",
+  "check_tick",
+  "check_untick",
+  "check_remove",
+  "close_reason",
+]);
+
+function inferWhenDraft(rem: ReminderRecord): {
+  kind: WhenKind;
+  at: string;
+  every: string;
+  rrule: string;
+  condKind: "item_closed" | "checklist_complete";
+} {
+  const when = rem.when ?? {};
+  if ("at" in when && when.at) {
+    const parsed = typeof when.at === "number" ? when.at : Date.parse(String(when.at)) / 1000;
+    return {
+      kind: "at",
+      at: toLocalDateTimeInput(Number.isFinite(parsed) ? parsed : null),
+      every: "60",
+      rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+      condKind: "item_closed",
+    };
+  }
+  if ("rrule" in when && when.rrule) {
+    return {
+      kind: "rrule",
+      at: "",
+      every: "60",
+      rrule: String(when.rrule),
+      condKind: "item_closed",
+    };
+  }
+  if ("condition" in when && when.condition) {
+    const condKind =
+      when.condition.kind === "checklist_complete" ? "checklist_complete" : "item_closed";
+    if ("every_minutes" in when && when.every_minutes) {
+      return {
+        kind: "condition_every",
+        at: "",
+        every: String(when.every_minutes),
+        rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+        condKind,
+      };
+    }
+    return {
+      kind: "condition",
+      at: "",
+      every: "60",
+      rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+      condKind,
+    };
+  }
+  return {
+    kind: "every",
+    at: "",
+    every: String("every_minutes" in when && when.every_minutes ? when.every_minutes : 60),
+    rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+    condKind: "item_closed",
+  };
+}
 
 function toLocalDateTimeInput(epochSec: number | null): string {
   if (epochSec == null || !Number.isFinite(epochSec)) return "";
@@ -134,7 +210,20 @@ function TaskAttentionBlocksBody({
     "item_closed",
   );
   const [remText, setRemText] = useState("");
-  const [mergeSuggestions, setMergeSuggestions] = useState<UnifiedScheduleItem[]>([]);
+  const [mergeSuggestions, setMergeSuggestions] = useState<MergeSuggestionEntry[]>([]);
+
+  // Reminder inline edit state
+  const [editingRemId, setEditingRemId] = useState<string | null>(null);
+  const [editRemText, setEditRemText] = useState("");
+  const [editRemTarget, setEditRemTarget] = useState("user");
+  const [editRemKind, setEditRemKind] = useState<WhenKind>("every");
+  const [editRemAt, setEditRemAt] = useState("");
+  const [editRemEvery, setEditRemEvery] = useState("60");
+  const [editRemRrule, setEditRemRrule] = useState("FREQ=DAILY;BYHOUR=9;BYMINUTE=0");
+  const [editRemCondKind, setEditRemCondKind] = useState<"item_closed" | "checklist_complete">(
+    "item_closed",
+  );
+  const [editRemActive, setEditRemActive] = useState(true);
 
   // Feedback box
   const [fbKind, setFbKind] = useState<FeedbackKind>("change");
@@ -150,10 +239,12 @@ function TaskAttentionBlocksBody({
   const closeGate = settingsQuery.data?.project.close_gate ?? "remind";
   const liveSessions = sessions.filter((s) => !s.archived);
 
-  // Resolve target owner session for reminders & feedback
+  // Resolve target owner session: honor explicit "user" owner (never fall back to former worker).
   const rawOwner = (task as BoardTask & { "omnigent.ai:owner"?: string })["omnigent.ai:owner"];
-  const ownerSessionId =
-    rawOwner && rawOwner.startsWith("session:")
+  const explicitlyUserOwned = rawOwner === "user";
+  const ownerSessionId = explicitlyUserOwned
+    ? undefined
+    : rawOwner && rawOwner.startsWith("session:")
       ? rawOwner.slice("session:".length)
       : [...(task["omnigent.ai:workedBy"] ?? [])]
           .reverse()
@@ -162,9 +253,7 @@ function TaskAttentionBlocksBody({
     ? liveSessions.find((s) => s.id === ownerSessionId)
     : undefined;
 
-  const taskReminders = (scheduleQuery.data?.reminders ?? []).filter(
-    (rem) => rem.active && rem.ref === ref,
-  );
+  const taskReminders = (scheduleQuery.data?.reminders ?? []).filter((rem) => rem.ref === ref);
 
   const runAction = async (fn: () => Promise<void>, okMessage?: string) => {
     setBusy(true);
@@ -175,7 +264,13 @@ function TaskAttentionBlocksBody({
       invalidate(ref);
       if (okMessage) setStatus(okMessage);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      if (
+        err instanceof AttentionApiError &&
+        (err.status === 409 || err.code === "conflict" || err.code === "sequence_conflict")
+      ) {
+        invalidate(ref);
+      }
+      setError(formatAttentionError(err));
     } finally {
       setBusy(false);
     }
@@ -238,29 +333,41 @@ function TaskAttentionBlocksBody({
     }, t("attn.close.done"));
   };
 
+  const buildWhen = (
+    kind: WhenKind,
+    atVal: string,
+    everyVal: string,
+    rruleVal: string,
+    condVal: "item_closed" | "checklist_complete",
+  ): ReminderWhen | null => {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    if (kind === "at") {
+      if (!atVal || !Number.isFinite(Date.parse(atVal))) {
+        setError(t("attn.reminders.pickTime"));
+        return null;
+      }
+      return { at: new Date(atVal).toISOString() };
+    }
+    if (kind === "every") {
+      return { every_minutes: Math.max(30, Number(everyVal) || 60) };
+    }
+    if (kind === "rrule") {
+      return { rrule: rruleVal.trim() || "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", timezone: tz };
+    }
+    if (kind === "condition") {
+      return { condition: { kind: condVal, ref } };
+    }
+    return {
+      condition: { kind: condVal, ref },
+      every_minutes: Math.max(30, Number(everyVal) || 60),
+    };
+  };
+
   const handleAddReminder = () => {
     const trimmed = remText.trim();
     if (!trimmed) return;
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-    let when: ReminderWhen;
-    if (remKind === "at") {
-      if (!remAt) {
-        setError(t("attn.reminders.pickTime"));
-        return;
-      }
-      when = { at: new Date(remAt).toISOString() };
-    } else if (remKind === "every") {
-      when = { every_minutes: Math.max(30, Number(remEvery) || 60) };
-    } else if (remKind === "rrule") {
-      when = { rrule: remRrule.trim() || "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", timezone: tz };
-    } else if (remKind === "condition") {
-      when = { condition: { kind: remCondKind, ref } };
-    } else {
-      when = {
-        condition: { kind: remCondKind, ref },
-        every_minutes: Math.max(30, Number(remEvery) || 60),
-      };
-    }
+    const when = buildWhen(remKind, remAt, remEvery, remRrule, remCondKind);
+    if (!when) return;
     const target = ownerSession ? `session:${ownerSession.id}` : "user";
     void runAction(async () => {
       const result = await createReminder({ target, text: trimmed, when, ref });
@@ -269,16 +376,70 @@ function TaskAttentionBlocksBody({
     }, t("attn.reminders.added"));
   };
 
-  const handleMergeSuggested = () => {
+  const startEditReminder = (rem: ReminderRecord) => {
+    const draft = inferWhenDraft(rem);
+    setEditingRemId(rem.id);
+    setEditRemText(rem.text);
+    setEditRemTarget(rem.target);
+    setEditRemKind(draft.kind);
+    setEditRemAt(draft.at);
+    setEditRemEvery(draft.every);
+    setEditRemRrule(draft.rrule);
+    setEditRemCondKind(draft.condKind);
+    setEditRemActive(rem.active);
+    setError(null);
+  };
+
+  const handleSaveEditReminder = () => {
+    if (!editingRemId) return;
+    const trimmed = editRemText.trim();
+    if (!trimmed) return;
+    const when = buildWhen(editRemKind, editRemAt, editRemEvery, editRemRrule, editRemCondKind);
+    if (!when) return;
+    const id = editingRemId;
+    void runAction(async () => {
+      await patchReminder(id, {
+        text: trimmed,
+        target: editRemTarget,
+        when,
+        active: editRemActive,
+      });
+      setEditingRemId(null);
+    }, t("attn.reminders.updated"));
+  };
+
+  const handleMergeSuggested = async () => {
     const ids = mergeSuggestions.filter((item) => item.can_merge).map((item) => item.id);
     if (!ids.length) {
       setMergeSuggestions([]);
       return;
     }
-    void runAction(async () => {
-      await mergeScheduleItems(ids);
-      setMergeSuggestions([]);
-    }, t("attn.reminders.merged"));
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    try {
+      const result = await mergeScheduleItems(ids);
+      const mergedCount = result.merged?.length ?? 0;
+      const skippedCount = result.skipped?.length ?? 0;
+      invalidate(ref);
+      if (mergedCount === 0 && skippedCount > 0) {
+        setError(t("attn.reminders.mergeSkipped", { count: skippedCount }));
+      } else if (mergedCount > 0 && skippedCount > 0) {
+        setMergeSuggestions((prev) =>
+          prev.filter(
+            (item) => !(result.merged ?? []).some((m) => m.scheduled_task_id === item.id),
+          ),
+        );
+        setStatus(t("attn.reminders.mergePartial", { merged: mergedCount, skipped: skippedCount }));
+      } else {
+        setMergeSuggestions([]);
+        if (mergedCount > 0) setStatus(t("attn.reminders.merged"));
+      }
+    } catch (err) {
+      setError(formatAttentionError(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSendFeedback = () => {
@@ -600,14 +761,9 @@ function TaskAttentionBlocksBody({
                   aria-label={line.text}
                   onChange={(event) => {
                     const nextDone = event.target.checked;
-                    if (nextDone) {
-                      setEvidenceFor(line.id);
-                      setEvidenceText("");
-                      void runAction(() => tickChecklistLine(ref, line.id, true).then(() => {}));
-                    } else {
-                      setEvidenceFor(null);
-                      void runAction(() => tickChecklistLine(ref, line.id, false).then(() => {}));
-                    }
+                    setEvidenceFor(null);
+                    setEvidenceText("");
+                    void runAction(() => tickChecklistLine(ref, line.id, nextDone).then(() => {}));
                   }}
                 />
                 <span>
@@ -619,7 +775,20 @@ function TaskAttentionBlocksBody({
                       : ""}
                   </span>
                   {line.evidence && <span className="tb-attn-ev">{line.evidence}</span>}
-                  {evidenceFor === line.id && line.done && (
+                  {!line.done && evidenceFor !== line.id && (
+                    <button
+                      type="button"
+                      className="tb-attn-link-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        setEvidenceFor(line.id);
+                        setEvidenceText("");
+                      }}
+                    >
+                      {t("attn.checklist.completeWithEvidence")}
+                    </button>
+                  )}
+                  {!line.done && evidenceFor === line.id && (
                     <div className="tb-attn-inline-form">
                       <input
                         type="text"
@@ -641,6 +810,17 @@ function TaskAttentionBlocksBody({
                         }
                       >
                         {t("attn.save")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        type="button"
+                        onClick={() => {
+                          setEvidenceFor(null);
+                          setEvidenceText("");
+                        }}
+                      >
+                        {t("attn.cancel")}
                       </Button>
                     </div>
                   )}
@@ -694,26 +874,160 @@ function TaskAttentionBlocksBody({
             <ClockIcon size={13} aria-hidden="true" />
             {t("attn.reminders.title")}
           </h5>
-          {taskReminders.map((rem) => (
-            <div key={rem.id} className="tb-attn-rem-item">
-              <span>
-                {rem.next_due_at
-                  ? `${formatDate(rem.next_due_at * 1000, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })} · `
-                  : ""}
-                {rem.text}
-              </span>
-              <button
-                type="button"
-                className="tb-attn-icon-btn"
-                disabled={busy}
-                aria-label={t("attn.reminders.delete")}
-                title={t("attn.reminders.delete")}
-                onClick={() => void runAction(() => deleteReminder(rem.id).then(() => {}))}
-              >
-                <Trash2Icon size={12} aria-hidden="true" />
-              </button>
-            </div>
-          ))}
+          {taskReminders.map((rem) =>
+            editingRemId === rem.id ? (
+              <div key={rem.id} className="tb-qadd-form">
+                <div className="tb-attn-inline-form">
+                  <select
+                    aria-label={t("attn.reminders.target")}
+                    value={editRemTarget}
+                    onChange={(event) => setEditRemTarget(event.target.value)}
+                  >
+                    <option value="user">{t("attn.owner.me")}</option>
+                    {liveSessions.map((session) => (
+                      <option key={session.id} value={`session:${session.id}`}>
+                        {session.title || session.id}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label={t("attn.reminders.whenKind")}
+                    value={editRemKind}
+                    onChange={(event) => setEditRemKind(event.target.value as WhenKind)}
+                  >
+                    <option value="at">{t("attn.reminders.kind.at")}</option>
+                    <option value="every">{t("attn.reminders.kind.every")}</option>
+                    <option value="rrule">{t("attn.reminders.kind.rrule")}</option>
+                    <option value="condition">{t("attn.reminders.kind.condition")}</option>
+                    <option value="condition_every">
+                      {t("attn.reminders.kind.conditionEvery")}
+                    </option>
+                  </select>
+                  {editRemKind === "at" && (
+                    <input
+                      type="datetime-local"
+                      aria-label={t("attn.reminders.atTime")}
+                      value={editRemAt}
+                      onChange={(event) => setEditRemAt(event.target.value)}
+                    />
+                  )}
+                  {(editRemKind === "every" || editRemKind === "condition_every") && (
+                    <input
+                      type="number"
+                      min={30}
+                      max={10080}
+                      aria-label={t("attn.reminders.everyMinutes")}
+                      value={editRemEvery}
+                      onChange={(event) => setEditRemEvery(event.target.value)}
+                    />
+                  )}
+                  {editRemKind === "rrule" && (
+                    <input
+                      type="text"
+                      aria-label={t("attn.reminders.rrule")}
+                      value={editRemRrule}
+                      onChange={(event) => setEditRemRrule(event.target.value)}
+                    />
+                  )}
+                  {(editRemKind === "condition" || editRemKind === "condition_every") && (
+                    <select
+                      aria-label={t("attn.reminders.condition")}
+                      value={editRemCondKind}
+                      onChange={(event) =>
+                        setEditRemCondKind(
+                          event.target.value as "item_closed" | "checklist_complete",
+                        )
+                      }
+                    >
+                      <option value="item_closed">{t("attn.reminders.cond.itemClosed")}</option>
+                      <option value="checklist_complete">
+                        {t("attn.reminders.cond.checklistComplete")}
+                      </option>
+                    </select>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  aria-label={t("attn.reminders.text")}
+                  value={editRemText}
+                  onChange={(event) => setEditRemText(event.target.value)}
+                />
+                <div className="tb-qadd-actions">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    type="button"
+                    onClick={() => setEditingRemId(null)}
+                  >
+                    {t("attn.cancel")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    type="button"
+                    disabled={busy || !editRemText.trim()}
+                    onClick={handleSaveEditReminder}
+                  >
+                    {t("attn.save")}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div key={rem.id} className="tb-attn-rem-item">
+                <span>
+                  {!rem.active && (
+                    <>
+                      <span className="tb-attn-ev">{t("attn.reminders.paused")}</span>{" "}
+                    </>
+                  )}
+                  {rem.next_due_at
+                    ? `${formatDate(rem.next_due_at * 1000, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })} · `
+                    : ""}
+                  {rem.text}
+                </span>
+                <div className="tb-attn-rem-actions">
+                  <button
+                    type="button"
+                    className="tb-attn-icon-btn"
+                    disabled={busy}
+                    aria-label={t(rem.active ? "attn.reminders.pause" : "attn.reminders.resume")}
+                    title={t(rem.active ? "attn.reminders.pause" : "attn.reminders.resume")}
+                    onClick={() =>
+                      void runAction(
+                        () => patchReminder(rem.id, { active: !rem.active }).then(() => {}),
+                        t("attn.reminders.updated"),
+                      )
+                    }
+                  >
+                    {rem.active ? (
+                      <PauseIcon size={12} aria-hidden="true" />
+                    ) : (
+                      <PlayIcon size={12} aria-hidden="true" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-attn-icon-btn"
+                    disabled={busy}
+                    aria-label={t("attn.reminders.edit")}
+                    title={t("attn.reminders.edit")}
+                    onClick={() => startEditReminder(rem)}
+                  >
+                    <PencilIcon size={12} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-attn-icon-btn"
+                    disabled={busy}
+                    aria-label={t("attn.reminders.delete")}
+                    title={t("attn.reminders.delete")}
+                    onClick={() => void runAction(() => deleteReminder(rem.id).then(() => {}))}
+                  >
+                    <Trash2Icon size={12} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            ),
+          )}
           <form
             className="tb-attn-inline-form"
             onSubmit={(event) => {
@@ -790,7 +1104,12 @@ function TaskAttentionBlocksBody({
               </strong>
               <p>{t("attn.reminders.mergeHint", { count: mergeSuggestions.length })}</p>
               <div className="tb-attn-sugg-actions">
-                <Button size="sm" type="button" disabled={busy} onClick={handleMergeSuggested}>
+                <Button
+                  size="sm"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleMergeSuggested()}
+                >
                   {t("attn.reminders.mergeConfirm")}
                 </Button>
                 <Button
@@ -820,7 +1139,11 @@ function TaskAttentionBlocksBody({
                   <span>
                     {formatActorName(ev.actor, t("attn.actor.you"))}
                     {" · "}
-                    {t(`attn.event.${ev.kind}`)}
+                    {t(
+                      KNOWN_EVENT_KINDS.has(ev.kind)
+                        ? `attn.event.${ev.kind}`
+                        : "attn.event.generic",
+                    )}
                   </span>
                   <time dateTime={new Date(ev.time * 1000).toISOString()}>
                     {formatDate(ev.time * 1000, {
@@ -838,7 +1161,12 @@ function TaskAttentionBlocksBody({
       )}
 
       {/* Feedback box (queue-mode message to owner session) */}
-      {ownerSession && (
+      {explicitlyUserOwned ? (
+        <div className="tb-attn-sec">
+          <h5>{t("attn.feedback.title")}</h5>
+          <p className="tb-attn-ck-meta">{t("attn.feedback.userOwned")}</p>
+        </div>
+      ) : ownerSession ? (
         <div className="tb-attn-sec">
           <h5>{t("attn.feedback.title")}</h5>
           <div className="tb-attn-fb-kinds" role="group" aria-label={t("attn.feedback.kind")}>
@@ -874,7 +1202,7 @@ function TaskAttentionBlocksBody({
             </Button>
           </div>
         </div>
-      )}
+      ) : null}
     </div>
   );
 }

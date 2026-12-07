@@ -60,7 +60,7 @@ export function TaskBoardActivity({
     offset = -new Date(now).getTimezoneOffset();
   const history = useBoardHistory(view === "log", sourceCaches, sources);
   const hubEnabled = attentionHubAvailable(info);
-  const schedule = useUnifiedSchedule(undefined, view === "log" && hubEnabled);
+  const schedule = useUnifiedSchedule(undefined, view === "log" && hubEnabled, true);
   const counts = useQuery({
     queryKey: ["taskBoard", "closedCounts", offset],
     queryFn: () => readLocalClosedCounts(),

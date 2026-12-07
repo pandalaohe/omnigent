@@ -3,8 +3,10 @@ import { boardAttention } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { boardExitProps } from "@/lib/boardFrame";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ActivityIcon,
+  CheckIcon,
   CircleAlertIcon,
   HandIcon,
   ListTreeIcon,
@@ -14,6 +16,8 @@ import {
   ScrollTextIcon,
   SettingsIcon,
 } from "lucide-react";
+import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/routing";
 import { Spinner } from "@/components/ui/spinner";
@@ -52,7 +56,7 @@ import { useBoardFilters } from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { BoardLegend } from "./boardTags";
 import {
-  publishTaskBoardWaitingCount,
+  TASK_BOARD_WAITING_COUNT_KEY,
   useAttentionList,
   useUnifiedSchedule,
   type AttentionRowRecord,
@@ -102,6 +106,7 @@ function TaskBoardContent({
   const sidePanel = useBoardSidePanel(detailReturnTarget);
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
+  const [sidePanelFallbackTask, setSidePanelFallbackTask] = useState<BoardTask | null>(null);
   const [taskSelection, setTaskSelection] = useState<string[]>([]);
   const [panel, setPanel] = useState<
     "waiting" | "exceptions" | "running" | "quota" | "hosts" | null
@@ -114,25 +119,36 @@ function TaskBoardContent({
     selectedTask && tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
   const linkedIndex =
     sidePanel.item === null ? -1 : tasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
-  const linkedTask = tasks[linkedIndex];
+  const linkedTask =
+    tasks[linkedIndex] ??
+    (sidePanelFallbackTask && taskIdentity(sidePanelFallbackTask) === sidePanel.item
+      ? sidePanelFallbackTask
+      : undefined);
   const panelSessionId = sessionIdForPanel(sidePanel.item);
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
   const prompts = useBoardPromptSessions(sessions);
-  const attentionList = useAttentionList();
-  const hubSchedule = useUnifiedSchedule();
-  const attentionItems = attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS;
+  const info = useServerInfo();
+  const queryClient = useQueryClient();
+  const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
+  const hubEnabled = attentionHubAvailable(info);
+  const attentionList = useAttentionList(undefined, undefined, nativeAttentionOn);
+  const hubSchedule = useUnifiedSchedule(undefined, hubEnabled);
+  const attentionItems = nativeAttentionOn
+    ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
+    : EMPTY_ATTENTION_ITEMS;
   const attentionByRef = useMemo(
     () => new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row])),
     [attentionItems],
   );
   const reminderCountsByRef = useMemo(() => {
     const counts = new Map<string, number>();
+    if (!hubEnabled) return counts;
     for (const rem of hubSchedule.data?.reminders ?? []) {
       if (rem.active && rem.ref) counts.set(rem.ref, (counts.get(rem.ref) ?? 0) + 1);
     }
     return counts;
-  }, [hubSchedule.data?.reminders]);
+  }, [hubEnabled, hubSchedule.data?.reminders]);
   const attention = boardAttention(
     tasks,
     prompts.sessions,
@@ -146,9 +162,15 @@ function TaskBoardContent({
     ).length,
     exceptions = attention.anomalies.length;
   useEffect(() => {
-    publishTaskBoardWaitingCount(waiting);
-    return () => publishTaskBoardWaitingCount(null);
-  }, [waiting]);
+    if (!nativeAttentionOn) {
+      queryClient.setQueryData(TASK_BOARD_WAITING_COUNT_KEY, null);
+      return;
+    }
+    queryClient.setQueryData(TASK_BOARD_WAITING_COUNT_KEY, waiting);
+    return () => {
+      queryClient.setQueryData(TASK_BOARD_WAITING_COUNT_KEY, null);
+    };
+  }, [nativeAttentionOn, queryClient, waiting]);
   const running = attention.running;
   const selectedRows =
     panel === "waiting"
@@ -302,6 +324,23 @@ function TaskBoardContent({
           retry={() => void system.refetch()}
         />
       </div>
+      {nativeAttentionOn && attention.clearedSinceYesterday > 0 && (
+        <p className="tb-cleared-summary">
+          <CheckIcon size={13} aria-hidden="true" />
+          {t("attn.band.cleared", { count: attention.clearedSinceYesterday })}
+        </p>
+      )}
+      {nativeAttentionOn && attentionList.isError && (
+        <ReadFailure
+          label={t("attn.error.loadAttention")}
+          retry={() => void attentionList.refetch()}
+        />
+      )}
+      {nativeAttentionOn && (attentionList.data?.partial?.length ?? 0) > 0 && (
+        <p role="status" className="tb-band-empty">
+          {t("attn.partialNotice")}
+        </p>
+      )}
       {(panel === "quota" || panel === "hosts") && (
         <section className="tb-attention" aria-label={t(`band.${panel}`)}>
           <header>
@@ -371,9 +410,11 @@ function TaskBoardContent({
       {(["log", "history", "today"] as const).map((view) =>
         preferences.view === view && tasksQuery.data ? (
           <TaskBoardActivity
-            inlineDetail={panel ? undefined : inlineDetail}
+            inlineDetail={nativeAttentionOn || panel ? undefined : inlineDetail}
             detailSelection={
-              panel || selected ? undefined : { task: selectedTask, close: closeDetail }
+              nativeAttentionOn || panel || selected
+                ? undefined
+                : { task: selectedTask, close: closeDetail }
             }
             key={view}
             view={view}
@@ -383,7 +424,19 @@ function TaskBoardContent({
             sources={tasksQuery.data?.sources}
             tasks={tasks}
             sessions={sessions}
-            onSelect={select}
+            onSelect={(task) => {
+              if (nativeAttentionOn) {
+                setSidePanelFallbackTask(task);
+                sidePanel.open(
+                  taskIdentity(task),
+                  document.activeElement instanceof HTMLElement
+                    ? document.activeElement
+                    : undefined,
+                );
+              } else {
+                select(task);
+              }
+            }}
             attentionByRef={attentionByRef}
           />
         ) : null,

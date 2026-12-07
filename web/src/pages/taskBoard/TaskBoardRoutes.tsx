@@ -486,9 +486,11 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [watchedOnly, setWatchedOnly] = useState(false);
   const [starredOnly, setStarredOnly] = useState(false);
-  const [createRequest, setCreateRequest] = useState<{ projectId: string; seq: number } | null>(
-    null,
-  );
+  const [createRequest, setCreateRequest] = useState<{
+    projectId: string;
+    projectName?: string;
+    seq: number;
+  } | null>(null);
   const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
   const attentionByRef = props.attentionByRef;
@@ -584,34 +586,40 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const baseMatching = sourceEntries.filter((entry) =>
     matchesRouteFilters(entry, filters, focused, now),
   );
-  const watchedMatchCount = attentionByRef
-    ? baseMatching.filter((entry) => attentionByRef.get(taskRef(entry.task))?.watch).length
-    : 0;
+  const watchedMatchCount =
+    nativeAttentionOn && attentionByRef
+      ? baseMatching.filter(
+          (entry) =>
+            isOpenTask(entry.task) && Boolean(attentionByRef.get(taskRef(entry.task))?.watch),
+        ).length
+      : 0;
   const matching = baseMatching.filter((entry) => {
-    if (!watchedOnly && !starredOnly) return true;
+    if (!nativeAttentionOn || (!watchedOnly && !starredOnly)) return true;
     const row = attentionByRef?.get(taskRef(entry.task));
-    if (watchedOnly && !row?.watch) return false;
+    if (watchedOnly && (!row?.watch || !isOpenTask(entry.task))) return false;
     if (starredOnly && (row?.star ?? 0) <= 0) return false;
     return true;
   });
-  const starRank = (entry: RouteEntry) => {
-    const star = attentionByRef?.get(taskRef(entry.task))?.star ?? 0;
-    return star === 1 ? 0 : star === -1 ? 2 : 1;
-  };
-  const orderedMatching = attentionByRef
-    ? [...matching].sort((a, b) => starRank(a) - starRank(b))
-    : matching;
+  const starByRef = useMemo(() => {
+    if (!nativeAttentionOn || !attentionByRef) return undefined;
+    const map = new Map<string, number>();
+    for (const [ref, row] of attentionByRef) {
+      if (row.star !== 0) map.set(ref, row.star);
+    }
+    return map.size > 0 ? map : undefined;
+  }, [nativeAttentionOn, attentionByRef]);
   const rank = new Map(pins.tasks.map((id, index) => [id, index]));
-  const pinned = orderedMatching
+  const pinned = matching
     .filter(({ task }) => rank.has(taskIdentity(task)))
     .sort((a, b) => rank.get(taskIdentity(a.task))! - rank.get(taskIdentity(b.task))!);
   const lanes = routeLanes(
-    orderedMatching.filter(({ task }) => !rank.has(taskIdentity(task))),
+    matching.filter(({ task }) => !rank.has(taskIdentity(task))),
     mode,
     laneLabels,
     laneOrder,
     pins,
     filters.sort,
+    starByRef,
   );
   const visibleLanes = new Map(
     lanes.map((lane) => {
@@ -774,6 +782,17 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       : expanded.has(foldId(lane.id, "allDone"))
         ? completed
         : [];
+    let laneProjectId = "";
+    if (mode === "project") {
+      try {
+        const parsed = JSON.parse(lane.id) as unknown;
+        if (Array.isArray(parsed) && parsed[0] === "project" && typeof parsed[1] === "string") {
+          laneProjectId = parsed[1];
+        }
+      } catch {
+        laneProjectId = "";
+      }
+    }
     return (
       <SortableRouteLane
         key={lane.id}
@@ -786,7 +805,10 @@ function RouteLanes(props: TaskBoardRoutesProps) {
           <RouteLaneRow
             label={lane.label}
             actions={
-              nativeAttentionOn && mode === "project" && lane.id !== unassignedRouteValue ? (
+              nativeAttentionOn &&
+              mode === "project" &&
+              laneProjectId.length > 0 &&
+              laneProjectId !== unassignedRouteValue ? (
                 <>
                   <button
                     type="button"
@@ -795,7 +817,8 @@ function RouteLanes(props: TaskBoardRoutesProps) {
                     title={t("attn.create.newTaskIn", { project: lane.label })}
                     onClick={() =>
                       setCreateRequest((prev) => ({
-                        projectId: lane.id,
+                        projectId: laneProjectId,
+                        projectName: lane.label,
                         seq: (prev?.seq ?? 0) + 1,
                       }))
                     }

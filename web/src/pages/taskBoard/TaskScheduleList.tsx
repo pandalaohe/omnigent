@@ -5,12 +5,13 @@ import { Button } from "@/components/ui/button";
 import { attentionHubAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
+  formatAttentionError,
   mergeScheduleItems,
   suggestScheduleMerges,
   useAttentionSettings,
   useInvalidateAttention,
   useUnifiedSchedule,
-  type MergeSuggestionCluster,
+  type MergeSuggestionEntry,
   type UnifiedScheduleItem,
 } from "./taskAttentionApi";
 import { formatDate, t } from "./taskBoardText";
@@ -32,14 +33,15 @@ function formatFireTime(epochSec: number | null): string {
   );
 }
 
-function itemStateKey(item: UnifiedScheduleItem): string {
+function itemStateKey(item: UnifiedScheduleItem, windowMinutes: number): string {
+  const windowSec = Math.max(60, windowMinutes * 60);
   if (item.state === "expired") return "expired";
   if (item.state === "failed") return "failed";
   if (
     item.state === "pending" &&
     item.window_at != null &&
     item.due_at != null &&
-    item.window_at - item.due_at > 1800
+    item.window_at - item.due_at > windowSec
   ) {
     return "deferred";
   }
@@ -60,7 +62,7 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
   const settings = useAttentionSettings(undefined, true);
   const invalidate = useInvalidateAttention();
 
-  const [suggestions, setSuggestions] = useState<MergeSuggestionCluster[]>([]);
+  const [suggestions, setSuggestions] = useState<MergeSuggestionEntry[]>([]);
   const [checkedMerge, setCheckedMerge] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -68,18 +70,27 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
 
   const items = schedule.data?.items ?? [];
   const personal = settings.data?.personal;
+  const windowMinutes = personal?.window_minutes ?? schedule.data?.window_minutes ?? 30;
   const mergeableExists = items.some((item) => item.can_merge);
+
+  const refreshSuggestions = async () => {
+    const result = await suggestScheduleMerges(target);
+    const list =
+      (result.merge_suggestions?.length ?? 0) > 0
+        ? result.merge_suggestions
+        : (result.other_mergeable ?? []);
+    setSuggestions(list);
+    setCheckedMerge(true);
+  };
 
   const handleCheckMerge = async () => {
     setBusy(true);
     setError(null);
     setStatus(null);
     try {
-      const result = await suggestScheduleMerges(target);
-      setSuggestions(result.suggestions ?? []);
-      setCheckedMerge(true);
+      await refreshSuggestions();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      setError(formatAttentionError(err));
     } finally {
       setBusy(false);
     }
@@ -90,12 +101,24 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
     setError(null);
     setStatus(null);
     try {
-      await mergeScheduleItems(ids);
-      setSuggestions((prev) => prev.filter((cluster) => cluster.ids !== ids));
-      setStatus(t("attn.reminders.merged"));
+      const result = await mergeScheduleItems(ids);
+      const mergedCount = result.merged?.length ?? 0;
+      const skippedCount = result.skipped?.length ?? 0;
       invalidate();
+      try {
+        await refreshSuggestions();
+      } catch {
+        setSuggestions((prev) => prev.filter((item) => !ids.includes(item.id)));
+      }
+      if (mergedCount === 0 && skippedCount > 0) {
+        setError(t("attn.reminders.mergeSkipped", { count: skippedCount }));
+      } else if (mergedCount > 0 && skippedCount > 0) {
+        setStatus(t("attn.reminders.mergePartial", { merged: mergedCount, skipped: skippedCount }));
+      } else if (mergedCount > 0) {
+        setStatus(t("attn.reminders.merged"));
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      setError(formatAttentionError(err));
     } finally {
       setBusy(false);
     }
@@ -124,7 +147,7 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
         <table className="tb-sched-table">
           <tbody>
             {items.slice(0, 12).map((item) => {
-              const stateKey = itemStateKey(item);
+              const stateKey = itemStateKey(item, windowMinutes);
               return (
                 <tr key={`${item.origin}:${item.id}`}>
                   <td className="tb-sched-time">{formatFireTime(item.next_fire_at)}</td>
@@ -159,32 +182,58 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
         <p className="tb-attn-ck-meta">{t("attn.schedule.noMerge")}</p>
       )}
 
-      {suggestions.map((cluster, idx) => (
-        <div key={cluster.anchor_id ?? String(idx)} className="tb-attn-sugg">
+      {suggestions.length > 0 && (
+        <div className="tb-attn-sugg">
           <strong>
             <GitMergeIcon size={13} aria-hidden="true" /> {t("attn.reminders.mergeTitle")}
           </strong>
-          <p>{t("attn.reminders.mergeHint", { count: cluster.ids.length })}</p>
+          <p>{t("attn.reminders.mergeHint", { count: suggestions.length })}</p>
+          <ul className="tb-attn-rem-list">
+            {suggestions.map((entry) => (
+              <li key={entry.id} className="tb-attn-rem">
+                <div className="tb-attn-rem-body">
+                  <span>{entry.text}</span>
+                  <small>
+                    {formatFireTime(entry.next_fire_at)}
+                    {entry.proposed_window_at != null && (
+                      <>
+                        {" → "}
+                        {t("attn.reminders.windowAt", {
+                          time: formatFireTime(entry.proposed_window_at),
+                        })}
+                      </>
+                    )}
+                  </small>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleConfirmMerge([entry.id])}
+                >
+                  {t("attn.reminders.mergeConfirm")}
+                </Button>
+              </li>
+            ))}
+          </ul>
           <div className="tb-attn-sugg-actions">
-            <Button
-              size="sm"
-              type="button"
-              disabled={busy}
-              onClick={() => void handleConfirmMerge(cluster.ids)}
-            >
-              {t("attn.reminders.mergeConfirm")}
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              type="button"
-              onClick={() => setSuggestions((prev) => prev.filter((_, i) => i !== idx))}
-            >
+            {suggestions.length > 1 && (
+              <Button
+                size="sm"
+                type="button"
+                disabled={busy}
+                onClick={() => void handleConfirmMerge(suggestions.map((entry) => entry.id))}
+              >
+                {t("attn.reminders.mergeConfirm")}
+              </Button>
+            )}
+            <Button size="sm" variant="ghost" type="button" onClick={() => setSuggestions([])}>
               {t("attn.reminders.keepSeparate")}
             </Button>
           </div>
         </div>
-      ))}
+      )}
 
       {error && (
         <p role="alert" className="tb-attn-error">

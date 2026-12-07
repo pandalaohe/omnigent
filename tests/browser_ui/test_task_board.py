@@ -1238,8 +1238,16 @@ def test_task_board_attention_ui_layout(
         page.get_by_role("button", name="Board filters").click()
     expect(page.get_by_role("button", name=re.compile("^Watching"))).to_be_visible()
     expect(page.get_by_placeholder("Quick add task, press Enter to create")).to_be_visible()
-    page.get_by_role("button", name="Verify attention side panel layout").first.click()
 
+    # Open expanded native create form and verify layout
+    page.get_by_role("button", name="New task", exact=True).click()
+    create_form = page.locator(".tb-qadd-form")
+    expect(create_form).to_be_visible()
+    assert_layout(create_form, f"task-board-attention-create-{width}", Path(output_path))
+    page.get_by_role("button", name="Cancel", exact=True).click()
+
+    # Open task detail side panel and verify attention blocks layout
+    page.get_by_role("button", name="Verify attention side panel layout").first.click()
     side = page.get_by_role("complementary", name="Selected item details")
     detail = side.get_by_role("region", name="Details: Verify attention side panel layout")
     expect(
@@ -1247,4 +1255,21 @@ def test_task_board_attention_ui_layout(
     ).to_be_visible()
     expect(detail.get_by_text("contract ok")).to_be_visible()
     assert_layout(detail, f"task-board-attention-detail-{width}", Path(output_path))
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+
+    # Open Sessions view -> session detail -> Next up schedule table
+    page.get_by_role("radio", name="Sessions", exact=True).click()
+    page.get_by_role("button", name=re.compile("Worker session")).first.click()
+    next_up = side.get_by_role("region", name="Next up", exact=True)
+    expect(next_up.get_by_text("Follow up on phone layout check")).to_be_visible()
+    assert_layout(next_up, f"task-board-attention-schedule-{width}", Path(output_path))
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+
+    # Open Settings view -> Personal reminders & digests -> Morning digest editor
+    page.get_by_role("button", name="Settings", exact=True).click()
+    personal_sec = page.get_by_role("region", name="Reminders and digests", exact=True)
+    expect(personal_sec).to_be_visible()
+    personal_sec.get_by_role("button", name="Add morning digest", exact=True).click()
+    expect(personal_sec.get_by_label("Digest name")).to_be_visible()
+    assert_layout(personal_sec, f"task-board-attention-settings-{width}", Path(output_path))
     assert not errors

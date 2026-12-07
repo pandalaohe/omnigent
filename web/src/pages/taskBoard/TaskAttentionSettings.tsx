@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { QueryClientContext, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -8,6 +8,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { randomUUID } from "@/lib/randomUUID";
 import {
   deleteAttentionDigest,
+  formatAttentionError,
   patchPersonalAttentionSettings,
   patchProjectAttentionSettings,
   previewAttentionDigest,
@@ -64,7 +65,9 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
 
   // Digest editor state
   const [editingDigest, setEditingDigest] = useState<DigestSettings | null>(null);
+  const [scopeSourcesDraft, setScopeSourcesDraft] = useState("");
   const [preview, setPreview] = useState<DigestPreviewResponse | null>(null);
+  const previewSeqRef = useRef(0);
 
   const personal: PersonalAttentionSettings = query.data?.personal ?? {
     timezone: browserTimezone(),
@@ -80,37 +83,44 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
       typeof project.id === "string" && project.id.length > 0,
   );
   const liveSessions = (sessionsQuery.data ?? []).filter((s) => !s.archived);
-  const tz = personal.timezone === "UTC" ? browserTimezone() : personal.timezone;
+  const storedTimezone = personal.timezone || browserTimezone();
+
+  const updateEditingDigest = (next: DigestSettings | null) => {
+    previewSeqRef.current += 1;
+    setPreview(null);
+    setEditingDigest(next);
+  };
+
+  const openEditor = (digest: DigestSettings) => {
+    previewSeqRef.current += 1;
+    setPreview(null);
+    setScopeSourcesDraft((digest.scope?.sources ?? []).join(", "));
+    setEditingDigest({ ...digest });
+  };
 
   const savePersonal = async (patch: Partial<PersonalAttentionSettings>) => {
     setBusy(true);
     setError(null);
     setStatus(null);
     try {
-      const next: Partial<PersonalAttentionSettings> = {
-        timezone: patch.timezone ?? tz,
-        auto_watch: patch.auto_watch ?? personal.auto_watch,
-        window_minutes: patch.window_minutes ?? personal.window_minutes,
-        wake_cap_hour: patch.wake_cap_hour ?? personal.wake_cap_hour,
-        wake_cap_day: patch.wake_cap_day ?? personal.wake_cap_day,
-        quiet_hours: patch.quiet_hours ?? personal.quiet_hours,
-      };
-      await patchPersonalAttentionSettings(next);
+      await patchPersonalAttentionSettings(patch);
       await client.invalidateQueries({ queryKey: ["taskBoard", "attentionSettings"] });
       setStatus(t("attn.saved"));
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      setError(formatAttentionError(err));
     } finally {
       setBusy(false);
     }
   };
 
   const openMorningPreset = () => {
-    setPreview(null);
-    setEditingDigest({
+    openEditor({
       id: `morning-${randomUUID().slice(0, 8)}`,
       name: t("attn.digest.morningName"),
-      schedule: { rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0", timezone: tz },
+      schedule: {
+        rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0",
+        timezone: storedTimezone,
+      },
       include: ["starred", "watched", "stalled", "overdue", "waiting_on_me", "closed"],
       scope: { projects: [], sources: [] },
       target: "user",
@@ -123,11 +133,10 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
   };
 
   const openBlankDigest = () => {
-    setPreview(null);
-    setEditingDigest({
+    openEditor({
       id: `digest-${randomUUID().slice(0, 8)}`,
       name: "",
-      schedule: { rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", timezone: tz },
+      schedule: { rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", timezone: storedTimezone },
       include: ["starred", "stalled", "overdue"],
       scope: { projects: [], sources: [] },
       target: "user",
@@ -139,6 +148,18 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
     });
   };
 
+  const digestWithScope = (digest: DigestSettings): DigestSettings => ({
+    ...digest,
+    name: digest.name.trim(),
+    scope: {
+      projects: digest.scope?.projects ?? [],
+      sources: scopeSourcesDraft
+        .split(",")
+        .map((source) => source.trim())
+        .filter(Boolean),
+    },
+  });
+
   const handleSaveDigest = async () => {
     if (!editingDigest || !editingDigest.name.trim() || editingDigest.include.length === 0) {
       setError(t("attn.digest.invalid"));
@@ -148,16 +169,12 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
     setError(null);
     setStatus(null);
     try {
-      await upsertAttentionDigest({
-        ...editingDigest,
-        name: editingDigest.name.trim(),
-      });
+      await upsertAttentionDigest(digestWithScope(editingDigest));
       await client.invalidateQueries({ queryKey: ["taskBoard", "attentionSettings"] });
-      setEditingDigest(null);
-      setPreview(null);
+      updateEditingDigest(null);
       setStatus(t("attn.saved"));
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      setError(formatAttentionError(err));
     } finally {
       setBusy(false);
     }
@@ -170,24 +187,28 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
     try {
       await deleteAttentionDigest(id);
       await client.invalidateQueries({ queryKey: ["taskBoard", "attentionSettings"] });
+      if (editingDigest?.id === id) updateEditingDigest(null);
       setStatus(t("attn.digest.deleted"));
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      setError(formatAttentionError(err));
     } finally {
       setBusy(false);
     }
   };
 
   const handlePreviewDigest = async (digest: DigestSettings) => {
+    const seq = ++previewSeqRef.current;
     setBusy(true);
     setError(null);
     try {
       const result = await previewAttentionDigest(digest);
+      if (previewSeqRef.current !== seq) return;
       setPreview(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      if (previewSeqRef.current !== seq) return;
+      setError(formatAttentionError(err));
     } finally {
-      setBusy(false);
+      if (previewSeqRef.current === seq) setBusy(false);
     }
   };
 
@@ -236,6 +257,17 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
               </option>
             ))}
           </select>
+          {personal.timezone !== browserTimezone() && (
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              disabled={busy}
+              onClick={() => void savePersonal({ timezone: browserTimezone() })}
+            >
+              {t("attn.settings.useBrowserTz")}
+            </Button>
+          )}
         </div>
       </div>
 
@@ -402,10 +434,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                     size="sm"
                     variant="ghost"
                     type="button"
-                    onClick={() => {
-                      setPreview(null);
-                      setEditingDigest({ ...digest });
-                    }}
+                    onClick={() => openEditor(digest)}
                   >
                     {t("attn.digest.edit")}
                   </Button>
@@ -438,7 +467,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   type="text"
                   value={editingDigest.name}
                   onChange={(event) =>
-                    setEditingDigest({ ...editingDigest, name: event.target.value })
+                    updateEditingDigest({ ...editingDigest, name: event.target.value })
                   }
                 />
               </label>
@@ -449,7 +478,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                     type="text"
                     value={editingDigest.schedule.rrule}
                     onChange={(event) =>
-                      setEditingDigest({
+                      updateEditingDigest({
                         ...editingDigest,
                         schedule: { ...editingDigest.schedule, rrule: event.target.value },
                       })
@@ -461,7 +490,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   <select
                     value={editingDigest.target}
                     onChange={(event) =>
-                      setEditingDigest({ ...editingDigest, target: event.target.value })
+                      updateEditingDigest({ ...editingDigest, target: event.target.value })
                     }
                   >
                     <option value="user">{t("attn.digest.targetInbox")}</option>
@@ -476,13 +505,24 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                       </option>
                     ))}
                   </select>
+                  {sessionsQuery.hasMore && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      type="button"
+                      disabled={sessionsQuery.loadingMore}
+                      onClick={sessionsQuery.loadMore}
+                    >
+                      {t("attn.settings.loadMoreSessions")}
+                    </Button>
+                  )}
                 </label>
                 <label className="tb-qadd-field">
                   {t("attn.digest.sessionKind")}
                   <select
                     value={editingDigest.session_kind}
                     onChange={(event) =>
-                      setEditingDigest({
+                      updateEditingDigest({
                         ...editingDigest,
                         session_kind: event.target.value as DigestSettings["session_kind"],
                       })
@@ -494,6 +534,51 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   </select>
                 </label>
               </div>
+              {projects.length > 0 && (
+                <div className="tb-qadd-field">
+                  <span>{t("attn.digest.scopeProjects")}</span>
+                  <div className="tb-digest-reasons">
+                    {projects.map((p) => {
+                      const scoped = (editingDigest.scope?.projects ?? []).includes(p.id);
+                      return (
+                        <label key={p.id}>
+                          <input
+                            type="checkbox"
+                            checked={scoped}
+                            onChange={(event) => {
+                              const current = editingDigest.scope?.projects ?? [];
+                              const nextProjects = event.target.checked
+                                ? [...current, p.id]
+                                : current.filter((id) => id !== p.id);
+                              updateEditingDigest({
+                                ...editingDigest,
+                                scope: {
+                                  projects: nextProjects,
+                                  sources: editingDigest.scope?.sources ?? [],
+                                },
+                              });
+                            }}
+                          />
+                          {p.name}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              <label className="tb-qadd-field">
+                {t("attn.digest.scopeSources")}
+                <input
+                  type="text"
+                  placeholder={t("attn.digest.scopeSourcesPlaceholder")}
+                  value={scopeSourcesDraft}
+                  onChange={(event) => {
+                    previewSeqRef.current += 1;
+                    setPreview(null);
+                    setScopeSourcesDraft(event.target.value);
+                  }}
+                />
+              </label>
               <div className="tb-digest-reasons">
                 {ALL_REASONS.map((reason) => {
                   const checked = editingDigest.include.includes(reason);
@@ -503,7 +588,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                         type="checkbox"
                         checked={checked}
                         onChange={(event) =>
-                          setEditingDigest({
+                          updateEditingDigest({
                             ...editingDigest,
                             include: event.target.checked
                               ? [...editingDigest.include, reason]
@@ -522,7 +607,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                     type="checkbox"
                     checked={editingDigest.unseen_only}
                     onChange={(event) =>
-                      setEditingDigest({ ...editingDigest, unseen_only: event.target.checked })
+                      updateEditingDigest({ ...editingDigest, unseen_only: event.target.checked })
                     }
                   />
                   {t("attn.digest.unseenOnly")}
@@ -532,7 +617,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                     type="checkbox"
                     checked={editingDigest.skip_empty}
                     onChange={(event) =>
-                      setEditingDigest({ ...editingDigest, skip_empty: event.target.checked })
+                      updateEditingDigest({ ...editingDigest, skip_empty: event.target.checked })
                     }
                   />
                   {t("attn.digest.skipEmpty")}
@@ -544,7 +629,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   variant="ghost"
                   type="button"
                   disabled={busy}
-                  onClick={() => void handlePreviewDigest(editingDigest)}
+                  onClick={() => void handlePreviewDigest(digestWithScope(editingDigest))}
                 >
                   {t("attn.digest.preview")}
                 </Button>
@@ -552,10 +637,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   size="sm"
                   variant="ghost"
                   type="button"
-                  onClick={() => {
-                    setEditingDigest(null);
-                    setPreview(null);
-                  }}
+                  onClick={() => updateEditingDigest(null)}
                 >
                   {t("attn.cancel")}
                 </Button>
@@ -593,7 +675,7 @@ export function ProjectAttentionSettingsSection({ projectId }: { projectId: stri
 
 function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
   const query = useAttentionSettings(projectId, true);
-  const sessionsQuery = useLiveSessions(true);
+  const sessionsQuery = useLiveSessions(true, projectId);
   const client = useQueryClient();
 
   const [draft, setDraft] = useState<ProjectAttentionSettings | null>(null);
@@ -616,32 +698,34 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
     };
 
   const projectRootSessions = (sessionsQuery.data ?? []).filter(
-    (s) => !s.archived && !s.parent_session_id && s.project_id === projectId,
+    (s) => !s.archived && !s.parent_session_id && (!s.project_id || s.project_id === projectId),
   );
 
-  const saveFields = async (next: ProjectAttentionSettings) => {
-    setDraft(next);
+  const saveField = async (
+    patch: Partial<Omit<ProjectAttentionSettings, "coordinator_session_id">>,
+  ) => {
+    const previous = draft ?? query.data?.project ?? null;
+    setDraft({ ...settings, ...patch });
     setBusy(true);
     setError(null);
     setStatus(null);
     try {
-      await patchProjectAttentionSettings(projectId, {
-        expected_default_hours: next.expected_default_hours,
-        stall_after_minutes: next.stall_after_minutes,
-        max_nudges: next.max_nudges,
-        close_gate: next.close_gate,
-        done_unticked_nudge: next.done_unticked_nudge,
-      });
+      const updated = await patchProjectAttentionSettings(projectId, patch);
+      if (updated && typeof updated === "object" && "close_gate" in updated) {
+        setDraft(updated);
+      }
       await client.invalidateQueries({ queryKey: ["taskBoard", "attentionSettings", projectId] });
       setStatus(t("attn.saved"));
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      setDraft(previous);
+      setError(formatAttentionError(err));
     } finally {
       setBusy(false);
     }
   };
 
   const saveCoordinator = async (nextSessionId: string) => {
+    const previous = draft ?? query.data?.project ?? null;
     setBusy(true);
     setError(null);
     setStatus(null);
@@ -655,7 +739,8 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
       await client.invalidateQueries({ queryKey: ["taskBoard", "attentionSettings", projectId] });
       setStatus(t("attn.saved"));
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("attn.error.generic"));
+      setDraft(previous);
+      setError(formatAttentionError(err));
     } finally {
       setBusy(false);
     }
@@ -688,12 +773,29 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
             onChange={(event) => void saveCoordinator(event.target.value)}
           >
             <option value="">{t("attn.project.coordinatorNone")}</option>
+            {settings.coordinator_session_id &&
+              !projectRootSessions.some((s) => s.id === settings.coordinator_session_id) && (
+                <option value={settings.coordinator_session_id}>
+                  {settings.coordinator_session_id}
+                </option>
+              )}
             {projectRootSessions.map((session) => (
               <option key={session.id} value={session.id}>
                 {session.title || session.id}
               </option>
             ))}
           </select>
+          {sessionsQuery.hasMore && (
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              disabled={sessionsQuery.loadingMore}
+              onClick={sessionsQuery.loadMore}
+            >
+              {t("attn.settings.loadMoreSessions")}
+            </Button>
+          )}
         </div>
       </div>
 
@@ -707,8 +809,7 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
             disabled={busy}
             value={settings.expected_default_hours}
             onChange={(event) =>
-              void saveFields({
-                ...settings,
+              void saveField({
                 expected_default_hours: Number(event.target.value),
               })
             }
@@ -732,8 +833,7 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
             disabled={busy}
             value={settings.stall_after_minutes}
             onChange={(event) =>
-              void saveFields({
-                ...settings,
+              void saveField({
                 stall_after_minutes: Number(event.target.value),
               })
             }
@@ -758,8 +858,7 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
             disabled={busy}
             value={settings.max_nudges}
             onChange={(event) =>
-              void saveFields({
-                ...settings,
+              void saveField({
                 max_nudges: Number(event.target.value),
               })
             }
@@ -783,8 +882,7 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
             disabled={busy}
             value={settings.close_gate}
             onChange={(event) =>
-              void saveFields({
-                ...settings,
+              void saveField({
                 close_gate: event.target.value as CloseGateMode,
               })
             }
@@ -806,9 +904,7 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
             aria-label={t("attn.project.doneUnticked")}
             disabled={busy}
             checked={settings.done_unticked_nudge}
-            onCheckedChange={(done_unticked_nudge) =>
-              void saveFields({ ...settings, done_unticked_nudge })
-            }
+            onCheckedChange={(done_unticked_nudge) => void saveField({ done_unticked_nudge })}
           />
         </div>
       </div>
