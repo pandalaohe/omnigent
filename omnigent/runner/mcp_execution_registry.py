@@ -103,6 +103,7 @@ class McpExecutionRegistry:
         step: str,
         params: JsonObject,
         run: Callable[[], Awaitable[McpExecutionResult]],
+        reattach: bool = False,
     ) -> McpExecutionResult:
         """Run one logical step once, or attach to its retained task/result."""
         self._prune()
@@ -116,6 +117,8 @@ class McpExecutionRegistry:
                     "refusing to execute the external tool again"
                 )
         else:
+            if reattach and (session_id, operation_id) not in self._operation_leases:
+                raise McpExecutionConflict("Runner no longer owns the approved MCP operation")
 
             async def _run() -> McpExecutionResult:
                 return await run()

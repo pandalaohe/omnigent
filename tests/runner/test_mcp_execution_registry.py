@@ -55,6 +55,7 @@ async def test_cancelled_tunnel_waiter_reattaches_without_reexecuting() -> None:
             step="initial",
             params=request,
             run=_external_work,
+            reattach=True,
         )
     )
     release.set()
@@ -64,6 +65,29 @@ async def test_cancelled_tunnel_waiter_reattaches_without_reexecuting() -> None:
         content={"result": {"output": "done"}},
     )
     assert invocations == 1
+
+
+@pytest.mark.asyncio
+async def test_approved_reattach_requires_runner_ownership() -> None:
+    registry = McpExecutionRegistry()
+
+    async def save() -> McpExecutionResult:
+        return McpExecutionResult(200, {"result": {"output": "saved"}})
+
+    async def reattach():
+        return await registry.execute(
+            session_id="conv_fixture",
+            operation_id="mcpop_fixture",
+            step="initial",
+            params={"name": "example__save"},
+            run=save,
+            reattach=True,
+        )
+
+    with pytest.raises(McpExecutionConflict, match="no longer owns"):
+        await reattach()
+    registry.retain_operation("conv_fixture", "mcpop_fixture")
+    assert (await reattach()).content == {"result": {"output": "saved"}}
 
 
 @pytest.mark.asyncio
