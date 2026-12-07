@@ -308,5 +308,23 @@ describe("PermissionReviewerSettings", () => {
     fireEvent.click(screen.getByLabelText("Model"));
     fireEvent.click(screen.getByRole("option", { name: "alt-fast-model" }));
     expect(screen.getByTestId("permission-reviewer-status")).toHaveTextContent("Not verified");
+
+    // Changing/removing a verified fallback model must also clear a stale Connected badge.
+    cleanup();
+    vi.mocked(reviewerApi.getPermissionReviewerSettings).mockResolvedValue(
+      makeResponse({
+        status: "ready",
+        fallback_row: "row-fallback",
+        fallback_model: "gpt-5.6-luna",
+        resolved_fallback_model: "gpt-5.6-luna",
+      }),
+    );
+    renderSettings("/settings/general#auto-reviewer");
+    await waitFor(() => {
+      expect(screen.getByTestId("permission-reviewer-status")).toHaveTextContent("Connected");
+    });
+    fireEvent.click(screen.getByLabelText("Fallback model"));
+    fireEvent.click(screen.getByRole("option", { name: "None" }));
+    expect(screen.getByTestId("permission-reviewer-status")).toHaveTextContent("Not verified");
   });
 });

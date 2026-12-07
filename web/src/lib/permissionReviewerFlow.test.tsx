@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseEvent } from "./sse";
 import { BlockStream } from "./blockStream";
 import { itemsToBlocks } from "./itemsToBlocks";
-import { buildBubbles } from "./renderItems";
+import { buildBubbles, createBubbleCache } from "./renderItems";
 import type { FunctionCallItem, FunctionCallOutputItem } from "./conversationItems";
 import { ToolCard } from "@/components/blocks/ToolCard";
 import { ApprovalCard } from "@/components/blocks/ApprovalCard";
@@ -497,5 +497,123 @@ describe("permission.review SSE, reload hydration, tool marks, and approval card
     ]);
     expect(inbox).toHaveLength(1);
     expect(inbox[0]?.elicitation.reviewerReason).toBe("Targets a directory outside the workspace.");
+  });
+
+  it("attaches live Pi permission.review without response_id even when session.status set another responseId", () => {
+    const events = [
+      parseEvent("session.status", {
+        conversation_id: "conv_pi",
+        status: "running",
+        response_id: "status_rid",
+      }),
+      parseEvent("permission.review", {
+        type: "permission.review",
+        conversation_id: "conv_pi",
+        binding: { call_id: "call_pi_live", tier_revision: 2, elicitation_id: null, step_id: null },
+        tool: "bash",
+        decision: "allow",
+        reason: "Temp dir cleanup inside worktree.",
+        model: "ark-seed-2.0-mini-nothink",
+        latency_ms: 610,
+        prompt_digest: "p_live",
+      }),
+      parseEvent("response.output_item.done", {
+        type: "response.output_item.done",
+        response_id: "tool_rid",
+        item: {
+          id: "item_pi_1",
+          type: "function_call",
+          name: "bash",
+          call_id: "call_pi_live",
+          arguments: '{"command":"rm -rf tmp/build"}',
+          status: "completed",
+        },
+      }),
+    ].filter((e): e is NonNullable<typeof e> => Boolean(e));
+
+    const blocks = new BlockStream().reduceSync(events);
+    const bubbles = buildBubbles(blocks, null);
+    const assistant = bubbles.find((b) => b.kind === "assistant");
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind !== "assistant") return;
+    const tool = assistant.items.find((i) => i.kind === "tool");
+    expect(tool?.kind === "tool" && tool.permissionReview?.decision).toBe("allow");
+    expect(tool?.kind === "tool" && tool.permissionReview?.latencyMs).toBe(610);
+  });
+
+  it("invalidates BubbleCache prefix when an appended reused callId makes an earlier unscoped verdict ambiguous", () => {
+    const cache = createBubbleCache();
+    const turn1 = new BlockStream().reduceSync(
+      [
+        parseEvent("permission.review", {
+          type: "permission.review",
+          conversation_id: "conv_cache",
+          binding: { call_id: "dup_call", tier_revision: 1, elicitation_id: null, step_id: null },
+          tool: "bash",
+          decision: "allow",
+          reason: "Unscoped verdict.",
+          model: "ark-seed-2.0-mini-nothink",
+          latency_ms: 420,
+          prompt_digest: "d1",
+        }),
+        parseEvent("response.output_item.done", {
+          type: "response.output_item.done",
+          response_id: "resp_1",
+          item: {
+            id: "fc_1",
+            type: "function_call",
+            name: "bash",
+            call_id: "dup_call",
+            arguments: '{"command":"rm -rf tmp/one"}',
+            status: "completed",
+          },
+        }),
+      ].filter((e): e is NonNullable<typeof e> => Boolean(e)),
+    );
+
+    const firstPass = buildBubbles(turn1, null, cache);
+    const firstAssistant = firstPass.find((b) => b.kind === "assistant");
+    expect(firstAssistant?.kind).toBe("assistant");
+    if (firstAssistant?.kind === "assistant") {
+      const tool1 = firstAssistant.items.find((i) => i.kind === "tool");
+      expect(tool1?.kind === "tool" && tool1.permissionReview?.decision).toBe("allow");
+    }
+
+    const userBetween = itemsToBlocks([
+      {
+        id: "msg_u_cache",
+        type: "message",
+        role: "user",
+        status: "completed",
+        response_id: "resp_2",
+        content: [{ type: "input_text", text: "Second turn" }],
+      },
+    ]);
+    const turn2 = new BlockStream().reduceSync(
+      [
+        parseEvent("response.output_item.done", {
+          type: "response.output_item.done",
+          response_id: "resp_2",
+          item: {
+            id: "fc_2",
+            type: "function_call",
+            name: "bash",
+            call_id: "dup_call",
+            arguments: '{"command":"rm -rf tmp/two"}',
+            status: "completed",
+          },
+        }),
+      ].filter((e): e is NonNullable<typeof e> => Boolean(e)),
+    );
+
+    const secondPass = buildBubbles([...turn1, ...userBetween, ...turn2], null, cache);
+    const assistants = secondPass.filter(
+      (b): b is Extract<typeof b, { kind: "assistant" }> => b.kind === "assistant",
+    );
+    expect(assistants).toHaveLength(2);
+    const t1 = assistants[0]!.items.find((i) => i.kind === "tool");
+    const t2 = assistants[1]!.items.find((i) => i.kind === "tool");
+    expect(t1?.kind === "tool" && t1.permissionReview).toBeUndefined();
+    expect(t2?.kind === "tool" && t2.permissionReview).toBeUndefined();
   });
 });

@@ -99,7 +99,9 @@ export function PermissionReviewerSettings() {
     connection: string;
     row: string;
     model: string;
-  }>({ connection: "", row: "", model: "" });
+    fallback_row: string;
+    fallback_model: string;
+  }>({ connection: "", row: "", model: "", fallback_row: "", fallback_model: "" });
   const [providers, setProviders] = useState<ModelConnection[]>([]);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -128,6 +130,8 @@ export function PermissionReviewerSettings() {
       connection: response.connection,
       row: response.row,
       model: response.model,
+      fallback_row: response.fallback_row,
+      fallback_model: response.fallback_model,
     });
     setProviders(response.providers.filter((entry) => entry.name !== "server-llm"));
   };
@@ -145,6 +149,8 @@ export function PermissionReviewerSettings() {
               connection: response.connection,
               row: response.row,
               model: response.model,
+              fallback_row: response.fallback_row,
+              fallback_model: response.fallback_model,
             });
           } else {
             applyResponse(response);
@@ -184,18 +190,26 @@ export function PermissionReviewerSettings() {
     if (!selectedProvider) return "provider_unavailable";
     const resolvedRow = primaryRow?.key ?? draft.row;
     const resolvedModel = primaryRow?.model_id ?? draft.model;
-    const matchesVerified =
+    const resolvedFallbackRow = fallbackRow?.key ?? draft.fallback_row;
+    const resolvedFallbackModel = fallbackRow?.model_id ?? draft.fallback_model;
+    const primaryMatches =
       draft.connection === verifiedSelection.connection &&
       (resolvedRow === verifiedSelection.row ||
         (Boolean(resolvedModel) && resolvedModel === verifiedSelection.model));
-    if (!matchesVerified) return "unverified";
+    const fallbackMatches =
+      resolvedFallbackRow === verifiedSelection.fallback_row &&
+      resolvedFallbackModel === verifiedSelection.fallback_model;
+    if (!primaryMatches || !fallbackMatches) return "unverified";
     return status;
   }, [
     draft.connection,
     draft.row,
     draft.model,
+    draft.fallback_row,
+    draft.fallback_model,
     selectedProvider,
     primaryRow,
+    fallbackRow,
     verifiedSelection,
     status,
   ]);
@@ -247,12 +261,14 @@ export function PermissionReviewerSettings() {
     try {
       const testedRow = primaryRow?.key ?? draft.row;
       const testedModel = primaryRow?.model_id ?? draft.model;
+      const testedFallbackRow = fallbackRow?.key ?? draft.fallback_row;
+      const testedFallbackModel = fallbackRow?.model_id ?? draft.fallback_model;
       const result = await testPermissionReviewer({
         connection: draft.connection,
         row: testedRow,
         model: testedModel,
-        fallback_row: fallbackRow?.key ?? draft.fallback_row,
-        fallback_model: fallbackRow?.model_id ?? draft.fallback_model,
+        fallback_row: testedFallbackRow,
+        fallback_model: testedFallbackModel,
         effort: draft.effort,
         policy: draft.policy,
       });
@@ -261,6 +277,8 @@ export function PermissionReviewerSettings() {
         connection: draft.connection,
         row: testedRow,
         model: testedModel,
+        fallback_row: testedFallbackRow,
+        fallback_model: testedFallbackModel,
       });
       if (result.ok) {
         setTestResult(

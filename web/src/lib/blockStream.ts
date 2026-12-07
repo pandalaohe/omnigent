@@ -1015,7 +1015,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
       const baseCtx = ctx(state);
       yield {
         type: "permission_review",
-        ctx: event.responseId ? { ...baseCtx, responseId: event.responseId } : baseCtx,
+        ctx: { ...baseCtx, responseId: event.responseId ?? "" },
         review: event.review,
       } satisfies PermissionReviewBlock;
       return;

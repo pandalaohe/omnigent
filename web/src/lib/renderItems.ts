@@ -786,6 +786,22 @@ function reusablePrefix(
   // bubble's card — reuse would render that card without its output.
   // Older region results were folded by the rebuild that admitted them.
   // Rid-scoped: a backdated result for a reused callId targets the prefix, not the live group.
+  const prefixBareCallIds = new Set<string>();
+  const prefixUnscopedReviewCallIds = new Set<string>();
+  for (let j = 0; j < startBlock; j += 1) {
+    const blk = blocks[j]!;
+    if (blk.type === "tool_group") {
+      for (const ex of blk.executions) {
+        prefixBareCallIds.add(ex.callId);
+      }
+    } else if (
+      blk.type === "permission_review" &&
+      !blk.ctx.responseId &&
+      blk.review.binding.callId
+    ) {
+      prefixUnscopedReviewCallIds.add(blk.review.binding.callId);
+    }
+  }
   const regionCallIds = new Set<string>();
   const regionBareCallIds = new Set<string>();
   for (let j = startBlock; j < blocks.length; j += 1) {
@@ -801,11 +817,18 @@ function reusablePrefix(
     if (blk.type === "tool_result" && !regionCallIds.has(`${blk.ctx.responseId}:${blk.callId}`)) {
       return null;
     }
+    if (blk.type === "tool_group") {
+      for (const ex of blk.executions) {
+        if (prefixUnscopedReviewCallIds.has(ex.callId)) {
+          return null;
+        }
+      }
+    }
     if (blk.type === "permission_review" && blk.review.binding.callId) {
       const callId = blk.review.binding.callId;
       const inRegion = blk.ctx.responseId
         ? regionCallIds.has(`${blk.ctx.responseId}:${callId}`)
-        : regionBareCallIds.has(callId);
+        : regionBareCallIds.has(callId) && !prefixBareCallIds.has(callId);
       if (!inRegion) {
         return null;
       }

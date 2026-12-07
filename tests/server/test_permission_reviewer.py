@@ -2241,6 +2241,27 @@ async def test_session_items_attach_permission_reviews_by_call_id(
         assert allowed.status_code == 200
         by_id = {row["id"]: row for row in allowed.json()["data"]}
 
+        # Split-page pagination (limit=1) must still suppress identical reused duplicates
+        # across page boundaries.
+        paged_rows: dict[str, dict[str, Any]] = {}
+        after: str | None = None
+        while True:
+            params: dict[str, Any] = {"limit": 1, "order": "asc"}
+            if after is not None:
+                params["after"] = after
+            resp = client.get(
+                f"/v1/sessions/{conv.id}/items",
+                params=params,
+                headers={"x-test-user": "alice"},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            for row in body["data"]:
+                paged_rows[row["id"]] = row
+            if not body["has_more"] or not body["last_id"]:
+                break
+            after = body["last_id"]
+
     assert by_id[id_call_1]["permission_review"] == {
         "binding": {
             "call_id": "call_bash_1",
@@ -2260,6 +2281,10 @@ async def test_session_items_attach_permission_reviews_by_call_id(
     # Reused call_id with distinct arguments resolves each invocation cleanly.
     assert by_id[id_reused_a]["permission_review"]["decision"] == "allow"
     assert by_id[id_reused_b]["permission_review"]["decision"] == "block"
-    # Identical reused (call_id, tool, arguments) is ambiguous and suppressed on both.
+    # Identical reused (call_id, tool, arguments) is ambiguous and suppressed on both,
+    # including when fetched on separate pages.
     assert by_id[id_ambig_1].get("permission_review") is None
     assert by_id[id_ambig_2].get("permission_review") is None
+    assert paged_rows[id_ambig_1].get("permission_review") is None
+    assert paged_rows[id_ambig_2].get("permission_review") is None
+    assert paged_rows[id_call_1]["permission_review"]["decision"] == "allow"

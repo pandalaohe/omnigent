@@ -1449,13 +1449,28 @@ def _distinct_verdict_signature(payload: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def session_reviewed_call_ids(session_id: str) -> frozenset[str]:
+    """Return ``call_id`` values that have an in-memory verdict for *session_id*."""
+    return frozenset(
+        binding.call_id
+        for key in list(_verdict_records.keys())
+        for key_session_id, _host_id, _source, binding, _tool, _args_digest in (key,)
+        if key_session_id == session_id and binding.call_id
+    )
+
+
 def match_session_item_reviews(
-    session_id: str, serialized_items: Sequence[Mapping[str, Any]]
+    session_id: str,
+    serialized_items: Sequence[Mapping[str, Any]],
+    *,
+    session_items: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Match sanitized reviewer verdicts to ``function_call`` item indexes without mislabeling.
 
     Matches by ``(call_id, tool, arguments_digest)`` first and suppresses any match that
-    is ambiguous across reused ``call_id`` invocations or conflicting verdicts.
+    is ambiguous across reused ``call_id`` invocations or conflicting verdicts. When
+    *session_items* is provided, duplicate counts are evaluated across the whole session
+    rather than only the current page.
     """
     records_by_call: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
     for key, outcome in list(_verdict_records.items()):
@@ -1468,10 +1483,10 @@ def match_session_item_reviews(
     if not records_by_call:
         return {}
 
+    count_source = session_items if session_items is not None else serialized_items
     call_counts: dict[str, int] = {}
     exact_counts: dict[tuple[str, str, str], int] = {}
-    parsed_items: list[tuple[int, str, str, str]] = []
-    for idx, item in enumerate(serialized_items):
+    for item in count_source:
         if item.get("type") != "function_call":
             continue
         call_id = item.get("call_id")
@@ -1484,6 +1499,17 @@ def match_session_item_reviews(
         if args_digest:
             exact_key = (call_id, tool, args_digest)
             exact_counts[exact_key] = exact_counts.get(exact_key, 0) + 1
+
+    parsed_items: list[tuple[int, str, str, str]] = []
+    for idx, item in enumerate(serialized_items):
+        if item.get("type") != "function_call":
+            continue
+        call_id = item.get("call_id")
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        raw_name = item.get("name")
+        tool = raw_name if isinstance(raw_name, str) else ""
+        args_digest = _parse_item_arguments_digest(item.get("arguments"))
         parsed_items.append((idx, call_id, tool, args_digest))
 
     matched: dict[int, dict[str, Any]] = {}
