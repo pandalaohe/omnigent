@@ -8,15 +8,15 @@ External task sources (issue trackers, project boards, CI pipelines, or custom s
 
 ## Contract summary
 
-The Task board is **read-only** with respect to external sources: Omnigent never writes back to an issue tracker or board file. Omnigent's attention overlay (stars, watch state, expected-by dates, snoozes, pinned notes, checklists, and reminders) attaches to external tasks by `<source_id>/<uid>` inside Omnigent's own store without mutating the external source. The source ID `native` is reserved for Omnigent-native tasks (`PUT` and `DELETE /v1/me/tasks/sources/native` return `409 reserved_source`). When a reported task includes an `http:` or `https:` link with `rel: "alternate"` (`links.page`), the detail drawer renders an **Open source** link; when no safe link is present, the drawer states that the source provides no page.
+The Task board is **read-only** with respect to external sources: Omnigent never writes back to an issue tracker or board file. Omnigent's attention overlay (stars, watch state, expected-by dates, snoozes, pinned notes, checklists, and reminders) attaches to external tasks by `<source_id>/<uid>` inside Omnigent's own store without mutating the external source. The source ID `native` is reserved for Omnigent-native tasks: authenticated requests to `PUT /v1/me/tasks/sources/native` (and login-authenticated requests to `DELETE /v1/me/tasks/sources/native`) return `409 reserved_source` (`tasks`-scoped API keys are denied `403` before reaching source `DELETE`). When a reported task includes an `alternate` link, the detail drawer checks the first `alternate` link: if it uses `http:` or `https:`, it renders an **Open source** link; otherwise it omits the source link (and states that the source provides no page when no usable actions exist).
 
 | Route | Purpose |
 |---|---|
-| `PUT /v1/me/tasks/sources/{source_id}` | Push one `Task` or a `Group` of `Task` objects for `{source_id}` (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`). Accepts `Content-Type: application/json` or `application/jscalendar+json` (default limit 8 MiB, up to 10,000 tasks per report and 64 sources per owner). |
-| `GET /v1/me/tasks` | List or incrementally sync tasks (`state=open\|closed\|all`, `source`, `group`, `closed_after`, `closed_before`, `changed_after`, `include_gone=0\|1`, `include_history=0\|1`, `limit`, `cursor`). |
-| `GET /v1/me/tasks/item?source={source_id}&uid={uid}` | Fetch a single stored task with its history events (`omnigent.ai:history`) and unresolved relation list (`omnigent.ai:unresolved`). |
-| `GET /v1/me/tasks/history` | Read the append-only event stream across tasks (`source`, `after`, `before`, `limit`, `cursor`). |
-| `GET /v1/me/tasks/closed-counts` | Daily closed-task counts by source (`from`, `to`, `offset` minutes `-1439..1439`, `source`). |
+| `PUT /v1/me/tasks/sources/{source_id}` | Push one `Task` or a `Group` of `Task` objects for `{source_id}` (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`, excluding reserved `native`). Accepts `Content-Type: application/json` or `application/jscalendar+json` (default limit 8 MiB, up to 10,000 tasks per report and 64 sources per owner). |
+| `GET /v1/me/tasks` | List or incrementally sync tasks (`state=open\|closed\|all`, `source`, `group`, `closed_after`, `closed_before`, `changed_after`, `include_gone=0\|1`, `include_history=0\|1`, `snapshot`, `source_generation`, `limit`, `cursor`). |
+| `GET /v1/me/tasks/item?source={source_id}&uid={uid}` | Fetch a single stored task (`snapshot` and `source_generation` pins optional) with its history events (`omnigent.ai:history`) and unresolved relation list (`omnigent.ai:unresolved`). |
+| `GET /v1/me/tasks/history` | Read the append-only event stream across tasks (`source`, `uid`, `after`, `before`, `changed_after`, `snapshot`, `source_generation`, `limit`, `cursor`). |
+| `GET /v1/me/tasks/closed-counts` | Daily closed-task counts by source (`from`, `to`, `offset` minutes `-1439..1439`, `source`, `snapshot`, `source_generation`). |
 | `GET /v1/me/tasks/sources` | List the owner's task sources with `id`, `name`, `source`, `created`, `last_write`, `counts` (`open`, `closed`, `gone`), and the latest 20 validation `issues`. Pass `source={source_id}` to inspect a single source including shadow sources. |
 | `DELETE /v1/me/tasks/sources/{source_id}` | Atomically delete a source, its tasks, and its history (`204 No Content`; login session required). |
 
@@ -28,7 +28,7 @@ Deployment operators can disable the routes and UI by setting `task_board.enable
 
 Every task-board route accepts `Authorization: Bearer <credential>`. How you obtain that credential depends on the server's authentication mode (`GET /v1/info` reports `auth_provider` and `auth_enabled`):
 
-- **Accounts mode (`auth_provider: "accounts"`)**: create a personal key in **Settings → API keys** with Task board permission (All permissions also includes usage). Copy the value when shown; it cannot be shown again. Regenerate replaces it immediately. Expiration is optional and uses UTC. For headless deployments, use a user-owned API key declared under `api_keys` in the server's `config.yaml` with `scopes: ["tasks"]` or `scopes: ["usage", "tasks"]`, or use a normal account login/session token. A `tasks`-scoped API key reaches task-board reads (`GET /v1/me/tasks`, `GET /v1/me/tasks/item`, `GET /v1/me/tasks/history`, `GET /v1/me/tasks/closed-counts`, `GET /v1/me/tasks/sources`, `GET /v1/me/tasks/attention`, `GET /v1/me/tasks/attention/item`, `GET /v1/me/schedule`), external source writes (`PUT /v1/me/tasks/sources/{id}`), and native task/attention/checklist mutations (`POST`/`PATCH` `/v1/me/tasks/native*`, `PATCH /v1/me/tasks/attention/item`, `POST`/`PATCH`/`DELETE /v1/me/tasks/attention/checklist`). `DELETE /v1/me/tasks/sources/{id}`, attention settings, coordinator updates, schedule reminders/merges, and digest previews require a login session (or authenticated agent origin). A single key with `scopes: ["usage", "tasks"]` serves both usage reporting and task sources. The deprecated `OMNIGENT_USAGE_READ_TOKEN` environment variable is `usage`-only and is refused (`403`) on `/v1/me/tasks*`.
+- **Accounts mode (`auth_provider: "accounts"`)**: create a personal key in **Settings → API keys** with Task board permission (All permissions also includes usage). Copy the value when shown; it cannot be shown again. Regenerate replaces it immediately. Expiration is optional and uses UTC. For headless deployments, use a user-owned API key declared under `api_keys` in the server's `config.yaml` with `scopes: ["tasks"]` or `scopes: ["usage", "tasks"]`, or use a normal account login/session token. A `tasks`-scoped API key reaches task-board reads (`GET /v1/me/tasks`, `GET /v1/me/tasks/item`, `GET /v1/me/tasks/history`, `GET /v1/me/tasks/closed-counts`, `GET /v1/me/tasks/sources`, `GET /v1/me/tasks/attention`, `GET /v1/me/tasks/attention/item`, `GET /v1/me/schedule`), external source writes (`PUT /v1/me/tasks/sources/{id}`), and native task/attention/checklist mutations (`POST /v1/me/tasks/native`, `POST /v1/me/tasks/native/comment`, `POST /v1/me/tasks/native/close`, `POST /v1/me/tasks/native/reopen`, `PATCH /v1/me/tasks/native`, `PATCH /v1/me/tasks/attention/item`, `POST`/`PATCH`/`DELETE /v1/me/tasks/attention/checklist`). `GET /v1/me/tasks/sources/{source_id}/display`, `DELETE /v1/me/tasks/sources/{id}`, attention settings, coordinator updates, schedule reminders/merges, and digest previews require a login session (or authenticated agent origin where supported). A single key with `scopes: ["usage", "tasks"]` serves both usage reporting and task sources. The deprecated `OMNIGENT_USAGE_READ_TOKEN` environment variable is `usage`-only and is refused (`403`) on `/v1/me/tasks*`.
 - **Other authenticated modes (`oidc`, `header`)**: `api_keys` in `config.yaml` are ignored with a startup warning. Authenticate with a login/session bearer token (or the proxy's identity header in `header` mode).
 - **Authentication off (`OMNIGENT_AUTH_ENABLED=0` / single-user local server)**: no `Authorization` header is needed.
 
@@ -88,7 +88,7 @@ Unknown standard JSCalendar properties (for example `recurrenceRules`, `location
 | `start` | RFC 8984 §5.2.2 | Optional `LocalDateTime` (`YYYY-MM-DDTHH:MM:SS[.frac]`, no `Z` or offset). |
 | `due` | RFC 8984 §5.2.1 | Optional `LocalDateTime` (no `Z` or offset). |
 | `timeZone` | RFC 8984 §4.7.1 | Optional IANA time zone name (for example `"America/Los_Angeles"` or `"Asia/Shanghai"`). |
-| `participants` | RFC 8984 §4.4.6 | Optional map of participant id to `{"@type": "Participant", "name"?: string, "roles": {<role>: true}, "progress"?: Progress, "progressUpdated"?: UTCDateTime}`. Every participant must have a non-empty `roles` map. |
+| `participants` | RFC 8984 §4.4.6 | Optional map of participant id to `{"@type": "Participant", "name"?: string, "roles": {<role>: true}, "progress"?: Progress, "progressUpdated"?: UTCDateTime}` (`roles` is a map of role strings to `true`; empty map allowed). |
 | `relatedTo` | RFC 8984 §4.1.8 | Optional map of target task `uid` to `{"@type": "Relation", "relation": {<type>: true}}`. Recognized relation types: `"parent"`, `"child"`, `"first"`, `"next"`, and **Omnigent-defined** `"omnigent.ai:depends-on"`. |
 | `links` | RFC 8984 §4.2.7 | Optional map of link id to `{"@type": "Link", "href": URI, "rel"?: string, "title"?: string}`. A link with `rel: "alternate"` and an `http:`/`https:` `href` opens from the detail drawer. |
 | `keywords` | RFC 8984 §4.2.4 | Optional map of tag string to `true`. |
@@ -97,16 +97,16 @@ Unknown standard JSCalendar properties (for example `recurrenceRules`, `location
 | `omnigent.ai:sourceState` | **Omnigent-defined** | Optional string (`<= 64` chars). Raw status label in the source system (for example `"In Review"`). |
 | `omnigent.ai:resolution` | **Omnigent-defined** | Optional string (`<= 64` chars). Raw close reason (for example `"done"`, `"duplicate"`, `"not_planned"`, or `"gone"`). |
 | `omnigent.ai:waiting` | **Omnigent-defined** | Optional object `{"on": "user"\|"input"\|"auth"\|"dependency"\|"external", "since"?: UTCDateTime, "note"?: string (<= 500)}`. Populates the **Waiting on me** strip and filter when the task is open. |
-| `omnigent.ai:group` | **Omnigent-defined** | Optional object `{"id": string (1..64), "name"?: string (<= 128)}`. Groups tasks into route/milestone cards on the **Routes** tab. |
+| `omnigent.ai:group` | **Omnigent-defined** | Optional object `{"id": string (<= 64), "name"?: string (<= 128)}`. Groups tasks into route/milestone cards on the **Routes** tab. |
 | `omnigent.ai:next` | **Omnigent-defined** | Optional string (`<= 500` chars). Short next-step note shown on the route card and detail drawer. |
 | `omnigent.ai:actions` | **Omnigent-defined** | Optional array (at most 8) of `{"kind": "new-session", "label": string (1..64), "project"?: string (<= 128), "prompt": string (<= 2000)}`. Buttons appear inside the task detail card. Selecting a task only opens its details. A button opens the new-session composer over the board, prefills the prompt and project, and never sends. Project resolves by Omnigent project ID first, then exact name; an unresolved project leaves no project preselected. Values round-trip unchanged. Unknown kinds and malformed entries are skipped when rendering; unsupported kinds and invalid values are rejected on write. With usable actions and no `alternate` link, the card omits the no-page message. |
 | `omnigent.ai:workedBy` | **Omnigent-defined** | Optional array (`<= 200`) of `{"session": string (1..128), "agent"?: string (<= 64), "host"?: string (<= 128), "from": UTCDateTime, "to"?: UTCDateTime}`. Links the task to Omnigent sessions so session cards, waiting prompts, and cost rollups join across both views. |
-| `omnigent.ai:sourceFields` | **Omnigent-defined** | Optional map (`<= 32` entries) of field key (`1..64` chars) to `{"label": string (1..64), "value": string (<= 2000)}` rendered in the task detail drawer. |
+| `omnigent.ai:sourceFields` | **Omnigent-defined** | Optional map (`<= 32` entries) of field key (`1..64` chars) to `{"label": string (<= 64), "value": string (<= 2000)}` rendered in the task detail drawer. |
 | `omnigent.ai:history` | **Omnigent-defined** | Optional array (`<= 5,000` per task) of append-only events `{"id": string (1..128), "time": UTCDateTime, "kind": "created"\|"state"\|"waiting"\|"assignee"\|"parent"\|"relation"\|"field"\|"comment"\|"closed"\|"reopened"\|"commit"\|"other", "actor"?: string (<= 128), "label"?: string (<= 64), "field"?: string (<= 64), "from"?: string (<= 500), "to"?: string (<= 500), "note"?: string (<= 2000)}`. Deduplicated by `(source_id, uid, id)`. |
 
 ### Read-only response properties
 
-The server attaches these **Omnigent-defined** properties on `GET` responses (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, `omnigent.ai:unresolved`, and `omnigent.ai:relatedTargets` on `Task` objects are rejected with `422 bad_value` if sent in a `PUT` body; `omnigent.ai:cursor` and `omnigent.ai:changedThrough` are added on the top-level `Group` returned by `GET /v1/me/tasks`):
+The server attaches these **Omnigent-defined** properties on `GET` responses (`omnigent.ai:source`, `omnigent.ai:gone`, `omnigent.ai:closedSeen`, `omnigent.ai:unresolved`, `omnigent.ai:relatedTargets`, and `omnigent.ai:relatedSessions` on `Task` objects are rejected with `422 bad_value` if sent in a `PUT` body; `omnigent.ai:cursor` and `omnigent.ai:changedThrough` are added on the top-level `Group` returned by `GET /v1/me/tasks`):
 
 | Property | Origin | Meaning |
 |---|---|---|
@@ -115,6 +115,7 @@ The server attaches these **Omnigent-defined** properties on `GET` responses (`o
 | `omnigent.ai:closedSeen` | **Omnigent-defined** | Server `UTCDateTime` when a closed task without `progressUpdated` was first observed closed. |
 | `omnigent.ai:unresolved` | **Omnigent-defined** | Array of target `uid` strings for `relatedTo` targets not present in the owner's stored tasks. |
 | `omnigent.ai:relatedTargets` | **Omnigent-defined** | Map from `relatedTo` key to the server-selected `{source, uid}` target when uniquely resolved. |
+| `omnigent.ai:relatedSessions` | **Omnigent-defined** | Map from `relatedTo` key (`session:<id>`) to normalized session ID when referencing a session. |
 | `omnigent.ai:cursor` | **Omnigent-defined** | Added on `GET /v1/me/tasks` when more pages remain. |
 | `omnigent.ai:changedThrough` | **Omnigent-defined** | Added on `GET /v1/me/tasks?changed_after=...`: server watermark `UTCDateTime` captured when the first page was read. |
 
@@ -252,14 +253,14 @@ curl -fsS "https://omnigent.example.com/v1/me/tasks?source=example-eng&changed_a
 
 ### Board feeder (`omnigent.ai:complete: "open"`)
 
-A file-backed or repository task board feeder (such as a collaboration kit board that keeps active items on a live board and archives older closed items) connects by sending a `Group` with `"omnigent.ai:complete": "open"` on each sync or commit hook:
+A file-backed or repository task board feeder (such as a markdown board or local tracker that keeps active items on a live board and archives older closed items) connects by sending a `Group` with `"omnigent.ai:complete": "open"` on each sync or commit hook:
 
 1. Include every currently open task (`progress` in `"needs-action"` or `"in-process"`) plus any recently closed tasks (`"completed"`, `"failed"`, `"cancelled"`) still in the feeder's window.
-2. Map each item's stable token or ticket id to `uid` and `omnigent.ai:key`, its parent or track to `omnigent.ai:group` and `relatedTo.<parent_uid>.relation.parent`, and any active blocker to `omnigent.ai:waiting` (`on: "user" | "input" | "auth" | "dependency" | "external"`).
+2. Map each item's stable item ID or ticket key to `uid` and `omnigent.ai:key`, its parent or track to `omnigent.ai:group` and `relatedTo.<parent_uid>.relation.parent`, and any active blocker to `omnigent.ai:waiting` (`on: "user" | "input" | "auth" | "dependency" | "external"`).
 3. Populate `omnigent.ai:workedBy` with the Omnigent session ID (`session`), `agent`, `host`, and `from`/`to` timestamps when a session claims or releases a task. The Task board automatically joins those session IDs with live Omnigent sessions, child trees, pending user question cards, and session cost readings.
 4. Emit state transitions, claim changes, and close notes as `omnigent.ai:history` entries with deterministic `id` values so repeated pushes stay idempotent.
 
-Because `omnigent.ai:complete` is `"open"`, any previously open task omitted from a later report receives `omnigent.ai:gone: {"at": "<report_time>"}` (and is excluded from default open-task reads unless `include_gone=1` or `changed_after` is passed), while previously closed tasks remain stored even after they age out of the feeder's recent-closed window.
+Because `omnigent.ai:complete` is `"open"`, any previously open task omitted from a later report receives `omnigent.ai:gone: {"at": "<server_receipt_time>"}` (and is excluded from default open-task reads unless `include_gone=1` or `changed_after` is passed), while previously closed tasks remain stored even after they age out of the feeder's recent-closed window.
 
 ### Script or webhook feeder (single task or partial batch)
 
@@ -382,14 +383,9 @@ Object keys use JCS UTF-16 order; array order stays as supplied except these spe
 See the executable [golden vectors](schemas/task-board-snapshot-vectors.json) for all three
 wire envelopes, integers/decimals/negative zero, null cost, and tombstone hash input.
 
-During staging, task/list/item/history/closed-count/display reads reject with
-`409 snapshot_updating`. Published reads may pin `snapshot=<id>` and
-`source_generation=<sourceGeneration>`; mismatches reject rather than returning a mixed picture.
-Task/history cursors bind the query and source-generation vector. Incremental `changed_after`
-reads remain legacy-only; they reject for snapshot-managed sources. A deleted source's pins
-are invalid, including when another source later uses its id.
+During staging, unfiltered reads skip the staging source, while targeted full reads (`source={source_id}`) reject with `409 snapshot_updating`. Published reads may pin `snapshot=<id>` and `source_generation=<sourceGeneration>`; mismatches reject rather than returning a mixed picture. Task/history cursors bind the query and source-generation vector. Incremental `changed_after` reads remain legacy-only: targeted reads against a snapshot-managed source reject, and unfiltered `changed_after` reads skip snapshot-managed sources. A deleted source's pins are invalid, including when another source later uses its id.
 
-`GET /v1/me/tasks/sources/{source_id}/display` accepts `part=identity|future|closedDays|accountDays|releases|repositoryDailyCommits`,
+`GET /v1/me/tasks/sources/{source_id}/display` (login credentials required; not allowed for `tasks`-scoped API keys) accepts `part=identity|future|closedDays|accountDays|releases|repositoryDailyCommits`,
 optional half-open `from`/`to`, `cursor`, and `limit` (at most 1000). Identity returns
 `{snapshot,display}` with identity/groups/checkHosts/accounts/asOf/timeZone. Array parts return
 `{snapshot,entries,cursor}`; follow opaque cursors with the same query and both pins. Task-level
