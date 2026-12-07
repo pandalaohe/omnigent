@@ -10060,6 +10060,26 @@
         "title": "PreviewCandidate",
         "type": "object"
       },
+      "PreviewSessionArchiveRequest": {
+        "description": "Optional body for `POST /v1/session-archive/preview`.",
+        "properties": {
+          "months": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional override month window for a dry preview.",
+            "title": "Months"
+          }
+        },
+        "title": "PreviewSessionArchiveRequest",
+        "type": "object"
+      },
       "PriceEstimate": {
         "additionalProperties": false,
         "properties": {
@@ -12278,6 +12298,22 @@
         "title": "ResponseObject",
         "type": "object"
       },
+      "RestoreSessionArchiveRequest": {
+        "description": "Body for `POST /v1/session-archive/restore`.",
+        "properties": {
+          "root_id": {
+            "description": "Root session id of the tree to restore.",
+            "minLength": 1,
+            "title": "Root Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "root_id"
+        ],
+        "title": "RestoreSessionArchiveRequest",
+        "type": "object"
+      },
       "RetryErrorDetail": {
         "description": "Error block carried by `RetryEvent` and `ErrorEvent`.\n\nMirrors the shape that `llm_retry.py` and `tool_retry.py`\nemit today \u2014 flat `code` / `message` plus an optional\n`detail` for provider-specific structured fields.",
         "properties": {
@@ -12531,6 +12567,26 @@
           "users"
         ],
         "title": "RunProactiveAgent",
+        "type": "object"
+      },
+      "RunSessionArchiveRequest": {
+        "description": "Optional body for `POST /v1/session-archive/run`.",
+        "properties": {
+          "max_trees": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum number of eligible trees to process. Setting max_trees=1 runs one real tree even when dry-run is active.",
+            "title": "Max Trees"
+          }
+        },
+        "title": "RunSessionArchiveRequest",
         "type": "object"
       },
       "SandboxProfileSummary": {
@@ -13184,6 +13240,11 @@
           "server_version": {
             "title": "Server Version",
             "type": "string"
+          },
+          "session_archive_available": {
+            "default": false,
+            "title": "Session Archive Available",
+            "type": "boolean"
           },
           "session_archive_runner_checks": {
             "default": false,
@@ -21153,6 +21214,22 @@
           "prompt"
         ],
         "title": "SetProactiveAgentPrompt",
+        "type": "object"
+      },
+      "SetSessionArchiveRequest": {
+        "description": "Body for `PUT /v1/session-archive`.",
+        "properties": {
+          "retention_months": {
+            "description": "Whole UTC months to retain in the live database besides the current month (0 disables).",
+            "format": "int64",
+            "title": "Retention Months",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "retention_months"
+        ],
+        "title": "SetSessionArchiveRequest",
         "type": "object"
       },
       "SetSharingRequest": {
@@ -43051,6 +43128,287 @@
         "summary": "List Scheduled Task Runs",
         "tags": [
           "scheduled_tasks"
+        ]
+      }
+    },
+    "/v1/session-archive": {
+      "get": {
+        "description": "Return cold-archive configuration, folder readiness, last run, and months.",
+        "operationId": "get_session_archive_v1_session_archive_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Archive V1 Session Archive Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      },
+      "put": {
+        "description": "Update the admin override for whole UTC retention months (0 = off).",
+        "operationId": "put_session_archive_v1_session_archive_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSessionArchiveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Put Session Archive V1 Session Archive Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/init": {
+      "post": {
+        "description": "Write the cold-archive folder marker and pin its identity in the database.",
+        "operationId": "init_session_archive_v1_session_archive_init_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Init Session Archive V1 Session Archive Init Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Init Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/months/{month}": {
+      "get": {
+        "description": "List cold-packed session trees for one `YYYY-MM` month in the caller's workspace.",
+        "operationId": "get_session_archive_month_v1_session_archive_months__month__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "month",
+            "required": true,
+            "schema": {
+              "title": "Month",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Archive Month V1 Session Archive Months  Month  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Archive Month",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/preview": {
+      "post": {
+        "description": "Run the live eligibility query dry for the caller's workspace.",
+        "operationId": "preview_session_archive_v1_session_archive_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PreviewSessionArchiveRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Session Archive V1 Session Archive Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/restore": {
+      "post": {
+        "description": "Restore one cold-packed session tree into the caller's workspace.",
+        "operationId": "restore_session_archive_v1_session_archive_restore_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreSessionArchiveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Restore Session Archive V1 Session Archive Restore Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Restore Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/run": {
+      "post": {
+        "description": "Trigger one retention sweep now for the caller's workspace.",
+        "operationId": "run_session_archive_v1_session_archive_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunSessionArchiveRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Run Session Archive V1 Session Archive Run Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Run Session Archive",
+        "tags": [
+          "session_archive"
         ]
       }
     },

@@ -7434,6 +7434,7 @@ def register_events_routes(
         delete_branch: bool = False,
         capture_logs: bool = False,
         user_id: str | None = None,
+        retention_guard: Any | None = None,
     ) -> ConversationDeleted:
         """Delete after caller authorization; also used by the retention job."""
         claim_token = secrets.token_hex(16)
@@ -7442,12 +7443,17 @@ def register_events_routes(
         if current_task is not None:
             current_task.add_done_callback(lambda _task: delete_lease.schedule_release())
         claim_now = int(time.time())
+        claim_kwargs: dict[str, Any] = {
+            "claimed_at": claim_now,
+            "stale_before": claim_now - DELETION_CLAIM_STALE_AFTER_S,
+        }
+        if retention_guard is not None:
+            claim_kwargs["retention_guard"] = retention_guard
         claim_result = await delete_lease.to_thread(
             conversation_store.claim_conversation_deletion,
             session_id,
             claim_token,
-            claimed_at=claim_now,
-            stale_before=claim_now - DELETION_CLAIM_STALE_AFTER_S,
+            **claim_kwargs,
         )
         if claim_result == "not_found":
             await delete_lease.release()
@@ -7558,7 +7564,12 @@ def register_events_routes(
                 conversation_store, session_id
             )
             try:
-                deleted = await conversation_store.delete_conversation(session_id)
+                if retention_guard is not None:
+                    deleted = await conversation_store.delete_conversation(
+                        session_id, retention_guard=retention_guard
+                    )
+                else:
+                    deleted = await conversation_store.delete_conversation(session_id)
             except Exception:  # The store commits the conversation before cleaning metadata.
                 if await asyncio.to_thread(conversation_store.get_conversation, session_id):
                     raise
@@ -7577,7 +7588,38 @@ def register_events_routes(
             for deleted_id in (session_id, *owners):
                 forget_live_status(deleted_id)
             if file_store is not None and artifact_store is not None:
-                await _delete_session_tree_files(file_store, artifact_store, session_id, owners)
+                if retention_guard is not None:
+                    # File rows were already removed atomically inside delete_conversation;
+                    # serialize orphan blob cleanup with ColdArchive.restore_tree.
+                    blob_keys = sorted(retention_guard.deleted_blob_keys)
+                    lock_factory = retention_guard.io_lock_factory
+                    if blob_keys:
+
+                        def _cleanup_orphaned_blobs() -> None:
+                            ctx = (
+                                lock_factory()
+                                if lock_factory is not None
+                                else contextlib.nullcontext()
+                            )
+                            with ctx:
+                                for blob_key in blob_keys:
+                                    try:
+                                        if not file_store.is_blob_key_orphaned(blob_key):
+                                            continue
+                                        artifact_store.delete(blob_key)
+                                    except Exception as exc:
+                                        _logger.warning(
+                                            "Failed to clean cold-archived blob %s for %s: %s",
+                                            blob_key,
+                                            session_id,
+                                            type(exc).__name__,
+                                        )
+
+                        await asyncio.to_thread(_cleanup_orphaned_blobs)
+                else:
+                    await _delete_session_tree_files(
+                        file_store, artifact_store, session_id, owners
+                    )
             # The session is gone, so is its launch-progress state. Failed
             # launches are retained in the cache for reload visibility while
             # the session exists; without this eviction every deleted

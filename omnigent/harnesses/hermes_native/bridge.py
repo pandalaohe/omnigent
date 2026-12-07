@@ -253,10 +253,18 @@ def _prepare_bridge_dir(bridge_dir: Path) -> None:
         native_bridge_common.write_owner_pid_marker(bridge_dir)
 
 
+# hermes-native clones bridge-local state.db without server-history replay, so it
+# keeps the longer 70-day local bridge window until replay is proven.
+_ORPHAN_RETENTION_SECONDS = 70 * 24 * 60 * 60
+
+
 def prune_orphaned_bridge_dirs() -> int:
-    """Expire dead-owner Hermes bridges using the shared native history retention."""
+    """Expire dead-owner Hermes bridges after the 70-day local history window."""
     return native_bridge_common.prune_orphaned_dirs(
-        bridge_root(), should_prune=native_bridge_common.orphan_retention_expired
+        bridge_root(),
+        should_prune=lambda bridge_dir: native_bridge_common.orphan_retention_expired(
+            bridge_dir, retention_seconds=_ORPHAN_RETENTION_SECONDS
+        ),
     )
 
 

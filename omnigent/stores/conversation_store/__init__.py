@@ -2649,6 +2649,7 @@ class ConversationStore(ABC):
         *,
         claimed_at: int,
         stale_before: int,
+        retention_guard: Any | None = None,
     ) -> DeletionClaimResult:
         """Atomically claim an unlocked conversation for destructive cleanup.
 
@@ -4133,7 +4134,11 @@ class ConversationStore(ABC):
 
     @abstractmethod
     async def delete_conversation(
-        self, conversation_id: str, *, preserve_host_binding: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        preserve_host_binding: str | None = None,
+        retention_guard: Any | None = None,
     ) -> bool:
         """
         Delete a conversation and all its items.

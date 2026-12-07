@@ -2558,7 +2558,11 @@ def test_prune_ages_standalone_launch_state(
     monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(root))
     now = 2_000_000_000.0
     monkeypatch.setattr(codex_native_bridge.time, "time", lambda: now)
-    activity_at = now - (71 if expired else 69) * 86400
+    activity_at = (
+        now - codex_native_bridge._ORPHAN_RETENTION_SECONDS - 86400
+        if expired
+        else now - codex_native_bridge._ORPHAN_RETENTION_SECONDS + 86400
+    )
 
     session_id = "0123456789abcdef0123456789abcdef"
     write_launch_state(session_id, str(tmp_path))

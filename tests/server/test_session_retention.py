@@ -1,9 +1,9 @@
-"""Retention uses the real store and the application's existing delete body."""
+"""Retention packs expired archived trees durably before deleting bottom-up."""
 
 from __future__ import annotations
 
 import json
-import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import insert, update
+from sqlalchemy import insert, select, update
 
 from omnigent.db.db_models import (
     SqlConversation,
@@ -20,6 +20,7 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
+from omnigent.server.session_archive import ColdArchive
 from omnigent.server.session_retention import SessionRetention
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
@@ -30,29 +31,44 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
 _DAY = 86400
-_NOW = int(time.time())
-_OLD = _NOW - 91 * _DAY
+_NOW = int(datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC).timestamp())
+_OLD = int(datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC).timestamp())
 
 
 @pytest.fixture
 def env(
     app: FastAPI, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> SimpleNamespace:
-    config = {"session_retention_days": 90}
+    archive_dir = tmp_path / "cold-archive"
+    archive_dir.mkdir()
+    config: dict[str, object] = {
+        "session_retention_months": 2,
+        "session_archive_dir": str(archive_dir),
+    }
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
     monkeypatch.setattr("omnigent.server.server_config.load_server_config", lambda: config)
     monkeypatch.setattr("omnigent.server.session_retention.DELETE_DELAY_S", 0)
     store = SqlAlchemyConversationStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    archive = ColdArchive(archive_dir, store, artifact_store=artifacts, min_free_bytes=0)
+    archive.initialize()
     job = SessionRetention(
         store,
         app.state.delete_session_authorized,
         session_tree_idle=app.state.session_tree_idle,
         data_dir=tmp_path,
+        artifact_store=artifacts,
+        archive_factory=lambda root: ColdArchive(
+            root, store, artifact_store=artifacts, min_free_bytes=0
+        ),
     )
     return SimpleNamespace(
         app=app,
         store=store,
         files=SqlAlchemyFileStore(db_uri),
-        artifacts=LocalArtifactStore(str(tmp_path / "artifacts")),
+        artifacts=artifacts,
+        archive_dir=archive_dir,
+        archive=archive,
         job=job,
         config=config,
         engine=get_or_create_engine(db_uri),
@@ -114,12 +130,14 @@ async def test_deletes_children_first_and_keeps_shared_blob(
 
     summary = await env.job.sweep_once(now=_NOW)
 
-    assert summary.sessions_deleted == 3 and summary.errors == 0
+    assert summary.sessions_deleted == 3 and summary.trees_packed == 1 and summary.errors == 0
     assert [call.args[0] for call in delete.call_args_list] == [grandchild, child, root]
     assert not env.artifacts.exists(unique)
     assert env.artifacts.exists(shared)
     assert env.store.get_conversation(outside.id) is not None
     assert env.store.get_conversations([root, child, grandchild]) == {}
+    gens = env.archive.generations(0, root)
+    assert len(gens) == 1 and gens[0].status == "deleted"
 
 
 @pytest.mark.parametrize(
@@ -162,7 +180,7 @@ async def test_not_idle_keeps_tree(
 
     summary = await env.job.sweep_once(now=_NOW)
 
-    assert summary.skipped == 1 and summary.sessions_deleted == 0
+    assert summary.skipped == 1 and summary.sessions_deleted == 0 and summary.trees_packed == 0
     assert env.store.get_conversation(root) is not None
 
 
@@ -207,34 +225,41 @@ async def test_hold_refusal_preserves_files_and_blobs(
     "config,mode",
     [
         ({}, "off"),
-        ({"session_retention_days": 0}, "off"),
-        ({"session_retention_days": 90, "session_retention_dry_run": True}, "dry-run"),
-        ({"session_retention_days": 90, "session_retention_dry_run": "false"}, "dry-run"),
-        ({"session_retention_days": 90, "session_retention_dry_run": None}, "dry-run"),
+        ({"session_retention_months": 0}, "off"),
+        ({"session_retention_days": 90}, "off"),
+        ({"session_retention_months": 2, "session_retention_dry_run": True}, "dry-run"),
+        ({"session_retention_months": 2, "session_retention_dry_run": "false"}, "dry-run"),
+        ({"session_retention_months": 2, "session_retention_dry_run": None}, "dry-run"),
     ],
 )
 async def test_off_and_dry_run(env: SimpleNamespace, config: dict, mode: str) -> None:
     root, _, _ = _tree(env)
     env.config.clear()
+    env.config["session_archive_dir"] = str(env.archive_dir)
     env.config.update(config)
     summary = await env.job.sweep_once(now=_NOW)
-    assert summary.mode == mode and summary.sessions_deleted == 0
+    assert summary.mode == mode and summary.sessions_deleted == 0 and summary.trees_packed == 0
     assert env.store.get_conversation(root) is not None
-    saved = json.loads((env.tmp_path / "system-status" / "session-retention.json").read_text())
+    saved = json.loads((env.tmp_path / "system-status" / "session-archive.json").read_text())
     assert saved["mode"] == mode
 
 
-async def test_cap_and_next_sweep(
+async def test_cap_and_next_sweep_resumes_without_repacking(
     env: SimpleNamespace, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, child, grandchild = _tree(env)
     monkeypatch.setattr("omnigent.server.session_retention.SESSION_CAP", 2)
     first = await env.job.sweep_once(now=_NOW)
-    assert first.capped and first.sessions_deleted == 2
+    assert first.capped and first.sessions_deleted == 2 and first.trees_packed == 1
     assert env.store.get_conversations([child, grandchild]) == {}
+    assert len(env.archive.generations(0, root)) == 1
+    assert env.archive.generations(0, root)[0].status == "packed"
+
     second = await env.job.sweep_once(now=_NOW)
-    assert second.sessions_deleted == 1 and not second.capped
+    assert second.sessions_deleted == 1 and not second.capped and second.trees_packed == 0
     assert env.store.get_conversation(root) is None
+    gens = env.archive.generations(0, root)
+    assert len(gens) == 1 and gens[0].status == "deleted"
 
 
 async def test_failure_and_resumed_child_leave_rest_for_later(
@@ -264,6 +289,8 @@ async def test_failure_and_resumed_child_leave_rest_for_later(
     second = await env.job.sweep_once(now=_NOW)
     assert second.sessions_deleted == 1 and second.skipped == 1
     assert env.store.get_conversation(root) is not None
+    gens = env.archive.generations(0, root)
+    assert len(gens) == 1 and gens[0].status == "interrupted"
 
 
 async def test_paging_and_workspace_scope(
@@ -279,7 +306,9 @@ async def test_paging_and_workspace_scope(
     assert dry.trees_seen == 6 and dry.sessions_deleted == 0 and dry.errors == 0
     env.config["session_retention_dry_run"] = False
     done = await env.job.sweep_once(now=_NOW)
-    assert done.sessions_deleted == 18 and done.errors == 0
+    assert done.sessions_deleted == 18 and done.trees_packed == 6 and done.errors == 0
+    assert len(env.archive.months(0)) == 1
+    assert len(env.archive.months(7)) == 1
 
 
 async def test_job_lifecycle_is_cancellable(env: SimpleNamespace) -> None:
@@ -291,7 +320,7 @@ async def test_job_lifecycle_is_cancellable(env: SimpleNamespace) -> None:
     assert task is not None and task.cancelled()
 
 
-async def test_boot_after_delete_with_leftover_rows(
+async def test_boot_after_delete_cleans_owned_session_rows(
     env: SimpleNamespace, client: httpx.AsyncClient
 ) -> None:
     root, _, _ = _tree(env)
@@ -310,7 +339,10 @@ async def test_boot_after_delete_with_leftover_rows(
             )
         )
     assert (await env.job.sweep_once(now=_NOW)).sessions_deleted == 3
-    assert env.store.list_detached_cards()[0].session_id == root
+    assert env.store.list_detached_cards() == []
+    with env.engine.connect() as conn:
+        startups = conn.execute(select(SqlSessionStartup)).all()
+        assert startups == []
     async with env.app.router.lifespan_context(env.app):
         assert (await client.get("/health")).status_code == 200
         assert env.app.state.session_retention._task is not None

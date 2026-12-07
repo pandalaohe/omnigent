@@ -1,4 +1,13 @@
 import { useState } from "react";
+import {
+  AlertTriangleIcon,
+  ArchiveIcon,
+  CheckIcon,
+  EyeIcon,
+  FolderIcon,
+  PauseIcon,
+  ShieldCheckIcon,
+} from "lucide-react";
 import { PageScroll } from "@/components/PageScroll";
 import { ProactiveAgentAdminControls } from "@/components/ProactiveAgentAdminControls";
 import { ProactiveAgentSettingControl } from "@/components/ProactiveAgentSettingControl";
@@ -18,10 +27,21 @@ import { useSharing, useSetSharing } from "@/hooks/useSharing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode, type SiblingSessionDestinations } from "@/lib/capabilities";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
+import { Link } from "@/lib/routing";
+import {
+  formatArchiveBytes,
+  useInitializeSessionArchive,
+  usePreviewSessionArchive,
+  useSessionArchive,
+  useUpdateSessionArchiveMonths,
+  type SessionArchiveEffectiveState,
+  type SessionArchivePreview,
+} from "@/lib/sessionArchiveApi";
 import {
   ATTACHMENT_SIZE_LIMIT_ENTRY,
   NESTED_AGENT_DESTINATIONS_ENTRY,
   PROACTIVE_AGENT_WORKSPACE_ENTRY,
+  SESSION_ARCHIVE_RETENTION_ENTRY,
 } from "@/pages/settings/search/catalog/admin";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
@@ -29,6 +49,40 @@ import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/Settin
 
 const BYTES_PER_MB = 1024 * 1024;
 const MAX_ATTACHMENT_LIMIT_MB = 102_400;
+const MAX_RETENTION_MONTHS = 120;
+
+function archiveStateMeta(state: SessionArchiveEffectiveState): {
+  label: string;
+  className: string;
+  icon: typeof ShieldCheckIcon;
+} {
+  if (state === "running") {
+    return {
+      label: "Running",
+      className: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+      icon: ShieldCheckIcon,
+    };
+  }
+  if (state === "dry-run") {
+    return {
+      label: "Dry run",
+      className: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+      icon: EyeIcon,
+    };
+  }
+  if (state === "blocked") {
+    return {
+      label: "Blocked",
+      className: "border-destructive/40 bg-destructive/10 text-destructive",
+      icon: AlertTriangleIcon,
+    };
+  }
+  return {
+    label: "Off",
+    className: "border-border bg-muted/60 text-muted-foreground",
+    icon: PauseIcon,
+  };
+}
 
 function formatLimitMb(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || bytes <= 0) return "0";
@@ -66,17 +120,30 @@ export function AdminGeneralPage() {
   const nestedAgentsEnabled = info !== "loading" && info.sibling_sessions === true;
   const attachmentsConfigurable =
     info !== "loading" && info.attachment_oversize_to_filesystem === true;
+  const sessionArchiveAvailable = info !== "loading" && info.session_archive_available === true;
   const { available: advisorAvailable, settings: advisorSettings } = useProactiveAgentSettings();
   const {
     data: sharing,
     error: sharingError,
     isLoading,
   } = useSharing({ enabled: canManage && (nestedAgentsEnabled || attachmentsConfigurable) });
+  const {
+    data: sessionArchive,
+    error: sessionArchiveError,
+    isLoading: sessionArchiveLoading,
+  } = useSessionArchive({ enabled: canManage && sessionArchiveAvailable });
   const setSharing = useSetSharing();
+  const updateRetentionMonths = useUpdateSessionArchiveMonths();
+  const initializeArchive = useInitializeSessionArchive();
+  const previewArchive = usePreviewSessionArchive();
   const [destinationError, setDestinationError] = useState<string | null>(null);
   const [draftLimitMb, setDraftLimitMb] = useState<string | null>(null);
   const [limitError, setLimitError] = useState<string | null>(null);
   const [limitSaved, setLimitSaved] = useState(false);
+  const [draftRetentionMonths, setDraftRetentionMonths] = useState<string | null>(null);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [archiveSaved, setArchiveSaved] = useState(false);
+  const [archivePreview, setArchivePreview] = useState<SessionArchivePreview | null>(null);
   const destinations = sharing?.sibling_session_destinations ?? "any_host";
   const destination = AGENT_DESTINATIONS.find((option) => option.id === destinations);
   const serverLimitMb = formatLimitMb(
@@ -93,6 +160,55 @@ export function AdminGeneralPage() {
     attachmentsConfigurable &&
     sharing !== undefined &&
     sharing.attachment_max_file_bytes_editable !== undefined;
+  const serverRetentionMonths =
+    sessionArchive !== undefined ? String(sessionArchive.retention_months) : "0";
+  const retentionValue = draftRetentionMonths ?? serverRetentionMonths;
+  const isRetentionDirty =
+    draftRetentionMonths !== null && draftRetentionMonths.trim() !== serverRetentionMonths;
+  const maxRetentionMonths = sessionArchive?.retention_months_max ?? MAX_RETENTION_MONTHS;
+
+  function saveRetentionMonths() {
+    if (!sessionArchive || updateRetentionMonths.isPending || !isRetentionDirty) return;
+    const trimmed = retentionValue.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      setArchiveError("Enter a whole number of months (0 to disable).");
+      return;
+    }
+    const months = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(months) || months < 0 || months > maxRetentionMonths) {
+      setArchiveError(`Enter a window between 0 and ${maxRetentionMonths} months.`);
+      return;
+    }
+    setArchiveError(null);
+    setArchiveSaved(false);
+    setArchivePreview(null);
+    updateRetentionMonths.mutate(months, {
+      onSuccess: () => {
+        setDraftRetentionMonths(null);
+        setArchiveSaved(true);
+      },
+      onError: (error) => setArchiveError(error.message),
+    });
+  }
+
+  function handleInitializeArchive() {
+    if (!sessionArchive?.can_initialize || initializeArchive.isPending) return;
+    setArchiveError(null);
+    initializeArchive.mutate(undefined, {
+      onError: (error) => setArchiveError(error.message),
+    });
+  }
+
+  function handlePreviewArchive() {
+    if (previewArchive.isPending) return;
+    setArchiveError(null);
+    const trimmed = retentionValue.trim();
+    const candidate = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : undefined;
+    previewArchive.mutate(candidate, {
+      onSuccess: (result) => setArchivePreview(result),
+      onError: (error) => setArchiveError(error.message),
+    });
+  }
 
   function chooseDestinations(value: SiblingSessionDestinations) {
     if (
@@ -134,7 +250,14 @@ export function AdminGeneralPage() {
     );
   }
 
-  if (!nestedAgentsEnabled && !advisorAvailable && !attachmentsConfigurable) return null;
+  if (
+    !nestedAgentsEnabled &&
+    !advisorAvailable &&
+    !attachmentsConfigurable &&
+    !sessionArchiveAvailable
+  ) {
+    return null;
+  }
   return (
     <PageScroll maxWidthClassName="max-w-4xl" contentClassName="px-4 md:px-8" extraBottom="2.5rem">
       <h1 className="text-2xl font-medium">Admin settings</h1>
@@ -145,7 +268,9 @@ export function AdminGeneralPage() {
         </p>
       ) : (
         <>
-          {isLoading && <p className="text-ui text-muted-foreground">Loading...</p>}
+          {(isLoading || sessionArchiveLoading) && (
+            <p className="text-ui text-muted-foreground">Loading...</p>
+          )}
           {advisorAvailable && advisorSettings?.can_manage_workspace !== false && (
             <SettingsGroup
               title={PROACTIVE_AGENT_DISPLAY_NAME}
@@ -262,12 +387,185 @@ export function AdminGeneralPage() {
               </SettingsItem>
             </SettingsGroup>
           )}
-          {(limitError || destinationError || sharingError) && (
+          {sessionArchiveAvailable && sessionArchive && (
+            <SettingsGroup title="Session archive" testId="settings-group-admin-session-archive">
+              <SettingsItem entry={SESSION_ARCHIVE_RETENTION_ENTRY} className="flex flex-col gap-4">
+                <div className="flex flex-col gap-3 md:flex-row-reverse md:items-start md:gap-6">
+                  <div className="flex flex-wrap shrink-0 items-center gap-2">
+                    <Input
+                      {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY)}
+                      type="number"
+                      min={0}
+                      max={maxRetentionMonths}
+                      step={1}
+                      inputMode="numeric"
+                      value={retentionValue}
+                      onChange={(event) => {
+                        setDraftRetentionMonths(event.target.value);
+                        setArchiveError(null);
+                        setArchiveSaved(false);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          saveRetentionMonths();
+                        }
+                      }}
+                      disabled={updateRetentionMonths.isPending}
+                      className="w-24"
+                    />
+                    <span className="text-sm text-muted-foreground">months</span>
+                    <Button
+                      {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY, "save")}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={saveRetentionMonths}
+                      disabled={updateRetentionMonths.isPending || !isRetentionDirty}
+                    >
+                      Save
+                    </Button>
+                    {archiveSaved && (
+                      <span
+                        role="status"
+                        className="inline-flex items-center gap-1 text-sm text-muted-foreground"
+                      >
+                        <CheckIcon className="h-3.5 w-3.5" />
+                        Saved
+                      </span>
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1 md:pt-1">
+                    <SettingsEntryLabel entry={SESSION_ARCHIVE_RETENTION_ENTRY} />
+                    {sessionArchive.cutoff_iso && (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Live cutoff: <span className="font-mono">{sessionArchive.cutoff_iso}</span>
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 border-t border-border pt-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(() => {
+                      const badge = archiveStateMeta(sessionArchive.state);
+                      const StateIcon = badge.icon;
+                      return (
+                        <span
+                          data-testid="session-archive-state-badge"
+                          className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-xs font-medium ${badge.className}`}
+                        >
+                          <StateIcon className="h-3.5 w-3.5 shrink-0" />
+                          {badge.label}
+                        </span>
+                      );
+                    })()}
+                    <div
+                      className="flex min-w-0 max-w-full items-center gap-1.5 text-xs text-muted-foreground"
+                      title={sessionArchive.archive_dir ?? "Not configured in config.yaml"}
+                    >
+                      <FolderIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span className="min-w-0 truncate font-mono">
+                        {sessionArchive.archive_dir ?? "Folder not configured"}
+                      </span>
+                    </div>
+                    {sessionArchive.free_bytes !== null && (
+                      <span className="text-xs text-muted-foreground">
+                        {formatArchiveBytes(sessionArchive.free_bytes)} free
+                      </span>
+                    )}
+                  </div>
+
+                  {sessionArchive.state === "blocked" && sessionArchive.blocked_detail && (
+                    <p role="status" className="text-xs text-destructive">
+                      {sessionArchive.blocked_detail}
+                    </p>
+                  )}
+
+                  {sessionArchive.last_run && (
+                    <p className="text-xs text-muted-foreground">
+                      Last run ({sessionArchive.last_run.mode}):{" "}
+                      {sessionArchive.last_run.trees_packed ?? 0} packed,{" "}
+                      {sessionArchive.last_run.sessions_deleted ?? 0} sessions deleted
+                      {(sessionArchive.last_run.errors ?? 0) > 0
+                        ? `, ${sessionArchive.last_run.errors} errors`
+                        : ""}
+                    </p>
+                  )}
+
+                  {archivePreview && (
+                    <p
+                      role="status"
+                      data-testid="session-archive-preview-result"
+                      className="text-xs text-foreground"
+                    >
+                      Preview:{" "}
+                      {archivePreview.tree_count === 0
+                        ? "No eligible session trees"
+                        : `${archivePreview.tree_count} ${archivePreview.tree_count === 1 ? "tree" : "trees"} (${archivePreview.session_count} ${archivePreview.session_count === 1 ? "session" : "sessions"}) eligible`}
+                      {archivePreview.cutoff_iso
+                        ? ` before ${archivePreview.cutoff_iso.slice(0, 10)} UTC`
+                        : ""}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {sessionArchive.can_initialize && (
+                      <Button
+                        {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY, "initialize")}
+                        type="button"
+                        size="sm"
+                        variant="default"
+                        onClick={handleInitializeArchive}
+                        disabled={initializeArchive.isPending}
+                      >
+                        {initializeArchive.isPending ? "Initializing..." : "Initialize"}
+                      </Button>
+                    )}
+                    <Button
+                      {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY, "preview")}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handlePreviewArchive}
+                      disabled={previewArchive.isPending}
+                    >
+                      {previewArchive.isPending ? "Previewing..." : "Preview"}
+                    </Button>
+                    <Button
+                      {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY, "browse")}
+                      asChild
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                    >
+                      <Link to="/settings/cold-archive">
+                        <ArchiveIcon className="mr-1.5 h-3.5 w-3.5" />
+                        Browse cold archive
+                        {sessionArchive.months.length > 0
+                          ? ` (${sessionArchive.months.length})`
+                          : ""}
+                      </Link>
+                    </Button>
+                  </div>
+                </div>
+              </SettingsItem>
+            </SettingsGroup>
+          )}
+          {(limitError ||
+            destinationError ||
+            sharingError ||
+            archiveError ||
+            sessionArchiveError) && (
             <div
               role="alert"
               className="mt-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-ui text-destructive"
             >
-              {limitError ?? destinationError ?? sharingError?.message}
+              {limitError ??
+                destinationError ??
+                archiveError ??
+                sharingError?.message ??
+                sessionArchiveError?.message}
             </div>
           )}
         </>

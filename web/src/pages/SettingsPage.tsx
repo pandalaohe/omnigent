@@ -553,6 +553,9 @@ const UsageBoardSettingsLazy = lazy(() =>
 const AdminGeneralPage = lazy(() =>
   import("@/pages/AdminGeneralPage").then((m) => ({ default: m.AdminGeneralPage })),
 );
+const ColdArchivePage = lazy(() =>
+  import("@/pages/ColdArchivePage").then((m) => ({ default: m.ColdArchivePage })),
+);
 
 /**
  * Settings content panel. The section nav lives in the sidebar card
@@ -611,6 +614,7 @@ export function SettingsPage() {
   // read-only under OIDC (no password actions).
   if (
     section === "admin" ||
+    section === "cold-archive" ||
     section === "members" ||
     section === "policies" ||
     section === "instructions" ||
@@ -620,6 +624,8 @@ export function SettingsPage() {
       <Suspense fallback={null}>
         {section === "admin" ? (
           <AdminGeneralPage />
+        ) : section === "cold-archive" ? (
+          <ColdArchivePage />
         ) : section === "members" ? (
           <MembersPage />
         ) : section === "policies" ? (

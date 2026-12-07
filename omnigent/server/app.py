@@ -179,6 +179,7 @@ from omnigent.server.routes.projects import create_projects_router
 from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_sharing_supported
 from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
+from omnigent.server.routes.session_archive import create_session_archive_router
 from omnigent.server.routes.session_mcp_servers import create_session_mcp_servers_router
 from omnigent.server.routes.session_policies import create_session_policies_router
 from omnigent.server.routes.sessions import (
@@ -543,6 +544,7 @@ class ServerInfoResponse(BaseModel):
     # Server routes oversized inline attachments to filesystem delivery and
     # exposes the admin attachment-limit setting on ``/v1/sharing``.
     attachment_oversize_to_filesystem: bool = False
+    session_archive_available: bool = False
     picker: PickerInfo = PickerInfo()
 
 
@@ -3297,17 +3299,8 @@ def create_app(
         app_inst.state.attachment_archive_cleanup = attachment_archive_cleanup
         await attachment_archive_cleanup.start()
 
-        session_retention = None
-        if isinstance(conversation_store, SqlAlchemyConversationStore):
-            from omnigent.server.admin_list import resolve_data_dir
-
-            session_retention = SessionRetention(
-                conversation_store,
-                app_inst.state.delete_session_authorized,
-                session_tree_idle=app_inst.state.session_tree_idle,
-                data_dir=resolve_data_dir(),
-            )
-            app_inst.state.session_retention = session_retention
+        session_retention = getattr(app_inst.state, "session_retention", None)
+        if session_retention is not None:
             await session_retention.start()
 
         peer_sweeper = getattr(app_inst.state, "peer_sweeper", None)
@@ -5395,6 +5388,9 @@ def create_app(
                 "branding": branding_snapshot.config(),
                 "attachment_limits": attachment_limits(),
                 "attachment_oversize_to_filesystem": True,
+                "session_archive_available": isinstance(
+                    conversation_store, SqlAlchemyConversationStore
+                ),
                 "picker": picker_curation.config(),
             }
         )
@@ -6363,6 +6359,26 @@ def create_app(
         prefix="/v1",
         tags=["sharing"],
     )
+    if isinstance(conversation_store, SqlAlchemyConversationStore):
+        from omnigent.server.admin_list import resolve_data_dir
+
+        session_retention = SessionRetention(
+            conversation_store,
+            app.state.delete_session_authorized,
+            session_tree_idle=app.state.session_tree_idle,
+            data_dir=resolve_data_dir,
+            artifact_store=artifact_store,
+        )
+        app.state.session_retention = session_retention
+        app.include_router(
+            create_session_archive_router(
+                session_retention,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["session_archive"],
+        )
     if shared_folders_service.is_configured:
         from omnigent.server.routes.server_folders import create_server_folders_router
 

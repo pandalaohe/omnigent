@@ -27,6 +27,7 @@ _LONG_MEMBER = "example-member-with-an-uncommonly-long-account-name-for-testing"
 _SETTINGS = {
     "account": ("Account", "Sign out"),
     "admin": ("Admin settings", "Nested agent destinations"),
+    "cold-archive": ("Cold archive", "September migration"),
     "agents": ("Agents", "Show Agent badges"),
     "api-keys": ("API keys", "No API keys yet."),
     "appearance": ("Appearance", "Interface typography"),
@@ -427,6 +428,7 @@ def test_settings_layout(
             "enabled_connections": ["mcp", "github"],
             "api_keys_available": True,
             "sibling_sessions": True,
+            "session_archive_available": True,
             "telemetry": {"enabled": False, "locked": False, "source": "default"},
             "features": {},
         },
@@ -488,6 +490,61 @@ def test_settings_layout(
     browser_contract.json("/v1/mcp-registry/services", {"data": [], "next_cursor": None})
     browser_contract.json("/v1/policies", list_payload([]))
     browser_contract.json("/v1/policy-registry", list_payload([]))
+    browser_contract.json(
+        "/v1/session-archive",
+        {
+            "object": "session_archive",
+            "archive_dir": "/opt/work/omnigent/cold",
+            "retention_months": 2,
+            "retention_months_config_default": 2,
+            "retention_months_override": None,
+            "retention_months_max": 120,
+            "dry_run": True,
+            "state": "dry-run",
+            "folder_ready": True,
+            "blocked_reason": None,
+            "blocked_detail": None,
+            "archive_id": "arch-layout-1",
+            "free_bytes": 10_737_418_240,
+            "can_initialize": False,
+            "cutoff": 1790812800,
+            "cutoff_iso": "2026-10-01T00:00:00Z",
+            "last_run": {"mode": "dry-run", "trees_packed": 0, "sessions_deleted": 0, "errors": 0},
+            "months": [
+                {
+                    "month": "2026-09",
+                    "tree_count": 1,
+                    "session_count": 3,
+                    "size_bytes": 80_000,
+                    "restorable_tree_count": 1,
+                    "restored_tree_count": 0,
+                }
+            ],
+        },
+    )
+    browser_contract.json(
+        "/v1/session-archive/months/2026-09",
+        {
+            "workspace_id": 0,
+            "month": "2026-09",
+            "trees": [
+                {
+                    "root_id": "11111111111111111111111111111111",
+                    "title": "September migration",
+                    "month": "2026-09",
+                    "member_count": 3,
+                    "last_activity": 1758326400,
+                    "archived_at": 1758412800,
+                    "packed_at": 1796600000,
+                    "size_bytes": 80_000,
+                    "status": "deleted",
+                    "generations_count": 1,
+                    "missing_blob_count": 0,
+                    "live_member_count": 0,
+                }
+            ],
+        },
+    )
     if section == "agents":
         browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
         browser_contract.json(

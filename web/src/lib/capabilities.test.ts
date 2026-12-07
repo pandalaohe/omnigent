@@ -635,6 +635,24 @@ describe("resolveServerInfo attachment_limits", () => {
     expect(legacy.attachment_oversize_to_filesystem).toBe(false);
     expect(legacy.attachment_limits?.oversize_to_filesystem).toBeUndefined();
   });
+
+  it("reads session_archive_available independently and gates adminGeneralSettingsAvailable", async () => {
+    const { adminGeneralSettingsAvailable, FALLBACK_SERVER_INFO } = await import("./capabilities");
+    const enabled = await probe({ session_archive_available: true });
+    expect(enabled.session_archive_available).toBe(true);
+    expect(
+      adminGeneralSettingsAvailable({
+        ...FALLBACK_SERVER_INFO,
+        session_archive_available: true,
+      }),
+    ).toBe(true);
+    expect(
+      adminGeneralSettingsAvailable({
+        ...FALLBACK_SERVER_INFO,
+        session_archive_available: false,
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("resolveServerInfo branding", () => {

@@ -464,6 +464,8 @@ export interface ServerInfo {
   attachment_limits?: AttachmentLimits;
   /** True when the server routes oversized inline uploads to workspace files and allows editing the limit. */
   attachment_oversize_to_filesystem?: boolean;
+  /** True when the server mounts the monthly cold-archive retention and restore APIs. */
+  session_archive_available?: boolean;
   /**
    * How the deployment curates the New Chat picker. Display only: it narrows
    * what the picker offers, never what exists, so a session already bound to
@@ -677,6 +679,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_fork_workspaces: false,
   move_to_managed_sandbox: false,
   comment_anchor_metadata: false,
+  session_archive_available: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
 };
@@ -729,7 +732,8 @@ export function adminGeneralSettingsAvailable(info: ServerInfo | "loading"): boo
     info !== "loading" &&
     (info.sibling_sessions === true ||
       info.proactive_agent_available === true ||
-      info.attachment_oversize_to_filesystem === true)
+      info.attachment_oversize_to_filesystem === true ||
+      info.session_archive_available === true)
   );
 }
 
@@ -948,6 +952,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       scheduled_task_approval_skipping_modes: data.scheduled_task_approval_skipping_modes === true,
       branding: parseBranding(data.branding),
       attachment_oversize_to_filesystem: data.attachment_oversize_to_filesystem === true,
+      session_archive_available: data.session_archive_available === true,
       attachment_limits: parseAttachmentLimits(
         data.attachment_limits,
         data.attachment_oversize_to_filesystem === true,

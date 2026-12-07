@@ -1,0 +1,236 @@
+/**
+ * Admin API client and React Query hooks for monthly cold-archive retention.
+ *
+ * Restoring a cold tree invalidates the ``["conversations"]`` query family so
+ * the sidebar session list immediately reflects the restored root session.
+ */
+
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { authenticatedFetch } from "@/lib/identity";
+
+export type SessionArchiveEffectiveState = "running" | "dry-run" | "blocked" | "off";
+
+export interface SessionArchiveMonthSummary {
+  month: string;
+  tree_count: number;
+  session_count: number;
+  size_bytes: number;
+  restorable_tree_count: number;
+  restored_tree_count: number;
+}
+
+export interface SessionArchiveLastRun {
+  mode: string;
+  trees_seen?: number;
+  trees_packed?: number;
+  trees_deleted?: number;
+  sessions_deleted?: number;
+  skipped?: number;
+  errors?: number;
+  capped?: boolean;
+  blocked_reason?: string | null;
+  blocked_detail?: string | null;
+  cutoff?: number | null;
+  ran_at?: number | null;
+}
+
+export interface SessionArchiveState {
+  object: "session_archive";
+  archive_dir: string | null;
+  retention_months: number;
+  retention_months_config_default: number;
+  retention_months_override: number | null;
+  retention_months_max: number;
+  dry_run: boolean;
+  state: SessionArchiveEffectiveState;
+  folder_ready: boolean;
+  blocked_reason: string | null;
+  blocked_detail: string | null;
+  archive_id: string | null;
+  free_bytes: number | null;
+  can_initialize: boolean;
+  cutoff: number | null;
+  cutoff_iso: string | null;
+  last_run: SessionArchiveLastRun | null;
+  months: SessionArchiveMonthSummary[];
+}
+
+export interface SessionArchivePreviewTree {
+  root_id: string;
+  title: string;
+  member_count: number;
+  archived_at: number;
+  last_activity: number;
+}
+
+export interface SessionArchivePreview {
+  workspace_id: number;
+  months: number;
+  cutoff: number | null;
+  cutoff_iso: string | null;
+  tree_count: number;
+  session_count: number;
+  trees: SessionArchivePreviewTree[];
+}
+
+export interface SessionArchiveTree {
+  root_id: string;
+  title: string;
+  month: string;
+  member_count: number;
+  last_activity: number;
+  archived_at: number;
+  packed_at: number;
+  size_bytes: number;
+  status: string;
+  generations_count: number;
+  missing_blob_count: number;
+  live_member_count: number;
+}
+
+export interface SessionArchiveMonthResponse {
+  workspace_id: number;
+  month: string;
+  trees: SessionArchiveTree[];
+}
+
+export interface SessionArchiveRestoreResult {
+  workspace_id: number;
+  root_id: string;
+  inserted: string[];
+  skipped_live: string[];
+  missing_blobs: string[];
+  generations_used: string[];
+  upgraded_from_revision: string | null;
+}
+
+const SESSION_ARCHIVE_QUERY_KEY = ["session-archive"] as const;
+const sessionArchiveMonthKey = (month: string) => ["session-archive", "month", month] as const;
+
+async function readErrorMessage(res: Response): Promise<string> {
+  const body = await res.json().catch(() => ({}));
+  return body?.error?.message ?? body?.detail ?? `${res.status} ${res.statusText}`;
+}
+
+export async function fetchSessionArchive(): Promise<SessionArchiveState> {
+  const res = await authenticatedFetch("/v1/session-archive");
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as SessionArchiveState;
+}
+
+export async function updateSessionArchiveMonths(
+  retentionMonths: number,
+): Promise<SessionArchiveState> {
+  const res = await authenticatedFetch("/v1/session-archive", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ retention_months: retentionMonths }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as SessionArchiveState;
+}
+
+export async function initializeSessionArchive(): Promise<SessionArchiveState> {
+  const res = await authenticatedFetch("/v1/session-archive/init", {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as SessionArchiveState;
+}
+
+export async function previewSessionArchive(months?: number): Promise<SessionArchivePreview> {
+  const res = await authenticatedFetch("/v1/session-archive/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(months === undefined ? {} : { months }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as SessionArchivePreview;
+}
+
+export async function fetchSessionArchiveMonth(
+  month: string,
+): Promise<SessionArchiveMonthResponse> {
+  const res = await authenticatedFetch(`/v1/session-archive/months/${encodeURIComponent(month)}`);
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as SessionArchiveMonthResponse;
+}
+
+export async function restoreSessionArchiveTree(
+  rootId: string,
+): Promise<SessionArchiveRestoreResult> {
+  const res = await authenticatedFetch("/v1/session-archive/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ root_id: rootId }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as SessionArchiveRestoreResult;
+}
+
+export function useSessionArchive({ enabled = true }: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: SESSION_ARCHIVE_QUERY_KEY,
+    queryFn: fetchSessionArchive,
+    staleTime: 5_000,
+    enabled,
+  });
+}
+
+export function useUpdateSessionArchiveMonths() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (retentionMonths: number) => updateSessionArchiveMonths(retentionMonths),
+    onSuccess: (next) => {
+      queryClient.setQueryData(SESSION_ARCHIVE_QUERY_KEY, next);
+    },
+  });
+}
+
+export function useInitializeSessionArchive() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => initializeSessionArchive(),
+    onSuccess: (next) => {
+      queryClient.setQueryData(SESSION_ARCHIVE_QUERY_KEY, next);
+    },
+  });
+}
+
+export function usePreviewSessionArchive() {
+  return useMutation({
+    mutationFn: (months?: number) => previewSessionArchive(months),
+  });
+}
+
+export function useSessionArchiveMonth(month: string | null, enabled = true) {
+  return useQuery({
+    queryKey: month ? sessionArchiveMonthKey(month) : ["session-archive", "month", "none"],
+    queryFn: () => fetchSessionArchiveMonth(month!),
+    enabled: enabled && month !== null,
+    staleTime: 5_000,
+  });
+}
+
+export function useRestoreSessionArchiveTree() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (rootId: string) => restoreSessionArchiveTree(rootId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      void queryClient.invalidateQueries({ queryKey: SESSION_ARCHIVE_QUERY_KEY });
+    },
+  });
+}
+
+export function formatArchiveBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+}
