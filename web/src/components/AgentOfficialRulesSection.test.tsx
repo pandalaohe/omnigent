@@ -102,9 +102,11 @@ describe("AgentOfficialRulesSection", () => {
         onUpdateDocument={update}
       />,
     );
-    // 2,050 emoji are 4,100 UTF-16 units but 2,050 characters; duplicate lines count once.
+    // Five valid entries of 410 characters (emoji are two UTF-16 units each); duplicates count once.
     await userEvent.click(screen.getByLabelText("Trusted environment"));
-    await userEvent.paste("😀".repeat(2050));
+    await userEvent.paste(
+      Array.from({ length: 5 }, (_, n) => `${n}${"😀".repeat(409)}`).join("\n"),
+    );
     await userEvent.click(screen.getByLabelText("Allow"));
     await userEvent.paste("same rule\nsame rule");
     expect(screen.getByTestId("agent-official-rules-count")).toHaveTextContent(

@@ -486,3 +486,41 @@ def test_windows_key_file_cleans_up_when_permissions_cannot_be_verified(
         PrivateStaticKeyFile("dummy-unwritten-key")
     assert checked
     assert not list(tmp_path.glob("omnigent-claude-key-*"))
+
+
+@pytest.mark.asyncio
+async def test_static_key_settings_keep_rule_text_unescaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-serializing for the key helper must not re-escape saved auto-mode rules.
+
+    Escaped non-ASCII text grows six- to twelvefold and can push the inline
+    ``--settings`` argument past Windows' 32,767-character command line.
+    """
+    monkeypatch.setattr(key_files.tempfile, "gettempdir", lambda: str(tmp_path))
+    seen: list[str] = []
+
+    class Client:
+        def __init__(self, options: SimpleNamespace) -> None:
+            seen.append(options.settings)
+
+        async def connect(self) -> None:
+            return None
+
+        async def disconnect(self) -> None:
+            return None
+
+    settings = '{"autoMode":{"hard_deny":["$defaults","不要发布到公开仓库 😀"]}}'
+    executor = ex.ClaudeSDKExecutor()
+    try:
+        await executor._get_or_create_client(
+            SimpleNamespace(ClaudeSDKClient=Client),
+            session_key="rules",
+            options=SimpleNamespace(stderr=None, settings=settings),
+            model=None,
+            static_api_key="dummy-rules-key",
+        )
+        assert "不要发布到公开仓库 😀" in seen[0]
+        assert json.loads(seen[0])["autoMode"] == json.loads(settings)["autoMode"]
+    finally:
+        await executor.close()

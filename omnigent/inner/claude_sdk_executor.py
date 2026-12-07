@@ -3256,7 +3256,10 @@ class ClaudeSDKExecutor(Executor):
                     if helper is None:
                         raise RuntimeError("Claude SDK helper interpreter is unavailable")
                     settings["apiKeyHelper"] = helper
-                    options.settings = json.dumps(settings, separators=(",", ":"))
+                    # Unescaped text keeps the inline --settings within Windows' command line.
+                    options.settings = json.dumps(
+                        settings, separators=(",", ":"), ensure_ascii=False
+                    )
                 client = sdk.ClaudeSDKClient(options)
             except BaseException:
                 options.stderr = original_stderr
