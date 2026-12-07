@@ -4776,8 +4776,18 @@ async def _persist_external_session_usage(
             f"{last_cache_read},{last_cache_creation},{last_cache_observed_at}"
         )
     if raw_tokens is not None and auto_rotation_app_state is not None:
+        from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
         from omnigent.server.auto_rotation import record_auto_rotation_usage
 
+        on_compaction = (
+            (
+                lambda target_conv: maybe_enqueue_star_list_for_app(
+                    auto_rotation_app_state, target_conv
+                )
+            )
+            if getattr(auto_rotation_app_state, "attention_hub", None) is not None
+            else None
+        )
         context_payload, rotation_status = await asyncio.to_thread(
             record_auto_rotation_usage,
             session_id,
@@ -4787,6 +4797,7 @@ async def _persist_external_session_usage(
             getattr(auto_rotation_app_state, "user_preferences_store", None),
             conv,
             label_updates=label_updates,
+            on_compaction=on_compaction,
         )
         notices = getattr(auto_rotation_app_state, "auto_rotation_notices", None)
         if rotation_status is not None and rotation_status.due and notices is not None:
@@ -6499,6 +6510,7 @@ async def _persist_external_conversation_item_unlocked(
             clean_exact_match = match_method in (
                 "normalized_text",
                 "attachment_normalized_text",
+                "injected_prefix_text",
             ) and not (drained.uncertain or drained.interrupted)
             delivery_confirmed = match_method in ("input_id", "attachment_attempt") or (
                 match_method != "fifo_fallback"
@@ -6509,7 +6521,10 @@ async def _persist_external_conversation_item_unlocked(
                     or prior_unconfirmed
                 )
             )
-            if match_method == "injected_prefix_text":
+            if match_method == "injected_prefix_text" or (
+                drained.injected_prefix
+                and pending_inputs.matches_injected_prefix_text(drained.injected_prefix, text)
+            ):
                 item = item.model_copy(
                     update={"data": item.data.model_copy(update={"content": drained.content})}
                 )
@@ -12027,6 +12042,7 @@ async def _forward_event_to_runner(
     allow_terminals: bool | None = None,
     notice_input_delivery: Mapping[str, object] | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
+    attention_hub: Any | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -12703,6 +12719,8 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
+    from omnigent.server.attention import ride_along as attention_ride_along
+
     taken_notes = (
         shell_notes.take(session_id)
         if shell_notes.SHELL_NOTE_HARNESSES
@@ -12712,7 +12730,25 @@ async def _forward_event_to_runner(
     )
     if taken_notes is not None:
         runner_body["content"] = shell_notes.prepend(runner_body["content"], taken_notes.prefix)
+    resolved_attention_hub = _resolve_attention_hub(conversation_store, attention_hub)
+    claimed_ride_along = (
+        await asyncio.to_thread(
+            attention_ride_along.claim_for_session, resolved_attention_hub, session_id
+        )
+        if resolved_attention_hub is not None
+        and not sdk_peer
+        and not approval_notice
+        and attention_ride_along.eligible(
+            body.type, body.data, conv.labels, workflow_run_id=body.workflow_run_id
+        )
+        else None
+    )
+    if claimed_ride_along is not None and isinstance(runner_body.get("content"), list):
+        runner_body["content"] = attention_ride_along.append_block(
+            runner_body["content"], claimed_ride_along.block
+        )
     shell_forwarded = False
+    ride_along_forwarded = False
     try:
         if startup_context is not None:
             startup_context.forward_started = True
@@ -12825,6 +12861,7 @@ async def _forward_event_to_runner(
                 "Runner did not positively confirm mid-turn steering.",
                 status_code=502,
             )
+        ride_along_forwarded = True
         if delivery_outcome_out is not None and _outcome is not None:
             delivery_outcome_out.append(_outcome)
         if strict_steer and persisted_items is None:
@@ -12987,6 +13024,13 @@ async def _forward_event_to_runner(
             shell_notes.restore(session_id, taken_notes)
         elif taken_notes is not None:
             shell_notes.release(session_id, taken_notes)
+        if claimed_ride_along is not None:
+            await asyncio.to_thread(
+                attention_ride_along.finalize_claim,
+                resolved_attention_hub,
+                claimed_ride_along,
+                forwarded=ride_along_forwarded,
+            )
 
     if shell_forwarded:
         _schedule_sdk_launched_model_record(
@@ -13412,6 +13456,7 @@ async def _dispatch_session_event_to_runner_impl(
     before_forward: Callable[[], Awaitable[None]] | None = None,
     allow_terminals: bool | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
+    attention_hub: Any | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13875,14 +13920,37 @@ async def _dispatch_session_event_to_runner_impl(
         # dropping the first message). model_override alone is applied only
         # at spawn, so the in-band switch is what makes routing take on an
         # already-running pane.
+        from omnigent.server.attention import ride_along as attention_ride_along
+
+        resolved_attention_hub = _resolve_attention_hub(conversation_store, attention_hub)
+        pane_harness = (
+            await _native_pane_harness(conv)
+            if shell_notes.SHELL_NOTE_HARNESSES or resolved_attention_hub is not None
+            else None
+        )
         note_enabled = bool(shell_notes.SHELL_NOTE_HARNESSES) and (
-            await _native_pane_harness(conv) in shell_notes.SHELL_NOTE_HARNESSES
+            pane_harness in shell_notes.SHELL_NOTE_HARNESSES
         )
         taken_notes = (
             shell_notes.take(session_id)
             if queues_message
             and note_enabled
             and shell_notes.eligible(body.type, body.data, conv.labels)
+            else None
+        )
+        ride_along_enabled = (
+            resolved_attention_hub is not None
+            and pane_harness in attention_ride_along.RIDE_ALONG_NATIVE_HARNESSES
+        )
+        claimed_ride_along = (
+            await asyncio.to_thread(
+                attention_ride_along.claim_for_session, resolved_attention_hub, session_id
+            )
+            if queues_message
+            and ride_along_enabled
+            and attention_ride_along.eligible(
+                body.type, body.data, conv.labels, workflow_run_id=body.workflow_run_id
+            )
             else None
         )
         forwarded = False
@@ -13892,28 +13960,39 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
-            if taken_notes is not None and (
+            combined_prefix = (taken_notes.prefix if taken_notes is not None else "") + (
+                claimed_ride_along.prefix if claimed_ride_along is not None else ""
+            )
+            if combined_prefix and (
                 pending_id is None
-                or not pending_inputs.set_injected_prefix(
-                    session_id, pending_id, taken_notes.prefix
-                )
+                or not pending_inputs.set_injected_prefix(session_id, pending_id, combined_prefix)
             ):
-                shell_notes.restore(session_id, taken_notes)
-                taken_notes = None
+                if taken_notes is not None:
+                    shell_notes.restore(session_id, taken_notes)
+                    taken_notes = None
+                if claimed_ride_along is not None:
+                    await asyncio.to_thread(
+                        attention_ride_along.finalize_claim,
+                        resolved_attention_hub,
+                        claimed_ride_along,
+                        forwarded=False,
+                    )
+                    claimed_ride_along = None
+                combined_prefix = ""
             forward_body = body
-            if taken_notes is not None:
+            if combined_prefix:
                 assert isinstance(content, list)
                 forward_body = body.model_copy(
                     update={
                         "data": {
                             **body.data,
-                            "content": shell_notes.prepend(content, taken_notes.prefix),
+                            "content": shell_notes.prepend(content, combined_prefix),
                         }
                     }
                 )
                 if resolved_question_content is not None:
                     resolved_options["resolved_question_content"] = shell_notes.prepend(
-                        resolved_question_content, taken_notes.prefix
+                        resolved_question_content, combined_prefix
                     )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
@@ -14012,6 +14091,13 @@ async def _dispatch_session_event_to_runner_impl(
                 shell_notes.restore(session_id, taken_notes)
             elif taken_notes is not None:
                 shell_notes.release(session_id, taken_notes)
+            if claimed_ride_along is not None:
+                await asyncio.to_thread(
+                    attention_ride_along.finalize_claim,
+                    resolved_attention_hub,
+                    claimed_ride_along,
+                    forwarded=forwarded,
+                )
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.
@@ -14132,6 +14218,7 @@ async def _dispatch_session_event_to_runner_impl(
                 delivery_outcome_out=sdk_delivery_outcomes,
                 allow_terminals=resolved_allow_terminals,
                 notice_input_delivery=notice_input_delivery or None,
+                attention_hub=attention_hub,
                 **resolved_options,
             )
             sdk_notice_forwarded = True
@@ -14936,6 +15023,33 @@ async def _relay_runner_stream(
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by per-app ConversationStore
 _relay_auto_rotation_app_states: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by per-app ConversationStore
+_attention_hub_by_store: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+
+
+def configure_attention_hub(conversation_store: Any, hub: Any | None) -> None:
+    """Bind an AttentionHub to a conversation store for dispatch-path ride-alongs."""
+    with contextlib.suppress(TypeError):
+        if hub is None:
+            _attention_hub_by_store.pop(conversation_store, None)
+        else:
+            _attention_hub_by_store[conversation_store] = hub
+
+
+def _resolve_attention_hub(conversation_store: Any, explicit_hub: Any | None = None) -> Any | None:
+    if explicit_hub is not None:
+        return explicit_hub
+    try:
+        hub = _attention_hub_by_store.get(conversation_store)
+    except TypeError:
+        hub = None
+    if hub is not None:
+        return hub
+    try:
+        app_state = _relay_auto_rotation_app_states.get(conversation_store)
+    except TypeError:
+        return None
+    return getattr(app_state, "attention_hub", None) if app_state is not None else None
 
 
 def configure_relay_auto_rotation(conversation_store: Any, app_state: Any) -> None:
@@ -15641,6 +15755,31 @@ async def _relay_runner_stream_once(
                             session_id,
                             conv_item,
                         )
+                        if conv_item.type == "compaction":
+                            try:
+                                _compaction_state = (
+                                    auto_rotation_app_state
+                                    if auto_rotation_app_state is not None
+                                    else _relay_auto_rotation_app_states.get(conversation_store)
+                                )
+                            except TypeError:
+                                _compaction_state = auto_rotation_app_state
+                            if (
+                                _compaction_state is not None
+                                and getattr(_compaction_state, "attention_hub", None) is not None
+                            ):
+                                from omnigent.server.attention.star import (
+                                    maybe_enqueue_star_list_for_app,
+                                )
+
+                                _compaction_conv = await asyncio.to_thread(
+                                    conversation_store.get_conversation, session_id
+                                )
+                                await asyncio.to_thread(
+                                    maybe_enqueue_star_list_for_app,
+                                    _compaction_state,
+                                    _compaction_conv,
+                                )
 
                     # On ANY terminal event (not just completed), persist the
                     # final text segment: narration streamed before a failure /
@@ -16053,10 +16192,23 @@ async def _relay_runner_stream_once(
                                 _resp_usage.get("context_tokens") is not None
                                 and _rotation_app_state is not None
                             ):
+                                from omnigent.server.attention.star import (
+                                    maybe_enqueue_star_list_for_app,
+                                )
                                 from omnigent.server.auto_rotation import (
                                     record_auto_rotation_usage,
                                 )
 
+                                _on_compaction = (
+                                    (
+                                        lambda target_conv, _state=_rotation_app_state: (
+                                            maybe_enqueue_star_list_for_app(_state, target_conv)
+                                        )
+                                    )
+                                    if getattr(_rotation_app_state, "attention_hub", None)
+                                    is not None
+                                    else None
+                                )
                                 _context_payload, _rotation_status = await asyncio.to_thread(
                                     record_auto_rotation_usage,
                                     session_id,
@@ -16064,6 +16216,7 @@ async def _relay_runner_stream_once(
                                     conversation_store,
                                     getattr(_rotation_app_state, "permission_store", None),
                                     getattr(_rotation_app_state, "user_preferences_store", None),
+                                    on_compaction=_on_compaction,
                                 )
                                 _notices = getattr(
                                     _rotation_app_state, "auto_rotation_notices", None

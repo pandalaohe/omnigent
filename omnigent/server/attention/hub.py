@@ -711,6 +711,7 @@ class AttentionHub:
         workspace_id = current_workspace_id()
         target = f"session:{session_id}"
         ts = time.time() if now is None else float(now)
+        cutoff = ts - EXPIRY_SECONDS
         token = uuid.uuid4().hex
         until = ts + lease_seconds
 
@@ -730,6 +731,7 @@ class AttentionHub:
                     SqlAttentionDelivery.target == target,
                     SqlAttentionDelivery.mode == "ride_along",
                     claimable,
+                    SqlAttentionDelivery.created_at > cutoff,
                 )
                 .values(
                     state="leased",

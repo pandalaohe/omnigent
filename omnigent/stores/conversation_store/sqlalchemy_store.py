@@ -1553,6 +1553,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         self._task_board_archive_hook: (
             Callable[[Session, list[SqlConversation], int | None], int] | None
         ) = None
+        self._post_archive_hook: Callable[[list[str]], None] | None = None
         self._host_binding_store = HostStore(storage_location)
         # Omnigent DB: agents, hosts, policies, files, user_daily_costs,
         # session_permissions, comments, omnigent_conversation_metadata,
@@ -9225,6 +9226,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Two transactions: AP (the conversation row, which carries the agent
         # binding + per-session override blob) and Omnigent (metadata).
         archive_admission_session: Session | None = None
+        archived_ids_committed: list[str] = []
 
         class _TaskSpansCommitted(Exception):
             """Restart admission after a split-database span closure commits."""
@@ -9241,6 +9243,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             ]
             | None
         ):
+            nonlocal archived_ids_committed
+            archived_ids_committed = []
             guard_session = archive_admission_session or ap_sess
 
             archive_update_ids: list[str] = []
@@ -9648,6 +9652,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and self._task_board_archive_hook is not None
             ):
                 self._task_board_archive_hook(ap_sess, archive_targets, None)
+            if archived is True:
+                archived_ids_committed = [
+                    target.id for target in archive_targets if target.archived
+                ]
             if archived is not None:
                 ap_sess.execute(
                     delete(SqlConversationLabel).where(
@@ -9839,6 +9847,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         else:
             meta = self._get_meta(conversation_id)
         conversation = _to_conversation(row, meta, labels)
+        if archived is True and archived_ids_committed and self._post_archive_hook is not None:
+            try:
+                self._post_archive_hook(list(archived_ids_committed))
+            except Exception:
+                _logger.warning(
+                    "Post-archive attention hook failed for %s",
+                    conversation_id,
+                    exc_info=True,
+                )
         return ConversationUpdateResult(
             conversation=conversation,
             reasoning_effort_changed=reasoning_effort_changed,
@@ -9850,6 +9867,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, callback: Callable[[Session, list[SqlConversation], int | None], int] | None
     ) -> None:
         self._task_board_archive_hook = callback
+
+    def set_post_archive_hook(self, callback: Callable[[list[str]], None] | None) -> None:
+        self._post_archive_hook = callback
 
     @contextmanager
     def fence_task_board_session(self, transaction: Session, session_id: str) -> Iterator[bool]:

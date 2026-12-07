@@ -259,6 +259,54 @@ def add_task_attention_routes(
             **actor.native_args(),
         )
 
+    def _run_item_producers(
+        request: Request,
+        owner: str,
+        ref: str,
+        *,
+        kinds: tuple[str, ...] | None = None,
+        closed_item: dict[str, Any] | None = None,
+    ) -> None:
+        hub = getattr(request.app.state, "attention_hub", None)
+        reminders = getattr(request.app.state, "attention_reminders", None)
+        if hub is None or reminders is None:
+            return
+        from omnigent.server.attention.conditions import evaluate_item_conditions
+        from omnigent.server.attention.stall import evaluate_done_unticked_for_items
+
+        conv_store = getattr(request.app.state, "conversation_store", None)
+        if conv_store is None:
+            return
+        perm_store = getattr(request.app.state, "permission_store", None)
+        inbox_store = getattr(request.app.state, "inbox_item_store", None)
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
+        proj_store = getattr(request.app.state, "project_store", None)
+        evaluate_item_conditions(
+            owner,
+            [ref],
+            reminders=reminders,
+            task_board_store=store,
+            attention_store=attention,
+            conversation_store=conv_store,
+            permission_store=perm_store,
+            inbox_item_store=inbox_store,
+            user_preferences_store=prefs_store,
+            kinds=kinds,
+        )
+        if closed_item is not None:
+            win = personal_settings(request, owner).window_minutes
+            evaluate_done_unticked_for_items(
+                owner,
+                [closed_item],
+                hub=hub,
+                task_board_store=store,
+                attention_store=attention,
+                project_store=proj_store,
+                conversation_store=conv_store,
+                permission_store=perm_store,
+                window_minutes=win,
+            )
+
     @router.patch("/native")
     async def patch_native(
         request: Request, body: NativePatch, uid: str = Query(max_length=255)
@@ -272,7 +320,7 @@ def add_task_attention_routes(
             auth_provider,
         )
         settings = await asyncio.to_thread(personal_settings, request, owner)
-        return await asyncio.to_thread(
+        updated = await asyncio.to_thread(
             store.native_patch,
             owner,
             actor.id,
@@ -282,6 +330,15 @@ def add_task_attention_routes(
             auto_watch=actor.session is None and settings.auto_watch.dispatched,
             **actor.native_args(),
         )
+        if "progress" in fields:
+            await asyncio.to_thread(
+                _run_item_producers,
+                request,
+                owner,
+                f"native/{uid}",
+                kinds=("item_closed", "item_progress"),
+            )
+        return updated
 
     @router.post("/native/comment")
     async def comment_native(
@@ -319,7 +376,7 @@ def add_task_attention_routes(
             if exc.status != 404:
                 raise
             settings = ProjectAttentionSettings()
-        return await asyncio.to_thread(
+        closed = await asyncio.to_thread(
             store.native_close,
             owner,
             actor.id,
@@ -330,13 +387,30 @@ def add_task_attention_routes(
             expected_sequence=item["sequence"],
             **actor.native_args(),
         )
+        await asyncio.to_thread(
+            _run_item_producers,
+            request,
+            owner,
+            f"native/{uid}",
+            kinds=("item_closed", "item_progress"),
+            closed_item=closed if body.disposition == "done" else None,
+        )
+        return closed
 
     @router.post("/native/reopen")
     async def reopen_native(request: Request, uid: str = Query(max_length=255)) -> dict[str, Any]:
         owner, actor = await mutation(request)
-        return await asyncio.to_thread(
+        reopened = await asyncio.to_thread(
             store.native_reopen, owner, actor.id, uid, **actor.native_args()
         )
+        await asyncio.to_thread(
+            _run_item_producers,
+            request,
+            owner,
+            f"native/{uid}",
+            kinds=("item_progress",),
+        )
+        return reopened
 
     @router.get("/attention")
     async def list_attention(
@@ -400,9 +474,42 @@ def add_task_attention_routes(
         request: Request, body: AttentionPatch, ref: str = Query(max_length=320)
     ) -> dict[str, Any]:
         owner, actor = await mutation(request)
-        return await asyncio.to_thread(
-            attention.set, owner, actor.id, ref, **body.model_dump(exclude_unset=True)
-        )
+        fields = body.model_dump(exclude_unset=True)
+
+        def write() -> dict[str, Any]:
+            previous_star = None
+            if "star" in fields and getattr(request.app.state, "attention_hub", None) is not None:
+                previous_star = attention.get(owner, ref).get("star")
+            updated = attention.set(owner, actor.id, ref, **fields)
+            hub = getattr(request.app.state, "attention_hub", None)
+            if hub is not None and "star" in fields and previous_star != updated["star"]:
+                conv_store = getattr(request.app.state, "conversation_store", None)
+                if conv_store is not None:
+                    events = attention.events(owner, updated["ref"])
+                    star_event = next(
+                        (ev for ev in reversed(events) if ev.get("kind") == "star"),
+                        None,
+                    )
+                    event_id = str(star_event["id"]) if star_event else uuid.uuid4().hex
+                    from omnigent.server.attention.star import notify_star_change
+
+                    notify_star_change(
+                        owner,
+                        actor.id,
+                        updated["ref"],
+                        int(updated["star"]),
+                        event_id,
+                        reason=fields.get("reason"),
+                        hub=hub,
+                        task_board_store=store,
+                        project_store=getattr(request.app.state, "project_store", None),
+                        conversation_store=conv_store,
+                        permission_store=getattr(request.app.state, "permission_store", None),
+                        window_minutes=personal_settings(request, owner).window_minutes,
+                    )
+            return updated
+
+        return await asyncio.to_thread(write)
 
     @router.post("/attention/checklist")
     async def add_line(
@@ -420,9 +527,17 @@ def add_task_attention_routes(
     ) -> dict[str, Any]:
         owner, actor = await mutation(request)
         if body.done:
-            return await asyncio.to_thread(
+            updated = await asyncio.to_thread(
                 attention.checklist_tick, owner, actor.id, ref, line, body.evidence
             )
+            await asyncio.to_thread(
+                _run_item_producers,
+                request,
+                owner,
+                updated["ref"],
+                kinds=("checklist_complete",),
+            )
+            return updated
         return await asyncio.to_thread(attention.checklist_untick, owner, actor.id, ref, line)
 
     @router.delete("/attention/checklist")
@@ -430,7 +545,15 @@ def add_task_attention_routes(
         request: Request, ref: str = Query(max_length=320), line: str = Query(max_length=128)
     ) -> dict[str, Any]:
         owner, actor = await mutation(request)
-        return await asyncio.to_thread(attention.checklist_remove, owner, actor.id, ref, line)
+        updated = await asyncio.to_thread(attention.checklist_remove, owner, actor.id, ref, line)
+        await asyncio.to_thread(
+            _run_item_producers,
+            request,
+            owner,
+            updated["ref"],
+            kinds=("checklist_complete",),
+        )
+        return updated
 
 
 def add_attention_settings_routes(router: APIRouter, auth_provider: AuthProvider | None) -> None:

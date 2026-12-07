@@ -3630,6 +3630,7 @@ def create_app(
     app.state.host_model_catalog_cache_store = host_model_catalog_cache_store
     if isinstance(conversation_store, SqlAlchemyConversationStore):
         conversation_store.set_task_board_archive_hook(None)
+        conversation_store.set_post_archive_hook(None)
     if task_board_enabled(resolved_server_config):
         from omnigent.server.routes.task_attention import add_attention_settings_routes
         from omnigent.server.routes.task_board import _TaskBoardRoute, create_task_board_router
@@ -3705,9 +3706,12 @@ def create_app(
             app.state.task_board_store = task_board_store
             attention_router = APIRouter(route_class=_TaskBoardRoute)
             add_attention_settings_routes(attention_router, auth_provider)
+            attention_hub = None
+            attention_reminders = None
             if attention_hub_enabled(resolved_server_config):
                 from omnigent.server.attention.hub import AttentionHub
                 from omnigent.server.attention.reminders import ReminderStore
+                from omnigent.server.routes._sessions.orchestration import configure_attention_hub
                 from omnigent.server.routes.attention_schedule import add_attention_schedule_routes
 
                 attention_hub = AttentionHub(conversation_store.storage_location)
@@ -3716,9 +3720,43 @@ def create_app(
                 )
                 app.state.attention_hub = attention_hub
                 app.state.attention_reminders = attention_reminders
+                configure_attention_hub(conversation_store, attention_hub)
                 add_attention_schedule_routes(
                     attention_router, attention_hub, attention_reminders, auth_provider
                 )
+            else:
+                from omnigent.server.routes._sessions.orchestration import configure_attention_hub
+
+                configure_attention_hub(conversation_store, None)
+
+            if isinstance(conversation_store, SqlAlchemyConversationStore):
+                _hub_reminders = attention_reminders
+
+                def _on_sessions_archived(archived_ids: list[str]) -> None:
+                    from omnigent.server.attention.conditions import (
+                        evaluate_session_archived_conditions,
+                    )
+                    from omnigent.server.attention.star import clear_archived_coordinators
+                    from omnigent.server.routes.sessions import announce_projects_changed
+
+                    clear_archived_coordinators(
+                        archived_ids,
+                        conversation_store=conversation_store,
+                        project_store=project_store,
+                        permission_store=permission_store,
+                        announce_projects_changed=announce_projects_changed,
+                    )
+                    if _hub_reminders is not None:
+                        evaluate_session_archived_conditions(
+                            archived_ids,
+                            reminders=_hub_reminders,
+                            conversation_store=conversation_store,
+                            permission_store=permission_store,
+                            inbox_item_store=inbox_item_store,
+                            user_preferences_store=user_preferences_store,
+                        )
+
+                conversation_store.set_post_archive_hook(_on_sessions_archived)
             app.include_router(attention_router, prefix="/v1")
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry

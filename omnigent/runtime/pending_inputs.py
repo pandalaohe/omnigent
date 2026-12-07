@@ -1491,6 +1491,7 @@ def resolve_matching_text(
                         _matches_forwarded_blocks(
                             entry.content, exact_needle, attempt_id=attempt_id
                         )
+                        or _matches_injected_prefix(entry, exact_needle, attempt_id=attempt_id)
                         if _content_text(entry.content).strip()
                         else _attachment_count(entry.content) == count
                     )
@@ -1807,14 +1808,26 @@ def _matches_late_content(
     )
 
 
-def _matches_injected_prefix(entry: _Entry, mirror: str) -> bool:
+def matches_injected_prefix_text(prefix: str | None, mirror_text: str) -> bool:
+    """Return True when ``mirror_text`` starts with the collapsed injected prefix."""
+    if not prefix:
+        return False
+    collapsed = _collapse_whitespace(prefix)
+    if not collapsed:
+        return False
+    return _collapse_whitespace(mirror_text).startswith(collapsed + " ")
+
+
+def _matches_injected_prefix(entry: _Entry, mirror: str, *, attempt_id: str | None = None) -> bool:
     """Match a framework prefix followed by the recorded composer content."""
     if not entry.injected_prefix:
         return False
     prefix = _collapse_whitespace(entry.injected_prefix)
     if not mirror.startswith(prefix + " "):
         return False
-    return _matches_forwarded_blocks(entry.content, mirror[len(prefix) :].lstrip())
+    return _matches_forwarded_blocks(
+        entry.content, mirror[len(prefix) :].lstrip(), attempt_id=attempt_id
+    )
 
 
 def _matches_forwarded_blocks(

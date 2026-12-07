@@ -23,23 +23,21 @@ from omnigent.server.attention.hub import (
     split_user_inbox_batches,
 )
 from omnigent.server.attention.reminders import Reminder, ReminderStore
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.attention.star import (
+    _is_owned_live_session,
+    follow_successor,
+    resolve_star_target,
+)
 from omnigent.server.peer_sweeper import PeerSweeper
 from omnigent.server.routes._sessions.helpers import (
     Placement,
     _effective_placement,
     _inherited_placement,
 )
-from omnigent.server.routes.sessions.routes_peer import (
-    effective_owner_id,
-    resolve_succeeded_by,
-)
 from omnigent.server.scheduled.schedule import host_ownership_key
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.task_board.references import ItemRef, parse_ref
 from omnigent.server.task_board.settings import (
     PersonalAttentionSettings,
-    ProjectAttentionSettings,
     normalize_stored_attention,
 )
 from omnigent.stores import ConversationStore
@@ -48,7 +46,6 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_store import TaskBoardStore
-from omnigent.util.session_lifecycle import is_session_closed
 
 _logger = logging.getLogger(__name__)
 
@@ -65,131 +62,6 @@ OwnedHostsFn = Callable[[Sequence[str]], Awaitable[Collection[str]]]
 
 async def _owns_every_host(keys: Sequence[str]) -> Collection[str]:
     return set(keys)
-
-
-def _is_live_session(conv: Conversation | None) -> bool:
-    return (
-        conv is not None
-        and not conv.archived
-        and conv.archived_at is None
-        and not is_session_closed(conv.labels, conv.title)
-    )
-
-
-def _is_owned_live_session(
-    owner: str,
-    conv: Conversation | None,
-    conversation_store: ConversationStore,
-    permission_store: PermissionStore | None,
-) -> bool:
-    if not _is_live_session(conv):
-        return False
-    assert conv is not None
-    if permission_store is None:
-        return True
-    actual = effective_owner_id(conv, conversation_store, permission_store)
-    if actual is None:
-        return owner == RESERVED_USER_LOCAL
-    return actual == owner
-
-
-def follow_successor(
-    conversation_store: ConversationStore,
-    session_id: str,
-    *,
-    owner: str | None = None,
-    permission_store: PermissionStore | None = None,
-) -> str | None:
-    """Follow ``omnigent.succeeded_by`` links and return the final owned live session id."""
-    resolved = resolve_succeeded_by(conversation_store, session_id)
-    conv = conversation_store.get_conversation(resolved)
-    if conv is None or not _is_live_session(conv):
-        return None
-    if owner is not None and not _is_owned_live_session(
-        owner, conv, conversation_store, permission_store
-    ):
-        return None
-    return conv.id
-
-
-def resolve_star_target(
-    owner: str,
-    ref: str,
-    *,
-    task_board_store: TaskBoardStore | None,
-    project_store: ProjectStore | None,
-    conversation_store: ConversationStore,
-    permission_store: PermissionStore | None = None,
-) -> str | None:
-    """Resolve an item reference to an owned live session via coordinator -> newest workedBy."""
-    parsed = parse_ref(ref)
-    if not isinstance(parsed, ItemRef) or task_board_store is None:
-        return None
-    items, _ = task_board_store.read_committed(
-        owner, {parsed.source_id}, refs={(parsed.source_id, parsed.uid)}
-    )
-    if not items:
-        return None
-    item = items[0]
-    worked_by = item.get("omnigent.ai:workedBy")
-    spans = (
-        [entry for entry in worked_by if isinstance(entry, dict)]
-        if isinstance(worked_by, list)
-        else []
-    )
-
-    def _span_session_id(entry: dict[str, Any]) -> str | None:
-        raw = entry.get("session") or entry.get("session_id")
-        if not isinstance(raw, str) or not raw:
-            return None
-        return raw.removeprefix("session:")
-
-    project_id: str | None = None
-    if parsed.source_id == "native":
-        group = item.get("omnigent.ai:group")
-        if isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]:
-            project_id = group["id"]
-    else:
-        for span in reversed(spans):
-            sid = _span_session_id(span)
-            if not sid:
-                continue
-            conv = conversation_store.get_conversation(sid)
-            if (
-                conv is not None
-                and conv.project_id
-                and _is_owned_live_session(owner, conv, conversation_store, permission_store)
-            ):
-                project_id = conv.project_id
-                break
-
-    if project_id and project_store is not None:
-        project = project_store.get(project_id, user_id=owner)
-        if project is None and owner == RESERVED_USER_LOCAL:
-            project = project_store.get(project_id, user_id=None)
-        if project is not None:
-            raw_att = (project.config or {}).get("orchestration", {}).get("attention") or {}
-            settings = ProjectAttentionSettings.model_validate(raw_att)
-            if settings.coordinator_session_id:
-                live_coord = follow_successor(
-                    conversation_store,
-                    settings.coordinator_session_id,
-                    owner=owner,
-                    permission_store=permission_store,
-                )
-                if live_coord is not None:
-                    return live_coord
-
-    for span in reversed(spans):
-        sid = _span_session_id(span)
-        if not sid:
-            continue
-        live = follow_successor(
-            conversation_store, sid, owner=owner, permission_store=permission_store
-        )
-        if live is not None:
-            return live
-    return None
 
 
 def effective_host_id(
@@ -402,6 +274,9 @@ class AttentionDispatcher:
         ts = self._clock() if now is None else float(now)
         stats = {
             "reminders_fired": 0,
+            "conditions_fired": 0,
+            "stalls_enqueued": 0,
+            "done_unticked_enqueued": 0,
             "batches_delivered": 0,
             "batches_deferred": 0,
             "batches_failed": 0,
@@ -412,6 +287,36 @@ class AttentionDispatcher:
             self._hub.expire_stale, ts, all_workspaces=self._all_workspaces
         )
         stats["reminders_fired"] = await self._process_due_reminders(ts)
+
+        from omnigent.server.attention.conditions import evaluate_tick_conditions
+        from omnigent.server.attention.stall import evaluate_stalls_and_done_unticked_tick
+
+        stats["conditions_fired"] = await evaluate_tick_conditions(
+            reminders=self._reminders,
+            task_board_store=self._task_board_store,
+            conversation_store=self._conversation_store,
+            permission_store=self._permission_store,
+            inbox_item_store=self._inbox_item_store,
+            user_preferences_store=self._user_preferences_store,
+            owned_hosts=self._owned_hosts,
+            target_host_key=self._target_host_key,
+            now=ts,
+            all_workspaces=self._all_workspaces,
+        )
+        stall_stats = await evaluate_stalls_and_done_unticked_tick(
+            hub=self._hub,
+            task_board_store=self._task_board_store,
+            project_store=self._project_store,
+            conversation_store=self._conversation_store,
+            permission_store=self._permission_store,
+            user_preferences_store=self._user_preferences_store,
+            owned_hosts=self._owned_hosts,
+            target_host_key=self._target_host_key,
+            now=ts,
+            all_workspaces=self._all_workspaces,
+        )
+        stats["stalls_enqueued"] = stall_stats["stalls_enqueued"]
+        stats["done_unticked_enqueued"] = stall_stats["done_unticked_enqueued"]
 
         grouped: dict[tuple[int, str, str], list[str]] = defaultdict(list)
         after: tuple[float, float, str] | None = None

@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -340,6 +340,14 @@ def compute_next_due_at(
     return None
 
 
+def _condition_delivery_ref(reminder: Reminder) -> str | None:
+    if reminder.ref is not None:
+        return reminder.ref
+    if reminder.condition_kind in {"item_closed", "item_progress", "checklist_complete"}:
+        return reminder.condition_ref
+    return None
+
+
 class ReminderStore:
     """Persistent reminder CRUD and CAS tick progression."""
 
@@ -667,6 +675,215 @@ class ReminderStore:
             )
 
         return run_write_transaction(self._writes, "attention_reminder_advance", write)
+
+    def list_active_event_conditions(
+        self,
+        owner: str,
+        condition_ref: str,
+        *,
+        kinds: Collection[str] | None = None,
+    ) -> builtins.list[Reminder]:
+        """List active event-driven (non-interval) condition reminders for ``condition_ref``."""
+        workspace_id = current_workspace_id()
+        with self._reads("attention_condition_list_by_ref") as session:
+            stmt = select(SqlAttentionReminder).where(
+                SqlAttentionReminder.workspace_id == workspace_id,
+                SqlAttentionReminder.owner_id == owner,
+                SqlAttentionReminder.active.is_(True),
+                SqlAttentionReminder.condition_ref == condition_ref,
+                SqlAttentionReminder.next_due_at.is_(None),
+            )
+            if kinds is not None:
+                stmt = stmt.where(SqlAttentionReminder.condition_kind.in_(sorted(kinds)))
+            else:
+                stmt = stmt.where(SqlAttentionReminder.condition_kind.is_not(None))
+            stmt = stmt.order_by(SqlAttentionReminder.created_at, SqlAttentionReminder.id)
+            return [_to_reminder(row) for row in session.scalars(stmt)]
+
+    def list_due_interval_conditions(
+        self,
+        now: float,
+        *,
+        all_workspaces: bool = True,
+        limit: int = 200,
+        after: tuple[float, str] | None = None,
+    ) -> builtins.list[Reminder]:
+        """List active interval-polled condition reminders whose ``next_due_at <= now``."""
+        with self._reads("attention_condition_list_due_interval") as session:
+            stmt = select(SqlAttentionReminder).where(
+                SqlAttentionReminder.active.is_(True),
+                SqlAttentionReminder.condition_kind.is_not(None),
+                SqlAttentionReminder.next_due_at.is_not(None),
+                SqlAttentionReminder.next_due_at <= now,
+            )
+            if not all_workspaces:
+                stmt = stmt.where(SqlAttentionReminder.workspace_id == current_workspace_id())
+            if after is not None:
+                after_due, after_id = after
+                stmt = stmt.where(
+                    or_(
+                        SqlAttentionReminder.next_due_at > after_due,
+                        and_(
+                            SqlAttentionReminder.next_due_at == after_due,
+                            SqlAttentionReminder.id > after_id,
+                        ),
+                    )
+                )
+            stmt = stmt.order_by(SqlAttentionReminder.next_due_at, SqlAttentionReminder.id).limit(
+                limit
+            )
+            return [_to_reminder(row) for row in session.scalars(stmt)]
+
+    def list_active_session_idle_conditions(
+        self,
+        *,
+        all_workspaces: bool = True,
+        limit: int = 200,
+        after_id: str | None = None,
+    ) -> builtins.list[Reminder]:
+        """List active non-interval ``session_idle`` condition reminders evaluated on the tick."""
+        with self._reads("attention_condition_list_session_idle") as session:
+            stmt = select(SqlAttentionReminder).where(
+                SqlAttentionReminder.active.is_(True),
+                SqlAttentionReminder.condition_kind == "session_idle",
+                SqlAttentionReminder.next_due_at.is_(None),
+            )
+            if not all_workspaces:
+                stmt = stmt.where(SqlAttentionReminder.workspace_id == current_workspace_id())
+            if after_id is not None:
+                stmt = stmt.where(SqlAttentionReminder.id > after_id)
+            stmt = stmt.order_by(SqlAttentionReminder.id).limit(limit)
+            return [_to_reminder(row) for row in session.scalars(stmt)]
+
+    def advance_interval_condition(
+        self,
+        reminder: Reminder,
+        *,
+        matched: bool,
+        now: float,
+        window_minutes: int = 30,
+    ) -> Delivery | None:
+        """Advance an interval-polled condition by CAS and enqueue one delivery when matched."""
+        if reminder.next_due_at is None or reminder.condition_kind is None:
+            return None
+        occurrence = reminder.next_due_at
+        repeat = bool(reminder.when.get("repeat"))
+        if matched and not repeat:
+            new_next: float | None = None
+            new_active = False
+        else:
+            new_next = compute_next_due_at(
+                reminder.when,
+                after=now,
+                created_at=reminder.created_at,
+                previous_due_at=occurrence,
+            )
+            new_active = new_next is not None
+        slot = window_slot(now, window_minutes)
+        dedupe_key = f"condition:{reminder.id}:{int(occurrence)}"
+        ref_value = _condition_delivery_ref(reminder)
+
+        def write(session: Session) -> Delivery | None:
+            result = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(SqlAttentionReminder)
+                    .where(
+                        SqlAttentionReminder.workspace_id == reminder.workspace_id,
+                        SqlAttentionReminder.id == reminder.id,
+                        SqlAttentionReminder.active.is_(True),
+                        SqlAttentionReminder.next_due_at == occurrence,
+                    )
+                    .values(next_due_at=new_next, active=new_active, updated_at=now)
+                ),
+            )
+            if int(result.rowcount or 0) != 1 or not matched:
+                return None
+            return self.hub.enqueue_in_session(
+                session,
+                owner=reminder.owner_id,
+                target=reminder.target,
+                kind="condition",
+                text=reminder.text,
+                ref=ref_value,
+                due_at=now,
+                window_at=slot,
+                urgency="normal",
+                mode="wake",
+                dedupe_key=dedupe_key,
+                reminder_id=reminder.id,
+                created_actor=reminder.created_actor,
+                now=now,
+            )
+
+        return run_write_transaction(self._writes, "attention_condition_advance", write)
+
+    def fire_event_condition(
+        self,
+        reminder: Reminder,
+        *,
+        dedupe_key: str,
+        now: float,
+        window_minutes: int = 30,
+    ) -> Delivery | None:
+        """Fire an event-driven condition atomically, deactivating unless ``repeat`` is True."""
+        repeat = bool(reminder.when.get("repeat"))
+        slot = window_slot(now, window_minutes)
+        ref_value = _condition_delivery_ref(reminder)
+
+        def write(session: Session) -> Delivery | None:
+            if not repeat:
+                result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(SqlAttentionReminder)
+                        .where(
+                            SqlAttentionReminder.workspace_id == reminder.workspace_id,
+                            SqlAttentionReminder.id == reminder.id,
+                            SqlAttentionReminder.active.is_(True),
+                        )
+                        .values(active=False, next_due_at=None, updated_at=now)
+                    ),
+                )
+                if int(result.rowcount or 0) != 1:
+                    return None
+            else:
+                still_active = session.scalar(
+                    select(SqlAttentionReminder.id).where(
+                        SqlAttentionReminder.workspace_id == reminder.workspace_id,
+                        SqlAttentionReminder.id == reminder.id,
+                        SqlAttentionReminder.active.is_(True),
+                    )
+                )
+                if still_active is None:
+                    return None
+                existing = session.scalar(
+                    select(SqlAttentionDelivery.id).where(
+                        SqlAttentionDelivery.workspace_id == reminder.workspace_id,
+                        SqlAttentionDelivery.owner_id == reminder.owner_id,
+                        SqlAttentionDelivery.dedupe_key == dedupe_key,
+                    )
+                )
+                if existing is not None:
+                    return None
+            return self.hub.enqueue_in_session(
+                session,
+                owner=reminder.owner_id,
+                target=reminder.target,
+                kind="condition",
+                text=reminder.text,
+                ref=ref_value,
+                due_at=now,
+                window_at=slot,
+                urgency="normal",
+                mode="wake",
+                dedupe_key=dedupe_key,
+                reminder_id=reminder.id,
+                created_actor=reminder.created_actor,
+                now=now,
+            )
+
+        return run_write_transaction(self._writes, "attention_condition_fire", write)
 
     def move_target(
         self,
