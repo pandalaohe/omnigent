@@ -38,10 +38,13 @@ _logger = logging.getLogger(__name__)
 
 _CPU_WINDOW_SHORT_S = 10.0
 _CPU_WINDOW_LONG_S = 60.0
-_CPU_PRUNE_AGE_S = 60.5
+_CPU_WINDOW_MAX_S = 120.0
+_CPU_PRUNE_AGE_S = 120.5
 
 _GPU_WINDOW_S = 12.5
-_GPU_MAX_AGE_S = 15.0
+# Keep the latest GPU sample fresh across the 15 s idle poll interval plus
+# probe timeout and scheduling jitter; stale after ~2 missed idle polls.
+_GPU_MAX_AGE_S = 35.0
 _GPU_QUERY_ARGS = (
     "--query-gpu=utilization.gpu,memory.used,memory.total",
     "--format=csv,noheader,nounits",
@@ -124,7 +127,7 @@ class HostTelemetrySampler:
         self._prev_cpu: tuple[float, float] | None = None
         self._last_cpu_mono: float | None = None
         # Each item is ``(end_mono, cpu_pct, dt_s)``; weighted by interval overlap.
-        self._cpu_samples: deque[tuple[float, float, float]] = deque(maxlen=120)
+        self._cpu_samples: deque[tuple[float, float, float]] = deque(maxlen=240)
         self._reading_at: float | None = None
         self._mem_used = 0
         self._mem_total = 0
@@ -202,14 +205,30 @@ class HostTelemetrySampler:
             self._mem_total = mem_total
             self._mem_pct = mem_pct
 
-    def record_gpu_sample(self, now_mono: float, sample: GpuSnapshot | None) -> None:
-        """Append one GPU reading (or prune stale readings when *sample* is ``None``)."""
+    def record_gpu_sample(
+        self, now_mono: float, sample: GpuSnapshot | None, *, clear: bool = False
+    ) -> None:
+        """Append one GPU reading, or retain the latest reading across transient failures."""
         with self._gpu_lock:
+            if clear:
+                self._gpu_samples.clear()
+                return
             if sample is not None:
                 self._gpu_samples.append((now_mono, sample))
-            cutoff = now_mono - _GPU_WINDOW_S
+                cutoff = now_mono - _GPU_WINDOW_S
+            else:
+                # Transient probe failure: keep the latest good reading through _GPU_MAX_AGE_S.
+                cutoff = now_mono - _GPU_MAX_AGE_S
             while self._gpu_samples and self._gpu_samples[0][0] < cutoff:
                 self._gpu_samples.popleft()
+
+    def cpu_window_mean(self, now_mono: float, window_s: float) -> float | None:
+        """Return the duration-weighted CPU % mean over ``min(window_s, 120 s)``."""
+        bounded = min(_CPU_WINDOW_MAX_S, max(1.0, window_s))
+        with self._lock:
+            self._prune_cpu(now_mono)
+            mean, _ = self._window_mean(now_mono, bounded)
+        return mean
 
     def refresh_user_idle(self) -> float | None:
         """Refresh and return seconds since last user keyboard/mouse input."""

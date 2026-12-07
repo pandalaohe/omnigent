@@ -507,13 +507,18 @@ _ORPHAN_REAP_INTERVAL_S = 2.0
 _RUNNER_LOG_RUNAWAY_INTERVAL_S = 300.0
 
 # Resource-snapshot cadence: idle, and while the server holds a sampling
-# lease for a viewer.
-_RESOURCE_SNAPSHOT_INTERVAL_S = 60.0
+# lease for a viewer. Idle intervals are lengthened moderately to reduce
+# steady-state host CPU and disk I/O while keeping alerts and local test gates
+# responsive (presence escalation still runs at 1 Hz and publishes <= 2 s).
+_RESOURCE_SNAPSHOT_INTERVAL_S = 120.0
 _RESOURCE_SNAPSHOT_FAST_INTERVAL_S = 10.0
+_RESOURCE_SNAPSHOT_RETRY_INTERVAL_S = 15.0
 _TELEMETRY_TICK_INTERVAL_S = 1.0
-_HOST_LOAD_PUBLISH_INTERVAL_S = 5.0
+_HOST_LOAD_PUBLISH_INTERVAL_S = 10.0
+_HOST_LOAD_PUBLISH_RETRY_INTERVAL_S = 2.0
 _TELEMETRY_SHUTDOWN_DRAIN_S = 2.0
-_GPU_POLL_INTERVAL_S = 5.0
+_GPU_POLL_FAST_INTERVAL_S = 5.0
+_GPU_POLL_IDLE_INTERVAL_S = 15.0
 _GPU_BACKOFF_INTERVAL_S = 60.0
 _GPU_FAILURES_BEFORE_BACKOFF = 3
 _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S = 10.0
@@ -1695,6 +1700,7 @@ class HostProcess:
         self._resource_fast_until = 0.0
         self._resource_fast_interval_s = _RESOURCE_SNAPSHOT_FAST_INTERVAL_S
         self._resource_wake = asyncio.Event()
+        self._gpu_wake = asyncio.Event()
         self._resource_updated = asyncio.Event()
         self._resource_latest: str | None = None
         self._load_state = LevelState()
@@ -7317,7 +7323,7 @@ class HostProcess:
                 await ws.send(self._resource_latest)
 
     async def _resource_publisher_loop(self) -> None:
-        """Run 1 Hz telemetry, 5 s local load publish, and 10 s/60 s WS snapshots.
+        """Run 1 Hz telemetry, 10 s local load publish, and 10 s/120 s WS snapshots.
 
         Telemetry ticks and local ``host-load.json`` writes run on a dedicated
         single-worker ``_telemetry_executor`` (the sole file-write owner) while
@@ -7356,6 +7362,7 @@ class HostProcess:
         ) -> None:
             nonlocal last_snapshot_at, next_snapshot, snapshot_task
             nonlocal snapshot_urgent, snapshot_lease_woke
+            snapshot_ok = False
             try:
                 latest = await loop.run_in_executor(
                     self._resource_executor_for(),
@@ -7366,15 +7373,18 @@ class HostProcess:
                     False,
                     False,
                 )
-                self._resource_latest = latest
-                self._resource_updated.set()
+                snapshot_ok = bool(getattr(self, "_last_snapshot_ok", True))
+                if snapshot_ok:
+                    self._resource_latest = latest
+                    self._resource_updated.set()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 _logger.debug("Host resource snapshot sampling failed", exc_info=True)
             finally:
                 done_mono = time.monotonic()
-                last_snapshot_at = done_mono
+                if snapshot_ok:
+                    last_snapshot_at = done_mono
                 if snapshot_lease_woke:
                     next_snapshot = done_mono
                     snapshot_lease_woke = False
@@ -7384,6 +7394,10 @@ class HostProcess:
                         done_mono, last_snapshot_at + _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S
                     )
                     snapshot_urgent = False
+                elif not snapshot_ok:
+                    next_snapshot = done_mono + min(
+                        self._resource_interval(), _RESOURCE_SNAPSHOT_RETRY_INTERVAL_S
+                    )
                 else:
                     next_snapshot = done_mono + self._resource_interval()
                 snapshot_task = None
@@ -7420,7 +7434,11 @@ class HostProcess:
                             next_publish = (
                                 next_tick
                                 if pending_transition_publish
-                                else now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                                else now_mono
+                                + min(
+                                    _HOST_LOAD_PUBLISH_INTERVAL_S,
+                                    _HOST_LOAD_PUBLISH_RETRY_INTERVAL_S,
+                                )
                             )
                         if level_changed:
                             if snapshot_task is not None:
@@ -7454,10 +7472,16 @@ class HostProcess:
                         next_publish = (
                             next_tick
                             if pending_transition_publish
-                            else now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                            else now_mono
+                            + min(
+                                _HOST_LOAD_PUBLISH_INTERVAL_S,
+                                _HOST_LOAD_PUBLISH_RETRY_INTERVAL_S,
+                            )
                         )
                     if snapshot_task is None and next_snapshot <= now_mono:
-                        next_snapshot = now_mono + self._resource_interval()
+                        next_snapshot = now_mono + min(
+                            self._resource_interval(), _RESOURCE_SNAPSHOT_RETRY_INTERVAL_S
+                        )
 
                 now_mono = time.monotonic()
                 next_due = (
@@ -7617,6 +7641,38 @@ class HostProcess:
             self._gpu_executor = executor
         return executor
 
+    async def _wait_gpu_delay(self, delay: float, *, wakeable: bool) -> None:
+        """Sleep *delay* seconds; when *wakeable*, a viewer lease interrupts immediately."""
+        if not wakeable:
+            await asyncio.sleep(delay)
+            return
+        self._gpu_wake.clear()
+        sleep_task = asyncio.create_task(asyncio.sleep(delay))
+        wake_task = asyncio.create_task(self._gpu_wake.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (sleep_task, wake_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise
+            for task in done:
+                task.result()
+        except asyncio.CancelledError:
+            for task in (sleep_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            for task in (sleep_task, wake_task):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
+
     async def _gpu_poll_loop(self) -> None:
         """Discover and poll ``nvidia-smi`` independently of the 1 Hz CPU publisher.
 
@@ -7639,12 +7695,9 @@ class HostProcess:
                 except Exception:
                     _logger.debug("nvidia-smi discovery failed", exc_info=True)
                     self._gpu_consecutive_failures += 1
-                    delay = (
-                        _GPU_BACKOFF_INTERVAL_S
-                        if self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
-                        else _GPU_POLL_INTERVAL_S
-                    )
-                    await asyncio.sleep(delay)
+                    in_backoff = self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
+                    delay = _GPU_BACKOFF_INTERVAL_S if in_backoff else self._gpu_poll_interval()
+                    await self._wait_gpu_delay(delay, wakeable=not in_backoff)
                     continue
                 self._gpu_binary_checked = True
                 self._gpu_binary = binary
@@ -7670,20 +7723,17 @@ class HostProcess:
             done_mono = time.monotonic()
             if missing:
                 self._gpu_disabled = True
-                self._telemetry.record_gpu_sample(done_mono, None)
+                self._telemetry.record_gpu_sample(done_mono, None, clear=True)
                 return
             self._telemetry.record_gpu_sample(done_mono, sample)
             if sample is not None:
                 self._gpu_consecutive_failures = 0
-                delay = _GPU_POLL_INTERVAL_S
+                await self._wait_gpu_delay(self._gpu_poll_interval(), wakeable=True)
             else:
                 self._gpu_consecutive_failures += 1
-                delay = (
-                    _GPU_BACKOFF_INTERVAL_S
-                    if self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
-                    else _GPU_POLL_INTERVAL_S
-                )
-            await asyncio.sleep(delay)
+                in_backoff = self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
+                delay = _GPU_BACKOFF_INTERVAL_S if in_backoff else self._gpu_poll_interval()
+                await self._wait_gpu_delay(delay, wakeable=not in_backoff)
 
     def _publish_local_load(self) -> bool:
         """Refresh idle, classify level, and write ``run/host-load.json`` (schema v2)."""
@@ -7926,6 +7976,7 @@ class HostProcess:
             zygote_pid=zygote_pid,
             interval_s=interval_s,
         )
+        self._last_snapshot_ok = bool(getattr(sampler, "last_sample_ok", True))
         if not classify and not publish:
             # Publisher loop already classified from the shared telemetry reading
             # and fed POSIX LevelState buckets; reuse that report unless its
@@ -8082,6 +8133,12 @@ class HostProcess:
         if time.monotonic() < self._resource_fast_until:
             return self._resource_fast_interval_s
         return _RESOURCE_SNAPSHOT_INTERVAL_S
+
+    def _gpu_poll_interval(self) -> float:
+        """Current GPU poll cadence: fast while a viewer lease holds, else idle."""
+        if time.monotonic() < self._resource_fast_until:
+            return _GPU_POLL_FAST_INTERVAL_S
+        return _GPU_POLL_IDLE_INTERVAL_S
 
     def _raise_connection_error(self, frame: HostConnectionErrorFrame) -> None:
         """Raise the lifecycle exception requested by a server error frame."""
@@ -8617,6 +8674,7 @@ class HostProcess:
             self._resource_fast_interval_s = float(min(60, max(10, frame.interval_s)))
             if not was_fast:
                 self._resource_wake.set()
+                self._gpu_wake.set()
         elif isinstance(frame, (HostImportLocalFrame, HostImportLocalByIdFrame)):
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.

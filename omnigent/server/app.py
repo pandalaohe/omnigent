@@ -3106,9 +3106,12 @@ def create_app(
 
             async def _system_status_fast_loop() -> None:
                 while True:
-                    await asyncio.sleep(10.0)
                     try:
-                        for workspace_id, host_id in system_status_hub.fast_hosts(time.time()):
+                        hosts = system_status_hub.fast_hosts(time.time())
+                        if not hosts:
+                            await system_status_hub.wait_for_viewer()
+                            continue
+                        for workspace_id, host_id in hosts:
                             conn = host_registry.get(host_id, workspace_id=workspace_id)
                             if (
                                 conn is None
@@ -3128,6 +3131,7 @@ def create_app(
                         raise
                     except Exception:
                         _logger.exception("system-status fast-mode loop failed; continuing")
+                    await asyncio.sleep(10.0)
 
             system_status_tick_task = asyncio.create_task(
                 _system_status_tick_loop(), name="system-status-tick"
