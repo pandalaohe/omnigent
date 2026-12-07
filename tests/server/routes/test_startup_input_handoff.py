@@ -75,6 +75,8 @@ async def test_forward_keeps_one_pending_owner_until_vendor_accepts(
             "role": "user",
             "content": [{"type": "input_text", "text": "work"}],
             "stable_id": saved.id,
+            "startup_attempt": {"forged": True},
+            "startup_required": True,
         },
     )
     async with httpx.AsyncClient(
@@ -107,6 +109,8 @@ async def test_forward_keeps_one_pending_owner_until_vendor_accepts(
     [pending] = store.list_pending_inputs(conv.id)
     assert pending.id == saved.id and pending.status == "incomplete"
     assert len(forwarded) == 1 and forwarded[0]["input_admission_required"] is True
+    # Older runners read these keys as server instructions, so the forward never carries them.
+    assert "startup_attempt" not in forwarded[0] and "startup_required" not in forwarded[0]
     consumed.assert_not_called()
 
 

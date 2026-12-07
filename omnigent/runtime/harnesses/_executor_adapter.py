@@ -94,11 +94,6 @@ from omnigent.startup_protocol import ContextEvidenceV2, unknown_context_evidenc
 
 _logger = logging.getLogger(__name__)
 
-
-class TurnAlreadyActive(RuntimeError):
-    """A turn arrived while another is still running; the running turn is left untouched."""
-
-
 # Observed tool calls use "in_progress" (distinct from "action_required" for server-dispatched).
 _OBSERVED_TOOL_CALL_STATUS = "in_progress"
 _COMPLETED_TOOL_CALL_STATUS = "completed"
@@ -306,7 +301,7 @@ class ExecutorAdapter(HarnessApp):
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
         if self._turn_active:
-            raise TurnAlreadyActive(f"{self._harness_label} query already active")
+            raise RuntimeError(f"{self._harness_label} query already active")
         self._turn_active = True
         try:
             await self._run_admitted_turn(request, ctx)
@@ -744,8 +739,6 @@ class ExecutorAdapter(HarnessApp):
             if self._executor is not None:
                 await self._executor.interrupt_session(self._session_key)
         except BaseException as exc:
-            if isinstance(exc, TurnAlreadyActive):
-                clean_exit = True
             _turn_outcome = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             if input_identity and not input_outcome_logged:
                 log_input_event(

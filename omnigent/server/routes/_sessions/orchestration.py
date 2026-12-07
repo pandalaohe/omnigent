@@ -260,6 +260,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
     _MODEL_TOKEN_KEYS,
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
+    _RETIRED_SERVER_OWNED_EVENT_KEYS,
     _RUNNER_FORWARD_TIMEOUT,
     _RUNNER_RELAY_READY_TIMEOUT_S,
     _RUNNER_SESSION_INIT_TIMEOUT_S,
@@ -12185,6 +12186,8 @@ async def _forward_event_to_runner(
             turn_id="recovery_turn_" + uuid.uuid4().hex,
         )
     runner_body.pop("input_generation", None)
+    for retired_key in _RETIRED_SERVER_OWNED_EVENT_KEYS:
+        runner_body.pop(retired_key, None)
     runner_body.pop("_input_admission_required", None)
     runner_body.pop("_runtime_notice", None)
     runner_body.pop("runtime_notice", None)

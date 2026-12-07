@@ -1030,7 +1030,7 @@ def _bind_codex_inventory_client(
     backend: CodexNativeAppServer | None,
     client: CodexAppServerClient | None,
     *,
-    incarnation_id: str | None,
+    incarnation_id: str | None = None,
 ) -> None:
     """Observe the forwarder's existing client without taking over its lifecycle."""
     from omnigent.harnesses.codex_native.app_server import (
@@ -6751,7 +6751,6 @@ async def _auto_create_codex_terminal(
     session_init: RunnerSessionInitEnvelope | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
     global_instructions: str | None = None,
-    startup_required: bool = False,
     fallback_permission_args: Sequence[str] | None = None,
 ) -> SessionResourceView:
     """
@@ -7478,7 +7477,6 @@ async def _auto_create_codex_terminal(
     _AUTO_CODEX_APP_SERVERS[session_id] = app_server
     _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
 
-    inventory_incarnation_id = app_server.resident_incarnation_id if startup_required else None
     event_client = CodexAppServerClient(
         ws_url=codex_ws_url,
         client_name="omnigent-codex-native-auto",
@@ -7716,7 +7714,6 @@ async def _auto_create_codex_terminal(
                 codex_home=codex_home,
                 workspace=workspace,
                 event_client=event_client,
-                inventory_incarnation_id=inventory_incarnation_id,
                 app_server=app_server,
                 terminal_instance=terminal_instance,
                 routing_summary=_codex_launch.summary,
@@ -7737,7 +7734,6 @@ async def _auto_create_codex_terminal(
                 codex_ws_url=codex_ws_url,
                 thread_id=launch_config.external_session_id,
                 client=retained_resume_client,
-                inventory_incarnation_id=inventory_incarnation_id,
                 app_server=app_server,
                 terminal_instance=terminal_instance,
                 subagent_router=_codex_router,
@@ -8022,15 +8018,11 @@ async def _codex_discover_thread_and_forward(
     apply_plan_mode: Callable[[str], Awaitable[None]] | None = None,
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
-    inventory_incarnation_id: str | None = None,
     unlisted_model: str | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> None:
     """
     Adopt the fresh Codex TUI's thread, then mirror it into the Omnigent session.
-
-    Inventory binding requires an admission-enabled incarnation captured before
-    connecting the client; None leaves transport metadata and bindings untouched.
 
     Runs as a background task spawned by :func:`_auto_create_codex_terminal`
     so session creation never blocks on TUI startup. Waits for the fresh TUI
@@ -8137,9 +8129,7 @@ async def _codex_discover_thread_and_forward(
     sign_in_recorded = False
     cancelled = False
     try:
-        _bind_codex_inventory_client(
-            session_id, app_server, event_client, incarnation_id=inventory_incarnation_id
-        )
+        _bind_codex_inventory_client(session_id, app_server, event_client)
         while True:
             try:
                 if login_required or startup_pending_recorded:
@@ -8491,15 +8481,11 @@ async def _codex_forward_known_thread(
     app_server: CodexNativeAppServer | None = None,
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
-    inventory_incarnation_id: str | None = None,
     terminal_instance: TerminalInstance | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> None:
     """
     Forward a runner-owned Codex terminal that resumes an existing thread.
-
-    Inventory binding requires an admission-enabled incarnation captured before
-    preloading the client; None leaves transport metadata and bindings untouched.
 
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param bridge_dir: Native Codex bridge directory for this session.
@@ -8532,9 +8518,7 @@ async def _codex_forward_known_thread(
     owner = _track_codex_forwarder(session_id, subagent_router, turn_router, terminal_instance)
     cancelled = False
     try:
-        _bind_codex_inventory_client(
-            session_id, app_server, client, incarnation_id=inventory_incarnation_id
-        )
+        _bind_codex_inventory_client(session_id, app_server, client)
         server_url = _required_runner_env("RUNNER_SERVER_URL")
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None

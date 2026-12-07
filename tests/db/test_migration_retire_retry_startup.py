@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 from alembic import command
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
+
+_MIGRATION = importlib.import_module(
+    "omnigent.db.migrations.versions.a85c20261207_retire_retry_chains_and_startup_store"
+)
 
 _PREVIOUS = "a84c20261207"
 _TARGET = "a85c20261207"
@@ -20,6 +29,18 @@ _RETIRED = {
     "session_startup_budgets",
 }
 _KEPT = {"subagent_retry_inputs", "subagent_retry_controls"}
+_JOURNAL = "a51c20261029"
+_BEFORE_JOURNAL = "f3c914a721ab"
+_RECEIPT_ROWS = {
+    "subagent_retry_inputs": (
+        "INSERT INTO subagent_retry_inputs "
+        "(input_id, target_id, kind, attempt, state, payload, version) "
+        "VALUES ('input-1', :id, 'human', 0, 'prepared', '{}', 0)"
+    ),
+    "subagent_retry_controls": (
+        "INSERT INTO subagent_retry_controls (child_id, generation) VALUES (:id, 1)"
+    ),
+}
 _INDEXES = {
     "subagent_retry_chains": {"ix_retry_chains_parent_phase"},
     "subagent_retry_finals": {"ix_retry_finals_parent_drain"},
@@ -92,6 +113,69 @@ def test_migration_resumes_after_partial_runs(tmp_path: Path) -> None:
                 sa.text("UPDATE alembic_version SET version_num = :rev"), {"rev": _TARGET}
             )
         _migrate(uri, engine, _PREVIOUS, down=True)
+        _assert_restored(engine)
+    finally:
+        engine.dispose()
+        clear_engine_cache()
+
+
+def _downgrade_as_mysql(
+    uri: str, engine: sa.Engine, destination: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run a85's downgrade under a MySQL-named dialect; the DDL itself stays SQLite's."""
+    script = ScriptDirectory.from_config(_build_alembic_config(uri))
+    # a82's shared preflight has its own MySQL-only checks; isolate a85's own.
+    monkeypatch.setattr(_MIGRATION, "preflight_mysql_deep_downgrade", lambda: None)
+    with engine.begin() as conn:
+        context = MigrationContext.configure(
+            conn,
+            opts={"script": script, "starting_heads": (_TARGET,), "destination_rev": destination},
+        )
+        monkeypatch.setattr(context.dialect, "name", "mysql")
+        with Operations.context(context):
+            _MIGRATION.downgrade()
+
+
+@pytest.mark.parametrize("table", sorted(_RECEIPT_ROWS))
+@pytest.mark.parametrize(
+    ("destination", "refused"),
+    [(_BEFORE_JOURNAL, True), (_JOURNAL, False)],
+    ids=["through-journal", "stops-above-journal"],
+)
+def test_mysql_downgrade_refuses_retained_receipts_before_any_ddl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    destination: str,
+    refused: bool,
+) -> None:
+    uri = f"sqlite:///{tmp_path / 'retire-mysql.db'}"
+    engine = sa.create_engine(uri)
+    try:
+        _migrate(uri, engine, _TARGET)
+        with engine.begin() as conn:
+            conn.execute(sa.text(_RECEIPT_ROWS[table]), {"id": b"\x01" * 16})
+
+        if refused:
+            with pytest.raises(RuntimeError, match="Retry journal contains receipts"):
+                _downgrade_as_mysql(uri, engine, destination, monkeypatch)
+            assert not _RETIRED & set(sa.inspect(engine).get_table_names())
+        else:
+            _downgrade_as_mysql(uri, engine, destination, monkeypatch)
+            _assert_restored(engine)
+    finally:
+        engine.dispose()
+        clear_engine_cache()
+
+
+def test_mysql_downgrade_through_journal_proceeds_without_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri = f"sqlite:///{tmp_path / 'retire-mysql-empty.db'}"
+    engine = sa.create_engine(uri)
+    try:
+        _migrate(uri, engine, _TARGET)
+        _downgrade_as_mysql(uri, engine, _BEFORE_JOURNAL, monkeypatch)
         _assert_restored(engine)
     finally:
         engine.dispose()

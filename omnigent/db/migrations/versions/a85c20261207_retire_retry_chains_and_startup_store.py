@@ -10,6 +10,8 @@ The per-host startup admission store is removed: ``session_startups`` and
 
 Downgrade recreates the dropped tables empty in their final shape; the startup
 store recreated its budget rows on demand.
+A MySQL downgrade below ``a51c20261029`` is refused up front while the retained
+tables hold receipts, because a51 would refuse only after the DDL had committed.
 
 Revision ID: a85c20261207
 Revises: a84c20261207
@@ -43,6 +45,9 @@ DROPPED_TABLES = (
     "session_startups",
     "session_startup_budgets",
 )
+# a51c20261029 refuses to downgrade while these retained tables hold receipts.
+_RETRY_JOURNAL_REVISION = "a51c20261029"
+_RETAINED_RECEIPT_TABLES = ("subagent_retry_inputs", "subagent_retry_controls")
 
 
 def _existing_tables() -> set[str] | None:
@@ -218,9 +223,35 @@ def _create_startup_tables(tables: set[str] | None, indexes: dict[str, set[str]]
     )
 
 
+def _preflight_mysql_retry_journal_downgrade() -> None:
+    """Refuse before any DDL when a deeper MySQL downgrade would end in a51's refusal."""
+    migration_context = op.get_context()
+    if migration_context.as_sql or migration_context.dialect.name != "mysql":
+        return
+    script = migration_context.script
+    if (
+        script is None
+        or not {"destination_rev", "starting_heads"} <= migration_context.opts.keys()
+    ):
+        raise RuntimeError("cannot validate retry journal downgrade target")
+    steps = script.iterate_revisions(
+        migration_context.opts["starting_heads"],
+        migration_context.opts["destination_rev"],
+        select_for_downgrade=True,
+    )
+    if not any(step.revision == _RETRY_JOURNAL_REVISION for step in steps):
+        return
+    connection = op.get_bind()
+    for name in _RETAINED_RECEIPT_TABLES:
+        table = sa.table(name, sa.column("workspace_id"))
+        if connection.execute(sa.select(table.c.workspace_id).limit(1)).first():
+            raise RuntimeError("Retry journal contains receipts; retain its additive schema.")
+
+
 def downgrade() -> None:
     """Recreate the retired tables empty in their final shape, resuming a partial run."""
     preflight_mysql_deep_downgrade()
+    _preflight_mysql_retry_journal_downgrade()
     with sqlite_ddl_savepoint("sp_a85c20261207_downgrade"):
         tables = _existing_tables()
         indexes: dict[str, set[str]] = {}

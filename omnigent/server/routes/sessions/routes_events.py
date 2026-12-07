@@ -222,6 +222,7 @@ from omnigent.server.routes._sessions.common import (
     _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S,
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
+    _RETIRED_SERVER_OWNED_EVENT_KEYS,
     _RETRY_SESSION_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
@@ -785,6 +786,7 @@ def _is_batchable_external_item(event: SessionEventInput) -> bool:
         or event.tools
         # A child-history recovery item keeps its per-entry replay-cursor checks.
         or "recovery_after" in event.data
+        or any(key in event.data for key in _RETIRED_SERVER_OWNED_EVENT_KEYS)
         or any(
             key in event.data
             for key in ("peer_message_id", "peer_delivery", "peer_delivery_start")
@@ -2778,6 +2780,8 @@ def register_events_routes(
                 "SDK peer terminal metadata requires the current bound runner",
                 code=ErrorCode.FORBIDDEN,
             )
+        if any(key in body.data for key in _RETIRED_SERVER_OWNED_EVENT_KEYS):
+            raise OmnigentError("Startup metadata is server-owned", code=ErrorCode.FORBIDDEN)
         if not trusted_peer and (
             any(
                 key in body.data

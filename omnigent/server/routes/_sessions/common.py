@@ -95,6 +95,10 @@ _STOP_SESSION_TYPE: str = "stop_session"
 _RETRY_SESSION_TYPE: str = "retry_session"
 
 
+# Older runners still read these keys as server instructions, so callers may not set them.
+_RETIRED_SERVER_OWNED_EVENT_KEYS: tuple[str, ...] = ("startup_attempt", "startup_required")
+
+
 _EXTERNAL_ASSISTANT_MESSAGE_TYPE: str = "external_assistant_message"
 
 
@@ -1437,6 +1441,7 @@ __all__ = [
     "_PI_EXTENSION_UI_HOOK_TIMEOUT_S",
     "_PI_NATIVE_WRAPPER_LABEL_VALUE",
     "_RACE_TASK_REAP_TIMEOUT_S",
+    "_RETIRED_SERVER_OWNED_EVENT_KEYS",
     "_RETRY_SESSION_TYPE",
     "_RUNNER_CLIENT_RESOLVE_ATTEMPTS",
     "_RUNNER_CLIENT_RESOLVE_RETRY_S",

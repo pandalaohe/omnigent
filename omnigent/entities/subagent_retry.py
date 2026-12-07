@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
 
 class RetryControl(BaseModel):
@@ -33,11 +33,13 @@ class RetryInput(BaseModel):
     reason: dict[str, Any] | None
 
 
+_RETIRED_CLAIM_KEYS = ("retry", "native_turn_id", "native_reason", "native_detail")
+
+
 class InputExecutionClaim(BaseModel):
     """The receiver's final consumption boundary, authenticated by its runner."""
 
-    # Older runners still send the retired ``retry`` / ``native_*`` keys as null.
-    model_config = ConfigDict(frozen=True, extra="ignore")
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     input_id: str = Field(min_length=1, max_length=256)
     kind: Literal["ordinary", "recovery"] = "ordinary"
@@ -57,6 +59,18 @@ class InputExecutionClaim(BaseModel):
     workflow_answer_digest: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_null_retired_keys(cls, data: Any) -> Any:
+        """Older runners still send the retired keys as null; any other value is rejected."""
+        if not isinstance(data, dict):
+            return data
+        return {
+            key: value
+            for key, value in data.items()
+            if not (key in _RETIRED_CLAIM_KEYS and value is None)
+        }
 
 
 class InputExecutionReceipt(BaseModel):
