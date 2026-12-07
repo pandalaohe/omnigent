@@ -1308,7 +1308,7 @@ def _adapt_unbound_call(
             from omnigent.tools.builtins.schedule import validate_schedule_arguments
 
             action = validate_schedule_arguments(arguments)
-            kind = ToolKind.READ if action == "list" else ToolKind.OTHER
+            kind = ToolKind.READ if action in {"list", "suggest"} else ToolKind.OTHER
             return ToolIntent(kind, name, digest, context)
         if name == "sys_task":
             from omnigent.tools.builtins.task_board import (

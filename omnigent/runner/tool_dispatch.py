@@ -12286,10 +12286,23 @@ async def _execute_schedule(
                 headers=headers,
                 timeout=30,
             )
-        else:
+        elif action == "cancel":
             rid = str(args["id"])
             response = await client.delete(
                 "/v1/me/schedule/reminders", params={"id": rid}, headers=headers, timeout=30
+            )
+        elif action == "suggest":
+            body = {"target": args["target"]} if "target" in args else {}
+            response = await client.post(
+                "/v1/me/schedule/suggest", json=body, headers=headers, timeout=30
+            )
+        else:
+            raw_ids = args["ids"]
+            response = await client.post(
+                "/v1/me/schedule/merge",
+                json={"ids": list(raw_ids) if isinstance(raw_ids, list) else []},
+                headers=headers,
+                timeout=30,
             )
         if response.is_error:
             try:

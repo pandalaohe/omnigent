@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.server.attention.digests import render_digest
 from omnigent.server.attention.hub import MAX_DELIVERY_TEXT_LEN, AttentionHub, validate_target
+from omnigent.server.attention.merge import merge_scheduled_tasks, suggest_merges
 from omnigent.server.attention.reminders import (
     ReminderStore,
     build_unified_schedule,
@@ -47,6 +48,14 @@ class ReminderPatchBody(_Body):
     when: dict[str, Any] | None = None
     ref: str | None = Field(default=None, max_length=320)
     active: bool | None = None
+
+
+class ScheduleSuggestBody(_Body):
+    target: str | None = Field(default=None, min_length=1, max_length=160)
+
+
+class ScheduleMergeBody(_Body):
+    ids: list[str] = Field(min_length=1, max_length=50)
 
 
 def _resolve_target(
@@ -215,6 +224,71 @@ def add_attention_schedule_routes(
         return JSONResponse(
             {"reminder": cancelled.to_dict()}, headers={"Cache-Control": "no-store"}
         )
+
+    @router.post("/me/schedule/suggest")
+    async def suggest_schedule_merges(
+        request: Request,
+        body: ScheduleSuggestBody | None = None,
+    ) -> JSONResponse:
+        owner = owner_of(request)
+        require_trusted_origin(request)
+        target_arg = body.target if body is not None else None
+
+        def read() -> dict[str, Any]:
+            resolved_target: str | None = None
+            conv: Conversation | None = None
+            if target_arg is not None:
+                resolved_target, conv = _resolve_target(
+                    request, owner, target_arg, auth_provider, require_live=False
+                )
+            rem_rows = reminders.list(owner, target=resolved_target)
+            deliv_rows = hub.list_deliveries(
+                owner,
+                target=resolved_target,
+                states={"pending", "leased"},
+            )
+            scheduled_tasks = _list_continue_scheduled_tasks(request, owner, auth_provider)
+            unified = build_unified_schedule(
+                reminders=rem_rows,
+                deliveries=deliv_rows,
+                scheduled_tasks=scheduled_tasks,
+                conversation=conv,
+                target=resolved_target,
+            )
+            settings = personal_settings(request, owner)
+            return suggest_merges(
+                unified["items"],
+                target=resolved_target,
+                window_minutes=settings.window_minutes,
+            )
+
+        payload = await asyncio.to_thread(read)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/me/schedule/merge")
+    async def merge_schedule_items(request: Request, body: ScheduleMergeBody) -> JSONResponse:
+        owner = owner_of(request)
+        require_trusted_origin(request)
+        actor = await asyncio.to_thread(
+            get_attention_actor, request, owner, auth_provider, root_only=True
+        )
+
+        def write() -> dict[str, Any]:
+            settings = personal_settings(request, owner)
+            task_store = getattr(request.app.state, "scheduled_task_store", None)
+            return merge_scheduled_tasks(
+                owner,
+                actor.id,
+                body.ids,
+                reminders=reminders,
+                scheduled_task_store=task_store,
+                session_lookup=lambda sid: _session(request, owner, sid, auth_provider),
+                check_task_owner=auth_provider is not None,
+                window_minutes=settings.window_minutes,
+            )
+
+        payload = await asyncio.to_thread(write)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 class DigestPreviewBody(_Body):

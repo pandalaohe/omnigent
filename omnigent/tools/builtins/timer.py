@@ -139,7 +139,9 @@ class SysTimerSetTool(Tool):
             "Shorter timers, and timers in sub-agents or side chats, "
             "stay in this runner's memory; the result then has "
             "durable=false and a warning saying when the timer would "
-            "be lost. The tool returns immediately with the timer_id."
+            "be lost. The tool returns immediately with the timer_id. "
+            "For nudges of 30 minutes or more that should respect windows and caps, "
+            "use sys_schedule."
         )
 
     def get_schema(self) -> dict[str, Any]:

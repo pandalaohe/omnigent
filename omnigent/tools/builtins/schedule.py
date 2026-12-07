@@ -16,9 +16,11 @@ def validate_schedule_arguments(arguments: Mapping[str, object]) -> str:
         "add": {"target", "text", "when", "ref"},
         "update": {"id", "target", "text", "when", "ref", "active"},
         "cancel": {"id"},
+        "suggest": {"target"},
+        "merge": {"ids"},
     }
     if not isinstance(action, str) or action not in allowed_fields:
-        raise ValueError("action must be list, add, update or cancel")
+        raise ValueError("action must be list, add, update, cancel, suggest or merge")
     extra = set(arguments) - {"action"} - allowed_fields[action]
     if extra:
         raise ValueError(f"Unexpected arguments for {action}: {', '.join(sorted(extra))}")
@@ -55,6 +57,18 @@ def validate_schedule_arguments(arguments: Mapping[str, object]) -> str:
     if "active" in arguments and type(arguments["active"]) is not bool:
         raise ValueError("active must be a boolean")
 
+    if "ids" in arguments:
+        raw_ids = arguments["ids"]
+        if (
+            not isinstance(raw_ids, list)
+            or not 1 <= len(raw_ids) <= 50
+            or any(
+                not isinstance(entry, str) or not entry.strip() or len(entry) > 64
+                for entry in raw_ids
+            )
+        ):
+            raise ValueError("ids must be a list of 1–50 non-empty string ids")
+
     if action == "add" and not {"text", "when"} <= arguments.keys():
         raise ValueError("add requires text and when")
     if action == "update":
@@ -64,6 +78,8 @@ def validate_schedule_arguments(arguments: Mapping[str, object]) -> str:
             raise ValueError("update requires at least one field to change")
     if action == "cancel" and "id" not in arguments:
         raise ValueError("cancel requires id")
+    if action == "merge" and "ids" not in arguments:
+        raise ValueError("merge requires ids")
 
     return action
 
@@ -78,9 +94,9 @@ class SysScheduleTool(Tool):
     @classmethod
     def description(cls) -> str:
         return (
-            "List, add, update, or cancel attention schedule reminders. Wakes batch into "
-            "30-minute windows under per-session caps. When add returns merge_suggestions, "
-            "show them to the user before merging. Runner-memory flows are not listed."
+            "List, add, update, cancel, suggest, or merge attention schedule reminders. "
+            "Wakes batch into 30-minute windows under per-session caps. Show merge_suggestions "
+            "to the user before calling merge. Runner-memory flows are not listed."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -94,7 +110,7 @@ class SysScheduleTool(Tool):
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["list", "add", "update", "cancel"],
+                            "enum": ["list", "add", "update", "cancel", "suggest", "merge"],
                         },
                         "target": {
                             "type": "string",
@@ -128,6 +144,13 @@ class SysScheduleTool(Tool):
                         "active": {
                             "type": "boolean",
                             "description": "Enable or pause a reminder on update.",
+                        },
+                        "ids": {
+                            "type": "array",
+                            "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                            "minItems": 1,
+                            "maxItems": 50,
+                            "description": "User-confirmed scheduled task ids for merge.",
                         },
                     },
                     "required": ["action"],

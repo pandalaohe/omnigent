@@ -4449,6 +4449,14 @@ def register_events_routes(
                         type="session.compaction_count.changed"
                     ).model_dump(exclude_none=True),
                 )
+                if getattr(request.app.state, "attention_hub", None) is not None:
+                    from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+                    await asyncio.to_thread(
+                        maybe_enqueue_star_list_for_app,
+                        request.app.state,
+                        conv,
+                    )
             return {
                 "queued": True,
                 "item_id": persisted[0].id,
