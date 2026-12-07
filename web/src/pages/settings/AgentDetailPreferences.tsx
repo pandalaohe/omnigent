@@ -27,7 +27,12 @@ import { setPickerAgentHidden } from "@/lib/pickerEntryVisibility";
 import { useProjectHostAgents } from "@/lib/projectHostAgents";
 import { Link } from "@/lib/routing";
 
-const DEFAULT_FIELDS: AgentField[] = ["model", "effort", "permission", "speed"];
+const DEFAULT_FIELDS: readonly { id: AgentField; label: string }[] = [
+  { id: "model", label: "Model" },
+  { id: "effort", label: "Thinking" },
+  { id: "permission", label: "Permission" },
+  { id: "speed", label: "Speed" },
+];
 
 function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly?: boolean }) {
   const { data: hosts = [] } = useHosts();
@@ -41,54 +46,108 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
   const [syncFailed, setSyncFailed] = useState(false);
   const applicable = hosts.filter((host) => agentConfiguredOnHost(harness, host, capabilities));
   if (applicable.length === 0) return null;
+  const loadCatalog = (hostId: string, key: string) => {
+    if (
+      catalogs.data?.some(
+        (row) => row.host_id === hostId && row.harness === key && !row.stale && !row.error,
+      )
+    )
+      return;
+    if (syncing.current.has(hostId)) return;
+    syncing.current.add(hostId);
+    setSyncFailed(false);
+    void syncCallingDefaults({ hostId, harness: key })
+      .then(() => client.invalidateQueries({ queryKey, exact: true }))
+      .catch(() => setSyncFailed(true))
+      .finally(() => syncing.current.delete(hostId));
+  };
+  const sharedProps = {
+    hosts,
+    harnesses: [harness],
+    master,
+    capabilities,
+    catalogs: catalogs.data ?? [],
+    agentControls,
+    onChange: (next: Parameters<typeof callingDefaultsPatch>[1]) =>
+      patchCallingDefaults(callingDefaultsPatch(master, next)),
+    onLoadCatalog: loadCatalog,
+  };
   return (
-    <section className="space-y-3" aria-label={interfaceText("agentDetailDefaults")}>
+    <section className="space-y-1.5" aria-label={interfaceText("agentDetailDefaults")}>
       <h3 className="text-ui font-medium">{interfaceText("agentDetailDefaults")}</h3>
       {(catalogs.isError || syncFailed) && (
         <p role="alert" className="text-sm text-destructive">
           {interfaceText("agentDetailModelsUnavailable")}
         </p>
       )}
-      <SettingsFormGrid>
-        {applicable.flatMap((host) => [
-          <h4
-            key={`heading:${host.host_id}`}
-            className="col-span-full mt-2 min-w-0 text-sm font-medium wrap-anywhere first:mt-0"
-          >
-            {host.name || host.host_id}
-          </h4>,
-          ...DEFAULT_FIELDS.map((field) => (
-            <AgentDefaultsTable
-              key={`${host.host_id}:${field}`}
-              field={field}
-              detail={{ harness, host: host.host_id, readOnly }}
-              hosts={hosts}
-              harnesses={[harness]}
-              master={master}
-              capabilities={capabilities}
-              catalogs={catalogs.data ?? []}
-              agentControls={agentControls}
-              onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
-              onLoadCatalog={(hostId, key) => {
-                if (
-                  catalogs.data?.some(
-                    (row) =>
-                      row.host_id === hostId && row.harness === key && !row.stale && !row.error,
-                  )
-                )
-                  return;
-                if (syncing.current.has(hostId)) return;
-                syncing.current.add(hostId);
-                setSyncFailed(false);
-                void syncCallingDefaults({ hostId, harness: key })
-                  .then(() => client.invalidateQueries({ queryKey, exact: true }))
-                  .catch(() => setSyncFailed(true))
-                  .finally(() => syncing.current.delete(hostId));
-              }}
-            />
-          )),
-        ])}
-      </SettingsFormGrid>
+      <div
+        role="region"
+        tabIndex={0}
+        aria-label={interfaceText("agentDetailDefaults")}
+        data-testid="agent-defaults-matrix"
+        className="max-w-full outline-none focus-visible:ring-2 focus-visible:ring-ring @[40rem]/settings:overflow-x-auto @[40rem]/settings:rounded-lg @[40rem]/settings:border @[40rem]/settings:border-border"
+      >
+        <table
+          aria-label={interfaceText("agentDetailDefaults")}
+          className="block w-full text-sm @[40rem]/settings:table @[40rem]/settings:border-separate @[40rem]/settings:border-spacing-0"
+        >
+          <thead className="hidden @[40rem]/settings:table-header-group">
+            <tr>
+              <th
+                scope="col"
+                className="sticky left-0 z-10 w-40 border-r border-b border-border bg-muted/40 px-3 py-1 text-left text-xs font-medium text-muted-foreground"
+              >
+                {interfaceText("agentDetailDefaultsHostColumn")}
+              </th>
+              {DEFAULT_FIELDS.map((field) => (
+                <th
+                  key={field.id}
+                  scope="col"
+                  className="border-r border-b border-border bg-muted/40 px-2.5 py-1 text-left text-xs font-medium text-muted-foreground last:border-r-0"
+                >
+                  {field.label}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody className="flex flex-col gap-1.5 @[40rem]/settings:table-row-group">
+            {applicable.map((host) => (
+              <tr
+                key={host.host_id}
+                data-testid={`agent-defaults-host-${host.host_id}`}
+                className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 rounded-lg border border-border p-2 @[40rem]/settings:table-row @[40rem]/settings:rounded-none @[40rem]/settings:border-0 @[40rem]/settings:p-0"
+              >
+                <th
+                  scope="row"
+                  className="col-span-2 block pb-0.5 text-left text-xs font-medium text-foreground @[40rem]/settings:sticky @[40rem]/settings:left-0 @[40rem]/settings:z-10 @[40rem]/settings:table-cell @[40rem]/settings:border-r @[40rem]/settings:border-b @[40rem]/settings:border-border @[40rem]/settings:bg-background @[40rem]/settings:px-3 @[40rem]/settings:py-1 @[40rem]/settings:text-ui [tr:last-child_&]:@[40rem]/settings:border-b-0"
+                >
+                  <span
+                    className="block min-w-0 wrap-anywhere @[40rem]/settings:max-w-44 @[40rem]/settings:truncate"
+                    title={host.name || host.host_id}
+                  >
+                    {host.name || host.host_id}
+                  </span>
+                </th>
+                {DEFAULT_FIELDS.map((field) => (
+                  <td
+                    key={`${host.host_id}:${field.id}`}
+                    className="col-span-2 grid grid-cols-subgrid items-center @[40rem]/settings:table-cell @[40rem]/settings:border-r @[40rem]/settings:border-b @[40rem]/settings:border-border @[40rem]/settings:px-2.5 @[40rem]/settings:py-1 @[40rem]/settings:align-middle @[40rem]/settings:last:border-r-0 [tr:last-child_&]:@[40rem]/settings:border-b-0"
+                  >
+                    <span className="min-w-0 text-ui text-foreground @[40rem]/settings:hidden">
+                      {field.label}
+                    </span>
+                    <AgentDefaultsTable
+                      {...sharedProps}
+                      field={field.id}
+                      detail={{ harness, host: host.host_id, readOnly, cellOnly: true }}
+                    />
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </section>
   );
 }
@@ -198,8 +257,8 @@ export function HarnessAgentPreferences({
         </SettingsFormGrid>
       )}
       <AgentCallingDefaults harness={harness} />
-      <AgentContextLimits agentName={product?.name ?? name} harness={harness} />
       <KeepWarmTable detail={{ row: key }} />
+      <AgentContextLimits agentName={product?.name ?? name} harness={harness} />
     </>
   );
 }
@@ -248,16 +307,16 @@ export function InstalledAgentPreferences({
             </p>
           )}
           <AgentCallingDefaults harness={harness} readOnly />
-          {ownName ? (
-            <AgentContextLimits agentName={ownName} harness={harness} />
-          ) : product?.name ? (
-            <AgentContextLimits agentName={product.name} harness={harness} readOnly />
-          ) : null}
           {own ? (
             <KeepWarmTable detail={{ row: agentId }} />
           ) : (
             product && <KeepWarmTable detail={{ row: product.key, readOnly: true }} />
           )}
+          {ownName ? (
+            <AgentContextLimits agentName={ownName} harness={harness} />
+          ) : product?.name ? (
+            <AgentContextLimits agentName={product.name} harness={harness} readOnly />
+          ) : null}
         </>
       )}
     </>

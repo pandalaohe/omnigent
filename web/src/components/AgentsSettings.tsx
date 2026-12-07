@@ -29,6 +29,7 @@ import {
 } from "@/lib/customAgentsApi";
 import { AgentNameTag } from "./AgentNameTag";
 import { AgentBadgeEditor } from "./AgentBadgeEditor";
+import { ComposerAgentIcon } from "@/shell/NewChatDialog";
 import { Button } from "./ui/button";
 import { Switch } from "./ui/switch";
 import {
@@ -226,64 +227,74 @@ export function LegacyAgentDetail({
   }
   return (
     <section className="space-y-4">
-      <BackButton label="Agents" to={AGENT_SETTINGS_TABLE_PATH} />
-      <h1 className="settings-page-title text-2xl font-medium">
-        <AgentNameTag agentId={id} name={name} harness={harness} />
-      </h1>
-      {(saved?.description || available?.description) && (
-        <p className="text-sm text-muted-foreground">
-          {saved?.description ?? available?.description}
-        </p>
-      )}
-      <section className="space-y-3" aria-label={interfaceText("agentDetailThis")}>
-        <h2 className="text-ui font-medium">{interfaceText("agentDetailThis")}</h2>
-        <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2 text-ui">
-          <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
-            <span className="text-foreground">Badge</span>
-            <Button variant="outline" size="sm" onClick={() => setDialog("badge")}>
-              Edit badge
-            </Button>
-            <AgentDetailPin id={id} name={name} />
-            {available?.sessionId && (
-              <Button
-                variant="outline"
-                size="sm"
-                loading={busy}
-                onClick={() =>
-                  void run(async () => openCopy(await importCustomAgent(available.sessionId!)))
-                }
-              >
-                {interfaceText("agentDetailImportFromSession")}
+      <header className="space-y-2.5">
+        <BackButton label="Agents" to={AGENT_SETTINGS_TABLE_PATH} className="mb-0" />
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border [&_img]:size-5 [&_svg]:size-5">
+              <ComposerAgentIcon agent={{ name, harness }} />
+            </div>
+            <div className="min-w-0">
+              <h1 className="settings-page-title text-xl font-medium leading-tight">
+                <AgentNameTag agentId={id} name={name} harness={harness} />
+              </h1>
+              {(saved?.description || available?.description) && (
+                <p className="mt-1 text-sm text-muted-foreground">
+                  {saved?.description ?? available?.description}
+                </p>
+              )}
+            </div>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2 text-ui">
+            <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
+              <span className="text-muted-foreground">Badge</span>
+              <Button variant="outline" size="sm" onClick={() => setDialog("badge")}>
+                Edit badge
               </Button>
-            )}
-            {available && !saved && <AgentTeamActions agent={available} />}
-            {saved && (
-              <>
-                <Button variant="outline" size="sm" onClick={() => setDialog("edit")}>
-                  {interfaceText("agentDetailEdit")}
-                </Button>
+              <AgentDetailPin id={id} name={name} />
+              {available?.sessionId && (
                 <Button
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
-                  className="text-destructive"
-                  onClick={() => setDialog("delete")}
+                  loading={busy}
+                  onClick={() =>
+                    void run(async () => openCopy(await importCustomAgent(available.sessionId!)))
+                  }
                 >
-                  Delete Agent
+                  {interfaceText("agentDetailImportFromSession")}
                 </Button>
-              </>
+              )}
+              {available && !saved && <AgentTeamActions agent={available} />}
+              {saved && (
+                <>
+                  <Button variant="outline" size="sm" onClick={() => setDialog("edit")}>
+                    {interfaceText("agentDetailEdit")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-destructive"
+                    onClick={() => setDialog("delete")}
+                  >
+                    Delete Agent
+                  </Button>
+                </>
+              )}
+            </div>
+            {(available?.name ?? saved?.name) && (
+              <AgentPickerVisibility id={id} name={(available?.name ?? saved?.name)!} inline />
             )}
           </div>
-          {(available?.name ?? saved?.name) && (
-            <AgentPickerVisibility id={id} name={(available?.name ?? saved?.name)!} inline />
-          )}
         </div>
+      </header>
+      <div className="space-y-4">
         <InstalledAgentPreferences
           agentId={id}
           name={available?.name ?? saved?.name}
           harness={harness}
           omitPickerVisibility
         />
-      </section>
+      </div>
       {error && dialog !== "delete" && (
         <p role="alert" className="text-sm text-destructive">
           {error}

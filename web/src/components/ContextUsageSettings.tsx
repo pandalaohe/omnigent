@@ -2,9 +2,11 @@ import { interfaceText } from "@/lib/interfaceText";
 import { ChevronRightIcon, PlusIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
   type ReactElement,
   type ReactNode,
@@ -16,7 +18,6 @@ import { AGENT_MARK_CLASS, AgentIntegrationMark, AgentNameTag } from "@/componen
 import { HelpTip } from "@/components/HelpTip";
 import { LayeredEditor, LayeredEditorAction } from "@/components/LayeredEditor";
 import { LayeredMark } from "@/components/LayeredTable";
-import { SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
 import { Button } from "@/components/ui/button";
 import {
   Command,
@@ -29,6 +30,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Segmented } from "@/components/ui/segmented";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
   harnessSection,
@@ -900,7 +908,16 @@ export function AgentContextLimits({
   const preferences = useUsageContextPreferences();
   const { data: hosts = [] } = useHosts();
   const { capabilities, items } = useAgentRegistry();
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<{ key: string; model: string; wasInherited: boolean } | null>(
+    null,
+  );
+  const [showInherited, setShowInherited] = useState(false);
+  const [narrowColumnId, setNarrowColumnId] = useState<string>(ALL_COLUMN.id);
+  const pickerId = useId();
+  const inheritedBodyId = useId();
+  const inheritedToggleRef = useRef<HTMLButtonElement>(null);
+  const prevOpenModelRef = useRef<string | null>(null);
+  const inheritedSetRef = useRef<Set<string>>(new Set());
   const groupId = groupIdOf({ agentName, harness }, items);
   const runtimeNames = usageContextAgentNameCandidates(agentName, harness);
   const storageName = runtimeNames[0] ?? agentName;
@@ -952,61 +969,153 @@ export function AgentContextLimits({
         ),
       ),
   );
-  return (
-    <section className="space-y-3" aria-label="Context limits">
-      <h3 className="text-ui font-medium">Context limits</h3>
-      <SettingsFormGrid>
-        {["", ...models].flatMap((model) => [
-          <h4
-            key={`heading:${model}`}
-            className="col-span-full mt-2 min-w-0 text-sm font-medium wrap-anywhere first:mt-0"
+  const activeNarrowColumn =
+    columns.find((column) => column.id === narrowColumnId) ?? columns[0] ?? ALL_COLUMN;
+
+  const cellData = (model: string, column: ContextColumn) => {
+    const source: UsageContextSource = {
+      agentName: storageName,
+      harness,
+      model,
+      hostId: column.hostId,
+    };
+    const level: UsageContextLevel = model
+      ? column.all
+        ? "agent-model"
+        : "model"
+      : column.all
+        ? "column"
+        : "cell";
+    const key = usageContextLevelKey(source, level);
+    const own = resolveUsageContextOverrideAtLevel(effective, source, level);
+    const editorPreferences =
+      own && own !== overrides[key]
+        ? { ...effective, overrides: { ...overrides, [key]: own } }
+        : effective;
+    const reported =
+      [...aliases]
+        .map((alias) => reportedUsageContext(preferences, { ...source, agentName: alias }))
+        .find((value) => value.contextWindow !== null || value.autoCompactTokenLimit !== null) ??
+      NOTHING_REPORTED;
+    const resolved = resolveUsageContextLevel(effective, source, level, reported);
+    const row: ContextRow = {
+      id: usageContextEntryKey({ agentName: storageName, harness, model }),
+      testId: slug(model || "all-models"),
+      kind: model ? "model" : "agent",
+      entry: { agentName: storageName, harness, model },
+      label: model || "All models",
+    };
+    const warning = cellWarning(effective, row, column, resolved, reported, agentName);
+    return { source, level, key, own, editorPreferences, reported, resolved, warning };
+  };
+
+  const allModelsCells = columns.map((column) => cellData("", column));
+  const isInheritedModelRow = (model: string): boolean => {
+    return columns.every((column, index) => {
+      const cell = cellData(model, column);
+      const base = allModelsCells[index]!;
+      if (usageContextHasValue(cell.own) || cell.warning) return false;
+      return (
+        cell.resolved.contextWindow.value === base.resolved.contextWindow.value &&
+        cell.resolved.buffer.value === base.resolved.buffer.value &&
+        cell.resolved.buffer.mode === base.resolved.buffer.mode
+      );
+    });
+  };
+
+  const inheritedSet = new Set<string>();
+  for (const model of models) {
+    if (isInheritedModelRow(model)) inheritedSet.add(model);
+  }
+  inheritedSetRef.current = inheritedSet;
+  // When an editor closes on a row that is now folded away, move focus to the
+  // fold toggle instead of letting focus fall onto document.body.
+  const openModel = open?.model ?? null;
+  useEffect(() => {
+    const prev = prevOpenModelRef.current;
+    prevOpenModelRef.current = openModel;
+    if (prev && openModel === null && !showInherited && inheritedSetRef.current.has(prev)) {
+      const id = window.setTimeout(() => inheritedToggleRef.current?.focus(), 0);
+      return () => window.clearTimeout(id);
+    }
+    return undefined;
+  }, [openModel, showInherited]);
+  // Keep a row in the same <tbody> while its editor is open so saving a first
+  // override or clearing the last one never unmounts the open popover/trigger.
+  const visibleModels: string[] = [];
+  const inheritedModels: string[] = [];
+  for (const model of models) {
+    const inInherited = open?.model === model ? open.wasInherited : inheritedSet.has(model);
+    if (inInherited) inheritedModels.push(model);
+    else visibleModels.push(model);
+  }
+
+  const renderMatrixRow = (model: string, hiddenRow = false) => {
+    const rowLabel = model || "All models";
+    return (
+      <tr
+        key={model || "__all_models__"}
+        hidden={hiddenRow}
+        data-testid={`agent-context-row-${slug(model || "all-models")}`}
+      >
+        <th scope="row" className={cn(TABLE_CELL, FIRST_COLUMN, "max-w-44 min-w-36")}>
+          <span
+            className={cn(
+              "flex min-h-8 items-center px-3 py-0.5 text-sm text-foreground",
+              !model && "text-ui font-medium",
+            )}
           >
-            {model || "All models"}
-          </h4>,
-          ...columns.map((column) => {
-            const source = { agentName: storageName, harness, model, hostId: column.hostId };
-            const level = model
-              ? column.all
-                ? "agent-model"
-                : "model"
-              : column.all
-                ? "column"
-                : "cell";
-            const key = usageContextLevelKey(source, level);
-            const own = resolveUsageContextOverrideAtLevel(effective, source, level);
-            const editorPreferences =
-              own && own !== overrides[key]
-                ? { ...effective, overrides: { ...overrides, [key]: own } }
-                : effective;
-            const reported =
-              [...aliases]
-                .map((alias) => reportedUsageContext(preferences, { ...source, agentName: alias }))
-                .find(
-                  (value) => value.contextWindow !== null || value.autoCompactTokenLimit !== null,
-                ) ?? NOTHING_REPORTED;
-            const resolved = resolveUsageContextLevel(effective, source, level, reported);
-            const title = `${model || "All models"} on ${column.label}`;
-            const values = <ValueSlots resolved={resolved} level={level} />;
-            return (
-              <SettingsFormRow key={key} label={column.label} kind="inline">
+            <span className="min-w-0 flex-1 truncate" title={rowLabel}>
+              {rowLabel}
+            </span>
+          </span>
+        </th>
+        {columns.map((column) => {
+          const { source, level, key, editorPreferences, reported, resolved, warning } = cellData(
+            model,
+            column,
+          );
+          const title = `${rowLabel} on ${column.label}`;
+          const values = <ValueSlots resolved={resolved} level={level} />;
+          const selectedNarrow = column.id === activeNarrowColumn.id;
+          return (
+            <td
+              key={key}
+              data-narrow-selected={selectedNarrow ? "true" : undefined}
+              className={cn(
+                TABLE_CELL,
+                BODY_COLUMN,
+                !selectedNarrow && "hidden @[40rem]/settings:table-cell",
+              )}
+            >
+              <span className="flex size-full">
                 {readOnly ? (
-                  values
+                  <span
+                    className={cn("flex min-h-8 min-w-0 flex-1 items-center py-0.5", CELL_PADDING)}
+                  >
+                    {values}
+                  </span>
                 ) : (
                   <ValueEditor
                     trigger={
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-auto min-h-7 max-w-full py-1 text-left"
+                      <button
+                        type="button"
                         aria-label={interfaceText("agentDetailEditContext", { target: title })}
+                        data-testid={`agent-context-cell-${slug(model || "all-models")}-${column.id}`}
+                        className={cn(
+                          "flex min-h-8 min-w-0 flex-1 items-center py-0.5 text-left text-sm outline-none transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-expanded:bg-muted",
+                          CELL_PADDING,
+                        )}
                       >
                         {values}
-                      </Button>
+                      </button>
                     }
                     title={title}
                     label={title}
-                    open={open === key}
-                    onOpenChange={(next) => setOpen(next ? key : null)}
+                    open={open?.key === key}
+                    onOpenChange={(next) =>
+                      setOpen(next ? { key, model, wasInherited: inheritedSet.has(model) } : null)
+                    }
                     preferences={editorPreferences}
                     source={source}
                     level={level}
@@ -1037,11 +1146,183 @@ export function AgentContextLimits({
                     }}
                   />
                 )}
-              </SettingsFormRow>
-            );
-          }),
-        ])}
-      </SettingsFormGrid>
+                <span className={WARNING_GUTTER}>
+                  {warning ? (
+                    <HelpTip
+                      label={`Warning: ${warning}`}
+                      icon={<TriangleAlertIcon className="size-3.5" />}
+                      className="size-8 text-warning hover:text-warning md:size-4"
+                    >
+                      <span className="block whitespace-pre-line">{warning}</span>
+                    </HelpTip>
+                  ) : null}
+                </span>
+              </span>
+            </td>
+          );
+        })}
+      </tr>
+    );
+  };
+
+  const inheritedLabel =
+    inheritedModels.length === 1
+      ? interfaceText("agentDetailContextInheritedToggleOne")
+      : interfaceText("agentDetailContextInheritedToggleMany", { count: inheritedModels.length });
+
+  return (
+    <section className="space-y-1.5" aria-label="Context limits">
+      <h3 className="text-ui font-medium">Context limits</h3>
+      {columns.length > 1 && (
+        <div
+          className="flex items-center gap-2 @[40rem]/settings:hidden"
+          data-testid="agent-context-column-picker"
+        >
+          <label htmlFor={pickerId} className="shrink-0 text-sm text-muted-foreground">
+            {interfaceText("agentDetailContextColumnPicker")}
+          </label>
+          <Select value={activeNarrowColumn.id} onValueChange={setNarrowColumnId}>
+            <SelectTrigger
+              id={pickerId}
+              size="sm"
+              className="min-w-0 flex-1"
+              aria-label={interfaceText("agentDetailContextColumnPicker")}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {columns.map((column) => (
+                <SelectItem key={column.id} value={column.id}>
+                  {column.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      )}
+      <div
+        role="region"
+        tabIndex={0}
+        aria-label="Context limits"
+        data-testid="agent-context-matrix"
+        className="max-w-full overflow-x-auto rounded-lg border border-border outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <table
+          aria-label="Context limits"
+          className="w-full border-separate border-spacing-0 text-sm @[40rem]/settings:min-w-[var(--matrix-min-w)] @[40rem]/settings:table-fixed"
+          style={{ "--matrix-min-w": `${200 + columns.length * 200}px` } as CSSProperties}
+        >
+          <colgroup>
+            <col className="w-[10.5rem] @[40rem]/settings:w-[200px]" />
+            {columns.map((column) => {
+              const selectedNarrow = column.id === activeNarrowColumn.id;
+              return (
+                <col
+                  key={column.id}
+                  className={cn(
+                    !selectedNarrow && "hidden @[40rem]/settings:table-column",
+                    "@[40rem]/settings:w-[200px]",
+                  )}
+                />
+              );
+            })}
+          </colgroup>
+          <thead>
+            <tr>
+              <th
+                scope="col"
+                className={cn(
+                  "z-20",
+                  TABLE_CELL,
+                  FIRST_COLUMN,
+                  "max-w-44 min-w-36 px-3 py-1 text-xs font-medium text-muted-foreground",
+                )}
+              >
+                {interfaceText("agentDetailContextModelColumn")}
+              </th>
+              {columns.map((column) => {
+                const selectedNarrow = column.id === activeNarrowColumn.id;
+                return (
+                  <th
+                    key={column.id}
+                    scope="col"
+                    data-testid={`agent-context-col-${column.id}`}
+                    data-narrow-selected={selectedNarrow ? "true" : undefined}
+                    className={cn(
+                      TABLE_CELL,
+                      BODY_COLUMN,
+                      "py-1 font-normal",
+                      !selectedNarrow && "hidden @[40rem]/settings:table-cell",
+                    )}
+                  >
+                    <span className="flex">
+                      <span className={cn("min-w-0 flex-1", CELL_PADDING)}>
+                        <span
+                          className="block truncate text-ui font-medium text-foreground"
+                          title={
+                            column.hostId && column.hostId !== column.label
+                              ? column.hostId
+                              : column.label
+                          }
+                        >
+                          {column.label}
+                        </span>
+                        <span className={cn(SLOT_GRID, "mt-0.5 text-xs text-muted-foreground")}>
+                          <span>{interfaceText("agentDetailContextContextHeader")}</span>
+                          <span>{interfaceText("agentDetailContextBufferHeader")}</span>
+                        </span>
+                      </span>
+                      <span aria-hidden className={WARNING_GUTTER} />
+                    </span>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {renderMatrixRow("")}
+            {visibleModels.map((model) => renderMatrixRow(model))}
+            {inheritedModels.length > 0 && (
+              <tr data-testid="agent-context-inherited-row">
+                <td colSpan={2} className={cn(TABLE_CELL, "bg-muted/30 px-3 py-1")}>
+                  <button
+                    ref={inheritedToggleRef}
+                    type="button"
+                    aria-expanded={showInherited}
+                    aria-controls={inheritedBodyId}
+                    data-testid="agent-context-inherited-toggle"
+                    className="flex cursor-pointer items-center gap-1.5 text-left text-xs font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => setShowInherited((current) => !current)}
+                  >
+                    <ChevronRightIcon
+                      aria-hidden
+                      className={cn(
+                        "size-3.5 shrink-0 transition-transform",
+                        showInherited && "rotate-90",
+                      )}
+                    />
+                    <span>{inheritedLabel}</span>
+                  </button>
+                </td>
+                {columns.length > 1 && (
+                  <td
+                    colSpan={columns.length - 1}
+                    aria-hidden="true"
+                    className={cn(TABLE_CELL, "hidden bg-muted/30 @[40rem]/settings:table-cell")}
+                  />
+                )}
+              </tr>
+            )}
+          </tbody>
+          {inheritedModels.length > 0 && (
+            <tbody id={inheritedBodyId}>
+              {inheritedModels.map((model) =>
+                renderMatrixRow(model, !showInherited && open?.model !== model),
+              )}
+            </tbody>
+          )}
+        </table>
+      </div>
     </section>
   );
 }

@@ -2,6 +2,7 @@ import type * as LibraryModule from "@/lib/customAgentsApi";
 import type * as AvailableModule from "@/hooks/useAvailableAgents";
 import type * as LabelsModule from "@/lib/agentLabels";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -222,7 +223,7 @@ describe("Custom agents settings", () => {
     expect(authenticatedFetch).not.toHaveBeenCalledWith("/v1/agents/a1", expect.anything());
   });
   it("edits an installed agent's badge from its configuration page", async () => {
-    mount("/settings/agents/custom/a1", { fromAgentsTable: true });
+    mount("/settings/agents/custom/a1?tab=config", { fromAgentsTable: true });
     fireEvent.click(await screen.findByRole("button", { name: "Edit badge for research" }));
     fireEvent.click(screen.getByRole("switch", { name: "Show badge" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Badge text" }), {
@@ -458,7 +459,7 @@ function configResponses({
 }
 
 async function openEditor() {
-  mount("/settings/custom-agents/a1");
+  mount("/settings/custom-agents/a1?tab=config");
   await screen.findByDisplayValue("Original");
   expect(screen.getByLabelText("Name")).toHaveAttribute("readonly");
   expect(screen.queryByRole("dialog")).toBeNull();
@@ -670,6 +671,8 @@ describe("editing custom agents", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await screen.findByRole("heading", { name: "Agents" })).toBeVisible();
     fireEvent.click((await screen.findAllByRole("link", { name: "research" }))[0]);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Configuration" }));
     expect(await screen.findByLabelText("Instructions")).toHaveValue(" literal\n");
     expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
   });
@@ -736,5 +739,53 @@ describe("editing custom agents", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByLabelText("Description")).toHaveValue("New");
     expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  });
+
+  it("preserves an edited draft across tab switches, marks Configuration dirty, and saves the draft (TS-06, TS-11)", async () => {
+    const user = userEvent.setup();
+    configResponses();
+    mount("/settings/agents/custom/a1");
+    await screen.findByRole("heading", { name: "research" });
+
+    const limitsTab = screen.getByRole("tab", { name: "Defaults & limits" });
+    const configTab = screen.getByRole("tab", { name: "Configuration" });
+    expect(limitsTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByTestId("custom-agent-unsaved-dot")).toBeNull();
+
+    // TS-11: arrow keys move between custom-agent tabs.
+    await user.click(limitsTab);
+    await user.keyboard("{ArrowRight}");
+    await waitFor(() => expect(configTab).toHaveAttribute("aria-selected", "true"));
+
+    const description = await screen.findByDisplayValue("Original");
+    fireEvent.change(description, { target: { value: "Edited draft" } });
+    expect(screen.getByTestId("custom-agent-unsaved-dot")).toBeInTheDocument();
+    const dirtyConfigTab = screen.getByRole("tab", { name: "Configuration" });
+    expect(dirtyConfigTab).toHaveAccessibleDescription("Unsaved changes");
+
+    await user.click(limitsTab);
+    expect(limitsTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("custom-agent-unsaved-dot")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Configuration" }));
+    expect(screen.getByRole("tab", { name: "Configuration" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByLabelText("Description")).toHaveValue("Edited draft");
+
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled(),
+    );
+    expect(authenticatedFetch).toHaveBeenCalledWith(
+      "/v1/agents/a1",
+      expect.objectContaining({
+        method: "PATCH",
+        body: '{"description":"Edited draft"}',
+      }),
+    );
+    expect(screen.queryByTestId("custom-agent-unsaved-dot")).toBeNull();
+    expect(screen.getByLabelText("Description")).toHaveValue("Edited draft");
   });
 });

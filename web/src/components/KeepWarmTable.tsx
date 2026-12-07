@@ -1284,7 +1284,7 @@ function ScopedKeepWarmTable({
     const item = rowItemFor(detail.row);
     if (!item || !familyForItem(item) || unavailable) return null;
     return (
-      <section className="space-y-2" aria-label="Keep-warm">
+      <section className="space-y-1.5" aria-label="Keep-warm">
         <h3 className="text-ui font-medium">Keep-warm</h3>
         {error && editing === null && (
           <p role="alert" className="text-sm text-destructive">
@@ -1293,7 +1293,7 @@ function ScopedKeepWarmTable({
         )}
         {conversion.isPending && <p role="status">Loading keep-warm settings…</p>}
         {layers && (
-          <SettingsFormGrid>
+          <SettingsFormGrid className="gap-y-1">
             {hosts.map((col) => {
               const cell = renderCell(detail.row, col);
               if (cell.unavailable) return null;
@@ -1306,7 +1306,7 @@ function ScopedKeepWarmTable({
                         <Button
                           variant="outline"
                           size="sm"
-                          className="h-auto min-h-7 max-w-full py-1 text-left whitespace-normal"
+                          className="h-auto min-h-7 max-w-full py-0.5 text-left whitespace-normal"
                           aria-label={interfaceText("agentDetailEditKeepWarm", {
                             host: hostName(col),
                           })}

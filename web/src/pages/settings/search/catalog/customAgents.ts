@@ -85,6 +85,17 @@ export const CUSTOM_AGENT_CREATE_ENTRY = settingsEntry({
   revealedBy: "custom-agents-list",
 });
 
+/** The outer section tabs of an editable custom agent detail page. */
+export const CUSTOM_AGENT_SECTION_LABELS = {
+  limits: "Defaults & limits",
+  config: "Configuration",
+} as const;
+
+const CUSTOM_AGENT_SECTIONS = [
+  CUSTOM_AGENT_SECTION_LABELS.limits,
+  CUSTOM_AGENT_SECTION_LABELS.config,
+] as const;
+
 /**
  * One agent's page, reached from the list, so search reveals it through the list. Back and
  * Retry aren't parts yet: Back's name would change, and Retry's is shared with other lists.
@@ -99,6 +110,7 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
   keywords: ["agent", "instructions", "model", "harness", "description", "delete agent", "edit"],
   parts: {
     back: "Back to Agents",
+    section: "Agent sections",
     delete: "Delete agent",
     confirmDelete: "Delete",
     retry: "Retry loading this agent",
@@ -115,9 +127,11 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
     discard: "Discard changes",
   },
   nameTemplates: { back: BACK_TO_LIST },
+  partChoices: { section: [...CUSTOM_AGENT_SECTIONS] },
   nameAlternatives: { confirmDelete: { inUse: "Remove anyway" } },
   // An agent you made can be deleted; one you can edit shows its form once it loads.
   presence: {
+    section: { states: ["editing"] },
     delete: { states: ["owned"] },
     confirmDelete: { overlay: "delete" },
     retry: { states: ["load failed"] },
@@ -173,6 +187,21 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
   // Each agent's own page, so the list stands in for it.
   revealedBy: "custom-agents-list",
 });
+
+/** Parts of `CUSTOM_AGENT_DETAIL_ENTRY` revealed inside its `Configuration` section tab. */
+export const CUSTOM_AGENT_CONFIG_PARTS: ReadonlySet<string> = new Set([
+  "name",
+  "description",
+  "harness",
+  "model",
+  "instructions",
+  "addServer",
+  "reloadLatest",
+  "cancel",
+  "save",
+  "discard",
+  "retryConfiguration",
+]);
 
 export const CUSTOM_AGENTS_SETTINGS = [
   CUSTOM_AGENTS_LIST_ENTRY,

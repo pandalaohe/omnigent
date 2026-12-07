@@ -129,7 +129,7 @@ export interface AgentDefaultsTableProps {
   linkToDetails?: boolean;
   visibleHostId?: string;
   foldUnavailable?: boolean;
-  detail?: { harness: string; host: string; readOnly?: boolean };
+  detail?: { harness: string; host: string; readOnly?: boolean; cellOnly?: boolean };
   onEditAgentPermissions?: (harness: string) => void;
   onEditAgentModels?: (harness: string) => void;
   onChange: (table: CallingDefaultsTable) => void;
@@ -669,17 +669,18 @@ export function AgentDefaultsTable({
     );
   }
   if (detail) {
-    const { harness: row, host: col, readOnly } = detail;
+    const { harness: row, host: col, readOnly, cellOnly = false } = detail;
     if (
       (field === "model" && !callingDefaultHasModels(row, capabilities)) ||
       (field !== "model" && optionsFor(row, col).length === 0 && !master[col]?.[row]?.[field])
-    )
-      return null;
+    ) {
+      return cellOnly ? <span className="text-muted-foreground">—</span> : null;
+    }
     const fieldLabel = FIELDS.find((item) => item.value === field)?.label;
     const resolved = resolve(row, col);
     const displayed = displayValue(resolved.value, resolved.parent ?? row, col);
-    return (
-      <SettingsFormRow label={fieldLabel} kind="inline">
+    const control = (
+      <>
         {readOnly ? (
           <span className="min-w-0 wrap-anywhere text-muted-foreground">{displayed}</span>
         ) : (
@@ -688,7 +689,7 @@ export function AgentDefaultsTable({
             <Button
               variant="outline"
               size="sm"
-              className="h-auto min-h-7 max-w-full py-1 text-left whitespace-normal"
+              className="h-auto min-h-6 max-w-full justify-start py-0.5 text-left whitespace-normal"
               aria-label={interfaceText("agentDetailEditDefault", {
                 field: fieldLabel ?? field,
                 host: hostLabel(col),
@@ -703,6 +704,14 @@ export function AgentDefaultsTable({
             {status}
           </span>
         )}
+      </>
+    );
+    if (cellOnly) {
+      return <div className="flex min-w-0 flex-wrap items-center gap-1.5">{control}</div>;
+    }
+    return (
+      <SettingsFormRow label={fieldLabel} kind="inline">
+        {control}
       </SettingsFormRow>
     );
   }

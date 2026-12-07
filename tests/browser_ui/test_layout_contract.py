@@ -607,9 +607,12 @@ def test_settings_layout(
         main.get_by_role("link", name="Codex SDK details").click()
         edit_badge = page.get_by_role("button", name="Edit badge for Codex SDK")
         expect(edit_badge).to_be_visible(timeout=5_000)
-        expect(page.get_by_role("heading", name="This agent")).to_be_visible()
+        expect(page.get_by_role("tab", name="Defaults & limits")).to_have_attribute(
+            "aria-selected", "true"
+        )
         expect(page.get_by_role("heading", name="Defaults per host")).to_be_visible()
         page.screenshot(path=str(Path(output_path) / f"agent-detail-{width}.png"))
+        page.get_by_role("tab", name="Machine setup").click()
         terminal_card = page.get_by_test_id("agent-terminal-access-card")
         expect(terminal_card).to_be_visible(timeout=5_000)
         terminal_switch = page.get_by_test_id("agent-allow-terminals-codex")
@@ -1665,6 +1668,14 @@ def _seed_compact_agents_fixtures(
             "autoCompactBufferPercent": 10,
             "compactBufferMode": "percent",
         },
+        json.dumps(
+            ["", "codex-native-ui", "codex-native", _CODEX_COMPACT_MODELS[0], "agent-model"]
+        ): {
+            "contextWindowTokens": 272_000,
+            "autoCompactBufferTokens": None,
+            "autoCompactBufferPercent": 10,
+            "compactBufferMode": "percent",
+        },
     }
     reported_context = {
         json.dumps(["host-a", "codex-native-ui", "codex-native", model]): {
@@ -2169,13 +2180,65 @@ def _assert_settings_compact_geometry(
 @pytest.mark.parametrize("lang", ["en", "zh-CN"])
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 @pytest.mark.parametrize(
-    ("case_id", "path", "ready_role", "ready_name"),
+    ("case_id", "path", "ready_role", "ready_name", "max_h_1280", "max_h_390"),
     [
-        ("agents-overview", "/settings/agents", "heading", "Agents"),
-        ("codex-native", "/settings/agents/codex-native", "heading", "Codex"),
-        ("claude-native", "/settings/agents/claude-native", "heading", "Claude Code"),
-        ("codex-sdk", "/settings/agents/codex", "heading", "Codex SDK"),
-        ("custom-reviewer", "/settings/agents/custom/custom-reviewer", "heading", "Reviewer Bot"),
+        ("agents-overview", "/settings/agents", "heading", "Agents", 1290, 1700),
+        (
+            "codex-native-limits",
+            "/settings/agents/codex-native",
+            "heading",
+            "Codex",
+            800,
+            1100,
+        ),
+        (
+            "codex-native-setup",
+            "/settings/agents/codex-native?tab=setup",
+            "heading",
+            "Codex",
+            960,
+            1690,
+        ),
+        (
+            "codex-native-connections",
+            "/settings/agents/codex-native?tab=connections",
+            "heading",
+            "Codex",
+            1200,
+            2110,
+        ),
+        (
+            "claude-native-limits",
+            "/settings/agents/claude-native",
+            "heading",
+            "Claude Code",
+            800,
+            1100,
+        ),
+        (
+            "codex-sdk-limits",
+            "/settings/agents/codex",
+            "heading",
+            "Codex SDK",
+            800,
+            1100,
+        ),
+        (
+            "custom-reviewer-limits",
+            "/settings/agents/custom/custom-reviewer",
+            "heading",
+            "Reviewer Bot",
+            800,
+            1100,
+        ),
+        (
+            "custom-reviewer-config",
+            "/settings/agents/custom/custom-reviewer?tab=config",
+            "heading",
+            "Reviewer Bot",
+            1200,
+            1690,
+        ),
     ],
 )
 def test_settings_agents_compact_alignment(
@@ -2190,6 +2253,8 @@ def test_settings_agents_compact_alignment(
     path: str,
     ready_role: str,
     ready_name: str,
+    max_h_1280: int,
+    max_h_390: int,
 ) -> None:
     _seed_compact_agents_fixtures(browser_contract)
     page.add_init_script(f"localStorage.setItem('omnigent:ui-language', {json.dumps(lang)});")
@@ -2202,36 +2267,136 @@ def test_settings_agents_compact_alignment(
         expect(main.get_by_role("textbox")).not_to_have_count(0)
         expect(main.get_by_role("switch", name="Show Agent badges")).to_be_visible()
         expect(main.get_by_text("Codex", exact=True).first).to_be_visible()
-    else:
+    elif case_id.endswith("-limits"):
         expect(
             main.get_by_role("button", name=re.compile("Edit badge|编辑标识"))
         ).not_to_have_count(0)
         expect(
             main.get_by_role("button", name=re.compile("Edit keep-warm|编辑.*保温"))
         ).not_to_have_count(0)
-        expect(
-            main.get_by_role("button", name=re.compile("Edit context limit|编辑.*上下文"))
-        ).not_to_have_count(0)
-        if case_id == "codex-native":
-            expect(main.get_by_text("docs-search", exact=True).first).to_be_visible()
-        elif case_id == "claude-native":
-            expect(main.get_by_text("repo-tools", exact=True).first).to_be_visible()
-        elif case_id == "custom-reviewer":
-            expect(main.get_by_role("button", name="Save changes")).to_be_visible()
+        expect(main.get_by_test_id("agent-context-matrix")).to_be_visible()
+        if case_id == "codex-native-limits":
+            toggle = main.get_by_test_id("agent-context-inherited-toggle")
+            expect(toggle).to_be_visible()
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            if width >= 1280:
+                expect(
+                    main.get_by_role("link", name=re.compile("Agents|智能体")).first
+                ).to_be_in_viewport(ratio=1)
+                expect(
+                    main.get_by_role("button", name=re.compile("Edit badge|编辑标识")).first
+                ).to_be_in_viewport(ratio=1)
+                expect(
+                    main.get_by_role("switch", name=re.compile("Show in agent pickers|选择器"))
+                ).to_be_in_viewport(ratio=1)
+                expect(main.get_by_test_id("agent-section-tab-limits")).to_be_in_viewport(ratio=1)
+                expect(main.get_by_test_id("agent-section-tab-setup")).to_be_in_viewport(ratio=1)
+                expect(main.get_by_test_id("agent-section-tab-connections")).to_be_in_viewport(
+                    ratio=1
+                )
+                expect(main.get_by_test_id("agent-defaults-matrix")).to_be_in_viewport(ratio=1)
+                expect(
+                    main.get_by_role("button", name=re.compile("Edit keep-warm|编辑.*保温")).first
+                ).to_be_in_viewport(ratio=1)
+                expect(main.get_by_test_id("agent-context-matrix")).to_be_in_viewport(ratio=1)
+                expect(toggle).to_be_in_viewport(ratio=1)
+            else:
+                expect(main.get_by_test_id("agent-context-column-picker")).to_be_visible()
+    elif case_id == "codex-native-setup":
+        expect(main.get_by_test_id("agent-terminal-access-card")).to_be_visible()
+        expect(main.get_by_role("heading", name="Model list")).to_be_visible()
+    elif case_id == "codex-native-connections":
+        expect(main.get_by_text("docs-search", exact=True).first).to_be_visible()
+        if width < 768:
+            tab_in_view = main.evaluate(
+                """(root) => {
+                    const list = root.querySelector('[role="tablist"]');
+                    const tab = list?.querySelector('[role="tab"][aria-selected="true"]');
+                    if (!list || !tab) return false;
+                    const lb = list.getBoundingClientRect();
+                    const tb = tab.getBoundingClientRect();
+                    return tb.left >= lb.left - 4 && tb.right <= lb.right + 4;
+                }"""
+            )
+            assert tab_in_view, f"{case_id} ({lang}, {width}): active tab outside tablist bounds"
+    elif case_id == "custom-reviewer-config":
+        expect(main.get_by_role("button", name="Save changes")).to_be_visible()
+        expect(main.get_by_label("Description", exact=True)).to_be_visible()
     shot_dir = Path(output_path)
     shot_dir.mkdir(parents=True, exist_ok=True)
+    min_grids = 1 if (case_id.endswith("-limits") or case_id == "custom-reviewer-config") else 0
     metrics = _assert_settings_compact_geometry(
         page,
         main,
         width=width,
-        surface=f"lay010-s1-{case_id}-{lang}-{width}",
+        surface=f"lay010-s2-{case_id}-{lang}-{width}",
         output=shot_dir,
-        min_grids=0 if case_id == "agents-overview" else 2,
+        min_grids=min_grids,
     )
-    (shot_dir / f"lay010-s1-{case_id}-{lang}-{width}.metrics.json").write_text(
+    height_limit = max_h_1280 if width >= 1280 else max_h_390
+    assert metrics["scrollHeight"] <= height_limit, (
+        f"lay010-s2-{case_id}-{lang}-{width}: scrollHeight {metrics['scrollHeight']}px "
+        f"> target {height_limit}px"
+    )
+    (shot_dir / f"lay010-s2-{case_id}-{lang}-{width}.metrics.json").write_text(
         json.dumps(metrics, indent=2) + "\n"
     )
     page.screenshot(
-        path=str(shot_dir / f"lay010-s1-{case_id}-{lang}-{width}.png"),
+        path=str(shot_dir / f"lay010-s2-{case_id}-{lang}-{width}.png"),
+        full_page=True,
+    )
+
+
+def test_settings_agent_context_matrix_five_hosts(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+) -> None:
+    """TS-02g: 5 hosts at 1280px scroll inside the focusable context matrix with sticky col 1."""
+    _seed_compact_agents_fixtures(browser_contract, extra_hosts=3)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto(f"{appearance_url}/settings/agents/codex-native")
+    heading = page.get_by_role("heading", name="Codex", exact=True).first
+    expect(heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=heading).last
+    region = main.get_by_test_id("agent-context-matrix")
+    expect(region).to_be_visible()
+    expect(region).to_have_attribute("tabindex", "0")
+    expect(region).to_have_attribute("role", "region")
+    expect(region).to_have_attribute("aria-label", "Context limits")
+    state = region.evaluate(
+        """(el) => {
+            el.focus();
+            const focused = document.activeElement === el;
+            const sticky = el.querySelector('tbody th');
+            const hasStickyHeader = sticky !== null;
+            const beforeLeft = sticky ? Math.round(sticky.getBoundingClientRect().left) : -1;
+            const overflowsRegion = el.scrollWidth > el.clientWidth;
+            el.scrollLeft = 400;
+            const afterLeft = sticky ? Math.round(sticky.getBoundingClientRect().left) : -1;
+            return {
+                focused,
+                hasStickyHeader,
+                overflowsRegion,
+                scrollLeft: Math.round(el.scrollLeft),
+                beforeLeft,
+                afterLeft,
+                docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            };
+        }"""
+    )
+    assert state["focused"], f"5-host context matrix region did not take focus: {state}"
+    assert state["hasStickyHeader"], f"5-host context matrix missing row header: {state}"
+    assert state["overflowsRegion"], f"5-host context matrix did not scroll: {state}"
+    assert state["scrollLeft"] > 0, f"5-host context matrix scrollLeft stayed 0: {state}"
+    assert abs(state["afterLeft"] - state["beforeLeft"]) <= 2, (
+        f"sticky first column drifted on scroll: {state}"
+    )
+    assert state["docOverflow"] <= 1, f"5-host page overflowed viewport: {state}"
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    page.screenshot(
+        path=str(shot_dir / "lay010-s2-codex-native-5hosts-en-1280.png"),
         full_page=True,
     )
