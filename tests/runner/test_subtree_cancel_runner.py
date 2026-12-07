@@ -1409,3 +1409,63 @@ async def test_sp1_side_chat_retains_rejected_turn_id_when_inventory_disappears_
             ("turn/interrupt", {"threadId": "thr_child_vanish", "turnId": "turn_old_1"}),
             ("turn/interrupt", {"threadId": "thr_child_vanish", "turnId": "turn_live_2"}),
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pane_status", "shell_work", "settles"),
+    [
+        ("running", {}, True),
+        ("failed", {}, False),
+        ("running", {"active_shell_turn_id": "shell_turn"}, False),
+        ("running", {"pending_shell_command_id": "shell_submit"}, False),
+    ],
+    ids=[
+        "lost-terminal-edge",
+        "failed-turn-kept",
+        "shell-command-running",
+        "shell-submit-pending",
+    ],
+)
+async def test_codex_cancel_without_a_codex_turn_settles_a_lost_running_status(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pane_status: str,
+    shell_work: dict[str, str],
+    settles: bool,
+) -> None:
+    """A cancel that finds no Codex turn ends a running status no terminal edge will close."""
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+
+    app, _pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.bridge_dir_for_bridge_id", lambda _bid: tmp_path
+    )
+    write_bridge_state(
+        tmp_path,
+        CodexNativeBridgeState(
+            session_id="s-codex",
+            socket_path=str(tmp_path / "app-server.sock"),
+            thread_id="thr_main",
+            codex_home=str(tmp_path / "codex-home"),
+            **shell_work,
+        ),
+    )
+    app.state.session_harness_names["s-codex"] = "codex-native"
+    app.state.native_pane_status["s-codex"] = pane_status
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            "/v1/sessions/s-codex/events",
+            json={"type": "subtree_cancel", "generation": 1, "mode": "interrupt", "op": "s:1"},
+        )
+    assert resp.status_code == 200
+    assert resp.json()["confirmed"] is True
+
+    events = _drain_session_event_queue(app.state.session_event_queues.get("s-codex"))
+    published_idle = any(
+        e.get("type") == "session.status" and e.get("status") == "idle" for e in events
+    )
+    assert published_idle is settles
+    if settles:
+        assert app.state.native_pane_status["s-codex"] == "idle"

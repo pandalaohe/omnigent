@@ -1125,6 +1125,7 @@ async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: 
                     "status": "failed",
                     "response_id": "codex_turn_123",
                     "output": "You've hit your usage limit.",
+                    "native_turn_generation": 1,
                 },
             },
         )
@@ -1132,6 +1133,7 @@ async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: 
     state = read_bridge_state(tmp_path)
     assert state is not None
     assert state.active_turn_id is None
+    assert (state.last_terminal_turn_id, state.last_terminal_outcome) == ("turn_123", "failed")
 
 
 def test_terminal_error_from_turn_none_for_clean_turn() -> None:
@@ -1841,6 +1843,7 @@ async def test_handle_event_fails_retrying_turn_on_launcher_certificate_failure(
     assert body["type"] == "external_session_status"
     assert body["data"]["status"] == "failed"
     assert body["data"]["response_id"] == "codex_turn_123"
+    assert body["data"]["native_turn_generation"] == 1
     assert "reauth_required" not in body["data"]
     output = body["data"]["output"]
     assert output.startswith(
@@ -2119,6 +2122,7 @@ async def test_system_error_after_a_reported_error_is_not_repeated(tmp_path: Pat
                 "status": "failed",
                 "response_id": "codex_turn_1",
                 "output": "You've hit your usage limit.",
+                "native_turn_generation": 1,
             }
         ),
     ]

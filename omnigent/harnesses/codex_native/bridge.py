@@ -3005,6 +3005,47 @@ def clear_active_turn_id_if_matches(
         return True
 
 
+def record_failed_turn(
+    bridge_dir: Path, turn_id: str, thread_id: str | None
+) -> tuple[bool, CodexNativeBridgeState | None]:
+    """
+    Record a turn Codex failed outside a terminal turn event as the bridge's terminal turn.
+
+    Clears the matching active (or shell) turn and bumps the revision the server's terminal
+    fence orders by. A failure of another turn on the bridge's idle thread (a missed start or
+    a late error) changes nothing: it may predate a newer recorded terminal.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param turn_id: Failed Codex turn id, e.g. ``"turn_abc123"``.
+    :param thread_id: Thread the failure names, e.g. ``"thread_123"``, or ``None``.
+    :returns: ``(True, state)`` with the state naming the failed terminal; ``(True, None)``
+        when no bridge state exists or the failure belongs to the idle thread unrecorded;
+        ``(False, None)`` when another turn is live or the thread differs.
+    """
+    with _bridge_state_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return True, None
+        if state.active_turn_id == turn_id or (
+            state.active_turn_id is None and state.active_shell_turn_id == turn_id
+        ):
+            updated = replace(
+                state,
+                active_turn_id=None,
+                active_shell_turn_id=None,
+                active_turn_revision=state.active_turn_revision + 1,
+                last_terminal_turn_id=turn_id,
+                last_terminal_outcome="failed",
+            )
+            _write_bridge_state_unlocked(bridge_dir, updated)
+            return True, updated
+        if state.active_turn_id is not None or thread_id != state.thread_id:
+            return False, None
+        if state.last_terminal_turn_id == turn_id and state.last_terminal_outcome == "failed":
+            return True, state
+        return True, None
+
+
 def record_resumed_terminal(
     bridge_dir: Path,
     observed: CodexNativeBridgeState,
