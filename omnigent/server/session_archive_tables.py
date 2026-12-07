@@ -19,7 +19,6 @@ from sqlalchemy import ColumnElement, Table, and_, delete, or_, select
 from sqlalchemy.orm import Session
 
 # Ensure every model module registers its tables on the declarative bases.
-from omnigent.db import session_startup as _session_startup  # noqa: F401
 from omnigent.db import subagent_retry as _subagent_retry  # noqa: F401
 from omnigent.db.db_models import (
     ConversationBase,
@@ -177,11 +176,6 @@ SESSION_TABLES: dict[str, TableRule] = {
         disposition="shared",
         base="omnigent",
     ),
-    "session_startups": TableRule(
-        selectors=("session_id",),
-        disposition="owned",
-        base="omnigent",
-    ),
     "annotation_captures": TableRule(
         selectors=("session_id",),
         disposition="owned",
@@ -189,21 +183,6 @@ SESSION_TABLES: dict[str, TableRule] = {
     ),
     "annotation_receipts": TableRule(
         selectors=("session_id",),
-        disposition="owned",
-        base="omnigent",
-    ),
-    "assignments": TableRule(
-        selectors=("source_session_id",),
-        disposition="owned",
-        base="omnigent",
-    ),
-    "assignment_attempts": TableRule(
-        selectors=("session_id",),
-        disposition="owned",
-        base="omnigent",
-    ),
-    "assignment_messages": TableRule(
-        selectors=("sender_session_id",),
         disposition="owned",
         base="omnigent",
     ),
@@ -218,22 +197,7 @@ SESSION_TABLES: dict[str, TableRule] = {
         base="omnigent",
         string_id=True,
     ),
-    "subagent_retry_owners": TableRule(
-        selectors=("parent_id",),
-        disposition="owned",
-        base="omnigent",
-    ),
     "subagent_retry_controls": TableRule(
-        selectors=("child_id",),
-        disposition="owned",
-        base="omnigent",
-    ),
-    "subagent_retry_chains": TableRule(
-        selectors=("child_id", "parent_id"),
-        disposition="shared",
-        base="omnigent",
-    ),
-    "subagent_retry_terminals": TableRule(
         selectors=("child_id",),
         disposition="owned",
         base="omnigent",
@@ -241,11 +205,6 @@ SESSION_TABLES: dict[str, TableRule] = {
     "subagent_retry_inputs": TableRule(
         selectors=("target_id",),
         disposition="owned",
-        base="omnigent",
-    ),
-    "subagent_retry_finals": TableRule(
-        selectors=("child_id", "parent_id", "inbox_parent_id"),
-        disposition="shared",
         base="omnigent",
     ),
     # ── OmnigentBase (reference — may point at a cold session) ────────────
@@ -325,7 +284,11 @@ NOT_SESSION_SCOPED: frozenset[str] = frozenset(
         "workflow_shares",
         "scheduled_task_shares",
         "annotation_grant_owners",
-        "session_startup_budgets",
+        "inbox_system_owners",
+        "task_board_attention",
+        "task_board_attention_events",
+        "attention_reminders",
+        "attention_deliveries",
     }
 )
 
