@@ -1371,7 +1371,6 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
     from omnigent.server.model_resolution import notes_from_labels
     from omnigent.server.routes import sessions as sessions_facade
     from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
-    from omnigent.server.startup_admission import StartupQueued
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -1412,17 +1411,20 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
             configured_harnesses={"codex-native": True},
             capabilities=[],
             version="0.0.0",
-        )
+        ),
+        host_id=host_id,
+        pending_launches={},
     )
     monkeypatch.setattr(
         local_app.state.host_registry, "get", lambda host: conn if host == host_id else None
     )
-    monkeypatch.setattr(
-        local_app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    monkeypatch.setattr(local_app.state.host_registry, "admit_launch", AsyncMock())
+
+    def acknowledge_launch(_conn: Any, _frame: str) -> None:
+        for pending in conn.pending_launches.values():
+            pending.set_result({"status": "launched"})
+
+    monkeypatch.setattr(local_app.state.host_registry, "send_text", acknowledge_launch)
     monkeypatch.setattr(
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
@@ -1532,7 +1534,7 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
                 model_applied=applied,
             )
 
-        store.set_runner_id(sid, "runner_map_test")
+        store.replace_runner_id(sid, "runner_map_test", expected_binding=conv)
         store.set_labels(sid, {"omnigent.wrapper": "codex-native-ui"})
 
         async def _fake_runner_client(session_id: str, _router: Any, **_kwargs: Any) -> Any:

@@ -86,13 +86,11 @@ from omnigent.server.schemas import (
     SessionAcpSessionIdEvent,
     SessionAutoTitleEvent,
     SessionModelEvent,
-    StartupClaimRequestEvent,
     Usage,
 )
 from omnigent.startup_protocol import (
     CONTEXT_INVENTORY_V2,
     ContextEvidenceV2,
-    StartupAttemptRef,
     unknown_context_evidence_v2,
 )
 
@@ -136,7 +134,6 @@ _POLICY_EVAL_TIMEOUT_S = 86400.0
 # lost in delivery must not stall the turn for the full human-wait budget.
 _HUMAN_GATED_POLICY_PHASES = frozenset({"PHASE_TOOL_CALL", "PHASE_LLM_REQUEST", "PHASE_REQUEST"})
 _UNGATED_POLICY_EVAL_TIMEOUT_S = 120.0
-_STARTUP_CLAIM_TIMEOUT_S = 125.0
 _INPUT_CLAIM_TIMEOUT_S = 120.0
 _RESIDENT_THREAD_INVENTORY_TIMEOUT_S = 5.0
 
@@ -471,13 +468,6 @@ class KeepWarmEvent(BaseModel):
     family: str
 
 
-class StartupClaimResultEvent(BaseModel):
-    type: Literal["startup_claim_result"]
-    claim_id: str
-    granted: bool
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
 class InputExecutionResultEvent(BaseModel):
     type: Literal["input_execution_result"]
     claim_id: str
@@ -497,7 +487,6 @@ InboundEventRequest = Annotated[
     | ToolResultEvent
     | ApprovalEvent
     | PolicyVerdictEvent
-    | StartupClaimResultEvent
     | InputExecutionResultEvent
     | KeepWarmEvent,
     Field(discriminator="type"),
@@ -593,7 +582,6 @@ class TurnContext:
         # Populated by ``evaluate_policy``; resolved by the
         # ``policy_verdict`` /events handler.
         self._pending_policy_evaluations: dict[str, asyncio.Future[PolicyVerdictPayload]] = {}
-        self._pending_startup_claims: dict[str, asyncio.Future[bool]] = {}
         self._pending_input_claims: dict[str, asyncio.Future[InputExecutionReceipt]] = {}
         self._pending_steer_results: dict[str, asyncio.Future[tuple[bool | None, str | None]]] = {}
         self._dispatched_steer_keys: set[str] = set()
@@ -652,7 +640,6 @@ class TurnContext:
         if isinstance(
             event,
             (
-                StartupClaimRequestEvent,
                 InputExecutionClaimEvent,
                 SessionAcpSessionIdEvent,
                 SessionAutoTitleEvent,
@@ -848,32 +835,6 @@ class TurnContext:
         future.set_result(result)
         return True
 
-    async def claim_startup(
-        self,
-        attempt: StartupAttemptRef,
-        boundary: Literal["executor_construct", "executor_prepare"],
-    ) -> bool:
-        if self.cancelled.is_set():
-            return False
-        claim_id = uuid.uuid4().hex
-        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        self._pending_startup_claims[claim_id] = future
-        self.emit(
-            StartupClaimRequestEvent(
-                type="startup.claim.requested",
-                claim_id=claim_id,
-                attempt=attempt,
-                boundary=boundary,
-            )
-        )
-        try:
-            granted = await asyncio.wait_for(future, timeout=_STARTUP_CLAIM_TIMEOUT_S)
-            return granted and not self.cancelled.is_set()
-        except TimeoutError:
-            return False
-        finally:
-            self._pending_startup_claims.pop(claim_id, None)
-
     async def claim_input_execution(
         self,
         request: CreateResponseRequest,
@@ -930,13 +891,6 @@ class TurnContext:
         if future is None or future.done():
             return False
         future.set_result(result)
-        return True
-
-    def _complete_startup_claim(self, claim_id: str, granted: bool) -> bool:
-        future = self._pending_startup_claims.get(claim_id)
-        if future is None or future.done():
-            return False
-        future.set_result(granted)
         return True
 
     async def evaluate_policy(
@@ -1086,9 +1040,6 @@ class TurnContext:
         for policy_future in self._pending_policy_evaluations.values():
             if not policy_future.done():
                 policy_future.cancel()
-        for startup_future in self._pending_startup_claims.values():
-            if not startup_future.done():
-                startup_future.cancel()
 
 
 # Long enough for a harness's reason, short enough for one row of the /mcp panel.
@@ -1767,11 +1718,6 @@ class HarnessApp:
             )
         if isinstance(body, PolicyVerdictEvent):
             return await self._handle_policy_verdict_event(body)
-        if isinstance(body, StartupClaimResultEvent):
-            for ctx in self._in_flight.values():
-                if ctx._complete_startup_claim(body.claim_id, body.granted):
-                    break
-            return Response(status_code=status.HTTP_204_NO_CONTENT)
         if isinstance(body, InputExecutionResultEvent):
             matched = False
             for ctx in self._in_flight.values():

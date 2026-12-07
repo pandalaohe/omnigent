@@ -1900,11 +1900,9 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("startup_required", [False, True])
 async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    startup_required: bool,
 ) -> None:
     """
     Codex-native launches in the session worktree, not the bundle dir.
@@ -2024,7 +2022,6 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
             """:returns: None."""
 
     app_server = _FakeCodexAppServer()
-    association_incarnation_id = app_server.resident_incarnation_id
     build_calls: list[dict[str, Any]] = []
 
     def _fake_build_codex_native_server(**kwargs: Any) -> _FakeCodexAppServer:
@@ -2162,7 +2159,6 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
                 lambda _sid, event: None,
                 agent_spec=agent_spec,
                 server_client=_WorktreeSnapshotClient(),  # type: ignore[arg-type]
-                startup_required=startup_required,
             )
         )
         await asyncio.sleep(0)
@@ -2171,9 +2167,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
 
     assert len(discovery_observations) == 1
     discover_kwargs, observed_state, observed_timeout = discovery_observations[0]
-    assert discover_kwargs["inventory_incarnation_id"] == (
-        association_incarnation_id if startup_required else None
-    )
+    assert discover_kwargs["inventory_incarnation_id"] is None
     assert discover_kwargs["bridge_dir"] == bridge_dir
     assert observed_state is None, (
         "fresh Codex launch must clear stale bridge state before the "

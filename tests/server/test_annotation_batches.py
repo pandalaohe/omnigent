@@ -38,11 +38,7 @@ from omnigent.server.annotation_batch import (
 from omnigent.server.attachment_archive_cleanup import AttachmentArchiveCleanup
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.startup_inputs import (
-    ManagedStartupInputs,
-    StartupInputContext,
-    reconcile_accepted_startup_input,
-)
+from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -475,32 +471,6 @@ async def test_annotation_dispatch_cas_separates_known_unsent_from_unknown_forwa
     assert (
         store.get_annotation_receipt(USER_ID, GRANT_ID, batch.batch_id)["dispatch_phase"]
         == "uncertain"
-    )
-
-
-@pytest.mark.asyncio
-async def test_generic_startup_reconciliation_does_not_consume_annotation(
-    db_uri: str,
-) -> None:
-    store = _ready_store(db_uri)
-    batch = _batch()
-    receipt, _ = store.admit_annotation_batch(
-        USER_ID, GRANT_ID, GENERATION, SESSION_ID, batch, target_live=True
-    )
-    await reconcile_accepted_startup_input(
-        store,
-        SimpleNamespace(
-            input_accepted=True,
-            proof_source="codex",
-            input_id=receipt["item_id"],
-            attempt_id="accepted",
-            session_id=SESSION_ID,
-        ),  # type: ignore[arg-type]
-    )
-    assert [item.id for item in store.list_pending_inputs(SESSION_ID)] == [receipt["item_id"]]
-    assert (
-        store.get_annotation_receipt(USER_ID, GRANT_ID, batch.batch_id)["dispatch_phase"]
-        == "ready"
     )
 
 

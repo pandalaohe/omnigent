@@ -38,7 +38,6 @@ from omnigent.server.permission_tiers import (
 )
 from omnigent.server.project_placement import project_code_locations
 from omnigent.server.turn_recovery import RECOVERY_INPUT_LABEL, recovery_input_id
-from omnigent.startup_protocol import STARTUP_QUEUE_V1, StartupAttemptRef
 from omnigent.update_check import _read_build_info
 
 if TYPE_CHECKING:
@@ -145,8 +144,6 @@ _SessionInitKey = tuple[
     str | None,
     str | None,
     str | None,
-    bool,
-    StartupAttemptRef | None,
     str | None,
     str | None,
     tuple[tuple[str, str], ...],
@@ -211,12 +208,6 @@ class RunnerSessionInitializer:
         peer_messaging_enabled: bool = False,
         peer_messaging_resolver: Callable[[Conversation], bool] | None = None,
         allow_terminals_resolver: Callable[[Conversation], bool] | None = None,
-        startup_control_resolver: (
-            Callable[[Conversation], tuple[bool, StartupAttemptRef | None]] | None
-        ) = None,
-        startup_recovery_resolver: (
-            Callable[[Conversation], Awaitable[tuple[bool, StartupAttemptRef | None]]] | None
-        ) = None,
         quota_resolver: Callable[[Conversation], str] | None = None,
         session_choice_resolver: Callable[[Conversation], str] | None = None,
         standing_approval_resolver: Callable[[Conversation], str] | None = None,
@@ -234,8 +225,6 @@ class RunnerSessionInitializer:
         self._peer_messaging_enabled = peer_messaging_enabled
         self._peer_messaging_resolver = peer_messaging_resolver
         self._allow_terminals_resolver = allow_terminals_resolver
-        self._startup_control_resolver = startup_control_resolver
-        self._startup_recovery_resolver = startup_recovery_resolver
         self._quota_resolver = quota_resolver
         self._session_choice_resolver = session_choice_resolver
         self._standing_approval_resolver = standing_approval_resolver
@@ -271,14 +260,6 @@ class RunnerSessionInitializer:
             tuple[str, int, str],
             tuple[asyncio.Task[httpx.Response], bool],
         ] = {}
-
-    def _startup_control(
-        self, conversation: Conversation
-    ) -> tuple[bool, StartupAttemptRef | None]:
-        if self._startup_control_resolver is None:
-            return False, None
-        required, attempt = self._startup_control_resolver(conversation)
-        return required, attempt if required else None
 
     async def resolve_peer_messaging(self, conversation: Conversation) -> bool:
         """Resolve the peer-messaging snapshot for one session.
@@ -454,7 +435,6 @@ class RunnerSessionInitializer:
         )
         state = runner_archive_state(conversation)
         current_archive = (state.scope_id, state.revision, state.archived)
-        startup_control = self._startup_control(conversation)
         for key, task in self._tasks.items():
             if (
                 key[:5] != session_key
@@ -466,7 +446,6 @@ class RunnerSessionInitializer:
                     conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY),
                     conversation.host_id,
                     conversation.worktree or conversation.workspace,
-                    *startup_control,
                     conversation.labels.get(RECOVERY_INPUT_LABEL),
                     conversation.model_override,
                     tuple(
@@ -528,7 +507,6 @@ class RunnerSessionInitializer:
             suppress_recovery_turn = True
             resume_interrupted_turn = False
             recovery_id = None
-        startup_control = self._startup_control(conversation)
         async with store_slots or nullcontext():
             peer = await self.resolve_peer_messaging(conversation)
             allow_terminals = await self.resolve_allow_terminals(conversation)
@@ -567,7 +545,6 @@ class RunnerSessionInitializer:
             conversation.labels.get(PERMISSION_RUNTIME_ID_LABEL_KEY),
             conversation.host_id,
             conversation.worktree or conversation.workspace,
-            *startup_control,
             conversation.labels.get(RECOVERY_INPUT_LABEL),
             conversation.model_override,
             tuple(
@@ -1206,28 +1183,6 @@ class RunnerSessionInitializer:
                 ),
             )
             try:
-                required, attempt = self._startup_control(conversation)
-                payload["startup_policy_enabled"] = required
-                if required and attempt is None and self._startup_recovery_resolver is not None:
-                    required, attempt = await self._startup_recovery_resolver(conversation)
-                if required and attempt is None:
-                    return httpx.Response(
-                        503,
-                        json={"error": "startup_not_admitted"},
-                        request=httpx.Request("POST", "/v1/sessions"),
-                    )
-                if attempt is not None and attempt.mode == "startup_only":
-                    connection = self._registry.get(runner_id)
-                    if connection is None or STARTUP_QUEUE_V1 not in connection.hello.capabilities:
-                        return httpx.Response(
-                            503,
-                            json={"error": "startup_host_update_required"},
-                            request=httpx.Request("POST", "/v1/sessions"),
-                        )
-                if required:
-                    payload["startup_required"] = True
-                    if attempt is not None:
-                        payload["startup_attempt"] = attempt.model_dump()
                 response = await runner_client.post(
                     "/v1/sessions",
                     json=payload,

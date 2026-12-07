@@ -14,7 +14,6 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.db.query_context import current_query_name, query_name_scope
-from omnigent.db.session_startup import SqlSessionStartup, SqlStartupBudget
 from omnigent.db.subagent_retry import SqlRetryControl, SqlRetryInput
 
 __all__ = [
@@ -28,8 +27,6 @@ __all__ = [
     "SqlRetryControl",
     "SqlRetryInput",
     "SqlSessionPermission",
-    "SqlSessionStartup",
-    "SqlStartupBudget",
     "SqlUser",
     "current_query_name",
     "current_workspace_id",

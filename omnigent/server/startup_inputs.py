@@ -40,7 +40,6 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
-from omnigent.startup_protocol import SDK_STARTUP_SOURCES, StartupAttemptRef
 from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     ConversationNotFoundError,
@@ -48,7 +47,6 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import host_is_live
-from omnigent.stores.session_startup_store import StartupSnapshot
 
 _logger = logging.getLogger(__name__)
 STARTUP_LABEL = "omnigent.startup"
@@ -167,73 +165,6 @@ async def restore_pending_inputs(
     return expired
 
 
-async def reconcile_accepted_startup_input(
-    conversations: ConversationStore, startup: StartupSnapshot
-) -> None:
-    """Finish an interrupted handoff from durable acceptance without dispatching again."""
-    if not (
-        startup.input_accepted
-        and startup.proof_source in SDK_STARTUP_SOURCES
-        and startup.input_id
-        and startup.attempt_id
-    ):
-        return
-    if isinstance(conversations, SqlAlchemyConversationStore):
-        annotation = await asyncio.to_thread(
-            conversations.annotation_receipt_for_item, startup.session_id, startup.input_id
-        )
-        if annotation is not None:
-            # Annotation confirmation requires its native transcript receipt.
-            return
-    pending = await asyncio.to_thread(conversations.get_item, startup.session_id, startup.input_id)
-    if pending is None or pending.response_id != PENDING_INPUT_RESPONSE_ID:
-        return
-    [consumed] = await asyncio.to_thread(
-        conversations.append,
-        startup.session_id,
-        [
-            NewConversationItem(
-                type=pending.type,
-                response_id=f"turn_{startup.attempt_id}",
-                status="completed",
-                stable_id=pending.id,
-                replaces_pending_id=pending.id,
-                data=pending.data,
-                created_by=pending.created_by,
-            )
-        ],
-    )
-    from omnigent.server.routes._sessions.orchestration import _publish_input_consumed
-
-    _publish_input_consumed(startup.session_id, consumed)
-
-
-async def _startup_allows_delivery(
-    app: Any, conversations: ConversationStore, session_id: str, input_id: str | None
-) -> bool:
-    startups = getattr(getattr(app, "state", None), "startup_store", None)
-    current = await asyncio.to_thread(startups.for_session, session_id) if startups else None
-    policy_disabled = getattr(getattr(app, "state", None), "startup_admission", None) is None
-    if current is None or (not policy_disabled and current.release_receipt is None):
-        return True
-    pending = await asyncio.to_thread(conversations.list_pending_inputs, session_id)
-    if policy_disabled and (
-        current.state in ("queued", "starting", "uncertain", "blocked", "cancelling")
-        or (current.state == "verifying" and not current.input_accepted)
-        or any(item.id == current.input_id for item in pending)
-    ):
-        return False
-    if current.release_receipt is None:
-        return True
-    head = next((item for item in pending if item.status != "failed"), None)
-    return (
-        current.input_accepted
-        and current.input_id != input_id
-        and head is not None
-        and head.id == input_id
-    )
-
-
 @dataclass
 class StartupInputContext:
     """The accepted sender's identity, independent of the browser's lifetime."""
@@ -245,7 +176,6 @@ class StartupInputContext:
     submitted: bool = False
     forward_started: bool = False
     forward_rejected: bool = False
-    startup: StartupAttemptRef | None = None
     recovery_id: str | None = None
     recovery_deadline: float | None = None
     receipt_deadline: float | None = None
@@ -256,42 +186,7 @@ class StartupInputContext:
     async def claim(
         self, store: ConversationStore, session_id: str, *, wait_for_receipt: bool = False
     ) -> bool:
-        # Leave the row queued throughout launch, authorization and policy checks.
         # A submitted native input is never replayed without its transcript receipt.
-        if self.startup is not None:
-            from omnigent.db.account_authority import AccountAuthority
-            from omnigent.db.db_models import current_workspace_id
-
-            admission = self.app.state.startup_store
-            startup = await asyncio.to_thread(admission.get, self.startup.startup_id)
-            service = getattr(self.app.state, "startup_admission", None)
-            conn = service.hosts.get(startup.host_id) if service and startup else None
-            if (
-                conn is None
-                or conn.startup_generation != self.startup.host_generation
-                or startup is None
-                or startup.input_id != self.input_id
-                or startup.attempt_id != self.startup.attempt_id
-            ):
-                return False
-            account = (
-                AccountAuthority(conn.owner, conn.account_generation, current_workspace_id())
-                if conn.owner is not None
-                else None
-            )
-            if not await asyncio.to_thread(
-                admission.claim_boundary,
-                self.startup.startup_id,
-                self.startup.attempt_id,
-                runtime_id=self.startup.runtime_id,
-                host_generation=self.startup.host_generation,
-                boundary="input_dispatch",
-                claim_id=self.input_id,
-                account=account,
-            ):
-                return False
-        if not await _startup_allows_delivery(self.app, store, session_id, self.input_id):
-            return False
         live = await asyncio.to_thread(store.get_conversation, session_id)
         if live is None or live.archived:
             return False
@@ -692,33 +587,6 @@ class ManagedStartupInputs:
             # on any replica. A move that gives up settles what it held, then
             # releases the claim.
             return True
-        admission = getattr(app.state, "startup_admission", None)
-        startups = getattr(app.state, "startup_store", None)
-        current = await asyncio.to_thread(startups.for_session, conv.id) if startups else None
-        if current is not None and current.release_receipt is not None:
-            pending = await asyncio.to_thread(self.conversations.list_pending_inputs, conv.id)
-            return not current.input_accepted or any(
-                item.id == current.input_id for item in pending
-            )
-        if admission is None and not await _startup_allows_delivery(
-            app, self.conversations, conv.id, None
-        ):
-            return True
-        if admission is not None:
-            if current is not None and current.state in ("cancelled", "stopped", "cancelling"):
-                raise OmnigentError(
-                    "Startup is stopped or still stopping; "
-                    "resume the session before sending input",
-                    code=ErrorCode.CONFLICT,
-                )
-            if (conv.host_id is not None or current is not None) and (
-                current is None or current.state not in ("working", "opened", "command_completed")
-            ):
-                return True
-            if current is not None and current.state == "opened" and current.input_id is not None:
-                pending = await asyncio.to_thread(self.conversations.list_pending_inputs, conv.id)
-                if any(item.id == current.input_id for item in pending):
-                    return True
         state = conv.labels.get(STARTUP_LABEL)
         if state not in ("pending", "ready"):
             return False
@@ -796,9 +664,6 @@ class ManagedStartupInputs:
             while self.hosts.get(host_id) is connection:
                 busy = False
                 try:
-                    admission = getattr(app.state, "startup_admission", None)
-                    if admission is not None:
-                        await admission.advance(host_id)
                     ids = await asyncio.to_thread(
                         self.conversations.list_host_conversation_ids, host_id, after=after
                     )
@@ -807,8 +672,7 @@ class ManagedStartupInputs:
                             return
                         busy |= await self._recover_session(app, session_id, connection)
                     after = ids[-1] if len(ids) == 32 else None
-                    idle_limit = 10.0 if admission is not None else 30.0
-                    delay = 0.25 if busy or after else min(delay * 2, idle_limit)
+                    delay = 0.25 if busy or after else min(delay * 2, 30.0)
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
                     after = None
@@ -854,21 +718,6 @@ class ManagedStartupInputs:
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return False
-        from omnigent.server.startup_registration import (
-            STARTUP_CREATE_PREPARATION_LABEL_KEY,
-            STARTUP_CREATE_PREPARATION_PENDING,
-        )
-
-        if (
-            conv.labels.get(STARTUP_CREATE_PREPARATION_LABEL_KEY)
-            == STARTUP_CREATE_PREPARATION_PENDING
-        ):
-            return False
-        admission = getattr(app.state, "startup_admission", None)
-        startups = getattr(app.state, "startup_store", None)
-        startup = await asyncio.to_thread(startups.for_session, session_id) if startups else None
-        if startup is not None:
-            await reconcile_accepted_startup_input(self.conversations, startup)
         state = conv.labels.get(STARTUP_LABEL)
         if state == "failed":
             return False
@@ -941,43 +790,6 @@ class ManagedStartupInputs:
         if head is not None and head.status == "incomplete":
             if await self._recover_receipt(conv, head):
                 return True
-        current = await asyncio.to_thread(startups.for_session, session_id) if startups else None
-        released = current is not None and current.release_receipt is not None
-        if (
-            current is not None
-            and released
-            and (not current.input_accepted or (head is not None and head.id == current.input_id))
-        ):
-            if admission is not None:
-                await admission.recover_session(session_id, connection)
-            return False
-        if admission is None and not await _startup_allows_delivery(
-            app, self.conversations, session_id, head.id if head is not None else None
-        ):
-            return False
-        if admission is not None:
-            if not released and (
-                (
-                    current is not None
-                    and current.state
-                    not in ("working", "opened", "command_completed", "ready_empty")
-                )
-                or (head is not None and (current is None or current.state == "ready_empty"))
-                or (state == "pending" and conv.runner_id is None)
-            ):
-                from omnigent.server.startup_admission import StartupQueued
-
-                try:
-                    return await admission.recover_session(session_id, connection)
-                except StartupQueued:
-                    return False
-            if (
-                current is not None
-                and current.state == "opened"
-                and head is not None
-                and head.id == current.input_id
-            ):
-                return False
         if head is not None:
             # Delivered even without the label: a message saved while the label
             # was being cleared still belongs to this session's startup.
@@ -989,8 +801,8 @@ class ManagedStartupInputs:
                 self._deliveries[key] = task
             return head.status == "in_progress"
         if state == "pending" and conv.runner_id is None:
-            # Policy-off recovery on an ordinary host only drains saved inputs.
-            if admission is None and not connection.registered_with_managed_token:
+            # Recovery on an ordinary host only drains saved inputs.
+            if not connection.registered_with_managed_token:
                 return False
             # The launch bound this host on a replica without its tunnel, so it
             # could not start the runner; start it here.
@@ -1027,7 +839,6 @@ class ManagedStartupInputs:
         session_id: str,
         item: ConversationItem,
         *,
-        startup: StartupAttemptRef | None = None,
         annotation: bool = False,
     ) -> Literal["submitted", "not_dispatched", "unconfirmed"]:
         options = (
@@ -1039,9 +850,7 @@ class ManagedStartupInputs:
             options.scheduled_run if options else None, session_id=session_id
         ):
             start_fire_stage("input_validation", session_id=session_id)
-            return await self._deliver_scoped(
-                app, session_id, item, startup=startup, annotation=annotation
-            )
+            return await self._deliver_scoped(app, session_id, item, annotation=annotation)
 
     async def _deliver_scoped(
         self,
@@ -1049,7 +858,6 @@ class ManagedStartupInputs:
         session_id: str,
         item: ConversationItem,
         *,
-        startup: StartupAttemptRef | None = None,
         annotation: bool = False,
     ) -> Literal["submitted", "not_dispatched", "unconfirmed"]:
         if self.dispatch is None:
@@ -1087,8 +895,6 @@ class ManagedStartupInputs:
                     status="failed",
                 )
                 return "not_dispatched"
-            if not await _startup_allows_delivery(app, self.conversations, session_id, item.id):
-                return "not_dispatched"
             options = (
                 item.data.startup_options
                 if isinstance(item.data, (MessageData, SlashCommandData))
@@ -1105,7 +911,6 @@ class ManagedStartupInputs:
                 ),
                 item.created_by,
                 item.id,
-                startup=startup,
                 recovery_id=options.recovery_id if options else None,
             )
             event_data: dict[str, Any] = {
@@ -1294,10 +1099,6 @@ class ManagedStartupInputs:
 
     async def deliver_session(self, app: Any, session_id: str) -> int:
         """Drain saved inputs in order, including hostless children on a parent runner."""
-        startups = getattr(app.state, "startup_store", None)
-        startup = await asyncio.to_thread(startups.for_session, session_id) if startups else None
-        if startup is not None:
-            await reconcile_accepted_startup_input(self.conversations, startup)
         delivered = 0
         while True:
             items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)

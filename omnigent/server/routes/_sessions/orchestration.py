@@ -540,7 +540,6 @@ from omnigent.spec.types import (
     Phase,
     PolicyAction,
 )
-from omnigent.startup_protocol import StartupAttemptRef
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
@@ -9125,12 +9124,9 @@ async def _bind_and_launch_managed_runner(
         _publish_sandbox_status(session_id, "connecting")
         runner_id: str | None = None
         host_conn = host_registry.get(managed.host_id) if host_registry is not None else None
-        if held_runner_id is not None and (
-            host_conn is None
-            or (host_registry is not None and host_registry.startup_admitter is not None)
-        ):
-            # The host's recovery worker owns queued starts, even on this replica.
-            # It cannot advance a startup while the move's claim is still bound.
+        if held_runner_id is not None and host_conn is None:
+            # The host's replica starts the runner, and only once none is bound,
+            # so hand the session over without the move's claim on it.
             try:
                 await asyncio.to_thread(
                     conversation_store.clear_runner_id, session_id, expected_binding=conv
@@ -11245,11 +11241,6 @@ async def _forward_native_terminal_message(
             event["pending_input_claim_required"] = True
         if body.data.get("_approval_notice") is True:
             event["_approval_notice"] = True
-    event.pop("startup_attempt", None)
-    event.pop("startup_required", None)
-    if startup_context is not None and startup_context.startup is not None:
-        event["startup_required"] = True
-        event["startup_attempt"] = startup_context.startup.model_dump()
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -11938,8 +11929,6 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
-    startup_attempt: StartupAttemptRef | None = None,
-    startup_required: bool = False,
     usage_admission: dict[str, Any] | None = None,
     startup_context: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
@@ -11995,7 +11984,6 @@ async def _forward_event_to_runner(
     annotation_lookup = getattr(conversation_store, "annotation_receipt_for_item", None)
     annotation_pending = bool(
         startup_input_id is not None
-        and startup_attempt is None
         and annotation_lookup is not None
         and await asyncio.to_thread(annotation_lookup, session_id, startup_input_id) is not None
     )
@@ -12017,9 +12005,7 @@ async def _forward_event_to_runner(
             ):
                 raise HTTPException(409, "Annotation input owner changed")
             persisted_items = [canonical]
-        elif startup_attempt is not None or (
-            startup_context is not None and startup_context.recovery_id is not None
-        ):
+        elif startup_context is not None and startup_context.recovery_id is not None:
             canonical = (
                 await asyncio.to_thread(conversation_store.get_item, session_id, startup_input_id)
                 if startup_input_id is not None
@@ -12232,12 +12218,6 @@ async def _forward_event_to_runner(
 
     if persisted_items is not None:
         await apply_input_identity(persisted_items[0].id)
-    runner_body.pop("startup_attempt", None)
-    runner_body.pop("startup_required", None)
-    if startup_required or startup_attempt is not None:
-        runner_body["startup_required"] = True
-    if startup_attempt is not None:
-        runner_body["startup_attempt"] = startup_attempt.model_dump(mode="json")
     if runner_body["type"] == "message" and runner_body.get("role") == "user":
         archive_states = await runner_archive_states_for_conversation(
             conv,
@@ -12665,7 +12645,7 @@ async def _forward_event_to_runner(
                 raise _RunnerSubtreeCancelled(persisted_items[0].id if persisted_items else None)
             if startup_context is not None:
                 startup_context.forward_rejected = True
-            if sdk_peer or startup_attempt is not None:
+            if sdk_peer:
                 raise HTTPException(status_code=502, detail="SDK peer forward has no receipt")
             if strict_steer and persisted_items is None:
                 _reject_detail = _runner_reject_detail(_forward_resp)
@@ -12747,7 +12727,6 @@ async def _forward_event_to_runner(
         if (
             not sdk_peer
             and not approval_notice
-            and startup_attempt is None
             and not (startup_context is not None and startup_context.recovery_id is not None)
         ):
             _publish_input_consumed(session_id, persisted_items[0])
@@ -12853,7 +12832,6 @@ async def _forward_event_to_runner(
         if (
             sdk_peer
             or approval_notice
-            or startup_attempt is not None
             or (startup_context is not None and startup_context.recovery_id is not None)
         ):
             raise HTTPException(status_code=502, detail="SDK peer forward has no receipt") from exc
@@ -14019,9 +13997,6 @@ async def _dispatch_session_event_to_runner_impl(
                 host_store=host_store,
                 agent_revision=agent_revision,
                 startup_input_id=startup_input.input_id if startup_input is not None else None,
-                startup_attempt=startup_input.startup if startup_input is not None else None,
-                startup_required=host_registry is not None
-                and host_registry.startup_admitter is not None,
                 usage_admission=usage_admission,
                 startup_context=startup_input,
                 before_forward=before_forward,
@@ -18160,16 +18135,13 @@ async def _resolve_create_project_context(
     body: SessionCreateInput,
     request: Request,
     user_id: str | None,
-    permission_store: PermissionStore | None,
     project_store: ProjectStore | None,
     created_by_project_id: str | None,
     request_fields_set: frozenset[str] | None = None,
-    require_missing_parent_access: bool = True,
 ) -> _CreateProjectContext:
     resolved_fields = (
         request_fields_set if request_fields_set is not None else frozenset(body.model_fields_set)
     )
-    admission_enabled = getattr(request.app.state, "startup_admission", None) is not None
     parent_conv: Conversation | None = None
     parent_project: Project | None = None
     parent_host_id: str | None = None
@@ -18177,23 +18149,9 @@ async def _resolve_create_project_context(
         parent_conv = await asyncio.to_thread(
             conversation_store.get_conversation, body.parent_session_id
         )
-        if admission_enabled and (parent_conv is not None or require_missing_parent_access):
-            await _require_access(
-                user_id,
-                body.parent_session_id,
-                LEVEL_READ,
-                permission_store,
-                conversation_store,
-            )
         if parent_conv is not None:
-            parent_host_id = (
-                effective_host_id(conversation_store, parent_conv)
-                if admission_enabled
-                else parent_conv.host_id
-            )
-            if (admission_enabled and parent_host_id is not None) or (
-                parent_host_id is None and parent_conv.runner_id is not None
-            ):
+            parent_host_id = parent_conv.host_id
+            if parent_host_id is None and parent_conv.runner_id is not None:
                 inherited_fields: dict[str, Any] = {}
                 if body.host_id is None and parent_host_id is not None:
                     inherited_fields["host_id"] = parent_host_id
@@ -18238,22 +18196,13 @@ async def _resolve_create_project_context(
                         pass
                     else:
                         try:
-                            if admission_enabled:
-                                from omnigent.server.routes._session_create_validation import (
-                                    _require_absolute_host_workspace,
-                                )
-
-                                canonical_owning_workspace = _require_absolute_host_workspace(
-                                    body.workspace
-                                )
-                            else:
-                                canonical_owning_workspace = await validate_workspace(
-                                    host_registry=host_registry,
-                                    host_id=owning_host_id,
-                                    workspace=body.workspace,
-                                    spec_cwd=None,
-                                    host_name_for_errors=None,
-                                )
+                            canonical_owning_workspace = await validate_workspace(
+                                host_registry=host_registry,
+                                host_id=owning_host_id,
+                                workspace=body.workspace,
+                                spec_cwd=None,
+                                host_name_for_errors=None,
+                            )
                             owning = await project_owning_workspace(
                                 project_store=project_store,
                                 binding_store=getattr(
@@ -18381,7 +18330,6 @@ async def _create_session_from_existing_agent(
             )
 
     user_id = kwargs.get("user_id")
-    permission_store = kwargs.get("permission_store")
     project_store = kwargs.get("project_store") or getattr(
         request.app.state, "project_store", None
     )
@@ -18391,10 +18339,8 @@ async def _create_session_from_existing_agent(
         body=body,
         request=request,
         user_id=user_id,
-        permission_store=permission_store,
         project_store=project_store,
         created_by_project_id=created_by_project_id,
-        require_missing_parent_access=False,
     )
     if (
         "project_id" in project_ctx.request_fields_set
@@ -18561,25 +18507,15 @@ async def _create_session_from_existing_agent_impl(
             body=body,
             request=request,
             user_id=user_id,
-            permission_store=permission_store,
             project_store=project_store,
             created_by_project_id=created_by_project_id,
         )
         body = project_ctx.body
     request_fields_set = project_ctx.request_fields_set
     explicit_project_label = "omni_project" in (body.labels or {})
-    admission_enabled = getattr(request.app.state, "startup_admission", None) is not None
     parent_conv = project_ctx.parent_conv
     parent_project = project_ctx.parent_project
     parent_host_id = project_ctx.parent_host_id
-    if body.parent_session_id is not None and admission_enabled and parent_conv is None:
-        await _require_access(
-            user_id,
-            body.parent_session_id,
-            LEVEL_READ,
-            permission_store,
-            conversation_store,
-        )
     source_project = project_ctx.source_project
     independent_j1_default = (
         created_by_session_id is not None
@@ -18698,12 +18634,6 @@ async def _create_session_from_existing_agent_impl(
     _native_routing_verdict: dict[str, Any] | None = None
     _native_routing_error: str | None = None
     if _native_smart_routing:
-        if admission_enabled and body.host_id is not None:
-            raise OmnigentError(
-                "Host model catalog cannot be read before startup admission; "
-                "turn off Smart Routing or choose a model",
-                code=ErrorCode.INVALID_INPUT,
-            )
         (
             _routed_agent_name,
             _native_routed_model,
@@ -18757,12 +18687,6 @@ async def _create_session_from_existing_agent_impl(
     _fixed_routing_verdict: dict[str, Any] | None = None
     _fixed_routing_error: str | None = None
     if _fixed_native_harness is not None:
-        if admission_enabled and body.host_id is not None:
-            raise OmnigentError(
-                "Host model catalog cannot be read before startup admission; "
-                "turn off Smart Routing or choose a model",
-                code=ErrorCode.INVALID_INPUT,
-            )
         (
             _fixed_routed_model,
             _fixed_routing_verdict,
@@ -18867,14 +18791,10 @@ async def _create_session_from_existing_agent_impl(
     # children route in their own family instead.
     _force_auto_for_child = False
     _parent_for_routing: Conversation | None = None
-    _registration_pending = False
     if body.parent_session_id is not None:
         _parent_for_routing = await asyncio.to_thread(
             conversation_store.get_conversation, body.parent_session_id
         )
-        from omnigent.server.startup_registration import registration_pending_for_create
-
-        _registration_pending = registration_pending_for_create(request, _parent_for_routing)
         if (
             _parent_for_routing is not None
             and subagent_routing_enabled(_parent_for_routing.subagent_routing_override)
@@ -19159,33 +19079,6 @@ async def _create_session_from_existing_agent_impl(
             runner_owner = runner_router.runner_owner(inherited_runner_id)
             if runner_owner is not None and runner_owner != user_id:
                 inherited_runner_id = None
-        if admission_enabled and ("workspace" in request_fields_set or body.git is not None):
-            # A new placement needs admitted host preparation and its own runner.
-            inherited_runner_id = None
-
-    defer_host_preparation = admission_enabled and body.host_id is not None and not host_load_hold
-    defer_initial_items = (
-        admission_enabled
-        and not host_load_hold
-        and (body.host_id is not None or body.parent_session_id is not None)
-    )
-    if defer_initial_items and body.initial_items:
-        from omnigent.server.schemas import SessionStartupInput
-
-        if len(body.initial_items) != 1:
-            raise OmnigentError(
-                "Queued session create accepts one initial user input",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        try:
-            SessionStartupInput.model_validate(body.initial_items[0].model_dump())
-        except ValueError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        if body.host_id is None:
-            raise OmnigentError(
-                "Queued child input requires a host binding",
-                code=ErrorCode.INVALID_INPUT,
-            )
 
     mcp_selection = resolve_session_mcp_selection(
         getattr(request.app.state, "mcp_registry", None),
@@ -19200,37 +19093,14 @@ async def _create_session_from_existing_agent_impl(
     # Validate the host workspace before creating a session or worktree.
     canonical_workspace: str | None = body.workspace
     if body.host_id is not None:
-        if defer_host_preparation:
-            from omnigent.server.routes._session_create_validation import (
-                _require_absolute_host_workspace,
-            )
-
-            canonical_workspace = _require_absolute_host_workspace(body.workspace)
-            if agent_cache is None:
-                raise OmnigentError(
-                    "workspace validation requires an agent cache",
-                    code=ErrorCode.INTERNAL_ERROR,
-                )
-            if getattr(request.app.state, "host_registry", None) is None:
-                raise OmnigentError(
-                    "host registry is not configured on this server",
-                    code=ErrorCode.INTERNAL_ERROR,
-                )
-            await _authorize_host_for_workspace(
-                user_id=user_id,
-                host_id=body.host_id,
-                host_store=getattr(request.app.state, "host_store", None),
-                host_registry=request.app.state.host_registry,
-            )
-        else:
-            canonical_workspace = await _validate_session_workspace(
-                user_id=user_id,
-                host_id=body.host_id,
-                workspace=body.workspace,
-                agent=agent,
-                agent_cache=agent_cache,
-                request=request,
-            )
+        canonical_workspace = await _validate_session_workspace(
+            user_id=user_id,
+            host_id=body.host_id,
+            workspace=body.workspace,
+            agent=agent,
+            agent_cache=agent_cache,
+            request=request,
+        )
 
     from omnigent.server.routes._session_harness_readiness import (
         require_codex_plan_launch_support,
@@ -19479,14 +19349,7 @@ async def _create_session_from_existing_agent_impl(
     # Canonical root of a just-created worktree, recorded as the session
     # worktree; ``None`` unless Omnigent created one above.
     canonical_worktree_root: str | None = None
-    if body.git is not None and defer_host_preparation:
-        from omnigent.host.git_worktree import WorktreeError, validate_branch_name
-
-        try:
-            validate_branch_name(body.git.branch_name)
-        except WorktreeError as exc:
-            raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
-    elif body.git is not None:
+    if body.git is not None:
         if body.git.existing_worktree:
             # Starting in a pre-existing worktree: no worktree is created, but
             # record its branch so the sidebar shows it and the opt-in delete
@@ -19633,12 +19496,7 @@ async def _create_session_from_existing_agent_impl(
     ):
         inherit_parent = parent_conv
 
-    if (
-        body.git is None
-        and inherit_parent is None
-        and body.host_id is not None
-        and not defer_host_preparation
-    ):
+    if body.git is None and inherit_parent is None and body.host_id is not None:
         from omnigent.server.routes._host_worktree import (
             existing_linked_worktree,
             refresh_worktree_admission_fence,
@@ -19663,7 +19521,7 @@ async def _create_session_from_existing_agent_impl(
 
     workspace, worktree = _place_project_session(
         target=canonical_workspace,
-        git_used=(body.git is not None and not defer_host_preparation) or git_branch is not None,
+        git_used=body.git is not None or git_branch is not None,
         parent=inherit_parent,
         worktree_root=canonical_worktree_root,
     )
@@ -19969,20 +19827,6 @@ async def _create_session_from_existing_agent_impl(
     initial_labels.update(inherited_mcp_labels or mcp_selection.labels)
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)
-    if defer_host_preparation and inherited_runner_id is None:
-        from omnigent.server.startup_registration import (
-            STARTUP_CREATE_PREPARATION_LABEL_KEY,
-            STARTUP_CREATE_PREPARATION_PENDING,
-        )
-
-        initial_labels[STARTUP_CREATE_PREPARATION_LABEL_KEY] = STARTUP_CREATE_PREPARATION_PENDING
-    if body.parent_session_id is not None and _registration_pending:
-        from omnigent.server.startup_registration import (
-            STARTUP_REGISTRATION_LABEL_KEY,
-            STARTUP_REGISTRATION_PENDING,
-        )
-
-        initial_labels[STARTUP_REGISTRATION_LABEL_KEY] = STARTUP_REGISTRATION_PENDING
     if canonical_worktree_root is not None:
         from omnigent.server.routes._host_worktree import (
             WORKTREE_ROOT_LABEL_KEY,
@@ -20482,7 +20326,7 @@ async def _create_session_from_existing_agent_impl(
             await request.app.state.host_load_inputs.enqueue(
                 conv.id, item, user_id=user_id, headers=request.headers, first=index == 0
             )
-    if body.initial_items and not defer_initial_items and not host_load_hold and not choice_held:
+    if body.initial_items and not host_load_hold and not choice_held:
         runner_client = await _get_runner_client(
             conv.id,
             runner_router,
@@ -22869,19 +22713,6 @@ async def _get_session_snapshot(
     from omnigent.server.host_load_queue import presentation
 
     response.startup_hold = presentation(conv)
-    startup_store = (
-        getattr(request.app.state, "startup_store", None) if request is not None else None
-    )
-    if startup_store is not None:
-        from omnigent.entities.session_startup import SessionStartupStatus
-
-        response.startup = await asyncio.to_thread(startup_store.presentation, session_id)
-        if (
-            isinstance(response.startup, SessionStartupStatus)
-            and permission_level is not None
-            and permission_level < 4
-        ):
-            response.startup.can_cancel = False
     startup = getattr(request.app.state, "startup_inputs", None) if request is not None else None
     if startup is not None and STARTUP_LABEL in conv.labels:
         queued, response.failed_inputs = await startup.snapshot(session_id)

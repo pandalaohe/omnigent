@@ -2742,34 +2742,6 @@
         "title": "CallingDefaultsSyncRequest",
         "type": "object"
       },
-      "CancelStartupRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt_id": {
-            "anyOf": [
-              {
-                "pattern": "^[0-9a-f]{32}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Attempt Id"
-          },
-          "startup_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Startup Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "startup_id",
-          "attempt_id"
-        ],
-        "title": "CancelStartupRequest",
-        "type": "object"
-      },
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
@@ -13482,7 +13454,6 @@
             "session.sandbox_status": "#/components/schemas/SessionSandboxStatusEvent",
             "session.speed_tier": "#/components/schemas/SessionSpeedTierEvent",
             "session.standing_approval": "#/components/schemas/SessionStandingApprovalEvent",
-            "session.startup": "#/components/schemas/SessionStartupEvent",
             "session.status": "#/components/schemas/SessionStatusEvent",
             "session.superseded": "#/components/schemas/SessionSupersededEvent",
             "session.terminal.activity": "#/components/schemas/SessionTerminalActivityEvent",
@@ -13543,9 +13514,6 @@
           },
           {
             "$ref": "#/components/schemas/SessionSandboxStatusEvent"
-          },
-          {
-            "$ref": "#/components/schemas/SessionStartupEvent"
           },
           {
             "$ref": "#/components/schemas/SessionMcpStartupEvent"
@@ -19480,9 +19448,6 @@
           "startup": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/SessionStartupStatus"
-              },
-              {
                 "additionalProperties": true,
                 "type": "object"
               },
@@ -20264,49 +20229,6 @@
         "title": "SessionStandingApprovalEvent",
         "type": "object"
       },
-      "SessionStartupEvent": {
-        "properties": {
-          "conversation_id": {
-            "title": "Conversation Id",
-            "type": "string"
-          },
-          "sequence_number": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Sequence Number"
-          },
-          "startup": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SessionStartupStatus"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "type": {
-            "const": "session.startup",
-            "title": "Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type",
-          "conversation_id",
-          "startup"
-        ],
-        "title": "SessionStartupEvent",
-        "type": "object"
-      },
       "SessionStartupInput": {
         "description": "A first user input the server accepts durably before provisioning a host.",
         "properties": {
@@ -20377,150 +20299,6 @@
           "type"
         ],
         "title": "SessionStartupInput",
-        "type": "object"
-      },
-      "SessionStartupStatus": {
-        "description": "Permission-filtered presentation carries no provider identity or input payload.",
-        "properties": {
-          "admitted_elapsed_seconds": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Admitted Elapsed Seconds"
-          },
-          "attempt_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Attempt Id"
-          },
-          "can_cancel": {
-            "default": false,
-            "title": "Can Cancel",
-            "type": "boolean"
-          },
-          "elapsed_seconds": {
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Elapsed Seconds",
-            "type": "integer"
-          },
-          "evidence": {
-            "$ref": "#/components/schemas/StartupEvidence"
-          },
-          "host_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host Id"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "input_elapsed_seconds": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Elapsed Seconds"
-          },
-          "input_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Id"
-          },
-          "queue_position_estimate": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 1.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Queue Position Estimate"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
-          "state": {
-            "enum": [
-              "queued",
-              "starting",
-              "verifying",
-              "uncertain",
-              "blocked",
-              "cancelling",
-              "ready_empty",
-              "waiting_input",
-              "working",
-              "opened",
-              "operator_released",
-              "cancelled",
-              "stopped",
-              "command_completed"
-            ],
-            "title": "State",
-            "type": "string"
-          },
-          "unconfirmed_startups": {
-            "default": 0,
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Unconfirmed Startups",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "id",
-          "attempt_id",
-          "input_id",
-          "state",
-          "reason",
-          "elapsed_seconds",
-          "evidence"
-        ],
-        "title": "SessionStartupStatus",
         "type": "object"
       },
       "SessionStatusEvent": {
@@ -21851,34 +21629,6 @@
         "title": "StartedRun",
         "type": "object"
       },
-      "StartupEvidence": {
-        "properties": {
-          "input_accepted": {
-            "title": "Input Accepted",
-            "type": "boolean"
-          },
-          "runtime_ready": {
-            "title": "Runtime Ready",
-            "type": "boolean"
-          },
-          "tools_ready": {
-            "title": "Tools Ready",
-            "type": "boolean"
-          },
-          "work_started": {
-            "title": "Work Started",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "runtime_ready",
-          "tools_ready",
-          "input_accepted",
-          "work_started"
-        ],
-        "title": "StartupEvidence",
-        "type": "object"
-      },
       "StartupInputOptions": {
         "description": "Request options retained only while a startup input awaits delivery.",
         "properties": {
@@ -21947,228 +21697,6 @@
           }
         },
         "title": "StartupInputOptions",
-        "type": "object"
-      },
-      "StartupReleasePreview": {
-        "properties": {
-          "current_host_generation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Current Host Generation"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleasePreviewItem"
-            },
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets"
-        ],
-        "title": "StartupReleasePreview",
-        "type": "object"
-      },
-      "StartupReleasePreviewItem": {
-        "properties": {
-          "target": {
-            "$ref": "#/components/schemas/StartupReleaseTarget"
-          },
-          "title": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Title"
-          },
-          "work_hint": {
-            "default": "unknown",
-            "enum": [
-              "working",
-              "unknown"
-            ],
-            "title": "Work Hint",
-            "type": "string"
-          }
-        },
-        "required": [
-          "target",
-          "title"
-        ],
-        "title": "StartupReleasePreviewItem",
-        "type": "object"
-      },
-      "StartupReleaseReceipt": {
-        "additionalProperties": false,
-        "properties": {
-          "actor_account_generation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Actor Account Generation"
-          },
-          "actor_user_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Actor User Id"
-          },
-          "current_host_generation": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Current Host Generation",
-            "type": "string"
-          },
-          "released_at": {
-            "format": "int64",
-            "title": "Released At",
-            "type": "integer"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleaseTarget"
-            },
-            "maxItems": 2,
-            "minItems": 1,
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets",
-          "actor_user_id",
-          "actor_account_generation",
-          "released_at"
-        ],
-        "title": "StartupReleaseReceipt",
-        "type": "object"
-      },
-      "StartupReleaseRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "current_host_generation": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Current Host Generation",
-            "type": "string"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleaseTarget"
-            },
-            "maxItems": 2,
-            "minItems": 1,
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets"
-        ],
-        "title": "StartupReleaseRequest",
-        "type": "object"
-      },
-      "StartupReleaseTarget": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Attempt Id",
-            "type": "string"
-          },
-          "host_generation": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host Generation"
-          },
-          "input_id": {
-            "anyOf": [
-              {
-                "pattern": "^[0-9a-f]{32}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Id"
-          },
-          "runner_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Runner Id"
-          },
-          "runtime_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Runtime Id"
-          },
-          "session_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Session Id",
-            "type": "string"
-          },
-          "startup_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Startup Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "startup_id",
-          "session_id",
-          "attempt_id",
-          "input_id",
-          "runtime_id",
-          "host_generation",
-          "runner_id"
-        ],
-        "title": "StartupReleaseTarget",
         "type": "object"
       },
       "StoreHarnessCredentialRequest": {
@@ -31829,98 +31357,6 @@
         "summary": "Launch Runner",
         "tags": [
           "hosts"
-        ]
-      }
-    },
-    "/v1/hosts/{host_id}/startup-releases": {
-      "get": {
-        "operationId": "preview_startup_releases_v1_hosts__host_id__startup_releases_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "host_id",
-            "required": true,
-            "schema": {
-              "title": "Host Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StartupReleasePreview"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Preview Startup Releases",
-        "tags": [
-          "sessions"
-        ]
-      },
-      "post": {
-        "operationId": "release_startups_v1_hosts__host_id__startup_releases_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "host_id",
-            "required": true,
-            "schema": {
-              "title": "Host Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StartupReleaseRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StartupReleaseReceipt"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Release Startups",
-        "tags": [
-          "sessions"
         ]
       }
     },
@@ -51044,67 +50480,6 @@
           }
         },
         "summary": "Get Permission Startup Observation V1",
-        "tags": [
-          "sessions"
-        ]
-      }
-    },
-    "/v1/sessions/{session_id}/startup/cancel": {
-      "post": {
-        "operationId": "cancel_startup_v1_sessions__session_id__startup_cancel_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "session_id",
-            "required": true,
-            "schema": {
-              "title": "Session Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CancelStartupRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SessionStartupStatus"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "403": {
-            "description": "Owner access required"
-          },
-          "404": {
-            "description": "Session startup not found"
-          },
-          "409": {
-            "description": "Startup attempt changed or already completed"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Cancel Startup",
         "tags": [
           "sessions"
         ]

@@ -29,8 +29,6 @@ from omnigent.server.routes._sessions.orchestration import (
 )
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.server_config import StartupAdmissionPolicy
-from omnigent.server.startup_admission import StartupAdmission
 from omnigent.server.subtree_cancel import (
     parse_wake_generation,
     strip_client_cancel_keys,
@@ -39,7 +37,6 @@ from omnigent.server.subtree_cancel import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.session_startup_store import StartupSnapshot
 from omnigent.stores.subagent_retry_store.sqlalchemy_store import SqlAlchemySubagentRetryStore
 
 
@@ -364,8 +361,8 @@ def test_f7_5_execution_write_refuses_fenced_lineage(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_f7_6_host_load_release_startup_admission_and_recovery_fenced(db_uri: str) -> None:
-    """F-7.6 + delayed managed launch + recovery: fenced sessions are skipped/cancelled."""
+async def test_f7_6_host_load_release_and_recovery_fenced(db_uri: str) -> None:
+    """F-7.6 + recovery: fenced sessions are skipped/cancelled."""
     store = SqlAlchemyConversationStore(db_uri)
     host_id = uuid4().hex
     conv = store.create_conversation(
@@ -389,49 +386,10 @@ async def test_f7_6_host_load_release_startup_admission_and_recovery_fenced(db_u
     after = store.get_conversation(conv.id)
     assert after is not None and HOST_LOAD_LABEL not in after.labels
 
-    # 2. StartupAdmission._eligible returns False for fenced session.
-    admission = StartupAdmission(
-        startups=SimpleNamespace(),  # type: ignore[arg-type]
-        conversations=store,
-        hosts=SimpleNamespace(get=lambda _h: None),  # type: ignore[arg-type]
-        policy=StartupAdmissionPolicy(
-            host_resident_limit=4,
-            deployment_resident_limit=8,
-            startup_limit=2,
-            mode="startup_only",
-        ),
-    )
-    snap = StartupSnapshot(
-        id="st-1",
-        session_id=conv.id,
-        host_id="h1",
-        input_id=None,
-        state="queued",
-        reason=None,
-        attempt_id="att-1",
-        runtime_id=None,
-        runtime_generation=0,
-        parent_startup_id=None,
-        preparation=None,
-        owner_user_id="user-1",
-        occupied=False,
-        resident=False,
-        cancel_requested=False,
-        cold_claims={},
-        host_generation=None,
-        input_accepted=False,
-        proof_source=None,
-        admitted_at=None,
-        first_dispatch_at=None,
-        admission_mode="startup_only",
-        policy_revision=1,
-    )
-    assert await admission._eligible(snap) is False
-
-    # 3. _restorable returns False for fenced session.
+    # 2. _restorable returns False for fenced session.
     assert _restorable(fenced) is False
 
-    # 4. RunnerSessionInitializer forces suppress_recovery_turn when fenced & keys on cancel_gen.
+    # 3. RunnerSessionInitializer forces suppress_recovery_turn when fenced & keys on cancel_gen.
     posted_payloads: list[dict[str, object]] = []
 
     async def init_handler(request: httpx.Request) -> httpx.Response:
@@ -510,7 +468,7 @@ async def test_sp2_startup_input_preserves_cancel_generation_and_drops_stale(
     store.settle_subtree_cancel_op(conv.id, op.root_generation, now=101)
 
     # Replaying the pre-cancel saved input after settlement MUST drop it, not dispatch it.
-    fake_app = SimpleNamespace(state=SimpleNamespace(startup_admission=None))
+    fake_app = SimpleNamespace(state=SimpleNamespace())
     outcome = await inputs._deliver(
         fake_app,  # type: ignore[arg-type]
         conv.id,

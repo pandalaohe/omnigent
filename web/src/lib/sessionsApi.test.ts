@@ -295,7 +295,6 @@ describe("createSession", () => {
       kind: "default",
       backgroundTaskCount: undefined,
       backgroundTasks: undefined,
-      startup: null,
       todos: [],
       codexModelOptions: [],
       sideChatSettingsSupported: false,

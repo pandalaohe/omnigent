@@ -89,16 +89,15 @@ from omnigent.server.schemas import (
     SessionAutoTitleEvent,
     SessionModelEvent,
     SessionPermissionModeEvent,
-    StartupProofEvent,
-)
-from omnigent.startup_evidence import (
-    StartupPermissionUnavailable,
-    opening_settled,
-    startup_evidence_scope,
 )
 from omnigent.startup_protocol import ContextEvidenceV2, unknown_context_evidence_v2
 
 _logger = logging.getLogger(__name__)
+
+
+class TurnAlreadyActive(RuntimeError):
+    """A turn arrived while another is still running; the running turn is left untouched."""
+
 
 # Observed tool calls use "in_progress" (distinct from "action_required" for server-dispatched).
 _OBSERVED_TOOL_CALL_STATUS = "in_progress"
@@ -307,7 +306,7 @@ class ExecutorAdapter(HarnessApp):
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
         if self._turn_active:
-            raise StartupPermissionUnavailable(f"{self._harness_label} query already active")
+            raise TurnAlreadyActive(f"{self._harness_label} query already active")
         self._turn_active = True
         try:
             await self._run_admitted_turn(request, ctx)
@@ -315,22 +314,6 @@ class ExecutorAdapter(HarnessApp):
             self._turn_active = False
 
     async def _run_admitted_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
-        startup_attempt = request.startup_attempt
-        startup_required = request.startup_required or startup_attempt is not None
-        if startup_required:
-            if self._startup_source is None or (
-                self._startup_source in ("native", "acp")
-                and (
-                    (startup_attempt is not None and startup_attempt.mode != "startup_only")
-                    or (startup_attempt is None and self._executor is None)
-                )
-            ):
-                raise RuntimeError("startup_proof_unavailable")
-            if self._executor is None:
-                if startup_attempt is None or not await ctx.claim_startup(
-                    startup_attempt, "executor_construct"
-                ):
-                    raise RuntimeError("Startup permission unavailable")
         executor = await self._ensure_executor_for_turn()
         messages = _translate_input_to_messages(
             request.input,
@@ -531,12 +514,6 @@ class ExecutorAdapter(HarnessApp):
                 phase_scope(ErrorPhase.TURN),
                 trace_cm,
                 input_delivery_scope(input_identity, response_id=ctx.response_id),
-                startup_evidence_scope(
-                    startup_attempt,
-                    lambda observation: ctx.emit(StartupProofEvent(observation=observation)),
-                    getattr(ctx, "claim_startup", None),
-                    required=startup_required,
-                ),
                 native_shell_authorization(request.authorized_native_shell_command),
             ):
                 log_input_event(
@@ -655,8 +632,6 @@ class ExecutorAdapter(HarnessApp):
                     # --- End tracing ---
                     self._translate_event(event, ctx)
                     if isinstance(event, TurnComplete):
-                        if self._startup_source == "native":
-                            opening_settled()
                         log_input_event(
                             _logger,
                             "native_input_execution_finished",
@@ -769,7 +744,7 @@ class ExecutorAdapter(HarnessApp):
             if self._executor is not None:
                 await self._executor.interrupt_session(self._session_key)
         except BaseException as exc:
-            if isinstance(exc, StartupPermissionUnavailable):
+            if isinstance(exc, TurnAlreadyActive):
                 clean_exit = True
             _turn_outcome = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             if input_identity and not input_outcome_logged:

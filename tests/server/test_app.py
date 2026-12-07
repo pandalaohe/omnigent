@@ -597,6 +597,19 @@ def _build_branding_app(
     )
 
 
+async def test_create_app_ignores_the_retired_startup_admission_block(
+    db_uri: str, runtime_init: None, tmp_path: Path
+) -> None:
+    app = _build_branding_app(
+        db_uri,
+        tmp_path,
+        "retired-startup-admission",
+        server_config={"startup_admission": {"mode": "startup_only", "startup_limit": 2}},
+    )
+    assert not hasattr(app.state, "startup_admission")
+    assert not hasattr(app.state, "startup_store")
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_task_board_deployment_gate_and_info(
     db_uri: str,

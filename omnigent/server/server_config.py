@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from PIL import Image, ImageSequence, UnidentifiedImageError
@@ -401,60 +401,6 @@ def usage_request_source(config: Mapping[str, Any]) -> UsageRequestSource | None
         owners=frozenset(owners),
         account_ids=account_ids,
     )
-
-
-@dataclass(frozen=True)
-class StartupAdmissionPolicy:
-    host_resident_limit: int | None
-    deployment_resident_limit: int | None
-    startup_limit: int | None
-    mode: Literal["guarded", "startup_only"] = "guarded"
-    observation_timeout_seconds: int = 180
-    stuck_release: Literal["manual"] = "manual"
-
-
-def startup_admission_policy(config: Mapping[str, Any]) -> StartupAdmissionPolicy | None:
-    """Enabling admission requires explicit capacity; invalid enabled policy is fatal."""
-    raw = config.get("startup_admission")
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping) or type(raw.get("enabled", False)) is not bool:
-        raise ValueError("startup_admission requires a boolean enabled setting")
-    if not raw.get("enabled", False):
-        return None
-    mode = raw.get("mode", "guarded")
-    if mode not in ("guarded", "startup_only"):
-        raise ValueError("startup_admission mode must be guarded or startup_only")
-    timeout = raw.get("observation_timeout_seconds", 180)
-    if (
-        type(timeout) is not int
-        or timeout != 180
-        or raw.get("stuck_release", "manual") != "manual"
-    ):
-        raise ValueError("startup_admission requires a 180 second marker and manual release")
-    host = raw.get("host_resident_limit")
-    deployment = raw.get("deployment_resident_limit")
-    starts = raw.get("startup_limit", None if mode == "startup_only" else 2)
-    if mode == "startup_only":
-        if (
-            (starts is not None and (type(starts) is not int or starts < 1))
-            or host is not None
-            or deployment is not None
-        ):
-            raise ValueError(
-                "startup_admission startup_only requires positive starts and no resident limits"
-            )
-        return StartupAdmissionPolicy(None, None, starts, mode="startup_only")
-    if (
-        type(host) is not int
-        or host < 1
-        or type(deployment) is not int
-        or deployment < 1
-        or type(starts) is not int
-        or starts not in (1, 2)
-    ):
-        raise ValueError("startup_admission requires positive resident limits and 1–2 starts")
-    return StartupAdmissionPolicy(host, deployment, starts)
 
 
 def resolve_config_path() -> Path | None:

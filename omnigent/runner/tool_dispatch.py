@@ -6681,7 +6681,6 @@ async def _finalize_created_session(
     message: object = None,
     placement: _CreatePlacement | None = None,
     inherited_host_id: str | None = None,
-    metadata_required_for_registration: bool = False,
 ) -> str:
     async def deliver() -> str:
         try:
@@ -6702,7 +6701,6 @@ async def _finalize_created_session(
                 message=message,
                 placement=placement,
                 inherited_host_id=inherited_host_id,
-                metadata_required_for_registration=metadata_required_for_registration,
             )
         except Exception as exc:  # noqa: BLE001 - creation succeeded; retain its handle.
             _logger.warning("Created child finalization unsettled: %s", type(exc).__name__)
@@ -6742,7 +6740,6 @@ async def _complete_created_session(
     message: object = None,
     placement: _CreatePlacement | None = None,
     inherited_host_id: str | None = None,
-    metadata_required_for_registration: bool = False,
 ) -> str:
     """
     Register the created child, post its first message, and build the handle.
@@ -6790,35 +6787,6 @@ async def _complete_created_session(
     )
 
     meta = await _fetch_session_metadata(server_client, child_id)
-    from omnigent.server.startup_registration import (
-        STARTUP_REGISTRATION_LABEL_KEY,
-        STARTUP_REGISTRATION_PENDING,
-    )
-
-    create_labels = data.get("labels")
-    meta_labels = meta.get("labels") if meta is not None else None
-    registration_pending = any(
-        isinstance(labels, dict)
-        and labels.get(STARTUP_REGISTRATION_LABEL_KEY) == STARTUP_REGISTRATION_PENDING
-        for labels in (create_labels, meta_labels)
-    )
-    registration_unknown = meta is None and metadata_required_for_registration
-
-    async def clear_registration_barrier() -> str | None:
-        if registration_unknown:
-            return "child metadata unavailable; registration state unknown"
-        if not registration_pending:
-            return None
-        try:
-            response = await server_client.post(
-                f"{_session_url(child_id)}/startup/registered", timeout=30.0
-            )
-        except (httpx.HTTPError, RuntimeError) as exc:
-            return f"{type(exc).__name__}: {exc}"
-        if response.status_code >= 400:
-            return f"{response.status_code} {response.text}"
-        return None
-
     meta_host = _optional_string(meta.get("host_id")) if meta is not None else None
     workspace = _optional_string(meta.get("workspace")) if meta is not None else None
     if workspace is None and placement is not None:
@@ -6865,15 +6833,10 @@ async def _complete_created_session(
                 placement_label=placement_label,
                 registered_by="sys_session_create",
             )
-            registration_error = await clear_registration_barrier()
             delivery_unknown = None
             try:
-                post_error = (
-                    registration_error
-                    if registration_error is not None
-                    else await _post_created_child_message(
-                        server_client, child_id, message, remote=remote
-                    )
+                post_error = await _post_created_child_message(
+                    server_client, child_id, message, remote=remote
                 )
             except _ChildMessageDeliveryUnknown as exc:
                 delivery_unknown = exc
@@ -6899,21 +6862,12 @@ async def _complete_created_session(
                         parent_id=conversation_id,
                         event_kind="dispatch_failed",
                         status="failed",
-                        error={
-                            "code": "child_registration_failed"
-                            if registration_error is not None
-                            else "child_not_ready",
-                            "message": post_error,
-                        },
+                        error={"code": "child_not_ready", "message": post_error},
                     ),
                 )
                 initial_message = {
                     "status": "failed",
-                    "error": (
-                        "child_registration_failed"
-                        if registration_error is not None
-                        else "child_not_ready"
-                    ),
+                    "error": "child_not_ready",
                     "detail": post_error,
                 }
             else:
@@ -6930,14 +6884,6 @@ async def _complete_created_session(
                 )
                 if remote and not held:
                     _subagent_work.mark_subagent_work_started(child_id)
-    else:
-        registration_error = await clear_registration_barrier()
-        if registration_error is not None:
-            initial_message = {
-                "status": "failed",
-                "error": "child_registration_failed",
-                "detail": registration_error,
-            }
 
     if initial_message is not None and initial_message.get("status") in {"failed", "pending"}:
         initial_message["guidance"] = _UNCONFIRMED_FIRST_TASK_GUIDANCE
@@ -8291,7 +8237,6 @@ async def _session_create_from_config_path(
         inherited_host_id=await _effective_host_id(
             server_client, conversation_id, metadata_only=True
         ),
-        metadata_required_for_registration=True,
     )
 
 

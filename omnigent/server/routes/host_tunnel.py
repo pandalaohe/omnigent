@@ -84,8 +84,6 @@ from omnigent.host.frames import (
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentResultFrame,
     HostSkillsResultFrame,
-    HostStartupClaimFrame,
-    HostStartupClaimResultFrame,
     HostStatResultFrame,
     HostStopRunnerResultFrame,
     HostStoreSecretResultFrame,
@@ -114,7 +112,6 @@ from omnigent.server.host_registry import (
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
 from omnigent.stores import ConversationStore
 from omnigent.stores.host_store import HostStore
-from omnigent.stores.session_startup_store import SessionStartupStore
 from omnigent.usage.contract import UsageReport
 
 if TYPE_CHECKING:
@@ -207,7 +204,6 @@ def create_host_tunnel_router(
     local_single_user: bool | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
     conversation_store: ConversationStore | None = None,
-    startup_store: SessionStartupStore | None = None,
     agent_quota_service: AgentQuotaService | None = None,
     harness_install: HarnessInstallGate = False,
     sandbox_config: ManagedSandboxDeployment | None = None,
@@ -535,22 +531,16 @@ def create_host_tunnel_router(
                 bind_account_authority(tunnel_owner, persisted_host.account_generation)
 
             stage = "registry"
-            async with host_registry.startup_registration(host_id):
-                startup_generation = uuid4().hex
-                if startup_store is not None:
-                    await asyncio.to_thread(
-                        startup_store.register_host_generation, host_id, startup_generation
-                    )
-                conn = host_registry.register(
-                    host_id,
-                    ws,
-                    frame,
-                    owner=tunnel_owner,
-                    # A resolved launch token is proof this is a server-provisioned
-                    # sandbox, not a user machine reconnecting on a managed host id.
-                    registered_with_managed_token=managed_token is not None,
-                    startup_generation=startup_generation,
-                )
+            conn = host_registry.register(
+                host_id,
+                ws,
+                frame,
+                owner=tunnel_owner,
+                # A resolved launch token is proof this is a server-provisioned
+                # sandbox, not a user machine reconnecting on a managed host id.
+                registered_with_managed_token=managed_token is not None,
+                startup_generation=uuid4().hex,
+            )
             # A superseded tunnel's cleanup may have written offline after our upsert.
             await asyncio.to_thread(host_store.set_online, host_id)
             # Delivered on the handshake, never persisted: a replica that just
@@ -620,7 +610,6 @@ def create_host_tunnel_router(
                         on_resource_snapshot,
                         on_host_update,
                         conversation_store,
-                        startup_store,
                         agent_quota_service,
                         on_session_recovery,
                     ),
@@ -998,7 +987,6 @@ async def _receive_loop(
     on_resource_snapshot: Callable[[HostConnection, HostResourceSnapshotFrame], None] | None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None,
     conversation_store: ConversationStore | None,
-    startup_store: SessionStartupStore | None = None,
     agent_quota_service: AgentQuotaService | None = None,
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
@@ -1144,29 +1132,6 @@ async def _receive_loop(
                 except UsageAccountLimitError:
                     # The owner is at the account cap; a full cap must not drop the tunnel.
                     _logger.warning("Claude usage report dropped: usage account cap reached")
-            continue
-
-        if isinstance(frame, HostStartupClaimFrame):
-            from omnigent.server.startup_claims import authorize_host_startup_claim
-
-            granted = False
-            if startup_store is not None and conversation_store is not None:
-                try:
-                    granted = await authorize_host_startup_claim(
-                        frame,
-                        conn=conn,
-                        registry=host_registry,
-                        conversations=conversation_store,
-                        startups=startup_store,
-                    )
-                except Exception:  # noqa: BLE001 -- an unavailable authority never grants cold work
-                    _logger.warning("Startup claim could not be authorized")
-            host_registry.send_text(
-                conn,
-                encode_host_frame(
-                    HostStartupClaimResultFrame(request_id=frame.request_id, granted=granted)
-                ),
-            )
             continue
 
         if isinstance(frame, HostLaunchRunnerResultFrame):

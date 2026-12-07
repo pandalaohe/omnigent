@@ -24,8 +24,6 @@ import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentT
 import { timezoneRequestHeaders } from "./timezones";
 import { parseBackgroundTasks } from "./sse";
 import { providerUsageLimitsFromWire } from "./providerUsageLimits";
-import { sessionStartupFromWire } from "./sessionStartup";
-import { z } from "zod";
 import { muteReadMarker, reconcileMuteLabel } from "./sessionMute";
 import type {
   BackgroundTaskInfo,
@@ -40,63 +38,9 @@ import type {
   SessionItem,
   SessionStatus,
   SessionStartupHold,
-  SessionStartupStatus,
 } from "./types";
 
 export { PERMISSION_TIERS_PROTOCOL_HEADERS } from "./permissionTierProtocol";
-
-const startupReleaseTarget = z.object({
-  startup_id: z.string().regex(/^[0-9a-f]{32}$/),
-  session_id: z.string().regex(/^[0-9a-f]{32}$/),
-  attempt_id: z.string().regex(/^[0-9a-f]{32}$/),
-  input_id: z
-    .string()
-    .regex(/^[0-9a-f]{32}$/)
-    .nullable(),
-  runtime_id: z.string().max(128).nullable(),
-  host_generation: z.string().max(128).nullable(),
-  runner_id: z.string().max(128).nullable(),
-});
-const startupReleasePreview = z.object({
-  current_host_generation: z.string().min(1).max(128).nullable(),
-  targets: z
-    .array(
-      z.object({
-        target: startupReleaseTarget,
-        title: z.string().nullable(),
-        work_hint: z.enum(["working", "unknown"]),
-      }),
-    )
-    .max(2),
-});
-export type StartupReleasePreview = z.infer<typeof startupReleasePreview>;
-export interface StartupReleaseRequest {
-  current_host_generation: string;
-  targets: z.infer<typeof startupReleaseTarget>[];
-}
-
-export async function getStartupReleasePreview(hostId: string): Promise<StartupReleasePreview> {
-  const response = await authenticatedFetch(
-    `/v1/hosts/${encodeURIComponent(hostId)}/startup-releases`,
-  );
-  if (!response.ok) throw await apiErrorFromResponse(response);
-  return startupReleasePreview.parse(await response.json());
-}
-
-export async function releaseStartupSlots(
-  hostId: string,
-  request: StartupReleaseRequest,
-): Promise<void> {
-  const response = await authenticatedFetch(
-    `/v1/hosts/${encodeURIComponent(hostId)}/startup-releases`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request),
-    },
-  );
-  if (!response.ok) throw await apiErrorFromResponse(response);
-}
 
 /**
  * Broadcast when the user's own interaction (a user message or an approval)
@@ -405,7 +349,6 @@ interface SessionResponseWire {
    * `omnigent.server.schemas.SandboxStatus`.
    */
   sandbox_status?: SandboxStatus | null;
-  startup?: unknown;
   /** Present while the session waits for its host to drop below its new-session line. */
   startup_hold?: SessionStartupHold | null;
   mcp_startup?: Record<string, McpServerStartup> | null;
@@ -588,7 +531,6 @@ function sessionFromWire(wire: SessionResponseWire): Session {
       : {}),
     terminalPending: wire.terminal_pending ?? false,
     sandboxStatus: wire.sandbox_status ?? null,
-    startup: sessionStartupFromWire(wire.startup),
     startupHold: wire.startup_hold ?? null,
     sandboxProfile: wire.sandbox_profile ?? null,
     mcpStartup: wire.mcp_startup ?? null,
@@ -2408,26 +2350,6 @@ export function interrupt(sessionId: string, responseId?: string): Promise<PostE
  */
 export function stopSession(sessionId: string): Promise<PostEventResponse> {
   return postEvent(sessionId, { type: "stop_session", data: {} });
-}
-
-/** Fence only the selected startup attempt; never stop a shared runner. */
-export async function cancelStartup(
-  sessionId: string,
-  startupId: string,
-  attemptId: string | null,
-): Promise<SessionStartupStatus> {
-  const response = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/startup/cancel`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...PERMISSION_TIERS_PROTOCOL_HEADERS },
-      body: JSON.stringify({ startup_id: startupId, attempt_id: attemptId }),
-    },
-  );
-  if (!response.ok) throw await apiErrorFromResponse(response);
-  const status = sessionStartupFromWire(await response.json());
-  if (status === null) throw new Error("Startup cancellation could not be confirmed");
-  return status;
 }
 
 /** Send *text* to a session as a plain user message, e.g. from a page other than its chat. */

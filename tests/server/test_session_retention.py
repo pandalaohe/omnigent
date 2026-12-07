@@ -19,7 +19,6 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
-from omnigent.db.session_startup import SqlSessionStartup
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.session_retention import SessionRetention
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -308,21 +307,6 @@ async def test_boot_after_delete_with_leftover_rows(
                 payload="{}",
                 created_at=_OLD,
                 expires_at=_NOW + _DAY,
-            )
-        )
-        connection.execute(
-            insert(SqlSessionStartup).values(
-                id="a" * 32,
-                owner_user_id="owner",
-                host_id="b" * 32,
-                session_id=root,
-                operation_key="old-start",
-                runtime_generation=1,
-                family_id=root,
-                sequence=1,
-                state="released",
-                created_at=_OLD,
-                updated_at=_OLD,
             )
         )
     assert (await env.job.sweep_once(now=_NOW)).sessions_deleted == 3

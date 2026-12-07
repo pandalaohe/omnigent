@@ -1272,11 +1272,9 @@ async def _session_released_from_laptop(env: ManagedSessionEnv, *, agent_name: s
     return session_id
 
 
-@pytest.mark.parametrize("admission_enabled", [False, True])
 async def test_session_moves_from_its_host_onto_a_new_managed_sandbox(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
-    admission_enabled: bool,
 ) -> None:
     """
     ``POST /v1/sessions/{id}/managed-host`` moves a session off a connected host
@@ -1300,15 +1298,6 @@ async def test_session_moves_from_its_host_onto_a_new_managed_sandbox(
     install_fake_modal_launcher(monkeypatch, fake)
     session_id = await _session_released_from_laptop(env, agent_name="move-to-sandbox-agent")
     env.conv_store.set_labels(session_id, _STALE_SANDBOX_LABELS)
-    admissions: list[str] = []
-
-    async def admit_after_handoff(_conn: object, target: str) -> None:
-        current = env.conv_store.get_conversation(target)
-        assert current is not None and current.runner_id is None
-        admissions.append(target)
-
-    if admission_enabled:
-        monkeypatch.setattr(env.app.state.host_registry, "startup_admitter", admit_after_handoff)
 
     resp = await env.client.post(
         f"/v1/sessions/{session_id}/managed-host",
@@ -1347,7 +1336,6 @@ async def test_session_moves_from_its_host_onto_a_new_managed_sandbox(
     assert sandbox_host.sandbox_provider == "modal"
     assert sandbox_host.user_id == RESERVED_USER_LOCAL
     assert env.host_store.get_host(_LAPTOP_HOST_ID) is not None
-    assert admissions == ([session_id] if admission_enabled else [])
     del tunnels
 
 
@@ -4720,39 +4708,6 @@ async def _report_runner_exited(
 def _runner_exited_events(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     """Return captured ``runner_exited`` debug-event records."""
     return [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]
-
-
-async def test_runner_exited_releases_its_startup_permit(db_uri: str, tmp_path: Path) -> None:
-    app, conversations = _runner_exited_app(db_uri, tmp_path)
-    startups = app.state.startup_store
-    startups.configure(_HOST_ID, mode="startup_only")
-    conv = conversations.create_conversation()
-    conversations.set_host_id(conv.id, _HOST_ID, "/opt/work/project")
-    conversations.set_runner_id(conv.id, "runner_crashed")
-    queued = startups.enqueue(
-        owner_user_id="owner",
-        host_id=_HOST_ID,
-        session_id=conv.id,
-        operation_key="create",
-        input_id=None,
-    )
-    attempt = startups.reserve(_HOST_ID)
-    assert startups.claim_boundary(
-        queued.id,
-        attempt.attempt_id,
-        runtime_id="runtime",
-        host_generation="previous",
-        boundary="runner_prepare",
-        claim_id="prepare",
-    )
-    comm = await _report_runner_exited(app, "runner_crashed")
-    try:
-        await poll_until_async(lambda: not startups.get(queued.id).occupied)
-        assert startups.get(queued.id).state == "stopped"
-        assert not startups.get(queued.id).resident
-    finally:
-        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
-        await comm.wait(timeout=5)
 
 
 async def test_runner_exited_logs_one_event_per_bound_session(

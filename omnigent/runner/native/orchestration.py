@@ -13121,16 +13121,6 @@ class NativeLaunchContext:
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None
-    startup_required: bool = False
-    admit_cold: Callable[[], Awaitable[None]] | None = None
-    settle_empty: Callable[[], Awaitable[None]] | None = None
-
-
-async def _admit_native_cold(ctx: NativeLaunchContext) -> None:
-    if ctx.admit_cold is not None:
-        await ctx.admit_cold()
-    elif ctx.startup_required:
-        raise OmnigentError("Startup permission unavailable", code=ErrorCode.CONFLICT)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -13294,7 +13284,6 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             session_init=ctx.session_init,
             ensure_comment_relay=ctx.ensure_comment_relay,
             global_instructions=ctx.global_instructions,
-            startup_required=ctx.startup_required,
             fallback_permission_args=fallback_permission_args,
         )
 
@@ -13486,15 +13475,12 @@ async def _launch_native_terminal(
         pending = False
         checking_pre_launch = False
         try:
-            if not has_terminal:
-                await _admit_native_cold(ctx)
             checking_pre_launch = True
             decision = (
                 await pre_launch(has_terminal) if pre_launch is not None else PreLaunchResult()
             )
             checking_pre_launch = False
             if has_terminal and decision.force_recreate:
-                await _admit_native_cold(ctx)
                 if registry is not None:
                     await registry.cleanup_conversation(ctx.session_id)
                 has_terminal = False
@@ -13522,8 +13508,6 @@ async def _launch_native_terminal(
                 ),
             )
             await adapter(ctx)
-            if ctx.settle_empty is not None:
-                await ctx.settle_empty()
             _logger.info(
                 "Native terminal started",
                 extra=debug_event(
@@ -13632,7 +13616,6 @@ async def _ensure_native_terminal(
     terminal_id = terminal_resource_id(terminal_name, "main")
     lock = ensure_locks.setdefault(ctx.session_id, asyncio.Lock())
     async with lock:
-        admitted = False
         existing = await ctx.resource_registry.get_terminal_resource(ctx.session_id, terminal_id)
         if existing is not None:
             if existing.metadata.get("elevated"):
@@ -13649,13 +13632,6 @@ async def _ensure_native_terminal(
                     extra={"session_id": ctx.session_id},
                 )
                 return respond(existing)
-            try:
-                await _admit_native_cold(ctx)
-                admitted = True
-            except (OmnigentError, RuntimeError, httpx.HTTPError, OSError, ValueError) as exc:
-                return _native_terminal_start_error_response(
-                    exc, agent.display_name, session_id=ctx.session_id
-                )
             _logger.info(
                 "Replacing non-native %s terminal %s for session %s",
                 terminal_name,
@@ -13679,8 +13655,6 @@ async def _ensure_native_terminal(
         if adapter is None:
             return None
         try:
-            if not admitted:
-                await _admit_native_cold(ctx)
             if build_context is not None:
                 ctx = await build_context(ctx)
             _logger.info(
@@ -13693,8 +13667,6 @@ async def _ensure_native_terminal(
                 ),
             )
             view = await adapter(ctx)
-            if ctx.settle_empty is not None:
-                await ctx.settle_empty()
             _logger.info(
                 "Native terminal started",
                 extra=debug_event(

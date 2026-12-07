@@ -44,12 +44,10 @@ from omnigent.entities import (
     TerminalCommandData,
 )
 from omnigent.entities.conversation import StartupInputOptions
-from omnigent.entities.session_startup import SessionStartupStatus
 from omnigent.entities.subagent_retry import InputExecutionClaim
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 from omnigent.server.session_reply_state import ReplyState
-from omnigent.startup_protocol import StartupAttemptRef, StartupObservation
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -1547,8 +1545,6 @@ class CreateResponseRequest(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     # Trusted runner control metadata; excluded from the public request schema.
-    startup_attempt: SkipJsonSchema[StartupAttemptRef | None] = None
-    startup_required: SkipJsonSchema[bool] = False
     input_admission_required: SkipJsonSchema[bool] = False
     pending_input_claim_required: SkipJsonSchema[bool] = False
     input_id: SkipJsonSchema[str | None] = None
@@ -2676,12 +2672,6 @@ class BackgroundTaskInfo(BaseModel):
     command: str | None = Field(default=None, max_length=8192)
 
 
-class CancelStartupRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    startup_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    attempt_id: str | None = Field(pattern=r"^[0-9a-f]{32}$")
-
-
 class SessionFamily(BaseModel):
     id: str
     representative_id: str | None
@@ -3142,7 +3132,7 @@ class SessionResponse(BaseModel):
     terminal_pending: bool = False
     sandbox_profile: SandboxProfileSummary | None = None
     sandbox_status: SandboxStatus | None = None
-    startup: SessionStartupStatus | dict[str, Any] | None = None
+    startup: dict[str, Any] | None = None
     startup_hold: dict[str, Any] | None = None
     host_load: dict[str, Any] | None = None
     # Effective source that selected the created session's agent.
@@ -5611,12 +5601,6 @@ class SessionSandboxStatusEvent(_SSEEventBase):
     details: str | None = None
 
 
-class SessionStartupEvent(_SSEEventBase):
-    type: Literal["session.startup"]
-    conversation_id: str
-    startup: SessionStartupStatus | None
-
-
 class McpServerStartup(BaseModel):
     """
     One MCP server's startup state within a ``session.mcp_startup`` event.
@@ -7041,7 +7025,6 @@ ServerStreamEvent = Annotated[
     | SessionTodosEvent
     | SessionTerminalPendingEvent
     | SessionSandboxStatusEvent
-    | SessionStartupEvent
     | SessionMcpStartupEvent
     | SessionModelOptionsEvent
     | SessionInputConsumedEvent
@@ -7254,22 +7237,6 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
-class StartupProofEvent(_SSEEventBase):
-    """Harness-to-runner startup proof; never part of the public event union."""
-
-    type: Literal["startup.proof"] = "startup.proof"
-    observation: StartupObservation
-
-
-class StartupClaimRequestEvent(_SSEEventBase):
-    """Harness asks the runner to authorize its actual cold executor boundary."""
-
-    type: Literal["startup.claim.requested"] = "startup.claim.requested"
-    claim_id: str = Field(min_length=1, max_length=128)
-    attempt: StartupAttemptRef
-    boundary: Literal["executor_construct", "executor_prepare"]
-
-
 class InputExecutionClaimEvent(_SSEEventBase):
     """Final harness input admission; consumed by the owning runner only."""
 
@@ -7303,8 +7270,6 @@ HarnessStreamEvent = (
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
-    | StartupProofEvent
-    | StartupClaimRequestEvent
     | InputExecutionClaimEvent
     | SessionAcpSessionIdEvent
     | SessionAutoTitleEvent

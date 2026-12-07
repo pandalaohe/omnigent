@@ -575,8 +575,11 @@ def test_fork_switch_blocked_and_same_agent_fork_allowed(monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-async def test_first_bind_refuses_switched_fork_and_allows_same_agent_fork() -> None:
+async def test_first_bind_refuses_switched_fork_and_allows_same_agent_fork(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Scenarios 7 & 28: first bind blocks switched fork (409) and allows same-agent fork."""
+    from omnigent.server.routes import hosts as hosts_routes
     from omnigent.server.routes.hosts import create_hosts_router
     from omnigent.stores.host_store import now_epoch
 
@@ -679,23 +682,18 @@ async def test_first_bind_refuses_switched_fork_and_allows_same_agent_fork() -> 
                 )
             return None
 
-    class _Admission:
-        def __init__(self) -> None:
-            self.queued: list[str] = []
+    reached: list[str] = []
 
-        def dispatching(self, _sid: str) -> bool:
-            return False
+    def reached_launch(session_id: str) -> None:
+        reached.append(session_id)
+        raise RuntimeError("reached_launch")
 
-        async def queue_preparation(
-            self, _conn: Any, session_id: str, *_args: Any, **_kwargs: Any
-        ) -> Any:
-            self.queued.append(session_id)
-            raise RuntimeError("reached_admission")
+    # The first statement after the block check marks the launch as admitted.
+    monkeypatch.setattr(hosts_routes, "set_current_session_id", reached_launch)
 
     from fastapi import Request
     from fastapi.responses import JSONResponse
 
-    admission = _Admission()
     app = FastAPI()
 
     @app.exception_handler(OmnigentError)
@@ -706,7 +704,6 @@ async def test_first_bind_refuses_switched_fork_and_allows_same_agent_fork() -> 
         )
 
     app.state.project_store = _ProjStore()
-    app.state.startup_admission = admission
     app.state.agent_store = SimpleNamespace(
         get=lambda aid: SimpleNamespace(id=aid, name="Antigravity")
     )
@@ -723,14 +720,14 @@ async def test_first_bind_refuses_switched_fork_and_allows_same_agent_fork() -> 
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
         base_url="http://test",
     ) as client:
-        # Switched fork bound to host_tmb where ag_blocked is blocked → 409, never queued
+        # Switched fork bound to host_tmb where ag_blocked is blocked → 409, never launched
         r_blocked = await client.post(
             "/v1/hosts/host_tmb/runners",
             json={"session_id": "conv_fork_switched", "workspace": "/opt/work/repo"},
         )
         assert r_blocked.status_code == 409, r_blocked.text
         assert r_blocked.json()["error"]["code"] == "agent_blocked_for_project"
-        assert admission.queued == []
+        assert reached == []
 
         # Unmarked FORK_SOURCE_LABEL_KEY without server FORK_SAME_AGENT_LABEL_KEY → 409
         r_unmarked = await client.post(
@@ -738,7 +735,7 @@ async def test_first_bind_refuses_switched_fork_and_allows_same_agent_fork() -> 
             json={"session_id": "conv_fork_unmarked", "workspace": "/opt/work/repo"},
         )
         assert r_unmarked.status_code == 409, r_unmarked.text
-        assert admission.queued == []
+        assert reached == []
 
         # Same-agent fork with server-stamped FORK_SAME_AGENT_LABEL_KEY → passes block check
         r_same = await client.post(
@@ -746,7 +743,7 @@ async def test_first_bind_refuses_switched_fork_and_allows_same_agent_fork() -> 
             json={"session_id": "conv_fork_same", "workspace": "/opt/work/repo"},
         )
         assert r_same.status_code != 409
-        assert admission.queued == ["conv_fork_same"]
+        assert reached == ["conv_fork_same"]
 
     # Server-reserved fork labels rejected on client writes, and FORK_SAME_AGENT_LABEL_KEY
     # preserves exemption even when the source conversation has been deleted.
