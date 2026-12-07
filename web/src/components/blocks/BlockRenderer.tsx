@@ -1054,6 +1054,7 @@ function renderItem(
           state={item.state}
           startedAt={item.startedAt}
           duration={item.duration}
+          permissionReview={item.permissionReview}
         />
       );
     }

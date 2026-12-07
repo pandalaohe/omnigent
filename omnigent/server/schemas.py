@@ -4802,10 +4802,31 @@ class SessionMessageItem(_SessionItemCommon):
     startup_options: StartupInputOptions | None = None
 
 
+class PermissionReviewBinding(BaseModel):
+    """Call/prompt binding identifiers for a central permission reviewer verdict."""
+
+    call_id: str | None = None
+    tier_revision: int | None = None
+    elicitation_id: str | None = None
+    step_id: str | None = None
+
+
+class PermissionReviewSummary(BaseModel):
+    """Sanitized central auto-reviewer verdict attached to one persisted function call."""
+
+    binding: PermissionReviewBinding | None = None
+    decision: Literal["allow", "block", "ask", "unavailable"]
+    reason: str = ""
+    model: str | None = None
+    latency_ms: int = 0
+    prompt_digest: str = ""
+
+
 class SessionFunctionCallItem(_SessionItemCommon, FunctionCallData):
     """``function_call`` item: common fields plus ``FunctionCallData``."""
 
     type: Literal["function_call"]
+    permission_review: PermissionReviewSummary | None = None
 
 
 class SessionFunctionCallOutputItem(_SessionItemCommon, FunctionCallOutputData):
@@ -6498,15 +6519,6 @@ class PolicyDeniedEvent(_SSEEventBase):
     conversation_id: str
     reason: str = ""
     phase: str = ""
-
-
-class PermissionReviewBinding(BaseModel):
-    """Call/prompt binding identifiers for a central permission reviewer verdict."""
-
-    call_id: str | None = None
-    tier_revision: int | None = None
-    elicitation_id: str | None = None
-    step_id: str | None = None
 
 
 class PermissionReviewEvent(_SSEEventBase):

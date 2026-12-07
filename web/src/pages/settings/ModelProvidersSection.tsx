@@ -13,9 +13,9 @@ import {
   UsersIcon,
 } from "lucide-react";
 import { useLocation, useNavigate } from "@/lib/routing";
+import { interfaceText } from "@/lib/interfaceText";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
-import { interfaceText } from "@/lib/interfaceText";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -117,11 +117,33 @@ function IconAction({
   );
 }
 
+function formatUsageFeature(feature: string): string {
+  if (feature === "Permission reviewer") {
+    return interfaceText("modelUsageFeaturePermissionReviewer");
+  }
+  if (feature === "Voice input") {
+    return interfaceText("modelUsageFeatureVoiceInput");
+  }
+  return feature;
+}
+
+function formatUsageSlotName(slot: string): string {
+  if (slot === "Model") return interfaceText("modelUsageSlotModel");
+  if (slot === "Fallback") return interfaceText("modelUsageSlotFallback");
+  if (slot === "Cleanup") return interfaceText("modelUsageSlotCleanup");
+  if (slot === "Speech to text") return interfaceText("modelUsageSlotSpeechToText");
+  return slot;
+}
+
+function formatUsageSlot(slot: { feature: string; slot: string }): string {
+  return `${formatUsageFeature(slot.feature)} · ${formatUsageSlotName(slot.slot)}`;
+}
+
 function Usage({ usage }: { usage?: ModelUsage }) {
   const mobile = useIsMobileViewport();
   const [open, setOpen] = useState(false);
   if (!usage?.users) return <span className="text-muted-foreground">—</span>;
-  const title = `Used by ${usage.users} users · ${usage.slots.map((slot) => `${slot.slot} (${slot.users})`).join("; ")}`;
+  const title = `Used by ${usage.users} users · ${usage.slots.map((slot) => `${formatUsageSlot(slot)} (${slot.users})`).join("; ")}`;
   const trigger = (
     <Button
       type="button"
@@ -135,8 +157,8 @@ function Usage({ usage }: { usage?: ModelUsage }) {
     </Button>
   );
   const details = usage.slots.map((slot) => (
-    <p key={slot.slot} className="text-sm">
-      {slot.feature} · {slot.slot}: {slot.users} users
+    <p key={`${slot.feature}:${slot.slot}`} className="text-sm">
+      {formatUsageSlot(slot)}: {slot.users} users
     </p>
   ));
   if (mobile)
@@ -664,7 +686,13 @@ function ProviderEditor({
                       <IconAction
                         label={
                           locked?.users
-                            ? `In use: ${locked.slots.map((slot) => `${slot.slot}, ${slot.users} users`).join("; ")}`
+                            ? `In use: ${locked.slots
+                                .map((slot) =>
+                                  slot.feature === "Voice input"
+                                    ? `${formatUsageSlotName(slot.slot)}, ${slot.users} users`
+                                    : `${formatUsageSlot(slot)}, ${slot.users} users`,
+                                )
+                                .join("; ")}`
                             : "Remove model"
                         }
                         disabled={busy || !!locked?.users}

@@ -189,8 +189,12 @@ import {
 import {
   AGY_NATIVE_PERMISSION_TIERS,
   DEVIN_NATIVE_PERMISSION_MODES,
+  PI_PERMISSION_TIERS,
   agyPermissionTierFromSession,
+  normalizePiPermissionTier,
+  permissionModeConcept,
 } from "@/lib/nativeHarnessModes";
+import { reviewerMenuSummaryText, usePermissionReviewerSummary } from "@/lib/permissionReviewerApi";
 import { acpPermissionOptionDescription } from "@/lib/sessionDefaultModes";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { eventMatchesShortcutAction } from "@/lib/keyboardShortcutPreferences";
@@ -3344,8 +3348,11 @@ function ComposerImpl(
   const agentControlsQuery = useAgentControls();
   const agentControls = agentControlsQuery.data ?? null;
   const activePermissionEntry = sessionActivePermissionEntry(composerSession);
+  const isPiSession = sessionHarness === "pi" || sessionHarness === "pi-native";
   const claudePermissionMode = tierPermissionControl
-    ? (activePermissionEntry ?? composerSession?.permissionTier ?? "")
+    ? isPiSession
+      ? normalizePiPermissionTier(activePermissionEntry ?? composerSession?.permissionTier)
+      : (activePermissionEntry ?? composerSession?.permissionTier ?? "")
     : agyNativePermissionControl
       ? (activePermissionEntry ?? agyPermissionTierFromSession(composerSession))
       : storedPermissionMode;
@@ -3494,7 +3501,9 @@ function ComposerImpl(
     (sdkPermissionControl ? sdkPermissionOptions(sessionHarness) : null) ??
     (hostPermissionControl
       ? tierPermissionControl || agyNativePermissionControl
-        ? AGY_NATIVE_PERMISSION_TIERS
+        ? isPiSession
+          ? PI_PERMISSION_TIERS
+          : AGY_NATIVE_PERMISSION_TIERS
         : devinPermissionControl
           ? DEVIN_NATIVE_PERMISSION_MODES
           : CLAUDE_NATIVE_SWITCHABLE_PERMISSION_MODES
@@ -3502,6 +3511,16 @@ function ComposerImpl(
   const permissionOptions = acpPermissionControl
     ? basePermissionOptions
     : effectivePermissionOptions(sessionHarness, agentControls, basePermissionOptions, "create");
+  const hasOmniAutomaticOption = permissionOptions.some((option) => {
+    const concept =
+      "concept" in option && option.concept
+        ? option.concept
+        : permissionModeConcept(sessionHarness, option.value);
+    return concept === "omni-automatic";
+  });
+  const permissionReviewerQuery = usePermissionReviewerSummary(
+    (hostPermissionControl || showCodexApprovalMode) && hasOmniAutomaticOption,
+  );
   const permissionLabel = acpPermissionControl
     ? (acpOptions.find((option) => option.value === acpMode)?.label ?? acpMode)
     : hostPermissionControl
@@ -3509,8 +3528,9 @@ function ComposerImpl(
         ? composerSession?.permissionTierState === "blocked"
           ? PERMISSION_TIER_BLOCKED
           : (permissionOptions.find((tier) => tier.value === claudePermissionMode)?.label ??
-            AGY_NATIVE_PERMISSION_TIERS.find((tier) => tier.value === claudePermissionMode)
-              ?.label ??
+            (isPiSession ? PI_PERMISSION_TIERS : AGY_NATIVE_PERMISSION_TIERS).find(
+              (tier) => tier.value === claudePermissionMode,
+            )?.label ??
             "Permission state unconfirmed")
         : agyNativePermissionControl
           ? (permissionOptions.find((tier) => tier.value === claudePermissionMode)?.label ??
@@ -6117,6 +6137,16 @@ function ComposerImpl(
                   <ComposerPermissionPicker
                     openNonce={permissionPickerOpenNonce}
                     onEditTiers={() => navigate("/settings/agents?tab=permission")}
+                    reviewerSummary={
+                      hasOmniAutomaticOption
+                        ? reviewerMenuSummaryText(permissionReviewerQuery.data)
+                        : null
+                    }
+                    onOpenReviewerSettings={
+                      hasOmniAutomaticOption
+                        ? () => navigate("/settings/general#auto-reviewer")
+                        : undefined
+                    }
                     shortcut={
                       nextFromSelected === null || inputDisabled
                         ? undefined

@@ -63,6 +63,7 @@ import {
   isTerminalCommandItem,
 } from "./conversationItems";
 import { nativePolicyNameForAgentName } from "./nativeCodingAgents";
+import { parsePermissionReviewRecord } from "./permissionReview";
 import { routingExtrasFromWire } from "./routingDecision";
 import {
   type ParsedSystemMessage,
@@ -622,6 +623,7 @@ function handbackReportBlock(item: FunctionCallItem): TextDone | null {
 
 function functionCallToBlock(item: FunctionCallItem): ToolGroup {
   const args = parsedArguments(item);
+  const permissionReview = parsePermissionReviewRecord(item.permission_review);
   const execution: ToolExecution = {
     name: item.name,
     arguments: args,
@@ -630,6 +632,7 @@ function functionCallToBlock(item: FunctionCallItem): ToolGroup {
     agentName: item.model ?? "",
     executedBy: "server",
     output: null,
+    ...(permissionReview ? { permissionReview } : {}),
   };
   return {
     type: "tool_group",

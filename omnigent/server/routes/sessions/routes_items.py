@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -13,7 +14,7 @@ from fastapi import (
 )
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.entities.pagination import PagedList
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
@@ -32,6 +33,10 @@ from omnigent.server.auth import (
     AuthProvider,
 )
 from omnigent.server.handover_notes import annotate_handover_note
+from omnigent.server.permission_reviewer import (
+    match_session_item_reviews,
+    session_reviewed_call_ids,
+)
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -84,6 +89,57 @@ _subagent_reconcile_locks: WorkspaceScopedCache[str, asyncio.Lock] = WorkspaceSc
 _native_lazy_reconcile_after: WorkspaceScopedCache[str, float] = WorkspaceScopedCache()
 _NATIVE_LAZY_RECONCILE_INTERVAL_S = 300.0
 _NATIVE_LAZY_RECONCILE_RETRY_S = 30.0
+
+
+def _list_session_function_calls(
+    conversation_store: ConversationStore, session_id: str
+) -> list[dict[str, Any]]:
+    """Load all persisted ``function_call`` items in *session_id* for ambiguity checks."""
+    calls: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        page = conversation_store.list_items(
+            session_id,
+            limit=500,
+            after=after,
+            order="asc",
+            type="function_call",
+        )
+        for item in page.data:
+            calls.append(item.to_api_dict())
+        if not page.has_more or not page.last_id or page.last_id == after:
+            break
+        after = page.last_id
+    return calls
+
+
+async def _serialize_session_items(
+    items: Sequence[ConversationItem],
+    conv: Conversation,
+    conversation_store: ConversationStore | None = None,
+) -> list[dict[str, Any]]:
+    """Serialize session items and attach unambiguous sanitized reviewer verdicts."""
+    serialized = [annotate_handover_note(item, conv).to_api_dict() for item in items]
+    reviewed_call_ids = session_reviewed_call_ids(conv.id)
+    if not reviewed_call_ids:
+        return serialized
+    has_candidate = any(
+        row.get("type") == "function_call"
+        and isinstance(row.get("call_id"), str)
+        and row["call_id"] in reviewed_call_ids
+        for row in serialized
+    )
+    if not has_candidate:
+        return serialized
+    session_calls = (
+        await asyncio.to_thread(_list_session_function_calls, conversation_store, conv.id)
+        if conversation_store is not None
+        else None
+    )
+    matched = match_session_item_reviews(conv.id, serialized, session_items=session_calls)
+    for idx, verdict in matched.items():
+        serialized[idx]["permission_review"] = verdict
+    return serialized
 
 
 async def _lazy_reconcile_native_children(
@@ -322,7 +378,7 @@ def register_items_routes(
             order=order,
             type=type,
         )
-        data = [annotate_handover_note(item, conv).to_api_dict() for item in page.data]
+        data = await _serialize_session_items(page.data, conv, conversation_store)
         return PaginatedList(
             data=data,
             first_id=page.first_id,
@@ -457,7 +513,7 @@ def register_items_routes(
         has_more = len(matches) > limit
         visible = matches[:limit]
         return PaginatedList(
-            data=[annotate_handover_note(item, conv).to_api_dict() for item in visible],
+            data=await _serialize_session_items(visible, conv, conversation_store),
             first_id=visible[0].id if visible else None,
             last_id=visible[-1].id if visible else None,
             has_more=has_more,
@@ -524,7 +580,7 @@ def register_items_routes(
 
         items = [*reversed(older_page.data), anchor_page.data[0], *newer_page.data]
         return SessionItemsWindow(
-            data=[annotate_handover_note(item, conv).to_api_dict() for item in items],
+            data=await _serialize_session_items(items, conv, conversation_store),
             anchor_id=anchor_id,
             first_id=items[0].id if items else None,
             last_id=items[-1].id if items else None,

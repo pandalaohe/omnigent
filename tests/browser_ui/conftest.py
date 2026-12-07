@@ -293,6 +293,27 @@ def browser_contract(
             {"external": False, "share_code_set": False, "allow_comments": True},
         ),
         (
+            "/v1/me/permission-reviewer",
+            {
+                "enabled": False,
+                "connection": "",
+                "row": "",
+                "model": "",
+                "fallback_row": "",
+                "fallback_model": "",
+                "effort": "default",
+                "policy": "",
+                "resolved_model": None,
+                "resolved_fallback_model": None,
+                "default_policy": "",
+                "default_policy_version": "v1",
+                "prompt_digest": "",
+                "status": "not_configured",
+                "status_label": "未配置",
+                "providers": [],
+            },
+        ),
+        (
             re.compile(
                 rf"^{re.escape(browser_base_url)}/v1/hosts/[^/]+/codex-rate-limits(?:\?.*)?$"
             ),

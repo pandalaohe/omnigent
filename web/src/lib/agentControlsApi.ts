@@ -278,6 +278,12 @@ export function isCatalogModelAvailable(
   return findCatalogRow(rows, target, snapshot?.provider_aliases) !== undefined;
 }
 
+const PI_SERVER_BUILTIN_LABELS: Record<string, string> = {
+  plan: "Plan",
+  auto: "Omni auto",
+  full: "Full access",
+};
+
 export function effectivePermissionOptions(
   harness: string | null | undefined,
   snapshot: AgentControlsSnapshot | null | undefined,
@@ -288,17 +294,27 @@ export function effectivePermissionOptions(
   const canonical = canonicalNativeHarness(harness);
   const agent = snapshot?.agents?.[canonical] ?? snapshot?.agents?.[harness];
   if (agent && agent.entries.length > 0) {
+    const isPi = canonical === "pi" || canonical === "pi-native";
+    const piLocalizedById = isPi
+      ? new Map(PI_PERMISSION_TIERS.map((tier) => [tier.value, tier]))
+      : null;
     return agent.entries
       .filter((entry) => !entry.hidden && entry.contexts.includes(context))
-      .map((entry) => ({
-        value: entry.id,
-        label: entry.label,
-        description: entry.description,
-        concept: entry.concept,
-        liveSwitch: entry.live_switch,
-        marks: entry.marks,
-        source: entry.source,
-      }));
+      .map((entry) => {
+        const localizedPi =
+          entry.source === "builtin" && PI_SERVER_BUILTIN_LABELS[entry.id] === entry.label
+            ? piLocalizedById?.get(entry.id)
+            : null;
+        return {
+          value: entry.id,
+          label: localizedPi ? localizedPi.label : entry.label,
+          description: localizedPi ? localizedPi.description : entry.description,
+          concept: entry.concept,
+          liveSwitch: entry.live_switch,
+          marks: entry.marks,
+          source: entry.source,
+        };
+      });
   }
   if (canonical === "pi" || canonical === "pi-native") {
     return PI_PERMISSION_TIERS.map((option) => ({

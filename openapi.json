@@ -9623,7 +9623,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Call Id"
           },
           "elicitation_id": {
@@ -9635,7 +9634,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Elicitation Id"
           },
           "step_id": {
@@ -9647,7 +9645,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Step Id"
           },
           "tier_revision": {
@@ -9660,7 +9657,6 @@
                 "type": "null"
               }
             ],
-            "default": null,
             "title": "Tier Revision"
           }
         },
@@ -9746,6 +9742,63 @@
           "decision"
         ],
         "title": "PermissionReviewEvent",
+        "type": "object"
+      },
+      "PermissionReviewSummary": {
+        "description": "Sanitized central auto-reviewer verdict attached to one persisted function call.",
+        "properties": {
+          "binding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionReviewBinding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision": {
+            "enum": [
+              "allow",
+              "block",
+              "ask",
+              "unavailable"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "latency_ms": {
+            "default": 0,
+            "format": "int64",
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "prompt_digest": {
+            "default": "",
+            "title": "Prompt Digest",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "PermissionReviewSummary",
         "type": "object"
       },
       "PiSessionSettingsReadback": {
@@ -16032,6 +16085,16 @@
               }
             ],
             "title": "Namespace"
+          },
+          "permission_review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionReviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "response_id": {
             "description": "ID of the task/response that produced this item.",

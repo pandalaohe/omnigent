@@ -753,6 +753,49 @@ describe("shared composer controls", () => {
       }
     },
   );
+
+  it("shows the reviewer summary line under omni-automatic options and links to settings without changing mode", () => {
+    const onSelect = vi.fn();
+    const onOpenReviewerSettings = vi.fn();
+    render(
+      <ComposerPermissionPicker
+        label="Permission mode"
+        value="Auto"
+        harness="pi-native"
+        selectedValue="auto"
+        options={[
+          { value: "plan", label: "Plan", concept: "read-only" },
+          { value: "auto", label: "Auto", concept: "omni-automatic" },
+          { value: "full", label: "Full access", concept: "full-access" },
+        ]}
+        reviewerSummary="Reviewer: LiteLLM Gateway · ark-seed-2.0-mini-nothink"
+        onOpenReviewerSettings={onOpenReviewerSettings}
+        onSelect={onSelect}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Permission mode: Auto" });
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+
+    const settingsLink = screen.getByTestId("composer-permission-reviewer-settings-link");
+    expect(settingsLink).toHaveAttribute("role", "menuitem");
+    expect(settingsLink).toHaveTextContent(
+      "Reviewer: LiteLLM Gateway · ark-seed-2.0-mini-nothink·Settings ›",
+    );
+    expect(screen.getByTestId("composer-permission-reviewer-line")).toHaveTextContent(
+      "Reviewer: LiteLLM Gateway · ark-seed-2.0-mini-nothink",
+    );
+    fireEvent.click(settingsLink);
+    expect(onOpenReviewerSettings).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // Reopen and activate via keyboard on the Radix menuitem without changing mode.
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const keyboardLink = screen.getByTestId("composer-permission-reviewer-settings-link");
+    keyboardLink.focus();
+    fireEvent.keyDown(keyboardLink, { key: "Enter" });
+    expect(onOpenReviewerSettings).toHaveBeenCalledTimes(2);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
 });
 
 describe("workspace bar label collapse", () => {

@@ -3,6 +3,7 @@ import type { AssistantMessagePhase } from "./conversationItems";
 import type { ComposerDraftPart } from "./composerContent";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
+import type { PermissionReviewRecord } from "./permissionReview";
 import type { StoredReplyDraft } from "./replyDraft";
 import type { TerminalAccessRequest } from "./terminalAccess";
 // Mirrors sdks/python-client/omnigent_client/_blocks.py.
@@ -209,6 +210,8 @@ export interface ToolExecution {
   executedBy: "server" | "client";
   /** Tool output text, or `null` if not yet available. */
   output: string | null;
+  /** Sanitized central auto-reviewer verdict hydrated from persisted session items. */
+  permissionReview?: PermissionReviewRecord;
 }
 
 // ── Response lifecycle ───────────────────────────────────
@@ -685,6 +688,13 @@ export interface PolicyDeniedBlock {
   phase: string;
 }
 
+/** A central auto-permission reviewer verdict folded onto its tool call by `callId`. */
+export interface PermissionReviewBlock {
+  type: "permission_review";
+  ctx: BlockContext;
+  review: PermissionReviewRecord;
+}
+
 /** The response reached a terminal state. */
 export interface ResponseEndBlock {
   type: "response_end";
@@ -710,6 +720,7 @@ export interface ResponseEndBlock {
  */
 export interface ElicitationBlock {
   triage?: ApprovalTriage;
+  reviewerReason?: string | null;
   terminalAccess?: TerminalAccessRequest | null;
   nativeDelivery?: NativePermissionDelivery;
   /** Positive native resolution evidence; snapshot absence alone is insufficient. */
@@ -880,6 +891,7 @@ export type AnyBlock =
   | FileBlock
   | ElicitationBlock
   | PolicyDeniedBlock
+  | PermissionReviewBlock
   | ResponseEndBlock;
 
 /** Whether a block is a pending card that parks the agent's turn until it is answered. */

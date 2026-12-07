@@ -2,7 +2,16 @@
 // (errors included) with the raw payload one toggle away. Kept light so the
 // assistant's prose reads first; per-tool views plug in through `toolViews.ts`.
 
-import { ChevronRightIcon, CircleSlashIcon, Loader2Icon, XCircleIcon } from "lucide-react";
+import {
+  ChevronRightIcon,
+  CircleSlashIcon,
+  Loader2Icon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  ShieldOffIcon,
+  ShieldQuestionMarkIcon,
+  XCircleIcon,
+} from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -20,6 +29,12 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
+import { interfaceText } from "@/lib/interfaceText";
+import {
+  formatReviewerSeconds,
+  reviewerDecisionText,
+  type PermissionReviewRecord,
+} from "@/lib/permissionReview";
 import { dropTrailingPartialEscape, showControlCharacters, stripAnsi } from "@/lib/ansi";
 import { type ShellOutputFormat, parseShellToolOutput } from "@/lib/shellToolOutput";
 import { terminalSurfaceStyle } from "@/lib/terminalPalette";
@@ -121,6 +136,8 @@ interface ToolCardProps {
   startedAt?: number | null;
   /** Completed runtime in seconds. Undefined when historical data lacks timing. */
   duration?: number;
+  /** Sanitized verdict emitted by the central auto-permission reviewer for this call. */
+  permissionReview?: PermissionReviewRecord;
 }
 
 export function ToolCard({
@@ -131,6 +148,7 @@ export function ToolCard({
   state,
   startedAt,
   duration,
+  permissionReview,
 }: ToolCardProps) {
   const view = toolViewFor(name);
   const call = useMemo<ToolCall>(
@@ -164,10 +182,12 @@ export function ToolCard({
         state={state}
         duration={displayDuration}
         lineCounts={lineCounts}
+        permissionReview={permissionReview}
         onBodyClick={onBodyClick}
       />
       {/* The whole body, code panels included, sits on the Interface font's caption step. */}
       <CollapsibleContent className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 text-sm [&_code]:text-sm [&_pre]:text-sm data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
+        {permissionReview && <PermissionReviewDetail review={permissionReview} />}
         <DefaultToolBody call={call} duration={displayDuration} view={view} />
       </CollapsibleContent>
     </Collapsible>
@@ -431,6 +451,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
                 state={item.state}
                 startedAt={item.startedAt}
                 duration={item.duration}
+                permissionReview={item.permissionReview}
               />
             );
           }
@@ -467,6 +488,116 @@ function toolRunCall(item: RenderItem): ToolRunCall {
  * medium + dynamic body) truncated to one line, an edit's line counts, MCP
  * server tag, optional duration, and chevron.
  */
+function permissionReviewVisual(review: PermissionReviewRecord): {
+  label: string;
+  toneClass: string;
+  kind: "allow" | "block" | "ask" | "unavailable" | "breaker" | "unconfigured";
+  Icon: typeof ShieldCheckIcon;
+} {
+  if (review.decision === "allow") {
+    const label =
+      review.latencyMs > 0
+        ? interfaceText("reviewerMarkAllow", {
+            seconds: formatReviewerSeconds(review.latencyMs),
+          })
+        : interfaceText("reviewerMarkAllowNoLatency");
+    return {
+      label,
+      toneClass: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+      kind: "allow",
+      Icon: ShieldCheckIcon,
+    };
+  }
+  if (review.decision === "block") {
+    return {
+      label: interfaceText("reviewerMarkBlock"),
+      toneClass: "border-destructive/30 bg-destructive/10 text-destructive",
+      kind: "block",
+      Icon: ShieldAlertIcon,
+    };
+  }
+  if (review.decision === "ask") {
+    return {
+      label: interfaceText("reviewerMarkAsk"),
+      toneClass: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+      kind: "ask",
+      Icon: ShieldQuestionMarkIcon,
+    };
+  }
+  if (/circuit breaker/i.test(review.reason)) {
+    return {
+      label: interfaceText("reviewerMarkBreaker"),
+      toneClass: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+      kind: "breaker",
+      Icon: ShieldAlertIcon,
+    };
+  }
+  if (/not configured|unconfigured|未配置/i.test(review.reason)) {
+    return {
+      label: interfaceText("reviewerMarkUnconfigured"),
+      toneClass: "border-border bg-muted/60 text-muted-foreground",
+      kind: "unconfigured",
+      Icon: ShieldOffIcon,
+    };
+  }
+  return {
+    label: interfaceText("reviewerMarkUnavailable"),
+    toneClass: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    kind: "unavailable",
+    Icon: ShieldQuestionMarkIcon,
+  };
+}
+
+function PermissionReviewMark({ review }: { review: PermissionReviewRecord }) {
+  const { label, toneClass, kind, Icon } = permissionReviewVisual(review);
+  return (
+    <span
+      data-testid="tool-permission-review-mark"
+      data-review-decision={review.decision}
+      data-review-kind={kind}
+      title={review.reason || label}
+      className={cn(
+        "inline-flex max-w-full shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-xs font-medium leading-tight",
+        toneClass,
+      )}
+    >
+      <Icon aria-hidden="true" className="size-3 shrink-0" />
+      <span className="truncate">{label}</span>
+    </span>
+  );
+}
+
+function PermissionReviewDetail({ review }: { review: PermissionReviewRecord }) {
+  const { toneClass } = permissionReviewVisual(review);
+  return (
+    <div
+      data-testid="tool-permission-review-detail"
+      className={cn("rounded-md border px-2.5 py-2 text-xs", toneClass)}
+    >
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-medium">
+        <span>{interfaceText("reviewerDetailHeading")}</span>
+        <span>·</span>
+        <span>{reviewerDecisionText(review.decision)}</span>
+        {review.model && (
+          <>
+            <span>·</span>
+            <span className="font-mono">{review.model}</span>
+          </>
+        )}
+        {review.latencyMs > 0 && (
+          <>
+            <span>·</span>
+            <span className="tabular-nums">{formatReviewerSeconds(review.latencyMs)}s</span>
+          </>
+        )}
+      </div>
+      {review.reason && (
+        <p className="mt-1 break-words whitespace-pre-wrap text-foreground">{review.reason}</p>
+      )}
+    </div>
+  );
+}
+
 function ToolTriggerRow({
   title,
   displayPath,
@@ -475,6 +606,7 @@ function ToolTriggerRow({
   state,
   duration,
   lineCounts,
+  permissionReview,
   onBodyClick,
 }: {
   title: ToolTitle;
@@ -485,6 +617,7 @@ function ToolTriggerRow({
   state: ToolState;
   duration: number | undefined;
   lineCounts: LineCounts | null;
+  permissionReview?: PermissionReviewRecord;
   /** When set, the body text (e.g. file path) is rendered as a clickable link. */
   onBodyClick?: () => void;
 }) {
@@ -496,36 +629,43 @@ function ToolTriggerRow({
       title={tooltip}
       className="block w-full cursor-pointer py-0.5 text-left text-muted-foreground text-ui transition-colors hover:text-foreground mobile-app:flex mobile-touch-target mobile-app:flex-col mobile-app:justify-center"
     >
-      <span className="flex w-full items-center gap-1.5">
-        <StatusIcon name={name} nativeToolType={nativeToolType} state={state} />
-        {/* Only the title truncates, so the counts beside it stay visible. */}
+      <span className="flex w-full flex-wrap items-center gap-x-1.5 gap-y-1 sm:flex-nowrap">
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span
-            className={cn(
-              "min-w-0 truncate",
-              onBodyClick && "mobile-app:flex mobile-app:items-center mobile-app:gap-1",
-            )}
-          >
-            {title.verb !== null && (
-              <span className="font-medium text-foreground mobile-app:shrink-0">{title.verb}</span>
-            )}
-            {title.verb !== null && title.body.length > 0 && " "}
-            <ToolTitleBody title={title} displayPath={displayPath} onBodyClick={onBodyClick} />
+          <StatusIcon name={name} nativeToolType={nativeToolType} state={state} />
+          {/* Only the title truncates, so the counts beside it stay visible. */}
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span
+              className={cn(
+                "min-w-0 truncate",
+                onBodyClick && "mobile-app:flex mobile-app:items-center mobile-app:gap-1",
+              )}
+            >
+              {title.verb !== null && (
+                <span className="font-medium text-foreground mobile-app:shrink-0">
+                  {title.verb}
+                </span>
+              )}
+              {title.verb !== null && title.body.length > 0 && " "}
+              <ToolTitleBody title={title} displayPath={displayPath} onBodyClick={onBodyClick} />
+            </span>
+            {lineCounts !== null && <ToolLineCounts counts={lineCounts} />}
           </span>
-          {lineCounts !== null && <ToolLineCounts counts={lineCounts} />}
         </span>
-        {title.server !== undefined && (
-          <Badge
-            variant="outline"
-            className="h-[1.15rem] shrink-0 rounded px-1 font-normal text-muted-foreground text-sm"
-          >
-            {mcpServerDisplayName(title.server)}
-          </Badge>
-        )}
-        {duration !== undefined && (
-          <span className="shrink-0 tabular-nums opacity-70">{formatToolDuration(duration)}</span>
-        )}
-        <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+        <span className="flex shrink-0 items-center gap-1.5 max-sm:ml-5 max-sm:max-w-[calc(100%-1.25rem)]">
+          {permissionReview && <PermissionReviewMark review={permissionReview} />}
+          {title.server !== undefined && (
+            <Badge
+              variant="outline"
+              className="h-[1.15rem] shrink-0 rounded px-1 font-normal text-muted-foreground text-sm"
+            >
+              {mcpServerDisplayName(title.server)}
+            </Badge>
+          )}
+          {duration !== undefined && (
+            <span className="shrink-0 tabular-nums opacity-70">{formatToolDuration(duration)}</span>
+          )}
+          <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+        </span>
       </span>
     </CollapsibleTrigger>
   );
