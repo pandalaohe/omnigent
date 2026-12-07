@@ -117,6 +117,8 @@ def add_attention_schedule_routes(
         request: Request,
         target: str | None = Query(default=None, max_length=160),
         include_history: bool = Query(default=False),
+        include_inactive: bool = Query(default=False),
+        history_offset: int = Query(default=0, ge=0, le=10000),
     ) -> JSONResponse:
         owner = owner_of(request)
 
@@ -128,18 +130,26 @@ def add_attention_schedule_routes(
                     request, owner, target, auth_provider, require_live=False
                 )
             settings = personal_settings(request, owner)
-            rem_rows = reminders.list(owner, target=resolved_target)
+            rem_rows = reminders.list(
+                owner, target=resolved_target, include_inactive=include_inactive
+            )
             deliv_states = (
                 {"pending", "leased", "delivered", "expired", "failed", "cancelled"}
                 if include_history
                 else {"pending", "leased", "expired", "failed"}
             )
+            page_limit = 200
             deliv_rows = hub.list_deliveries(
                 owner,
                 target=resolved_target,
                 states=deliv_states,
+                limit=page_limit + 1 if include_history else page_limit,
+                offset=history_offset if include_history else 0,
                 newest_first=include_history,
             )
+            has_more_history = include_history and len(deliv_rows) > page_limit
+            if has_more_history:
+                deliv_rows = deliv_rows[:page_limit]
             scheduled_tasks = _list_continue_scheduled_tasks(request, owner, auth_provider)
             payload = build_unified_schedule(
                 reminders=rem_rows,
@@ -149,6 +159,8 @@ def add_attention_schedule_routes(
                 target=resolved_target,
             )
             payload["window_minutes"] = settings.window_minutes
+            if include_history:
+                payload["has_more_history"] = has_more_history
             return payload
 
         payload = await asyncio.to_thread(read)

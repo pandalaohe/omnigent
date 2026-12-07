@@ -189,9 +189,9 @@ export function routeEntries(
         .sort((a, b) => b.at - a.at);
       const latest = links[0];
       const project =
+        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ??
         latest?.session?.project_id ??
-        links.find((link) => link.session?.project_id)?.session?.project_id ??
-        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined);
+        links.find((link) => link.session?.project_id)?.session?.project_id;
       const reportedHost = latest?.host ?? "";
       const host = latest?.session?.host_id || hostIds.get(reportedHost) || reportedHost;
       const parent = latest?.session?.parent_session_id;
@@ -300,7 +300,7 @@ export function routeLanes(
   const orderTime = (entry: RouteEntry) =>
     (boardRouteState(entry.task) === "done" ? entry.at : (entry.activityAt ?? entry.at)) ??
     -Infinity;
-  const firstRank = (lane: RouteLane) => rank(lane.entries[0]);
+  const firstRank = (lane: RouteLane) => Math.min(...lane.entries.map(rank));
   for (const lane of lanes.values())
     lane.entries.sort(
       (a, b) => starRank(a) - starRank(b) || rank(a) - rank(b) || orderTime(b) - orderTime(a),

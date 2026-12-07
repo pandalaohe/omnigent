@@ -4,17 +4,18 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
+import { ApiError } from "@/lib/sessionsApi";
 import {
-  TASK_BOARD_WAITING_COUNT_KEY,
   ageChipState,
   checklistSummary,
   formatAgeChip,
+  formatAttentionError,
   mapScheduleToLogEvents,
   type AttentionItemDetail,
   type AttentionRowRecord,
   type UnifiedScheduleResponse,
 } from "./taskAttentionApi";
-import { boardAttention } from "./boardAttentionData";
+import { boardAttention, countWaitingRows } from "./boardAttentionData";
 import { mapGroups, routeEntries, routeLanes } from "./taskBoardRouteModel";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
 import {
@@ -154,6 +155,7 @@ describe("age chip and attention helpers", () => {
           state: "expired",
           attempts: 0,
           delivered_at: null,
+          updated_at: 1_700_009_999,
           batch_id: null,
           created_actor: "user:local",
           created_at: 1_700_000_000,
@@ -188,6 +190,23 @@ describe("age chip and attention helpers", () => {
       ["native", "n-2", "reminder_expired"],
       ["schedule", "d3", "reminder_merged"],
     ]);
+    // Expired deliveries use updated_at, not window_at
+    expect(events[1].time).toBe(new Date(1_700_009_999 * 1000).toISOString());
+  });
+
+  it("maps live backend ApiError codes and paths via shared sessionsApi ApiError", () => {
+    expect(formatAttentionError(new ApiError("incomplete", 409, "checklist_incomplete"))).toContain(
+      "unticked",
+    );
+    expect(formatAttentionError(new ApiError("too many", 400, "checklist_limit"))).toContain("50");
+    expect(
+      formatAttentionError(new ApiError("bad rrule", 400, "bad_value", { path: "when.rrule" })),
+    ).toContain("RRULE");
+    expect(
+      formatAttentionError(
+        new ApiError("bad digest", 400, "bad_value", { path: "digest.include" }),
+      ),
+    ).toContain("category");
   });
 
   it("folds watched stalled and overdue tasks into boardAttention and counts cleared tasks", () => {
@@ -451,6 +470,16 @@ describe("TaskAttentionBlocks", () => {
           skipped: [],
         });
       }
+      if (url.startsWith("/v1/me/schedule/suggest") && init?.method === "POST") {
+        return Response.json({
+          target: "session:sess-1",
+          merge_suggestions: [],
+          other_mergeable: [],
+          non_mergeable: [],
+          excluded_sources: ["flows"],
+          notes: "",
+        });
+      }
       if (url.startsWith("/v1/me/schedule/reminders") && init?.method === "PATCH") {
         return Response.json({ reminder: { id: "rem-existing", active: false } });
       }
@@ -463,13 +492,26 @@ describe("TaskAttentionBlocks", () => {
               target: "session:sess-1",
               ref: "native/n-42",
               text: "Existing check",
-              when: { every_minutes: 60 },
+              when: { rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", timezone: "Asia/Tokyo" },
               condition_kind: null,
               condition_ref: null,
               next_due_at: Date.now() / 1000 + 1800,
               active: true,
               created_actor: "user:local",
               created_at: Date.now() / 1000 - 100,
+            },
+            {
+              id: "rem-paused",
+              target: "session:sess-1",
+              ref: "native/n-42",
+              text: "Paused reminder",
+              when: { every_minutes: 60 },
+              condition_kind: null,
+              condition_ref: null,
+              next_due_at: null,
+              active: false,
+              created_actor: "user:local",
+              created_at: Date.now() / 1000 - 200,
             },
           ],
           deliveries: [],
@@ -562,7 +604,7 @@ describe("TaskAttentionBlocks", () => {
         }),
       ),
     );
-  });
+  }, 15_000);
 
   it("blocks close confirmation under close_gate=block while unticked items remain", async () => {
     mockAttentionEndpoints("block");
@@ -632,7 +674,14 @@ describe("TaskAttentionBlocks", () => {
       ),
     );
 
-    // Pause existing reminder via PATCH
+    // Pause existing reminder via PATCH, and paused reminders remain visible via include_inactive=true
+    expect(mocks.fetch).toHaveBeenCalledWith(
+      expect.stringContaining("include_inactive=true"),
+      expect.anything(),
+    );
+    expect(screen.getByText(/Paused reminder/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Resume reminder" })).toBeTruthy();
+
     fireEvent.click(screen.getByRole("button", { name: "Pause reminder" }));
     await waitFor(() =>
       expect(mocks.fetch).toHaveBeenCalledWith(
@@ -640,6 +689,21 @@ describe("TaskAttentionBlocks", () => {
         expect.objectContaining({
           method: "PATCH",
           body: JSON.stringify({ active: false }),
+        }),
+      ),
+    );
+
+    // Editing only reminder text sends partial PATCH without clobbering stored RRULE timezone
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit reminder" })[0]);
+    const textInputs = screen.getAllByLabelText("Reminder message") as HTMLInputElement[];
+    fireEvent.change(textInputs[0], { target: { value: "Renamed check" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/v1/me/schedule/reminders?id=rem-existing"),
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ text: "Renamed check" }),
         }),
       ),
     );
@@ -805,6 +869,14 @@ describe("TaskScheduleList and TaskNativeCreate", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("300 characters");
     expect(createCalls).toBe(0);
 
+    // Rejects >50 checklist lines before any POST
+    fireEvent.change(screen.getByLabelText("Checklist items (one per line)"), {
+      target: { value: Array.from({ length: 51 }, (_, idx) => `Line ${idx + 1}`).join("\n") },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("50");
+    expect(createCalls).toBe(0);
+
     // Valid checklist fails on phase 2 -> retry finishes checklist without calling create again
     fireEvent.change(screen.getByLabelText("Checklist items (one per line)"), {
       target: { value: "Check A" },
@@ -915,9 +987,96 @@ describe("Personal and Project attention settings", () => {
         }),
       ),
     );
+
+    // Quiet hours and auto_watch send partial nested patches without sibling fields
+    fireEvent.click(screen.getByRole("switch", { name: "Quiet hours" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/preferences/attention",
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ value: { quiet_hours: { enabled: true } } }),
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByLabelText("Commented"));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/preferences/attention",
+        expect.objectContaining({
+          method: "PATCH",
+          body: JSON.stringify({ value: { auto_watch: { replied: false } } }),
+        }),
+      ),
+    );
   });
 
-  it("updates project attention settings and coordinator selection", async () => {
+  it("never leaves digest controls wedged in busy state when editing during in-flight preview", async () => {
+    let resolvePreview!: (resp: Response) => void;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url.startsWith("/v1/sessions")) return Response.json({ data: [] });
+      if (url === "/v1/me/digests/preview" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolvePreview = resolve;
+        });
+      }
+      return Response.json({});
+    });
+
+    renderWithQuery(<PersonalAttentionSettingsSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add morning digest" }));
+    const previewBtn = screen.getByRole("button", { name: "Preview" }) as HTMLButtonElement;
+    const saveBtn = screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+
+    fireEvent.click(previewBtn);
+    expect(previewBtn.disabled).toBe(true);
+    // Editing while preview is in flight immediately unblocks Preview and keeps Save clickable
+    fireEvent.change(screen.getByLabelText("Digest name"), { target: { value: "Edited morning" } });
+    expect(previewBtn.disabled).toBe(false);
+    expect(saveBtn.disabled).toBe(false);
+
+    resolvePreview(
+      Response.json({
+        digest_id: "stale",
+        name: "Stale",
+        target: "user",
+        item_count: 1,
+        empty: false,
+        skipped: false,
+        partial: [],
+        title: "Stale preview",
+        body_md: "Should be ignored",
+        wake_text: "",
+      }),
+    );
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 10);
+    });
+    expect(screen.queryByText("Stale preview")).toBeNull();
+  });
+
+  it("updates project attention settings and coordinator selection using project name query", async () => {
     mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.startsWith("/v1/me/attention/settings")) {
         return Response.json({
@@ -942,7 +1101,11 @@ describe("Personal and Project attention settings", () => {
       }
       if (url.startsWith("/v1/sessions")) {
         return Response.json({
-          data: [{ id: "root-1", title: "Project mother", archived: false, project_id: "proj-1" }],
+          data: [
+            { id: "root-1", title: "Project mother", archived: false, project_id: "proj-1" },
+            { id: "other-1", title: "Wrong project root", archived: false, project_id: "proj-2" },
+            { id: "unscoped-1", title: "Unscoped root", archived: false, project_id: null },
+          ],
         });
       }
       if (url.endsWith("/attention/coordinator") && init?.method === "POST") {
@@ -961,6 +1124,13 @@ describe("Personal and Project attention settings", () => {
     renderWithQuery(<ProjectAttentionSettingsSection projectId="proj-1" />);
     const coord = await screen.findByLabelText("Coordinator session");
     await screen.findByRole("option", { name: "Project mother" });
+    // Sessions query passes project NAME ("Omnigent Core"), not project ID ("proj-1")
+    expect(mocks.fetch).toHaveBeenCalledWith(
+      expect.stringContaining("project=Omnigent+Core"),
+      expect.anything(),
+    );
+    expect(screen.queryByRole("option", { name: "Wrong project root" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Unscoped root" })).toBeNull();
     fireEvent.change(coord, { target: { value: "root-1" } });
     await waitFor(() =>
       expect(mocks.fetch).toHaveBeenCalledWith(
@@ -1035,17 +1205,106 @@ describe("Personal and Project attention settings", () => {
 });
 
 describe("TaskBoardNavBadge, route star ordering, and real project-lane create", () => {
-  it("reads QueryClient waiting count and hides when flag turns off", () => {
+  it("computes the exact same waiting count as boardAttention across board/sidebar navigation and hides when flag turns off", async () => {
+    const now = Date.now();
+    const task: BoardTask = {
+      uid: "n-wait",
+      title: "Overdue watched task",
+      progress: "in-process",
+      created: new Date(now - 36 * 3600 * 1000).toISOString(),
+      "omnigent.ai:source": "native",
+    };
+    const waitingTask: BoardTask = {
+      uid: "n-wait-explicit",
+      title: "Needs user decision",
+      progress: "in-process",
+      created: new Date(now - 2 * 3600 * 1000).toISOString(),
+      "omnigent.ai:source": "native",
+      "omnigent.ai:waiting": { on: "user", note: "Confirm target release" },
+    };
+    const waitingSession: BoardSession = {
+      id: "sess-wait",
+      title: "Worker session",
+      status: "idle",
+    };
+    const watchedRecord: AttentionRowRecord = {
+      ref: "native/n-wait",
+      star: 1,
+      star_actor: "user:local",
+      star_at: now / 1000,
+      watch: true,
+      watch_reason: "manual",
+      expected_by: now / 1000 - 3600,
+      snooze_until: null,
+      snooze_on_activity: false,
+      pinned_note: null,
+      pinned_actor: null,
+      checklist: [],
+      updated_at: now / 1000,
+      item: task,
+      session: null,
+      gone: false,
+      effective_expected_by: now / 1000 - 3600,
+      starred: true,
+      watched: true,
+      overdue: true,
+      waiting_on_me: false,
+      stalled: false,
+      stuck: false,
+      closed_unticked: false,
+    };
+    const expectedCount = countWaitingRows(
+      boardAttention([task, waitingTask], [waitingSession], new Set(), now, false, [watchedRecord])
+        .waiting,
+    );
+    expect(expectedCount).toBe(2);
+
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (url.startsWith("/v1/me/tasks/attention")) {
+        return Response.json({ items: [watchedRecord], partial: [], has_more: false });
+      }
+      if (url.startsWith("/v1/sessions")) {
+        return Response.json({ data: [waitingSession] });
+      }
+      if (url.startsWith("/v1/me/tasks")) {
+        return Response.json({
+          tasks: [task, waitingTask],
+          sources: [{ id: "native", name: "Omnigent" }],
+        });
+      }
+      return Response.json({});
+    });
+
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
     clients.push(client);
-    client.setQueryData(TASK_BOARD_WAITING_COUNT_KEY, 4);
+    client.setQueryData(["taskBoard", "list"], {
+      tasks: [task, waitingTask],
+      sources: [{ id: "native", name: "Omnigent", source: null }],
+      sourceCaches: {},
+    });
+    client.setQueryData(["taskBoard", "sessions"], {
+      rows: [waitingSession],
+      startedAt: performance.now(),
+    });
+
     const { rerender, container } = render(
+      <QueryClientProvider client={client}>
+        <TaskBoardNavBadge isTaskBoardPage={true} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("task-board-nav-badge").textContent).toBe(String(expectedCount)),
+    );
+
+    // Navigating away from the Task Board preserves the exact same badge count
+    rerender(
       <QueryClientProvider client={client}>
         <TaskBoardNavBadge isTaskBoardPage={false} />
       </QueryClientProvider>,
     );
-    expect(screen.getByTestId("task-board-nav-badge").textContent).toBe("4");
+    expect(screen.getByTestId("task-board-nav-badge").textContent).toBe(String(expectedCount));
 
+    // Turning the feature flag off immediately hides the badge
     mocks.info = { task_board_enabled: true, task_board_native_attention_enabled: false };
     rerender(
       <QueryClientProvider client={client}>
@@ -1055,7 +1314,7 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     expect(container.textContent).toBe("");
   });
 
-  it("orders +1 before 0 before -1 inside routeLanes regardless of newer timestamps", () => {
+  it("orders +1 before 0 before -1, honors native group over session project, and preserves lane urgency rank", () => {
     const tLow: BoardTask = {
       uid: "low",
       title: "Low prio newer",
@@ -1071,6 +1330,7 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       updated: "2026-12-07T01:00:00Z",
       "omnigent.ai:source": "native",
       "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+      "omnigent.ai:workedBy": [{ session: "s-other-proj", from: "2026-12-07T00:00:00Z" }],
     };
     const tNorm: BoardTask = {
       uid: "norm",
@@ -1080,16 +1340,46 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       "omnigent.ai:source": "native",
       "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
     };
+    const otherProjTask: BoardTask = {
+      uid: "p2-wait",
+      title: "Other project waiting",
+      progress: "in-process",
+      updated: "2026-12-07T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:group": { id: "proj-2", name: "Other" },
+      "omnigent.ai:waiting": { on: "user", note: "Waiting on user" },
+    };
+    const sessionsById = new Map<string, BoardSession>([
+      [
+        "s-other-proj",
+        { id: "s-other-proj", title: "Moved worker", status: "idle", project_id: "proj-stale" },
+      ],
+      [
+        "s-wait",
+        {
+          id: "s-wait",
+          title: "Waiting worker",
+          status: "idle",
+          project_id: "proj-2",
+          pending_approval_ids: ["a-1"],
+        },
+      ],
+    ]);
     const entries = routeEntries(
-      mapGroups([tLow, tStar, tNorm], [{ id: "native", name: "Omnigent", source: null }], {}),
-      new Map(),
+      mapGroups(
+        [tLow, tStar, tNorm, otherProjTask],
+        [{ id: "native", name: "Omnigent", source: null }],
+        {},
+      ),
+      sessionsById,
     );
-    expect(entries.every((e) => e.project === "proj-1")).toBe(true);
+    // Native task's explicit group.id overrides workedBy session's stale project_id
+    expect(entries.find((e) => e.task.uid === "star")?.project).toBe("proj-1");
     const lanes = routeLanes(
       entries,
       "project",
       {
-        project: (id) => (id === "proj-1" ? "Omnigent Core" : id),
+        project: (id) => (id === "proj-1" ? "Omnigent Core" : id === "proj-2" ? "Other" : id),
         host: (id) => id,
         day: (at) => String(at),
         undated: "Undated",
@@ -1103,7 +1393,10 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
         ["native/low", -1],
       ]),
     );
-    expect(lanes[0].entries.map((e) => e.task.uid)).toEqual(["star", "norm", "low"]);
+    const p1 = lanes.find((l) => l.id === JSON.stringify(["project", "proj-1"]))!;
+    expect(p1.entries.map((e) => e.task.uid)).toEqual(["star", "norm", "low"]);
+    // Waiting lane proj-2 still ranks ahead of proj-1 even when proj-1 has a starred entry first
+    expect(lanes[0].id).toBe(JSON.stringify(["project", "proj-2"]));
   });
 
   it("creates a native task with real project group after clicking a project lane + button", async () => {

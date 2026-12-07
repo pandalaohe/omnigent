@@ -2895,7 +2895,9 @@ export function ProjectSettingsDialog({
                 onChange={setOrchestrationDraft}
                 disabled={isLoading || saving}
               />
-              {projectId && <ProjectAttentionSettingsSection projectId={projectId} />}
+              {projectId && (
+                <ProjectAttentionSettingsSection projectId={projectId} projectName={projectName} />
+              )}
             </>
           )}
         </form>

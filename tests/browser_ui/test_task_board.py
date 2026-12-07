@@ -1045,9 +1045,48 @@ def test_task_board_attention_ui_layout(
     browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    project_obj = {
+        "id": "proj-core",
+        "name": "Example Core",
+        "config": {},
+        "config_revision": "rev-1",
+    }
+    browser_contract.json("/v1/sessions/projects", [project_obj])
+    browser_contract.json("/v1/projects", {"object": "list", "data": [project_obj]})
+    browser_contract.json("/v1/projects/proj-core", project_obj)
+    browser_contract.json("/v1/projects/proj-core/entries", {"entries": []})
+    browser_contract.json("/v1/projects/proj-core/host-roots", {"roots": []})
     browser_contract.json(
-        "/v1/sessions/projects",
-        {"projects": [{"id": "proj-core", "name": "Example Core"}]},
+        "/v1/projects/proj-core/collaboration",
+        {"repositories": [], "bindings": [], "problems": []},
+    )
+    browser_contract.json(
+        "/v1/projects/proj-core/attention",
+        {
+            "coordinator_session_id": "sess-worker",
+            "expected_default_hours": 24,
+            "stall_after_minutes": 120,
+            "max_nudges": 2,
+            "close_gate": "block",
+            "done_unticked_nudge": True,
+        },
+        method="PATCH",
+    )
+    browser_contract.json("/v1/hosts", {"hosts": []})
+    browser_contract.json("/v1/skills", {"skills": []})
+    browser_contract.json("/v1/agents", {"data": [], "has_more": False})
+    browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
+    browser_contract.json("/v1/calling-defaults/sync", {"rows": []}, method="POST")
+    browser_contract.json(
+        "/v1/calling-defaults/resolve",
+        {
+            "agent_id": None,
+            "harness": None,
+            "model": None,
+            "effort": None,
+            "sources": {},
+            "problems": [],
+        },
     )
     browser_contract.json(
         "/v1/sessions",
@@ -1223,7 +1262,48 @@ def test_task_board_attention_ui_layout(
             ],
             "excluded_sources": ["flows"],
             "notes": "",
+            "window_minutes": 30,
         },
+    )
+    browser_contract.json(
+        "/v1/me/schedule/suggest",
+        {
+            "target": "session:sess-worker",
+            "merge_suggestions": [
+                {
+                    "id": "timer-1",
+                    "origin": "scheduled_task",
+                    "kind": "timer",
+                    "target": "session:sess-worker",
+                    "ref": None,
+                    "text": "Legacy worker check",
+                    "next_fire_at": now_sec + 1200,
+                    "proposed_window_at": now_sec + 1800,
+                    "nearby_ids": ["rem-1"],
+                    "state": "active",
+                    "can_merge": True,
+                }
+            ],
+            "other_mergeable": [],
+            "non_mergeable": [],
+            "excluded_sources": ["flows"],
+            "notes": "",
+        },
+        method="POST",
+    )
+    browser_contract.json(
+        "/v1/me/schedule/merge",
+        {
+            "merged": [
+                {
+                    "scheduled_task_id": "timer-1",
+                    "kind": "timer",
+                    "reminder": {"id": "rem-merged"},
+                }
+            ],
+            "skipped": [],
+        },
+        method="POST",
     )
     errors: list[str] = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -1257,12 +1337,16 @@ def test_task_board_attention_ui_layout(
     assert_layout(detail, f"task-board-attention-detail-{width}", Path(output_path))
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
-    # Open Sessions view -> session detail -> Next up schedule table
+    # Open Sessions view -> session detail -> Next up schedule table + clickable schedule control
     page.get_by_role("radio", name="Sessions", exact=True).click()
     page.get_by_role("button", name=re.compile("Worker session")).first.click()
     next_up = side.get_by_role("region", name="Next up", exact=True)
     expect(next_up.get_by_text("Follow up on phone layout check")).to_be_visible()
+    next_up.get_by_role("button", name="Check mergeable timers", exact=True).click()
+    expect(next_up.get_by_text("Merge nearby timers")).to_be_visible()
     assert_layout(next_up, f"task-board-attention-schedule-{width}", Path(output_path))
+    next_up.get_by_role("button", name="Merge into window", exact=True).click()
+    expect(next_up.get_by_role("status")).to_contain_text("Timers merged")
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
     # Open Settings view -> Personal reminders & digests -> Morning digest editor
@@ -1272,4 +1356,23 @@ def test_task_board_attention_ui_layout(
     personal_sec.get_by_role("button", name="Add morning digest", exact=True).click()
     expect(personal_sec.get_by_label("Digest name")).to_be_visible()
     assert_layout(personal_sec, f"task-board-attention-settings-{width}", Path(output_path))
+
+    # Open Project settings dialog from the app shell sidebar and verify Task attention section
+    page.goto(appearance_url)
+    if width < 640:
+        open_sidebar = page.get_by_role("button", name="Open sidebar")
+        expect(open_sidebar).to_be_visible()
+        open_sidebar.click()
+    actions = page.get_by_role("button", name="Project actions for Example Core", exact=True)
+    expect(actions).to_be_visible()
+    actions.click()
+    page.get_by_test_id("project-settings").click()
+    project_dialog = page.get_by_role("dialog", name="Project settings", exact=True)
+    expect(project_dialog).to_be_visible()
+    proj_attn = project_dialog.get_by_role("region", name="Task follow-through", exact=True)
+    expect(proj_attn).to_be_visible()
+    proj_attn.scroll_into_view_if_needed()
+    assert_layout(proj_attn, f"task-board-attention-project-settings-{width}", Path(output_path))
+    proj_attn.get_by_label("Close with unticked checklist").select_option("block")
+    expect(proj_attn.get_by_role("status")).to_contain_text("Saved")
     assert not errors

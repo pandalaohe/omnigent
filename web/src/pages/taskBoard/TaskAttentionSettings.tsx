@@ -20,6 +20,7 @@ import {
   type DigestPreviewResponse,
   type DigestReason,
   type DigestSettings,
+  type PersonalAttentionPatch,
   type PersonalAttentionSettings,
   type ProjectAttentionSettings,
 } from "./taskAttentionApi";
@@ -60,6 +61,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
   const client = useQueryClient();
 
   const [busy, setBusy] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
 
@@ -87,18 +89,20 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
 
   const updateEditingDigest = (next: DigestSettings | null) => {
     previewSeqRef.current += 1;
+    setPreviewBusy(false);
     setPreview(null);
     setEditingDigest(next);
   };
 
   const openEditor = (digest: DigestSettings) => {
     previewSeqRef.current += 1;
+    setPreviewBusy(false);
     setPreview(null);
     setScopeSourcesDraft((digest.scope?.sources ?? []).join(", "));
     setEditingDigest({ ...digest });
   };
 
-  const savePersonal = async (patch: Partial<PersonalAttentionSettings>) => {
+  const savePersonal = async (patch: PersonalAttentionPatch) => {
     setBusy(true);
     setError(null);
     setStatus(null);
@@ -198,7 +202,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
 
   const handlePreviewDigest = async (digest: DigestSettings) => {
     const seq = ++previewSeqRef.current;
-    setBusy(true);
+    setPreviewBusy(true);
     setError(null);
     try {
       const result = await previewAttentionDigest(digest);
@@ -208,7 +212,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
       if (previewSeqRef.current !== seq) return;
       setError(formatAttentionError(err));
     } finally {
-      if (previewSeqRef.current === seq) setBusy(false);
+      if (previewSeqRef.current === seq) setPreviewBusy(false);
     }
   };
 
@@ -342,9 +346,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
             aria-label={t("attn.settings.quietHours")}
             disabled={busy}
             checked={personal.quiet_hours.enabled}
-            onCheckedChange={(enabled) =>
-              void savePersonal({ quiet_hours: { ...personal.quiet_hours, enabled } })
-            }
+            onCheckedChange={(enabled) => void savePersonal({ quiet_hours: { enabled } })}
           />
           {personal.quiet_hours.enabled && (
             <>
@@ -354,7 +356,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 value={personal.quiet_hours.start}
                 onChange={(event) =>
                   void savePersonal({
-                    quiet_hours: { ...personal.quiet_hours, start: event.target.value },
+                    quiet_hours: { start: event.target.value },
                   })
                 }
               />
@@ -364,7 +366,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 value={personal.quiet_hours.end}
                 onChange={(event) =>
                   void savePersonal({
-                    quiet_hours: { ...personal.quiet_hours, end: event.target.value },
+                    quiet_hours: { end: event.target.value },
                   })
                 }
               />
@@ -387,7 +389,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                 checked={personal.auto_watch[key]}
                 onChange={(event) =>
                   void savePersonal({
-                    auto_watch: { ...personal.auto_watch, [key]: event.target.checked },
+                    auto_watch: { [key]: event.target.checked },
                   })
                 }
               />
@@ -425,7 +427,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                     size="sm"
                     variant="ghost"
                     type="button"
-                    disabled={busy}
+                    disabled={busy || previewBusy}
                     onClick={() => void handlePreviewDigest(digest)}
                   >
                     {t("attn.digest.preview")}
@@ -574,6 +576,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   value={scopeSourcesDraft}
                   onChange={(event) => {
                     previewSeqRef.current += 1;
+                    setPreviewBusy(false);
                     setPreview(null);
                     setScopeSourcesDraft(event.target.value);
                   }}
@@ -628,7 +631,7 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
                   size="sm"
                   variant="ghost"
                   type="button"
-                  disabled={busy}
+                  disabled={busy || previewBusy}
                   onClick={() => void handlePreviewDigest(digestWithScope(editingDigest))}
                 >
                   {t("attn.digest.preview")}
@@ -666,16 +669,37 @@ function PersonalAttentionSettingsBody({ hubEnabled }: { hubEnabled: boolean }) 
   );
 }
 
-export function ProjectAttentionSettingsSection({ projectId }: { projectId: string }) {
+export function ProjectAttentionSettingsSection({
+  projectId,
+  projectName,
+}: {
+  projectId: string;
+  projectName?: string;
+}) {
   const info = useServerInfo();
   const queryClient = useContext(QueryClientContext);
   if (!taskBoardNativeAttentionAvailable(info) || !queryClient) return null;
-  return <ProjectAttentionSettingsBody projectId={projectId} />;
+  return <ProjectAttentionSettingsBody projectId={projectId} projectName={projectName} />;
 }
 
-function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
+function ProjectAttentionSettingsBody({
+  projectId,
+  projectName,
+}: {
+  projectId: string;
+  projectName?: string;
+}) {
   const query = useAttentionSettings(projectId, true);
-  const sessionsQuery = useLiveSessions(true, projectId);
+  const { data: projectsData, isFetched: projectsFetched } = useProjects({
+    enabled: !projectName,
+  });
+  const resolvedProjectName =
+    projectName ||
+    (Array.isArray(projectsData) ? projectsData : []).find((p) => p.id === projectId)?.name;
+  const sessionsQuery = useLiveSessions(
+    Boolean(resolvedProjectName || projectsFetched),
+    resolvedProjectName,
+  );
   const client = useQueryClient();
 
   const [draft, setDraft] = useState<ProjectAttentionSettings | null>(null);
@@ -698,7 +722,7 @@ function ProjectAttentionSettingsBody({ projectId }: { projectId: string }) {
     };
 
   const projectRootSessions = (sessionsQuery.data ?? []).filter(
-    (s) => !s.archived && !s.parent_session_id && (!s.project_id || s.project_id === projectId),
+    (s) => !s.archived && !s.parent_session_id && s.project_id === projectId,
   );
 
   const saveField = async (

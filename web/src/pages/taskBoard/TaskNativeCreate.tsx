@@ -80,13 +80,17 @@ function TaskNativeCreateBody({
 
   useEffect(() => {
     if (!createRequest) return;
+    if (pendingCommit) {
+      setExpanded(true);
+      titleInputRef.current?.focus();
+      return;
+    }
     setProjectId(createRequest.projectId);
     setRequestedProjectName(createRequest.projectName);
-    setPendingCommit(null);
     setError(null);
     setExpanded(true);
     titleInputRef.current?.focus();
-  }, [createRequest]);
+  }, [createRequest, pendingCommit]);
 
   const projects = (Array.isArray(projectsData) ? projectsData : []).filter(
     (project): project is typeof project & { id: string } =>
@@ -116,8 +120,9 @@ function TaskNativeCreateBody({
         return;
       }
       if (full && expectedPreset === "custom") {
-        const parsed = expectedCustom ? Date.parse(expectedCustom) : NaN;
-        if (!Number.isFinite(parsed)) {
+        const parsedMs = expectedCustom ? Date.parse(expectedCustom) : NaN;
+        const parsedSec = Math.floor(parsedMs / 1000);
+        if (!Number.isFinite(parsedMs) || parsedSec < 0 || parsedSec >= 253402300800) {
           setError(t("attn.create.invalidExpected"));
           return;
         }
@@ -127,6 +132,10 @@ function TaskNativeCreateBody({
           .split("\n")
           .map((line) => line.trim())
           .filter(Boolean);
+        if (draftLines.length > 50) {
+          setError(t("attn.create.checklistMaxLines"));
+          return;
+        }
         if (draftLines.some((line) => line.length > 300)) {
           setError(t("attn.create.checklistTooLong"));
           return;

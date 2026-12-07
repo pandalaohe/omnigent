@@ -1,20 +1,26 @@
 import { useContext } from "react";
-import { QueryClientContext } from "@tanstack/react-query";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { ArrowDownIcon, ClockIcon, ListChecksIcon, StarIcon } from "lucide-react";
 import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { authenticatedFetch } from "@/lib/identity";
 import { cn } from "@/lib/utils";
+import { boardAttention, countWaitingRows } from "./boardAttentionData";
 import {
   ageChipState,
   checklistSummary,
   taskStartMs,
-  useTaskBoardBadgeCount,
+  useAttentionList,
   type AgeChipInfo,
   type AttentionRowData,
 } from "./taskAttentionApi";
-import { isOpenTask, type BoardTask } from "./taskBoardData";
+import { isOpenTask, useTaskBoardData, type BoardTask } from "./taskBoardData";
+import { useBoardPromptSessions, type BoardSession } from "./taskBoardNative";
+import { useBoardPreferences } from "./taskBoardPreferences";
 import { t } from "./taskBoardText";
 import "./taskAttention.css";
+
+const EMPTY_SILENT_IDS = new Set<string>();
 
 export function TaskAgeChip({
   info,
@@ -127,7 +133,31 @@ export function TaskBoardNavBadge({ isTaskBoardPage }: { isTaskBoardPage: boolea
 }
 
 function TaskBoardNavBadgeBody({ isTaskBoardPage }: { isTaskBoardPage: boolean }) {
-  const count = useTaskBoardBadgeCount(true);
+  const [preferences] = useBoardPreferences();
+  const tasksQuery = useTaskBoardData();
+  const sessionsQuery = useQuery<{ rows: BoardSession[]; startedAt: number }>({
+    queryKey: ["taskBoard", "sessions"],
+    queryFn: async () => {
+      const response = await authenticatedFetch("/v1/sessions?kind=any&visibility=all&limit=200");
+      if (!response.ok) return { rows: [], startedAt: performance.now() };
+      const payload = (await response.json()) as { data?: BoardSession[] };
+      return { rows: payload.data ?? [], startedAt: performance.now() };
+    },
+    staleTime: 60_000,
+    retry: false,
+  });
+  const attentionList = useAttentionList(undefined, undefined, true);
+  const sessions = sessionsQuery.data?.rows ?? [];
+  const prompts = useBoardPromptSessions(sessions);
+  const attention = boardAttention(
+    tasksQuery.data?.tasks ?? [],
+    prompts.sessions,
+    EMPTY_SILENT_IDS,
+    undefined,
+    preferences.replyTier,
+    attentionList.data?.items ?? [],
+  );
+  const count = countWaitingRows(attention.waiting);
   if (count <= 0) return null;
   return (
     <span

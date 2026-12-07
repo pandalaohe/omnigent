@@ -195,7 +195,7 @@ export function TaskBoardHistory({
   sessions: BoardSession[];
   caches: Record<string, SourceCache>;
   counts: ClosedDay[];
-  onSelect: (task: BoardTask) => void;
+  onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
   detailSelection?: HistoryDetailSelection;
   now: number;
   sourceLabels?: Record<string, string>;
@@ -267,7 +267,7 @@ export function TaskBoardHistory({
       : undefined;
   const selectTask = (task: BoardTask) => {
     setArchiveGeneration(generationKey);
-    onSelect(task);
+    onSelect(task, [...merged.values()]);
   };
   const historyStart = Math.min(
     now,

@@ -1226,9 +1226,23 @@ async def test_suggest_merge_root_only_tool_dispatch_and_descriptions(
     assert not any(d["kind"] == "merge" for d in default_sched.json()["deliveries"])
     hist_sched = client.get(f"/v1/me/schedule?target=session:{root_sid}&include_history=true")
     assert hist_sched.status_code == 200
+    assert hist_sched.json()["has_more_history"] is False
     merge_delivs = [d for d in hist_sched.json()["deliveries"] if d["kind"] == "merge"]
     assert len(merge_delivs) == 2
     assert all(d["state"] == "delivered" and d["batch_id"] is None for d in merge_delivs)
+    # Pausing a reminder hides it from default schedule but keeps it visible with include_inactive.
+    paused_id = all_rems[0].id
+    pause_resp = client.patch(
+        f"/v1/me/schedule/reminders?id={paused_id}",
+        json={"active": False},
+    )
+    assert pause_resp.status_code == 200
+    active_only = client.get(f"/v1/me/schedule?target=session:{root_sid}").json()["reminders"]
+    assert all(r["id"] != paused_id for r in active_only)
+    with_paused = client.get(
+        f"/v1/me/schedule?target=session:{root_sid}&include_inactive=true"
+    ).json()["reminders"]
+    assert any(r["id"] == paused_id and r["active"] is False for r in with_paused)
 
     # 5. Tool validation, permission tiers, runner dispatch, and two description lines.
     assert (

@@ -673,6 +673,7 @@ class AttentionHub:
         states: Collection[str] | None = None,
         mode: str | None = None,
         limit: int = 200,
+        offset: int = 0,
         newest_first: bool = False,
     ) -> list[Delivery]:
         workspace_id = current_workspace_id()
@@ -688,17 +689,22 @@ class AttentionHub:
             if mode is not None:
                 stmt = stmt.where(SqlAttentionDelivery.mode == mode)
             if newest_first:
-                stmt = stmt.order_by(
-                    SqlAttentionDelivery.created_at.desc(),
-                    SqlAttentionDelivery.window_at.desc(),
-                    SqlAttentionDelivery.id.desc(),
-                ).limit(limit)
+                event_ts = func.coalesce(
+                    SqlAttentionDelivery.delivered_at,
+                    SqlAttentionDelivery.updated_at,
+                    SqlAttentionDelivery.window_at,
+                    SqlAttentionDelivery.created_at,
+                )
+                stmt = stmt.order_by(event_ts.desc(), SqlAttentionDelivery.id.desc())
             else:
                 stmt = stmt.order_by(
                     SqlAttentionDelivery.window_at,
                     SqlAttentionDelivery.created_at,
                     SqlAttentionDelivery.id,
-                ).limit(limit)
+                )
+            if offset > 0:
+                stmt = stmt.offset(offset)
+            stmt = stmt.limit(limit)
             return [_to_delivery(row) for row in session.scalars(stmt)]
 
     def cancel_for_reminder(

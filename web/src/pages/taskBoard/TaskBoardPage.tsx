@@ -1,9 +1,8 @@
 import { Segmented } from "@/components/ui/segmented";
-import { boardAttention } from "./boardAttentionData";
+import { boardAttention, countWaitingRows } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { boardExitProps } from "@/lib/boardFrame";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMemo, useRef, useState } from "react";
 import {
   ActivityIcon,
   CheckIcon,
@@ -55,12 +54,7 @@ import { TaskBoardActivity } from "./TaskBoardActivity";
 import { useBoardFilters } from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { BoardLegend } from "./boardTags";
-import {
-  TASK_BOARD_WAITING_COUNT_KEY,
-  useAttentionList,
-  useUnifiedSchedule,
-  type AttentionRowRecord,
-} from "./taskAttentionApi";
+import { useAttentionList, useUnifiedSchedule, type AttentionRowRecord } from "./taskAttentionApi";
 
 const EMPTY_ATTENTION_ITEMS: AttentionRowRecord[] = [];
 
@@ -106,30 +100,38 @@ function TaskBoardContent({
   const sidePanel = useBoardSidePanel(detailReturnTarget);
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
-  const [sidePanelFallbackTask, setSidePanelFallbackTask] = useState<BoardTask | null>(null);
+  const [sidePanelContextTasks, setSidePanelContextTasks] = useState<BoardTask[]>([]);
   const [taskSelection, setTaskSelection] = useState<string[]>([]);
   const [panel, setPanel] = useState<
     "waiting" | "exceptions" | "running" | "quota" | "hosts" | null
   >(null);
   const quotaCosts = useBoardQuotaCosts(panel === "quota");
-  const tasks = tasksQuery.data?.tasks ?? [],
+  const liveTasks = tasksQuery.data?.tasks;
+  const tasks = liveTasks ?? [],
     sources = tasksQuery.data?.sources ?? [],
     sessions = sessionsQuery.data ?? [];
+  const sidePanelTasks = useMemo(() => {
+    const base = liveTasks ?? [];
+    if (!sidePanelContextTasks.length) return base;
+    const byId = new Map(base.map((task) => [taskIdentity(task), task]));
+    for (const extra of sidePanelContextTasks) {
+      const id = taskIdentity(extra);
+      if (!byId.has(id)) byId.set(id, extra);
+    }
+    return [...byId.values()];
+  }, [liveTasks, sidePanelContextTasks]);
   const selected =
     selectedTask && tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
   const linkedIndex =
-    sidePanel.item === null ? -1 : tasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
-  const linkedTask =
-    tasks[linkedIndex] ??
-    (sidePanelFallbackTask && taskIdentity(sidePanelFallbackTask) === sidePanel.item
-      ? sidePanelFallbackTask
-      : undefined);
+    sidePanel.item === null
+      ? -1
+      : sidePanelTasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
+  const linkedTask = sidePanelTasks[linkedIndex];
   const panelSessionId = sessionIdForPanel(sidePanel.item);
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
   const prompts = useBoardPromptSessions(sessions);
   const info = useServerInfo();
-  const queryClient = useQueryClient();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
   const hubEnabled = attentionHubAvailable(info);
   const attentionList = useAttentionList(undefined, undefined, nativeAttentionOn);
@@ -157,20 +159,8 @@ function TaskBoardContent({
     preferences.replyTier,
     attentionItems,
   );
-  const waiting = attention.waiting.filter(
-      (row) => !row.placeholder && row.state !== "forReview",
-    ).length,
+  const waiting = countWaitingRows(attention.waiting),
     exceptions = attention.anomalies.length;
-  useEffect(() => {
-    if (!nativeAttentionOn) {
-      queryClient.setQueryData(TASK_BOARD_WAITING_COUNT_KEY, null);
-      return;
-    }
-    queryClient.setQueryData(TASK_BOARD_WAITING_COUNT_KEY, waiting);
-    return () => {
-      queryClient.setQueryData(TASK_BOARD_WAITING_COUNT_KEY, null);
-    };
-  }, [nativeAttentionOn, queryClient, waiting]);
   const running = attention.running;
   const selectedRows =
     panel === "waiting"
@@ -341,6 +331,19 @@ function TaskBoardContent({
           {t("attn.partialNotice")}
         </p>
       )}
+      {nativeAttentionOn && attentionList.hasMore && (
+        <div className="mb-2 flex justify-end">
+          <Button
+            size="sm"
+            variant="ghost"
+            type="button"
+            disabled={attentionList.loadingMore}
+            onClick={attentionList.loadMore}
+          >
+            {t("attn.loadMore")}
+          </Button>
+        </div>
+      )}
       {(panel === "quota" || panel === "hosts") && (
         <section className="tb-attention" aria-label={t(`band.${panel}`)}>
           <header>
@@ -424,9 +427,9 @@ function TaskBoardContent({
             sources={tasksQuery.data?.sources}
             tasks={tasks}
             sessions={sessions}
-            onSelect={(task) => {
+            onSelect={(task, contextTasks) => {
               if (nativeAttentionOn) {
-                setSidePanelFallbackTask(task);
+                setSidePanelContextTasks(contextTasks?.length ? contextTasks : [task]);
                 sidePanel.open(
                   taskIdentity(task),
                   document.activeElement instanceof HTMLElement
@@ -560,7 +563,7 @@ function TaskBoardContent({
             inSidePanel
             task={linkedTask}
             sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
-            tasks={tasks}
+            tasks={sidePanelTasks}
             sessions={prompts.sessions}
             onSelect={(task) => sidePanel.open(taskIdentity(task))}
             onClose={sidePanel.close}

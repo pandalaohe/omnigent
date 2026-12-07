@@ -9,6 +9,10 @@ import { t } from "./taskBoardText";
 import type { BoardTaskState } from "./boardTags";
 import { isWatchedAttentionEligible, taskRef, type AttentionRowRecord } from "./taskAttentionApi";
 
+export function countWaitingRows(waiting: AttentionRow[]): number {
+  return waiting.filter((row) => !row.placeholder && row.state !== "forReview").length;
+}
+
 export function sessionReplyTier(session: BoardSession) {
   if (
     session.parent_session_id ||

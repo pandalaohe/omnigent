@@ -97,18 +97,20 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
   };
 
   const handleConfirmMerge = async (ids: string[]) => {
+    const cappedIds = ids.slice(0, 50);
+    if (!cappedIds.length) return;
     setBusy(true);
     setError(null);
     setStatus(null);
     try {
-      const result = await mergeScheduleItems(ids);
+      const result = await mergeScheduleItems(cappedIds);
       const mergedCount = result.merged?.length ?? 0;
       const skippedCount = result.skipped?.length ?? 0;
       invalidate();
       try {
         await refreshSuggestions();
       } catch {
-        setSuggestions((prev) => prev.filter((item) => !ids.includes(item.id)));
+        setSuggestions((prev) => prev.filter((item) => !cappedIds.includes(item.id)));
       }
       if (mergedCount === 0 && skippedCount > 0) {
         setError(t("attn.reminders.mergeSkipped", { count: skippedCount }));
@@ -223,7 +225,9 @@ function TaskScheduleListBody({ sessionId }: { sessionId: string }) {
                 size="sm"
                 type="button"
                 disabled={busy}
-                onClick={() => void handleConfirmMerge(suggestions.map((entry) => entry.id))}
+                onClick={() =>
+                  void handleConfirmMerge(suggestions.map((entry) => entry.id).slice(0, 50))
+                }
               >
                 {t("attn.reminders.mergeConfirm")}
               </Button>

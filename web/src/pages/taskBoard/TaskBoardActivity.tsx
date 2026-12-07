@@ -38,7 +38,7 @@ export function TaskBoardActivity({
   view: "log" | "history" | "today";
   tasks: BoardTask[];
   sessions: BoardSession[];
-  onSelect: (task: BoardTask) => void;
+  onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
   inlineDetail?: ReactNode;
   detailSelection?: HistoryDetailSelection;
   sourceCaches?: Record<string, SourceCache>;
@@ -76,9 +76,9 @@ export function TaskBoardActivity({
       readBoardJson<UsageActivity>(`/v1/me/usage/activity?${usageRangeQuery({ key: "today" })}`),
     refetchInterval: cadence,
   });
-  const select = (task: BoardTask) => {
+  const select = (task: BoardTask, contextTasks?: BoardTask[]) => {
     setDetail(true);
-    onSelect(task);
+    onSelect(task, contextTasks);
   };
   const reminderEvents = view === "log" && hubEnabled ? mapScheduleToLogEvents(schedule.data) : [];
   const events = (sourceCaches ? sourceHistory(caches).concat(history.events) : history.events)

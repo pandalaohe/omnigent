@@ -2,7 +2,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { authenticatedFetch } from "@/lib/identity";
-import { postEvent } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse, postEvent } from "@/lib/sessionsApi";
 import type { BoardEvent } from "./taskBoardActivityData";
 import { isOpenTask, type BoardTask } from "./taskBoardData";
 import { useBoardCadence } from "./taskBoardPreferences";
@@ -177,6 +177,7 @@ export interface DeliveryRecord {
   batch_id: string | null;
   created_actor: string;
   created_at: number;
+  updated_at?: number;
 }
 
 export interface UnifiedScheduleItem {
@@ -204,6 +205,7 @@ export interface UnifiedScheduleResponse {
   excluded_sources: string[];
   notes: string;
   window_minutes?: number;
+  has_more_history?: boolean;
 }
 
 export interface MergeSuggestionEntry extends UnifiedScheduleItem {
@@ -326,35 +328,18 @@ export function formatActorName(actor: string | null | undefined, fallbackUser: 
   return actor;
 }
 
-export class AttentionApiError extends Error {
-  status: number;
-  code?: string;
-  path?: string;
-  reason?: string;
-  params?: Record<string, unknown>;
-
-  constructor(
-    message: string,
-    opts: {
-      status: number;
-      code?: string;
-      path?: string;
-      reason?: string;
-      params?: Record<string, unknown>;
-    },
-  ) {
-    super(message);
-    this.name = "AttentionApiError";
-    this.status = opts.status;
-    this.code = opts.code;
-    this.path = opts.path;
-    this.reason = opts.reason;
-    this.params = opts.params;
-  }
-}
-
 export function formatAttentionError(err: unknown): string {
-  if (err instanceof AttentionApiError) {
+  if (err instanceof ApiError) {
+    if (err.code === "checklist_incomplete") {
+      return err.path === "reason" ? t("attn.error.closeReason") : t("attn.error.closeBlocked");
+    }
+    if (err.code === "checklist_limit") return t("attn.error.checklistLimit");
+    if (err.code === "bad_rrule" || (err.code === "bad_value" && err.path?.includes("rrule"))) {
+      return t("attn.error.badRrule");
+    }
+    if (err.code === "bad_value" && err.path?.startsWith("digest")) {
+      return t("attn.digest.invalid");
+    }
     switch (err.code) {
       case "conflict":
       case "sequence_conflict":
@@ -365,11 +350,9 @@ export function formatAttentionError(err: unknown): string {
         return t("attn.error.closeReason");
       case "too_long":
         return t("attn.error.tooLong");
-      case "bad_rrule":
-        return t("attn.error.badRrule");
       case "bad_value":
       case "bad_type":
-        return err.reason || t("attn.error.badValue");
+        return t("attn.error.badValue");
       case "not_found":
         return t("attn.error.notFound");
       case "root_only":
@@ -386,74 +369,6 @@ export function formatAttentionError(err: unknown): string {
   return t("attn.error.generic");
 }
 
-async function readApiError(response: Response): Promise<AttentionApiError> {
-  try {
-    const body = (await response.json()) as {
-      code?: string;
-      path?: string;
-      reason?: string;
-      params?: Record<string, unknown>;
-      detail?:
-        | string
-        | {
-            message?: string;
-            code?: string;
-            reason?: string;
-            path?: string;
-            params?: Record<string, unknown>;
-          };
-      error?: string | { message?: string; code?: string; reason?: string };
-      message?: string;
-    };
-    if (typeof body.code === "string" || typeof body.reason === "string") {
-      const msg = body.reason || body.message || response.statusText || `HTTP ${response.status}`;
-      return new AttentionApiError(msg, {
-        status: response.status,
-        code: body.code,
-        path: body.path,
-        reason: body.reason,
-        params: body.params,
-      });
-    }
-    if (body.detail && typeof body.detail === "object") {
-      const msg =
-        body.detail.reason ||
-        body.detail.message ||
-        response.statusText ||
-        `HTTP ${response.status}`;
-      return new AttentionApiError(msg, {
-        status: response.status,
-        code: body.detail.code,
-        path: body.detail.path,
-        reason: body.detail.reason ?? body.detail.message,
-        params: body.detail.params,
-      });
-    }
-    if (typeof body.detail === "string" && body.detail) {
-      return new AttentionApiError(body.detail, { status: response.status, reason: body.detail });
-    }
-    if (body.error && typeof body.error === "object") {
-      const msg =
-        body.error.reason || body.error.message || response.statusText || `HTTP ${response.status}`;
-      return new AttentionApiError(msg, {
-        status: response.status,
-        code: body.error.code,
-        reason: body.error.reason ?? body.error.message,
-      });
-    }
-    if (typeof body.error === "string" && body.error) {
-      return new AttentionApiError(body.error, { status: response.status, reason: body.error });
-    }
-    if (body.message) {
-      return new AttentionApiError(body.message, { status: response.status, reason: body.message });
-    }
-  } catch {
-    // Non-JSON response; fall through to HTTP status text.
-  }
-  const fallback = response.statusText || `HTTP ${response.status}`;
-  return new AttentionApiError(fallback, { status: response.status });
-}
-
 async function attentionRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await authenticatedFetch(path, {
     ...init,
@@ -463,41 +378,9 @@ async function attentionRequest<T>(path: string, init?: RequestInit): Promise<T>
     },
   });
   if (!response.ok) {
-    throw await readApiError(response);
+    throw await apiErrorFromResponse(response);
   }
   return (await response.json()) as T;
-}
-
-const MAX_ATTENTION_PAGES = 10;
-
-async function fetchAllAttentionPages(
-  filter?: AttentionFilter,
-  project?: string,
-): Promise<AttentionListResponse> {
-  const items: AttentionRowRecord[] = [];
-  const partialSet = new Set<string>();
-  let cursor: string | null | undefined = null;
-  let lastCursor: string | null = null;
-  for (let page = 0; page < MAX_ATTENTION_PAGES; page += 1) {
-    const params = new URLSearchParams();
-    if (filter) params.set("filter", filter);
-    if (project) params.set("project", project);
-    params.set("limit", "500");
-    if (cursor) params.set("cursor", cursor);
-    // eslint-disable-next-line no-await-in-loop
-    const res = await attentionRequest<AttentionListResponse>(`/v1/me/tasks/attention?${params}`);
-    if (Array.isArray(res.items)) items.push(...res.items);
-    for (const part of res.partial ?? []) partialSet.add(part);
-    lastCursor = res.next_cursor ?? null;
-    if (!lastCursor) break;
-    cursor = lastCursor;
-  }
-  if (lastCursor) partialSet.add("pagination_limit");
-  return {
-    items,
-    next_cursor: lastCursor,
-    partial: [...partialSet],
-  };
 }
 
 export function useAttentionList(
@@ -508,14 +391,42 @@ export function useAttentionList(
   const info = useServerInfo();
   const cadence = useBoardCadence();
   const enabled = enabledOverride ?? taskBoardNativeAttentionAvailable(info);
-  return useQuery({
+  const query = useInfiniteQuery({
     queryKey: ["taskBoard", "attention", filter ?? "all", project ?? ""],
-    queryFn: () => fetchAllAttentionPages(filter, project),
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) => {
+      const params = new URLSearchParams();
+      if (filter) params.set("filter", filter);
+      if (project) params.set("project", project);
+      params.set("limit", "500");
+      if (pageParam) params.set("cursor", pageParam);
+      return attentionRequest<AttentionListResponse>(`/v1/me/tasks/attention?${params}`);
+    },
+    getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,
     enabled,
     staleTime: 15_000,
     refetchInterval: cadence,
     retry: false,
   });
+  const items = query.data ? query.data.pages.flatMap((page) => page.items ?? []) : [];
+  const partialSet = new Set<string>();
+  for (const page of query.data?.pages ?? []) {
+    for (const part of page.partial ?? []) partialSet.add(part);
+  }
+  const lastPage = query.data?.pages[query.data.pages.length - 1];
+  return {
+    ...query,
+    data: query.data
+      ? {
+          items,
+          next_cursor: lastPage?.next_cursor ?? null,
+          partial: [...partialSet],
+        }
+      : undefined,
+    hasMore: Boolean(query.hasNextPage),
+    loadingMore: query.isFetchingNextPage,
+    loadMore: () => void query.fetchNextPage(),
+  };
 }
 
 export function useAttentionItem(ref: string | null, enabledOverride?: boolean) {
@@ -562,13 +473,13 @@ export interface LiveSessionOption {
   project_id?: string | null;
 }
 
-export function useLiveSessions(enabled: boolean, projectId?: string) {
+export function useLiveSessions(enabled: boolean, projectName?: string) {
   const query = useInfiniteQuery({
-    queryKey: ["taskBoard", "liveSessions", projectId ?? "all"],
+    queryKey: ["taskBoard", "liveSessions", projectName ?? "all"],
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) => {
       const params = new URLSearchParams({ limit: "100", kind: "default" });
-      if (projectId) params.set("project", projectId);
+      if (projectName) params.set("project", projectName);
       if (pageParam) params.set("after", pageParam);
       const payload = await attentionRequest<{
         data?: LiveSessionOption[];
@@ -600,16 +511,24 @@ export function useUnifiedSchedule(
   target?: string,
   enabledOverride?: boolean,
   includeHistory = false,
+  includeInactive = false,
 ) {
   const info = useServerInfo();
   const cadence = useBoardCadence();
   const enabled = enabledOverride ?? attentionHubAvailable(info);
   return useQuery({
-    queryKey: ["taskBoard", "schedule", target ?? "all", includeHistory ? "history" : "upcoming"],
+    queryKey: [
+      "taskBoard",
+      "schedule",
+      target ?? "all",
+      includeHistory ? "history" : "upcoming",
+      includeInactive ? "all-rem" : "active-rem",
+    ],
     queryFn: () => {
       const params = new URLSearchParams();
       if (target) params.set("target", target);
       if (includeHistory) params.set("include_history", "true");
+      if (includeInactive) params.set("include_inactive", "true");
       const query = params.toString();
       return attentionRequest<UnifiedScheduleResponse>(
         `/v1/me/schedule${query ? `?${query}` : ""}`,
@@ -759,8 +678,15 @@ export async function mergeScheduleItems(ids: string[]): Promise<ScheduleMergeRe
   });
 }
 
+export type PersonalAttentionPatch = Partial<
+  Omit<PersonalAttentionSettings, "quiet_hours" | "auto_watch">
+> & {
+  quiet_hours?: Partial<PersonalAttentionSettings["quiet_hours"]>;
+  auto_watch?: Partial<PersonalAttentionSettings["auto_watch"]>;
+};
+
 export async function patchPersonalAttentionSettings(
-  value: Partial<PersonalAttentionSettings>,
+  value: PersonalAttentionPatch,
 ): Promise<Record<string, unknown>> {
   return attentionRequest("/v1/me/preferences/attention", {
     method: "PATCH",
@@ -838,9 +764,7 @@ export async function sendTaskFeedback(
     } as { role: "user"; content: { type: "input_text"; text: string }[] },
   })) as { queued?: boolean; denied?: boolean; reason?: string } | undefined;
   if (result?.denied === true || result?.queued === false) {
-    throw new AttentionApiError(result.reason || t("attn.error.denied"), {
-      status: 403,
-      code: "denied",
+    throw new ApiError(result.reason || t("attn.error.denied"), 403, "denied", {
       reason: result.reason,
     });
   }
@@ -867,8 +791,19 @@ export function mapScheduleToLogEvents(
     const slash = ref.indexOf("/");
     const source = slash > 0 ? ref.slice(0, slash) : "schedule";
     const uid = slash > 0 ? ref.slice(slash + 1) : delivery.id;
-    const tsSec =
-      delivery.delivered_at ?? delivery.window_at ?? delivery.due_at ?? delivery.created_at;
+    let tsSec: number;
+    if (delivery.state === "delivered") {
+      tsSec =
+        delivery.delivered_at ?? delivery.updated_at ?? delivery.window_at ?? delivery.created_at;
+    } else if (
+      delivery.state === "expired" ||
+      delivery.state === "failed" ||
+      delivery.state === "cancelled"
+    ) {
+      tsSec = delivery.updated_at ?? delivery.window_at ?? delivery.due_at ?? delivery.created_at;
+    } else {
+      tsSec = delivery.window_at ?? delivery.due_at ?? delivery.created_at;
+    }
     const time = new Date(tsSec * 1000).toISOString();
     let kindTag: string;
     if (delivery.kind === "merge") {
@@ -893,8 +828,6 @@ export function mapScheduleToLogEvents(
   return events;
 }
 
-export const TASK_BOARD_WAITING_COUNT_KEY = ["taskBoard", "waitingCount"] as const;
-
 export function isWatchedAttentionEligible(
   record: AttentionRowRecord,
   nowSec: number,
@@ -906,33 +839,4 @@ export function isWatchedAttentionEligible(
   const resolvedTask = task ?? record.item ?? undefined;
   if (resolvedTask && !isOpenTask(resolvedTask)) return false;
   return true;
-}
-
-/**
- * Capability-gated, QueryClient-scoped waiting count for the sidebar Task Board badge.
- * Uses the live board's exact waiting count when mounted, falling back to the same
- * eligibility rules over attention items when away from the board.
- */
-export function useTaskBoardBadgeCount(enabled: boolean): number {
-  const boardCountQuery = useQuery<number | null>({
-    queryKey: TASK_BOARD_WAITING_COUNT_KEY,
-    queryFn: () => null,
-    enabled: false,
-    staleTime: Infinity,
-  });
-  const liveBoardCount =
-    enabled && typeof boardCountQuery.data === "number" ? boardCountQuery.data : null;
-  const watchedQuery = useAttentionList("watched", undefined, enabled && liveBoardCount === null);
-  if (!enabled) return 0;
-  if (liveBoardCount !== null) return liveBoardCount;
-  const nowSec = Date.now() / 1000;
-  return (watchedQuery.data?.items ?? []).filter(
-    (row) =>
-      isWatchedAttentionEligible(row, nowSec) ||
-      (!row.gone &&
-        row.star !== -1 &&
-        !(row.snooze_until && row.snooze_until > nowSec) &&
-        row.waiting_on_me &&
-        (!row.item || isOpenTask(row.item))),
-  ).length;
 }
