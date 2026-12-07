@@ -81,10 +81,38 @@ async function reviewerRequest<T>(path: string, init?: RequestInit): Promise<T> 
   return response.json() as Promise<T>;
 }
 
-export function getPermissionReviewerSettings(): Promise<PermissionReviewerResponse> {
-  return reviewerRequest<PermissionReviewerResponse>("/v1/me/permission-reviewer", {
-    cache: "no-store",
-  });
+// A partial body (an older server or a stubbed route) reads as an unconfigured reviewer.
+function completeReviewerResponse(
+  raw: Partial<PermissionReviewerResponse>,
+): PermissionReviewerResponse {
+  const text = (value: unknown) => (typeof value === "string" ? value : "");
+  return {
+    ...raw,
+    enabled: raw.enabled === true,
+    connection: text(raw.connection),
+    row: text(raw.row),
+    model: text(raw.model),
+    fallback_row: text(raw.fallback_row),
+    fallback_model: text(raw.fallback_model),
+    effort: raw.effort ?? "default",
+    policy: text(raw.policy),
+    resolved_model: raw.resolved_model ?? null,
+    resolved_fallback_model: raw.resolved_fallback_model ?? null,
+    default_policy: text(raw.default_policy),
+    default_policy_version: text(raw.default_policy_version),
+    prompt_digest: text(raw.prompt_digest),
+    status: raw.status ?? "not_configured",
+    status_label: text(raw.status_label),
+    providers: Array.isArray(raw.providers) ? raw.providers : [],
+  };
+}
+
+export async function getPermissionReviewerSettings(): Promise<PermissionReviewerResponse> {
+  const raw = await reviewerRequest<Partial<PermissionReviewerResponse>>(
+    "/v1/me/permission-reviewer",
+    { cache: "no-store" },
+  );
+  return completeReviewerResponse(raw);
 }
 
 export async function savePermissionReviewerSettings(
