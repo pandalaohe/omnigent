@@ -8,13 +8,15 @@ import type { QuickPickItem } from "@/components/ui/quick-pick/model";
 import type { QuickPickSegment } from "@/components/ui/quick-pick/presentation";
 import { QuickPick } from "@/components/ui/quick-pick/QuickPick";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { useNavigate } from "@/lib/routing";
+import { useLocation, useNavigate } from "@/lib/routing";
 import type { ShortcutPageRow } from "@/lib/shortcuts/shortcutPage";
+import { CUSTOM_AGENT_DETAIL_ENTRY } from "@/pages/settings/search/catalog/customAgents";
 import {
   searchSettings,
   settingsSearchPath,
   type SettingsSearchTarget,
 } from "@/pages/settings/search/settingsSearchIndex";
+import { useSettingsRoute } from "@/shell/settingsNav";
 
 import { useSettingsSearchFocusTarget } from "./settingsSearchFocus";
 import { useSettingsSearchTargets } from "./useSettingsSearchTargets";
@@ -48,6 +50,8 @@ export function SettingsSearch({ query, onQueryChange, onNavigate }: SettingsSea
   const fieldRef = useRef<HTMLInputElement | null>(null);
   useSettingsSearchFocusTarget(fieldRef);
   const navigate = useNavigate();
+  const location = useLocation();
+  const { agentId } = useSettingsRoute();
   const { targets, sections, shortcutRows, matchers } = useSettingsSearchTargets();
 
   const segments = useMemo<QuickPickSegment<SettingsSearchTarget>[]>(
@@ -110,7 +114,23 @@ export function SettingsSearch({ query, onQueryChange, onNavigate }: SettingsSea
         matchHighlight="underline"
         className="bg-transparent px-3 pt-1"
         onAccept={(item) => {
-          navigate(settingsSearchPath(item.value));
+          const targetPath = settingsSearchPath(item.value);
+          const hashIndex = targetPath.indexOf("#");
+          const stayOnCustomAgent =
+            item.value.entry.id === CUSTOM_AGENT_DETAIL_ENTRY.id &&
+            agentId !== undefined &&
+            agentId !== "new" &&
+            hashIndex !== -1;
+          if (stayOnCustomAgent) {
+            const nextParams = new URLSearchParams(location.search);
+            nextParams.delete("tab");
+            const search = nextParams.toString();
+            navigate(
+              `${location.pathname}${search ? `?${search}` : ""}${targetPath.slice(hashIndex)}`,
+            );
+          } else {
+            navigate(targetPath);
+          }
           onNavigate?.();
         }}
       />

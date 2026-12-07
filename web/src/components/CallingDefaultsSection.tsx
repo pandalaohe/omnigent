@@ -330,18 +330,23 @@ export function CallingDefaultsSection() {
   return (
     <div className="flex min-w-0 flex-col gap-6" data-testid="calling-defaults-section">
       <SettingsItem entry={CUSTOM_AGENTS_LIST_ENTRY} id="custom-agents" className="space-y-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <label htmlFor="agent-settings-search" className="text-sm">
-            {interfaceText("agentsSearch")}
-          </label>
-          <Input
-            {...settingsControlProps(CUSTOM_AGENTS_LIST_ENTRY, "search")}
-            id="agent-settings-search"
-            aria-label={interfaceText("agentsSearch")}
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            className="min-w-40 flex-1"
-          />
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="flex min-w-0 flex-1 basis-56 items-center gap-2">
+            <label
+              htmlFor="agent-settings-search"
+              className="shrink-0 text-ui font-medium text-foreground"
+            >
+              {interfaceText("agentsSearch")}
+            </label>
+            <Input
+              {...settingsControlProps(CUSTOM_AGENTS_LIST_ENTRY, "search")}
+              id="agent-settings-search"
+              aria-label={interfaceText("agentsSearch")}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              className="min-w-36 flex-1"
+            />
+          </div>
           {info !== "loading" && (canInstall || !customCatalog.isError) && (
             <Button asChild variant="outline">
               <Link
@@ -354,10 +359,11 @@ export function CallingDefaultsSection() {
               </Link>
             </Button>
           )}
+          <AgentBadgeDisplaySetting
+            inline
+            control={settingsControlProps(CUSTOM_AGENTS_LIST_ENTRY, "showBadges")}
+          />
         </div>
-        <AgentBadgeDisplaySetting
-          control={settingsControlProps(CUSTOM_AGENTS_LIST_ENTRY, "showBadges")}
-        />
         {(registry.isError || installedAgents.isError || customCatalog.isError) && (
           <p role="alert" className="text-sm">
             {interfaceText("agentsLoadFailed")}{" "}

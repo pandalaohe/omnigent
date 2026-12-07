@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -566,7 +567,7 @@ describe("ContextUsageSettings", () => {
       [harnessKey]: value(240_000),
     });
     render(<AgentContextLimits agentName="research" harness={OPUS.harness} />);
-    expect(screen.getByRole("heading", { name: OPUS.model })).toBeVisible();
+    expect(screen.getByRole("rowheader", { name: OPUS.model })).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", { name: `Edit context limit for ${OPUS.model} on All computers` }),
     );
@@ -643,6 +644,232 @@ describe("ContextUsageSettings", () => {
     const saved = { ...value(280_000, 16_000), compactBufferMode: "tokens" };
     expect(readUsageContextPreferences().overrides[primary]).toEqual(saved);
     expect(readUsageContextPreferences().overrides[alternate]).toEqual(saved);
+  });
+
+  it("folds only inherited/equal-reported model rows while keeping explicit overrides and distinct reports visible, with keyboard fold and Escape focus return (TS-02a..d, TS-11)", async () => {
+    const user = userEvent.setup();
+    mocks.hosts = [
+      {
+        host_id: "host-a",
+        name: "host-a.local",
+        owner: "alice",
+        status: "online",
+        platform: "darwin",
+        configured_harnesses: { "codex-native": true },
+      },
+      {
+        host_id: "host-b",
+        name: "host-b.local",
+        owner: "alice",
+        status: "online",
+        platform: "linux",
+        configured_harnesses: { "codex-native": true },
+      },
+    ];
+    const baseAgent = { agentName: "codex-native-ui", harness: "codex-native", model: "" };
+    const equalExplicit = { ...baseAgent, model: "model-x-explicit" };
+    const distinctReported = { ...baseAgent, model: "model-y-reported" };
+    const inheritedModels = Array.from({ length: 8 }, (_, index) => ({
+      ...baseAgent,
+      model: `model-z-${index + 1}`,
+    }));
+    const hostBCellKey = usageContextLevelKey({ ...baseAgent, hostId: "host-b" }, "cell");
+    const explicitKey = usageContextLevelKey({ ...equalExplicit, hostId: "host-b" }, "model");
+    const reportedContext: UsageContextPreferences["reportedContext"] = {
+      [usageContextSourceKey({ ...equalExplicit, hostId: "host-a" })]: {
+        contextWindow: 200_000,
+        autoCompactTokenLimit: null,
+        capturedAt: 1_780_000_000_000,
+      },
+      [usageContextSourceKey({ ...distinctReported, hostId: "host-a" })]: {
+        contextWindow: 1_000_000,
+        autoCompactTokenLimit: null,
+        capturedAt: 1_780_000_000_000,
+      },
+      [usageContextSourceKey({ ...inheritedModels[0]!, hostId: "host-b" })]: {
+        contextWindow: 200_000,
+        autoCompactTokenLimit: null,
+        capturedAt: 1_780_000_000_000,
+      },
+    };
+    writeUsageContextPreferences({
+      ...DEFAULT_USAGE_CONTEXT_PREFERENCES,
+      contextList: {
+        entries: [baseAgent, equalExplicit, distinctReported, ...inheritedModels],
+        severalOpen: false,
+      },
+      overrides: {
+        [hostBCellKey]: value(200_000),
+        [explicitKey]: value(200_000),
+      },
+      reportedContext,
+    });
+
+    render(<AgentContextLimits agentName="codex-native-ui" harness="codex-native" />);
+
+    // TS-02a: equal explicit override on host-b stays visible and bold (font-semibold).
+    const explicitRow = screen.getByTestId("agent-context-row-model-x-explicit");
+    expect(explicitRow).not.toHaveAttribute("hidden");
+    const explicitCell = within(explicitRow).getByTestId(
+      "agent-context-cell-model-x-explicit-host-b",
+    );
+    const explicitContext = explicitCell.querySelector(".font-semibold");
+    expect(explicitContext).toHaveTextContent("200k");
+
+    // TS-02b: distinct reported model stays visible and italic with reported 1M value.
+    const reportedRow = screen.getByTestId("agent-context-row-model-y-reported");
+    expect(reportedRow).not.toHaveAttribute("hidden");
+    const reportedCell = within(reportedRow).getByTestId(
+      "agent-context-cell-model-y-reported-host-a",
+    );
+    const reportedContextSlot = reportedCell.querySelector(".italic");
+    expect(reportedContextSlot).toHaveTextContent("1M");
+
+    // TS-02c & TS-02d: 8 matching inherited/reported models fold behind the "+8" toggle.
+    const toggle = screen.getByTestId("agent-context-inherited-toggle");
+    expect(toggle).toHaveTextContent("+8 models use the All models values");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    const controlsId = toggle.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
+    expect(document.getElementById(controlsId!)).not.toBeNull();
+    for (let i = 1; i <= 8; i++) {
+      expect(screen.getByTestId(`agent-context-row-model-z-${i}`)).toHaveAttribute("hidden");
+    }
+
+    // TS-11: keyboard Enter/Space opens and closes the inherited fold.
+    toggle.focus();
+    await user.keyboard("{Enter}");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    for (let i = 1; i <= 8; i++) {
+      expect(screen.getByTestId(`agent-context-row-model-z-${i}`)).not.toHaveAttribute("hidden");
+    }
+
+    // TS-11: opening an inherited model's editor keeps the trigger mounted and Escape returns focus to it.
+    const inheritedTrigger = screen.getByTestId("agent-context-cell-model-z-1-host-a");
+    await user.click(inheritedTrigger);
+    expect(await screen.findByRole("spinbutton", { name: /Context total/ })).toBeVisible();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("spinbutton", { name: /Context total/ })).toBeNull(),
+    );
+    expect(screen.getByTestId("agent-context-cell-model-z-1-host-a")).toBe(inheritedTrigger);
+    expect(inheritedTrigger).toHaveFocus();
+
+    toggle.focus();
+    await user.keyboard(" ");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    for (let i = 1; i <= 8; i++) {
+      expect(screen.getByTestId(`agent-context-row-model-z-${i}`)).toHaveAttribute("hidden");
+    }
+  });
+
+  it("hands focus to the inherited fold toggle when clearing a visible model's last override folds it away", async () => {
+    const user = userEvent.setup();
+    mocks.hosts = [
+      {
+        host_id: "host-a",
+        name: "host-a.local",
+        owner: "alice",
+        status: "online",
+        platform: "darwin",
+        configured_harnesses: { "codex-native": true },
+      },
+    ];
+    const baseAgent = { agentName: "codex-native-ui", harness: "codex-native", model: "" };
+    const modelA = { ...baseAgent, model: "model-a" };
+    const modelB = { ...baseAgent, model: "model-b" };
+    const modelAKey = usageContextLevelKey({ ...modelA, hostId: "host-a" }, "model");
+    store([baseAgent, modelA, modelB], { [modelAKey]: value(300_000) });
+
+    render(<AgentContextLimits agentName="codex-native-ui" harness="codex-native" />);
+    expect(screen.getByTestId("agent-context-row-model-a")).not.toHaveAttribute("hidden");
+    expect(screen.getByTestId("agent-context-row-model-b")).toHaveAttribute("hidden");
+
+    await user.click(screen.getByTestId("agent-context-cell-model-a-host-a"));
+    await user.click(await screen.findByRole("button", { name: "Clear this level" }));
+    expect(screen.getByTestId("agent-context-row-model-a")).not.toHaveAttribute("hidden");
+    await user.keyboard("{Escape}");
+
+    await waitFor(() =>
+      expect(screen.getByTestId("agent-context-row-model-a")).toHaveAttribute("hidden"),
+    );
+    await waitFor(() => expect(screen.getByTestId("agent-context-inherited-toggle")).toHaveFocus());
+  });
+
+  it("writes only the model-host key from desktop and narrow column picker without changing visible rows (TS-02e/f)", async () => {
+    mocks.hosts = [
+      {
+        host_id: "host-a",
+        name: "host-a.local",
+        owner: "alice",
+        status: "online",
+        platform: "darwin",
+        configured_harnesses: { "codex-native": true },
+      },
+      {
+        host_id: "host-b",
+        name: "host-b.local",
+        owner: "alice",
+        status: "online",
+        platform: "linux",
+        configured_harnesses: { "codex-native": true },
+      },
+    ];
+    const baseAgent = { agentName: "codex-native-ui", harness: "codex-native", model: "" };
+    const modelX = { ...baseAgent, model: "model-x" };
+    const modelZ = { ...baseAgent, model: "model-z" };
+    const allKey = usageContextLevelKey({ ...baseAgent, hostId: "" }, "column");
+    const modelXAllKey = usageContextLevelKey({ ...modelX, hostId: "" }, "agent-model");
+    const hostBModelXKey = usageContextLevelKey({ ...modelX, hostId: "host-b" }, "model");
+    const initialOverrides = {
+      [allKey]: value(200_000),
+      [modelXAllKey]: value(256_000),
+    };
+    store([baseAgent, modelX, modelZ], initialOverrides);
+
+    render(<AgentContextLimits agentName="codex-native-ui" harness="codex-native" />);
+
+    // TS-02e: desktop matrix edit writes only the (model X, host B) "model" key.
+    fireEvent.click(screen.getByTestId("agent-context-cell-model-x-host-b"));
+    const totalDesktop = await screen.findByRole("spinbutton", { name: /Context total/ });
+    fireEvent.change(totalDesktop, { target: { value: "300000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(readUsageContextPreferences().overrides).toEqual({
+        ...initialOverrides,
+        [hostBModelXKey]: value(300_000),
+      }),
+    );
+
+    // TS-02f: pick host-b in the narrow column picker; visible/folded rows stay identical and editing the selected narrow cell writes the same key.
+    const user = userEvent.setup();
+    const picker = screen.getByRole("combobox", { name: "Computer" });
+    await user.click(picker);
+    await user.click(await screen.findByRole("option", { name: "host-b.local" }));
+    expect(screen.getByTestId("agent-context-col-host-b")).toHaveAttribute(
+      "data-narrow-selected",
+      "true",
+    );
+    expect(screen.getByTestId("agent-context-col-host-a")).not.toHaveAttribute(
+      "data-narrow-selected",
+    );
+    expect(screen.getByTestId("agent-context-row-model-x")).not.toHaveAttribute("hidden");
+    expect(screen.getByTestId("agent-context-row-model-z")).toHaveAttribute("hidden");
+
+    const selectedNarrowTd = screen
+      .getByTestId("agent-context-row-model-x")
+      .querySelector<HTMLElement>('td[data-narrow-selected="true"]');
+    expect(selectedNarrowTd).not.toBeNull();
+    await user.click(within(selectedNarrowTd!).getByRole("button"));
+    const totalNarrow = await screen.findByRole("spinbutton", { name: /Context total/ });
+    fireEvent.change(totalNarrow, { target: { value: "320000" } });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(readUsageContextPreferences().overrides).toEqual({
+        ...initialOverrides,
+        [hostBModelXKey]: value(320_000),
+      }),
+    );
   });
 
   it("puts the agent's badge before its name and the marks on a second line", () => {

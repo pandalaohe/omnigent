@@ -317,5 +317,14 @@ describe("a revealer's tab list choice", () => {
         cleanup();
       }
     });
+
+    it("focuses a localized tab whose data-settings-choice matches the catalog choice", () => {
+      renderAt(
+        <RawRow tab={selected({ "data-settings-choice": "Plugins" }, "插件")} label={null} />,
+      );
+      const element = screen.getByRole("tab", { name: "插件" });
+      act(() => vi.advanceTimersByTime(SETTINGS_REVEALER_GRACE_MS));
+      expect(element).toHaveFocus();
+    });
   });
 });

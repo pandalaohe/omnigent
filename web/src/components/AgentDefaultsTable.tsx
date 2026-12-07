@@ -10,6 +10,7 @@ import { interfaceText } from "@/lib/interfaceText";
 import { Link } from "@/lib/routing";
 import { LayeredEditor, LayeredEditorAction } from "@/components/LayeredEditor";
 import { LayeredOwn, LayeredTable, type LayeredTableProps } from "@/components/LayeredTable";
+import { SettingsFormRow } from "@/components/SettingsFields";
 import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { Button } from "@/components/ui/button";
@@ -128,7 +129,7 @@ export interface AgentDefaultsTableProps {
   linkToDetails?: boolean;
   visibleHostId?: string;
   foldUnavailable?: boolean;
-  detail?: { harness: string; host: string; readOnly?: boolean };
+  detail?: { harness: string; host: string; readOnly?: boolean; cellOnly?: boolean };
   onEditAgentPermissions?: (harness: string) => void;
   onEditAgentModels?: (harness: string) => void;
   onChange: (table: CallingDefaultsTable) => void;
@@ -668,18 +669,18 @@ export function AgentDefaultsTable({
     );
   }
   if (detail) {
-    const { harness: row, host: col, readOnly } = detail;
+    const { harness: row, host: col, readOnly, cellOnly = false } = detail;
     if (
       (field === "model" && !callingDefaultHasModels(row, capabilities)) ||
       (field !== "model" && optionsFor(row, col).length === 0 && !master[col]?.[row]?.[field])
-    )
-      return null;
+    ) {
+      return cellOnly ? <span className="text-muted-foreground">—</span> : null;
+    }
     const fieldLabel = FIELDS.find((item) => item.value === field)?.label;
     const resolved = resolve(row, col);
     const displayed = displayValue(resolved.value, resolved.parent ?? row, col);
-    return (
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-        <span className="min-w-24">{fieldLabel}</span>
+    const control = (
+      <>
         {readOnly ? (
           <span className="min-w-0 wrap-anywhere text-muted-foreground">{displayed}</span>
         ) : (
@@ -688,13 +689,13 @@ export function AgentDefaultsTable({
             <Button
               variant="outline"
               size="sm"
-              className="min-w-0 max-w-full"
+              className="h-auto min-h-6 max-w-full justify-start py-0.5 text-left whitespace-normal"
               aria-label={interfaceText("agentDetailEditDefault", {
                 field: fieldLabel ?? field,
                 host: hostLabel(col),
               })}
             >
-              <span className="truncate">{displayed}</span>
+              <span className="min-w-0 wrap-anywhere">{displayed}</span>
             </Button>,
           )
         )}
@@ -703,7 +704,15 @@ export function AgentDefaultsTable({
             {status}
           </span>
         )}
-      </div>
+      </>
+    );
+    if (cellOnly) {
+      return <div className="flex min-w-0 flex-wrap items-center gap-1.5">{control}</div>;
+    }
+    return (
+      <SettingsFormRow label={fieldLabel} kind="inline">
+        {control}
+      </SettingsFormRow>
     );
   }
   return (

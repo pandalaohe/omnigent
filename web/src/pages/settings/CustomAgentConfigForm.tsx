@@ -1,9 +1,20 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { TrashIcon } from "lucide-react";
+import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
+import { interfaceText } from "@/lib/interfaceText";
 import { BackButton } from "./HarnessCatalog";
+import {
+  agentDetailTabFor,
+  useKeepSelectedTabInView,
+  type AgentDetailTab,
+} from "./agentDetailTabs";
+import { AgentNameTag } from "@/components/AgentNameTag";
+import { SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
+import { ComposerAgentIcon } from "@/shell/NewChatDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
@@ -24,7 +35,10 @@ import {
 import type { AgentConfigRevision } from "@/lib/agentsApi";
 import { randomUUID } from "@/lib/randomUUID";
 import { ApiError } from "@/lib/sessionsApi";
-import { CUSTOM_AGENT_DETAIL_ENTRY } from "./search/catalog/customAgents";
+import {
+  CUSTOM_AGENT_DETAIL_ENTRY,
+  CUSTOM_AGENT_SECTION_LABELS,
+} from "./search/catalog/customAgents";
 import { settingsControlProps } from "./search/settingsControl";
 import {
   SettingsDataRegion,
@@ -32,21 +46,38 @@ import {
   settingsOverlayProps,
 } from "./search/settingsOwnership";
 
+const CUSTOM_AGENT_TABS = ["limits", "config"] as const;
+
 export function CustomAgentConfigForm({
   id,
   name,
+  harness = null,
+  headerActions,
   preferences,
+  skillsSection,
   returnLabel,
   onBack,
   onDelete,
 }: {
   id: string;
   name: string;
+  harness?: string | null;
+  headerActions?: ReactNode;
   preferences: ReactNode;
+  skillsSection?: ReactNode;
   returnLabel: string;
   onBack: () => void;
   onDelete: () => void;
 }) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const unsavedId = useId();
+  const nameInputId = useId();
+  const descriptionInputId = useId();
+  const harnessInputId = useId();
+  const modelInputId = useId();
+  const instructionsInputId = useId();
   const query = useCustomAgentConfig(id);
   const save = usePatchCustomAgent(id);
   const labels = useBrainHarnessLabels();
@@ -57,6 +88,20 @@ export function CustomAgentConfigForm({
   const [confirm, setConfirm] = useState<"reload" | "back" | null>(null);
   const [reloading, setReloading] = useState(false);
   const busy = save.isPending || reloading;
+  const activeTab = agentDetailTabFor(location.hash, searchParams, {
+    detailEntryId: CUSTOM_AGENT_DETAIL_ENTRY.id,
+    tabs: CUSTOM_AGENT_TABS,
+  });
+  const tabsListRef = useKeepSelectedTabInView(activeTab);
+  function selectTab(next: AgentDetailTab) {
+    const nextParams = new URLSearchParams(location.search);
+    nextParams.set("tab", next);
+    const search = nextParams.toString();
+    navigate(
+      { pathname: location.pathname, search: search ? `?${search}` : "", hash: "" },
+      { replace: true },
+    );
+  }
 
   useEffect(() => {
     if (query.data && !revision) {
@@ -145,16 +190,16 @@ export function CustomAgentConfigForm({
 
   return (
     <>
-      <SettingsOwner entry={CUSTOM_AGENT_DETAIL_ENTRY} part="back">
-        <BackButton
-          label={returnLabel}
-          onClick={() => request("back")}
-          componentId="settings.custom_agents.back"
-        />
-      </SettingsOwner>
-      <div className="mb-6 flex items-start justify-between gap-4">
-        <h1 className="settings-page-title min-w-0 break-words text-2xl font-medium">{name}</h1>
-        <div className="flex shrink-0 items-center gap-2">
+      <header className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <SettingsOwner entry={CUSTOM_AGENT_DETAIL_ENTRY} part="back">
+            <BackButton
+              label={returnLabel}
+              onClick={() => request("back")}
+              componentId="settings.custom_agents.back"
+              className="mb-0"
+            />
+          </SettingsOwner>
           <Button
             {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "delete")}
             variant="ghost"
@@ -165,186 +210,270 @@ export function CustomAgentConfigForm({
             <TrashIcon className="size-4" />
           </Button>
         </div>
-      </div>
-      {preferences}
-      {!draft ? (
-        loadError ? (
-          <p role="alert">
-            {loadError}{" "}
-            <Button
-              {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "retryConfiguration")}
-              variant="link"
-              onClick={() => void query.refetch()}
-            >
-              Retry
-            </Button>
-          </p>
-        ) : (
-          <p role="status">Loading configuration…</p>
-        )
-      ) : (
-        <form
-          onSubmit={(event) => void submit(event)}
-          aria-label="Agent configuration"
-          className="flex flex-col gap-6"
-        >
-          <fieldset disabled={busy} className="flex min-w-0 flex-col gap-5">
-            <label className="space-y-1 text-ui">
-              Name
-              <Input
-                {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "name")}
-                value={name}
-                readOnly
-                aria-describedby="agent-name-note"
-              />
-              <p id="agent-name-note" className="text-xs text-muted-foreground">
-                The agent name cannot be changed.
-              </p>
-            </label>
-            <label className="space-y-1 text-ui">
-              Description
-              <Textarea
-                {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "description")}
-                maxLength={4096}
-                value={draft.description}
-                onChange={(e) => setDraft({ ...draft, description: e.target.value })}
-              />
-            </label>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <label className="space-y-1 text-ui">
-                Harness
-                <select
-                  {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "harness")}
-                  className="h-9 w-full rounded-md border border-input bg-background px-3"
-                  value={draft.harness}
-                  onChange={(e) => setDraft({ ...draft, harness: e.target.value })}
-                >
-                  {!Object.hasOwn(labels, draft.harness) && (
-                    <option value={draft.harness}>{draft.harness || "Unspecified"}</option>
-                  )}
-                  {Object.entries(labels).map(([value, label]) => (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="space-y-1 text-ui">
-                Model
-                <Input
-                  {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "model")}
-                  value={draft.model}
-                  onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-                />
-              </label>
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border [&_img]:size-5 [&_svg]:size-5">
+              <ComposerAgentIcon agent={{ name, harness }} />
             </div>
-            <label className="space-y-1 text-ui">
-              Instructions
-              <Textarea
-                {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "instructions")}
-                className="min-h-32"
-                value={draft.instructions}
-                onChange={(e) => setDraft({ ...draft, instructions: e.target.value })}
-              />
-            </label>
-            <div className="flex items-center justify-between">
-              <h3 className="font-medium">MCP servers</h3>
-              <Button
-                {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "addServer")}
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  setDraft({
-                    ...draft,
-                    servers: [
-                      ...draft.servers,
-                      {
-                        key: randomUUID(),
-                        name: "",
-                        existing: false,
-                        editable: true,
-                        removed: false,
-                        transport: "http",
-                        description: "",
-                        url: "",
-                        command: "",
-                        args: [],
-                        credentials: [],
-                      },
-                    ],
-                  })
-                }
-              >
-                Add server
-              </Button>
-            </div>
-            <SettingsDataRegion
-              entry={CUSTOM_AGENT_DETAIL_ENTRY}
-              region="servers"
-              className="contents"
-            >
-              {draft.servers.map((server, index) => (
-                <MCPFields
-                  key={server.key}
-                  server={server}
-                  position={index + 1}
-                  onChange={(change) => updateServer(index, change)}
-                  onRemove={() =>
-                    server.existing
-                      ? updateServer(index, { removed: !server.removed })
-                      : setDraft({
-                          ...draft,
-                          servers: draft.servers.filter((_, i) => i !== index),
-                        })
-                  }
-                />
-              ))}
-            </SettingsDataRegion>
-            {!draft.servers.length && (
-              <p className="text-ui text-muted-foreground">No MCP servers listed.</p>
-            )}
-          </fieldset>
-          {(error || validation) && (
-            <p role="alert" className="text-ui text-destructive">
-              {error || validation}
-            </p>
-          )}
-          <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-end gap-2 border-t border-border bg-background py-4">
-            <p className="mr-auto w-full text-xs text-muted-foreground @lg:w-auto">
-              Changes apply to sessions on their next turn.
-            </p>
-            {conflict && (
-              <Button
-                {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "reloadLatest")}
-                type="button"
-                variant="outline"
-                disabled={busy}
-                onClick={() => request("reload")}
-              >
-                Reload latest
-              </Button>
-            )}
-            <Button
-              {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "cancel")}
-              type="button"
-              variant="ghost"
-              disabled={busy}
-              onClick={() => request("back")}
-            >
-              Cancel
-            </Button>
-            <Button
-              {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "save")}
-              type="submit"
-              loading={save.isPending}
-              disabled={busy || !dirty || Boolean(validation) || conflict || !revision}
-            >
-              Save changes
-            </Button>
+            <h1 className="settings-page-title min-w-0 break-words text-xl font-medium leading-tight">
+              <AgentNameTag agentId={id} name={name} harness={harness} />
+            </h1>
           </div>
-        </form>
-      )}
+          {headerActions}
+        </div>
+      </header>
+      <Tabs
+        value={activeTab}
+        onValueChange={(value) => selectTab(value as AgentDetailTab)}
+        className="mt-2 gap-2.5"
+      >
+        <div ref={tabsListRef} className="min-w-0 max-w-full">
+          <TabsList
+            variant="line"
+            className="flex w-full max-w-full justify-start gap-1 overflow-x-auto border-b border-border px-0"
+            {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "section")}
+          >
+            <TabsTrigger
+              value="limits"
+              className="flex-none"
+              data-testid="agent-section-tab-limits"
+              data-settings-choice={CUSTOM_AGENT_SECTION_LABELS.limits}
+            >
+              {interfaceText("agentDetailTabLimits")}
+            </TabsTrigger>
+            <TabsTrigger
+              value="config"
+              className="flex-none"
+              data-testid="agent-section-tab-config"
+              data-settings-choice={CUSTOM_AGENT_SECTION_LABELS.config}
+              aria-describedby={dirty ? unsavedId : undefined}
+            >
+              {interfaceText("agentDetailTabConfig")}
+              {dirty && (
+                <span
+                  aria-hidden="true"
+                  data-testid="custom-agent-unsaved-dot"
+                  title={interfaceText("agentDetailUnsavedChanges")}
+                  className="size-1.5 rounded-full bg-primary"
+                />
+              )}
+            </TabsTrigger>
+          </TabsList>
+        </div>
+        {dirty && (
+          <span id={unsavedId} className="sr-only">
+            {interfaceText("agentDetailUnsavedChanges")}
+          </span>
+        )}
+        <TabsContent
+          value="limits"
+          forceMount
+          hidden={activeTab !== "limits"}
+          className="space-y-2.5"
+        >
+          {preferences}
+        </TabsContent>
+        <TabsContent
+          value="config"
+          forceMount
+          hidden={activeTab !== "config"}
+          className="space-y-4"
+        >
+          {!draft ? (
+            loadError ? (
+              <p role="alert">
+                {loadError}{" "}
+                <Button
+                  {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "retryConfiguration")}
+                  variant="link"
+                  onClick={() => void query.refetch()}
+                >
+                  Retry
+                </Button>
+              </p>
+            ) : (
+              <p role="status">Loading configuration…</p>
+            )
+          ) : (
+            <form
+              onSubmit={(event) => void submit(event)}
+              aria-label="Agent configuration"
+              className="flex flex-col gap-5"
+            >
+              <fieldset disabled={busy} className="flex min-w-0 flex-col gap-4">
+                <SettingsFormGrid className="gap-y-3">
+                  <SettingsFormRow
+                    label="Name"
+                    htmlFor={nameInputId}
+                    description="The agent name cannot be changed."
+                    descriptionId="agent-name-note"
+                    kind="inline"
+                  >
+                    <Input
+                      {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "name")}
+                      id={nameInputId}
+                      value={name}
+                      readOnly
+                      aria-describedby="agent-name-note"
+                      className="max-w-sm"
+                    />
+                  </SettingsFormRow>
+                  <SettingsFormRow label="Description" htmlFor={descriptionInputId} kind="block">
+                    <Textarea
+                      {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "description")}
+                      id={descriptionInputId}
+                      rows={2}
+                      maxLength={4096}
+                      value={draft.description}
+                      onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+                    />
+                  </SettingsFormRow>
+                  <SettingsFormRow label="Harness" htmlFor={harnessInputId} kind="block">
+                    <div className="grid grid-cols-1 gap-3 @[40rem]/settings:grid-cols-2">
+                      <select
+                        {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "harness")}
+                        id={harnessInputId}
+                        className="h-9 w-full rounded-md border border-input bg-background px-3"
+                        value={draft.harness}
+                        onChange={(e) => setDraft({ ...draft, harness: e.target.value })}
+                      >
+                        {!Object.hasOwn(labels, draft.harness) && (
+                          <option value={draft.harness}>{draft.harness || "Unspecified"}</option>
+                        )}
+                        {Object.entries(labels).map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="flex min-w-0 items-center gap-2">
+                        <label htmlFor={modelInputId} className="shrink-0 text-ui text-foreground">
+                          Model
+                        </label>
+                        <Input
+                          {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "model")}
+                          id={modelInputId}
+                          value={draft.model}
+                          onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+                          className="min-w-0 flex-1"
+                        />
+                      </div>
+                    </div>
+                  </SettingsFormRow>
+                  <SettingsFormRow label="Instructions" htmlFor={instructionsInputId} kind="block">
+                    <Textarea
+                      {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "instructions")}
+                      id={instructionsInputId}
+                      className="min-h-28"
+                      value={draft.instructions}
+                      onChange={(e) => setDraft({ ...draft, instructions: e.target.value })}
+                    />
+                  </SettingsFormRow>
+                </SettingsFormGrid>
+                <div className="flex items-center justify-between">
+                  <h3 className="font-medium">MCP servers</h3>
+                  <Button
+                    {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "addServer")}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        servers: [
+                          ...draft.servers,
+                          {
+                            key: randomUUID(),
+                            name: "",
+                            existing: false,
+                            editable: true,
+                            removed: false,
+                            transport: "http",
+                            description: "",
+                            url: "",
+                            command: "",
+                            args: [],
+                            credentials: [],
+                          },
+                        ],
+                      })
+                    }
+                  >
+                    Add server
+                  </Button>
+                </div>
+                <SettingsDataRegion
+                  entry={CUSTOM_AGENT_DETAIL_ENTRY}
+                  region="servers"
+                  className="contents"
+                >
+                  {draft.servers.map((server, index) => (
+                    <MCPFields
+                      key={server.key}
+                      server={server}
+                      position={index + 1}
+                      onChange={(change) => updateServer(index, change)}
+                      onRemove={() =>
+                        server.existing
+                          ? updateServer(index, { removed: !server.removed })
+                          : setDraft({
+                              ...draft,
+                              servers: draft.servers.filter((_, i) => i !== index),
+                            })
+                      }
+                    />
+                  ))}
+                </SettingsDataRegion>
+                {!draft.servers.length && (
+                  <p className="text-ui text-muted-foreground">No MCP servers listed.</p>
+                )}
+              </fieldset>
+              {(error || validation) && (
+                <p role="alert" className="text-ui text-destructive">
+                  {error || validation}
+                </p>
+              )}
+              <div
+                data-layout-overlay=""
+                className="sticky bottom-0 z-10 flex flex-wrap items-center justify-end gap-2 border-t border-border bg-background py-3"
+              >
+                <p className="mr-auto w-full text-xs text-muted-foreground @lg:w-auto">
+                  Changes apply to sessions on their next turn.
+                </p>
+                {conflict && (
+                  <Button
+                    {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "reloadLatest")}
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => request("reload")}
+                  >
+                    Reload latest
+                  </Button>
+                )}
+                <Button
+                  {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "cancel")}
+                  type="button"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => request("back")}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "save")}
+                  type="submit"
+                  loading={save.isPending}
+                  disabled={busy || !dirty || Boolean(validation) || conflict || !revision}
+                >
+                  Save changes
+                </Button>
+              </div>
+            </form>
+          )}
+          {skillsSection}
+        </TabsContent>
+      </Tabs>
       <Dialog
         open={confirm !== null}
         onOpenChange={(open) => {

@@ -51,6 +51,7 @@ import {
   FIX_DIALOG_PARTS,
   HARNESS_CREDENTIAL_ENTRIES,
   HARNESS_DETAIL_ENTRIES,
+  HARNESS_DETAIL_OTHER_ENTRY,
   HARNESS_TERMINAL_ACCESS_ENTRIES,
   HARNESS_TERMINAL_ACCESS_OTHER_ENTRY,
   HARNESS_PLUGIN_ENTRIES,
@@ -419,6 +420,7 @@ const HARNESS_PAGE_HIDES = Object.fromEntries(
       HARNESS_TERMINAL_ACCESS_ENTRIES.entry(harness).id,
       HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
     ]),
+    HARNESS_DETAIL_OTHER_ENTRY.id,
     HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id,
     ...HARNESS_PLUGIN_ENTRIES.members.map((harness) => HARNESS_PLUGIN_ENTRIES.entry(harness).id),
     ...HARNESS_SKILL_ENTRIES.members.map((harness) => HARNESS_SKILL_ENTRIES.entry(harness).id),
@@ -574,6 +576,7 @@ const onHarnessPage = (harness: NativeHarnessId): Record<string, string> => ({
       .flatMap(pageRowIds)
       .map((id) => [id, ON_OTHER_PAGE]),
   ),
+  [HARNESS_DETAIL_OTHER_ENTRY.id]: ON_OTHER_PAGE,
   [HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id]: ON_OTHER_PAGE,
   ...Object.fromEntries(nestedPageIds(harness).map((id) => [id, NESTED_PAGE_CLOSED])),
 });

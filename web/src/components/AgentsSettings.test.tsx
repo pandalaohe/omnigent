@@ -12,6 +12,7 @@ import { AgentBadgeDisplaySetting, LegacyAgentDetail } from "./AgentsSettings";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 
 vi.mock("@/pages/settings/AgentDetailPreferences", () => ({
+  AgentPickerVisibility: () => null,
   InstalledAgentPreferences: () => null,
 }));
 

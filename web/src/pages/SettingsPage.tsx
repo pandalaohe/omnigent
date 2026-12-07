@@ -641,10 +641,17 @@ export function SettingsPage() {
 
   if (section === "archived") return <ArchivedSection />;
 
+  const wideSection =
+    section === "agents" ||
+    section === "appearance" ||
+    section === "general" ||
+    section === "shortcuts" ||
+    section === "model-providers";
+
   return (
     <PageScroll
-      maxWidthClassName="max-w-4xl"
-      contentClassName="px-4 md:px-8"
+      maxWidthClassName={wideSection ? "max-w-6xl" : "max-w-4xl"}
+      contentClassName="@container/settings px-4 md:px-8"
       extraBottom="2.5rem"
       // Reserve the scrollbar's width so the centered column doesn't shift when
       // switching between a page or tab that scrolls and one that doesn't.

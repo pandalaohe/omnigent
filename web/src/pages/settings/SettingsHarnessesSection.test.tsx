@@ -263,9 +263,13 @@ vi.mock("./HarnessFixDialog", () => ({
 let navigateTo: (path: string) => void = () => {
   throw new Error("renderHarnesses hasn't rendered");
 };
+let goHistory: (delta: number) => void = () => {
+  throw new Error("renderHarnesses hasn't rendered");
+};
 function NavigateProbe() {
   const navigate = useNavigate();
   navigateTo = (path) => void navigate(path);
+  goHistory = (delta) => void navigate(delta);
   return null;
 }
 
@@ -450,7 +454,7 @@ describe("Harness fix dialog catalog rows", () => {
 
   it("is owned by the Credential card's action that opens it", () => {
     hosts = [ONLINE];
-    renderHarnesses("codex-native");
+    renderHarnesses("codex-native", "?tab=setup");
 
     fireEvent.click(screen.getByRole("button", { name: "Reconfigure" }));
 
@@ -464,10 +468,16 @@ describe("Harness fix dialog catalog rows", () => {
 describe("Harness page catalog rows", () => {
   it("names an inventory page's tab list, and keeps its row around the header", () => {
     hosts = [ONLINE];
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
 
     const detailRow = document.querySelector('[data-settings-item="harness-claude-native-detail"]');
     expect(detailRow).toContainElement(screen.getByRole("heading", { name: "Claude Code" }));
+    const sectionTabs = screen.getByRole("tablist", { name: "Claude Code sections" });
+    expect(detailRow).toContainElement(sectionTabs);
+    expect(sectionTabs).toHaveAttribute(
+      "data-settings-control",
+      "harness-claude-native-detail:section",
+    );
     const tabList = screen.getByRole("tablist", { name: "Claude Code view" });
     expect(detailRow).toContainElement(tabList);
     expect(tabList).toHaveAttribute("data-settings-control", "harness-claude-native-detail:tab");
@@ -492,7 +502,7 @@ describe("Harness page catalog rows", () => {
 
   it("names the credential card's action, Reconfigure, by its own control", () => {
     hosts = [ONLINE];
-    renderHarnesses("codex-native");
+    renderHarnesses("codex-native", "?tab=setup");
 
     const reconfigure = screen.getByRole("button", { name: "Reconfigure" });
     expect(reconfigure).toHaveAttribute(
@@ -508,7 +518,7 @@ describe("Harness page catalog rows", () => {
 describe("Harness plugin and skill catalog rows", () => {
   it("lists a plugin row in its region and names the plugin page's tabs", () => {
     hosts = [ONLINE];
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
 
     selectTab("Plugins · 1");
     const pluginRow = screen.getByTestId("catalog-row-toolkit").closest("li");
@@ -529,7 +539,7 @@ describe("Harness plugin and skill catalog rows", () => {
 
   it("lists a skill row in its region and names the skill page's document", () => {
     hosts = [ONLINE];
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
 
     selectTab("Skills · 1");
     const skillRow = screen.getByTestId("catalog-row-review").closest("li");
@@ -552,10 +562,115 @@ describe("Harness detail navigation", () => {
   const selected = (name: string) =>
     screen.getByRole("tab", { name }).getAttribute("aria-selected");
 
-  it("defaults a configured agent detail to MCP servers", () => {
+  it("defaults a configured agent detail to Defaults & limits and supports legacy ?tab=mcps (TS-03d)", () => {
     hosts = [ONLINE];
     renderHarnesses("claude-native", "", "/settings/agents");
+    expect(selected("Defaults & limits")).toBe("true");
+    cleanup();
+    renderHarnesses("claude-native", "?tab=mcps", "/settings/agents");
+    expect(selected("Prompt & connections")).toBe("true");
     expect(selected("MCP servers · 2")).toBe("true");
+  });
+
+  it("opens host, Machine setup tab, and focuses Sign-in from a direct deep link (TS-03)", async () => {
+    hosts = [
+      ONLINE,
+      {
+        ...ONLINE,
+        host_id: "h2",
+        name: "host-b.local",
+        configured_harnesses: { "codex-native": "needs-auth" },
+      },
+    ];
+    renderHarnesses(
+      "codex-native",
+      "?host=h2&tab=setup#harness-codex-native-credential",
+      "/settings/agents",
+    );
+    expect(screen.getByRole("radio", { name: "host-b.local" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(selected("Machine setup")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reconfigure" })).toHaveFocus());
+  });
+
+  it("re-reveals the same search result twice and follows Back/Forward history (TS-03b, TS-03c)", async () => {
+    hosts = [{ ...ONLINE, configured_harnesses: { "claude-native": "needs-auth" } }];
+    renderHarnesses(
+      "claude-native",
+      "?tab=setup#harness-claude-native-credential",
+      "/settings/agents",
+    );
+    expect(selected("Machine setup")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reconfigure" })).toHaveFocus());
+
+    const mcpPath = settingsItemPath(MCP_SERVER_LIST_ENTRIES.entry("claude-native"));
+    act(() => navigateTo(mcpPath));
+    expect(selected("Prompt & connections")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^MCP servers/ })).toHaveFocus());
+
+    selectTab("Defaults & limits");
+    expect(selected("Defaults & limits")).toBe("true");
+
+    act(() => navigateTo(mcpPath));
+    expect(selected("Prompt & connections")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^MCP servers/ })).toHaveFocus());
+
+    act(() => goHistory(-1));
+    expect(selected("Defaults & limits")).toBe("true");
+
+    act(() => goHistory(-1));
+    expect(selected("Machine setup")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reconfigure" })).toHaveFocus());
+
+    act(() => goHistory(2));
+    expect(selected("Prompt & connections")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^MCP servers/ })).toHaveFocus());
+  });
+
+  it("closes an open plugin page when a credential or terminal search result navigates to Machine setup", async () => {
+    hosts = [{ ...ONLINE, configured_harnesses: { "claude-native": "needs-auth" } }];
+    inventory = {
+      ...INVENTORY,
+      context: {
+        ...INVENTORY.context,
+        plugins: [
+          { id: "plug-1", name: "super-plugin", harness: "claude", skills: [], mcp_servers: [] },
+        ],
+      },
+    };
+    renderHarnesses("claude-native", "?tab=plugins", "/settings/agents");
+    fireEvent.click(screen.getByRole("button", { name: /super-plugin/ }));
+    expect(screen.getByRole("button", { name: "Back to Plugins" })).toBeVisible();
+
+    act(() => navigateTo("/settings/agents/claude-native#harness-claude-native-credential"));
+    expect(screen.queryByRole("button", { name: "Back to Plugins" })).toBeNull();
+    expect(selected("Machine setup")).toBe("true");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Reconfigure" })).toHaveFocus());
+  });
+
+  it("resets the inner catalog tab to MCP servers when Back returns to plain ?tab=connections", () => {
+    hosts = [ONLINE];
+    renderHarnesses("claude-native", "?tab=connections", "/settings/agents");
+    expect(selected("Prompt & connections")).toBe("true");
+    expect(selected("MCP servers · 2")).toBe("true");
+
+    act(() => navigateTo("/settings/agents/claude-native?tab=skills"));
+    expect(selected("Skills · 1")).toBe("true");
+
+    act(() => goHistory(-1));
+    expect(selected("Prompt & connections")).toBe("true");
+    expect(selected("MCP servers · 2")).toBe("true");
+  });
+
+  it("focuses the Machine setup tab with its canonical choice marker when the credential row is unavailable", async () => {
+    hosts = [];
+    renderHarnesses("codex-native", "#harness-codex-native-credential", "/settings/agents");
+    const setupTab = screen.getByRole("tab", { name: "Machine setup" });
+    expect(setupTab).toHaveAttribute("aria-selected", "true");
+    expect(setupTab).toHaveAttribute("data-settings-choice", "Machine setup");
+    await waitFor(() => expect(setupTab).toHaveFocus(), { timeout: 2_000 });
   });
 });
 
@@ -635,7 +750,7 @@ describe("Harness details", () => {
 
   it("shows the header, gateway credential, and catalog tabs for an installed harness", () => {
     hosts = [{ ...ONLINE, gateway_inference: { "claude-native": true } }];
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
 
     expect(screen.getByRole("heading", { name: "Claude Code" })).toBeTruthy();
     // Counts and rows cover this harness's family only.
@@ -647,7 +762,7 @@ describe("Harness details", () => {
     expect(within(screen.getByTestId("catalog-row-linear")).getByText("Linear")).toBeTruthy();
     expect(screen.queryByTestId("catalog-row-docs")).toBeNull();
 
-    // Sign-in and startup stay visible around the Connections tabs.
+    // Sign-in and startup stay mounted on Machine setup.
     expect(screen.getByText("Isaac")).toBeTruthy();
     expect(screen.getByText("Databricks-managed credential via the Unity Gateway")).toBeTruthy();
     expect(screen.getByText("/opt/bin/claude")).toBeTruthy();
@@ -668,7 +783,7 @@ describe("Harness details", () => {
 
   it("keeps tool discovery lazy and shows host-reported details", () => {
     hosts = [ONLINE];
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
 
     // Collapsed rows have no tool count or status until probed.
     const linear = screen.getByTestId("catalog-row-linear");
@@ -686,7 +801,7 @@ describe("Harness details", () => {
 
   it("shows a plugin's skills and bundled MCP servers", () => {
     hosts = [ONLINE];
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
 
     selectTab("Plugins · 1");
     fireEvent.click(screen.getByTestId("catalog-row-toolkit"));
@@ -704,13 +819,13 @@ describe("Harness details", () => {
   it.each([false, true])("shows the MCP listing error (unsupported: %s)", (mcpUnsupported) => {
     hosts = [ONLINE];
     inventory = { ...INVENTORY, status: "loading" };
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
     expect(screen.getByText("Loading MCP servers…")).toBeTruthy();
     expect(screen.getByRole("tab", { name: "MCP servers" })).toBeTruthy();
     cleanup();
 
     inventory = { ...INVENTORY, unavailable: ["mcps"], mcpUnsupported };
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
     expect(
       screen.getByText(
         mcpUnsupported
@@ -722,7 +837,7 @@ describe("Harness details", () => {
 
   it("says the catalog isn't listed for a ready harness the inventory doesn't cover", () => {
     hosts = [{ ...ONLINE, configured_harnesses: { "opencode-native": true } }];
-    renderHarnesses("opencode-native");
+    renderHarnesses("opencode-native", "?tab=connections");
 
     expect(screen.getByText(/aren't listed for OpenCode yet/)).toBeTruthy();
     expect(screen.queryByRole("tab", { name: /MCP servers/ })).toBeNull();
@@ -740,7 +855,7 @@ describe("Harness details", () => {
         ],
       },
     };
-    renderHarnesses("pi-native");
+    renderHarnesses("pi-native", "?tab=connections");
 
     expect(inventoryFamilies).toEqual(["pi"]);
     expect(screen.getByRole("tab", { name: "MCP servers · 1" })).toBeTruthy();
@@ -760,7 +875,7 @@ describe("Harness details", () => {
         skills: [...INVENTORY.context.skills, { id: "pi:plan", name: "plan", harness: "pi" }],
       },
     };
-    renderHarnesses("pi-native");
+    renderHarnesses("pi-native", "?tab=connections");
 
     selectTab("Skills · 1");
     expect(screen.getByTestId("catalog-row-plan").tagName).not.toBe("BUTTON");
@@ -769,7 +884,7 @@ describe("Harness details", () => {
 
   it("uses the credential card as the warning for a missing credential", () => {
     hosts = [ONLINE];
-    renderHarnesses("codex-native");
+    renderHarnesses("codex-native", "?tab=setup");
 
     expect(screen.queryByText(/Codex can’t sign in on my-laptop/)).toBeNull();
     expect(
@@ -780,18 +895,19 @@ describe("Harness details", () => {
     expect(screen.getByText("Not signed in")).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Reconfigure" })).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Reconfigure credential" })).toBeNull();
+    selectTab("Prompt & connections");
     expect(screen.getByRole("tab", { name: /MCP servers/ })).toBeTruthy();
   });
 
   it("opens reconfiguration from the credential card", () => {
     hosts = [ONLINE];
-    renderHarnesses("codex-native");
+    renderHarnesses("codex-native", "?tab=setup");
 
     fireEvent.click(screen.getByRole("button", { name: "Reconfigure" }));
     expect(screen.getByTestId("fix-dialog")).toHaveAttribute("data-mode", "reconfigure");
 
     cleanup();
-    renderHarnesses("codex-native");
+    renderHarnesses("codex-native", "?tab=setup");
     fireEvent.click(
       screen
         .getByText(/No ChatGPT account or API key on my-laptop/)
@@ -850,7 +966,7 @@ describe("Harness details", () => {
         },
       },
     ];
-    renderHarnesses("codex-native");
+    renderHarnesses("codex-native", "?tab=setup");
 
     expect(screen.getByText("Sign-in expired")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Sign in again" })).toBeTruthy();
@@ -908,7 +1024,7 @@ describe("Harness details", () => {
         },
       },
     ];
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=setup");
 
     fireEvent.click(screen.getByRole("button", { name: "Switch account" }));
     expect(screen.getByTestId("fix-dialog")).toHaveAttribute("data-mode", "switch");
@@ -948,7 +1064,7 @@ describe("Harness details", () => {
       },
     ];
     renderHarnesses(harness);
-    if (screen.queryByRole("tab", { name: "Settings" })) selectTab("Settings");
+    if (screen.queryByRole("tab", { name: "Machine setup" })) selectTab("Machine setup");
 
     expect(screen.queryByRole("button", { name: "Switch account" })).toBeNull();
   });
@@ -1001,7 +1117,7 @@ describe("Harness details", () => {
 
   it("uses the credential-card Reconfigure action for Cursor needs-auth", () => {
     hosts = [{ ...ONLINE, configured_harnesses: { "cursor-native": "needs-auth" } }];
-    renderHarnesses("cursor-native");
+    renderHarnesses("cursor-native", "?tab=setup");
 
     expect(screen.queryByRole("button", { name: "Set up" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Reconfigure" }));
@@ -1063,7 +1179,7 @@ describe("Harness details", () => {
 
   it("applies the fixed readiness immediately and shows the ready notice", () => {
     hosts = [ONLINE];
-    const queryClient = renderHarnesses("codex-native");
+    const queryClient = renderHarnesses("codex-native", "?tab=setup");
     const hostsKey = ["hosts", { includeSandbox: false }];
     queryClient.setQueryData(hostsKey, [ONLINE]);
 
@@ -1164,7 +1280,7 @@ describe("Launch settings compatibility", () => {
           unset: ["REMOVED"],
         },
       };
-      renderHarnesses(harness);
+      renderHarnesses(harness, "?tab=setup");
       const startupSection = screen
         .getByRole("heading", { name: "Startup configuration" })
         .closest("section")!;
@@ -1212,7 +1328,7 @@ describe("Launch settings compatibility", () => {
       configured_args: ["-S", "TOKEN=synthetic-secret isaac codex --"],
       environment: null,
     };
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=setup");
     expect(screen.getByText(/Cannot separate environment values/)).toBeTruthy();
     expect(screen.getByText("/usr/bin/env")).toBeTruthy();
     expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
@@ -1284,7 +1400,7 @@ it("shows installed plugin metadata and disabled bundled servers", () => {
       ],
     },
   };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   selectTab("Plugins · 1");
   expect(screen.getByTestId("catalog-row-hooks").textContent).toContain("Disabled");
   fireEvent.click(screen.getByTestId("catalog-row-hooks"));
@@ -1309,7 +1425,7 @@ it.each(["codex-native", "cursor-native"])(
 
 it("opens skill markdown only on demand and returns to Skills", () => {
   hosts = [ONLINE];
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   expect(contentLookup).toBeNull();
   selectTab("Skills · 1");
   fireEvent.click(screen.getByTestId("catalog-row-review"));
@@ -1330,7 +1446,7 @@ it("opens skill markdown only on demand and returns to Skills", () => {
 it("opens a namespaced plugin skill and returns to that plugin", () => {
   hosts = [ONLINE];
   contentQuery = { data: { ...CONTENT, truncated: true }, isPending: false };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   selectTab("Plugins · 1");
   fireEvent.click(screen.getByTestId("catalog-row-toolkit"));
   fireEvent.click(screen.getByTestId("catalog-row-lint"));
@@ -1343,7 +1459,7 @@ it("opens a namespaced plugin skill and returns to that plugin", () => {
 it.each([501, 502, 504])("reports skill content failures (%s)", (status) => {
   hosts = [ONLINE];
   contentQuery = { error: new ApiError("private", status, null), isPending: false };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   selectTab("Skills · 1");
   fireEvent.click(screen.getByTestId("catalog-row-review"));
   expect(
@@ -1357,7 +1473,7 @@ it.each([501, 502, 504])("reports skill content failures (%s)", (status) => {
 it("disables plain and plugin skill links after an old-server 404", () => {
   hosts = [ONLINE];
   contentQuery = { error: new ApiError("404", 404, null), isPending: false };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   selectTab("Skills · 1");
   fireEvent.click(screen.getByTestId("catalog-row-review"));
   expect(screen.getByTestId("catalog-row-review").tagName).not.toBe("BUTTON");
@@ -1384,7 +1500,7 @@ it.each([false, true])("opens installed plugin skill IDs when enabled=%s", (enab
       })),
     },
   };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   selectTab("Plugins · 2");
   fireEvent.click(screen.getAllByTestId("catalog-row-toolkit")[1]);
   fireEvent.click(screen.getByTestId("catalog-row-lint"));
@@ -1408,7 +1524,7 @@ it("requests a host update instead of guessing installed skill identity", () => 
       ],
     },
   };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   selectTab("Plugins · 1");
   fireEvent.click(screen.getByTestId("catalog-row-toolkit"));
   expect(screen.getByText("Update my-laptop to read installed plugin skills.")).toBeTruthy();
@@ -1418,7 +1534,7 @@ it("requests a host update instead of guessing installed skill identity", () => 
 
 it("probes only the expanded server, showing its tools, count and status", () => {
   hosts = [ONLINE];
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   expect(mcpLookups.every((lookup) => !lookup[4])).toBe(true);
   expect(screen.queryByRole("status")).toBeNull();
   fireEvent.click(screen.getByTestId("catalog-row-linear"));
@@ -1439,7 +1555,7 @@ it("probes only the expanded server, showing its tools, count and status", () =>
 
 it("uses the same lazy tools accordion on plugin pages", () => {
   hosts = [ONLINE];
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   selectTab("Plugins · 1");
   fireEvent.click(screen.getByTestId("catalog-row-toolkit"));
   selectTab("MCPs · 1");
@@ -1494,7 +1610,7 @@ it.each([
 ])("reports probe status %s without a tool count", (connection, statusLabel, color, detail) => {
   hosts = [ONLINE];
   mcpResult = { data: { tools: [], connection, truncated: false }, isPending: false };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   fireEvent.click(screen.getByTestId("catalog-row-github"));
   const status = screen.getByRole("status");
   expect(status.textContent).toBe(statusLabel);
@@ -1531,7 +1647,7 @@ it.each([false, true])("uses installed MCP identity and honors enabled=%s", asyn
       })),
     },
   };
-  const client = renderHarnesses("claude-native");
+  const client = renderHarnesses("claude-native", "?tab=connections");
   selectTab("Plugins · 2");
   fireEvent.click(screen.getAllByTestId("catalog-row-toolkit")[1]);
   selectTab("MCPs · 1");
@@ -1590,7 +1706,7 @@ it("requests a host update instead of guessing installed MCP identity", () => {
       ],
     },
   };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   selectTab("Plugins · 1");
   fireEvent.click(screen.getByTestId("catalog-row-toolkit"));
   selectTab("MCPs · 1");
@@ -1617,7 +1733,7 @@ it.each([false, true])("renders MCP enabled=%s and suppresses off probes", (enab
       mcps: [{ id: "docs", name: "docs", harness: "claude", enabled }],
     },
   };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   expect(
     screen.getByRole("switch", { name: "Enable MCP server: docs for claude" }),
   ).toHaveAttribute("aria-checked", String(enabled));
@@ -1659,7 +1775,7 @@ describe("a search result picked while its harness page is open", () => {
 
   it("leaves an open plugin's page for an MCP list result", async () => {
     hosts = [ONLINE];
-    renderHarnesses("claude-native");
+    renderHarnesses("claude-native", "?tab=connections");
     selectTab("Plugins · 1");
     fireEvent.click(screen.getByTestId("catalog-row-toolkit"));
     expect(screen.getByRole("heading", { name: "toolkit" })).toBeTruthy();
@@ -1705,7 +1821,7 @@ it("locks managed MCP switches", () => {
       mcps: [{ id: "docs", name: "docs", harness: "claude", enabled: true, locked: true }],
     },
   };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   expect(screen.getByRole("switch", { name: "Enable MCP server: docs for claude" })).toBeDisabled();
   expect(setEnabled).not.toHaveBeenCalled();
 });
@@ -1748,7 +1864,7 @@ it.each([false, true])(
             fails ? reject(new Error("offline")) : resolve({ ...server, enabled: false });
         }),
     );
-    const client = renderHarnesses("claude-native");
+    const client = renderHarnesses("claude-native", "?tab=connections");
     client.setQueryData(["host-mcp-servers", "h1"], [server]);
     fireEvent.click(screen.getByTestId("catalog-row-docs"));
     expect(screen.getByTestId("catalog-row-docs")).toHaveAttribute("aria-expanded", "true");
@@ -1784,7 +1900,7 @@ it("retains the enablement switch when tool discovery is unavailable", () => {
     },
   };
   mcpResult = { error: new ApiError("404", 404, null), isPending: false };
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   fireEvent.click(screen.getByTestId("catalog-row-docs"));
   expect(screen.getByTestId("catalog-row-docs").tagName).not.toBe("BUTTON");
   expect(screen.getByRole("switch", { name: "Enable MCP server: docs for claude" })).toBeEnabled();
@@ -1806,7 +1922,7 @@ it.each([
     },
   };
   setEnabled.mockRejectedValue(error);
-  renderHarnesses("claude-native");
+  renderHarnesses("claude-native", "?tab=connections");
   fireEvent.click(screen.getByRole("switch", { name: "Enable MCP server: docs for claude" }));
   await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message));
 });

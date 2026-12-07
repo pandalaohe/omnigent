@@ -95,18 +95,31 @@ export type HarnessFixActionName = "install" | "update" | "reconfigure" | "tmux"
 /** The Credential card's button by key: "Reconfigure" unless one of these. */
 export type HarnessCredentialActionName = "switch" | "signInAgain";
 
-/** A harness's own page: the setup warning's fix, and its title row. */
+/** A harness's own page: the setup warning's fix, section tabs, and its title row. */
 export type HarnessDetailEntry = SettingsEntry & {
-  readonly parts: Readonly<Record<"back" | "fixAction", string>>;
+  readonly parts: Readonly<Record<"back" | "fixAction" | "section", string>>;
   readonly nameAlternatives: {
     readonly fixAction: Readonly<Record<HarnessFixActionName, string>>;
   };
 };
 
-/** A harness page that lists its host's inventory, which also has the tab list. */
+/** A harness page that lists its host's inventory, which also has the inventory tab list. */
 export type InventoryHarnessDetailEntry = HarnessDetailEntry & {
-  readonly parts: Readonly<Record<"back" | "fixAction" | "tab", string>>;
+  readonly parts: Readonly<Record<"back" | "fixAction" | "section" | "tab", string>>;
 };
+
+/** The outer section tabs of a harness detail page. */
+export const HARNESS_SECTION_LABELS = {
+  limits: "Defaults & limits",
+  setup: "Machine setup",
+  connections: "Prompt & connections",
+} as const;
+
+const HARNESS_SECTIONS = [
+  HARNESS_SECTION_LABELS.limits,
+  HARNESS_SECTION_LABELS.setup,
+  HARNESS_SECTION_LABELS.connections,
+] as const;
 
 /** A harness's Credential card, whose button signs in again or switches account. */
 export type HarnessCredentialEntry = SettingsEntry & {
@@ -216,8 +229,9 @@ export function isInventoryPageHarness(harness: string): harness is InventoryPag
 
 /**
  * Each harness's own page, named by its title. Its setup warning's button is "Set up", or, by
- * what the host needs, Install, Update, Reconfigure or Set up tmux. A page whose harness has an
- * inventory also has the tabs that list it, and Settings.
+ * what the host needs, Install, Update, Reconfigure or Set up tmux. Outer section tabs organize
+ * Defaults & limits, Machine setup, and Prompt & connections; harnesses with host inventory also
+ * expose the inner MCP servers / Skills / Plugins tab list inside Prompt & connections.
  */
 export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
   key: "harness-details",
@@ -234,8 +248,13 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
         ? `${name} on a machine: its MCP servers, skills and plugins, and its setup.`
         : `${name} on a machine, and how to set it up.`,
       keywords: ["harness", "agent", "setup"],
-      parts: { back: "Back to Agents", fixAction: "Set up", ...FIX_DIALOG_PARTS },
-      partChoices: FIX_DIALOG_PART_CHOICES,
+      parts: {
+        back: "Back to Agents",
+        fixAction: "Set up",
+        section: `${name} sections`,
+        ...FIX_DIALOG_PARTS,
+      },
+      partChoices: { ...FIX_DIALOG_PART_CHOICES, section: [...HARNESS_SECTIONS] },
       nameAlternatives: {
         fixAction: {
           install: "Install",
@@ -298,6 +317,11 @@ export const HARNESS_CREDENTIAL_ENTRIES = settingsEntryFamily({
         ...fixDialogPresence("credentialAction"),
       },
       overlays: { credentialAction: FIX_DIALOG_OVERLAY },
+      revealedBy: {
+        entry: `harness-${harness}-detail`,
+        part: "section",
+        choice: HARNESS_SECTION_LABELS.setup,
+      },
     }),
 });
 
@@ -444,7 +468,25 @@ export const HARNESS_TERMINAL_ACCESS_ENTRIES = settingsEntryFamily({
       label: "Allow terminal use",
       description: `Allow ${harnessName(harness)} sessions on all hosts to use Omnigent terminal tools.`,
       keywords: ["terminal", "terminals", "shell", "tools", "all hosts", "允许使用终端"],
+      revealedBy: {
+        entry: `harness-${harness}-detail`,
+        part: "section",
+        choice: HARNESS_SECTION_LABELS.setup,
+      },
     }),
+});
+
+export const HARNESS_DETAIL_OTHER_ENTRY = settingsEntry({
+  id: "harness-other-detail",
+  section: "agents",
+  label: "Agent details",
+  description: "Settings sections for a host-reported or SDK agent.",
+  keywords: ["agent", "harness", "setup", "defaults", "limits"],
+  parts: {
+    back: "Back to Agents",
+    section: "Harness sections",
+  },
+  partChoices: { section: [...HARNESS_SECTIONS] },
 });
 
 export const HARNESS_TERMINAL_ACCESS_OTHER_ENTRY = settingsEntry({
@@ -453,11 +495,17 @@ export const HARNESS_TERMINAL_ACCESS_OTHER_ENTRY = settingsEntry({
   label: "Allow terminal use",
   description: "Allow sessions for this agent on all hosts to use Omnigent terminal tools.",
   keywords: ["terminal", "terminals", "shell", "tools", "all hosts", "允许使用终端"],
+  revealedBy: {
+    entry: "harness-other-detail",
+    part: "section",
+    choice: HARNESS_SECTION_LABELS.setup,
+  },
 });
 
 export const HARNESS_SETTINGS: readonly SettingsEntry[] = [
   AGENT_CALLING_DEFAULTS_ENTRY,
   ...HARNESS_DETAIL_ENTRIES.entries,
+  HARNESS_DETAIL_OTHER_ENTRY,
   ...HARNESS_TERMINAL_ACCESS_ENTRIES.entries,
   HARNESS_TERMINAL_ACCESS_OTHER_ENTRY,
   ...HARNESS_CREDENTIAL_ENTRIES.entries,

@@ -4,6 +4,8 @@ import { useState } from "react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { TERMINAL_THEME_ENTRY } from "@/pages/settings/search/catalog/appearance";
 import { settingsItemPath } from "@/pages/settings/search/settingsControl";
 
@@ -22,7 +24,9 @@ afterEach(() => {
 
 function Location() {
   const location = useLocation();
-  return <output data-testid="location">{`${location.pathname}${location.hash}`}</output>;
+  return (
+    <output data-testid="location">{`${location.pathname}${location.search}${location.hash}`}</output>
+  );
 }
 
 function Harness({ onNavigate }: { onNavigate?: () => void }) {
@@ -30,15 +34,25 @@ function Harness({ onNavigate }: { onNavigate?: () => void }) {
   return <SettingsSearch query={query} onQueryChange={setQuery} onNavigate={onNavigate} />;
 }
 
-function renderSearch(props: { onNavigate?: () => void } = {}) {
+function renderSearch(props: { onNavigate?: () => void; initialPath?: string } = {}) {
+  const { initialPath = "/settings/general", ...rest } = props;
   render(
     <QueryClientProvider
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
     >
-      <MemoryRouter initialEntries={["/settings/general"]}>
-        <Location />
-        <Harness {...props} />
-      </MemoryRouter>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          agent_install: true,
+          agent_detail: true,
+          features: { custom_agents_settings_ui: true },
+        }}
+      >
+        <MemoryRouter initialEntries={[initialPath]}>
+          <Location />
+          <Harness {...rest} />
+        </MemoryRouter>
+      </CapabilitiesProvider>
     </QueryClientProvider>,
   );
   return screen.getByRole("combobox", { name: "Search settings" });
@@ -79,6 +93,18 @@ describe("SettingsSearch", () => {
     const field = renderSearch();
     expect(field).toHaveFocus();
     expect(hasPendingSettingsSearchFocus()).toBe(false);
+  });
+
+  it("keeps the current custom agent route and query when picking a custom-agent-detail result", () => {
+    const field = renderSearch({
+      initialPath: "/settings/agents/custom/a1?source=session&tab=limits",
+    });
+    fireEvent.change(field, { target: { value: "Agent sections" } });
+    expect(screen.getByRole("option", { name: /Agent sections/ })).toBeInTheDocument();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/settings/agents/custom/a1?source=session#custom-agent-detail:section",
+    );
   });
 
   it("lets a pending request lapse after a second", () => {
