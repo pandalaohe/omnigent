@@ -1240,10 +1240,6 @@ class ClaudeTranscriptItem:
     subagent_return_id: str | None = None
     agent_message_candidate: bool = False
     failure_context: FailureContext | None = None
-    native_prompt_id: str | None = None
-    native_session_id: str | None = None
-    retry_input_id: str | None = None
-    retry_turn_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1502,9 +1498,6 @@ class ClaudeHookRecord:
     terminal_turn_id: str | None = None
     terminal_input_id: str | None = None
     native_generation: int | None = None
-    prompt_id: str | None = None
-    retry_session_id: str | None = None
-    retry_input_id: str | None = None
     completion_output: str | None = None
     stop_transcript_offset: int | None = None
 
@@ -4015,15 +4008,10 @@ def record_hook_event(
                 "turn_id": input_admission.turn_id
                 if input_admission
                 else f"claude_turn_{receipt_id}",
-                "input_id": input_admission.auto_retry["input_id"]
-                if input_admission and input_admission.auto_retry
-                else receipt_id,
+                "input_id": receipt_id,
             }
             if input_admission:
                 payload = {**payload, "native_generation": input_admission.native_generation}
-                if input_admission.auto_retry:
-                    payload["auto_retry"] = input_admission.auto_retry
-                    payload["retry_session_id"] = read_active_session_id(bridge_dir)
         if is_parent and event_name in {"UserPromptSubmit", "Stop", "StopFailure"}:
             payload = {**payload, "terminal_identity": state.get("terminal_identity")}
         envelope = {
@@ -5260,32 +5248,6 @@ def read_hook_events_since_with_position(
     )
 
 
-def correlate_retry_input(
-    bridge_dir: Path, session_id: str, item: ClaudeTranscriptItem
-) -> ClaudeTranscriptItem:
-    """Join an automatic admission to its vendor record using the prompt identity."""
-    if not item.native_prompt_id or not item.native_session_id:
-        return item
-    matches = [
-        record
-        for record in read_hook_events_since_with_position(bridge_dir, 0).records
-        if record.event_name == "UserPromptSubmit"
-        and record.agent_id is None
-        and record.claude_session_id == item.native_session_id
-        and record.prompt_id == item.native_prompt_id
-        and record.retry_session_id == session_id
-        and isinstance(record.retry_input_id, str)
-        and re.fullmatch(r"[0-9a-f]{32}", record.retry_input_id)
-        and record.terminal_turn_id
-    ]
-    if len(matches) != 1:
-        return item
-    record = matches[0]
-    return replace(
-        item, retry_input_id=record.retry_input_id, retry_turn_id=record.terminal_turn_id
-    )
-
-
 def read_hook_events_from_offset(
     bridge_dir: Path,
     byte_offset: int,
@@ -5650,17 +5612,7 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
             _display_text(raw_details, is_api_error=True) if raw_details is not None else None
         )
     identity = payload.get("terminal_identity") if isinstance(payload, dict) else None
-    marker = payload.get("auto_retry") if isinstance(payload, dict) else None
     return ClaudeHookRecord(
-        prompt_id=payload.get("prompt_id") if isinstance(payload, dict) else None,
-        retry_session_id=payload.get("retry_session_id") if isinstance(payload, dict) else None,
-        retry_input_id=(
-            marker.get("input_id")
-            if isinstance(marker, dict)
-            and isinstance(identity, dict)
-            and marker.get("input_id") == identity.get("input_id")
-            else None
-        ),
         native_generation=(
             identity.get("native_generation")
             if isinstance(identity, dict) and type(identity.get("native_generation")) is int
@@ -6288,13 +6240,6 @@ def _paste_and_submit(
         never leaves the input box after repeated submit Enters, or if a
         prompt appears after the submit Enter.
     """
-    from omnigent.native.auto_retry import current_guard, prepare_submission
-
-    if current_guard() is not None:
-        running = _claude_turn_running(bridge_dir, socket_path, tmux_target)
-        prepare_submission(
-            bridge_dir, native_idle=None if running is None else not running, text=text
-        )
     delivery_diagnostics.start_attempt()
     tmux_info = _tmux_input_identity(bridge_dir)
     startup_submit = (
@@ -13829,24 +13774,6 @@ def _transcript_items_from_entry(
             agent_name=agent_name,
             current_response_id=current_response_id,
         )
-        items = [
-            replace(
-                item,
-                native_prompt_id=entry.get("promptId")
-                if isinstance(entry.get("promptId"), str)
-                else None,
-                native_session_id=entry.get("sessionId")
-                if isinstance(entry.get("sessionId"), str)
-                else None,
-            )
-            if item.item_type == "message"
-            and item.data.get("role") == "user"
-            and not item.data.get("is_meta")
-            and isinstance(entry.get("promptId"), str)
-            and isinstance(entry.get("sessionId"), str)
-            else item
-            for item in items
-        ]
         marker = _peer_message_wake_marker(
             entry,
             line_number,

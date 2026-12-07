@@ -6,7 +6,6 @@ import json
 import threading
 import time
 from typing import cast
-from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -93,338 +92,6 @@ async def _receiver(journal, production_http):
             return InputExecutionReceipt.model_validate(response.json())
 
         yield post, resolve
-
-
-@pytest.mark.asyncio
-async def test_native_reservation_lost_ack_queries_without_closing(db_uri):
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from tests.stores.test_subagent_retry_execution import _prepared
-    from tests.stores.test_subagent_retry_store import _journal
-
-    journal = _journal(db_uri, SqlAlchemyConversationStore(db_uri))
-    journal.conversations.update_conversation(journal.child, harness_override="codex-native")
-    chain, claim = _prepared(journal)
-    claim = claim.model_copy(update={"boundary": "native_reserve"})
-    async with _receiver(journal, True) as (receive, resolve):
-        original = await receive(claim)
-        assert original.state == "reserved"
-        recovered = await resolve(claim, close=False)
-        assert recovered.state == "reserved"
-        assert recovered.receipt == original.receipt
-        conflict = await resolve(claim.model_copy(update={"turn_id": "foreign-turn"}), close=False)
-        assert conflict.state == "refused" and conflict.reason == "input_identity_conflict"
-        assert claim.retry is not None
-        foreign_guard = claim.retry.model_copy(
-            update={
-                "owner": claim.retry.owner.model_copy(
-                    update={"epoch": claim.retry.owner.epoch + 1}
-                )
-            }
-        )
-        revoked = await resolve(claim.model_copy(update={"retry": foreign_guard}), close=False)
-        assert revoked.state == "refused"
-        closed = await resolve(claim, close=True)
-        assert closed.state == "refused"
-        assert (await resolve(claim, close=False)).state == "refused"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("production_http", [False, True], ids=["component", "http"])
-@pytest.mark.parametrize("failure", ["rpc", "connection"])
-async def test_native_definite_refusal_finalizes_once_without_attempt(
-    db_uri, tmp_path, monkeypatch, production_http, failure
-):
-    from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
-    from omnigent.harnesses.codex_native.bridge import (
-        CODEX_APP_SERVER_STOPPED,
-        CodexNativeBridgeState,
-        read_bridge_state,
-        write_bridge_state,
-    )
-    from omnigent.inner.codex_native_executor import CodexNativeExecutor
-    from omnigent.inner.executor import ExecutorError
-    from omnigent.native.auto_retry import (
-        AutoRetryGuard,
-        auto_retry_scope,
-        get_snapshot,
-        observe_turn,
-        read_receipt,
-    )
-    from omnigent.native.input_diagnostics import input_delivery_scope
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from tests.inner.test_codex_native_executor import _FakeCodexNativeClient
-    from tests.stores.test_subagent_retry_execution import _prepared
-    from tests.stores.test_subagent_retry_store import _journal
-
-    journal = _journal(db_uri, SqlAlchemyConversationStore(db_uri))
-    journal.conversations.update_conversation(journal.child, harness_override="codex-native")
-    chain, claim = _prepared(journal)
-    write_bridge_state(
-        tmp_path,
-        CodexNativeBridgeState(
-            session_id=journal.child,
-            thread_id="native-thread",
-            socket_path=str(tmp_path / "unused.sock"),
-            codex_home=str(tmp_path / "codex-home"),
-        ),
-    )
-    snapshot = observe_turn(tmp_path, journal.child, "root-turn", idle=True)
-    guard = AutoRetryGuard(
-        session_id=journal.child,
-        chain_id=chain.chain_id,
-        input_id=claim.input_id,
-        expected_turn_id="root-turn",
-        expected_input_generation=1,
-        expected_native_generation=snapshot.generation,
-        admission_deadline=time.time() + 30,
-        attempt=1,
-        of=3,
-    )
-    requests, receipts = [], []
-
-    class Refusing(_FakeCodexNativeClient):
-        async def connect(self):
-            if failure == "connection":
-                raise ConnectionError("Native app-server is not listening")
-            return await super().connect()
-
-        async def request(self, method, params):
-            requests.append(method)
-            if method == "turn/start":
-                raise CodexAppServerResponseError({"code": -32600, "message": "invalid turn id"})
-            return await super().request(method, params)
-
-    monkeypatch.setattr(
-        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", Refusing
-    )
-    async with _receiver(journal, production_http) as (receive, _resolve):
-
-        async def reserve():
-            result = await receive(claim.model_copy(update={"boundary": "native_reserve"}))
-            receipts.append(result)
-            assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
-            return result.state == "reserved"
-
-        async def settle(outcome, turn_id, reason, detail):
-            assert outcome == "refused" and turn_id is None
-            refusal = claim.model_copy(
-                update={
-                    "boundary": "native_refuse",
-                    "native_reason": reason,
-                    "native_detail": detail,
-                }
-            )
-            result = await receive(refusal)
-            repeated = await receive(refusal)
-            assert repeated == result
-            receipts.append(result)
-            return result.accepted
-
-        with (
-            auto_retry_scope(guard, reserve, settle),
-            input_delivery_scope({"input_stable_id": claim.input_id}),
-        ):
-            events = [
-                event
-                async for event in CodexNativeExecutor(tmp_path).run_turn(
-                    [{"role": "user", "content": [{"type": "input_text", "text": "retry"}]}],
-                    [],
-                    "",
-                )
-            ]
-    [error] = [event for event in events if isinstance(event, ExecutorError)]
-    expected_code = (
-        CODEX_APP_SERVER_STOPPED.code if failure == "connection" else "codex_native_input_refused"
-    )
-    assert error.undelivered and error.code == expected_code
-    assert requests.count("turn/start") == int(failure == "rpc")
-    assert [receipt.state for receipt in receipts] == (
-        ["reserved", "refused"] if failure == "rpc" else ["refused"]
-    )
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
-    closed = journal.store.get_input(claim.input_id)
-    assert closed.state == "closed" and closed.reason["code"] == error.code
-    assert read_bridge_state(tmp_path).active_turn_id is None
-    assert get_snapshot(tmp_path, journal.child).generation == snapshot.generation
-    local = read_receipt(tmp_path, claim.input_id)
-    if failure == "rpc":
-        assert local.reason == error.code
-    else:
-        assert local is None
-    [final] = journal.store.list_outbox(owner=journal.owner)
-    assert final.attempts == 0 and final.outcome.reason == error.code
-    assert final.outcome.output == error.message and final.outcome.error == journal.terminal.error
-    assert journal.store.get_chain(chain.chain_id).phase == "finalized"
-    current = journal.store.get_chain(chain.chain_id)
-    assert (
-        journal.store.prepare_attempt(
-            chain.chain_id, owner=journal.owner, expected_version=current.version, now=1000
-        )
-        is None
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("via_resolve", [False, True], ids=["post", "resolve"])
-async def test_retry_input_consumed_requires_final_admission(db_uri, via_resolve):
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from tests.stores.test_subagent_retry_execution import _prepared
-    from tests.stores.test_subagent_retry_store import _journal
-
-    journal = _journal(db_uri, SqlAlchemyConversationStore(db_uri))
-    journal.conversations.update_conversation(journal.child, harness_override="claude-sdk")
-    _, claim = _prepared(journal)
-    with patch("omnigent.runtime.session_stream.publish") as publish:
-        async with _receiver(journal, True) as (receive, resolve):
-            wrong = claim.model_copy(update={"input_id": uuid4().hex})
-            assert (await receive(wrong)).state == "refused"
-            if via_resolve:
-                # Simulate losing the POST after the journal commit and before history append.
-                assert journal.store.admit_execution(
-                    journal.child,
-                    claim,
-                    runner_id=journal.conversations.get_conversation(journal.child).runner_id,
-                ).accepted
-            assert journal.conversations.list_items(journal.child).data == []
-            assert not any(
-                call.args[1]["type"] == "session.input.consumed" for call in publish.call_args_list
-            )
-            if via_resolve:
-                assert (await resolve(claim, close=False)).accepted
-                assert journal.conversations.get_item(journal.child, claim.input_id) is not None
-            assert (await receive(claim)).state == "accepted"
-            assert (await resolve(claim, close=True)).accepted
-        consumed = [
-            event["data"]["item_id"]
-            for (_, event), _ in publish.call_args_list
-            if event["type"] == "session.input.consumed"
-        ]
-        assert consumed == [claim.input_id]
-    assert len(journal.conversations.list_items(journal.child).data) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("production_http", [False, True], ids=["component", "http"])
-@pytest.mark.parametrize("queued_seconds", [0, 120])
-async def test_human_buffered_during_retry_admission_executes_on_own_turn(
-    db_uri, production_http, queued_seconds, monkeypatch
-):
-    from omnigent.runtime.harnesses._scaffold import HarnessApp
-    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from tests._helpers.live_server import reserve_port
-    from tests._helpers.polling import poll_until_async
-    from tests.stores.test_subagent_retry_execution import _prepared
-    from tests.stores.test_subagent_retry_store import _journal
-
-    journal = _journal(db_uri, SqlAlchemyConversationStore(db_uri))
-    chain, claim = _prepared(journal)
-    human_id = uuid4().hex
-    entered, release, human_ran = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    executed, admissions, markers = [], [], []
-    wall_time = time.time
-
-    class Harness(HarnessApp):
-        async def run_turn(self, request, ctx):
-            executed.append((request.input_id, ctx.response_id))
-            markers.append(request.auto_retry)
-            if request.input_id == human_id:
-                human_ran.set()
-
-    harness = Harness()
-    app = harness.build()
-    app.state.conversation_id = journal.child
-    app.state.harness_auth_token = "test-harness"
-    with reserve_port() as sock:
-        sock.listen()
-        port = sock.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
-        serving = asyncio.create_task(server.serve(sockets=[sock]))
-        try:
-            await poll_until_async(lambda: server.started, timeout_s=5)
-            async with _receiver(journal, production_http) as (receive, _resolve):
-
-                class Server(NullServerClient):
-                    async def post(self, url, **kwargs):
-                        if url.endswith("/input-admission"):
-                            body = InputExecutionClaim.model_validate(kwargs["json"])
-                            admissions.append(body)
-                            if body.input_id == claim.input_id:
-                                entered.set()
-                                await release.wait()
-                            result = await receive(body)
-                            if body.input_id == claim.input_id and queued_seconds:
-                                monkeypatch.setattr(
-                                    "omnigent.runner.app.time.time",
-                                    lambda: wall_time() + queued_seconds,
-                                )
-                            return httpx.Response(
-                                200,
-                                json=result.model_dump(),
-                                request=httpx.Request("POST", "http://server" + url),
-                            )
-                        return await super().post(url, **kwargs)
-
-                async with httpx.AsyncClient(
-                    base_url=f"http://127.0.0.1:{port}",
-                    headers={"Authorization": "Bearer test-harness"},
-                ) as hc:
-                    runner = create_runner_app(
-                        process_manager=_FakeProcessManager(hc), server_client=Server()
-                    )
-                    monkeypatch.setattr(
-                        "omnigent.runner.app.pending_approvals.has_pending", lambda _: True
-                    )
-                    async with _runner_test_client(runner) as client:
-                        body = {
-                            "type": "message",
-                            "role": "user",
-                            "model": "test",
-                            "content": [{"type": "input_text", "text": "retry"}],
-                            "input_id": claim.input_id,
-                            "retry_guard": claim.retry.model_dump(),
-                            "auto_retry": claim.retry.metadata.model_dump(),
-                            "input_admission_required": True,
-                            "input_admission_deadline": time.time() + 30,
-                        }
-                        task = asyncio.create_task(
-                            client.post(
-                                f"/v1/sessions/{journal.child}/events?stream=true", json=body
-                            )
-                        )
-                        try:
-                            await asyncio.wait_for(entered.wait(), 5)
-                            response = await client.post(
-                                f"/v1/sessions/{journal.child}/events",
-                                json={
-                                    **body,
-                                    "input_id": human_id,
-                                    "retry_guard": None,
-                                    "auto_retry": None,
-                                    "content": [
-                                        {"type": "input_text", "text": "new human request"}
-                                    ],
-                                },
-                            )
-                            assert response.status_code == 202
-                            assert journal.store.get_input(human_id) is None
-                            assert executed == []
-                        finally:
-                            release.set()
-                        assert (await asyncio.wait_for(task, 8)).status_code == 200
-                        await asyncio.wait_for(human_ran.wait(), 8)
-                        await poll_until_async(lambda: len(admissions) == 2, timeout_s=3)
-        finally:
-            release.set()
-            server.should_exit = True
-            await asyncio.wait_for(serving, 5)
-    assert len(executed) == 2 and executed[0][0] == claim.input_id and executed[1][0] == human_id
-    assert executed[0][1] != executed[1][1]
-    assert markers == [claim.retry.metadata, None]
-    human = journal.store.get_input(human_id)
-    assert human.state == "accepted" and human.turn_id == executed[1][1]
-    assert [admission.turn_id for admission in admissions] == [turn_id for _, turn_id in executed]
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 1
 
 
 @pytest.mark.asyncio
@@ -1130,7 +797,7 @@ async def test_refusal_marker_is_owned_by_its_turn_and_cleared_on_every_end(monk
 @pytest.mark.parametrize("outcome", ["accepted", "refused", "unknown", "superseded"])
 async def test_injection_reservation_releases_only_definite_refusal(db_uri, outcome):
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from tests.stores.test_subagent_retry_store import _journal
+    from tests.stores.test_subagent_retry_execution import _journal
 
     journal = _journal(db_uri, SqlAlchemyConversationStore(db_uri))
     async with _receiver(journal, True) as (receive, _resolve):
@@ -1185,7 +852,7 @@ async def test_live_injection_survives_long_turn_without_duplicate_delivery(
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests._helpers.live_server import reserve_port
     from tests._helpers.polling import poll_until_async
-    from tests.stores.test_subagent_retry_store import _journal
+    from tests.stores.test_subagent_retry_execution import _journal
 
     journal = _journal(db_uri, SqlAlchemyConversationStore(db_uri))
     main_id, followup_id = uuid4().hex, uuid4().hex
@@ -1388,7 +1055,7 @@ async def test_runner_posts_same_control_receipt_before_reply_and_recovers_lost_
 @pytest.mark.asyncio
 async def test_cancelled_admission_is_closed_before_next_human_can_start(db_uri):
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-    from tests.stores.test_subagent_retry_store import _journal
+    from tests.stores.test_subagent_retry_execution import _journal
 
     journal = _journal(db_uri, SqlAlchemyConversationStore(db_uri))
     journal.conversations.set_runner_id(journal.child, "receiver")
@@ -1486,6 +1153,6 @@ async def test_cancelled_admission_is_closed_before_next_human_can_start(db_uri)
     assert (
         control.input_id == new_id
         and control.turn_id == "new-human-turn"
-        and control.generation == 2
+        and control.generation == 1
     )
     assert journal.store.get_input(old_id).state == "closed"

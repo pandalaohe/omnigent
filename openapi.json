@@ -1976,42 +1976,6 @@
         "title": "ArtifactOpenRequestEvent",
         "type": "object"
       },
-      "AutoRetryMetadata": {
-        "additionalProperties": false,
-        "description": "Visible input correlation; execution still requires a trusted admission receipt.",
-        "properties": {
-          "attempt": {
-            "format": "int64",
-            "minimum": 1.0,
-            "title": "Attempt",
-            "type": "integer"
-          },
-          "chain_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Chain Id",
-            "type": "string"
-          },
-          "input_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Input Id",
-            "type": "string"
-          },
-          "of": {
-            "format": "int64",
-            "minimum": 1.0,
-            "title": "Of",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "chain_id",
-          "input_id",
-          "attempt",
-          "of"
-        ],
-        "title": "AutoRetryMetadata",
-        "type": "object"
-      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -8934,16 +8898,6 @@
       "MessageData": {
         "description": "Data for a message item (user or assistant).\n\n**Parameters**\n\n- `agent` \u2014 Agent name (required for assistant messages, absent for user). Serialized as `\"model\"` in JSON.",
         "properties": {
-          "auto_retry": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AutoRetryMetadata"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "content": {
             "description": "Heterogeneous content blocks, e.g. `[{\"type\": \"input_text\", \"text\": \"Hello\"}]`.",
             "items": {
@@ -17372,16 +17326,6 @@
       "SessionMessageItem": {
         "description": "`message` item as returned by `GET /v1/sessions/{id}/items`.\n\nMirrors `MessageData` field for field. The entity keeps the blocks\nas free-form dicts, so this variant spells out the typed block shape\ninstead of inheriting it.",
         "properties": {
-          "auto_retry": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AutoRetryMetadata"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "content": {
             "description": "Content blocks in order.",
             "items": {

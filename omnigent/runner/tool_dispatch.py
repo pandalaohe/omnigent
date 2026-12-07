@@ -15923,12 +15923,6 @@ def _format_async_task_item(payload: _JsonObject) -> str:
         placement_label = payload.get("placement_label")
         if isinstance(placement_label, str) and placement_label:
             target = f"{target} [{placement_label}]"
-        retry = payload.get("auto_retry")
-        if isinstance(retry, dict):
-            target += (
-                f" (automatic retries {retry.get('attempts')}/{retry.get('of')}: "
-                f"{retry.get('reason')})"
-            )
         if status == "completed":
             # A confirmed completion can overturn an optimistic cancellation the
             # parent was already told about; note the correction so the earlier
@@ -16207,7 +16201,7 @@ async def _cleanup_drained_subagent_work(
     :param payload: Drained inbox payload.
     :param server_client: HTTP client pointed at the Omnigent server, or
         ``None`` when the drain runs without server access.
-    :returns: Whether cleanup completed; pending final receipts keep the payload queued.
+    :returns: Whether cleanup completed.
     """
     if payload.get("type") != "sub_agent":
         return True
@@ -16219,25 +16213,6 @@ async def _cleanup_drained_subagent_work(
     work_id = payload.get("work_id")
     if not isinstance(work_id, str) or not work_id:
         return True
-    reference = payload.get("retry_final")
-    if isinstance(reference, dict):
-        if server_client is None:
-            return False
-        from omnigent.entities.subagent_retry import InboxOwnerFence
-
-        try:
-            owner = InboxOwnerFence.model_validate(reference.get("owner"))
-            response = await server_client.post(
-                f"/v1/sessions/{owner.parent_id}/retry-chains/{reference['chain_id']}/drain",
-                json={"owner": owner.model_dump(mode="json"), "result_id": reference["result_id"]},
-                timeout=5,
-            )
-            response.raise_for_status()
-            if response.json() is not True:
-                return False
-        except (httpx.HTTPError, ValueError, KeyError):
-            _logger.warning("Final sub-agent drain receipt pending; child=%s", child_id)
-            return False
     from omnigent.runner import subagent_work as _subagent_work
 
     entry = _subagent_work.get_subagent_work(child_id)

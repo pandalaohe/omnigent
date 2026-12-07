@@ -51,7 +51,6 @@ from fastapi import APIRouter, FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from omnigent.entities.conversation import AutoRetryMetadata
 from omnigent.entities.subagent_retry import InputExecutionReceipt
 from omnigent.errors import ErrorCode, HarnessTransportClosedError, OmnigentError
 from omnigent.inner.executor import (
@@ -301,9 +300,6 @@ class MessageEvent(BaseModel):
     content: str | list[dict[str, Any]]
     model: str
     previous_response_id: str | None = None
-    auto_retry: AutoRetryMetadata | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
     # Allow runner-side passthrough of CreateResponseRequest fields
     # (instructions, conversation, reasoning, context_management,
     # tools, plus the ignored-but-tolerated controls). Forwarded
@@ -601,7 +597,6 @@ class TurnContext:
         self._pending_input_claims: dict[str, asyncio.Future[InputExecutionReceipt]] = {}
         self._pending_steer_results: dict[str, asyncio.Future[tuple[bool | None, str | None]]] = {}
         self._dispatched_steer_keys: set[str] = set()
-        self.retry_input = False
         # In-band injections (steering, async completions) the
         # scaffold's ``message`` /events handler pushes here when
         # ``previous_response_id`` matches this turn. Subclass
@@ -885,17 +880,11 @@ class TurnContext:
         *,
         boundary: Literal[
             "receiver",
-            "native_reserve",
-            "native_accept",
-            "native_refuse",
             "native_delivery",
             "injection_reserve",
             "injection_accept",
             "injection_refuse",
         ] = "receiver",
-        native_turn_id: str | None = None,
-        native_reason: str | None = None,
-        native_detail: str | None = None,
         delivery_deadline: float | None = None,
     ) -> bool:
         from omnigent.entities.subagent_retry import InputExecutionClaim
@@ -912,12 +901,8 @@ class TurnContext:
                 claim=InputExecutionClaim(
                     input_id=input_id,
                     turn_id=self.response_id,
-                    retry=request.retry_guard,
                     admission_deadline=delivery_deadline or request.input_admission_deadline,
                     boundary=boundary,
-                    native_turn_id=native_turn_id,
-                    native_reason=native_reason,
-                    native_detail=native_detail,
                     delivery_attempt_id=(
                         request.delivery_attempt_id if boundary == "native_delivery" else None
                     ),
@@ -1985,7 +1970,7 @@ class HarnessApp:
                     "detail": self._steer_refusal_detail("no_active_turn"),
                 },
             )
-        if target_ctx.retry_input or not await self._admit_live_injection(request, target_ctx):
+        if not await self._admit_live_injection(request, target_ctx):
             return JSONResponse(
                 status_code=status.HTTP_409_CONFLICT,
                 content={
@@ -2066,18 +2051,12 @@ class HarnessApp:
         if request.delivery_mode == "steer":
             return await self._handle_strict_steer(request)
 
-        if request.retry_guard is not None and (
-            self._active_turn_ctx is not None and not self._active_turn_ctx.cancelled.is_set()
-        ):
-            return Response(status_code=status.HTTP_409_CONFLICT)
         if (
             request.previous_response_id is not None
             and request.previous_response_id in self._in_flight
             and not self._in_flight[request.previous_response_id].cancelled.is_set()
         ):
             ctx = self._in_flight[request.previous_response_id]
-            if ctx.retry_input:
-                return Response(status_code=status.HTTP_409_CONFLICT)
             if not await self._admit_live_injection(request, ctx):
                 return Response(status_code=status.HTTP_409_CONFLICT)
             ctx._push_injection(request)
@@ -2096,8 +2075,6 @@ class HarnessApp:
                         and self._active_turn_ctx is not None
                         and not self._active_turn_ctx.cancelled.is_set()
                     ):
-                        if request.retry_guard is not None or self._active_turn_ctx.retry_input:
-                            return Response(status_code=status.HTTP_409_CONFLICT)
                         if not await self._admit_live_injection(request, self._active_turn_ctx):
                             return Response(status_code=status.HTTP_409_CONFLICT)
                         self._active_turn_ctx._push_injection(request)
@@ -2138,7 +2115,6 @@ class HarnessApp:
                         session_id=session_id,
                     )
                     self._in_flight[response_id] = ctx
-                    ctx.retry_input = request.retry_guard is not None
                     self._active_turn_ctx = ctx
                     break
                 keep_warm_done = self._keep_warm_done
@@ -2360,19 +2336,12 @@ class HarnessApp:
         absolute_timeout = _TURN_ABSOLUTE_TIMEOUT_S
         # ``asyncio.timeout(None)`` is a no-op, so ``<= 0`` disables each.
         absolute_wd = asyncio.timeout(absolute_timeout if absolute_timeout > 0 else None)
-        attempts = (
-            1
-            if getattr(request, "retry_guard", None) is not None
-            else 1 + max(0, _WEDGED_TURN_RECOVERY_RETRIES)
-        )
+        attempts = 1 + max(0, _WEDGED_TURN_RECOVERY_RETRIES)
         idle_wd: asyncio.Timeout | None = None
         attempt = 0
         loop = asyncio.get_running_loop()
         try:
-            if getattr(request, "input_admission_required", False) and not (
-                request.retry_guard is not None
-                and getattr(self, "_startup_source", None) == "native"
-            ):
+            if getattr(request, "input_admission_required", False):
                 if not await ctx.claim_input_execution(request):
                     if request.input_stable_id:
                         # A sender's message (web, session, peer, wake, recovery) keeps

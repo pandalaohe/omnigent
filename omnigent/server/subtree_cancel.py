@@ -187,7 +187,6 @@ class SubtreeCancelCoordinator:
         host_registry: Any = None,
         peer_message_store: Any = None,
         scheduled_task_store: Any = None,
-        subagent_retry_admission: Any = None,
         startup_inputs: Any = None,
         host_load_inputs: Any = None,
         host_session_recoverer: Any = None,
@@ -202,7 +201,6 @@ class SubtreeCancelCoordinator:
         self._host_registry = host_registry
         self._peer_message_store = peer_message_store
         self._scheduled_task_store = scheduled_task_store
-        self._subagent_retry_admission = subagent_retry_admission
         self._startup_inputs = startup_inputs
         self._host_load_inputs = host_load_inputs
         self._host_session_recoverer = host_session_recoverer
@@ -219,7 +217,6 @@ class SubtreeCancelCoordinator:
         self,
         *,
         scheduled_task_store: Any = None,
-        subagent_retry_admission: Any = None,
         startup_inputs: Any = None,
         host_load_inputs: Any = None,
         host_session_recoverer: Any = None,
@@ -227,8 +224,6 @@ class SubtreeCancelCoordinator:
         """Attach runtime collaborators created after the coordinator is instantiated."""
         if scheduled_task_store is not None:
             self._scheduled_task_store = scheduled_task_store
-        if subagent_retry_admission is not None:
-            self._subagent_retry_admission = subagent_retry_admission
         if startup_inputs is not None:
             self._startup_inputs = startup_inputs
         if host_load_inputs is not None:
@@ -585,20 +580,7 @@ class SubtreeCancelCoordinator:
         return _codex_side_chat_thread_id(conv) is None
 
     async def _cleanup_server_queues(self, op: SubtreeCancelOp, member_ids: set[str]) -> None:
-        """Step 3: idempotent server-side queue, timer, retry, and reminder cleanups."""
-        # Close durable wake inputs & active retry chains for the whole subtree once.
-        retry_journal = (
-            getattr(self._subagent_retry_admission, "journal", None)
-            if self._subagent_retry_admission is not None
-            else None
-        )
-        if retry_journal is not None and hasattr(retry_journal, "close_for_subtree_cancel"):
-            await asyncio.to_thread(
-                retry_journal.close_for_subtree_cancel,
-                member_ids,
-                reason={"code": SUBTREE_CANCEL_REASON},
-            )
-
+        """Step 3: idempotent server-side queue, timer, and reminder cleanups."""
         now = int(time.time())
         for target in op.targets:
             tid = target.target_id

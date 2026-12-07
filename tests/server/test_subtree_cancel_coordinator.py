@@ -16,7 +16,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omnigent.entities import SessionPeerMessage
-from omnigent.entities.subagent_terminal import TerminalEnvelope
 from omnigent.host.frames import CAP_SUBTREE_CANCEL
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.subagent_work import (
@@ -42,7 +41,6 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.peer_message_store.sqlalchemy_store import SqlAlchemyPeerMessageStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-from omnigent.stores.subagent_retry_store.sqlalchemy_store import SqlAlchemySubagentRetryStore
 
 
 class _FakeRunnerRouter:
@@ -344,11 +342,10 @@ async def test_f1_f2_observe_idle_and_offline_runner_reconciliation(db_uri: str)
 
 @pytest.mark.asyncio
 async def test_f7_4_step3_cleanups_and_step5_target_settlement(db_uri: str) -> None:
-    """F-7.4: step 3 cancels queues/peers/timers/retries/markers; step 5 settles UI/labels/item."""
+    """F-7.4: step 3 cancels queues/peers/timers/markers; step 5 settles UI/labels/item."""
     conv_store = SqlAlchemyConversationStore(db_uri)
     peer_store = SqlAlchemyPeerMessageStore(db_uri)
     sched_store = SqlAlchemyScheduledTaskStore(db_uri)
-    retry_store = SqlAlchemySubagentRetryStore(db_uri)
 
     outsider = conv_store.create_conversation(title="outsider")
     root = conv_store.create_conversation(title="root")
@@ -432,27 +429,6 @@ async def test_f7_4_step3_cleanups_and_step5_target_settlement(db_uri: str) -> N
         session_id=child.id,
     )
 
-    owner = retry_store.claim_owner(root.id, "r1", expected_epoch=0)
-    assert owner is not None
-    inp_id = uuid4().hex
-    ctrl = retry_store.record_input(
-        child.id,
-        input_id=inp_id,
-        turn_id="t1",
-        expected_generation=0,
-        payload={"text": "work"},
-    )
-    assert ctrl is not None
-    term = TerminalEnvelope.from_data(
-        child.id,
-        parent_id=root.id,
-        status="failed",
-        data={"turn_id": "t1", "input_id": inp_id, "input_generation": ctrl.generation},
-        error={"code": "capacity", "message": "429"},
-    )
-    opened = retry_store.open_chain(term, owner=owner, limit=2, observed_at=100.0)
-    assert opened is not None and opened.chain is not None
-
     pending_id = pending_inputs.record(
         child.id, [{"type": "input_text", "text": "queued ui prompt"}]
     )
@@ -492,7 +468,6 @@ async def test_f7_4_step3_cleanups_and_step5_target_settlement(db_uri: str) -> N
                 runner_router=_FakeRunnerRouter({"r1": client}),
                 peer_message_store=peer_store,
                 scheduled_task_store=sched_store,
-                subagent_retry_admission=SimpleNamespace(journal=retry_store),
                 startup_inputs=startup_inputs,
                 host_load_inputs=host_load_inputs,
                 host_session_recoverer=recoverer,
@@ -523,9 +498,6 @@ async def test_f7_4_step3_cleanups_and_step5_target_settlement(db_uri: str) -> N
     active_ids = {t.id for t in sched_store.list_active()}
     assert timer_task.id not in active_ids
     assert auto_task.id in active_ids
-
-    chain_after = retry_store.get_chain(opened.chain.chain_id)
-    assert chain_after is not None and chain_after.retry_closed is True
 
     child_after = conv_store.get_conversation(child.id)
     assert child_after is not None
@@ -791,63 +763,14 @@ def test_f10_route_authorization_and_runner_ancestor_enforcement(
 
 
 @pytest.mark.asyncio
-async def test_s2_settlement_before_confirmed_and_sp3_dispatching_wake_closed(
-    db_uri: str,
-) -> None:
-    """S-2/SP-3: append failure keeps pending; retry is idempotent; dispatching wake closed."""
-    from omnigent.entities.subagent_retry import RetryOutcome
-    from omnigent.entities.subagent_terminal import TerminalEnvelope
-    from omnigent.stores.subagent_retry_store.sqlalchemy_store import SqlAlchemySubagentRetryStore
-
+async def test_s2_settlement_before_confirmed_retries_idempotently(db_uri: str) -> None:
+    """S-2: append failure keeps the target pending; the retry settles exactly once."""
     conv_store = SqlAlchemyConversationStore(db_uri)
-    retry_store = SqlAlchemySubagentRetryStore(db_uri)
     root = conv_store.create_conversation(title="root-s2")
     child = conv_store.create_conversation(
         title="child-s2", parent_conversation_id=root.id, kind="sub_agent"
     )
     assert conv_store.set_runner_id(root.id, "r-owner")
-    owner = retry_store.claim_owner(root.id, "r-owner", expected_epoch=0)
-    assert owner is not None
-    inp_id = uuid4().hex
-    ctrl = retry_store.record_input(
-        child.id,
-        input_id=inp_id,
-        turn_id="turn_s2_1",
-        expected_generation=0,
-        payload={"text": "work"},
-    )
-    assert ctrl is not None
-    term = TerminalEnvelope.from_data(
-        child.id,
-        parent_id=root.id,
-        status="failed",
-        data={"turn_id": "turn_s2_1", "input_id": inp_id, "input_generation": ctrl.generation},
-        error={"code": "transient", "message": "503"},
-    )
-    opened = retry_store.open_chain(term, owner=owner, limit=2, observed_at=100.0)
-    assert opened is not None and opened.chain is not None
-    final = retry_store.finalize(
-        opened.chain.chain_id,
-        owner=owner,
-        expected_version=opened.chain.version,
-        outcome=RetryOutcome(
-            status="failed",
-            reason="exhausted",
-            output="",
-            error={"code": "transient"},
-        ),
-        wake_payload={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": "final wake"}]},
-        },
-    )
-    assert final is not None
-    assert (
-        retry_store.record_inbox(opened.chain.chain_id, owner=owner, result_id=final.result_id)
-        is not None
-    )
-    claimed = retry_store.claim_input(final.notice_id, owner=owner)
-    assert claimed is not None and claimed.claimed and claimed.receipt.state == "dispatching"
 
     # Simulate transient failure on first append -> target must stay pending, fence stays active.
     orig_append = conv_store.append
@@ -863,15 +786,10 @@ async def test_s2_settlement_before_confirmed_and_sp3_dispatching_wake_closed(
     coord = SubtreeCancelCoordinator(
         conversation_store=conv_store,
         runner_router=_FakeRunnerRouter({}),
-        subagent_retry_admission=SimpleNamespace(journal=retry_store),
         wait_timeout_seconds=1.0,
     )
     first = await coord.request_cancel(root.id)
     assert first["state"] == "active"
-
-    # Claimed dispatching durable wake MUST have been closed by step-3 cleanup (SP-3).
-    wake_after = retry_store.get_input(final.notice_id)
-    assert wake_after is not None and wake_after.state == "closed"
 
     # Retry succeeds and appends the deterministic bounded notice exactly once.
     second = await coord.request_cancel(root.id)
@@ -880,48 +798,6 @@ async def test_s2_settlement_before_confirmed_and_sp3_dispatching_wake_closed(
     notice_items = [it for it in items if (it.response_id or "").startswith("sc_")]
     assert len(notice_items) == 1
     assert len(notice_items[0].response_id or "") <= 64
-
-    # Spec #3: cancelling ONLY a child must NOT close a wake addressed to its uncancelled parent.
-    child_only = conv_store.create_conversation(
-        title="child-only", parent_conversation_id=root.id, kind="sub_agent"
-    )
-    inp_id_2 = uuid4().hex
-    ctrl_2 = retry_store.record_input(
-        child_only.id,
-        input_id=inp_id_2,
-        turn_id="turn_s2_2",
-        expected_generation=0,
-        payload={"text": "work2"},
-    )
-    assert ctrl_2 is not None
-    term_2 = TerminalEnvelope.from_data(
-        child_only.id,
-        parent_id=root.id,
-        status="failed",
-        data={"turn_id": "turn_s2_2", "input_id": inp_id_2, "input_generation": ctrl_2.generation},
-        error={"code": "transient", "message": "503"},
-    )
-    opened_2 = retry_store.open_chain(term_2, owner=owner, limit=2, observed_at=200.0)
-    assert opened_2 is not None and opened_2.chain is not None
-    final_2 = retry_store.finalize(
-        opened_2.chain.chain_id,
-        owner=owner,
-        expected_version=opened_2.chain.version,
-        outcome=RetryOutcome(
-            status="failed",
-            reason="exhausted",
-            output="",
-            error={"code": "transient"},
-        ),
-        wake_payload={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": "parent wake"}]},
-        },
-    )
-    assert final_2 is not None
-    retry_store.close_for_subtree_cancel({child_only.id}, reason={"code": "subtree_cancelled"})
-    parent_wake = retry_store.get_input(final_2.notice_id)
-    assert parent_wake is not None and parent_wake.state == "prepared"
 
 
 @pytest.mark.asyncio

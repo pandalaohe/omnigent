@@ -417,9 +417,7 @@ async def _native_delivery_request(
             client, method, params, state, bridge_dir=bridge_dir
         )
     except CodexAppServerResponseError as error:
-        from omnigent.native.auto_retry import current_guard
-
-        if current_guard() is not None or not is_server_draining_error(error):
+        if not is_server_draining_error(error):
             raise
         log_input_event(
             _logger,
@@ -520,38 +518,6 @@ async def _native_delivery_request_once(
     bridge_dir: Path,
 ) -> CodexMessage | None:
     """Pair each RPC attempt with its result, including a rejected stale steer."""
-    from omnigent.harnesses.codex_native.bridge import record_retry_input
-    from omnigent.native.auto_retry import (
-        NativeRetryRejected,
-        claim_execution,
-        current_guard,
-        prepare_submission,
-    )
-
-    guard = current_guard()
-    if guard is not None:
-        current = read_bridge_state(bridge_dir)
-        prepare_submission(
-            bridge_dir,
-            native_idle=current is not None
-            and current.session_id == guard.session_id
-            and current.active_turn_id is None
-            and method == "turn/start",
-            text="retry" if params.get("input") == [{"type": "text", "text": "retry"}] else "",
-        )
-        # Supported by the checkout's pinned Codex 0.139.0 protocol.
-        params = {**params, "clientUserMessageId": guard.input_id}
-        await claim_execution()
-
-        try:
-            record_retry_input(
-                bridge_dir,
-                session_id=guard.session_id,
-                thread_id=state.thread_id,
-                input_id=guard.input_id,
-            )
-        except (OSError, ValueError) as exc:
-            raise NativeRetryRejected("native_retry_identity_unavailable") from exc
     attempt_id = uuid.uuid4().hex
     stage = _DELIVERY_STAGES[method]
     expected = params.get("expectedTurnId") if method == "turn/steer" else None
@@ -561,11 +527,7 @@ async def _native_delivery_request_once(
     # Only turn input carries an idempotency key; a shell command's receipt has
     # no userMessage item, so a lost shell ack stays ambiguous without a probe.
     client_message_id = (
-        (
-            guard.input_id
-            if guard is not None
-            else current_input_attributes().get("delivery_attempt_id")
-        )
+        current_input_attributes().get("delivery_attempt_id")
         if method in ("turn/start", "turn/steer")
         else None
     )
@@ -589,10 +551,6 @@ async def _native_delivery_request_once(
         async with asyncio.timeout(timeout):
             response = await client.request(method, params)
     except BaseException as exc:
-        from omnigent.native.auto_retry import abandon_submission
-
-        if not (isinstance(exc, CodexAppServerResponseError) and is_server_draining_error(exc)):
-            abandon_submission(bridge_dir)
         outcome = "rpc_error"
         if isinstance(exc, asyncio.CancelledError):
             outcome = "cancelled"
@@ -649,19 +607,6 @@ async def _native_delivery_request_once(
     else:
         turn_id = result.get("turnId") if result is not None else None
     native_turn_id = turn_id if isinstance(turn_id, str) and turn_id else None
-    if guard is not None and native_turn_id is not None:
-        from omnigent.native.auto_retry import settle_execution
-
-        try:
-            record_retry_input(
-                bridge_dir,
-                session_id=guard.session_id,
-                thread_id=state.thread_id,
-                input_id=guard.input_id,
-                turn_id=native_turn_id,
-            )
-        finally:
-            await settle_execution("accepted", turn_id=f"codex_{native_turn_id}")
     # A shell command's ack is empty; its turn arrives later via turn/started.
     accepted = native_turn_id is not None or method == "thread/shellCommand"
     log_input_event(
@@ -1719,21 +1664,11 @@ class CodexNativeExecutor(Executor):
                             if started_state is not None:
                                 self._record_owned_turn(started_state)
                     except _CodexStrictSteerRefused as exc:
-                        from omnigent.native.auto_retry import abandon_submission
-
-                        abandon_submission(self._bridge_dir)
                         refusal_code = exc.reason
                         error_msg = exc.detail
                         undelivered = True
                         preserve_session = True
                     except Exception as exc:
-                        from omnigent.native.auto_retry import (
-                            NativeRetryRejected,
-                            abandon_submission,
-                        )
-
-                        abandon_submission(self._bridge_dir)
-
                         settings_update_failed = isinstance(exc, _CodexNativeSettingsUpdateFailed)
                         if isinstance(exc, _CodexNativeSettingsUpdateFailed):
                             exc = exc.error
@@ -1745,9 +1680,7 @@ class CodexNativeExecutor(Executor):
                                 )
                             undelivered = True
                             preserve_session = True
-                        if isinstance(exc, NativeRetryRejected):
-                            refusal_code, undelivered = exc.reason, True
-                        elif isinstance(exc, InjectionDeliveryAmbiguous):
+                        if isinstance(exc, InjectionDeliveryAmbiguous):
                             startup_failure = _CODEX_DELIVERY_UNCONFIRMED_FAILURE
                             delivery_unconfirmed = True
                         elif isinstance(exc, _CodexNativeInputUndelivered):
@@ -1826,18 +1759,6 @@ class CodexNativeExecutor(Executor):
                         await client.close()
             break
         if error_msg is not None:
-            if undelivered:
-                from omnigent.native.auto_retry import abandon_submission, settle_execution
-
-                native_reason = (
-                    startup_failure.code if startup_failure else refusal_code
-                ) or "launch_refused"
-                abandon_submission(self._bridge_dir, native_reason)
-                await settle_execution(
-                    "refused",
-                    reason=native_reason,
-                    detail=error_msg,
-                )
             self._abandoned_turn_state = self._current_owned_turn()
             yield ExecutorError(
                 message=error_msg,

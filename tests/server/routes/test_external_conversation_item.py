@@ -24,7 +24,6 @@ def test_external_parser_does_not_admit_caller_retry_markers(marker) -> None:
         },
     )
     parsed = _parse_external_conversation_item(body)
-    assert parsed.data.auto_retry is None
     assert "auto_retry" not in parsed.data.model_dump()
     assert body.data["item_data"]["auto_retry"] == marker
 

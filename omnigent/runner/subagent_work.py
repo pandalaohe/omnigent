@@ -24,7 +24,6 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
-from omnigent.entities.subagent_retry import InboxOwnerFence, RetryFinal
 from omnigent.entities.subagent_terminal import (
     EMPTY_SUBAGENT_RESULT_ITEM,
     RESULT_IDENTITY_LABEL_PREFIX,
@@ -251,9 +250,6 @@ class _SubagentWorkEntry:
     recovered: bool = False
     parent_turn_consumed: bool = False
     terminal: TerminalEnvelope | None = None
-    retry_chain_id: str | None = None
-    retry_owner: InboxOwnerFence | None = None
-    retry_final: RetryFinal | None = None
     child_start_reported: bool = False
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
@@ -283,7 +279,6 @@ class _SubagentDeliveryAck:
     delivered_now: bool
     reason: str
     chain_id: str | None = None
-    pending: asyncio.Task[_SubagentDeliveryAck] | None = None
 
 
 @dataclasses.dataclass(eq=False)
@@ -1486,10 +1481,9 @@ async def _recover_subagent_results_from_server(
         if status not in _SUBAGENT_TERMINAL_STATUSES and not interrupted:
             continue
         existing = get_subagent_work(child_id)
-        if (
-            existing is not None
-            and (existing.status != "waiting" or existing.retry_chain_id is not None)
-        ) or (child_id in _drained_delivered_subagent_results):
+        if (existing is not None and existing.status != "waiting") or (
+            child_id in _drained_delivered_subagent_results
+        ):
             continue
         labels = child.get("labels")
         label_map = labels if isinstance(labels, dict) else {}
@@ -1948,7 +1942,7 @@ def _deliver_subagent_completion(
             delivered_now=False,
             reason=_SUBAGENT_DELIVERY_ALREADY_DELIVERED,
         )
-    if entry.retry_final is None and _is_quiet_output(entry.output):
+    if _is_quiet_output(entry.output):
         entry.delivered = True
         entry.delivered_result_key = result_key
         _remember_terminal_identity(entry)
@@ -1992,18 +1986,6 @@ def _deliver_subagent_completion(
         payload["terminal"] = entry.terminal.model_dump(mode="json")
         if entry.terminal.identity_diagnostic is not None:
             payload["identity_diagnostic"] = entry.terminal.identity_diagnostic
-    if entry.retry_final is not None and entry.retry_owner is not None:
-        payload["auto_retry"] = {
-            "chain_id": entry.retry_final.chain_id,
-            "attempts": entry.retry_final.attempts,
-            "of": entry.retry_final.limit,
-            "reason": entry.retry_final.outcome.reason,
-        }
-        payload["retry_final"] = {
-            "chain_id": entry.retry_final.chain_id,
-            "result_id": entry.retry_final.result_id,
-            "owner": entry.retry_owner.model_dump(mode="json"),
-        }
     if entry.corrected_status is not None:
         payload["corrected_status"] = entry.corrected_status
     held = _held_successions.get(entry.parent_session_id)

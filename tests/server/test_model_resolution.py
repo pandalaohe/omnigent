@@ -529,11 +529,6 @@ async def test_sdk_turn_delivery_acknowledges_even_when_launched_model_write_fai
     )
     monkeypatch.setattr(orchestration, "_is_native_terminal_session", lambda _c: False)
 
-    async def _noop_async(*_a, **_kw):
-        return None
-
-    monkeypatch.setattr(orchestration, "claim_retry_forward", _noop_async)
-
     def _make_store(set_labels_fn):
         store = MagicMock()
 

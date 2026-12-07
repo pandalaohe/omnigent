@@ -525,12 +525,6 @@ from omnigent.server.subagent_activity import (
     record_claude_subagent_return,
     record_subagent_activity,
 )
-from omnigent.server.subagent_retry_admission import (
-    active_final_dispatch,
-    active_retry_dispatch,
-    claim_retry_forward,
-    native_retry_marker,
-)
 from omnigent.server.user_preferences_store import read_worktree_path_template
 from omnigent.session_default_modes import (
     SPEED_TIER_LABEL_KEY,
@@ -6274,47 +6268,6 @@ async def _persist_external_conversation_item_unlocked(
         if item.idempotency_key is not None
         else None
     )
-    saved_marker = (
-        existing.data.auto_retry
-        if existing is not None and isinstance(existing.data, MessageData)
-        else None
-    )
-    correlated_retry = body.data.get("input_id") is not None
-    if saved_marker is not None or correlated_retry:
-        if not (
-            isinstance(item.data, MessageData)
-            and item.data.role == "user"
-            and not item.data.is_meta
-            and item.idempotency_key is not None
-            and _message_text(item.data.content) == "retry"
-        ):
-            raise OmnigentError("Invalid native retry echo", code=ErrorCode.INVALID_INPUT)
-        marker = saved_marker
-        if correlated_retry:
-            if existing is not None and (
-                saved_marker is None or saved_marker.input_id != body.data["input_id"]
-            ):
-                raise OmnigentError("Native source input changed", code=ErrorCode.CONFLICT)
-            marker = await asyncio.to_thread(
-                native_retry_marker,
-                conversation_store,
-                session_id,
-                body.data["input_id"],
-                body.data.get("input_turn_id"),
-                body.data["source_id"].strip(),
-                body.data.get("item_data", {}).get("auto_retry"),
-            )
-            if existing is not None and saved_marker != marker:
-                raise OmnigentError("Native source input changed", code=ErrorCode.CONFLICT)
-        assert marker is not None
-        supplied_marker = body.data.get("item_data", {}).get("auto_retry")
-        if supplied_marker is not None and supplied_marker != marker.model_dump(mode="json"):
-            raise OmnigentError("Native retry marker changed", code=ErrorCode.INVALID_INPUT)
-        item = item.model_copy(
-            update={"data": item.data.model_copy(update={"auto_retry": marker})}
-        )
-        if existing is not None and not existing.matches_native_replay(item, exact_source=True):
-            raise OmnigentError("Native source data changed", code=ErrorCode.CONFLICT)
     if "recovery_after" in body.data:
         after = body.data["recovery_after"]
         historical = item.model_copy(update={"native_recovery": True, "recovery_after": after})
@@ -6399,27 +6352,14 @@ async def _persist_external_conversation_item_unlocked(
         # to the oldest entry, except for Kiro, whose prompt text is exact.
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
-        if item.data.auto_retry is not None:
-            pending_id = pending_inputs.pending_id_for_stable_id(
-                session_id, item.data.auto_retry.input_id
-            )
-            matched = pending_inputs.MatchedDrain(
-                matched=pending_inputs.resolve(session_id, pending_id, hold=True)
-                if pending_id is not None
-                else None,
-                skipped=[],
-                match_method="input_id",
-            )
-        else:
-            native_agent = _native_coding_agent_for_session(conv)
-            matched = pending_inputs.resolve_matching_text(
-                session_id,
-                text,
-                hold=True,
-                claude_commands=native_agent is not None
-                and native_agent.harness == "claude-native",
-                expired_receipts=expired_receipts,
-            )
+        native_agent = _native_coding_agent_for_session(conv)
+        matched = pending_inputs.resolve_matching_text(
+            session_id,
+            text,
+            hold=True,
+            claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            expired_receipts=expired_receipts,
+        )
         drained = matched.matched
         match_method = matched.match_method
         original_held = [*matched.skipped, *matched.uncertain]
@@ -6451,7 +6391,6 @@ async def _persist_external_conversation_item_unlocked(
                 drained is None
                 and match_method
                 not in ("attachment_attempt", "unattributed_claim", "expired_receipt")
-                and item.data.auto_retry is None
                 and not agent_message_candidate
                 and not _is_kiro_native_session(conv)
             ):
@@ -7468,19 +7407,14 @@ async def _settle_undelivered_native_input(
     if drained.dismissed:
         pending_inputs.release(session_id, drained)
         return True
-    # A restored automatic retry keeps its completed transcript row and retry marker.
-    restored_auto_retry = (
-        drained.auto_retry is not None and not uncertain and delivery_error is None
-    )
     item = NewConversationItem(
         type="message",
         response_id=response_id or generate_task_id(),
-        status="completed" if restored_auto_retry else "failed",
+        status="failed",
         data=MessageData(
             role="user",
             content=drained.content,
             user_authored=True,
-            auto_retry=None if uncertain else drained.auto_retry,
         ),
         created_by=drained.created_by,
         stable_id=drained.stable_id
@@ -7836,7 +7770,6 @@ def _build_skipped_native_items(
                     role="user",
                     content=skipped.content,
                     user_authored=True,
-                    auto_retry=skipped.auto_retry,
                 ),
                 created_by=skipped.created_by,
                 stable_id=uuid.uuid5(
@@ -10953,10 +10886,6 @@ async def _persist_native_terminal_failure(
     :param failure_context: Normalized cause metadata from the runner's ensure response.
     :returns: Store-assigned id of the consumed user message item.
     """
-    if active_retry_dispatch() is not None or active_final_dispatch() is not None:
-        from omnigent.server.subagent_retry_admission import RetryDispatchRefused
-
-        raise RetryDispatchRefused("launch_refused")
     turn_id = generate_task_id()
     user_item = _build_new_item(body, turn_id, created_by=created_by)
     persisted_items = await asyncio.to_thread(
@@ -11200,8 +11129,6 @@ def _build_native_terminal_message_event(
     raw_delivery_mode = body.data.get("delivery_mode")
     if raw_delivery_mode in ("queue", "steer"):
         event["delivery_mode"] = raw_delivery_mode
-    if data.auto_retry is not None:
-        event["auto_retry"] = data.auto_retry.model_dump(mode="json")
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -11384,7 +11311,6 @@ async def _forward_native_terminal_message(
             from omnigent.harnesses.claude_native.bridge import MESSAGE_READINESS_TIMEOUT_S
 
             forward_timeout = max(forward_timeout, MESSAGE_READINESS_TIMEOUT_S)
-        await claim_retry_forward(session_id, event, deadline=forward_deadline)
         forward_timeout += 5.0
         if before_forward is not None:
             await before_forward()
@@ -11559,11 +11485,6 @@ async def _persist_session_event(
     :returns: The store-assigned item id.
     """
     import uuid
-
-    if active_retry_dispatch() is not None or active_final_dispatch() is not None:
-        from omnigent.server.subagent_retry_admission import RetryDispatchRefused
-
-        raise RetryDispatchRefused("not_forwarded")
 
     turn_id = f"turn_{uuid.uuid4().hex}"
     item = _build_new_item(body, turn_id)
@@ -12071,8 +11992,6 @@ async def _forward_event_to_runner(
     item = item.model_copy(update={"replaces_pending_id": startup_input_id})
     sdk_peer = body.data.get("peer_delivery") is not None
     approval_notice = body.data.get("_approval_notice") is True
-    retry_guard = active_retry_dispatch()
-    final_input = active_final_dispatch()
     annotation_lookup = getattr(conversation_store, "annotation_receipt_for_item", None)
     annotation_pending = bool(
         startup_input_id is not None
@@ -12114,21 +12033,15 @@ async def _forward_event_to_runner(
             ):
                 raise HTTPException(409, "Startup input owner changed")
             persisted_items = [canonical]
-        elif sdk_peer or approval_notice or retry_guard is not None or final_input is not None:
+        elif sdk_peer or approval_notice:
             # Undelivered peer/approval-notice inputs stay out of conversation history so
             # SDK recovery never replays queued or retired notices.
             persisted_items = [
                 ConversationItem(
-                    id=retry_guard.input_id
-                    if retry_guard
-                    else (
-                        final_input.input_id
-                        if final_input
-                        else (
-                            str(body.data.get("stable_id") or item.stable_id or turn_id)
-                            if approval_notice
-                            else body.data["peer_delivery"]["attempt_id"]
-                        )
+                    id=(
+                        str(body.data.get("stable_id") or item.stable_id or turn_id)
+                        if approval_notice
+                        else body.data["peer_delivery"]["attempt_id"]
                     ),
                     type=item.type,
                     response_id=turn_id,
@@ -12165,9 +12078,7 @@ async def _forward_event_to_runner(
         if (
             persisted.response_id != PENDING_INPUT_RESPONSE_ID
             and not persisted.deduplicated
-            and not (
-                sdk_peer or approval_notice or retry_guard is not None or final_input is not None
-            )
+            and not (sdk_peer or approval_notice)
         ):
             await asyncio.to_thread(
                 session_live_state.observe_reply_transcript, session_id, persisted
@@ -12724,7 +12635,6 @@ async def _forward_event_to_runner(
         forward_deadline = runner_body.get(
             "input_admission_deadline"
         ) or _input_admission_deadline(body.data)
-        await claim_retry_forward(session_id, runner_body, deadline=forward_deadline)
         _forward_resp = await runner_client.post(
             f"/v1/sessions/{session_id}/workflow-control"
             if body.workflow_run_id is not None
@@ -12752,15 +12662,7 @@ async def _forward_event_to_runner(
             from omnigent.server.subtree_cancel import is_runner_subtree_cancelled_response
 
             if is_runner_subtree_cancelled_response(_forward_resp):
-                if retry_guard is not None:
-                    from omnigent.server.subagent_retry_admission import RetryDispatchRefused
-
-                    raise RetryDispatchRefused("subtree_cancelled")
                 raise _RunnerSubtreeCancelled(persisted_items[0].id if persisted_items else None)
-            if retry_guard is not None:
-                from omnigent.server.subagent_retry_admission import RetryDispatchRefused
-
-                raise RetryDispatchRefused("runner_refused")
             if startup_context is not None:
                 startup_context.forward_rejected = True
             if sdk_peer or startup_attempt is not None:
@@ -12845,8 +12747,6 @@ async def _forward_event_to_runner(
         if (
             not sdk_peer
             and not approval_notice
-            and retry_guard is None
-            and final_input is None
             and startup_attempt is None
             and not (startup_context is not None and startup_context.recovery_id is not None)
         ):
@@ -13734,9 +13634,6 @@ async def _dispatch_session_event_to_runner_impl(
                     notice_item=body.data.get("runtime_notice") is True,
                     background_titles_enabled=background_titles_enabled,
                     admission_id=usage_admission["admission_id"] if usage_admission else None,
-                    auto_retry=(
-                        guard.metadata if (guard := active_retry_dispatch()) is not None else None
-                    ),
                     peer_message_id=(
                         peer_message_id
                         if isinstance(peer_message_id := body.data.get("peer_message_id"), str)

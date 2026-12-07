@@ -2901,7 +2901,6 @@ def create_app(
         await archive_close_coordinator.start()
         subtree_cancel_coordinator.bind_runtime(
             scheduled_task_store=getattr(app_inst.state, "scheduled_task_store", None),
-            subagent_retry_admission=getattr(app_inst.state, "subagent_retry_admission", None),
             startup_inputs=getattr(app_inst.state, "startup_inputs", None),
             host_load_inputs=getattr(app_inst.state, "host_load_inputs", None),
             host_session_recoverer=getattr(app_inst.state, "host_session_recoverer", None),

@@ -105,25 +105,8 @@ function readConfig() {
   }
 }
 
-function nativeRetryAdmission(config, request) {
+function nativePromptAdmission(config, request) {
   if (!config?.bridgeDir || !config?.autoRetryPython) return null;
-  if (request.action === "prompt" && request.text !== "retry") {
-    const target = path.join(config.bridgeDir, "auto-retry-intervention.json");
-    const temporary = `${target}.${crypto.randomBytes(8).toString("hex")}.tmp`;
-    const value = JSON.stringify({ id: crypto.randomBytes(16).toString("hex") });
-    try {
-      fs.writeFileSync(temporary, value, { mode: 0o600 });
-      fs.renameSync(temporary, target);
-    } catch (_error) {
-      try {
-        fs.writeFileSync(target, value, { flag: "r+" });
-        fs.truncateSync(target, Buffer.byteLength(value));
-      }
-      catch (_error) { fs.utimesSync(target, new Date(), new Date()); }
-    } finally {
-      try { fs.unlinkSync(temporary); } catch (_error) {}
-    }
-  }
   // -P keeps the child's workspace (possibly an omnigent checkout) off sys.path.
   const result = spawnSync(config.autoRetryPython, [
     "-P", "-m", "omnigent.native.auto_retry", "--bridge-dir", config.bridgeDir,
@@ -131,7 +114,7 @@ function nativeRetryAdmission(config, request) {
     input: JSON.stringify({ ...request, session_id: config.sessionId }),
     encoding: "utf8", timeout: 5000, windowsHide: true,
   });
-  if (result.status !== 0) throw new Error("native_retry_admission_unavailable");
+  if (result.status !== 0) throw new Error("native_prompt_admission_unavailable");
   return JSON.parse(result.stdout);
 }
 
@@ -3766,7 +3749,7 @@ module.exports = function (pi) {
     streamingMessageOrdinal = 0;
     // Pin the status response_id for this agent loop through agent_end.
     turnStatusResponseId = `pi-${Date.now()}-${++sequence}`;
-    nativeRetryAdmission(config, { action: "status", turn_id: turnStatusResponseId, idle: false });
+    nativePromptAdmission(config, { action: "status", turn_id: turnStatusResponseId, idle: false });
     turnInputId = null;
     await postEvent(config, {
       type: "external_session_status",
@@ -3784,7 +3767,7 @@ module.exports = function (pi) {
     const endResponseId =
       turnStatusResponseId ?? `pi-${Date.now()}-${++sequence}`;
     const endInputId = turnInputId;
-    nativeRetryAdmission(config, { action: "status", turn_id: endResponseId, idle: true });
+    nativePromptAdmission(config, { action: "status", turn_id: endResponseId, idle: true });
     const result = turnResult;
     const drainedHistory = compacting ? Promise.resolve(true) : history.flush();
     clearPendingInterrupt();
@@ -3966,16 +3949,10 @@ module.exports = function (pi) {
   pi.on("input", async (event, ctx) => {
     rememberContext(ctx);
     try {
-      nextInputAdmission = nativeRetryAdmission(config, { action: "prompt", text: event?.text ?? "" });
+      nextInputAdmission = nativePromptAdmission(config, { action: "prompt" });
     } catch (error) {
       ctx?.ui?.notify?.(error.message, "error");
       nextInputAdmission = null;
-      if (event?.text === "retry") return { action: "handled" };
-    }
-    if (nextInputAdmission?.block) {
-      ctx?.ui?.notify?.(nextInputAdmission.reason, "info");
-      nextInputAdmission = null;
-      return { action: "handled" };
     }
     setOmnigentStatus(config, ctx, "running");
     const text = event && typeof event.text === "string" ? event.text : "";
@@ -4020,10 +3997,9 @@ module.exports = function (pi) {
         ? `timestamp:${message.timestamp}` : `callback:${++sequence}`;
       const sourceId = boundedSourceId(`pi:user:${identity}:${fingerprint(text)}`);
       if (postedMessages.has(sourceId)) return;
-      const autoRetry = nextInputAdmission?.auto_retry;
       const nativeGeneration = nextInputAdmission?.native_generation;
       nextInputAdmission = null;
-      turnInputId = autoRetry?.input_id ?? sourceId;
+      turnInputId = sourceId;
       await postEvent(config, {
         type: "external_session_status",
         data: {
@@ -4035,12 +4011,7 @@ module.exports = function (pi) {
         {
           response_id: `pi-consumed-user-${identity}:${fingerprint(text)}`,
           item_type: "message",
-          ...(autoRetry ? { input_id: autoRetry.input_id, input_turn_id: turnStatusResponseId } : {}),
-          item_data: {
-            role: "user",
-            content: [{ type: "input_text", text }],
-            ...(autoRetry ? { stable_id: autoRetry.input_id, auto_retry: autoRetry } : {}),
-          },
+          item_data: { role: "user", content: [{ type: "input_text", text }] },
         },
         sourceId,
         { onAccepted: () => postedMessages.add(sourceId) },

@@ -14,8 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omnigent.entities import Agent, Conversation
-from omnigent.entities.subagent_retry import InputExecutionClaim, RetryExecutionGuard
-from omnigent.entities.subagent_terminal import TerminalEnvelope
+from omnigent.entities.subagent_retry import InputExecutionClaim
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.child_approvals import OfferTicket
 from omnigent.server.child_session_recovery import _restorable
@@ -32,7 +31,6 @@ from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.server_config import StartupAdmissionPolicy
 from omnigent.server.startup_admission import StartupAdmission
-from omnigent.server.subagent_retry_admission import SubagentRetryAdmission
 from omnigent.server.subtree_cancel import (
     parse_wake_generation,
     strip_client_cancel_keys,
@@ -346,71 +344,19 @@ async def test_f7_3_approval_offer_dropped_when_prepared_before_cancel(db_uri: s
     assert delivered is False
 
 
-def test_f7_5_retry_admission_and_execution_write_refuse_fenced_lineage(db_uri: str) -> None:
-    """F-7.5: both SubagentRetryAdmission._check and _execution_write refuse fenced lineage."""
+def test_f7_5_execution_write_refuses_fenced_lineage(db_uri: str) -> None:
+    """F-7.5: the journal's execution write refuses a fenced lineage."""
     conv_store = SqlAlchemyConversationStore(db_uri)
     retry_store = SqlAlchemySubagentRetryStore(db_uri)
     parent = conv_store.create_conversation(title="parent")
     child = conv_store.create_conversation(title="child", parent_conversation_id=parent.id)
     assert conv_store.set_runner_id(parent.id, "r1")
-    owner = retry_store.claim_owner(parent.id, "r1", expected_epoch=0)
-    assert owner is not None
-    input_id = uuid4().hex
-    control = retry_store.record_input(
-        child.id,
-        input_id=input_id,
-        turn_id="turn_1",
-        expected_generation=0,
-        payload={"text": "work"},
-    )
-    assert control is not None
-    terminal = TerminalEnvelope.from_data(
-        child.id,
-        parent_id=parent.id,
-        status="failed",
-        data={
-            "turn_id": "turn_1",
-            "input_id": input_id,
-            "input_generation": control.generation,
-        },
-        error={"code": "capacity", "message": "429"},
-    )
-    opened = retry_store.open_chain(
-        terminal,
-        owner=owner,
-        limit=2,
-        observed_at=100.0,
-    )
-    assert opened is not None and opened.chain is not None
-    chain = opened.chain
 
     # Fence the subtree via install.
     conv_store.install_subtree_cancel(parent.id)
 
-    admission = SubagentRetryAdmission(
-        journal=retry_store,
-        conversations=conv_store,
-        host_store=SimpleNamespace(),  # type: ignore[arg-type]
-        host_registry=SimpleNamespace(),  # type: ignore[arg-type]
-    )
-    check = admission._check(chain)
-    assert check.ready is False
-    assert check.reason == "child_retired"
-
-    retry_input_id = uuid4().hex
     claim = InputExecutionClaim(
-        input_id=retry_input_id,
-        turn_id="turn_retry_1",
-        admission_deadline=9999999999.0,
-        retry=RetryExecutionGuard(
-            chain_id=chain.chain_id,
-            input_id=retry_input_id,
-            owner=owner,
-            expected_turn_id=chain.expected_turn_id,
-            expected_input_generation=chain.expected_input_generation,
-            attempt=1,
-            of=2,
-        ),
+        input_id=uuid4().hex, turn_id="turn_1", admission_deadline=9999999999.0
     )
     receipt = retry_store.admit_execution(child.id, claim, runner_id="r1")
     assert receipt.accepted is False

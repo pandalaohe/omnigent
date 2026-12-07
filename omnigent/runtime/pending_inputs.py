@@ -120,7 +120,6 @@ from typing import Any, Literal
 from cachetools import TTLCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities.conversation import AutoRetryMetadata
 from omnigent.inner.native_attachments import (
     ATTACHMENT_MARKER_STRIP_PATTERN,
     attachment_delivery_identity,
@@ -269,7 +268,6 @@ class DrainedInput:
     admission_id: str | None = None
     uncertain: bool = False
     injected_prefix: str | None = None
-    auto_retry: AutoRetryMetadata | None = None
     last_runner_renewal: float | None = None
     runner_claim_id: str | None = None
     sending_since_ms: int | None = None
@@ -365,7 +363,6 @@ class _Entry:
     lifecycle_response_id: str | None = None
     admission_id: str | None = None
     injected_prefix: str | None = None
-    auto_retry: AutoRetryMetadata | None = None
     peer_message_id: str | None = None
     runtime_notice: bool = False
     notice_item: bool = False
@@ -457,7 +454,6 @@ def record(
     background_titles_enabled: bool = True,
     admission_id: str | None = None,
     injected_prefix: str | None = None,
-    auto_retry: AutoRetryMetadata | None = None,
     runner_managed: bool = False,
     native_harness: str | None = None,
     peer_message_id: str | None = None,
@@ -486,8 +482,6 @@ def record(
         directly as the persisted item's id so the store-level append is
         idempotent across client retries. ``None`` for clients that do not
         send one.
-    :param auto_retry: Trusted marker from retry admission or a saved input;
-        its input id must equal ``stable_id``.
     :param notice_item: The message is a runtime notice; a text-matched
         mirror persists with ``MessageData.runtime_notice``.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
@@ -496,8 +490,6 @@ def record(
     runner lease, evict the oldest of those entries. Held entries and entries
     with a runner lease settle through their respective owners.
     """
-    if auto_retry is not None and auto_retry.input_id != stable_id:
-        raise ValueError("Automatic input metadata requires its stable input id")
     with _lock:
         _evict_stale_locked(conversation_id, _now())
         # If a live entry already carries this stable_id, return its pending_id
@@ -516,7 +508,6 @@ def record(
             background_titles_enabled=background_titles_enabled,
             admission_id=admission_id,
             injected_prefix=injected_prefix,
-            auto_retry=auto_retry,
             last_runner_renewal=_now() if runner_managed else None,
             native_harness=native_harness,
             peer_message_id=peer_message_id,
@@ -618,7 +609,6 @@ def _can_dismiss(entry: _Entry) -> bool:
         and not entry.interrupted
         and not entry.dismissed
         and not entry.runtime_notice
-        and entry.auto_retry is None
         and entry.peer_message_id is None
     )
 
@@ -1176,7 +1166,6 @@ def resolve_oldest_for_mirrored_text(
                 if not entry.held
                 and not entry.interrupted
                 and not entry.dismissed
-                and entry.auto_retry is None
                 and entry.last_runner_renewal is None
             ),
             None,
@@ -1282,7 +1271,6 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         lifecycle_response_id=drained.lifecycle_response_id,
         admission_id=drained.admission_id,
         injected_prefix=drained.injected_prefix,
-        auto_retry=drained.auto_retry,
         last_runner_renewal=drained.last_runner_renewal,
         runner_claim_id=drained.runner_claim_id,
         sending_since_ms=drained.sending_since_ms,
@@ -1485,7 +1473,6 @@ def resolve_matching_text(
                     entry.delivery_attempt_id == attempt_id
                     and entry.runner_claim_id is not None
                     and not entry.held
-                    and entry.auto_retry is None
                     and _attachment_count(entry.content) > 0
                     and (
                         _matches_forwarded_blocks(
@@ -1517,7 +1504,6 @@ def resolve_matching_text(
             and attachment_delivery is None
             and any(
                 not entry.held
-                and entry.auto_retry is None
                 and _is_late_claimed_entry(entry, now)
                 and any(
                     _matches_late_claim_text(entry, exact, bare)
@@ -1532,7 +1518,6 @@ def resolve_matching_text(
             (pid, entry)
             for pid, entry in entries.items()
             if not entry.held
-            and entry.auto_retry is None
             and not _is_late_claimed_entry(entry, now)
             and (not late_claim_echo or entry.runner_claim_id is not None)
             and (
@@ -1731,11 +1716,6 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
                 **({"received": True} if _agent_received(entry) else {}),
                 **({"can_dismiss": True} if _can_dismiss(entry) else {}),
                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
-                **(
-                    {"auto_retry": entry.auto_retry.model_dump(mode="json")}
-                    if entry.auto_retry is not None
-                    else {}
-                ),
             }
             for entry in entries.values()
             if not entry.interrupted and not entry.dismissed
@@ -1768,7 +1748,6 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         lifecycle_response_id=entry.lifecycle_response_id,
         admission_id=entry.admission_id,
         injected_prefix=entry.injected_prefix,
-        auto_retry=entry.auto_retry,
         peer_message_id=entry.peer_message_id,
         runtime_notice=entry.runtime_notice,
         notice_item=entry.notice_item,

@@ -10,28 +10,22 @@ from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
-from omnigent.db.subagent_retry import (
-    SqlRetryChain,
-    SqlRetryControl,
-    SqlRetryFinal,
-    SqlRetryInput,
-    SqlRetryOwner,
-    SqlRetryTerminal,
-)
+from omnigent.db.subagent_retry import SqlRetryControl, SqlRetryInput
 from omnigent.db.utils import _build_alembic_config, get_or_create_engine
-from omnigent.entities.subagent_retry import RetryOutcome
-from omnigent.entities.subagent_terminal import TerminalEnvelope
+from omnigent.entities.subagent_retry import InputExecutionClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.subagent_retry_store.sqlalchemy_store import SqlAlchemySubagentRetryStore
 
-_MODELS = (
-    SqlRetryOwner,
-    SqlRetryControl,
-    SqlRetryChain,
-    SqlRetryTerminal,
-    SqlRetryInput,
-    SqlRetryFinal,
-)
+# Tables the revision creates; only the first two survive at head (a85c20261207).
+_CREATED_TABLES = {
+    "subagent_retry_owners",
+    "subagent_retry_controls",
+    "subagent_retry_chains",
+    "subagent_retry_terminals",
+    "subagent_retry_inputs",
+    "subagent_retry_finals",
+}
+_MODELS = (SqlRetryControl, SqlRetryInput)
 _MIGRATION = "omnigent.db.migrations.versions.a51c20261029_add_subagent_retry_journal"
 
 
@@ -49,15 +43,14 @@ def test_upgrade_is_additive_and_matches_registered_metadata(db_uri):
         command.upgrade(config, "a51c20261029")
         command.upgrade(config, "a51c20261029")
         inspector = sa.inspect(engine)
-        assert set(inspector.get_table_names()) - before == {
-            model.__tablename__ for model in _MODELS
-        }
+        assert set(inspector.get_table_names()) - before == _CREATED_TABLES
         for model in _MODELS:
             assert next(iter(model.__table__.primary_key.columns.keys())) == "workspace_id"
             assert {
                 column["name"] for column in inspector.get_columns(model.__tablename__)
             } == set(model.__table__.c.keys())
-            assert not inspector.get_foreign_keys(model.__tablename__)
+        for table in _CREATED_TABLES:
+            assert not inspector.get_foreign_keys(table)
         with engine.connect() as connection:
             assert (
                 connection.scalar(sa.select(users.c.id).where(users.c.id == "preserved"))
@@ -72,33 +65,12 @@ def test_downgrade_refuses_any_retained_journal_table(db_uri, model):
     engine = get_or_create_engine(db_uri)
     config = _build_alembic_config(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
-    parent = conversations.create_conversation(runner_id="owner")
+    parent = conversations.create_conversation()
     child = conversations.create_conversation(parent_conversation_id=parent.id)
+    assert conversations.set_runner_id(child.id, "receiver")
     store = SqlAlchemySubagentRetryStore(db_uri)
-    owner = store.claim_owner(parent.id, "owner", expected_epoch=0)
-    input_id = uuid4().hex
-    store.record_input(
-        child.id,
-        input_id=input_id,
-        turn_id="failed-turn",
-        expected_generation=0,
-        payload={"text": "original"},
-    )
-    terminal = TerminalEnvelope.from_data(
-        child.id,
-        parent_id=parent.id,
-        status="failed",
-        data={"turn_id": "failed-turn", "input_id": input_id, "input_generation": 1},
-        error={"message": "retained error"},
-    )
-    chain = store.open_chain(terminal, owner=owner, limit=3, observed_at=100).chain
-    store.finalize(
-        chain.chain_id,
-        owner=owner,
-        expected_version=chain.version,
-        outcome=RetryOutcome(status="failed", reason="host_offline", output="retained result"),
-        wake_payload={"type": "message", "data": {"role": "user", "content": []}},
-    )
+    claim = InputExecutionClaim(input_id=uuid4().hex, turn_id="failed-turn")
+    assert store.admit_execution(child.id, claim, runner_id="receiver").accepted
     # Leave one real receipt family populated to exercise every guard branch.
     with engine.begin() as connection:
         for other in _MODELS:
@@ -131,7 +103,7 @@ def test_migration_upgrade_compiles_for_supported_backends(backend):
     with Operations.context(context):
         importlib.import_module(_MIGRATION).upgrade()
     sql = output.getvalue()
-    assert sql.count("CREATE TABLE") == 6
+    assert sql.count("CREATE TABLE") == len(_CREATED_TABLES)
     assert "UNIQUE (workspace_id, child_id, root_turn_id)" in sql
     assert "UNIQUE (workspace_id, chain_id, kind, attempt)" in sql
     assert "DROP " not in sql and "ALTER TABLE" not in sql

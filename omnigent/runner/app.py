@@ -3116,7 +3116,7 @@ def create_runner_app(
     _desync_terminalized: dict[str, int] = {}
     app.state.desync_terminalized = _desync_terminalized
     _background_tasks: set[asyncio.Task[Any]] = set()
-    _input_execution_claims: dict[tuple[str, str], tuple[object, float, str, str | None]] = {}
+    _input_execution_claims: dict[tuple[str, str], tuple[float, str, str | None]] = {}
     _pending_input_executions: dict[tuple[str, str], InputExecutionClaim] = {}
     _abandoned_input_executions: dict[tuple[str, str], InputExecutionClaim] = {}
     # Refused receiver claims of live turns: (session id, turn id, input id).
@@ -3148,9 +3148,6 @@ def create_runner_app(
                 result.raise_for_status()
                 if result.json().get("state") in {"accepted", "rejected", "closed"}:
                     _control_receipts.pop((target, input_id), None)
-                    retry_runtime = getattr(app.state, "subagent_retry_runtime", None)
-                    if retry_runtime is not None:
-                        await retry_runtime.observe_control(target)
             except (httpx.HTTPError, KeyError, ValueError, RuntimeError):
                 # Keep the same receipt for the next input/reconnect boundary.
                 continue
@@ -3196,7 +3193,6 @@ def create_runner_app(
             _pending_input_executions.pop(key, None)
             expected = _input_execution_claims.get(key)
             if expected == (
-                claim.retry,
                 claim.admission_deadline,
                 claim.kind,
                 claim.workflow_answer_digest,
@@ -3355,12 +3351,11 @@ def create_runner_app(
         result = InputExecutionReceipt(reason="input_identity_conflict")
         if (
             expected is not ...
-            and frame.claim.retry == expected[0]
-            and frame.claim.admission_deadline == expected[1]
+            and frame.claim.admission_deadline == expected[0]
             and frame.claim.turn_id == _live_response_id.get(session_id)
         ):
             claim = frame.claim.model_copy(
-                update={"kind": expected[2], "workflow_answer_digest": expected[3]}
+                update={"kind": expected[1], "workflow_answer_digest": expected[2]}
             )
             _pending_input_executions[key] = claim
             while True:
@@ -3376,13 +3371,13 @@ def create_runner_app(
                     result = InputExecutionReceipt(
                         state="pending", reason="input_admission_unavailable"
                     )
-                if result.reason != "control_pending" or time.time() >= expected[1]:
+                if result.reason != "control_pending" or time.time() >= expected[0]:
                     break
                 await asyncio.sleep(0.05)
             while result.state == "pending":
                 # Query the original attempt while its receiver is still waiting.
                 # Closing early would fence a valid in-flight admission write.
-                expired = time.time() >= expected[1]
+                expired = time.time() >= expected[0]
                 result = await _resolve_receiver_input(session_id, claim, close=expired)
                 if result.state != "pending" or expired:
                     break
@@ -3451,7 +3446,7 @@ def create_runner_app(
                     peer is not None
                     and peer["attempt_id"] == frame.claim.input_id
                     and expected is not ...
-                    and expected[2] == "ordinary"
+                    and expected[1] == "ordinary"
                     and closed is not None
                     and closed.kind == "human"
                     and closed.state == "closed"
@@ -8571,22 +8566,15 @@ def create_runner_app(
         """Give a buffered ordinary message a fresh consumption budget when it runs.
 
         The earlier forward's admission deadline was consumed by the queue wait.
-        Only ordinary frames are refreshed: a retry or wake keeps its own
-        deadline, so retry budgets never relax across a continuation turn.
+        Only ordinary frames are refreshed: a recovered input keeps its own deadline.
         """
-        if (
-            body.get("input_admission_required") is not True
-            or body.get("retry_guard") is not None
-            or body.get("_final_wake") is True
-            or body.get("recovered") is True
-        ):
+        if body.get("input_admission_required") is not True or body.get("recovered") is True:
             return
         deadline = time.time() + _BUFFERED_INPUT_ADMISSION_TIMEOUT_S
         body["input_admission_deadline"] = deadline
         input_id = body.get("input_id")
         if isinstance(input_id, str) and input_id:
             _input_execution_claims[(conv_id, input_id)] = (
-                None,
                 deadline,
                 "ordinary",
                 body.get("workflow_answer_digest"),
@@ -8621,7 +8609,7 @@ def create_runner_app(
                         else None
                     )
                     original_digest = (
-                        expectation[3]
+                        expectation[2]
                         if expectation is not None
                         else (original or _turn_message_bodies.get(conv_id, {})).get(
                             "workflow_answer_digest"
@@ -10577,7 +10565,6 @@ def create_runner_app(
         error: Mapping[str, object] | None = None,
         recovered: bool = False,
         terminal: TerminalEnvelope | None = None,
-        _retry_bypass: bool = False,
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
     ) -> _SubagentDeliveryAck:
@@ -10605,59 +10592,6 @@ def create_runner_app(
                 recovered=recovered
                 or (identity_data is not None and identity_data.get("recovered") is True),
             )
-        retry_runtime = getattr(app.state, "subagent_retry_runtime", None)
-        if retry_runtime is not None and not _retry_bypass:
-            retry_runtime.on_delivered = _settle_member_obligation_for_child
-
-            async def accept() -> _SubagentDeliveryAck:
-                assert retry_runtime is not None
-                if only_if_work_id is not None and (
-                    entry is None or entry.work_id != only_if_work_id
-                ):
-                    return _SubagentDeliveryAck(entry, False, False, "superseded_dispatch")
-                try:
-                    accepted = await retry_runtime.accept_terminal(
-                        terminal,
-                        output,
-                        parent_harness=_session_harness_name(entry.parent_session_id)
-                        if entry
-                        else None,
-                    )
-                except (httpx.HTTPError, ValueError, RuntimeError, OSError):
-                    if entry is not None:
-                        entry.recovery_result = (status, result_key, output)
-                        entry.terminal = terminal
-                    _logger.warning(
-                        "Retry terminal acknowledgement unavailable; child=%s", child_session_id
-                    )
-                    return _SubagentDeliveryAck(entry, False, False, "retry_state_unavailable")
-                if accepted is not None:
-                    if accepted.reason == "missing_parent_inbox" and not reported_by_server:
-                        _post_untracked_subagent_terminal_soon(
-                            child_session_id,
-                            status=status,
-                            output=output,
-                            terminal=terminal,
-                            require_parent=True,
-                        )
-                    return accepted
-                return _mark_subagent_terminal_and_wake(
-                    child_session_id,
-                    status=status,
-                    output=output,
-                    result_key=result_key,
-                    reported_by_server=reported_by_server,
-                    only_if_work_id=entry.work_id if entry else only_if_work_id,
-                    terminal=terminal,
-                    _retry_bypass=True,
-                    confirmed_completion=confirmed_completion,
-                    confirmed_cancellation=confirmed_cancellation,
-                )
-
-            task = asyncio.create_task(accept())
-            _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
-            return _SubagentDeliveryAck(entry, False, False, "pending", pending=task)
         ack = mark_subagent_work_terminal(
             child_session_id,
             status=status,
@@ -10948,7 +10882,6 @@ def create_runner_app(
                 child_session_id, work_id=entry.work_id, remember_drained_delivery=True
             )
 
-    app.state.retry_final_delivered = _settle_member_obligation_for_child
     _subagent_recovery = build_subagent_recovery(
         app,
         _background_tasks=_background_tasks,
@@ -11924,8 +11857,6 @@ def create_runner_app(
             harness_body["_cancel_generation"] = cancel_gen
         for admission_field in (
             "input_admission_required",
-            "retry_guard",
-            "auto_retry",
             "input_admission_deadline",
             "strict_native_steer",
             "expected_native_turn_id",
@@ -13190,19 +13121,13 @@ def create_runner_app(
                 if (
                     event_body.get("input_admission_required") is True
                     and execution is not None
-                    and execution[0] is None
-                    and execution[2] == "ordinary"
-                    and execution[1] <= time.time()
+                    and execution[1] == "ordinary"
+                    and execution[0] <= time.time()
                 ):
                     # Queue wait and harness setup are outside the consumption attempt.
                     deadline = time.time() + _BUFFERED_INPUT_ADMISSION_TIMEOUT_S
                     event_body["input_admission_deadline"] = deadline
-                    _input_execution_claims[execution_key] = (
-                        None,
-                        deadline,
-                        "ordinary",
-                        execution[3],
-                    )
+                    _input_execution_claims[execution_key] = (deadline, "ordinary", execution[2])
                 _notice_check_body = {
                     k: event_body[k]
                     for k in ("pending_id", "delivery_attempt_id", "_approval_notice_claim_id")
@@ -14998,20 +14923,11 @@ def create_runner_app(
                     )
             execution_claim = None
             if message_body.get("input_admission_required") is True:
-                from omnigent.entities.subagent_retry import RetryExecutionGuard
-
                 input_id = message_body.get("input_id")
                 if not isinstance(input_id, str) or not input_id:
                     return JSONResponse(
                         status_code=422, content={"error": "missing_input_identity"}
                     )
-                retry_guard = (
-                    RetryExecutionGuard.model_validate(message_body["retry_guard"])
-                    if message_body.get("retry_guard") is not None
-                    else None
-                )
-                if retry_guard is not None and conversation_id in _active_turns:
-                    return JSONResponse(status_code=409, content={"error": "retry_receiver_busy"})
                 deadline = message_body.get("input_admission_deadline")
                 if not isinstance(deadline, (float, int)) or isinstance(deadline, bool):
                     return JSONResponse(
@@ -15020,11 +14936,8 @@ def create_runner_app(
                 execution_claim = (
                     (conversation_id, input_id),
                     (
-                        retry_guard,
                         deadline,
-                        "wake"
-                        if message_body.get("_final_wake") is True
-                        else ("recovery" if message_body.get("recovered") is True else "ordinary"),
+                        "recovery" if message_body.get("recovered") is True else "ordinary",
                         message_body.get("workflow_answer_digest"),
                     ),
                 )
@@ -16282,8 +16195,6 @@ def create_runner_app(
                         reported_by_server=True,
                         terminal_data=data if isinstance(data, dict) else None,
                     )
-            if delivery_ack is not None and delivery_ack.pending is not None:
-                delivery_ack = await asyncio.shield(delivery_ack.pending)
             if delivery_ack is not None:
                 settled = delivery_ack.entry
                 if (
@@ -17764,9 +17675,6 @@ def create_runner_app(
             if not async_task.done():
                 async_task.cancel()
             dropped.append({"kind": "async", "id": handle_id, "label": async_task.get_name()})
-        retry_runtime = getattr(app.state, "subagent_retry_runtime", None)
-        if retry_runtime is not None:
-            await retry_runtime.succeed_parent(session_id, target_session_id)
         return JSONResponse(
             status_code=200,
             content={"status": "rekeyed", "dropped": dropped, "moved_timers": moved_timers},
@@ -17787,17 +17695,12 @@ def create_runner_app(
         _deliver_retained_subagent_results(session_id)
         if held:
             entries = [
-                entry
-                for entry in list_subagent_work(session_id)
-                if entry.completed_at is not None and entry.retry_chain_id is None
+                entry for entry in list_subagent_work(session_id) if entry.completed_at is not None
             ]
             if entries:
                 _wake_for_delivered_result(
                     max(entries, key=lambda entry: entry.completed_at or 0.0)
                 )
-        retry_runtime = getattr(app.state, "subagent_retry_runtime", None)
-        if retry_runtime is not None:
-            await retry_runtime.recover_parent(session_id)
         return JSONResponse(
             status_code=200,
             content={"status": "released", "delivered": len(held)},
