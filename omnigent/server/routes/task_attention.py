@@ -23,7 +23,11 @@ from omnigent.server.routes._auth_helpers import is_session_owner, require_user
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.task_board.models import ReportError
 from omnigent.server.task_board.references import ItemRef, parse_ref
-from omnigent.server.task_board.settings import PersonalAttentionSettings, ProjectAttentionSettings
+from omnigent.server.task_board.settings import (
+    ProjectAttentionSettings,
+    StoredPersonalAttentionSettings,
+    parse_stored_attention,
+)
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import TaskBoardStore
@@ -127,12 +131,10 @@ def get_attention_actor(
     return Actor(f"key:{key}" if key else f"user:{owner}")
 
 
-def personal_settings(request: Request, owner: str) -> PersonalAttentionSettings:
+def personal_settings(request: Request, owner: str) -> StoredPersonalAttentionSettings:
     store = getattr(request.app.state, "user_preferences_store", None)
     envelope = store.get(owner) if store is not None else None
-    return PersonalAttentionSettings.model_validate(
-        (envelope or {}).get("settings", {}).get("attention", {})
-    )
+    return parse_stored_attention((envelope or {}).get("settings", {}).get("attention", {}))
 
 
 def _project(

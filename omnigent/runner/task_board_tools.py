@@ -495,33 +495,12 @@ async def execute_digest_tool(
             return json.dumps({"error": "sys_digest write actions require a session id"})
         assert headers is not None
 
-        current_resp = await server_client.get("/v1/me/attention/settings", timeout=_TIMEOUT_S)
-        if current_resp.is_error:
-            return _error_payload(current_resp)
-        current_data = current_resp.json()
-        personal = current_data.get("personal") if isinstance(current_data, dict) else None
-        existing = (
-            [d for d in personal.get("digests", []) if isinstance(d, dict)]
-            if isinstance(personal, dict) and isinstance(personal.get("digests"), list)
-            else []
-        )
-
         if action == "upsert":
             incoming = dict(args["digest"])
             target_id = str(incoming["id"])
-            updated_list: list[dict[str, Any]] = []
-            replaced = False
-            for entry in existing:
-                if entry.get("id") == target_id:
-                    updated_list.append(incoming)
-                    replaced = True
-                else:
-                    updated_list.append(entry)
-            if not replaced:
-                updated_list.append(incoming)
             patch_resp = await server_client.patch(
                 "/v1/me/preferences/attention",
-                json={"value": {"digests": updated_list}},
+                json={"value": {}, "attention_digest_upsert": incoming},
                 headers=headers,
                 timeout=_TIMEOUT_S,
             )
@@ -541,30 +520,9 @@ async def execute_digest_tool(
 
         # action == "delete"
         target_id = str(args["id"])
-        remaining = [entry for entry in existing if entry.get("id") != target_id]
-        if len(remaining) == len(existing):
-            # Enforce server-side root-session authorization even when id is absent.
-            auth_check = await server_client.patch(
-                "/v1/me/preferences/attention",
-                json={"value": {}},
-                headers=headers,
-                timeout=_TIMEOUT_S,
-            )
-            if auth_check.is_error:
-                return _error_payload(auth_check)
-            return json.dumps(
-                {
-                    "error": {
-                        "code": "not_found",
-                        "path": "id",
-                        "message": "Digest not found",
-                    },
-                    "status_code": 404,
-                }
-            )
         patch_resp = await server_client.patch(
             "/v1/me/preferences/attention",
-            json={"value": {"digests": remaining}},
+            json={"value": {}, "attention_digest_delete": target_id},
             headers=headers,
             timeout=_TIMEOUT_S,
         )

@@ -1335,8 +1335,9 @@ def _adapt_unbound_call(
             )
 
             action = validate_digest_arguments(arguments)
-            kind = ToolKind.READ if action in DIGEST_READ_ACTIONS else ToolKind.OTHER
-            return ToolIntent(kind, name, digest, context)
+            if action in DIGEST_READ_ACTIONS:
+                return ToolIntent(ToolKind.READ, name, digest, context)
+            return ToolIntent(ToolKind.OTHER, name, digest, context, detail="internal-operational")
         if name in _OPERATIONAL_TOOLS:
             return ToolIntent(ToolKind.OTHER, name, digest, context)
         if name in _QUESTION_TOOLS:
@@ -5043,8 +5044,12 @@ def decide_tier(tier: PermissionTier, intent: ToolIntent, rules: RelaxedRules) -
             return TierDecision(Verdict.ASK, intent.detail or "Command requires one-time approval")
         # User-chosen ask / accept-edits tiers.
         if tier == "ask":
+            if intent.detail == "internal-operational":
+                return TierDecision(Verdict.ALLOW)
             return TierDecision(Verdict.ASK, "This tool call needs one-time approval")
         if tier == "accept-edits":
+            if intent.detail == "internal-operational":
+                return TierDecision(Verdict.ALLOW)
             bound_targets = tuple(p for p in (target, intent.source) if p is not None)
             if (
                 intent.kind == ToolKind.EDIT

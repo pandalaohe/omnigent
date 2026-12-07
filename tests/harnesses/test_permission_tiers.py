@@ -490,14 +490,24 @@ def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:
         ),
         ("sys_attention", {"action": "coordinator_claim", "project": "p1"}),
         ("sys_attention", {"action": "coordinator_release", "project": "p1"}),
-        ("sys_digest", {"action": "upsert", "digest": sample_digest}),
-        ("sys_digest", {"action": "delete", "id": "morning"}),
     ):
         assert decision("ask", tool_name, write_args).action == Verdict.ASK
         assert decision("plan", tool_name, write_args).action == Verdict.DENY
         assert decision("accept-edits", tool_name, write_args).action == Verdict.ASK
         assert decision("auto", tool_name, write_args).action == Verdict.ALLOW
         assert decision("full", tool_name, write_args).action == Verdict.ALLOW
+
+    for write_args in (
+        {"action": "upsert", "digest": sample_digest},
+        {"action": "delete", "id": "morning"},
+    ):
+        intent = adapt_tool_call("sys_digest", write_args, posix_host())
+        assert intent.kind == ToolKind.OTHER
+        assert decision("plan", "sys_digest", write_args).action == Verdict.DENY
+        assert decision("ask", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("accept-edits", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("auto", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("full", "sys_digest", write_args).action == Verdict.ALLOW
 
     for tool_name, bad_args in (
         ("sys_task", {"action": "get"}),

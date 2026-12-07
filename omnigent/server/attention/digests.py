@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Sequence
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import (
     SqlTaskBoardAttention,
     SqlTaskBoardAttentionEvent,
-    normalize_uuid,
+    SqlTaskBoardSource,
     workspace_scope,
 )
 from omnigent.entities import Conversation
@@ -31,9 +32,11 @@ from omnigent.server.routes._sessions.helpers import (
     _inherited_placement,
 )
 from omnigent.server.routes.sessions.routes_peer import (
+    _SUCCESSOR_MAX_HOPS,
+    SUCCEEDED_BY_LABEL_KEY,
     effective_owner_id,
-    resolve_succeeded_by,
 )
+from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.schedule import host_ownership_key
 from omnigent.server.task_board.models import OPEN_PROGRESS, utc_timestamp
 from omnigent.server.task_board.references import ItemRef, SessionRef, parse_ref
@@ -42,6 +45,8 @@ from omnigent.server.task_board.settings import (
     PersonalAttentionSettings,
     ProjectAttentionSettings,
     compute_next_digest_run,
+    digest_config_snapshot,
+    personal_delivery_snapshot,
 )
 from omnigent.stores import ConversationStore
 from omnigent.stores.inbox_item_store import InboxItemStore
@@ -51,12 +56,15 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import TaskBoardStore
 from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
 MAX_DIGEST_INBOX_BODY_BYTES = 12 * 1024
 MAX_DIGEST_SESSION_TEXT_LEN = MAX_DELIVERY_TEXT_LEN
-_MAX_OCCURRENCE_CATCHUP_STEPS = 512
+_MAX_OCCURRENCE_SEARCH_STEPS = 64
+_MAX_OCCURRENCE_TAIL_STEPS = 16
+_MAX_DEDUPE_KEY_BYTES = 128
 
 OwnedHostsFn = Callable[[Sequence[str]], Awaitable[Collection[str]]]
 
@@ -134,6 +142,25 @@ class RenderedDigest:
         }
 
 
+def _safe_uuid(value: str | None) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return uuid_to_bytes(value).hex()
+    except InvalidUuidError:
+        return None
+
+
+def _digest_dedupe_key(prefix: str, digest_id: str, occurrence: float) -> str:
+    """Return a deterministic occurrence dedupe key within the 128-byte column limit."""
+    occ_int = int(occurrence)
+    raw = f"{prefix}:{digest_id}:{occ_int}"
+    if len(raw.encode("utf-8")) <= _MAX_DEDUPE_KEY_BYTES:
+        return raw
+    hashed = hashlib.sha256(digest_id.encode("utf-8")).hexdigest()[:32]
+    return f"{prefix}#sha256:{hashed}:{occ_int}"
+
+
 def _is_live_session(conv: Conversation | None) -> bool:
     return (
         conv is not None
@@ -152,7 +179,7 @@ def _is_owned_session(
     if conv is None or conversation_store is None:
         return False
     if permission_store is None:
-        return True
+        return owner == RESERVED_USER_LOCAL
     actual = effective_owner_id(conv, conversation_store, permission_store)
     if actual is None:
         return owner == RESERVED_USER_LOCAL
@@ -167,7 +194,7 @@ def _owned_live_session(
 ) -> Conversation | None:
     if conversation_store is None:
         return None
-    normalized = normalize_uuid(session_id)
+    normalized = _safe_uuid(session_id)
     if normalized is None:
         return None
     conv = conversation_store.get_conversation(normalized)
@@ -184,14 +211,28 @@ def _follow_owned_successor(
     conversation_store: ConversationStore | None,
     permission_store: PermissionStore | None,
 ) -> str | None:
+    """Follow ``omnigent.succeeded_by`` only across sessions owned by ``owner``."""
     if conversation_store is None:
         return None
-    normalized = normalize_uuid(session_id)
-    if normalized is None:
+    current = _safe_uuid(session_id)
+    if current is None:
         return None
-    resolved = resolve_succeeded_by(conversation_store, normalized)
-    conv = _owned_live_session(owner, resolved, conversation_store, permission_store)
-    return conv.id if conv is not None else None
+    seen = {current}
+    for _ in range(_SUCCESSOR_MAX_HOPS + 1):
+        conv = conversation_store.get_conversation(current)
+        if conv is None or not _is_owned_session(
+            owner, conv, conversation_store, permission_store
+        ):
+            return None
+        successor_raw = (conv.labels or {}).get(SUCCEEDED_BY_LABEL_KEY)
+        if not isinstance(successor_raw, str) or not successor_raw:
+            return conv.id if _is_live_session(conv) else None
+        successor = _safe_uuid(successor_raw)
+        if successor is None or successor in seen:
+            return None
+        seen.add(successor)
+        current = successor
+    return None
 
 
 def _effective_host_id(
@@ -214,9 +255,12 @@ def _project_for_owner(
 ) -> Any | None:
     if project_store is None:
         return None
-    project = project_store.get(project_id, user_id=owner)
+    normalized = _safe_uuid(project_id)
+    if normalized is None:
+        return None
+    project = project_store.get(normalized, user_id=owner)
     if project is None and owner == RESERVED_USER_LOCAL:
-        project = project_store.get(project_id, user_id=None)
+        project = project_store.get(normalized, user_id=None)
     return project
 
 
@@ -259,30 +303,82 @@ def resolve_digest_target(
     return None, None, True
 
 
-def due_occurrence(digest: DigestSettings, now: float) -> float | None:
+def _effective_anchor(digest: DigestSettings) -> float | None:
+    if digest.schedule_anchor_at is not None:
+        return digest.schedule_anchor_at
+    if digest.next_run_at is not None:
+        return digest.next_run_at
+    return digest.last_run_at
+
+
+def due_occurrence(
+    digest: DigestSettings,
+    now: float,
+    *,
+    raise_on_search_error: bool = False,
+) -> float | None:
     """Return the latest scheduled occurrence ``<= now`` when ``digest`` is due, else ``None``."""
     if digest.paused:
         return None
+    anchor = _effective_anchor(digest)
     if digest.next_run_at is not None:
         occ = digest.next_run_at
         if occ > now:
             return None
     elif digest.last_run_at is not None:
-        nxt = compute_next_digest_run(digest.schedule, after=digest.last_run_at)
+        nxt = compute_next_digest_run(
+            digest.schedule,
+            after=digest.last_run_at,
+            anchor=anchor,
+            raise_on_search_error=raise_on_search_error,
+        )
         if nxt is None or nxt > now:
             return None
         occ = nxt
     else:
         return None
 
-    # Collapse any missed occurrences during downtime into the latest occurrence <= now.
-    latest = occ
-    for _ in range(_MAX_OCCURRENCE_CATCHUP_STEPS):
-        nxt = compute_next_digest_run(digest.schedule, after=latest)
-        if nxt is None or nxt > now:
+    # Fast path when no extra occurrences were missed during downtime.
+    nxt = compute_next_digest_run(
+        digest.schedule,
+        after=occ,
+        anchor=anchor,
+        raise_on_search_error=raise_on_search_error,
+    )
+    if nxt is None or nxt > now:
+        return occ
+
+    # Bounded binary search finds the exact latest occurrence <= now across arbitrary downtime.
+    lo = nxt
+    hi = now
+    for _ in range(_MAX_OCCURRENCE_SEARCH_STEPS):
+        if hi - lo < 1.0:
             break
-        latest = nxt
-    return latest
+        mid = lo + (hi - lo) / 2.0
+        cand = compute_next_digest_run(
+            digest.schedule,
+            after=mid,
+            anchor=anchor,
+            raise_on_search_error=raise_on_search_error,
+        )
+        if cand is not None and cand <= now:
+            lo = cand
+        else:
+            hi = mid
+
+    for _ in range(_MAX_OCCURRENCE_TAIL_STEPS):
+        step = compute_next_digest_run(
+            digest.schedule,
+            after=lo,
+            anchor=anchor,
+            raise_on_search_error=raise_on_search_error,
+        )
+        if step is None or step > now:
+            return lo
+        lo = step
+    if raise_on_search_error:
+        raise RRuleSearchError("Could not establish latest due digest occurrence")
+    return lo
 
 
 def _max_non_none(*values: float | None) -> float | None:
@@ -291,7 +387,7 @@ def _max_non_none(*values: float | None) -> float | None:
 
 
 def _item_closed_at(item: dict[str, Any]) -> float | None:
-    for key in ("progressUpdated", "omnigent.ai:closedSeen", "updated"):
+    for key in ("progressUpdated", "omnigent.ai:closedSeen"):
         raw = item.get(key)
         if isinstance(raw, str) and raw:
             try:
@@ -309,13 +405,7 @@ def _item_waiting_since(item: dict[str, Any]) -> float | None:
             try:
                 return utc_timestamp(since)
             except ValueError:
-                pass
-    updated = item.get("updated")
-    if isinstance(updated, str) and updated:
-        try:
-            return utc_timestamp(updated)
-        except ValueError:
-            return None
+                return None
     return None
 
 
@@ -476,7 +566,12 @@ def render_digest(
 
     def read_attention(
         session: Session,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, float], dict[tuple[str, str], float]]:
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[str, float],
+        dict[tuple[str, str], float],
+        set[str],
+    ]:
         att_rows = session.scalars(
             select(SqlTaskBoardAttention).where(
                 *task_board_store._scope(SqlTaskBoardAttention, owner)
@@ -518,9 +613,17 @@ def render_digest(
             prev = latest_any.get(ref_key)
             if prev is None or ftime > prev:
                 latest_any[ref_key] = ftime
-        return annotations, latest_any, latest_by_kind
+        existing_sources = set(
+            session.scalars(
+                select(SqlTaskBoardSource.source_id).where(
+                    *task_board_store._scope(SqlTaskBoardSource, owner),
+                    SqlTaskBoardSource.source_id != "",
+                )
+            )
+        )
+        return annotations, latest_any, latest_by_kind, existing_sources
 
-    annotations, latest_any_event, latest_event_by_kind = task_board_store._read(
+    annotations, latest_any_event, latest_event_by_kind, existing_sources = task_board_store._read(
         "read_digest_attention", read_attention
     )
 
@@ -544,6 +647,11 @@ def render_digest(
     else:
         committed_items, partial = task_board_store.read_committed(owner, scope_sources)
 
+    if scope_sources is not None:
+        missing_sources = scope_sources - existing_sources
+        if missing_sources:
+            partial = sorted(set(partial) | missing_sources)
+
     partial_set = set(partial)
     by_ref = {f"{item['omnigent.ai:source']}/{item['uid']}": item for item in committed_items}
 
@@ -551,7 +659,7 @@ def render_digest(
     session_cache: dict[str, Conversation | None] = {}
 
     def lookup_session(sid: str) -> Conversation | None:
-        normalized = normalize_uuid(sid)
+        normalized = _safe_uuid(sid)
         if normalized is None:
             return None
         if normalized not in session_cache:
@@ -691,7 +799,6 @@ def render_digest(
             reason_times["starred"] = _max_non_none(
                 data["star_at"],
                 latest_event_by_kind.get((ref_key, "star")),
-                data["updated_at"],
             )
 
         if "watched" in include_set and data["watch"]:
@@ -714,9 +821,8 @@ def render_digest(
         )
         session_waiting = bool(conversation and conversation.pending_elicitation_count and opened)
         if "waiting_on_me" in include_set and not snoozed and (item_waiting or session_waiting):
-            reason_times["waiting_on_me"] = _max_non_none(
-                _item_waiting_since(item) if item_waiting and item is not None else None,
-                conversation.updated_at if session_waiting and conversation is not None else None,
+            reason_times["waiting_on_me"] = (
+                _item_waiting_since(item) if item_waiting and item is not None else None
             )
 
         interval = settings.get("stall_after_minutes", 120) * 60
@@ -760,11 +866,18 @@ def render_digest(
         if not reason_times:
             continue
 
-        if cutoff is not None:
+        if not digest.unseen_only:
+            item_cutoff = None
+        elif isinstance(parsed, ItemRef) and parsed.source_id in digest.partial_cutoffs:
+            item_cutoff = digest.partial_cutoffs[parsed.source_id]
+        else:
+            item_cutoff = cutoff
+
+        if item_cutoff is not None:
             qualifying = {
                 reason: since
                 for reason, since in reason_times.items()
-                if since is not None and since > cutoff
+                if since is not None and since > item_cutoff
             }
             if not qualifying:
                 continue
@@ -828,7 +941,11 @@ def render_digest(
         session_text=session_text,
         next_run_at=digest.next_run_at
         if digest.next_run_at is not None
-        else compute_next_digest_run(digest.schedule, after=ts),
+        else compute_next_digest_run(
+            digest.schedule,
+            after=ts,
+            anchor=digest.schedule_anchor_at if digest.schedule_anchor_at is not None else ts,
+        ),
     )
 
 
@@ -853,7 +970,7 @@ def _digest_host_key(
         )
         if resolved is None or not resolved.startswith("session:"):
             return host_ownership_key(workspace_id, None)
-        sid = normalize_uuid(resolved.removeprefix("session:"))
+        sid = _safe_uuid(resolved.removeprefix("session:"))
         conv = conversation_store.get_conversation(sid) if sid is not None else None
         host = _effective_host_id(conversation_store, conv)
     return host_ownership_key(workspace_id, host)
@@ -872,7 +989,7 @@ def _pause_dead_digest(
         f"Digest `{digest.name}` (`{digest.id}`) for `{digest.target}` was paused because "
         "its target session or project coordinator is archived or unavailable with no successor."
     )
-    dedupe_key = f"dead-target:digest:{digest.id}:{int(occurrence)}"
+    dedupe_key = _digest_dedupe_key("dead-target:digest", digest.id, occurrence)
     pref_engine = getattr(user_preferences_store, "_engine", None)
     same_engine_inbox = (
         inbox_item_store
@@ -881,10 +998,17 @@ def _pause_dead_digest(
         and inbox_item_store._engine is pref_engine
         else None
     )
+    if inbox_item_store is not None and same_engine_inbox is None:
+        _logger.warning(
+            "Transactional Inbox store mismatch; deferring dead-target pause for digest %s",
+            digest.id,
+        )
+        return False
 
+    on_change: Callable[[Session], None] | None = None
     if same_engine_inbox is not None:
 
-        def on_change(session: Session) -> None:
+        def _write_notice(session: Session) -> None:
             same_engine_inbox.create_system_in_transaction(
                 session,
                 user_id=owner,
@@ -893,34 +1017,19 @@ def _pause_dead_digest(
                 dedupe_key=dedupe_key,
             )
 
-        return bool(
-            user_preferences_store.update_digest_runtime(
-                owner,
-                digest.id,
-                expected_target=digest.target,
-                expected_paused=False,
-                paused=True,
-                on_change=on_change,
-            )
-        )
+        on_change = _write_notice
 
-    changed = bool(
+    return bool(
         user_preferences_store.update_digest_runtime(
             owner,
             digest.id,
             expected_target=digest.target,
             expected_paused=False,
+            expected_digest_config=digest_config_snapshot(digest),
             paused=True,
+            on_change=on_change,
         )
     )
-    if changed and inbox_item_store is not None:
-        inbox_item_store.create_system(
-            owner,
-            title=title,
-            body_md=body_md,
-            dedupe_key=dedupe_key,
-        )
-    return changed
 
 
 def _run_one_digest(
@@ -937,19 +1046,40 @@ def _run_one_digest(
     inbox_item_store: InboxItemStore | None,
     user_preferences_store: Any,
 ) -> bool:
+    expected_config = digest_config_snapshot(digest)
+    expected_delivery = personal_delivery_snapshot(personal)
+
     # Arm legacy digests seeded without last_run_at/next_run_at so they fire at their next slot.
     if not digest.paused and digest.last_run_at is None and digest.next_run_at is None:
-        armed_next = compute_next_digest_run(digest.schedule, after=now)
-        user_preferences_store.update_digest_runtime(
-            owner,
-            digest.id,
-            expected_last_run_at=None,
-            expected_next_run_at=None,
-            next_run_at=armed_next,
-        )
+        anchor = digest.schedule_anchor_at if digest.schedule_anchor_at is not None else now
+        try:
+            armed_next = compute_next_digest_run(
+                digest.schedule, after=now, anchor=anchor, raise_on_search_error=True
+            )
+        except RRuleSearchError:
+            _logger.warning("RRULE search limit while arming digest %s; retrying later", digest.id)
+            return False
+        arm_kwargs: dict[str, Any] = {
+            "expected_last_run_at": None,
+            "expected_next_run_at": None,
+            "expected_paused": False,
+            "expected_digest_config": expected_config,
+            "next_run_at": armed_next,
+            "schedule_anchor_at": anchor,
+        }
+        if armed_next is None:
+            arm_kwargs["paused"] = True
+        user_preferences_store.update_digest_runtime(owner, digest.id, **arm_kwargs)
         return False
 
-    occ = due_occurrence(digest, now)
+    try:
+        occ = due_occurrence(digest, now, raise_on_search_error=True)
+    except RRuleSearchError:
+        _logger.warning(
+            "RRULE search limit while finding due occurrence for digest %s; deferring",
+            digest.id,
+        )
+        return False
     if occ is None:
         return False
 
@@ -982,6 +1112,20 @@ def _run_one_digest(
             )
         return False
 
+    anchor = _effective_anchor(digest)
+    if anchor is None:
+        anchor = now
+    try:
+        new_next = compute_next_digest_run(
+            digest.schedule, after=now, anchor=anchor, raise_on_search_error=True
+        )
+    except RRuleSearchError:
+        _logger.warning(
+            "RRULE search limit computing next occurrence for digest %s; deferring",
+            digest.id,
+        )
+        return False
+
     rendered = render_digest(
         owner,
         digest,
@@ -991,15 +1135,24 @@ def _run_one_digest(
         project_store=project_store,
         now=now,
     )
-    new_next = compute_next_digest_run(digest.schedule, after=now)
-    dedupe_key = f"digest:{digest.id}:{int(occ)}"
+    dedupe_key = _digest_dedupe_key("digest", digest.id, occ)
     pref_engine = getattr(user_preferences_store, "_engine", None)
+    new_partial_cutoffs: dict[str, float | None] = {}
+    if digest.unseen_only:
+        for source_id in rendered.partial:
+            new_partial_cutoffs[source_id] = digest.partial_cutoffs.get(
+                source_id, digest.last_run_at
+            )
     update_kwargs: dict[str, Any] = {
         "expected_last_run_at": digest.last_run_at,
         "expected_next_run_at": digest.next_run_at,
         "expected_paused": False,
+        "expected_digest_config": expected_config,
+        "expected_personal_delivery": expected_delivery,
         "last_run_at": now,
         "next_run_at": new_next,
+        "schedule_anchor_at": anchor,
+        "partial_cutoffs": new_partial_cutoffs,
     }
     if moved_target is not None:
         update_kwargs["target"] = moved_target
@@ -1022,79 +1175,55 @@ def _run_one_digest(
             and inbox_item_store._engine is pref_engine
             else None
         )
-        if same_engine_inbox is not None:
-
-            def write_inbox(session: Session) -> None:
-                same_engine_inbox.create_system_in_transaction(
-                    session,
-                    user_id=owner,
-                    title=rendered.title,
-                    body_md=rendered.body_md,
-                    dedupe_key=dedupe_key,
-                )
-
-            return bool(
-                user_preferences_store.update_digest_runtime(
-                    owner, digest.id, on_change=write_inbox, **update_kwargs
-                )
+        if same_engine_inbox is None:
+            _logger.warning(
+                "Transactional Inbox store mismatch; deferring user digest %s", digest.id
             )
-        advanced = bool(
-            user_preferences_store.update_digest_runtime(owner, digest.id, **update_kwargs)
-        )
-        if advanced:
-            inbox_item_store.create_system(
-                owner,
+            return False
+
+        def write_inbox(session: Session) -> None:
+            same_engine_inbox.create_system_in_transaction(
+                session,
+                user_id=owner,
                 title=rendered.title,
                 body_md=rendered.body_md,
                 dedupe_key=dedupe_key,
             )
-        return advanced
+
+        return bool(
+            user_preferences_store.update_digest_runtime(
+                owner, digest.id, on_change=write_inbox, **update_kwargs
+            )
+        )
 
     # Session-targeted delivery goes through the schedule hub (windowed & capped).
     slot = window_slot(occ, personal.window_minutes)
     same_engine_hub = pref_engine is not None and hub._engine is pref_engine
-    if same_engine_hub:
+    if not same_engine_hub:
+        _logger.warning("Transactional hub store mismatch; deferring session digest %s", digest.id)
+        return False
 
-        def write_delivery(session: Session) -> None:
-            hub.enqueue_in_session(
-                session,
-                owner=owner,
-                target=resolved_target,
-                kind="digest",
-                text=rendered.session_text,
-                due_at=occ,
-                window_at=slot,
-                urgency="normal",
-                mode="wake",
-                dedupe_key=dedupe_key,
-                created_actor="system",
-                now=now,
-            )
-
-        return bool(
-            user_preferences_store.update_digest_runtime(
-                owner, digest.id, on_change=write_delivery, **update_kwargs
-            )
-        )
-
-    advanced = bool(
-        user_preferences_store.update_digest_runtime(owner, digest.id, **update_kwargs)
-    )
-    if advanced:
-        hub.enqueue(
-            owner,
-            resolved_target,
-            "digest",
-            rendered.session_text,
+    def write_delivery(session: Session) -> None:
+        hub.enqueue_in_session(
+            session,
+            owner=owner,
+            target=resolved_target,
+            kind="digest",
+            text=rendered.session_text,
             due_at=occ,
+            window_at=slot,
             urgency="normal",
             mode="wake",
             dedupe_key=dedupe_key,
             created_actor="system",
-            window_minutes=personal.window_minutes,
             now=now,
         )
-    return advanced
+
+    return bool(
+        user_preferences_store.update_digest_runtime(
+            owner, digest.id, on_change=write_delivery, **update_kwargs
+        )
+    )
 
 
 async def process_due_digests(
@@ -1130,30 +1259,52 @@ async def process_due_digests(
             if digest.paused:
                 continue
             needs_arm = digest.last_run_at is None and digest.next_run_at is None
-            if needs_arm or due_occurrence(digest, now) is not None:
+            try:
+                is_due = needs_arm or due_occurrence(digest, now) is not None
+            except Exception:
+                _logger.warning(
+                    "Digest schedule check failed for owner=%s digest=%s",
+                    owner_id,
+                    digest.id,
+                    exc_info=True,
+                )
+                continue
+            if is_due:
                 candidates.append((workspace_id, owner_id, personal, digest))
     if not candidates:
         return 0
 
-    key_by_idx = await asyncio.to_thread(
-        lambda rows: {
-            idx: _digest_host_key(
-                ws_id,
-                owner_id,
-                digest.target,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-                project_store=project_store,
-            )
-            for idx, (ws_id, owner_id, _personal, digest) in enumerate(rows)
-        },
-        candidates,
-    )
+    def _resolve_host_keys(
+        rows: list[tuple[int, str, PersonalAttentionSettings, DigestSettings]],
+    ) -> dict[int, str]:
+        resolved_keys: dict[int, str] = {}
+        for idx, (ws_id, owner_id, _personal, digest) in enumerate(rows):
+            try:
+                resolved_keys[idx] = _digest_host_key(
+                    ws_id,
+                    owner_id,
+                    digest.target,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                    project_store=project_store,
+                )
+            except Exception:
+                _logger.warning(
+                    "Digest host key resolution failed for owner=%s digest=%s",
+                    owner_id,
+                    digest.id,
+                    exc_info=True,
+                )
+        return resolved_keys
+
+    key_by_idx = await asyncio.to_thread(_resolve_host_keys, candidates)
+    if not key_by_idx:
+        return 0
     owned = set(await owned_hosts(sorted(set(key_by_idx.values()))))
 
     ran = 0
     for idx, (workspace_id, owner_id, personal, digest) in enumerate(candidates):
-        if key_by_idx[idx] not in owned:
+        if idx not in key_by_idx or key_by_idx[idx] not in owned:
             continue
         with workspace_scope(workspace_id):
             try:

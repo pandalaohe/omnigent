@@ -263,11 +263,16 @@ def add_attention_digest_routes(
                     raise ReportError("bad_value", "digest", str(exc)) from None
                 if prior is not None and "last_run_at" not in merged_draft:
                     digest.last_run_at = prior.last_run_at
+                if prior is not None and "partial_cutoffs" not in merged_draft:
+                    digest.partial_cutoffs = dict(prior.partial_cutoffs)
             elif id is not None:
                 found = saved_by_id.get(id)
                 if found is None:
                     raise ReportError("not_found", "id", "Digest not found", status=404)
-                digest = found
+                try:
+                    digest = DigestSettings.model_validate(found.model_dump())
+                except ValidationError as exc:
+                    raise ReportError("bad_value", "digest", str(exc)) from None
             else:
                 raise ReportError("bad_value", "id", "Provide a digest id or digest definition")
             rendered = render_digest(

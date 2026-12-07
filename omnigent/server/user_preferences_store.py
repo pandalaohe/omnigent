@@ -72,9 +72,16 @@ from omnigent.server.session_choice import (
     validate_session_choice_size,
 )
 from omnigent.server.task_board.settings import (
+    DigestSettings,
     PersonalAttentionSettings,
+    StoredPersonalAttentionSettings,
+    digest_config_snapshot,
     normalize_stored_attention,
+    parse_runnable_attention,
+    parse_stored_attention,
+    personal_delivery_snapshot,
     preserve_digest_run_state,
+    preserve_one_digest_run_state,
 )
 
 logger = logging.getLogger(__name__)
@@ -352,6 +359,10 @@ def read_worktree_archive_mode(
 
 class UserPreferencesValidationError(ValueError):
     """A preferences payload violates the persisted envelope contract."""
+
+
+class AttentionDigestNotFoundError(UserPreferencesValidationError):
+    """A targeted single-digest deletion referenced a digest id that does not exist."""
 
 
 class TerminalKeyboardConflictError(UserPreferencesValidationError):
@@ -2422,10 +2433,8 @@ def validate_preferences_envelope(
     if TASK_BOARD_NAMESPACE in settings:
         _validate_task_board(settings[TASK_BOARD_NAMESPACE])
     if "attention" in settings:
-        from omnigent.server.task_board.settings import PersonalAttentionSettings
-
         try:
-            PersonalAttentionSettings.model_validate(settings["attention"])
+            parse_stored_attention(settings["attention"])
         except ValueError as exc:
             raise UserPreferencesValidationError("Invalid attention settings") from exc
     if ALIASES_NAMESPACE in settings:
@@ -3002,9 +3011,7 @@ class SqlAlchemyUserPreferencesStore:
         for workspace, owner, raw in rows:
             try:
                 value = json.loads(decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "")
-                parsed = PersonalAttentionSettings.model_validate(
-                    normalize_stored_attention(value or {})
-                )
+                parsed = parse_runnable_attention(value or {})
             except (ValueError, ValidationError, zstandard.ZstdError):
                 continue
             if parsed.digests:
@@ -3020,8 +3027,12 @@ class SqlAlchemyUserPreferencesStore:
         expected_next_run_at: Any = ...,
         expected_target: Any = ...,
         expected_paused: Any = ...,
+        expected_digest_config: dict[str, Any] | None = None,
+        expected_personal_delivery: dict[str, Any] | None = None,
         last_run_at: Any = ...,
         next_run_at: Any = ...,
+        schedule_anchor_at: Any = ...,
+        partial_cutoffs: Any = ...,
         target: Any = ...,
         paused: Any = ...,
         on_change: Callable[[Session], None] | None = None,
@@ -3029,6 +3040,11 @@ class SqlAlchemyUserPreferencesStore:
         """Atomically update one digest's server-owned runtime state with optional CAS."""
 
         def write(session: Session) -> bool:
+            # Lock the account before the preferences version row so runtime updates
+            # match patch_namespace and delete_user lock order in accounts mode.
+            account = lock_account(session, user_id)
+            if account is not None and account.deleted_at is not None:
+                return False
             self._upsert_row(
                 session,
                 user_id=user_id,
@@ -3040,9 +3056,7 @@ class SqlAlchemyUserPreferencesStore:
             if not isinstance(raw_attention, dict):
                 return False
             try:
-                parsed = PersonalAttentionSettings.model_validate(
-                    normalize_stored_attention(raw_attention)
-                )
+                parsed = parse_stored_attention(raw_attention)
             except ValidationError:
                 return False
             matched = next((d for d in parsed.digests if d.id == digest_id), None)
@@ -3056,10 +3070,24 @@ class SqlAlchemyUserPreferencesStore:
                 return False
             if expected_paused is not ... and matched.paused != expected_paused:
                 return False
+            if (
+                expected_digest_config is not None
+                and digest_config_snapshot(matched) != expected_digest_config
+            ):
+                return False
+            if (
+                expected_personal_delivery is not None
+                and personal_delivery_snapshot(parsed) != expected_personal_delivery
+            ):
+                return False
             if last_run_at is not ...:
                 matched.last_run_at = last_run_at
             if next_run_at is not ...:
                 matched.next_run_at = next_run_at
+            if schedule_anchor_at is not ...:
+                matched.schedule_anchor_at = schedule_anchor_at
+            if partial_cutoffs is not ...:
+                matched.partial_cutoffs = dict(partial_cutoffs)
             if target is not ...:
                 matched.target = target
             if paused is not ...:
@@ -3203,12 +3231,36 @@ class SqlAlchemyUserPreferencesStore:
         live_usage_pools: set[str] | None = None,
         create_if_missing: bool = True,
         attention_actor: str | None = None,
+        attention_digest_upsert: dict[str, Any] | None = None,
+        attention_digest_delete: str | None = None,
         on_attention_change: Callable[[Session, dict[str, Any], dict[str, Any]], None]
         | None = None,
     ) -> PreferencesEnvelope:
         """Atomically update one namespace, or delete it with NULL."""
         if namespace not in USER_PREFERENCE_NAMESPACES:
             raise UserPreferencesValidationError(f"unsupported preferences namespace: {namespace}")
+        if attention_digest_upsert is not None and attention_digest_delete is not None:
+            raise UserPreferencesValidationError(
+                "Cannot combine attention_digest_upsert and attention_digest_delete"
+            )
+        if attention_digest_upsert is not None or attention_digest_delete is not None:
+            if namespace != "attention" or not isinstance(value, dict) or "digests" in value:
+                raise UserPreferencesValidationError(
+                    "Single-digest edits require an attention object patch without digests"
+                )
+        if attention_digest_upsert is not None:
+            _validate_json(attention_digest_upsert)
+            try:
+                DigestSettings.model_validate(attention_digest_upsert)
+            except ValidationError as exc:
+                raise UserPreferencesValidationError("Invalid attention digest") from exc
+        if attention_digest_delete is not None:
+            if (
+                not isinstance(attention_digest_delete, str)
+                or not attention_digest_delete.strip()
+                or len(attention_digest_delete) > 128
+            ):
+                raise UserPreferencesValidationError("Invalid attention digest id")
         if task_board_import is not None or task_board_host_aliases is not None:
             if namespace != TASK_BOARD_NAMESPACE or not isinstance(value, dict):
                 raise UserPreferencesValidationError(
@@ -3347,17 +3399,47 @@ class SqlAlchemyUserPreferencesStore:
                 for key in ("auto_watch", "quiet_hours"):
                     if isinstance(value.get(key), dict) and isinstance(prior.get(key), dict):
                         next_attention[key] = {**prior[key], **value[key]}
+                actor_id = attention_actor or f"user:{user_id}"
                 try:
-                    attention = PersonalAttentionSettings.model_validate(next_attention)
-                    if "digests" in value:
-                        preserve_digest_run_state(
-                            attention,
-                            PersonalAttentionSettings.model_validate(prior),
-                            attention_actor or f"user:{user_id}",
+                    prior_stored = parse_stored_attention(prior)
+                    if attention_digest_upsert is not None:
+                        incoming = DigestSettings.model_validate(deepcopy(attention_digest_upsert))
+                        prior_match = next(
+                            (d for d in prior_stored.digests if d.id == incoming.id), None
                         )
+                        preserve_one_digest_run_state(
+                            incoming, prior_match, actor_id, now=time.time()
+                        )
+                        updated_list: list[dict[str, Any]] = []
+                        replaced = False
+                        for entry in prior_stored.digests:
+                            if entry.id == incoming.id:
+                                updated_list.append(incoming.model_dump())
+                                replaced = True
+                            else:
+                                updated_list.append(entry.model_dump())
+                        if not replaced:
+                            updated_list.append(incoming.model_dump())
+                        next_attention["digests"] = updated_list
+                        StoredPersonalAttentionSettings.model_validate(next_attention)
+                    elif attention_digest_delete is not None:
+                        remaining = [
+                            entry.model_dump()
+                            for entry in prior_stored.digests
+                            if entry.id != attention_digest_delete
+                        ]
+                        if len(remaining) == len(prior_stored.digests):
+                            raise AttentionDigestNotFoundError(attention_digest_delete)
+                        next_attention["digests"] = remaining
+                        StoredPersonalAttentionSettings.model_validate(next_attention)
+                    elif "digests" in value:
+                        attention = PersonalAttentionSettings.model_validate(next_attention)
+                        preserve_digest_run_state(attention, prior_stored, actor_id)
                         next_attention["digests"] = [
                             digest.model_dump() for digest in attention.digests
                         ]
+                    else:
+                        StoredPersonalAttentionSettings.model_validate(next_attention)
                 except ValidationError as exc:
                     raise UserPreferencesValidationError("Invalid attention settings") from exc
                 settings[namespace] = next_attention
@@ -3507,10 +3589,8 @@ class SqlAlchemyUserPreferencesStore:
             if namespace == "attention" and on_attention_change is not None:
                 on_attention_change(
                     session,
-                    PersonalAttentionSettings.model_validate(existing or {}).model_dump(),
-                    PersonalAttentionSettings.model_validate(
-                        merged["settings"].get(namespace, {})
-                    ).model_dump(),
+                    parse_stored_attention(existing or {}).model_dump(),
+                    parse_stored_attention(merged["settings"].get(namespace, {})).model_dump(),
                 )
             if namespace in merged["settings"]:
                 self._upsert_row(

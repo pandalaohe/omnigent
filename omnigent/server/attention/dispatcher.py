@@ -41,7 +41,7 @@ from omnigent.server.task_board.references import ItemRef, parse_ref
 from omnigent.server.task_board.settings import (
     PersonalAttentionSettings,
     ProjectAttentionSettings,
-    normalize_stored_attention,
+    parse_runnable_attention,
 )
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
@@ -284,7 +284,7 @@ class AttentionDispatcher:
             return PersonalAttentionSettings()
         raw = (envelope or {}).get("settings", {}).get("attention", {})
         try:
-            return PersonalAttentionSettings.model_validate(normalize_stored_attention(raw or {}))
+            return parse_runnable_attention(raw or {})
         except Exception:  # noqa: BLE001
             _logger.warning("Invalid personal attention settings for %s; using defaults", owner)
             return PersonalAttentionSettings()
@@ -414,18 +414,21 @@ class AttentionDispatcher:
             self._hub.expire_stale, ts, all_workspaces=self._all_workspaces
         )
         stats["reminders_fired"] = await self._process_due_reminders(ts)
-        stats["digests_run"] = await process_due_digests(
-            ts,
-            hub=self._hub,
-            task_board_store=self._task_board_store,
-            conversation_store=self._conversation_store,
-            permission_store=self._permission_store,
-            project_store=self._project_store,
-            inbox_item_store=self._inbox_item_store,
-            user_preferences_store=self._user_preferences_store,
-            owned_hosts=self._owned_hosts,
-            all_workspaces=self._all_workspaces,
-        )
+        try:
+            stats["digests_run"] = await process_due_digests(
+                ts,
+                hub=self._hub,
+                task_board_store=self._task_board_store,
+                conversation_store=self._conversation_store,
+                permission_store=self._permission_store,
+                project_store=self._project_store,
+                inbox_item_store=self._inbox_item_store,
+                user_preferences_store=self._user_preferences_store,
+                owned_hosts=self._owned_hosts,
+                all_workspaces=self._all_workspaces,
+            )
+        except Exception:
+            _logger.warning("Digest tick scan failed; continuing with wake scan", exc_info=True)
 
         grouped: dict[tuple[int, str, str], list[str]] = defaultdict(list)
         after: tuple[float, float, str] | None = None

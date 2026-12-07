@@ -230,6 +230,7 @@ from omnigent.server.telemetry_settings import TelemetryStatus
 from omnigent.server.user_preferences_store import (
     USER_PREFERENCE_NAMESPACES,
     USER_PREFERENCES_MAX_BYTES,
+    AttentionDigestNotFoundError,
     KeepWarmIdentity,
     SqlAlchemyUserPreferencesStore,
     TerminalKeyboardConflictError,
@@ -5612,6 +5613,8 @@ def create_app(
                 "type": "object",
                 "additionalProperties": {"type": ["string", "null"]},
             },
+            "attention_digest_upsert": {"type": "object"},
+            "attention_digest_delete": {"type": "string", "minLength": 1, "maxLength": 128},
             "usage_board_bands": {
                 "type": "object",
                 "required": ["expected", "next"],
@@ -5780,6 +5783,8 @@ def create_app(
                     live_usage_pools=live_pools,
                     create_if_missing=create_if_missing,
                     attention_actor=attention_actor.id if attention_actor else None,
+                    attention_digest_upsert=body.attention_digest_upsert,
+                    attention_digest_delete=body.attention_digest_delete,
                     on_attention_change=on_attention_change,
                 )
 
@@ -5804,6 +5809,11 @@ def create_app(
         except UsageBoardBandsConflictError as exc:
             raise HTTPException(
                 status_code=409, detail={"code": "usage_board_bands_conflict", "bands": exc.bands}
+            ) from exc
+        except AttentionDigestNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "not_found", "path": "id", "message": "Digest not found"},
             ) from exc
         except UserPreferencesValidationError as exc:
             raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc
