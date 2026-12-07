@@ -143,13 +143,16 @@ export function AnnotationComposer({
     textareaRef.current?.setSelectionRange(caret, caret);
   }, [note]);
 
+  // Escape from any control in the box cancels it, so it never reaches the
+  // panel's own Escape (close the tab).
+  const handleBoxKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (listening || event.key !== "Escape") return;
+    event.preventDefault();
+    onCancel();
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (listening) return;
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onCancel();
-      return;
-    }
     if (event.key !== "Enter" || event.nativeEvent.isComposing || event.shiftKey) return;
     event.preventDefault();
     onSubmit(note, event.metaKey || event.ctrlKey ? "stack" : "send");
@@ -166,6 +169,7 @@ export function AnnotationComposer({
       ref={composerRef}
       data-testid="annotation-composer"
       data-docked={docked ? "true" : undefined}
+      onKeyDown={handleBoxKeyDown}
       className={cn(
         "absolute z-50 flex flex-col gap-2 border border-border bg-popover p-3 text-sm text-foreground shadow-md backdrop-blur-xl backdrop-saturate-150",
         docked ? "inset-x-0 bottom-0 rounded-t-lg border-x-0 border-b-0" : "w-80 rounded-lg",

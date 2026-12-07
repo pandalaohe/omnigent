@@ -1296,9 +1296,9 @@ describe("CodeViewer image rendering", () => {
     const rects = vi
       .spyOn(HTMLElement.prototype, "getClientRects")
       .mockReturnValue({ length: 1 } as unknown as DOMRectList);
-    const escape = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
     act(() => {
-      window.dispatchEvent(escape);
+      document.body.dispatchEvent(escape);
     });
     rects.mockRestore();
     expect(escape.defaultPrevented).toBe(true);

@@ -383,7 +383,7 @@ const PdfVirtualPageRow = memo(function PdfVirtualPageRow({
             onCommentClick={onCommentClick}
           />
           {(annotateActive || savedBoxes.length > 0 || pendingBox) && (
-            <div className="absolute inset-0 z-[4]">
+            <div className="pointer-events-none absolute inset-0 z-[4]">
               <RegionSelectLayer
                 active={annotateActive}
                 saved={savedBoxes}
@@ -988,9 +988,6 @@ export function PdfViewer({
           w: box.w * layerRect.width,
           h: box.h * layerRect.height,
         },
-        box,
-        surface,
-        label: anchor.target.label,
       });
     },
     [pickRegion],
@@ -1753,9 +1750,9 @@ export function PdfViewer({
                         annotateActive={annotateActive}
                         savedBoxes={savedBoxesByPage[pageNumber] ?? EMPTY_SAVED_BOXES}
                         pendingBox={
-                          annotate.pendingPick?.surface.type === "pdf" &&
-                          annotate.pendingPick.surface.page === pageNumber
-                            ? annotate.pendingPick.box
+                          annotate.pendingPick?.anchor.surface?.type === "pdf" &&
+                          annotate.pendingPick.anchor.surface.page === pageNumber
+                            ? annotate.pendingPick.anchor.region
                             : null
                         }
                         onRegionBox={handleRegionBox}
@@ -1792,7 +1789,7 @@ export function PdfViewer({
         )}
       {annotate.pendingPick && (
         <AnnotationComposer
-          label={annotate.pendingPick.label}
+          label={annotate.pendingPick.anchor.target.label}
           viewportRect={annotate.pendingPick.rect}
           previewRef={annotatePreviewRef}
           iframe={null}

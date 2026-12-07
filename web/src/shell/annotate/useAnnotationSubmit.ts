@@ -171,6 +171,14 @@ export function useAnnotationSubmit({
   senderRef.current = sender;
   const onStackedRef = useRef(onStacked);
   onStackedRef.current = onStacked;
+  // A remounted preview is a different view even on the same session and path.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Picks are processed one at a time so a burst of submissions cannot build
   // overlapping batches. `savedRows` keeps this hook's saves the list has not
@@ -232,7 +240,7 @@ export function useAnnotationSubmit({
           start: saved.start_index,
         });
         if (action !== "send") {
-          if (stillShown()) onStackedRef.current?.();
+          if (mountedRef.current && stillShown()) onStackedRef.current?.();
           return;
         }
         if (!stillShown()) {

@@ -184,7 +184,7 @@ describe("pdfTextInBox", () => {
     } as DOMRect;
   }
 
-  it("joins the text-layer spans whose centre lies inside the box", () => {
+  it("joins the text of the text-layer spans the box touches", () => {
     const page = document.createElement("div");
     page.innerHTML =
       '<div class="textLayer"><span>Revenue</span><span>grew</span><span>Footer</span></div>';
@@ -195,5 +195,7 @@ describe("pdfTextInBox", () => {
     const layer = rect(0, 0, 200, 200);
     expect(pdfTextInBox(page, layer, { x: 0, y: 0, w: 0.6, h: 0.5 })).toBe("Revenue grew");
     expect(pdfTextInBox(page, layer, { x: 0.5, y: 0.5, w: 0.1, h: 0.1 })).toBe("");
+    // A box over only the start of a span still carries that span.
+    expect(pdfTextInBox(page, layer, { x: 0, y: 0, w: 0.15, h: 0.2 })).toBe("Revenue");
   });
 });

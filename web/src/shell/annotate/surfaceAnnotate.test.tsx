@@ -81,6 +81,7 @@ describe("RegionSelectLayer", () => {
   it("turns a drag into a fractional box, clamped to the layer", () => {
     const { layer, onBox } = renderLayer(true);
     expect(layer.style.touchAction).toBe("none");
+    expect(layer.className).toContain("pointer-events-auto");
     fireEvent.pointerDown(layer, { pointerId: 1, clientX: 30, clientY: 40 });
     fireEvent.pointerMove(layer, { pointerId: 1, clientX: 90, clientY: 70 });
     expect(screen.getByTestId("region-draft")).toBeInTheDocument();
@@ -103,7 +104,12 @@ describe("RegionSelectLayer", () => {
 
   it("keeps saved boxes clickable while the mode is off", () => {
     const { layer, onBox, onSelectSaved } = renderLayer(false);
+    // Everything but the numbered badges lets clicks through to the preview.
     expect(layer.className).toContain("pointer-events-none");
+    expect(screen.getAllByTestId("region-outline")[0]!.className).toContain("pointer-events-none");
+    expect(screen.getByRole("button", { name: "Annotation 1" }).className).toContain(
+      "pointer-events-auto",
+    );
     fireEvent.pointerDown(layer, { pointerId: 1, clientX: 30, clientY: 40 });
     fireEvent.pointerUp(layer, { pointerId: 1, clientX: 90, clientY: 70 });
     expect(onBox).not.toHaveBeenCalled();
@@ -225,9 +231,6 @@ describe("useSurfaceAnnotate", () => {
       })!,
       screenshot: null,
       rect: { x: 0, y: 0, w: 5, h: 5 },
-      box,
-      surface: { type: "image" },
-      label: "image region",
     };
   }
 
@@ -258,15 +261,19 @@ describe("useSurfaceAnnotate", () => {
 
     act(() => result.current.toggle());
     act(() => result.current.pick(makePick()));
-    expect(result.current.pendingPick?.label).toBe("image region");
+    expect(result.current.pendingPick?.anchor.target.label).toBe("image region");
 
     act(() => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
     });
     expect(result.current.pendingPick).toBeNull();
     expect(result.current.on).toBe(true);
     act(() => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
     });
     expect(result.current.on).toBe(false);
   });

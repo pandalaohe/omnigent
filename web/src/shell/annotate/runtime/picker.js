@@ -387,7 +387,7 @@ function pickRegion(start, end) {
   );
   var rect = pageRect(target);
   var anchor = buildAnchor(target, rect, "region", region, collectSelectedText(clientBox));
-  openPickerCapture(anchor, region, marginRect(region), region, {
+  openPickerCapture(anchor, region, marginRect(region), {
     x: clientBox.left,
     y: clientBox.top,
     w: clientBox.right - clientBox.left,
@@ -396,7 +396,7 @@ function pickRegion(start, end) {
 }
 
 /** Capture the crop, then post the pick (falling back without a screenshot). */
-function openPickerCapture(anchor, outlineRect, captureRect, markRect, viewportRect) {
+function openPickerCapture(anchor, outlineRect, captureRect, viewportRect) {
   if (capturePending || pendingPick) return;
   if (typeof ns.capture !== "function") {
     finishPick(anchor, outlineRect, null, viewportRect);
@@ -406,7 +406,7 @@ function openPickerCapture(anchor, outlineRect, captureRect, markRect, viewportR
   var generation = modeGeneration;
   Promise.resolve()
     .then(function () {
-      return ns.capture(captureRect, markRect);
+      return ns.capture(captureRect, outlineRect);
     })
     .then(
       function (screenshot) {
@@ -438,7 +438,7 @@ function pick(element) {
   hideOutline();
   var rect = pageRect(element);
   var point = pagePoint();
-  openPickerCapture(buildAnchor(element, rect), rect, marginRect(rect), rect, {
+  openPickerCapture(buildAnchor(element, rect), rect, marginRect(rect), {
     x: rect.x - point.sx,
     y: rect.y - point.sy,
     w: rect.w,

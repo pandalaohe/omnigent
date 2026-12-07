@@ -110,7 +110,7 @@ export function RegionSelectLayer({
       data-active={active ? "true" : undefined}
       className={cn(
         "absolute inset-0 select-none",
-        active ? "cursor-crosshair" : "pointer-events-none",
+        active ? "pointer-events-auto cursor-crosshair" : "pointer-events-none",
       )}
       style={active ? { touchAction: "none" } : undefined}
       onPointerDown={handlePointerDown}

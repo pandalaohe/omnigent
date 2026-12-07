@@ -568,8 +568,10 @@ function ImageViewer({
   useEffect(() => {
     const image = imageRef.current;
     if (!loaded || !image || typeof ResizeObserver === "undefined") return;
+    // The panel can move a centred image without resizing it.
     const observer = new ResizeObserver(measureImage);
     observer.observe(image);
+    if (image.parentElement) observer.observe(image.parentElement);
     return () => observer.disconnect();
   }, [loaded, measureImage]);
 
@@ -595,9 +597,6 @@ function ImageViewer({
         w: box.w * layerRect.width,
         h: box.h * layerRect.height,
       },
-      box,
-      surface: IMAGE_SURFACE,
-      label: anchor.target.label,
     });
   };
 
@@ -659,13 +658,13 @@ function ImageViewer({
         )}
         {imageBox && (annotate.on || saved.length > 0) && (
           <div
-            className="absolute"
+            className="pointer-events-none absolute"
             style={{ left: imageBox.x, top: imageBox.y, width: imageBox.w, height: imageBox.h }}
           >
             <RegionSelectLayer
               active={annotate.on && !annotate.pendingPick}
               saved={saved}
-              pending={annotate.pendingPick?.box ?? null}
+              pending={annotate.pendingPick?.anchor.region ?? null}
               onBox={handleBox}
               onSelectSaved={(id) =>
                 annotation && selectSurfaceComment(comments, id, annotation.onSetActiveSelection)
@@ -676,7 +675,7 @@ function ImageViewer({
       </div>
       {annotate.pendingPick && (
         <AnnotationComposer
-          label={annotate.pendingPick.label}
+          label={annotate.pendingPick.anchor.target.label}
           viewportRect={annotate.pendingPick.rect}
           previewRef={previewRef}
           iframe={null}

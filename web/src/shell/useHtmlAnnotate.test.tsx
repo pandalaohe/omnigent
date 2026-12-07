@@ -1258,6 +1258,20 @@ describe("useHtmlAnnotate stacked callback", () => {
     expect(failed.onAnnotationStacked).not.toHaveBeenCalled();
   });
 
+  it("does not call it when the preview unmounted before the save landed", async () => {
+    const pendingSave = deferred<Response>();
+    fetchMock.mockReturnValueOnce(pendingSave.promise);
+    const { result, unmount, onAnnotationStacked } = await pickInMode();
+    await submitPick(result, "stack me", "stack");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    unmount();
+    await act(async () => {
+      pendingSave.resolve(mockResponse(makeElementComment("c-new", PATH, 300)));
+      await flush();
+    });
+    expect(onAnnotationStacked).not.toHaveBeenCalled();
+  });
+
   it("does not call it when the view moved to another path before the save landed", async () => {
     const pendingSave = deferred<Response>();
     fetchMock.mockReturnValueOnce(pendingSave.promise);

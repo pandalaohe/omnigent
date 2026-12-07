@@ -237,6 +237,16 @@ def test_image_box_stacks_and_opens_comments(
     expect(viewer.get_by_role("button", name="Annotation 1")).to_be_visible()
     page.screenshot(path=str(Path(output_path) / "image-stacked-1280.png"))
 
+    # With the mode off, a click inside the saved box still reaches the image (zoom).
+    viewer.get_by_role("button", name="Annotate", exact=True).click()
+    expect(viewer.get_by_test_id("region-select-layer")).not_to_have_attribute(
+        "data-active", "true"
+    )
+    image_box = image.bounding_box()
+    assert image_box is not None
+    image.click(position={"x": image_box["width"] / 2, "y": image_box["height"] / 2})
+    expect(page.get_by_role("dialog")).to_be_visible()
+
 
 def test_pdf_box_keeps_page_and_text(
     page: Page, seeded_session: BrowserSession, output_path: str

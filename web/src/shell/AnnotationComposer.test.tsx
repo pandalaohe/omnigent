@@ -157,6 +157,14 @@ describe("AnnotationComposer content and keys", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
+  it("claims Escape from its buttons too, so the panel never closes the tab", () => {
+    const { onCancel } = renderComposer();
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    screen.getByRole("button", { name: "Stack ⌘↵" }).dispatchEvent(escape);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(escape.defaultPrevented).toBe(true);
+  });
+
   it("submits through the Stack and Send buttons", () => {
     const { textarea, onSubmit } = renderComposer();
     fireEvent.change(textarea, { target: { value: "via button" } });

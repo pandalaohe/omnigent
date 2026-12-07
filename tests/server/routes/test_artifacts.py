@@ -3152,6 +3152,32 @@ def _visitor_element_anchor() -> str:
     )
 
 
+def test_visitor_element_anchor_drops_a_claimed_file_surface() -> None:
+    box = {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}
+    request = artifacts_module.VisitorCommentRequest(
+        token="t",
+        path="index.html",
+        body="note",
+        start_index=0,
+        end_index=0,
+        anchor_content=ELEMENT_ANCHOR_PREFIX
+        + json.dumps(
+            {
+                "v": 1,
+                "kind": "region",
+                "target": {"label": "box"},
+                "rect": box,
+                "region": box,
+                "surface": {"type": "pdf", "page": 2},
+            }
+        ),
+    )
+    anchor = parse_element_anchor(request.anchor_content)
+    assert anchor is not None
+    assert anchor["kind"] == "region"
+    assert "surface" not in anchor
+
+
 def _visitor_png() -> dict[str, Any]:
     image = Image.new("RGB", (2, 3), color=(12, 34, 56))
     output = io.BytesIO()

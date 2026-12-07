@@ -105,7 +105,7 @@ export function findPageElement(node: Node, container: HTMLElement): HTMLElement
   return null;
 }
 
-/** Text-layer text whose span centre lies inside `box` (fractions of `layerRect`), ≤ 500 chars. */
+/** Text of the text-layer spans `box` (fractions of `layerRect`) touches, ≤ 500 chars. */
 export function pdfTextInBox(
   pageEl: HTMLElement,
   layerRect: DOMRect,
@@ -119,9 +119,8 @@ export function pdfTextInBox(
   for (const span of pageEl.querySelectorAll<HTMLElement>(".textLayer span")) {
     if (span.querySelector("span")) continue;
     const r = span.getBoundingClientRect();
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    if (cx >= left && cx <= right && cy >= top && cy <= bottom && span.textContent) {
+    const touches = r.right > left && r.left < right && r.bottom > top && r.top < bottom;
+    if (touches && span.textContent) {
       parts.push(span.textContent);
     }
   }

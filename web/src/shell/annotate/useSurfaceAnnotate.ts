@@ -23,10 +23,6 @@ export interface SurfacePick {
   screenshot: AnnotationScreenshot | null;
   /** The box in the preview container's CSS px, for placing the note box. */
   rect: { x: number; y: number; w: number; h: number };
-  /** The box as fractions of its surface, outlined while the note box is open. */
-  box: SurfaceBox;
-  surface: ElementAnchorSurface;
-  label: string;
 }
 
 /** A saved surface annotation of this file, numbered in reading order. */
@@ -211,9 +207,9 @@ export function useSurfaceAnnotate({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [shown, toggle, visible]);
 
-  // Escape closes the open box, else leaves the mode. Capture phase, so the
-  // viewer's own Escape (close the tab) never sees it; the note box keeps its
-  // own Escape.
+  // Escape closes the open box, else leaves the mode. Document capture: after
+  // a live dictation take (window capture) claims the key, before the panel's
+  // own Escape (close the tab); the note box keeps its own Escape.
   useEffect(() => {
     if (!on) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -226,8 +222,8 @@ export function useSurfaceAnnotate({
       if (pendingRef.current) setPendingPick(null);
       else setMode(false);
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
   }, [on, setMode, visible]);
 
   const pick = useCallback((next: SurfacePick) => {
