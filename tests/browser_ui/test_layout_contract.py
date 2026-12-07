@@ -2235,3 +2235,293 @@ def test_settings_agents_compact_alignment(
         path=str(shot_dir / f"lay010-s1-{case_id}-{lang}-{width}.png"),
         full_page=True,
     )
+
+
+def _seed_model_providers_fixtures(browser_contract: BrowserContract) -> list[dict[str, Any]]:
+    providers: list[dict[str, Any]] = [
+        {
+            "name": "krill-gateway",
+            "display_name": "Krill Gateway",
+            "kind": "gateway",
+            "base_url": "https://gateway.example.test/v1",
+            "wire_api": "chat",
+            "key_set": True,
+            "key_source": "stored",
+            "editable": True,
+            "used_by": 2,
+            "models": [
+                {
+                    "key": "speech",
+                    "display_name": "Speech Fast",
+                    "model_id": "speech-v2",
+                    "status": "listed",
+                    "used_by": {
+                        "users": 2,
+                        "slots": [
+                            {"feature": "Voice input", "slot": "Speech to text", "users": 2}
+                        ],
+                    },
+                },
+                {
+                    "key": "cleanup",
+                    "display_name": "Cleanup Small",
+                    "model_id": "chat-mini-v1",
+                    "status": "listed",
+                },
+                {
+                    "key": "legacy",
+                    "display_name": "Legacy Chat",
+                    "model_id": "chat-legacy-v0",
+                    "status": "gone",
+                },
+            ],
+            "catalog": {
+                "fetched_at": "2026-12-01T00:00:00Z",
+                "ids": ["speech-v2", "chat-mini-v1", "chat-next-v3"],
+                "complete": True,
+            },
+        },
+        {
+            "name": "litellm-lan",
+            "display_name": "LiteLLM LAN",
+            "kind": "key",
+            "base_url": "https://litellm.example.test/v1",
+            "wire_api": "responses",
+            "key_set": True,
+            "key_source": "env",
+            "editable": True,
+            "used_by": 0,
+            "models": [
+                {
+                    "key": "summary",
+                    "display_name": "Summary Model",
+                    "model_id": "summary-v1",
+                    "status": "listed",
+                },
+                {
+                    "key": "fallback",
+                    "display_name": "Fallback Chat",
+                    "model_id": "fallback-v1",
+                    "status": "unchecked",
+                },
+            ],
+            "catalog": {
+                "fetched_at": "2026-12-02T00:00:00Z",
+                "ids": ["summary-v1", "fallback-v1"],
+                "complete": True,
+            },
+        },
+        {
+            "name": "ollama-workstation",
+            "display_name": "Ollama Workstation",
+            "kind": "local",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "wire_api": "chat",
+            "key_set": False,
+            "key_source": "stored",
+            "editable": True,
+            "used_by": 0,
+            "models": [
+                {
+                    "key": "local-small",
+                    "display_name": "Local Small",
+                    "model_id": "local-small-8b",
+                    "status": "listed",
+                }
+            ],
+            "catalog": {
+                "fetched_at": "2026-12-03T00:00:00Z",
+                "ids": ["local-small-8b"],
+                "complete": True,
+            },
+        },
+    ]
+    browser_contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": True,
+            "single_user": False,
+            "login_url": "/login",
+            "enabled_connections": ["mcp", "github"],
+            "api_keys_available": True,
+            "sibling_sessions": True,
+            "telemetry": {"enabled": False, "locked": False, "source": "default"},
+            "features": {},
+        },
+    )
+    browser_contract.json(
+        "/v1/me",
+        {"user_id": "example", "is_admin": True, "email": "user@example.test"},
+    )
+    browser_contract.json(
+        "/v1/model-connections",
+        {"connections": providers, "can_manage": True},
+    )
+    for item in providers:
+        browser_contract.json(
+            f"/v1/model-connections/{item['name']}/catalog",
+            item["catalog"],
+        )
+    return providers
+
+
+@pytest.mark.parametrize("lang", ["en", "zh-CN"])
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_settings_model_providers_compact_split(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    lang: str,
+    width: int,
+    height: int,
+) -> None:
+    _seed_model_providers_fixtures(browser_contract)
+    page.add_init_script(f"localStorage.setItem('omnigent:ui-language', {json.dumps(lang)});")
+    page.set_viewport_size({"width": width, "height": height})
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) List route (/settings/model-providers)
+    page.goto(f"{appearance_url}/settings/model-providers")
+    heading = page.get_by_role("heading", name="Model providers", exact=True).first
+    expect(heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=heading).last
+    list_pane = main.locator('[data-slot="model-providers-list-pane"]')
+    detail_pane = main.locator('[data-slot="model-providers-detail-pane"]')
+    expect(list_pane.get_by_role("button", name=re.compile("Krill Gateway"))).to_be_visible()
+    expect(list_pane.get_by_role("button", name=re.compile("LiteLLM LAN"))).to_be_visible()
+    expect(list_pane.get_by_role("button", name=re.compile("Ollama Workstation"))).to_be_visible()
+    if width >= 1280:
+        expect(detail_pane).to_be_visible()
+        list_box = list_pane.bounding_box()
+        detail_box = detail_pane.bounding_box()
+        assert list_box is not None and detail_box is not None
+        assert list_box["x"] + list_box["width"] <= detail_box["x"] + 2
+        assert abs(list_box["y"] - detail_box["y"]) <= 4
+    else:
+        expect(detail_pane).to_be_hidden()
+    list_metrics = _assert_settings_compact_geometry(
+        page,
+        main,
+        width=width,
+        surface=f"lay010-s5-list-{lang}-{width}",
+        output=shot_dir,
+        min_grids=0,
+    )
+    (shot_dir / f"lay010-s5-list-{lang}-{width}.metrics.json").write_text(
+        json.dumps(list_metrics, indent=2) + "\n"
+    )
+    page.screenshot(
+        path=str(shot_dir / f"lay010-s5-list-{lang}-{width}.png"),
+        full_page=True,
+    )
+
+    # 2) Direct provider route (/settings/model-providers/litellm-lan)
+    page.goto(f"{appearance_url}/settings/model-providers/litellm-lan")
+    provider_heading = page.get_by_role("heading", name="LiteLLM LAN", exact=True).first
+    expect(provider_heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=provider_heading).last
+    list_pane = main.locator('[data-slot="model-providers-list-pane"]')
+    detail_pane = main.locator('[data-slot="model-providers-detail-pane"]')
+    expect(detail_pane).to_be_visible()
+    if width >= 1280:
+        expect(list_pane).to_be_visible()
+        expect(list_pane.get_by_role("button", name=re.compile("LiteLLM LAN"))).to_have_attribute(
+            "aria-current", "true"
+        )
+        expect(list_pane).to_be_in_viewport()
+        expect(provider_heading).to_be_in_viewport(ratio=1)
+        expect(detail_pane.get_by_label("Provider display name")).to_be_in_viewport(ratio=1)
+        expect(detail_pane.get_by_role("button", name="Back to model providers")).to_be_hidden()
+        list_box = list_pane.bounding_box()
+        detail_box = detail_pane.bounding_box()
+        assert list_box is not None and detail_box is not None
+        assert list_box["x"] + list_box["width"] <= detail_box["x"] + 2
+        assert abs(list_box["y"] - detail_box["y"]) <= 4
+    else:
+        expect(list_pane).to_be_hidden()
+        expect(detail_pane.get_by_role("button", name="Back to model providers")).to_be_visible()
+    models_region = detail_pane.locator('[role="region"][tabindex="0"]')
+    expect(models_region).to_have_count(1)
+    provider_metrics = _assert_settings_compact_geometry(
+        page,
+        main,
+        width=width,
+        surface=f"lay010-s5-provider-{lang}-{width}",
+        output=shot_dir,
+        min_grids=1,
+    )
+    (shot_dir / f"lay010-s5-provider-{lang}-{width}.metrics.json").write_text(
+        json.dumps(provider_metrics, indent=2) + "\n"
+    )
+    page.screenshot(
+        path=str(shot_dir / f"lay010-s5-provider-{lang}-{width}.png"),
+        full_page=True,
+    )
+
+    # 3) Dirty editor discard confirmation + narrow Back focus return
+    name_input = detail_pane.get_by_label("Provider display name")
+    name_input.fill("LiteLLM LAN Edited")
+    if width >= 1280:
+        list_pane.get_by_role("button", name=re.compile("Ollama Workstation")).click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(name_input).to_have_value("LiteLLM LAN Edited")
+        list_pane.get_by_role("button", name=re.compile("Ollama Workstation")).click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name=re.compile("Discard changes|放弃修改")).click()
+        expect(page.get_by_role("heading", name="Ollama Workstation", exact=True)).to_be_visible()
+    else:
+        detail_pane.get_by_role("button", name="Back to model providers").click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(name_input).to_have_value("LiteLLM LAN Edited")
+        detail_pane.get_by_role("button", name="Back to model providers").click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name=re.compile("Discard changes|放弃修改")).click()
+        back_list = page.locator('[data-slot="model-providers-list-pane"]')
+        back_detail = page.locator('[data-slot="model-providers-detail-pane"]')
+        expect(back_list).to_be_visible()
+        expect(back_detail).to_be_hidden()
+        expect(back_list.get_by_role("button", name=re.compile("LiteLLM LAN"))).to_be_focused()
+
+    # 4) Create route (?create) inline in right pane (no dialog)
+    page.goto(f"{appearance_url}/settings/model-providers?create")
+    create_heading = page.get_by_role("heading", name="New model provider", exact=True).first
+    expect(create_heading).to_be_visible(timeout=5_000)
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    main = page.get_by_role("main").filter(has=create_heading).last
+    list_pane = main.locator('[data-slot="model-providers-list-pane"]')
+    detail_pane = main.locator('[data-slot="model-providers-detail-pane"]')
+    if width >= 1280:
+        expect(list_pane).to_be_visible()
+        expect(detail_pane).to_be_visible()
+        list_box = list_pane.bounding_box()
+        detail_box = detail_pane.bounding_box()
+        assert list_box is not None and detail_box is not None
+        assert list_box["x"] + list_box["width"] <= detail_box["x"] + 2
+    else:
+        expect(list_pane).to_be_hidden()
+        expect(detail_pane).to_be_visible()
+    create_metrics = _assert_settings_compact_geometry(
+        page,
+        main,
+        width=width,
+        surface=f"lay010-s5-create-{lang}-{width}",
+        output=shot_dir,
+        min_grids=1,
+    )
+    (shot_dir / f"lay010-s5-create-{lang}-{width}.metrics.json").write_text(
+        json.dumps(create_metrics, indent=2) + "\n"
+    )
+    page.screenshot(
+        path=str(shot_dir / f"lay010-s5-create-{lang}-{width}.png"),
+        full_page=True,
+    )
