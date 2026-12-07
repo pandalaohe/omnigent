@@ -36,6 +36,11 @@ MAX_COMMAND_BYTES = 16 * 1024
 _MAX_DEPTH = 4
 PI_OPTIONAL_READ_PATH = frozenset(("grep", "find", "ls"))
 _SHELL_TOOLS = frozenset(("bash", "powershell"))
+_POWERSHELL_WRITERS = frozenset(
+    ("set-content", "add-content", "out-file", "new-item", "sc", "ac", "ni")
+)
+_DESTINATION_OPTIONS = frozenset(("-t", "--target-directory", "-destination"))
+_PATH_OPTIONS = frozenset(("-path", "-literalpath", "-filepath"))
 _SEARCH_COMMANDS = frozenset(("grep", "egrep", "fgrep", "rg", "ag", "ack", "select-string", "sls"))
 _WRITE_COMMANDS = frozenset(
     (
@@ -246,7 +251,9 @@ def _plan_shell_refusal(command: object, facts: PiHostFacts) -> str | None:
     if any(char in _PLAN_METACHARACTERS for char in command):
         return refusal
     try:
-        words = shlex.split(command, posix=facts.platform != "windows")
+        words = [
+            _unquote(word) for word in shlex.split(command, posix=facts.platform != "windows")
+        ]
     except ValueError:
         return refusal
     if not words:
@@ -260,8 +267,10 @@ def _plan_shell_refusal(command: object, facts: PiHostFacts) -> str | None:
         command_name == "find" and any(arg.startswith(_FIND_WRITES) for arg in args)
     ):
         return refusal
-    if any(arg.startswith("--output") for arg in args) or (
-        command_name == "tree" and "-o" in args
+    if (
+        any(arg.startswith("--output") for arg in args)
+        or (command_name == "tree" and "-o" in args)
+        or (command_name == "file" and any(arg in ("-c", "--compile") for arg in args))
     ):
         return refusal
     if any(
@@ -281,8 +290,11 @@ def _auto_reason(name: str, arguments: Mapping[str, object], facts: PiHostFacts)
     base = name.rsplit("__", 1)[-1]
     if base in _EXEC_COMMAND or base in _READ_PATH or base in _EDIT_PATH:
         name = base
-    command_key = _EXEC_COMMAND.get(name) or next(
-        (key for key in _COMMAND_KEYS if isinstance(arguments.get(key), str)), None
+    preferred = _EXEC_COMMAND.get(name)
+    command_key = (
+        preferred
+        if preferred and isinstance(arguments.get(preferred), str)
+        else next((key for key in _COMMAND_KEYS if isinstance(arguments.get(key), str)), None)
     )
     if command_key is not None:
         command = arguments.get(command_key)
@@ -665,6 +677,11 @@ def _xargs_command(args: list[str]) -> list[str]:
     return args[index:]
 
 
+def _unquote(word: str) -> str:
+    quoted = len(word) > 1 and word[0] == word[-1] and word[0] in "\"'"
+    return word[1:-1] if quoted else word
+
+
 def _too_long(text: str) -> bool:
     return len(text.encode("utf-8", errors="replace")) > MAX_COMMAND_BYTES
 
@@ -672,17 +689,29 @@ def _too_long(text: str) -> bool:
 def _path_operands(command: str, args: list[str]) -> list[str]:
     """Operands that may name files; a search command's first operand is its pattern."""
     operands = _operands(args)
-    if command in _SEARCH_COMMANDS and not any(arg in ("-e", "-f", "--regexp") for arg in args):
+    pattern_given = any(
+        arg.startswith(("-e", "-f", "--regexp", "--file", "--files")) for arg in args
+    )
+    if command in _SEARCH_COMMANDS and not pattern_given:
         return operands[1:]
     return operands
 
 
 def _write_operands(command: str, args: list[str]) -> list[str]:
-    """Targets a write command creates or replaces."""
+    """Targets a write command creates, replaces or moves away."""
     operands = _operands(args)
-    if command in ("cp", "mv", "install", "ln", "rsync", "copy-item", "move-item", "cpi", "mi"):
-        return operands[-1:] if len(operands) > 1 else []
+    if command in ("mv", "move-item", "mi") or (command == "install" and "-d" in args):
+        return operands
+    if command in ("cp", "install", "ln", "rsync", "copy-item", "cpi"):
+        named = _option_values(args, _DESTINATION_OPTIONS)
+        return named or (operands[-1:] if len(operands) > 1 else [])
+    if command in _POWERSHELL_WRITERS:
+        return _option_values(args, _PATH_OPTIONS) or operands[:1]
     return operands
+
+
+def _option_values(args: list[str], options: frozenset[str]) -> list[str]:
+    return [args[index + 1] for index, arg in enumerate(args[:-1]) if arg.lower() in options]
 
 
 def _operands(args: Iterable[str]) -> list[str]:

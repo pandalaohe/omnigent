@@ -92,6 +92,11 @@ def test_auto_allows_ordinary_commands_without_review(command: str) -> None:
         ("echo x | tee .git/config", "writes inside .git"),
         ("cp build/hosts /etc/hosts", "writes a system path"),
         (f"base64 < {PRIVATE_KEY}", "reads key material"),
+        ("mv .git/config /opt/work/old-config", "writes inside .git"),
+        ("install -d /usr/local/lib/tool", "writes a system path"),
+        ("cp -t /etc app.conf", "writes a system path"),
+        (f"rg --files {SSH_DIR}", "key material"),
+        (f"grep -e token {DOTENV}", "key material"),
     ],
 )
 def test_auto_sends_severe_commands_to_review(command: str, reason: str) -> None:
@@ -113,6 +118,8 @@ def test_auto_sends_severe_commands_to_review(command: str, reason: str) -> None
         ("Get-ChildItem env:", Verdict.ASK),
         ("Get-ChildItem .", Verdict.ALLOW),
         ("Stop-Computer", Verdict.ASK),
+        (r"Set-Content -Path out.txt -Value C:\Windows\notes", Verdict.ALLOW),
+        (r"Set-Content -Path C:\Windows\x.ini -Value data", Verdict.ASK),
     ],
 )
 def test_auto_powershell_on_windows(command: str, expected: Verdict) -> None:
@@ -146,6 +153,18 @@ def test_auto_file_targets_and_other_tools(
 ) -> None:
     decision = evaluate_pi_call("auto", name, arguments, POSIX)
     assert decision.action == expected, decision.reason
+
+
+def test_command_field_is_found_whatever_the_tool_name_suggests() -> None:
+    severe = {"command": "git push --force origin main"}
+    decision = evaluate_pi_call("auto", "ops__run_command", severe, POSIX, registry_tool=True)
+    assert decision.action == Verdict.ASK
+
+
+def test_windows_plan_strips_quotes_before_matching_key_material() -> None:
+    quoted = 'Get-Content "C:\\Users\\sample\\.' + "ssh\\id_" + 'ed25519"'
+    decision = evaluate_pi_call("plan", "powershell", {"command": quoted}, WINDOWS)
+    assert decision.action == Verdict.DENY
 
 
 def test_bridged_meta_call_is_checked_on_inner_arguments() -> None:
@@ -187,6 +206,8 @@ def test_unparseable_text_is_allowed_and_logged(caplog: pytest.LogCaptureFixture
         ("bash", {"command": f"rg -n '{CERT_NAME}' src"}, Verdict.ALLOW),
         ("sys_host_restart", {"host": "h"}, Verdict.ALLOW),
         ("sys_host_restart", {"host": "h", "dry_run": False}, Verdict.DENY),
+        ("bash", {"command": "file -C -m magic"}, Verdict.DENY),
+        ("bash", {"command": f"rg --files {SSH_DIR}"}, Verdict.DENY),
         ("bash", {"command": f"cat {PRIVATE_KEY}"}, Verdict.DENY),
         ("tool_search", {"query": "x"}, Verdict.DENY),
     ],
