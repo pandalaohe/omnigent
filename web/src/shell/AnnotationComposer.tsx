@@ -1,7 +1,7 @@
 // Owner-UI note box for element annotation (design delta K1): the frame only
 // reports the pick, so the note is typed here and never in the page's realm.
-// Rendered over the preview while a pick is pending; narrow previews dock it
-// to the bottom as a full-width bar.
+// Rendered over the preview while a pick is pending; on a phone-sized window, or
+// in a preview too narrow for it to float, it docks to the bottom as a bar.
 
 import {
   type KeyboardEvent,
@@ -29,8 +29,10 @@ export interface AnnotationComposerProps {
 
 const COMPOSER_GAP = 8;
 
-/** Previews narrower than this dock the box to the bottom edge. */
+/** Windows narrower than this (phones) dock the box to the preview's bottom edge. */
 export const ANNOTATION_DOCK_MAX_WIDTH = 640;
+/** The floating box (w-80) plus its gaps; a narrower preview docks it instead of clipping it. */
+const FLOAT_MIN_PREVIEW_WIDTH = 320 + 2 * COMPOSER_GAP;
 
 type ComposerLayout = { docked: true } | { docked: false; left: number; top: number };
 
@@ -86,7 +88,10 @@ export function AnnotationComposer({
     const preview = previewRef.current;
     if (!composer || !preview) return;
     const previewRect = preview.getBoundingClientRect();
-    if (previewRect.width < ANNOTATION_DOCK_MAX_WIDTH) {
+    if (
+      window.innerWidth < ANNOTATION_DOCK_MAX_WIDTH ||
+      previewRect.width < FLOAT_MIN_PREVIEW_WIDTH
+    ) {
       setLayout({ docked: true });
       return;
     }

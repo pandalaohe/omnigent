@@ -634,7 +634,8 @@ function ImageViewer({
         : "Unable to render image."}
     </div>
   ) : (
-    <div ref={previewRef} className="relative flex min-h-0 flex-1 flex-col">
+    // Full panel height, so the note box floats or docks against the panel, not the image.
+    <div ref={previewRef} className="relative h-full">
       <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
         {url && (
           <img

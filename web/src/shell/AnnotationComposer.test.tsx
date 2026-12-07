@@ -170,7 +170,12 @@ describe("AnnotationComposer content and keys", () => {
 });
 
 describe("AnnotationComposer narrow dock", () => {
-  it("docks to the bottom as a full-width bar under 640 px", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("docks to the bottom as a full-width bar in a window under 640 px", () => {
+    vi.stubGlobal("innerWidth", 390);
     previewRect = rect(0, 0, 390, 700);
     const { composer, textarea } = renderComposer();
 
@@ -184,11 +189,19 @@ describe("AnnotationComposer narrow dock", () => {
     expect(textarea).toHaveFocus();
   });
 
-  it("floats beside the pick at 640 px and wider", () => {
-    previewRect = rect(0, 0, 640, 600);
+  it("keeps floating in a desktop side panel that fits it", () => {
+    vi.stubGlobal("innerWidth", 1280);
+    previewRect = rect(0, 0, 420, 600);
     const { composer } = renderComposer();
     expect(composer.dataset.docked).toBeUndefined();
     expect(composer.className).toContain("w-80");
+  });
+
+  it("docks in a desktop side panel too narrow for the floating box", () => {
+    vi.stubGlobal("innerWidth", 1280);
+    previewRect = rect(0, 0, 300, 600);
+    const { composer } = renderComposer();
+    expect(composer.dataset.docked).toBe("true");
   });
 });
 

@@ -77,7 +77,11 @@ export function RegionSelectLayer({
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!active || dragRef.current || (event.pointerType === "mouse" && event.button !== 0)) return;
     event.preventDefault();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // A pointer the browser no longer tracks: the drag still works without capture.
+    }
     const point = local(event);
     dragRef.current = { pointerId: event.pointerId, x: point.x, y: point.y, moved: false };
   };
