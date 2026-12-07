@@ -223,10 +223,14 @@ def _create_startup_tables(tables: set[str] | None, indexes: dict[str, set[str]]
     )
 
 
-def _preflight_mysql_retry_journal_downgrade() -> None:
-    """Refuse before any DDL when a deeper MySQL downgrade would end in a51's refusal."""
+def _preflight_retry_journal_downgrade() -> None:
+    """Refuse before any DDL when a deeper downgrade would end in a51's refusal.
+
+    MySQL DDL and CockroachDB schema flushes commit part way, so a late refusal
+    would leave earlier revisions' DDL committed under a stale revision stamp.
+    """
     migration_context = op.get_context()
-    if migration_context.as_sql or migration_context.dialect.name != "mysql":
+    if migration_context.as_sql or migration_context.dialect.name not in ("mysql", "cockroachdb"):
         return
     script = migration_context.script
     if (
@@ -251,7 +255,7 @@ def _preflight_mysql_retry_journal_downgrade() -> None:
 def downgrade() -> None:
     """Recreate the retired tables empty in their final shape, resuming a partial run."""
     preflight_mysql_deep_downgrade()
-    _preflight_mysql_retry_journal_downgrade()
+    _preflight_retry_journal_downgrade()
     with sqlite_ddl_savepoint("sp_a85c20261207_downgrade"):
         tables = _existing_tables()
         indexes: dict[str, set[str]] = {}
