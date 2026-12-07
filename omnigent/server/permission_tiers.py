@@ -277,7 +277,7 @@ def creation_permission_tier(
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     if inherited is not None:
-        return inherited
+        return normalize_permission_tier(inherited, harness=harness, legacy=True)
     if default is None:
         return DEFAULT_PERMISSION_TIER
     return normalize_permission_tier(default, harness=harness, legacy=True)
@@ -295,7 +295,7 @@ def legacy_permission_tier(
 
         if _launch_args_has_skip_permissions(launch_args):
             return "full"
-    return "ask"
+    return "auto" if harness in TIER_HARNESSES else "ask"
 
 
 def agent_originated_create(headers: Mapping[str, str]) -> bool:

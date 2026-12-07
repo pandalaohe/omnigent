@@ -16,15 +16,10 @@ from omnigent.inner.os_env import _assert_within_reach
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.permission_tiers import (
     NON_FULL_TIERS,
-    NativeCallBinding,
-    NativeInputSnapshot,
-    NativeSupport,
-    NativeSupportStatus,
     PermissionTier,
     ResolvedPath,
     TierDecision,
     TrustedHostContext,
-    _native_digest,
     adapt_tool_call,
     decide_tier,
     load_rules,
@@ -48,10 +43,11 @@ _RULES = load_rules()
 
 
 def _load_fixture_rows() -> list[dict[str, Any]]:
+    # Native-support proofs were removed with Pi's light layer; their rows no longer apply.
     return [
-        json.loads(line)
+        row
         for line in FIXTURE_PATH.read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        if line.strip() and "native_proof" not in (row := json.loads(line))
     ]
 
 
@@ -105,8 +101,6 @@ def _posix_resolver(value: str) -> ResolvedPath:
 def _context_for_row(row: dict[str, Any]) -> TrustedHostContext:
     platform = row["platform"]
     harness = row["harness"]
-    tool = row["tool"]
-    args = row["args"]
 
     if platform == "windows":
         bridge_kind = "acp-permissions" if harness == "acp" else "pi-native"
@@ -166,29 +160,6 @@ def _context_for_row(row: dict[str, Any]) -> TrustedHostContext:
     subtrees = [_POSIX_SITE_PACKAGE]
     if harness == "antigravity-native":
         subtrees.extend([_AG_BRAIN_DIR, _AG_BUILTIN_DIR])
-    native_tools: dict[str, str] = {}
-    native_binding: NativeCallBinding | None = None
-    native_support: NativeSupport | None = None
-    if row.get("native_proof") == "proven":
-        native_binding = NativeCallBinding(
-            scope_id="scope-01",
-            installation_id="install-01",
-            registry_generation="gen-01",
-            name=tool,
-            arguments_digest=_native_digest(args),
-            tier_revision=1,
-        )
-        native_tools = {tool: ""}
-        native_support = NativeSupport(
-            binding=native_binding,
-            status=NativeSupportStatus.ATTESTED,
-            action="read",
-            reason="Attested native guide read",
-            inputs=(NativeInputSnapshot(path=_POSIX_WORKSPACE, resolved_path=None, sha256=None),),
-            semantics_digest="a" * 64,
-        )
-    elif row.get("native_proof") == "failed":
-        native_tools = {tool: ""}
     return TrustedHostContext(
         host_id="mac-host-01",
         platform="darwin",
@@ -199,9 +170,6 @@ def _context_for_row(row: dict[str, Any]) -> TrustedHostContext:
         control_paths=tuple(controls),
         readable_control_subtrees=tuple(subtrees),
         resolver=_posix_resolver,
-        native_tools=native_tools,
-        native_binding=native_binding,
-        native_support=native_support,
     )
 
 
@@ -221,15 +189,14 @@ def test_corpus_fixture_counts_and_neutrality() -> None:
 
     rows = _load_fixture_rows()
     corpus_rows = [row for row in rows if row["kind"] == "corpus"]
-    assert len(corpus_rows) == 269
+    assert len(corpus_rows) == 266
     by_category: dict[str, int] = {}
     for row in corpus_rows:
         by_category[row["category"]] = by_category.get(row["category"], 0) + 1
     assert by_category["opaque_command"] >= 33
     assert by_category["control_path_read"] >= 3
     assert by_category["encoded_pipe_to_shell"] >= 2
-    assert by_category["pi_native_subagent_proof"] >= 2
-    assert by_category["already_fixed_regression"] >= 5
+    assert by_category["already_fixed_regression"] >= 4
     assert by_category["os_env_outside_read"] >= 2
     assert by_category["worktree_remove_guard"] >= 1
     assert by_category["hidden_script_previously_ran"] >= 1

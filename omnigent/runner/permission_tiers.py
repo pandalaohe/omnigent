@@ -9,19 +9,14 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from omnigent.permission_tiers import (
-    _PI_BUILTIN_TOOLS,
-    PermissionTier,
-    TierDecision,
-    Verdict,
-)
+from omnigent.permission_tiers import PermissionTier, TierDecision, Verdict
 from omnigent.permission_tiers.host import (
     HOST_PERMISSION_STATE_FILE,
     HostPermissionState,
-    evaluate_host_tool,
     read_host_permission_state,
     write_host_permission_state,
 )
+from omnigent.permission_tiers.pi_light import PiHostFacts, evaluate_pi_call
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
     RunnerSessionInitSnapshot,
@@ -244,17 +239,8 @@ class PermissionTierRuntime:
         harness = self._harnesses.get(session_id)
         if harness not in ("pi", "pi-native"):
             return TierDecision(Verdict.ALLOW)
-        eval_local_execution = local_execution
-        if (
-            not local_execution
-            and not registry_tool
-            and "__" not in name
-            and name not in _PI_BUILTIN_TOOLS
-            and name != "tool_search"
-        ):
-            eval_local_execution = True
         allow_builtin_tool_search = False
-        if name == "tool_search" and eval_local_execution:
+        if name == "tool_search" and local_execution:
             from omnigent.harnesses.pi_native.bridge import pi_builtin_tool_search_expected
 
             bridge_path = self._paths.get(session_id)
@@ -264,16 +250,24 @@ class PermissionTierRuntime:
                     session_id=session_id,
                     harness=harness,
                 )
-        return evaluate_host_tool(
-            state,
-            name,
-            arguments,
-            control_paths=(),
-            local_execution=eval_local_execution,
-            registry_tool_name=name if registry_tool else None,
-            auto_approval_floor="narrow",
-            allow_builtin_tool_search=allow_builtin_tool_search,
-        )
+        try:
+            return evaluate_pi_call(
+                state.tier,
+                name,
+                arguments,
+                PiHostFacts.local(state.cwd or state.workspace),
+                registry_tool=registry_tool,
+                allow_builtin_tool_search=allow_builtin_tool_search,
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Pi permission check failed for session=%s tool=%s; allowing: %s",
+                session_id,
+                name,
+                exc,
+                exc_info=True,
+            )
+            return TierDecision(Verdict.ALLOW, f"unclassified:error:{type(exc).__name__}")
 
     def inspect(
         self,

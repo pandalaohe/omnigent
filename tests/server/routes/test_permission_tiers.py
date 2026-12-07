@@ -27,7 +27,14 @@ def test_full_can_be_selected_explicitly_or_as_a_default(harness: str) -> None:
     assert creation_permission_tier(harness=harness, inherited="full") == "full"
     assert creation_permission_tier(harness=harness, inherited="plan") == "plan"
     assert creation_permission_tier(harness=harness, explicit="full", inherited="plan") == "full"
-    assert creation_permission_tier(harness=harness, explicit="ask", default="auto") == "ask"
+    pi = harness != "antigravity-native"
+    # Pi offers plan / auto / full; an older value read for it maps to auto.
+    assert creation_permission_tier(harness=harness, explicit="ask", default="auto") == (
+        "auto" if pi else "ask"
+    )
+    assert creation_permission_tier(harness=harness, inherited="accept-edits") == (
+        "auto" if pi else "accept-edits"
+    )
 
 
 @pytest.mark.parametrize("raw", ["auto-strict", "auto-standard", "auto-relaxed"])
@@ -61,10 +68,11 @@ def test_request_schemas_keep_legacy_auto_aliases_for_normalization(raw):
 
 @pytest.mark.parametrize("harness", ["pi", "pi-native", "antigravity-native"])
 def test_missing_and_invalid_legacy_tiers_are_not_inferred_full(harness: str) -> None:
-    assert legacy_permission_tier(harness=harness, labels={}, launch_args=[]) == "ask"
+    missing = "ask" if harness == "antigravity-native" else "auto"
+    assert legacy_permission_tier(harness=harness, labels={}, launch_args=[]) == missing
     args = ["--dangerously-skip-permissions"]
     assert legacy_permission_tier(harness=harness, labels={}, launch_args=args) == (
-        "full" if harness == "antigravity-native" else "ask"
+        "full" if harness == "antigravity-native" else missing
     )
     with pytest.raises(ValueError):
         legacy_permission_tier(
@@ -86,6 +94,9 @@ def test_ready_state_roundtrip_and_incomplete_state_blocks() -> None:
     assert read_permission_state({tier_label_key("pi"): "full"}, harness="pi") == (
         ConfirmedPermissionState("full", 1, "ready")
     )
+    for old in ("ask", "accept-edits", "omni-auto"):
+        assert read_permission_state({tier_label_key("pi"): old}, harness="pi").tier == "auto"
+    assert read_permission_state({}, harness="pi-native").tier == "auto"
 
 
 def test_protocol_requires_v1_for_tiered_sessions_and_sse_query() -> None:
