@@ -5639,10 +5639,9 @@ def create_runner_app(
                 **(spawn_env or {}),
                 "HARNESS_ACP_HOST_PERMISSION_TIER": "0",
             }
-        if not process_manager.has_session(session_id):
-            spawn_env = await _with_claude_sdk_auto_mode(
-                spawn_env, harness_name, session_id, server_client
-            )
+        spawn_env = await _with_claude_sdk_auto_mode(
+            spawn_env, harness_name, session_id, server_client
+        )
         try:
             await process_manager.get_client(
                 session_id,
@@ -12687,7 +12686,8 @@ def create_runner_app(
                 "HARNESS_ACP_HOST_PERMISSION_TIER": "0",
             }
         _clean_terminal_exit_responses.pop(conv_id, None)
-        if harness_name is not None and not manager.has_session(conv_id):
+        if harness_name is not None:
+            # Any call may (re)spawn the worker, e.g. after a crash or a policy change.
             spawn_env = await _with_claude_sdk_auto_mode(
                 spawn_env, harness_name, conv_id, server_client
             )
@@ -19989,9 +19989,9 @@ async def _with_claude_sdk_auto_mode(
     session_id: str,
     server_client: httpx.AsyncClient | None,
 ) -> dict[str, str] | None:
-    """Stamp the owner's Claude ``autoMode`` lists on a claude-sdk worker about to spawn.
+    """Stamp the owner's Claude ``autoMode`` lists on a claude-sdk worker's spawn env.
 
-    Read at each spawn, so a saved change reaches the session at its next launch.
+    Read on every worker request, so whichever spawn happens next carries the saved lists.
 
     :param spawn_env: Spawn environment overrides, or ``None``.
     :param harness: Harness the worker runs, e.g. ``"claude-sdk"``.

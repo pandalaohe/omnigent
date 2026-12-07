@@ -126,6 +126,10 @@ def register_collab_settings_routes(
             auth_provider=auth_provider,
             permission_store=permission_store,
         )
+        # A shared reader may see the session, never the owner's private settings; the
+        # runner reads as the owner through its owner-scoped credential.
+        if auth_provider is not None and (owner is None or user_id != owner):
+            return JSONResponse({"detail": "Only the session owner can read these rules."}, 403)
         agents: dict[str, object] = {}
         if owner is not None and user_preferences_store is not None:
             from omnigent.agent_controls import parse_agent_controls_lenient

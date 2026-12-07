@@ -6,7 +6,10 @@ import pytest
 
 from omnigent.harnesses.codex_native import app_server
 from omnigent.harnesses.codex_native.app_server import codex_auto_review_overrides
-from omnigent.harnesses.codex_native.launch_args import without_codex_auto_review_args
+from omnigent.harnesses.codex_native.launch_args import (
+    with_codex_config_override,
+    without_codex_auto_review_args,
+)
 from omnigent.official_permission_rules import codex_auto_review_override
 
 _POLICY = 'Allow pushes to "our" fork.\nNever touch prod-db ✓'
@@ -57,3 +60,29 @@ def test_strip_keeps_other_config_and_the_prompt_tail() -> None:
     assert without_codex_auto_review_args(
         ["-c", _OVERRIDE, "-c", 'model="x"', "--", "-c", "auto_review.policy=literal prompt"]
     ) == ["-c", 'model="x"', "--", "-c", "auto_review.policy=literal prompt"]
+
+
+def test_override_lands_before_a_literal_prompt_tail() -> None:
+    """Options after ``--`` are prompt text: the policy must stay an option and off the TUI."""
+    args = with_codex_config_override(["-m", "gpt-test", "--", "fix the bug"], _OVERRIDE)
+    assert args == ["-m", "gpt-test", "-c", _OVERRIDE, "--", "fix the bug"]
+    assert codex_auto_review_overrides(args) == [_OVERRIDE]
+    assert app_server._codex_resume_permission_params(args)["config"] == {
+        "auto_review.policy": _POLICY
+    }
+    tui = app_server.build_codex_remote_args(
+        codex_args=tuple(args), thread_id=None, remote_url="ws://127.0.0.1:9876"
+    )
+    assert not any("auto_review.policy" in arg for arg in tui)
+    assert tui[-2:] == ["--", "fix the bug"]
+
+
+def test_tui_keeps_other_auto_review_settings() -> None:
+    """Only the policy leaves the TUI argv; a caller's other auto-review keys still travel."""
+    tui = app_server.build_codex_remote_args(
+        codex_args=("-c", "auto_review.timeout_ms=30000", "-c", _OVERRIDE),
+        thread_id=None,
+        remote_url="ws://127.0.0.1:9876",
+    )
+    assert "auto_review.timeout_ms=30000" in tui
+    assert not any("auto_review.policy" in arg for arg in tui)

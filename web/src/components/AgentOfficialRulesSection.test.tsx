@@ -92,6 +92,27 @@ describe("AgentOfficialRulesSection", () => {
     expect(update).not.toHaveBeenCalled();
   });
 
+  it("counts characters the way the server does", async () => {
+    const { update } = harnessUpdater();
+    render(
+      <AgentOfficialRulesSection
+        harness="claude-native"
+        kind="claude_auto_mode"
+        official={undefined}
+        onUpdateDocument={update}
+      />,
+    );
+    // 2,050 emoji are 4,100 UTF-16 units but 2,050 characters; duplicate lines count once.
+    await userEvent.click(screen.getByLabelText("Trusted environment"));
+    await userEvent.paste("😀".repeat(2050));
+    await userEvent.click(screen.getByLabelText("Allow"));
+    await userEvent.paste("same rule\nsame rule");
+    expect(screen.getByTestId("agent-official-rules-count")).toHaveTextContent(
+      `2059 / ${OFFICIAL_RULES_MAX_CHARS}`,
+    );
+    expect(screen.getByTestId("agent-official-rules-save")).toBeEnabled();
+  });
+
   it("shows a server refusal as an alert", async () => {
     const update = vi.fn(async () => {
       throw new Error("agent_controls exceeds the 16 KiB limit");

@@ -6850,13 +6850,13 @@ async def _auto_create_codex_terminal(
         await fetch_official_rules(server_client, session_id, "codex-native")
     )
     if auto_review_override is not None:
+        from omnigent.harnesses.codex_native.launch_args import with_codex_config_override
+
         launch_config = dataclasses.replace(
             launch_config,
-            terminal_launch_args=[
-                *(launch_config.terminal_launch_args or ()),
-                "-c",
-                auto_review_override,
-            ],
+            terminal_launch_args=with_codex_config_override(
+                launch_config.terminal_launch_args or (), auto_review_override
+            ),
         )
     original_external_session_id = launch_config.external_session_id
     workspace = str(launch_config.workspace)

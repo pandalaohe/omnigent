@@ -178,7 +178,8 @@ def merge_claude_auto_mode_json(settings_json: str, block: Mapping[str, list[str
     if not isinstance(settings, dict):
         return settings_json
     merge_claude_auto_mode(settings, block)
-    return json.dumps(settings, separators=(",", ":"))
+    # Unescaped text keeps the inline ``--settings`` argument within Windows' command-line limit.
+    return json.dumps(settings, separators=(",", ":"), ensure_ascii=False)
 
 
 def codex_auto_review_override(official: Mapping[str, Any] | None) -> str | None:
@@ -211,9 +212,15 @@ async def fetch_official_rules(
             f"/v1/sessions/{quote(session_id, safe='')}/official-permission-rules",
             timeout=10.0,
         )
-        body = response.json() if response.status_code == 200 else None
-    except Exception:  # noqa: BLE001 — an unreadable answer launches with vendor defaults
-        _logger.warning("Official permission rules unavailable for session %s", session_id)
+        if response.status_code != 200:
+            raise ValueError(f"HTTP {response.status_code}")
+        body = response.json()
+    except Exception as exc:  # noqa: BLE001 — an unreadable answer launches with vendor defaults
+        _logger.warning(
+            "Official permission rules unavailable for session %s (%s); vendor defaults apply",
+            session_id,
+            type(exc).__name__ if not isinstance(exc, ValueError) else exc,
+        )
         return None
     agents = body.get("agents") if isinstance(body, dict) else None
     raw = agents.get(harness) if isinstance(agents, dict) else None

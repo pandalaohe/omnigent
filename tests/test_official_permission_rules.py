@@ -230,3 +230,27 @@ async def test_fetch_skips_agents_without_official_texts() -> None:
     assert await fetch_official_rules(server, "conv_1", "pi") is None
     assert await fetch_official_rules(None, "conv_1", "codex-native") is None
     assert server.urls == []
+
+
+def test_sdk_settings_stay_short_enough_for_an_inline_windows_argument() -> None:
+    """The largest accepted lists, all non-ASCII, fit far inside the 32,767-unit command line."""
+    per_list = 1000 // 50
+    block = claude_auto_mode_settings(
+        {
+            "auto_mode": {
+                name: [f"{n:02d}" + "规" * (per_list - 2) for n in range(50)]
+                for name in ("environment", "allow", "soft_deny", "hard_deny")
+            }
+        }
+    )
+    payload = merge_claude_auto_mode_json('{"env":{}}', block)
+    assert "规" in payload
+    # Windows quoting at worst doubles the quotes; stay well below the limit.
+    assert len(payload) + payload.count('"') < 16_000
+
+
+async def test_fetch_logs_a_server_refusal(caplog: pytest.LogCaptureFixture) -> None:
+    server = _FakeServer(_FakeResponse(503, {"detail": "busy"}))
+    with caplog.at_level("WARNING"):
+        assert await fetch_official_rules(server, "conv_1", "codex-native") is None
+    assert "HTTP 503" in caplog.text

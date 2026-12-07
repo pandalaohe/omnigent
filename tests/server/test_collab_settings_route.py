@@ -10,7 +10,7 @@ from starlette.requests import HTTPConnection
 
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -126,6 +126,8 @@ async def test_official_rules_route_returns_only_the_owner_texts(
     child = conversations.create_conversation(parent_conversation_id=parent.id)
     perms.grant("alice@example.com", parent.id, LEVEL_OWNER)
     perms.grant("alice@example.com", child.id, LEVEL_OWNER)
+    perms.grant("bob@example.com", parent.id, LEVEL_READ)
+    perms.grant("bob@example.com", child.id, LEVEL_READ)
     SqlAlchemyUserPreferencesStore(db_uri).patch_namespace(
         "alice@example.com",
         "agent_controls",
@@ -151,6 +153,17 @@ async def test_official_rules_route_returns_only_the_owner_texts(
             f"/v1/sessions/{child.id}/official-permission-rules",
             headers={"x-test-user": "mallory@example.com"},
         )
+        bob = await client.get(
+            f"/v1/sessions/{child.id}/official-permission-rules",
+            headers={"x-test-user": "bob@example.com"},
+        )
+        bob_session = await client.get(
+            f"/v1/sessions/{child.id}/collab-settings",
+            headers={"x-test-user": "bob@example.com"},
+        )
+    # A collaborator who can read the session still cannot read the owner's rules.
+    assert bob_session.status_code == 200
+    assert bob.status_code == 403
     assert alice.status_code == 200
     assert alice.json() == {
         "agents": {

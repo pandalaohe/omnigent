@@ -37,11 +37,21 @@ function draftsFrom(official: OfficialRules | undefined): Drafts {
   return { ...lists, policy: official?.auto_review_policy ?? "" };
 }
 
+// Trimmed, non-empty and de-duplicated, as the server stores them.
 function linesOf(text: string): string[] {
-  return text
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  return [
+    ...new Set(
+      text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+// Unicode code points, the unit the server's limit counts.
+function codePoints(text: string): number {
+  return [...text].length;
 }
 
 function officialFrom(kind: OfficialRulesKind, drafts: Drafts): OfficialRules | undefined {
@@ -58,9 +68,9 @@ function officialFrom(kind: OfficialRulesKind, drafts: Drafts): OfficialRules | 
 }
 
 function charCount(kind: OfficialRulesKind, drafts: Drafts): number {
-  if (kind === "codex_auto_review") return drafts.policy.trim().length;
+  if (kind === "codex_auto_review") return codePoints(drafts.policy.trim());
   return CLAUDE_AUTO_MODE_LISTS.reduce(
-    (total, name) => total + linesOf(drafts[name]).join("").length,
+    (total, name) => total + codePoints(linesOf(drafts[name]).join("")),
     0,
   );
 }
@@ -162,7 +172,9 @@ export function AgentOfficialRulesSection({
             kind === "codex_auto_review"
               ? "agentOfficialRulesCodexHint"
               : "agentOfficialRulesClaudeHint",
-          )}{" "}
+          )}
+        </p>
+        <p className="text-xs text-muted-foreground">
           {interfaceText("agentOfficialRulesNextLaunch")}
         </p>
       </div>
