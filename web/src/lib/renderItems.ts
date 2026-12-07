@@ -801,12 +801,14 @@ function reusablePrefix(
     if (blk.type === "tool_result" && !regionCallIds.has(`${blk.ctx.responseId}:${blk.callId}`)) {
       return null;
     }
-    if (
-      blk.type === "permission_review" &&
-      blk.review.binding.callId &&
-      !regionBareCallIds.has(blk.review.binding.callId)
-    ) {
-      return null;
+    if (blk.type === "permission_review" && blk.review.binding.callId) {
+      const callId = blk.review.binding.callId;
+      const inRegion = blk.ctx.responseId
+        ? regionCallIds.has(`${blk.ctx.responseId}:${callId}`)
+        : regionBareCallIds.has(callId);
+      if (!inRegion) {
+        return null;
+      }
     }
   }
   // Drop every bubble the rewalked region produced, including standalone
@@ -934,14 +936,39 @@ function walkBubbles(
       crossBubbleResults.set(`${blk.ctx.responseId}:${blk.callId}`, blk);
     }
   }
-  // Reviewer verdicts may arrive before or after their matching function_call block
-  // (e.g. pre-tool evaluate fires before the tool call is emitted to the transcript).
-  const crossBubbleReviews = new Map<string, PermissionReviewRecord>();
+  // Reviewer verdicts may arrive before or after their matching function_call block.
+  // Scope live verdicts by (responseId, callId) so reused callIds across turns never
+  // cross-pollinate; allow bare-callId fallback only for pre-response blocks whose
+  // callId appears unambiguously once across the transcript.
+  const callIdCounts = new Map<string, number>();
   for (const blk of blocks) {
-    if (blk.type === "permission_review" && blk.review.binding.callId) {
-      crossBubbleReviews.set(blk.review.binding.callId, blk.review);
+    if (blk.type !== "tool_group") continue;
+    for (const ex of blk.executions) {
+      callIdCounts.set(ex.callId, (callIdCounts.get(ex.callId) ?? 0) + 1);
     }
   }
+  const scopedReviews = new Map<string, PermissionReviewRecord>();
+  const unscopedReviews = new Map<string, PermissionReviewRecord | null>();
+  for (const blk of blocks) {
+    if (blk.type !== "permission_review" || !blk.review.binding.callId) continue;
+    const callId = blk.review.binding.callId;
+    if (blk.ctx.responseId) {
+      scopedReviews.set(`${blk.ctx.responseId}:${callId}`, blk.review);
+    } else if (callIdCounts.get(callId) === 1) {
+      const prev = unscopedReviews.get(callId);
+      unscopedReviews.set(callId, prev === undefined ? blk.review : null);
+    }
+  }
+  const crossBubbleReviews: ReviewLookup = {
+    resolve(responseId: string, callId: string): PermissionReviewRecord | undefined {
+      const scoped = responseId ? scopedReviews.get(`${responseId}:${callId}`) : undefined;
+      if (scoped) return scoped;
+      if (callIdCounts.get(callId) === 1) {
+        return unscopedReviews.get(callId) ?? undefined;
+      }
+      return undefined;
+    },
+  };
   // A session/turn chip reads as the verdict on the message that triggered it,
   // so it renders below that message. Persistence order varies by harness:
   // native paths write the decision first, others write it after.
@@ -1816,11 +1843,15 @@ function groupHasInterruptedText(blocks: AnyBlock[]): boolean {
  * live tool phase. `turnWork` is the span `turnWorkedForS` measures,
  * which task markers measure their place in the turn against.
  */
+interface ReviewLookup {
+  resolve: (responseId: string, callId: string) => PermissionReviewRecord | undefined;
+}
+
 function buildAssistantItems(
   groupBlocks: AnyBlock[],
   lifecycle: ActiveResponse["state"],
   crossBubbleResults: Map<string, ToolResultBlock>,
-  crossBubbleReviews: Map<string, PermissionReviewRecord>,
+  crossBubbleReviews: ReviewLookup,
   sessionLive = false,
   turnWork: AnyBlock[] = [],
 ): RenderItem[] {
@@ -1895,7 +1926,7 @@ function buildAssistantItems(
           b.ctx.timestamp,
           // Rid-scoped lookup: a reused callId can't adopt another turn's output.
           crossBubbleResults.get(`${b.ctx.responseId}:${ex.callId}`),
-          crossBubbleReviews.get(ex.callId),
+          crossBubbleReviews.resolve(b.ctx.responseId, ex.callId),
           lifecycle,
           liveToolCallIds.has(ex.callId),
         );
@@ -2155,7 +2186,7 @@ function toolItem(
   isLiveToolCall: boolean,
 ): Extract<RenderItem, { kind: "tool" }> {
   const output = result?.output ?? execution.output ?? null;
-  const permissionReview = review ?? execution.permissionReview;
+  const permissionReview = execution.permissionReview ?? review;
   const startedAt = startedAtTimestamp > 0 ? startedAtTimestamp : null;
   const duration =
     result !== undefined && startedAt !== null && result.ctx.timestamp >= startedAt

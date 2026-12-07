@@ -12,7 +12,7 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from weakref import WeakKeyDictionary
@@ -1410,27 +1410,120 @@ def get_review_verdict(
     return _verdict_records.get(key)
 
 
-def session_call_review_verdicts(session_id: str) -> dict[str, dict[str, Any]]:
-    """Return latest sanitized reviewer verdicts keyed by ``call_id`` for *session_id*."""
-    by_call_id: dict[str, dict[str, Any]] = {}
+def _parse_item_arguments_digest(arguments_raw: Any) -> str:
+    if isinstance(arguments_raw, Mapping):
+        return _arguments_fingerprint(arguments_raw)
+    if isinstance(arguments_raw, str) and arguments_raw.strip():
+        try:
+            parsed = json.loads(arguments_raw)
+        except ValueError:
+            return ""
+        if isinstance(parsed, Mapping):
+            return _arguments_fingerprint(parsed)
+    return ""
+
+
+def _verdict_payload(binding: ReviewBinding, outcome: ReviewOutcome) -> dict[str, Any]:
+    return {
+        "binding": {
+            "call_id": binding.call_id,
+            "tier_revision": binding.tier_revision,
+            "elicitation_id": binding.elicitation_id,
+            "step_id": binding.step_id,
+        },
+        "decision": outcome.decision,
+        "reason": sanitize_reviewer_reason(outcome.reason),
+        "model": outcome.model,
+        "latency_ms": outcome.latency_ms,
+        "prompt_digest": outcome.prompt_digest,
+    }
+
+
+def _distinct_verdict_signature(payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        payload.get("decision"),
+        payload.get("reason"),
+        payload.get("model"),
+        payload.get("latency_ms"),
+        payload.get("prompt_digest"),
+    )
+
+
+def match_session_item_reviews(
+    session_id: str, serialized_items: Sequence[Mapping[str, Any]]
+) -> dict[int, dict[str, Any]]:
+    """Match sanitized reviewer verdicts to ``function_call`` item indexes without mislabeling.
+
+    Matches by ``(call_id, tool, arguments_digest)`` first and suppresses any match that
+    is ambiguous across reused ``call_id`` invocations or conflicting verdicts.
+    """
+    records_by_call: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
     for key, outcome in list(_verdict_records.items()):
-        key_session_id, _host_id, _source, binding, _tool, _args_digest = key
+        key_session_id, _host_id, _source, binding, tool, args_digest = key
         if key_session_id != session_id or not binding.call_id:
             continue
-        by_call_id[binding.call_id] = {
-            "binding": {
-                "call_id": binding.call_id,
-                "tier_revision": binding.tier_revision,
-                "elicitation_id": binding.elicitation_id,
-                "step_id": binding.step_id,
-            },
-            "decision": outcome.decision,
-            "reason": sanitize_reviewer_reason(outcome.reason),
-            "model": outcome.model,
-            "latency_ms": outcome.latency_ms,
-            "prompt_digest": outcome.prompt_digest,
-        }
-    return by_call_id
+        records_by_call.setdefault(binding.call_id, []).append(
+            (tool, args_digest, _verdict_payload(binding, outcome))
+        )
+    if not records_by_call:
+        return {}
+
+    call_counts: dict[str, int] = {}
+    exact_counts: dict[tuple[str, str, str], int] = {}
+    parsed_items: list[tuple[int, str, str, str]] = []
+    for idx, item in enumerate(serialized_items):
+        if item.get("type") != "function_call":
+            continue
+        call_id = item.get("call_id")
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        raw_name = item.get("name")
+        tool = raw_name if isinstance(raw_name, str) else ""
+        args_digest = _parse_item_arguments_digest(item.get("arguments"))
+        call_counts[call_id] = call_counts.get(call_id, 0) + 1
+        if args_digest:
+            exact_key = (call_id, tool, args_digest)
+            exact_counts[exact_key] = exact_counts.get(exact_key, 0) + 1
+        parsed_items.append((idx, call_id, tool, args_digest))
+
+    matched: dict[int, dict[str, Any]] = {}
+    for idx, call_id, tool, args_digest in parsed_items:
+        candidates = records_by_call.get(call_id)
+        if not candidates:
+            continue
+
+        if args_digest:
+            exact = [
+                payload
+                for rec_tool, rec_digest, payload in candidates
+                if rec_digest and rec_digest == args_digest and (not rec_tool or rec_tool == tool)
+            ]
+            if exact:
+                if exact_counts.get((call_id, tool, args_digest), 0) > 1:
+                    continue
+                if len({_distinct_verdict_signature(row) for row in exact}) > 1:
+                    continue
+                matched[idx] = exact[-1]
+                continue
+
+        # Fallback for records without an argument digest: require a unique call_id
+        # in the returned items and no conflicting or digest-pinned sibling records.
+        if call_counts.get(call_id, 0) != 1:
+            continue
+        if any(rec_digest for _, rec_digest, _ in candidates):
+            continue
+        bare = [
+            payload
+            for rec_tool, rec_digest, payload in candidates
+            if not rec_digest and (not rec_tool or rec_tool == tool)
+        ]
+        if not bare:
+            continue
+        if len({_distinct_verdict_signature(row) for row in bare}) > 1:
+            continue
+        matched[idx] = bare[-1]
+
+    return matched
 
 
 def clear_review_state() -> None:

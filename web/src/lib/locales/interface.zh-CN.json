@@ -130,6 +130,7 @@
   "reviewerOff": "关",
   "reviewerStatusReady": "已接上",
   "reviewerStatusUnconfigured": "未配置",
+  "reviewerStatusUnverified": "未验证",
   "reviewerStatusProviderUnavailable": "提供商不可用",
   "reviewerStatusKeyRejected": "钥匙被拒",
   "reviewerEnableLabel": "开关",

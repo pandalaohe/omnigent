@@ -254,9 +254,79 @@ def test_pi_menu_and_per_call_marks_layout(
             "version": 1,
             "unreadable": False,
             "warnings": [],
-            "document": {},
+            "document": {"version": 1},
             "tiers": {},
-            "agents": {},
+            "agents": {
+                "pi-native": {
+                    "harness": "pi-native",
+                    "customized": False,
+                    "supports_composite": True,
+                    "composite_relabel_only": False,
+                    "known_modes": [],
+                    "entries": [
+                        {
+                            "id": "plan",
+                            "label": "Plan",
+                            "description": "Read-only planning mode.",
+                            "concept": "read-only",
+                            "contexts": ["create", "default"],
+                            "mode": "plan",
+                            "launch_args": None,
+                            "base": None,
+                            "answerer": "user",
+                            "live_switch": True,
+                            "source": "builtin",
+                            "hidden": False,
+                            "stance": "read",
+                            "marks": [],
+                            "default_mode": "plan",
+                            "default_launch_args": None,
+                            "recipe_digest": None,
+                            "failure": None,
+                        },
+                        {
+                            "id": "auto",
+                            "label": "Omni auto",
+                            "description": "Auto mode with central reviewer.",
+                            "concept": "omni-automatic",
+                            "contexts": ["create", "default"],
+                            "mode": "auto",
+                            "launch_args": None,
+                            "base": None,
+                            "answerer": "rules",
+                            "live_switch": True,
+                            "source": "builtin",
+                            "hidden": False,
+                            "stance": "auto",
+                            "marks": [],
+                            "default_mode": "auto",
+                            "default_launch_args": None,
+                            "recipe_digest": None,
+                            "failure": None,
+                        },
+                        {
+                            "id": "full",
+                            "label": "Full access",
+                            "description": "Allow every tool call.",
+                            "concept": "full-access",
+                            "contexts": ["create", "default"],
+                            "mode": "full",
+                            "launch_args": None,
+                            "base": None,
+                            "answerer": "user",
+                            "live_switch": True,
+                            "source": "builtin",
+                            "hidden": False,
+                            "stance": "full",
+                            "marks": [],
+                            "default_mode": "full",
+                            "default_launch_args": None,
+                            "recipe_digest": None,
+                            "failure": None,
+                        },
+                    ],
+                }
+            },
         },
     )
 
@@ -382,6 +452,8 @@ def test_pi_menu_and_per_call_marks_layout(
     menu = page.get_by_test_id("composer-permission-menu")
     expect(menu).to_be_visible()
     expect(menu.get_by_role("menuitemradio")).to_have_count(3)
+    expected_auto_label = "自动" if locale == "zh-CN" else "Auto"
+    expect(menu.get_by_role("menuitemradio", name=expected_auto_label)).to_be_visible()
     expect(page.get_by_test_id("composer-permission-reviewer-line")).to_be_visible()
     expect(page.get_by_test_id("composer-permission-reviewer-settings-link")).to_be_visible()
     overflow_menu = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")

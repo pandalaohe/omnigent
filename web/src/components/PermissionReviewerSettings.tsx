@@ -35,14 +35,19 @@ const SUBGRID_WRAPPER_CLASS =
   "flex min-w-0 flex-col gap-1.5 sm:col-span-2 sm:grid sm:grid-cols-subgrid sm:gap-y-1.5";
 const SUBGRID_WARNING_CLASS = "text-sm text-amber-600 sm:col-start-2";
 
+type DisplayStatusCode = ReviewerStatusCode | "unverified";
+
 function StatusBadge({
   status,
   compact = false,
 }: {
-  status: ReviewerStatusCode;
+  status: DisplayStatusCode;
   compact?: boolean;
 }) {
-  const label = reviewerStatusText(status);
+  const label =
+    status === "unverified"
+      ? interfaceText("reviewerStatusUnverified")
+      : reviewerStatusText(status);
   const tone =
     status === "ready"
       ? "text-emerald-700 dark:text-emerald-400"
@@ -89,7 +94,12 @@ export function PermissionReviewerSettings() {
   const [open, setOpen] = useState(matchesHash);
   const [draft, setDraft] = useState<ReviewerSettingsValue>(defaultPermissionReviewerSettings);
   const [defaultPolicy, setDefaultPolicy] = useState("");
-  const [status, setStatus] = useState<ReviewerStatusCode>("unconfigured");
+  const [status, setStatus] = useState<ReviewerStatusCode>("not_configured");
+  const [verifiedSelection, setVerifiedSelection] = useState<{
+    connection: string;
+    row: string;
+    model: string;
+  }>({ connection: "", row: "", model: "" });
   const [providers, setProviders] = useState<ModelConnection[]>([]);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -114,6 +124,11 @@ export function PermissionReviewerSettings() {
     });
     setDefaultPolicy(response.default_policy);
     setStatus(response.status);
+    setVerifiedSelection({
+      connection: response.connection,
+      row: response.row,
+      model: response.model,
+    });
     setProviders(response.providers.filter((entry) => entry.name !== "server-llm"));
   };
 
@@ -126,6 +141,11 @@ export function PermissionReviewerSettings() {
           if (preserveDraft) {
             setProviders(response.providers.filter((entry) => entry.name !== "server-llm"));
             setStatus(response.status);
+            setVerifiedSelection({
+              connection: response.connection,
+              row: response.row,
+              model: response.model,
+            });
           } else {
             applyResponse(response);
             setReady(true);
@@ -159,11 +179,26 @@ export function PermissionReviewerSettings() {
     [selectedProvider, draft.fallback_row, draft.fallback_model],
   );
 
-  const effectiveStatus: ReviewerStatusCode = useMemo(() => {
-    if (!draft.connection || (!draft.row && !draft.model)) return "unconfigured";
+  const effectiveStatus: DisplayStatusCode = useMemo(() => {
+    if (!draft.connection || (!draft.row && !draft.model)) return "not_configured";
     if (!selectedProvider) return "provider_unavailable";
+    const resolvedRow = primaryRow?.key ?? draft.row;
+    const resolvedModel = primaryRow?.model_id ?? draft.model;
+    const matchesVerified =
+      draft.connection === verifiedSelection.connection &&
+      (resolvedRow === verifiedSelection.row ||
+        (Boolean(resolvedModel) && resolvedModel === verifiedSelection.model));
+    if (!matchesVerified) return "unverified";
     return status;
-  }, [draft.connection, draft.row, draft.model, selectedProvider, status]);
+  }, [
+    draft.connection,
+    draft.row,
+    draft.model,
+    selectedProvider,
+    primaryRow,
+    verifiedSelection,
+    status,
+  ]);
 
   const primaryModelName = primaryRow?.display_name || draft.model || draft.row || "";
   const isNothinkModel =
@@ -210,16 +245,23 @@ export function PermissionReviewerSettings() {
     setTesting(true);
     setTestResult("");
     try {
+      const testedRow = primaryRow?.key ?? draft.row;
+      const testedModel = primaryRow?.model_id ?? draft.model;
       const result = await testPermissionReviewer({
         connection: draft.connection,
-        row: primaryRow?.key ?? draft.row,
-        model: primaryRow?.model_id ?? draft.model,
+        row: testedRow,
+        model: testedModel,
         fallback_row: fallbackRow?.key ?? draft.fallback_row,
         fallback_model: fallbackRow?.model_id ?? draft.fallback_model,
         effort: draft.effort,
         policy: draft.policy,
       });
       setStatus(result.status);
+      setVerifiedSelection({
+        connection: draft.connection,
+        row: testedRow,
+        model: testedModel,
+      });
       if (result.ok) {
         setTestResult(
           interfaceText("reviewerTestResult", {

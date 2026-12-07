@@ -838,6 +838,7 @@ export function InboxPage() {
           />
           <ApprovalCard
             triage={item.elicitation.triage}
+            reviewerReason={item.elicitation.reviewerReason}
             elicitationId={elicitationId}
             message={item.elicitation.message}
             phase={item.elicitation.phase}

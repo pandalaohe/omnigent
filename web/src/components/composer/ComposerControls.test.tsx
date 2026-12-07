@@ -776,11 +776,24 @@ describe("shared composer controls", () => {
     const trigger = screen.getByRole("button", { name: "Permission mode: Auto" });
     fireEvent.keyDown(trigger, { key: "ArrowDown" });
 
-    expect(screen.getByTestId("composer-permission-reviewer-line")).toHaveTextContent(
+    const settingsLink = screen.getByTestId("composer-permission-reviewer-settings-link");
+    expect(settingsLink).toHaveAttribute("role", "menuitem");
+    expect(settingsLink).toHaveTextContent(
       "Reviewer: LiteLLM Gateway · ark-seed-2.0-mini-nothink·Settings ›",
     );
-    fireEvent.click(screen.getByTestId("composer-permission-reviewer-settings-link"));
+    expect(screen.getByTestId("composer-permission-reviewer-line")).toHaveTextContent(
+      "Reviewer: LiteLLM Gateway · ark-seed-2.0-mini-nothink",
+    );
+    fireEvent.click(settingsLink);
     expect(onOpenReviewerSettings).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // Reopen and activate via keyboard on the Radix menuitem without changing mode.
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+    const keyboardLink = screen.getByTestId("composer-permission-reviewer-settings-link");
+    keyboardLink.focus();
+    fireEvent.keyDown(keyboardLink, { key: "Enter" });
+    expect(onOpenReviewerSettings).toHaveBeenCalledTimes(2);
     expect(onSelect).not.toHaveBeenCalled();
   });
 });

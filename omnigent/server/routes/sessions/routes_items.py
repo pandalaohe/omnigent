@@ -33,7 +33,7 @@ from omnigent.server.auth import (
     AuthProvider,
 )
 from omnigent.server.handover_notes import annotate_handover_note
-from omnigent.server.permission_reviewer import session_call_review_verdicts
+from omnigent.server.permission_reviewer import match_session_item_reviews
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -91,16 +91,11 @@ _NATIVE_LAZY_RECONCILE_RETRY_S = 30.0
 def _serialize_session_items(
     items: Sequence[ConversationItem], conv: Conversation
 ) -> list[dict[str, Any]]:
-    """Serialize session items and attach sanitized reviewer verdicts by ``call_id``."""
-    call_reviews = session_call_review_verdicts(conv.id)
-    serialized: list[dict[str, Any]] = []
-    for item in items:
-        item_dict = annotate_handover_note(item, conv).to_api_dict()
-        if call_reviews and item_dict.get("type") == "function_call":
-            call_id = item_dict.get("call_id")
-            if isinstance(call_id, str) and call_id in call_reviews:
-                item_dict["permission_review"] = call_reviews[call_id]
-        serialized.append(item_dict)
+    """Serialize session items and attach unambiguous sanitized reviewer verdicts."""
+    serialized = [annotate_handover_note(item, conv).to_api_dict() for item in items]
+    matched = match_session_item_reviews(conv.id, serialized)
+    for idx, verdict in matched.items():
+        serialized[idx]["permission_review"] = verdict
     return serialized
 
 

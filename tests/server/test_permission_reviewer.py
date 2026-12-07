@@ -2038,102 +2038,210 @@ async def test_joined_caller_access_checked_per_caller_and_shared_client_drops_c
 
 
 @pytest.mark.asyncio
-async def test_session_items_attach_permission_reviews_by_call_id() -> None:
-    """GET /v1/sessions/{id}/items attaches sanitized verdicts per call_id across reload."""
-    from omnigent.entities import FunctionCallData
-    from omnigent.server.routes.sessions.routes_items import _serialize_session_items
+async def test_session_items_attach_permission_reviews_by_call_id(
+    tmp_path, runtime_init: None
+) -> None:
+    """GET /v1/sessions/{id}/items attaches unambiguous verdicts and enforces session auth."""
+    from starlette.requests import HTTPConnection
 
-    conv = Conversation(
-        id="conv_items_review",
-        created_at=1,
-        updated_at=1,
-        root_conversation_id="conv_items_review",
+    from omnigent.entities import FunctionCallData, NewConversationItem
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.auth import LEVEL_OWNER, AuthProvider
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    class _HeaderAuth(AuthProvider):
+        def get_user_id(self, request: HTTPConnection) -> str | None:
+            return request.headers.get("x-test-user")
+
+    db_uri = f"sqlite:///{tmp_path / 'items_review.db'}"
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=conv_store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        auth_provider=_HeaderAuth(),
+        permission_store=perm_store,
+        user_preferences_store=SqlAlchemyUserPreferencesStore(db_uri),
+    )
+
+    conv = conv_store.create_conversation(
         labels={
             "omnigent.pi.permission_tier": "auto",
             "omnigent.pi.permission_tier_revision": "2",
         },
     )
-    first = ConversationItem(
-        id="item_call_1",
-        type="function_call",
-        status="completed",
-        response_id="resp_1",
-        created_at=1,
-        data=FunctionCallData(
-            agent="pi-agent",
-            name="bash",
-            arguments='{"command": "rm -rf tmp/pytest-runs"}',
-            call_id="call_bash_1",
-        ),
+    perm_store.grant("alice", conv.id, LEVEL_OWNER)
+
+    args_allow = {"command": "rm -rf tmp/pytest-runs"}
+    args_block = {"command": "git push --force origin main"}
+    args_reused_a = {"command": "rm -rf tmp/cache-a"}
+    args_reused_b = {"command": "git reset --hard origin/main"}
+    args_ambig = {"command": "rm -rf tmp/same"}
+
+    created = conv_store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="function_call",
+                status="completed",
+                response_id="resp_1",
+                data=FunctionCallData(
+                    agent="pi-agent",
+                    name="bash",
+                    arguments=json.dumps(args_allow),
+                    call_id="call_bash_1",
+                ),
+            ),
+            NewConversationItem(
+                type="function_call",
+                status="completed",
+                response_id="resp_1",
+                data=FunctionCallData(
+                    agent="pi-agent",
+                    name="bash",
+                    arguments=json.dumps(args_block),
+                    call_id="call_bash_2",
+                ),
+            ),
+            NewConversationItem(
+                type="function_call",
+                status="completed",
+                response_id="resp_1",
+                data=FunctionCallData(
+                    agent="pi-agent",
+                    name="bash",
+                    arguments='{"command": "ls -la"}',
+                    call_id="call_bash_3",
+                ),
+            ),
+            NewConversationItem(
+                type="function_call",
+                status="completed",
+                response_id="resp_2",
+                data=FunctionCallData(
+                    agent="pi-agent",
+                    name="bash",
+                    arguments=json.dumps(args_reused_a),
+                    call_id="call_reused",
+                ),
+            ),
+            NewConversationItem(
+                type="function_call",
+                status="completed",
+                response_id="resp_3",
+                data=FunctionCallData(
+                    agent="pi-agent",
+                    name="bash",
+                    arguments=json.dumps(args_reused_b),
+                    call_id="call_reused",
+                ),
+            ),
+            NewConversationItem(
+                type="function_call",
+                status="completed",
+                response_id="resp_4",
+                data=FunctionCallData(
+                    agent="pi-agent",
+                    name="bash",
+                    arguments=json.dumps(args_ambig),
+                    call_id="call_ambig",
+                ),
+            ),
+            NewConversationItem(
+                type="function_call",
+                status="completed",
+                response_id="resp_5",
+                data=FunctionCallData(
+                    agent="pi-agent",
+                    name="bash",
+                    arguments=json.dumps(args_ambig),
+                    call_id="call_ambig",
+                ),
+            ),
+        ],
     )
-    second = ConversationItem(
-        id="item_call_2",
-        type="function_call",
-        status="completed",
-        response_id="resp_1",
-        created_at=2,
-        data=FunctionCallData(
-            agent="pi-agent",
-            name="bash",
-            arguments='{"command": "git push --force origin main"}',
-            call_id="call_bash_2",
-        ),
-    )
-    unreviewed = ConversationItem(
-        id="item_call_3",
-        type="function_call",
-        status="completed",
-        response_id="resp_1",
-        created_at=3,
-        data=FunctionCallData(
-            agent="pi-agent",
-            name="bash",
-            arguments='{"command": "ls -la"}',
-            call_id="call_bash_3",
-        ),
-    )
+    (
+        id_call_1,
+        id_call_2,
+        id_call_3,
+        id_reused_a,
+        id_reused_b,
+        id_ambig_1,
+        id_ambig_2,
+    ) = [row.id for row in created]
 
     pr.record_review_verdict(
         conv.id,
         "pi_tier",
         pr.ReviewBinding(
-            call_id="call_bash_1",
-            tier_revision=2,
-            elicitation_id=None,
-            step_id=None,
+            call_id="call_bash_1", tier_revision=2, elicitation_id=None, step_id=None
         ),
         pr.ReviewOutcome(
-            "allow",
-            "Workspace temp cleanup.",
-            "ark-seed-2.0-mini-nothink",
-            870,
-            "abc",
+            "allow", "Workspace temp cleanup.", "ark-seed-2.0-mini-nothink", 870, "a"
         ),
         tool="bash",
+        arguments_digest=pr._arguments_fingerprint(args_allow),
     )
     pr.record_review_verdict(
         conv.id,
         "pi_tier",
         pr.ReviewBinding(
-            call_id="call_bash_2",
-            tier_revision=2,
-            elicitation_id=None,
-            step_id=None,
+            call_id="call_bash_2", tier_revision=2, elicitation_id=None, step_id=None
         ),
         pr.ReviewOutcome(
-            "block",
-            "Force push to main is destructive.",
-            "ark-seed-2.0-mini-nothink",
-            910,
-            "abc",
+            "block", "Force push to main is destructive.", "ark-seed-2.0-mini-nothink", 910, "a"
         ),
         tool="bash",
+        arguments_digest=pr._arguments_fingerprint(args_block),
+    )
+    pr.record_review_verdict(
+        conv.id,
+        "pi_tier",
+        pr.ReviewBinding(
+            call_id="call_reused", tier_revision=2, elicitation_id=None, step_id=None
+        ),
+        pr.ReviewOutcome("allow", "Cache cleanup.", "ark-seed-2.0-mini-nothink", 400, "a"),
+        tool="bash",
+        arguments_digest=pr._arguments_fingerprint(args_reused_a),
+    )
+    pr.record_review_verdict(
+        conv.id,
+        "pi_tier",
+        pr.ReviewBinding(
+            call_id="call_reused", tier_revision=2, elicitation_id=None, step_id=None
+        ),
+        pr.ReviewOutcome("block", "Hard reset drops work.", "ark-seed-2.0-mini-nothink", 500, "a"),
+        tool="bash",
+        arguments_digest=pr._arguments_fingerprint(args_reused_b),
+    )
+    pr.record_review_verdict(
+        conv.id,
+        "pi_tier",
+        pr.ReviewBinding(call_id="call_ambig", tier_revision=2, elicitation_id=None, step_id=None),
+        pr.ReviewOutcome("allow", "Ambiguous duplicate.", "ark-seed-2.0-mini-nothink", 300, "a"),
+        tool="bash",
+        arguments_digest=pr._arguments_fingerprint(args_ambig),
     )
 
-    serialized = _serialize_session_items([first, second, unreviewed], conv)
-    by_call = {row["call_id"]: row for row in serialized}
+    with TestClient(app) as client:
+        denied = client.get(f"/v1/sessions/{conv.id}/items", headers={"x-test-user": "bob"})
+        assert denied.status_code in (403, 404)
+        assert "Workspace temp cleanup" not in denied.text
 
-    assert by_call["call_bash_1"]["permission_review"] == {
+        allowed = client.get(f"/v1/sessions/{conv.id}/items", headers={"x-test-user": "alice"})
+        assert allowed.status_code == 200
+        by_id = {row["id"]: row for row in allowed.json()["data"]}
+
+    assert by_id[id_call_1]["permission_review"] == {
         "binding": {
             "call_id": "call_bash_1",
             "tier_revision": 2,
@@ -2144,11 +2252,14 @@ async def test_session_items_attach_permission_reviews_by_call_id() -> None:
         "reason": "Workspace temp cleanup.",
         "model": "ark-seed-2.0-mini-nothink",
         "latency_ms": 870,
-        "prompt_digest": "abc",
+        "prompt_digest": "a",
     }
-    assert by_call["call_bash_2"]["permission_review"]["decision"] == "block"
-    assert (
-        by_call["call_bash_2"]["permission_review"]["reason"]
-        == "Force push to main is destructive."
-    )
-    assert "permission_review" not in by_call["call_bash_3"]
+    assert by_id[id_call_2]["permission_review"]["decision"] == "block"
+    assert by_id[id_call_2]["permission_review"]["reason"] == "Force push to main is destructive."
+    assert by_id[id_call_3].get("permission_review") is None
+    # Reused call_id with distinct arguments resolves each invocation cleanly.
+    assert by_id[id_reused_a]["permission_review"]["decision"] == "allow"
+    assert by_id[id_reused_b]["permission_review"]["decision"] == "block"
+    # Identical reused (call_id, tool, arguments) is ambiguous and suppressed on both.
+    assert by_id[id_ambig_1].get("permission_review") is None
+    assert by_id[id_ambig_2].get("permission_review") is None

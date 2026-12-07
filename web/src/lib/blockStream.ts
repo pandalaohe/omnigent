@@ -1012,9 +1012,10 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
 
     // ── Auto-permission reviewer verdict ─────────────
     case "permission_review": {
+      const baseCtx = ctx(state);
       yield {
         type: "permission_review",
-        ctx: ctx(state),
+        ctx: event.responseId ? { ...baseCtx, responseId: event.responseId } : baseCtx,
         review: event.review,
       } satisfies PermissionReviewBlock;
       return;

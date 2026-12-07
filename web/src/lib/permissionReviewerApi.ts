@@ -17,7 +17,8 @@ export {
 export const PERMISSION_REVIEWER_CHANGED_EVENT = "omnigent:permission-reviewer-changed";
 
 export type ReviewerEffort = "default" | "off" | "low" | "medium" | "high";
-export type ReviewerStatusCode = "ready" | "unconfigured" | "provider_unavailable" | "key_rejected";
+export type ReviewerStatusCode =
+  "ready" | "not_configured" | "provider_unavailable" | "key_rejected";
 
 export interface PermissionReviewerSettings {
   enabled: boolean;
@@ -129,19 +130,17 @@ export function reviewerMenuSummaryText(
   response: PermissionReviewerResponse | null | undefined,
 ): string {
   if (!response) return interfaceText("reviewerMenuUnconfigured");
+  if (response.status === "not_configured") {
+    return interfaceText("reviewerMenuUnconfigured");
+  }
   if (!response.enabled) {
-    return response.status === "unconfigured"
-      ? interfaceText("reviewerMenuUnconfigured")
-      : interfaceText("reviewerMenuOff");
+    return interfaceText("reviewerMenuOff");
   }
   if (response.status === "provider_unavailable") {
     return interfaceText("reviewerMenuProviderUnavailable");
   }
   if (response.status === "key_rejected") {
     return interfaceText("reviewerMenuKeyRejected");
-  }
-  if (response.status === "unconfigured") {
-    return interfaceText("reviewerMenuUnconfigured");
   }
   const provider = response.providers.find((entry) => entry.name === response.connection);
   const providerLabel = provider?.display_name || response.connection;

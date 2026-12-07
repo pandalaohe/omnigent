@@ -1223,9 +1223,12 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     if (typeof conversationId !== "string" || !conversationId) return null;
     const review = parsePermissionReviewRecord(data);
     if (!review) return null;
+    const responseId =
+      typeof data.response_id === "string" && data.response_id ? data.response_id : undefined;
     return {
       type: "permission_review",
       conversationId,
+      ...(responseId ? { responseId } : {}),
       review,
     } satisfies PermissionReviewEvent;
   }

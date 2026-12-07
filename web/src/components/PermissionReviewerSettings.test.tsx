@@ -80,7 +80,7 @@ describe("PermissionReviewerSettings", () => {
     vi.mocked(reviewerApi.savePermissionReviewerSettings).mockImplementation(async (settings) =>
       makeResponse({
         ...settings,
-        status: settings.connection && settings.model ? "ready" : "unconfigured",
+        status: settings.connection && settings.model ? "ready" : "not_configured",
       }),
     );
     vi.mocked(reviewerApi.testPermissionReviewer).mockResolvedValue({
@@ -210,7 +210,7 @@ describe("PermissionReviewerSettings", () => {
         connection: "",
         row: "",
         model: "",
-        status: "unconfigured",
+        status: "not_configured",
         status_label: "未配置",
       }),
     );
@@ -243,5 +243,70 @@ describe("PermissionReviewerSettings", () => {
         "Provider unavailable",
       );
     });
+  });
+
+  it("matches server not_configured enum in menu summary and clears stale status when selection changes", async () => {
+    expect(
+      reviewerApi.reviewerMenuSummaryText(
+        makeResponse({
+          enabled: false,
+          connection: "",
+          row: "",
+          model: "",
+          status: "not_configured",
+        }),
+      ),
+    ).toBe("Reviewer not configured");
+
+    expect(
+      reviewerApi.reviewerMenuSummaryText(
+        makeResponse({
+          enabled: false,
+          status: "ready",
+        }),
+      ),
+    ).toBe("Reviewer off");
+
+    vi.mocked(reviewerApi.getPermissionReviewerSettings).mockResolvedValue(
+      makeResponse({
+        status: "ready",
+        providers: [
+          ...SAMPLE_PROVIDERS,
+          {
+            name: "second-gw",
+            display_name: "Second Gateway",
+            kind: "gateway",
+            base_url: "http://second.local:4000/v1",
+            wire_api: "chat",
+            key_set: true,
+            key_source: "stored",
+            editable: true,
+            models: [
+              {
+                key: "row-alt",
+                display_name: "alt-fast-model",
+                model_id: "alt-fast-model",
+                status: "listed",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    renderSettings("/settings/general#auto-reviewer");
+    await waitFor(() => {
+      expect(screen.getByTestId("permission-reviewer-status")).toHaveTextContent("Connected");
+    });
+
+    // Switch to another provider and pick its model without saving or testing yet:
+    // status must NOT keep showing the previous provider's "Connected".
+    fireEvent.click(screen.getByLabelText("Provider"));
+    fireEvent.click(screen.getByRole("option", { name: "Second Gateway" }));
+    expect(screen.getByTestId("permission-reviewer-status")).toHaveTextContent("Not configured");
+
+    fireEvent.click(screen.getByLabelText("Model"));
+    fireEvent.click(screen.getByRole("option", { name: "alt-fast-model" }));
+    expect(screen.getByTestId("permission-reviewer-status")).toHaveTextContent("Not verified");
   });
 });

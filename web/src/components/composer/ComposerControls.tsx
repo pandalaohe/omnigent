@@ -464,30 +464,32 @@ export function ComposerPermissionPicker({
                     </span>
                   )}
                 </DropdownMenuRadioItem>
-                {showReviewerLine && (
-                  <div
-                    data-testid={`${testIdPrefix}-permission-reviewer-line`}
-                    className="flex flex-wrap items-center gap-x-1 pb-1.5 pl-8 pr-2.5 text-xs font-normal text-muted-foreground"
-                  >
-                    <span className="max-w-52 truncate">{reviewerSummary}</span>
-                    {onOpenReviewerSettings && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <button
-                          type="button"
-                          data-testid={`${testIdPrefix}-permission-reviewer-settings-link`}
-                          className="cursor-pointer rounded-sm text-xs underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                          onClick={() => {
-                            setOpen(false);
-                            onOpenReviewerSettings();
-                          }}
-                        >
-                          {interfaceText("reviewerMenuSettingsLink")}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
+                {showReviewerLine &&
+                  (onOpenReviewerSettings ? (
+                    <DropdownMenuItem
+                      onSelect={onOpenReviewerSettings}
+                      data-testid={`${testIdPrefix}-permission-reviewer-settings-link`}
+                      className="flex flex-wrap items-center gap-x-1 py-1 pl-8 pr-2.5 text-xs font-normal text-muted-foreground"
+                    >
+                      <span
+                        data-testid={`${testIdPrefix}-permission-reviewer-line`}
+                        className="max-w-52 truncate"
+                      >
+                        {reviewerSummary}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="underline underline-offset-2 text-foreground/80">
+                        {interfaceText("reviewerMenuSettingsLink")}
+                      </span>
+                    </DropdownMenuItem>
+                  ) : (
+                    <div
+                      data-testid={`${testIdPrefix}-permission-reviewer-line`}
+                      className="flex flex-wrap items-center gap-x-1 pb-1.5 pl-8 pr-2.5 text-xs font-normal text-muted-foreground"
+                    >
+                      <span className="max-w-52 truncate">{reviewerSummary}</span>
+                    </div>
+                  ))}
               </div>
             );
           })}

@@ -308,7 +308,7 @@ def browser_contract(
                 "default_policy": "",
                 "default_policy_version": "v1",
                 "prompt_digest": "",
-                "status": "unconfigured",
+                "status": "not_configured",
                 "status_label": "未配置",
                 "providers": [],
             },

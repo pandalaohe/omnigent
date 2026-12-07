@@ -7,6 +7,9 @@ import { buildBubbles } from "./renderItems";
 import type { FunctionCallItem, FunctionCallOutputItem } from "./conversationItems";
 import { ToolCard } from "@/components/blocks/ToolCard";
 import { ApprovalCard } from "@/components/blocks/ApprovalCard";
+import { effectivePermissionOptions, type AgentControlsSnapshot } from "./agentControlsApi";
+import { collectInboxItems } from "./inbox";
+import { PI_PERMISSION_TIERS } from "./nativeHarnessModes";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { MemoryRouter } from "react-router-dom";
 
@@ -271,5 +274,228 @@ describe("permission.review SSE, reload hydration, tool marks, and approval card
     expect(screen.getByTestId("approval-card-reviewer-reason")).toHaveTextContent(
       "Reviewer note: Deletes an unmerged remote branch not mentioned in the task.",
     );
+  });
+
+  it("isolates reused callIds across turns and never lets a later verdict overwrite an earlier hydrated card", () => {
+    const hydratedTurn1 = itemsToBlocks([
+      {
+        id: "item_t1",
+        type: "function_call",
+        status: "completed",
+        response_id: "resp_1",
+        name: "bash",
+        call_id: "shared_call",
+        arguments: '{"command":"rm -rf tmp/a"}',
+        permission_review: {
+          binding: {
+            call_id: "shared_call",
+            tier_revision: 1,
+            elicitation_id: null,
+            step_id: null,
+          },
+          decision: "allow",
+          reason: "Turn 1 safe cleanup.",
+          model: "ark-seed-2.0-mini-nothink",
+          latency_ms: 400,
+          prompt_digest: "p1",
+        },
+      },
+      {
+        id: "item_t1_out",
+        type: "function_call_output",
+        status: "completed",
+        response_id: "resp_1",
+        call_id: "shared_call",
+        output: "ok",
+      },
+    ]);
+
+    const liveTurn2 = new BlockStream().reduceSync(
+      [
+        parseEvent("response.created", {
+          type: "response.created",
+          response: { id: "resp_2", status: "in_progress" },
+        }),
+        parseEvent("response.output_item.done", {
+          type: "response.output_item.done",
+          response_id: "resp_2",
+          item: {
+            id: "item_t2",
+            type: "function_call",
+            name: "bash",
+            call_id: "shared_call",
+            arguments: '{"command":"git push --force origin main"}',
+            status: "completed",
+          },
+        }),
+        parseEvent("permission.review", {
+          type: "permission.review",
+          conversation_id: "conv_1",
+          response_id: "resp_2",
+          binding: {
+            call_id: "shared_call",
+            tier_revision: 1,
+            elicitation_id: null,
+            step_id: null,
+          },
+          tool: "bash",
+          decision: "block",
+          reason: "Turn 2 force push blocked.",
+          model: "ark-seed-2.0-mini-nothink",
+          latency_ms: 820,
+          prompt_digest: "p2",
+        }),
+      ].filter((e): e is NonNullable<typeof e> => Boolean(e)),
+    );
+
+    const userBetween = itemsToBlocks([
+      {
+        id: "msg_u2",
+        type: "message",
+        role: "user",
+        status: "completed",
+        response_id: "resp_2",
+        content: [{ type: "input_text", text: "Now push it" }],
+      },
+    ]);
+
+    const bubbles = buildBubbles([...hydratedTurn1, ...userBetween, ...liveTurn2], null);
+    const assistants = bubbles.filter(
+      (b): b is Extract<typeof b, { kind: "assistant" }> => b.kind === "assistant",
+    );
+    expect(assistants).toHaveLength(2);
+    const turn1Tool = assistants[0]!.items.find((i) => i.kind === "tool");
+    const turn2Tool = assistants[1]!.items.find((i) => i.kind === "tool");
+    expect(turn1Tool?.kind === "tool" && turn1Tool.permissionReview?.decision).toBe("allow");
+    expect(turn1Tool?.kind === "tool" && turn1Tool.permissionReview?.reason).toBe(
+      "Turn 1 safe cleanup.",
+    );
+    expect(turn2Tool?.kind === "tool" && turn2Tool.permissionReview?.decision).toBe("block");
+    expect(turn2Tool?.kind === "tool" && turn2Tool.permissionReview?.reason).toBe(
+      "Turn 2 force push blocked.",
+    );
+  });
+
+  it("localizes built-in Pi permission options from populated agent-controls while keeping server metadata", () => {
+    const snapshot: AgentControlsSnapshot = {
+      version: 1,
+      unreadable: false,
+      warnings: [],
+      document: { version: 1 },
+      tiers: {},
+      agents: {
+        "pi-native": {
+          harness: "pi-native",
+          customized: false,
+          supports_composite: true,
+          composite_relabel_only: false,
+          known_modes: [],
+          entries: [
+            {
+              id: "plan",
+              label: "Plan",
+              description: "Read-only",
+              concept: "read-only",
+              contexts: ["create", "default"],
+              mode: "plan",
+              launch_args: null,
+              base: null,
+              answerer: "user",
+              live_switch: true,
+              source: "builtin",
+              hidden: false,
+              stance: "read",
+              marks: [],
+              default_mode: "plan",
+              default_launch_args: null,
+              recipe_digest: null,
+              failure: null,
+            },
+            {
+              id: "auto",
+              label: "Omni auto",
+              description: "Auto reviewer",
+              concept: "omni-automatic",
+              contexts: ["create", "default"],
+              mode: "auto",
+              launch_args: null,
+              base: null,
+              answerer: "rules",
+              live_switch: true,
+              source: "builtin",
+              hidden: false,
+              stance: "auto",
+              marks: [],
+              default_mode: "auto",
+              default_launch_args: null,
+              recipe_digest: null,
+              failure: null,
+            },
+            {
+              id: "full",
+              label: "Full access",
+              description: "Unrestricted",
+              concept: "full-access",
+              contexts: ["create", "default"],
+              mode: "full",
+              launch_args: null,
+              base: null,
+              answerer: "user",
+              live_switch: true,
+              source: "builtin",
+              hidden: false,
+              stance: "full",
+              marks: [],
+              default_mode: "full",
+              default_launch_args: null,
+              recipe_digest: null,
+              failure: null,
+            },
+          ],
+        },
+      },
+    };
+
+    const options = effectivePermissionOptions(
+      "pi-native",
+      snapshot,
+      PI_PERMISSION_TIERS,
+      "create",
+    );
+    // Built-in server "Omni auto" uses the localized PI_PERMISSION_TIERS label ("Auto" in en)
+    // while keeping server-provided ids and omni-automatic concept.
+    expect(options.map((o) => [o.value, o.label, o.concept])).toEqual([
+      ["plan", PI_PERMISSION_TIERS[0]!.label, "read-only"],
+      ["auto", PI_PERMISSION_TIERS[1]!.label, "omni-automatic"],
+      ["full", PI_PERMISSION_TIERS[2]!.label, "full-access"],
+    ]);
+  });
+
+  it("preserves reviewerReason when collecting Inbox approval items", () => {
+    const inbox = collectInboxItems([
+      {
+        row: {
+          id: "conv_inbox",
+          title: "Pi session",
+          updated_at: 100,
+          created_at: 100,
+          object: "conversation",
+          archived: false,
+          pending_approval_ids: ["el_inbox_1"],
+        } as unknown as Parameters<typeof collectInboxItems>[0][number]["row"],
+        pendingElicitations: [
+          {
+            type: "response.elicitation_request",
+            elicitation_id: "el_inbox_1",
+            params: {
+              message: "Run `rm -rf /opt/work/other`?",
+              reviewer_reason: "Targets a directory outside the workspace.",
+            },
+          },
+        ],
+      },
+    ]);
+    expect(inbox).toHaveLength(1);
+    expect(inbox[0]?.elicitation.reviewerReason).toBe("Targets a directory outside the workspace.");
   });
 });

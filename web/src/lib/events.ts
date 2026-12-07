@@ -196,6 +196,7 @@ export interface PolicyDenied {
 export interface PermissionReviewEvent {
   type: "permission_review";
   conversationId: string;
+  responseId?: string;
   review: PermissionReviewRecord;
 }
 

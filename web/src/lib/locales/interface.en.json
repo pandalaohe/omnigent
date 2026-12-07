@@ -130,6 +130,7 @@
   "reviewerOff": "Off",
   "reviewerStatusReady": "Connected",
   "reviewerStatusUnconfigured": "Not configured",
+  "reviewerStatusUnverified": "Not verified",
   "reviewerStatusProviderUnavailable": "Provider unavailable",
   "reviewerStatusKeyRejected": "Key rejected",
   "reviewerEnableLabel": "Enabled",

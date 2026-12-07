@@ -213,7 +213,7 @@ const ROUTES: readonly SettingsRoute[] = [
       default_policy: "Default reviewer rules.",
       default_policy_version: "v1",
       prompt_digest: "digest-default",
-      status: "unconfigured",
+      status: "not_configured",
       status_label: "未配置",
       providers: [],
     },
