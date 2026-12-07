@@ -12590,6 +12590,77 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
     assert recorded == 0.05, f"checkpoint not recorded on MCP approve: {recorded!r}"
 
 
+async def test_session_choice_mcp_decline_preserves_other_pending_approval(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    owner = "owner@example.test"
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    revision = preferences.session_choice(owner)["revision"]
+    agent = await create_test_agent(client)
+    session = f"/v1/sessions/{agent['_session_id']}"
+
+    async def call(request_id, params):
+        response = await client.post(
+            f"{session}/mcp",
+            json={"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def ask(request_id, work_type):
+        params = {
+            "name": "sys_session_choice_update",
+            "arguments": {
+                "settings": {"workTypes": [{"id": work_type, "label": work_type}]},
+                "expected_revision": revision,
+            },
+        }
+        result = (await call(request_id, params))["result"]
+        assert result["resultType"] == "input_required"
+        return {**params, "requestState": result["requestState"]}, next(
+            iter(result["inputRequests"])
+        )
+
+    async def answer(request_id, ask_result, action):
+        params, elicitation_id = ask_result
+        resolved = await client.post(
+            f"{session}/elicitations/{elicitation_id}/resolve", json={"action": action}
+        )
+        assert resolved.status_code == 202, resolved.text
+        return await call(
+            request_id, {**params, "inputResponses": {elicitation_id: {"action": action}}}
+        )
+
+    def runner(request):
+        assert request.url.path == f"{session}/mcp/execute"
+        params = json.loads(request.content)["params"]
+        assert params["name"] == "sys_session_choice_update"
+        arguments = params["arguments"]
+        saved = preferences.replace_session_choice(
+            owner, arguments["settings"], arguments["expected_revision"]
+        )
+        return httpx.Response(200, json={"result": {"output": json.dumps(saved)}})
+
+    approved = await ask(1, "approved")
+    declined = await ask(2, "declined")
+    assert approved[1] != declined[1]
+    async with _runtime_runner(runner):
+        refused = await answer(3, declined, "decline")
+        assert preferences.session_choice(owner)["revision"] == revision
+        late = await answer(4, declined, "accept")
+        assert late["error"]["message"] == "Elicitation not found or already resolved"
+        assert preferences.session_choice(owner)["revision"] == revision
+        applied = await answer(5, approved, "accept")
+
+    saved = preferences.session_choice(owner)
+    assert saved["revision"] != revision
+    assert json.loads(applied["result"]["content"][0]["text"])["revision"] == saved["revision"]
+    assert saved["settings"]["workTypes"][0]["id"] == "approved"
+    assert refused["error"]["message"] == "Tool call denied by user"
+
+
 async def test_post_external_model_change_publishes_session_model(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

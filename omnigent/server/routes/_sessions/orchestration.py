@@ -21213,8 +21213,13 @@ async def _handle_mcp_tools_call(
         elicitation_id_from_state = state.get("elicitation_id")
         if not isinstance(elicitation_id_from_state, str):
             return _mcp_error_response(rpc_id, -32000, "Invalid elicitation id")
+        approval = input_responses.get(elicitation_id_from_state)
+        action = approval.get("action") if isinstance(approval, dict) else None
         pending = _pending_policy_ask_writes.get(elicitation_id_from_state)
         if pending is None:
+            # The resolve route may already have dropped the deferred writes on refusal.
+            if action in ("decline", "cancel"):
+                return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
         identity = (session_id, namespaced_name, (actor or {}).get("run_as"), credential_user)
         if not pending.from_mcp or pending.mcp_call_identity != identity:
@@ -21223,8 +21228,7 @@ async def _handle_mcp_tools_call(
             return _mcp_error_response(
                 rpc_id, -32000, "Retry arguments do not match the approved request"
             )
-        approval = input_responses.get(elicitation_id_from_state) or {}
-        if approval.get("action") != "accept":
+        if action != "accept":
             return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
