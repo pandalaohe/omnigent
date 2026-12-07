@@ -452,29 +452,115 @@ def test_element_anchor_screenshot_returns_the_descriptor_or_none() -> None:
 
 
 def test_evidence_carries_only_the_listed_fields() -> None:
-    """Evidence holds the resolver fields, never the screenshot or body."""
+    """Evidence holds what locates the pick and a text sample, nothing else."""
     parsed = parse_element_anchor(_encode(_anchor()))
 
     assert parsed is not None
     evidence = json.loads(element_anchor_evidence(parsed))
 
-    assert evidence["kind"] == "element"
-    assert evidence["page"] == {"url": "http://localhost:6767/v1/artifacts/tok/reports/q3.html"}
-    assert set(evidence["target"]) == {
-        "label",
-        "css",
-        "xpath",
-        "quote",
-        "tag",
-        "role",
-        "ariaLabel",
-        "text",
+    assert evidence == {
+        "kind": "element",
+        "page": {"url": "http://localhost:6767/v1/artifacts/tok/reports/q3.html"},
+        "target": {
+            "label": "div.filter-menu > button.option",
+            "css": "div.filter-menu > button.option",
+        },
+        "text": "Option 2",
     }
-    assert evidence["rect"] == {"x": 12, "y": 300, "w": 120, "h": 32}
-    assert evidence["console"][0]["message"] == "boom"
-    assert evidence["network"][0]["status"] == 404
-    assert "screenshot" not in evidence
-    assert "fingerprint" not in evidence["target"]
+
+
+def test_evidence_text_falls_back_and_is_cut_to_200_characters() -> None:
+    """Region picks use the selected text; long text ends in an ellipsis at 200."""
+    region = _anchor(
+        kind="region",
+        target={"label": "section.summary", "text": ""},
+        region={"x": 0, "y": 0, "w": 50, "h": 50},
+        selectedText="s" * 400,
+    )
+    parsed = parse_element_anchor(_encode(region))
+
+    assert parsed is not None
+    evidence = json.loads(element_anchor_evidence(parsed))
+
+    assert "css" not in evidence["target"]
+    assert evidence["box"] == {"x": 0, "y": 0, "w": 50, "h": 50}
+    assert len(evidence["text"]) == 200
+    assert evidence["text"].endswith("…")
+    assert "region" not in evidence and "console" not in evidence
+
+
+def test_surface_anchor_keeps_surface_and_box_in_evidence() -> None:
+    """A PDF-page region carries its page and fractional box, not a page URL."""
+    pdf = _anchor(
+        kind="region",
+        page={"url": "reports/q3.pdf"},
+        target={"label": "PDF page 2 region", "text": "Revenue grew"},
+        rect={"x": 0.1234, "y": 0.5, "w": 0.25, "h": 0.125},
+        region={"x": 0.1234, "y": 0.5, "w": 0.25, "h": 0.125},
+        surface={"type": "pdf", "page": 2},
+    )
+    parsed = parse_element_anchor(_encode(pdf))
+
+    assert parsed is not None
+    assert parsed["surface"] == {"type": "pdf", "page": 2}
+    evidence = json.loads(element_anchor_evidence(parsed))
+    assert evidence["surface"] == {"type": "pdf", "page": 2}
+    assert evidence["box"] == {"x": 0.123, "y": 0.5, "w": 0.25, "h": 0.125}
+    assert "page" not in evidence
+    assert evidence["text"] == "Revenue grew"
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [
+        {"type": "pdf", "page": 0},
+        {"type": "pdf"},
+        {"type": "video"},
+        "image",
+        {"type": "pdf", "page": 1.5},
+    ],
+)
+def test_invalid_surface_is_dropped_and_the_anchor_stays_valid(surface: Any) -> None:
+    """An unknown or malformed surface never invalidates the anchor."""
+    box = {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}
+    parsed = parse_element_anchor(_encode(_anchor(kind="region", region=box, surface=surface)))
+
+    assert parsed is not None
+    assert "surface" not in parsed
+
+
+def test_image_surface_is_kept() -> None:
+    """An image region keeps the bare image surface."""
+    box = {"x": 0.25, "y": 0.5, "w": 0.75, "h": 0.5}
+    parsed = parse_element_anchor(
+        _encode(_anchor(kind="region", region=box, surface={"type": "image", "extra": 1}))
+    )
+
+    assert parsed is not None
+    assert parsed["surface"] == {"type": "image"}
+
+
+@pytest.mark.parametrize(
+    ("kind", "region"),
+    [
+        ("element", {"x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}),
+        ("region", None),
+        ("region", {"x": 0.1, "y": 0.1, "w": 0.2}),
+        ("region", {"x": 0.9, "y": 0.1, "w": 0.2, "h": 0.2}),
+        ("region", {"x": 0.1, "y": 0.1, "w": 0, "h": 0.2}),
+        ("region", {"x": -0.1, "y": 0.1, "w": 0.2, "h": 0.2}),
+        ("region", {"x": 12, "y": 300, "w": 120, "h": 32}),
+    ],
+)
+def test_surface_needs_a_region_inside_the_unit_square(kind: str, region: Any) -> None:
+    """A page cannot claim a file surface with pixel, partial or out-of-bounds geometry."""
+    anchor = _anchor(kind=kind, surface={"type": "image"})
+    if region is not None:
+        anchor["region"] = region
+    parsed = parse_element_anchor(_encode(anchor))
+
+    assert parsed is not None
+    assert "surface" not in parsed
 
 
 def test_evidence_escapes_closing_wrapper_tag() -> None:

@@ -41,6 +41,9 @@ _TARGET_STRING_CAPS: Final[dict[str, int]] = {
 }
 _QUOTE_STRING_CAPS: Final[dict[str, int]] = {"exact": 200, "prefix": 32, "suffix": 32}
 _GEOMETRY_KEYS: Final = ("x", "y", "w", "h")
+_MAX_PDF_PAGE = 100_000
+#: Characters of page text an agent message carries per annotation.
+_EVIDENCE_TEXT_CHARS = 200
 _FILE_ID_RE: Final = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -120,6 +123,9 @@ def parse_element_anchor(anchor_content: str | None) -> dict[str, Any] | None:
     network = _parse_network(raw.get("network"))
     if network:
         result["network"] = network
+    surface = _parse_surface(raw.get("surface"))
+    if surface and kind == "region" and _is_fractional_box(result.get("region")):
+        result["surface"] = surface
     result["screenshot"] = _parse_screenshot(raw.get("screenshot"))
 
     encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
@@ -129,33 +135,81 @@ def parse_element_anchor(anchor_content: str | None) -> dict[str, Any] | None:
 
 
 def element_anchor_evidence(anchor: Mapping[str, Any]) -> str:
-    """Render the page-derived anchor fields as compact untrusted JSON.
+    """Render the fields an agent needs to act on an annotation as compact untrusted JSON.
 
-    Only the fields a resolver or a reader needs are included; the comment
-    body and the screenshot reference are transport metadata, not page
-    evidence. Every ``</`` is escaped so page text cannot close the
-    surrounding ``<untrusted_page_evidence>`` wrapper.
+    The message carries what locates the annotation and a short text sample:
+    ``kind``, the page URL (HTML) or ``surface`` (image or PDF page) with its
+    ``box``, ``target.label``, the CSS selector of an element pick, and up to
+    200 characters of page text. Console and network captures, XPath and raw
+    geometry stay in the stored anchor (``list_comments`` still returns them).
+    Every ``</`` is escaped so page text cannot close the surrounding
+    ``<untrusted_page_evidence>`` wrapper.
 
     :param anchor: A parsed element anchor.
     :returns: One compact JSON line.
     """
     evidence: dict[str, Any] = {"kind": anchor.get("kind")}
-    page = anchor.get("page")
-    if isinstance(page, Mapping) and "url" in page:
-        evidence["page"] = {"url": page["url"]}
+    surface = anchor.get("surface")
+    if isinstance(surface, Mapping):
+        evidence["surface"] = dict(surface)
+    else:
+        page = anchor.get("page")
+        if isinstance(page, Mapping) and page.get("url"):
+            evidence["page"] = {"url": page["url"]}
+    box = _evidence_box(anchor, fractional=isinstance(surface, Mapping))
+    if box:
+        evidence["box"] = box
     target = anchor.get("target")
-    if isinstance(target, Mapping):
-        target_evidence = {
-            key: target[key]
-            for key in ("label", "css", "xpath", "quote", "tag", "role", "ariaLabel", "text")
-            if key in target
-        }
-        if target_evidence:
-            evidence["target"] = target_evidence
-    for key in ("rect", "region", "selectedText", "console", "network"):
-        if key in anchor:
-            evidence[key] = anchor[key]
+    target = target if isinstance(target, Mapping) else {}
+    target_evidence: dict[str, Any] = {}
+    if target.get("label"):
+        target_evidence["label"] = target["label"]
+    if anchor.get("kind") == "element" and target.get("css"):
+        target_evidence["css"] = target["css"]
+    if target_evidence:
+        evidence["target"] = target_evidence
+    text = _evidence_text(anchor, target)
+    if text:
+        evidence["text"] = text
     return json.dumps(evidence, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+
+
+def _evidence_box(anchor: Mapping[str, Any], *, fractional: bool) -> dict[str, Any] | None:
+    """The drawn region of a region pick: page CSS px (integers) or surface fractions.
+
+    :param anchor: A parsed element anchor.
+    :param fractional: Whether the box is a fraction of an image or PDF page.
+    :returns: The rounded box, or ``None`` for an element pick or a missing region.
+    """
+    if anchor.get("kind") != "region":
+        return None
+    region = anchor.get("region") or (anchor.get("rect") if fractional else None)
+    if not isinstance(region, Mapping):
+        return None
+    if fractional:
+        return {key: round(region[key], 3) for key in _GEOMETRY_KEYS if key in region}
+    return {key: round(region[key]) for key in _GEOMETRY_KEYS if key in region}
+
+
+def _evidence_text(anchor: Mapping[str, Any], target: Mapping[str, Any]) -> str:
+    """The page text that best describes the pick, cut to 200 characters.
+
+    A region prefers the text inside its box; an element its own text, then
+    its quote.
+
+    :param anchor: A parsed element anchor.
+    :param target: Its target mapping (empty when absent).
+    :returns: The text sample, or ``""``.
+    """
+    quote = target.get("quote")
+    exact = quote.get("exact") if isinstance(quote, Mapping) else None
+    candidates: tuple[Any, ...] = (target.get("text"), exact)
+    if anchor.get("kind") == "region":
+        candidates = (anchor.get("selectedText"), *candidates)
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return _cap(candidate.strip(), _EVIDENCE_TEXT_CHARS)
+    return ""
 
 
 def element_anchor_screenshot(anchor: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -332,6 +386,39 @@ def _parse_geometry(value: Any) -> dict[str, int | float] | None:
         if number is not None:
             geometry[key] = max(-_GEOMETRY_LIMIT, min(_GEOMETRY_LIMIT, number))
     return geometry or None
+
+
+def _is_fractional_box(box: Any) -> bool:
+    """Whether *box* is one complete, positive box inside the unit square.
+
+    :param box: A parsed geometry mapping, or ``None``.
+    :returns: ``True`` for a valid surface box.
+    """
+    if not isinstance(box, dict) or any(key not in box for key in _GEOMETRY_KEYS):
+        return False
+    slack = 1e-6
+    x, y, w, h = (box[key] for key in _GEOMETRY_KEYS)
+    return x >= 0 and y >= 0 and w > 0 and h > 0 and x + w <= 1 + slack and y + h <= 1 + slack
+
+
+def _parse_surface(value: Any) -> dict[str, Any] | None:
+    """Validate the optional non-HTML surface of a region annotation.
+
+    ``{"type": "image"}`` or ``{"type": "pdf", "page": <1..100000>}``; anything
+    else is dropped and the anchor reads as an HTML-page annotation.
+
+    :param value: The candidate mapping.
+    :returns: The validated surface, or ``None``.
+    """
+    if not isinstance(value, dict):
+        return None
+    kind = value.get("type")
+    if kind == "image":
+        return {"type": "image"}
+    if kind == "pdf":
+        page = _bounded_int(value.get("page"), 1, _MAX_PDF_PAGE)
+        return None if page is None else {"type": "pdf", "page": page}
+    return None
 
 
 def _parse_page(value: Any) -> dict[str, Any] | None:

@@ -132,10 +132,31 @@ function encodeJpeg(canvas) {
   return null;
 }
 
-async function captureRegion(rect) {
+var MARK_COLOR = "#c15f3c";
+var MARK_WIDTH = 2;
+
+/** Stroke the picked box onto the crop so the agent sees exactly what was meant. */
+function strokeMark(canvas, clip, mark, scale) {
+  if (!mark || typeof canvas.getContext !== "function") return;
+  var context = canvas.getContext("2d");
+  if (!context) return;
+  var x = (mark.x - clip.x) * scale;
+  var y = (mark.y - clip.y) * scale;
+  var w = mark.w * scale;
+  var h = mark.h * scale;
+  if (!(w > 0 && h > 0)) return;
+  context.save();
+  context.strokeStyle = MARK_COLOR;
+  context.lineWidth = MARK_WIDTH;
+  context.strokeRect(x + MARK_WIDTH / 2, y + MARK_WIDTH / 2, w - MARK_WIDTH, h - MARK_WIDTH);
+  context.restore();
+}
+
+async function captureRegion(rect, mark) {
   var root = document.body || document.documentElement;
+  var clip = clipRect(rect);
   var canvas = await ns.snapdom.toCanvas(root, {
-    clip: clipRect(rect),
+    clip: clip,
     dpr: 1,
     embedFonts: true,
     fast: true,
@@ -144,6 +165,7 @@ async function captureRegion(rect) {
     exclude: "#" + OVERLAY_HOST_ID,
   });
   var fitted = fitCanvas(canvas);
+  strokeMark(fitted, clip, mark, canvas.width > 0 ? fitted.width / canvas.width : 1);
   var dataUrl = encodeJpeg(fitted);
   if (!dataUrl) return null;
   return { dataUrl: dataUrl, width: fitted.width, height: fitted.height };
@@ -151,11 +173,11 @@ async function captureRegion(rect) {
 
 ns.captureRelease = releaseCaptureChrome;
 
-ns.capture = async function (rect) {
+ns.capture = async function (rect, mark) {
   var restore = hideOwnChrome();
   try {
     if (!ns.snapdom || typeof ns.snapdom.toCanvas !== "function") return null;
-    return await timeoutAfter(captureRegion(rect), CAPTURE_TIMEOUT_MS);
+    return await timeoutAfter(captureRegion(rect, mark), CAPTURE_TIMEOUT_MS);
   } catch (error) {
     var reason = error && error.message ? error.message : error;
     console.warn("[omni-annotate] screenshot capture failed:", reason);
