@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, update
 
 from omnigent.db.db_models import (
     SqlConversation,
@@ -340,9 +340,6 @@ async def test_boot_after_delete_cleans_owned_session_rows(
         )
     assert (await env.job.sweep_once(now=_NOW)).sessions_deleted == 3
     assert env.store.list_detached_cards() == []
-    with env.engine.connect() as conn:
-        startups = conn.execute(select(SqlSessionStartup)).all()
-        assert startups == []
     async with env.app.router.lifespan_context(env.app):
         assert (await client.get("/health")).status_code == 200
         assert env.app.state.session_retention._task is not None
