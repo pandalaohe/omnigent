@@ -1,6 +1,7 @@
 // Owner-UI note box for element annotation (design delta K1): the frame only
 // reports the pick, so the note is typed here and never in the page's realm.
-// Rendered by HtmlCommentViewer while a pick is pending, over the preview.
+// Rendered over the preview while a pick is pending; narrow previews dock it
+// to the bottom as a full-width bar.
 
 import {
   type KeyboardEvent,
@@ -10,6 +11,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { QuestionDictationControls } from "@/components/QuestionDictationControls";
+import { cn } from "@/lib/utils";
 
 export interface AnnotationComposerProps {
   /** Full element/region label, shown on one truncated mono line. */
@@ -18,13 +21,18 @@ export interface AnnotationComposerProps {
   viewportRect: { x: number; y: number; w: number; h: number };
   /** The preview container the composer is absolutely positioned inside. */
   previewRef: RefObject<HTMLDivElement | null>;
-  /** The frame the picked rect belongs to, for its offset in the preview. */
+  /** The frame the picked rect belongs to; null when the rect is relative to the preview. */
   iframe: HTMLIFrameElement | null;
   onSubmit: (note: string, action: "stack" | "send") => void;
   onCancel: () => void;
 }
 
 const COMPOSER_GAP = 8;
+
+/** Previews narrower than this dock the box to the bottom edge. */
+export const ANNOTATION_DOCK_MAX_WIDTH = 640;
+
+type ComposerLayout = { docked: true } | { docked: false; left: number; top: number };
 
 /** Below the target, flipped above near the bottom, clamped inside the preview. */
 export function annotationComposerPosition(input: {
@@ -64,17 +72,29 @@ export function AnnotationComposer({
   const composerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [note, setNote] = useState("");
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const [layout, setLayout] = useState<ComposerLayout | null>(null);
+  // While a dictation take is live its keys commit or discard the take, so the
+  // box's own keys and buttons stand down.
+  const [listening, setListening] = useState(false);
+  const noteRef = useRef(note);
+  noteRef.current = note;
+  const revisionRef = useRef(0);
+  const pendingCaretRef = useRef<number | null>(null);
 
   const measure = useCallback(() => {
     const composer = composerRef.current;
     const preview = previewRef.current;
     if (!composer || !preview) return;
     const previewRect = preview.getBoundingClientRect();
+    if (previewRect.width < ANNOTATION_DOCK_MAX_WIDTH) {
+      setLayout({ docked: true });
+      return;
+    }
     const iframeRect = iframe?.getBoundingClientRect() ?? previewRect;
     const composerRect = composer.getBoundingClientRect();
-    setPosition(
-      annotationComposerPosition({
+    setLayout({
+      docked: false,
+      ...annotationComposerPosition({
         previewWidth: previewRect.width,
         previewHeight: previewRect.height,
         originX: iframeRect.left - previewRect.left,
@@ -83,7 +103,7 @@ export function AnnotationComposer({
         composerWidth: composerRect.width,
         composerHeight: composerRect.height,
       }),
-    );
+    });
   }, [iframe, previewRef, viewportRect]);
 
   // The box stays hidden until measured; the effect (not layout) because the
@@ -91,19 +111,35 @@ export function AnnotationComposer({
   useEffect(() => {
     measure();
     window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, [measure]);
+    const preview = previewRef.current;
+    const observer =
+      preview && typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    if (preview) observer?.observe(preview);
+    return () => {
+      window.removeEventListener("resize", measure);
+      observer?.disconnect();
+    };
+  }, [measure, previewRef]);
 
   // Focus only once the box is visible: a visibility:hidden element is not
   // focusable. The guard keeps a later resize from stealing focus back.
   const focusedRef = useRef(false);
   useEffect(() => {
-    if (!position || focusedRef.current) return;
+    if (!layout || focusedRef.current) return;
     focusedRef.current = true;
     textareaRef.current?.focus();
-  }, [position]);
+  }, [layout]);
+
+  // Put the caret after dictated text once React has rendered it.
+  useEffect(() => {
+    const caret = pendingCaretRef.current;
+    if (caret === null) return;
+    pendingCaretRef.current = null;
+    textareaRef.current?.setSelectionRange(caret, caret);
+  }, [note]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (listening) return;
     if (event.key === "Escape") {
       event.preventDefault();
       onCancel();
@@ -114,40 +150,76 @@ export function AnnotationComposer({
     onSubmit(note, event.metaKey || event.ctrlKey ? "stack" : "send");
   };
 
+  const docked = layout?.docked === true;
+  const buttonClass = cn(
+    "rounded-md border border-border px-2.5 py-1 text-sm font-medium text-foreground shadow-md transition-colors disabled:opacity-50",
+    docked && "min-h-9 px-3",
+  );
+
   return (
     <div
       ref={composerRef}
       data-testid="annotation-composer"
-      className="absolute z-50 flex w-80 flex-col gap-2 rounded-lg border border-border bg-popover p-3 text-sm text-foreground shadow-md backdrop-blur-xl backdrop-saturate-150"
-      style={{
-        left: position?.left ?? 0,
-        top: position?.top ?? 0,
-        visibility: position ? undefined : "hidden",
-      }}
+      data-docked={docked ? "true" : undefined}
+      className={cn(
+        "absolute z-50 flex flex-col gap-2 border border-border bg-popover p-3 text-sm text-foreground shadow-md backdrop-blur-xl backdrop-saturate-150",
+        docked ? "inset-x-0 bottom-0 rounded-t-lg border-x-0 border-b-0" : "w-80 rounded-lg",
+      )}
+      style={
+        layout
+          ? layout.docked
+            ? undefined
+            : { left: layout.left, top: layout.top }
+          : { left: 0, top: 0, visibility: "hidden" }
+      }
     >
       <div className="truncate font-mono text-xs text-muted-foreground" title={label}>
         {label}
       </div>
       <textarea
         ref={textareaRef}
-        rows={3}
+        rows={docked ? 2 : 3}
         placeholder="What should change?"
         value={note}
-        onChange={(event) => setNote(event.target.value)}
+        onChange={(event) => {
+          revisionRef.current += 1;
+          setNote(event.target.value);
+        }}
         onKeyDown={handleKeyDown}
         className="w-full resize-none rounded-md border border-border bg-transparent px-2 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
       />
-      <div className="flex justify-end gap-2">
+      <div className="flex items-center justify-end gap-2">
+        <div className="mr-auto min-w-0">
+          <QuestionDictationControls
+            inputRef={textareaRef}
+            questionCard={false}
+            onListeningChange={setListening}
+            getText={() => noteRef.current}
+            getRevision={() => revisionRef.current}
+            getSelection={() => {
+              const field = textareaRef.current;
+              const end = noteRef.current.length;
+              return { start: field?.selectionStart ?? end, end: field?.selectionEnd ?? end };
+            }}
+            onChange={(text, caret) => {
+              revisionRef.current += 1;
+              pendingCaretRef.current = caret;
+              setNote(text);
+            }}
+          />
+        </div>
         <button
           type="button"
-          className="rounded-md border border-border bg-popover px-2.5 py-1 text-sm font-medium text-foreground shadow-md transition-colors hover:bg-secondary"
+          disabled={listening}
+          className={cn(buttonClass, "bg-popover hover:bg-secondary")}
           onClick={() => onSubmit(note, "stack")}
         >
           Stack ⌘↵
         </button>
         <button
           type="button"
-          className="rounded-md border border-border bg-secondary px-2.5 py-1 text-sm font-medium text-foreground shadow-md transition-colors hover:bg-secondary/80"
+          disabled={listening}
+          className={cn(buttonClass, "bg-secondary hover:bg-secondary/80")}
           onClick={() => onSubmit(note, "send")}
         >
           Send ↵

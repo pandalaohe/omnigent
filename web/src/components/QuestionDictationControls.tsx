@@ -21,6 +21,10 @@ interface Props {
   getSelection: () => { start: number; end: number };
   onChange: (text: string, caret: number) => void;
   disabled?: boolean;
+  /** Question-card key handling and system-dictation note; off for a plain note box. */
+  questionCard?: boolean;
+  /** Called when a take starts or stops listening. */
+  onListeningChange?: (listening: boolean) => void;
 }
 
 /** Mounted per question so a finalized take cannot migrate to another answer. */
@@ -31,6 +35,8 @@ export function QuestionDictationControls({
   getSelection,
   onChange,
   disabled,
+  questionCard = true,
+  onListeningChange,
 }: Props) {
   const takeRef = useRef<Take | null>(null);
   const aliveRef = useRef(true);
@@ -61,7 +67,8 @@ export function QuestionDictationControls({
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       <ComposerMicButton
         inputRef={inputRef}
-        questionCard
+        questionCard={questionCard}
+        onListeningChange={onListeningChange}
         disabled={disabled}
         className="!size-7"
         onVoiceStart={() => {
