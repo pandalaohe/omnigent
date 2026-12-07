@@ -48,8 +48,11 @@ _logger = logging.getLogger(__name__)
 
 OWNER_PID_FILENAME = "owner.pid"
 _LOCK_DIR_NAME = ".locks"
-#: A dead-owner bridge dir may hold a resumable session, so it is kept this long.
-ORPHAN_RETENTION_SECONDS = 70 * 24 * 60 * 60
+#: A dead-owner bridge dir for a replay-capable harness is kept this long.
+ORPHAN_RETENTION_SECONDS = 30 * 24 * 60 * 60
+#: Native attachment caches are read directly by active transcripts and nothing
+#: restores them, so they stay longer than common bridge dirs.
+ATTACHMENT_CACHE_RETENTION_SECONDS = 70 * 24 * 60 * 60
 
 
 def native_bridge_data_dir() -> Path:
@@ -131,9 +134,13 @@ def write_owner_pid_marker(bridge_dir: Path) -> None:
         (bridge_dir / OWNER_PID_FILENAME).write_text(str(os.getpid()), encoding="utf-8")
 
 
-def orphan_retention_expired(bridge_dir: Path) -> bool:
+def orphan_retention_expired(
+    bridge_dir: Path,
+    *,
+    retention_seconds: int | None = None,
+) -> bool:
     """
-    Return whether a dead-owner bridge dir is past the 70-day retention.
+    Return whether a dead-owner bridge dir is past its retention window.
 
     True only when every file under *bridge_dir* was last modified at or
     before the cutoff; an empty directory uses its own modification time.
@@ -141,9 +148,12 @@ def orphan_retention_expired(bridge_dir: Path) -> bool:
     (keeps the directory) whenever a file's activity cannot be established.
 
     :param bridge_dir: Per-session bridge directory to evaluate.
+    :param retention_seconds: Optional override retention window in seconds
+        (defaults to :data:`ORPHAN_RETENTION_SECONDS`).
     :returns: ``True`` when the directory may be reclaimed.
     """
-    cutoff = time.time() - ORPHAN_RETENTION_SECONDS
+    window = ORPHAN_RETENTION_SECONDS if retention_seconds is None else retention_seconds
+    cutoff = time.time() - window
     scan_failed = False
     saw_file = False
 
@@ -270,7 +280,7 @@ _ATTACHMENT_CACHE_NAME = re.compile(r"(?:s-)?[0-9a-f]{32}")
 
 def prune_expired_attachment_caches(attachments_dir: Path | None = None) -> int:
     """
-    Remove attachment dirs whose newest file is past the orphan retention.
+    Remove attachment dirs whose newest file is past :data:`ATTACHMENT_CACHE_RETENTION_SECONDS`.
 
     Covers bridge-keyed caches and session-keyed ``s-*`` dirs; symlinks, files
     and other names are left alone. A dir is re-checked under the lock its
@@ -294,7 +304,9 @@ def prune_expired_attachment_caches(attachments_dir: Path | None = None) -> int:
             if entry.is_symlink() or not entry.is_dir():
                 continue
             with try_bridge_dir_cleanup_lock(entry) as acquired:
-                if not acquired or not orphan_retention_expired(entry):
+                if not acquired or not orphan_retention_expired(
+                    entry, retention_seconds=ATTACHMENT_CACHE_RETENTION_SECONDS
+                ):
                     continue
                 shutil.rmtree(entry, ignore_errors=True)
                 if not entry.exists():

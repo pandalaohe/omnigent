@@ -68,8 +68,6 @@ from omnigent.db.db_models import (
     SqlAnnotationCapture,
     SqlAnnotationGrantOwner,
     SqlAnnotationReceipt,
-    SqlCliReleaseIntent,
-    SqlComment,
     SqlConversation,
     SqlConversationItem,
     SqlConversationLabel,
@@ -78,7 +76,6 @@ from omnigent.db.db_models import (
     SqlDeviceGrant,
     SqlFile,
     SqlHost,
-    SqlPolicy,
     SqlPreference,
     SqlProject,
     SqlSessionPermission,
@@ -3327,6 +3324,35 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .distinct()
                 )
             )
+
+    @property
+    def is_split_conversation_db(self) -> bool:
+        """Whether conversation tables live on a separate database engine."""
+        return self._conv_engine is not self._engine
+
+    @property
+    def engine(self) -> Any:
+        """Primary SQLAlchemy engine (Omnigent tables, and conversations when unified)."""
+        return self._engine
+
+    def get_session_tree_fences(
+        self, session_ids: Sequence[str]
+    ) -> dict[str, tuple[int | None, int]]:
+        """Read ``(next_position, archive_revision)`` per member in the current workspace."""
+        if not session_ids:
+            return {}
+        with self._conv_session("get_session_tree_fences") as session:
+            rows = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.next_position,
+                    SqlConversation.archive_revision,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(list(session_ids)),
+                )
+            ).all()
+        return {row[0]: (row[1], row[2]) for row in rows}
 
     def list_workspace_ids_with_archived_before(self, *, archived_before: int) -> list[int]:
         """Find every tenant partition holding a conversation archived before a cutoff.
@@ -13539,57 +13565,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 for task_id in origins
             }
             delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))
-            ap_sess.execute(
-                delete(SqlConversationItem).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id.in_(subtree_ids),
-                )
+            from omnigent.server.session_archive_tables import delete_conversation_base_rows
+
+            delete_conversation_base_rows(
+                ap_sess,
+                current_workspace_id(),
+                subtree_ids,
+                root_conversation_id=conversation_id,
             )
-            ap_sess.execute(
-                delete(SqlConversationLabel).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(subtree_ids),
-                )
-            )
-            ap_sess.execute(
-                delete(SqlCliReleaseIntent).where(
-                    SqlCliReleaseIntent.workspace_id == current_workspace_id(),
-                    or_(
-                        SqlCliReleaseIntent.root_session_id.in_(subtree_ids),
-                        SqlCliReleaseIntent.target_session_id.in_(subtree_ids),
-                    ),
-                )
-            )
-            settled_ops = ap_sess.execute(
-                select(SqlSubtreeCancelOp.root_id, SqlSubtreeCancelOp.root_generation).where(
-                    SqlSubtreeCancelOp.workspace_id == current_workspace_id(),
-                    SqlSubtreeCancelOp.root_id.in_(subtree_ids),
-                    SqlSubtreeCancelOp.state != "active",
-                )
-            ).all()
-            for settled_root_id, settled_root_gen in settled_ops:
-                ap_sess.execute(
-                    delete(SqlSubtreeCancelTarget).where(
-                        SqlSubtreeCancelTarget.workspace_id == current_workspace_id(),
-                        SqlSubtreeCancelTarget.root_id == settled_root_id,
-                        SqlSubtreeCancelTarget.root_generation == settled_root_gen,
-                    )
-                )
-                ap_sess.execute(
-                    delete(SqlSubtreeCancelOp).where(
-                        SqlSubtreeCancelOp.workspace_id == current_workspace_id(),
-                        SqlSubtreeCancelOp.root_id == settled_root_id,
-                        SqlSubtreeCancelOp.root_generation == settled_root_gen,
-                    )
-                )
-            ap_sess.execute(
-                delete(SqlConversation).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id.in_(subtree_ids),
-                    SqlConversation.id != conversation_id,
-                )
-            )
-            ap_sess.delete(row)
             return subtree_ids, retained_tasks
 
         with ExitStack() as host_leases:
@@ -13623,37 +13606,36 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .order_by(SqlHost.host_id)
                 .with_for_update()
             ).all()
-            session.execute(
-                delete(SqlComment).where(
-                    SqlComment.workspace_id == current_workspace_id(),
-                    SqlComment.conversation_id.in_(batch_ids),
-                )
+            from omnigent.server.session_archive_tables import delete_omnigent_base_rows
+
+            def _live_sessions(candidates: set[str]) -> set[str]:
+                if not candidates:
+                    return set()
+                if self._conv_engine is self._engine:
+                    live_rows = session.scalars(
+                        select(SqlConversation.id).where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id.in_(list(candidates)),
+                        )
+                    ).all()
+                else:
+                    with self._conv_session("delete_conversation_live_check") as conv_sess:
+                        live_rows = conv_sess.scalars(
+                            select(SqlConversation.id).where(
+                                SqlConversation.workspace_id == current_workspace_id(),
+                                SqlConversation.id.in_(list(candidates)),
+                            )
+                        ).all()
+                return {uuid_to_bytes(sid).hex() for sid in live_rows}
+
+            delete_omnigent_base_rows(
+                session,
+                current_workspace_id(),
+                batch_ids,
+                _live_sessions,
+                root_conversation_id=conversation_id,
+                preserve_host_binding=preserve_host_binding,
             )
-            session.execute(
-                delete(SqlPolicy).where(
-                    SqlPolicy.workspace_id == current_workspace_id(),
-                    SqlPolicy.session_id.in_(batch_ids),
-                )
-            )
-            session.execute(
-                delete(SqlSessionPermission).where(
-                    SqlSessionPermission.workspace_id == current_workspace_id(),
-                    SqlSessionPermission.conversation_id.in_(batch_ids),
-                )
-            )
-            metadata_delete = delete(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.id.in_(batch_ids),
-            )
-            if preserve_host_binding is not None:
-                metadata_delete = metadata_delete.where(
-                    or_(
-                        SqlConversationMetadata.id != conversation_id,
-                        SqlConversationMetadata.host_id.is_(None),
-                        SqlConversationMetadata.host_id != preserve_host_binding,
-                    )
-                )
-            session.execute(metadata_delete)
 
             for host in hosts:
                 task_id = retained_tasks.get(host.host_id)

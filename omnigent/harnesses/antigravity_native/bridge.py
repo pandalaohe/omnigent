@@ -51,7 +51,9 @@ _PLAN_INPUT_RECEIPTS_DIR = "plan-input-receipts"
 _FIRST_PLAN_INPUT_CASCADE = "first-cascade"
 _MAX_PLAN_INPUT_RECEIPTS = 128
 _BRIDGE_ROOT = native_bridge_common.native_bridge_data_dir() / "antigravity-native"
-_ORPHAN_RETENTION_SECONDS = 7 * 24 * 60 * 60
+# antigravity-native does not rebuild its conversation DB from server history
+# (fork_history=NONE), so it keeps the longer 70-day local bridge window.
+_ORPHAN_RETENTION_SECONDS = 70 * 24 * 60 * 60
 
 # Prefix of the launcher-minted placeholder conversation id (see
 # ``antigravity_native._mint_agy_conversation_id``). agy mints its own real
@@ -291,7 +293,9 @@ def prune_orphaned_bridge_dirs() -> int:
     """
     return native_bridge_common.prune_orphaned_dirs(
         bridge_root(),
-        should_prune=native_bridge_common.orphan_retention_expired,
+        should_prune=lambda bridge_dir: native_bridge_common.orphan_retention_expired(
+            bridge_dir, retention_seconds=_ORPHAN_RETENTION_SECONDS
+        ),
     )
 
 

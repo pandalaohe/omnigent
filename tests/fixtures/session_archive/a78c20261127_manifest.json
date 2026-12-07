@@ -1,0 +1,18 @@
+{
+  "root_id": "11111111111111111111111111111111",
+  "child_id": "22222222222222222222222222222222",
+  "item_id": "33333333333333333333333333333333",
+  "file_id": "44444444444444444444444444444444",
+  "blob_key": "55555555555555555555555555555555",
+  "alembic_revision": "a78c20261127",
+  "month": "2025-09",
+  "sha256": "00eb529776067c23158bcbc53ff2a02a60bdb9a8b6192d32af94cefa0abddc24",
+  "size_bytes": 1161,
+  "table_counts": {
+    "conversations": 2,
+    "conversation_items": 1,
+    "conversation_labels": 1,
+    "omnigent_conversation_metadata": 1,
+    "files": 1
+  }
+}

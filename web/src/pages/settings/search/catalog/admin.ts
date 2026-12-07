@@ -54,8 +54,27 @@ export const ATTACHMENT_SIZE_LIMIT_ENTRY = settingsEntry({
   },
 });
 
+export const SESSION_ARCHIVE_RETENTION_ENTRY = settingsEntry({
+  id: "session-archive-retention",
+  section: "admin",
+  label: "Cold archive retention",
+  description:
+    "Whole UTC months kept in the live database besides the current month before archived trees are packed to cold storage (0 disables).",
+  keywords: ["retention", "cold archive", "archive", "months", "storage", "restore", "pack"],
+  parts: {
+    save: "Save",
+    preview: "Preview",
+    initialize: "Initialize",
+    browse: "Browse cold archive",
+  },
+  presence: {
+    initialize: { states: ["not initialized"] },
+  },
+});
+
 export const ADMIN_SETTINGS = [
   PROACTIVE_AGENT_WORKSPACE_ENTRY,
   NESTED_AGENT_DESTINATIONS_ENTRY,
   ATTACHMENT_SIZE_LIMIT_ENTRY,
+  SESSION_ARCHIVE_RETENTION_ENTRY,
 ] as const;

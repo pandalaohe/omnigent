@@ -53,6 +53,7 @@ _DEFAULT_PUBLIC_SESSIONS_FILE = "default_public_sessions"
 _PEER_SESSION_MESSAGING_FILE = "peer_session_messaging"
 _SIBLING_SESSION_DESTINATIONS_FILE = "sibling_session_destinations"
 _ATTACHMENT_MAX_FILE_BYTES_FILE = "attachment_max_file_bytes"
+_SESSION_RETENTION_MONTHS_FILE = "session_retention_months"
 
 
 class _UnsetType:
@@ -453,6 +454,41 @@ def write_attachment_max_file_bytes_override(max_bytes: int | None) -> None:
         raise ValueError("attachment_max_file_bytes must be a non-negative integer or None")
     stored = 0 if max_bytes is None else max_bytes
     _write_override_text(resolve_data_dir() / _ATTACHMENT_MAX_FILE_BYTES_FILE, str(stored))
+
+
+def read_session_retention_months_override() -> int | None:
+    """Return the admin-set cold-archive retention months override, or ``None`` when unset.
+
+    ``0`` means explicitly disabled (overrides a positive config default); positive
+    integers record the whole-month window. Missing, empty, or malformed files
+    yield ``None`` so the caller falls back to ``config.yaml``.
+    """
+    try:
+        raw = _read_override_text(
+            resolve_data_dir() / _SESSION_RETENTION_MONTHS_FILE,
+            use_cache=False,
+        )
+    except UnicodeError:
+        logger.warning("Ignoring non-UTF-8 session_retention_months override")
+        return None
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid session_retention_months override %r", raw)
+        return None
+    if value < 0:
+        logger.warning("Ignoring negative session_retention_months override %r", raw)
+        return None
+    return value
+
+
+def write_session_retention_months_override(months: int) -> None:
+    """Persist the admin cold-archive retention window atomically."""
+    if isinstance(months, bool) or not isinstance(months, int) or months < 0:
+        raise ValueError("session_retention_months must be a non-negative integer")
+    _write_override_text(resolve_data_dir() / _SESSION_RETENTION_MONTHS_FILE, str(months))
 
 
 def default_public_policy(state: Any) -> DefaultPublicSessions:

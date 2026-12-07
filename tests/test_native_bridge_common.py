@@ -71,13 +71,18 @@ def test_prune_removes_dead_keeps_live_and_unmarked(tmp_path: Path) -> None:
     assert attachment_cache_dir(unmarked_dir).exists()
 
 
-def _write_file(directory: Path, *, expired: bool) -> Path:
-    """Write one file in *directory*, backdated past the orphan retention when *expired*."""
+def _write_file(
+    directory: Path,
+    *,
+    expired: bool,
+    retention_seconds: int = native_bridge_common.ATTACHMENT_CACHE_RETENTION_SECONDS,
+) -> Path:
+    """Write one file in *directory*, backdated past *retention_seconds* when *expired*."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "bundle.zip"
     path.write_bytes(b"PK")
     if expired:
-        old = time.time() - native_bridge_common.ORPHAN_RETENTION_SECONDS - 60
+        old = time.time() - retention_seconds - 60
         os.utime(path, (old, old))
     return path
 
@@ -278,16 +283,56 @@ def test_orphan_retention_expired_uses_newest_nested_file(tmp_path: Path) -> Non
     assert native_bridge_common.orphan_retention_expired(bridge_dir) is True
 
 
-@pytest.mark.parametrize("age_days,expired", [(0, False), (71, True)])
+@pytest.mark.parametrize("age_days,expired", [(0, False), (29, False), (31, True)])
 def test_empty_bridge_retention_uses_directory_age(
     tmp_path: Path, age_days: int, expired: bool
 ) -> None:
-    """A newly prepared empty bridge survives; an old empty bridge expires."""
+    """A newly prepared empty bridge survives; an empty bridge past 30 days expires."""
     bridge_dir = tmp_path / "empty"
     bridge_dir.mkdir()
     modified = time.time() - age_days * 24 * 60 * 60
     os.utime(bridge_dir, (modified, modified))
     assert native_bridge_common.orphan_retention_expired(bridge_dir) is expired
+
+
+def test_attachment_caches_keep_70_day_retention_while_bridges_expire_at_30_days(
+    tmp_path: Path,
+) -> None:
+    """40-day attachment caches stay (70 d rule) while 40-day bridges expire (30 d rule)."""
+    assert native_bridge_common.ORPHAN_RETENTION_SECONDS == 30 * 24 * 60 * 60
+    assert native_bridge_common.ATTACHMENT_CACHE_RETENTION_SECONDS == 70 * 24 * 60 * 60
+
+    forty_days_ago = time.time() - 40 * 24 * 60 * 60
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    marker = bridge / native_bridge_common.OWNER_PID_FILENAME
+    marker.write_text("999999", encoding="utf-8")
+    os.utime(marker, (forty_days_ago, forty_days_ago))
+    assert native_bridge_common.orphan_retention_expired(bridge) is True
+
+    attachments = tmp_path / "attachments"
+    cache_40d = attachments / ("1" * 32)
+    cache_40d.mkdir(parents=True)
+    f40 = cache_40d / "img.png"
+    f40.write_bytes(b"png")
+    os.utime(f40, (forty_days_ago, forty_days_ago))
+
+    cache_71d = attachments / ("2" * 32)
+    _write_file(cache_71d, expired=True)
+
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    outside_file = outside / "keep.txt"
+    outside_file.write_text("keep", encoding="utf-8")
+    os.utime(outside_file, (time.time() - 90 * 24 * 60 * 60,) * 2)
+    symlink_child = attachments / ("3" * 32)
+    symlink_child.symlink_to(outside, target_is_directory=True)
+
+    removed = native_bridge_common.prune_expired_attachment_caches(attachments)
+    assert removed == 1
+    assert cache_40d.exists()
+    assert not cache_71d.exists()
+    assert symlink_child.is_symlink() and outside_file.exists()
 
 
 def test_prune_unmarked_dirs_follow_the_retention_policy(tmp_path: Path) -> None:

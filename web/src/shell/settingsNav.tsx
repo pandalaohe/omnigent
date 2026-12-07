@@ -56,6 +56,7 @@ export type SettingsSectionId =
   | "api-keys"
   | "account"
   | "admin"
+  | "cold-archive"
   | "members"
   | "policies"
   | "instructions"
@@ -79,6 +80,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "api-keys",
   "account",
   "admin",
+  "cold-archive",
   "members",
   "policies",
   "instructions",
@@ -273,7 +275,8 @@ export function useSettingsRoute(): {
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&
     !(singleUser && (next === "members" || next === "sharing")) &&
-    !(next === "admin" && !adminGeneralSettingsAvailable(info));
+    !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
+    !(next === "cold-archive" && (info === "loading" || info.session_archive_available !== true));
   const section = isValidSection ? (next as SettingsSectionId) : defaultSection;
   let harness: string | undefined;
   try {

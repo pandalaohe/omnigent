@@ -877,7 +877,43 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "admin",
     scenario: "web",
     ready: [{ row: "nested-agent-destinations" }],
+    hides: {
+      "proactive-agent-workspace": OMNI_ADVISOR_OFF,
+      "session-archive-retention": "Server did not advertise session_archive_available.",
+    },
+  },
+  {
+    section: "admin",
+    scenario: "web › Session archive offered",
+    info: { session_archive_available: true },
+    routes: [
+      {
+        url: "/v1/session-archive",
+        body: {
+          object: "session_archive",
+          archive_dir: "/opt/work/omnigent/cold",
+          retention_months: 2,
+          retention_months_config_default: 2,
+          retention_months_override: null,
+          retention_months_max: 120,
+          dry_run: true,
+          state: "blocked",
+          folder_ready: false,
+          blocked_reason: "not_initialized",
+          blocked_detail: "Archive folder has not been initialized yet.",
+          archive_id: null,
+          free_bytes: 10_737_418_240,
+          can_initialize: true,
+          cutoff: 1790812800,
+          cutoff_iso: "2026-10-01T00:00:00Z",
+          last_run: null,
+          months: [],
+        },
+      },
+    ],
+    ready: [{ row: "nested-agent-destinations" }, { row: "session-archive-retention" }],
     hides: { "proactive-agent-workspace": OMNI_ADVISOR_OFF },
+    states: { "session-archive-retention": ["not initialized"] },
   },
   {
     section: "admin",
@@ -885,6 +921,9 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     info: { proactive_agent_available: true },
     routes: [OMNI_ADVISOR_SETTINGS, OMNI_ADVISOR_PROMPT],
     ready: [{ row: "nested-agent-destinations" }],
+    hides: {
+      "session-archive-retention": "Server did not advertise session_archive_available.",
+    },
     states: { "proactive-agent-workspace": ["prompt loaded", "settings loaded"] },
   },
   {
@@ -893,6 +932,9 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     info: { proactive_agent_available: true },
     routes: [OMNI_ADVISOR_SETTINGS_FAIL, OMNI_ADVISOR_PROMPT],
     ready: [{ row: "nested-agent-destinations" }],
+    hides: {
+      "session-archive-retention": "Server did not advertise session_archive_available.",
+    },
     states: { "proactive-agent-workspace": ["load failed", "prompt loaded"] },
   },
   {
@@ -1421,6 +1463,7 @@ const LEFT_OUT_SECTIONS: Partial<Record<SettingsSectionId, string>> = {
     'The mode row\'s visible label is "Import", not its catalog name "What to import", and the run button shares "Import".',
   cli: "Its row needs the desktop shell's CLI bridge.",
   updates: "Its rows need the desktop shell's update bridge.",
+  "cold-archive": "Dedicated cold-archive browser reached from Admin settings.",
 };
 /**
  * The fix dialog's parts, and the buttons that open it on the harness rows, aren't checked for

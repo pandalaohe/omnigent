@@ -10134,6 +10134,26 @@
         "title": "PreviewCandidate",
         "type": "object"
       },
+      "PreviewSessionArchiveRequest": {
+        "description": "Optional body for `POST /v1/session-archive/preview`.",
+        "properties": {
+          "months": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional override month window for a dry preview.",
+            "title": "Months"
+          }
+        },
+        "title": "PreviewSessionArchiveRequest",
+        "type": "object"
+      },
       "PriceEstimate": {
         "additionalProperties": false,
         "properties": {
@@ -11063,6 +11083,11 @@
             "default": null,
             "title": "Reasoning Effort"
           },
+          "require_work_type": {
+            "default": false,
+            "title": "Require Work Type",
+            "type": "boolean"
+          },
           "sandbox_profile_id": {
             "anyOf": [
               {
@@ -11871,6 +11896,15 @@
         "title": "ReplaceCliRetentionPolicyRequest",
         "type": "object"
       },
+      "ReplyState": {
+        "enum": [
+          "needs_reply",
+          "background_running",
+          "done_for_review",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ReportModel": {
         "properties": {
           "cache_creation_input_token_cost": {
@@ -12350,6 +12384,22 @@
         "title": "ResponseObject",
         "type": "object"
       },
+      "RestoreSessionArchiveRequest": {
+        "description": "Body for `POST /v1/session-archive/restore`.",
+        "properties": {
+          "root_id": {
+            "description": "Root session id of the tree to restore.",
+            "minLength": 1,
+            "title": "Root Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "root_id"
+        ],
+        "title": "RestoreSessionArchiveRequest",
+        "type": "object"
+      },
       "RetryErrorDetail": {
         "description": "Error block carried by `RetryEvent` and `ErrorEvent`.\n\nMirrors the shape that `llm_retry.py` and `tool_retry.py`\nemit today \u2014 flat `code` / `message` plus an optional\n`detail` for provider-specific structured fields.",
         "properties": {
@@ -12603,6 +12653,26 @@
           "users"
         ],
         "title": "RunProactiveAgent",
+        "type": "object"
+      },
+      "RunSessionArchiveRequest": {
+        "description": "Optional body for `POST /v1/session-archive/run`.",
+        "properties": {
+          "max_trees": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum number of eligible trees to process. Setting max_trees=1 runs one real tree even when dry-run is active.",
+            "title": "Max Trees"
+          }
+        },
+        "title": "RunSessionArchiveRequest",
         "type": "object"
       },
       "SandboxProfileSummary": {
@@ -13257,6 +13327,11 @@
             "title": "Server Version",
             "type": "string"
           },
+          "session_archive_available": {
+            "default": false,
+            "title": "Session Archive Available",
+            "type": "boolean"
+          },
           "session_archive_runner_checks": {
             "default": false,
             "title": "Session Archive Runner Checks",
@@ -13280,6 +13355,11 @@
           "session_create_permission_modes": {
             "default": true,
             "title": "Session Create Permission Modes",
+            "type": "boolean"
+          },
+          "session_create_require_work_type": {
+            "default": true,
+            "title": "Session Create Require Work Type",
             "type": "boolean"
           },
           "session_create_workflow_id": {
@@ -14762,6 +14842,11 @@
             ],
             "default": null,
             "title": "Reasoning Effort"
+          },
+          "require_work_type": {
+            "default": false,
+            "title": "Require Work Type",
+            "type": "boolean"
           },
           "sandbox_profile_id": {
             "anyOf": [
@@ -17040,6 +17125,17 @@
             "description": "Per-session reasoning-effort hint.",
             "title": "Reasoning Effort"
           },
+          "reply_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplyState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Heuristic reply state for the most recently completed turn."
+          },
           "runner_id": {
             "anyOf": [
               {
@@ -18819,6 +18915,22 @@
             ],
             "title": "Blocked On"
           },
+          "choice_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "session_choice",
+                  "project_default",
+                  "explicit_agent"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice Source"
+          },
           "context_window": {
             "anyOf": [
               {
@@ -19201,6 +19313,17 @@
             ],
             "description": "For sub-agent sessions, the parent conversation's id, e.g. `\"conv_parent987\"`. `None` for top-level sessions. Lets clients identify a session as a child and link back to its parent without an extra round-trip \u2014 the same conversation row exposes this via `parent_conversation_id` internally.",
             "title": "Parent Session Id"
+          },
+          "pending_elicitation_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Elicitation Key"
           },
           "pending_elicitations": {
             "description": "Outstanding approval prompts on this session at the moment the snapshot was built \u2014 the original `response.elicitation_request` event dicts. Lets the UI render the ApprovalCard on cold load, since the live SSE stream has no replay and a prompt emitted before the user opened the chat would otherwise vanish. Empty list when no prompts are outstanding. Sourced from the Omnigent server's in-memory `omnigent.runtime.pending_elicitations` index.",
@@ -21416,6 +21539,22 @@
           "prompt"
         ],
         "title": "SetProactiveAgentPrompt",
+        "type": "object"
+      },
+      "SetSessionArchiveRequest": {
+        "description": "Body for `PUT /v1/session-archive`.",
+        "properties": {
+          "retention_months": {
+            "description": "Whole UTC months to retain in the live database besides the current month (0 disables).",
+            "format": "int64",
+            "title": "Retention Months",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "retention_months"
+        ],
+        "title": "SetSessionArchiveRequest",
         "type": "object"
       },
       "SetSharingRequest": {
@@ -26471,6 +26610,7 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "task_board",
                 "instruction_grid",
                 "keep_warm",
                 "child_idle",
@@ -32662,6 +32802,7 @@
                         "session_navigation",
                         "sidebar_layout",
                         "sound_alerts",
+                        "task_board",
                         "usage_context",
                         "voice_input",
                         "worktree_archive",
@@ -32828,6 +32969,7 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "task_board",
                 "instruction_grid",
                 "keep_warm",
                 "child_idle",
@@ -32854,6 +32996,18 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "task_board_host_aliases": {
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "type": "object"
+                  },
+                  "task_board_import": {
+                    "type": "object"
+                  },
                   "terminal_keyboard": {
                     "type": "object"
                   },
@@ -33012,6 +33166,72 @@
     "/v1/me/session-choice": {
       "get": {
         "operationId": "read_v1_me_session_choice_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "target_host",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Host"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Profile"
+            }
+          },
+          {
+            "in": "query",
+            "name": "caller_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Caller Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -33024,6 +33244,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read",
@@ -33959,6 +34189,24 @@
     "/v1/me/tasks/sources": {
       "get": {
         "operationId": "read_sources_v1_me_tasks_sources_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -33967,6 +34215,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read Sources"
@@ -43540,6 +43798,287 @@
         ]
       }
     },
+    "/v1/session-archive": {
+      "get": {
+        "description": "Return cold-archive configuration, folder readiness, last run, and months.",
+        "operationId": "get_session_archive_v1_session_archive_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Archive V1 Session Archive Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      },
+      "put": {
+        "description": "Update the admin override for whole UTC retention months (0 = off).",
+        "operationId": "put_session_archive_v1_session_archive_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSessionArchiveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Put Session Archive V1 Session Archive Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/init": {
+      "post": {
+        "description": "Write the cold-archive folder marker and pin its identity in the database.",
+        "operationId": "init_session_archive_v1_session_archive_init_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Init Session Archive V1 Session Archive Init Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Init Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/months/{month}": {
+      "get": {
+        "description": "List cold-packed session trees for one `YYYY-MM` month in the caller's workspace.",
+        "operationId": "get_session_archive_month_v1_session_archive_months__month__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "month",
+            "required": true,
+            "schema": {
+              "title": "Month",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Archive Month V1 Session Archive Months  Month  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Archive Month",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/preview": {
+      "post": {
+        "description": "Run the live eligibility query dry for the caller's workspace.",
+        "operationId": "preview_session_archive_v1_session_archive_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PreviewSessionArchiveRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Session Archive V1 Session Archive Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/restore": {
+      "post": {
+        "description": "Restore one cold-packed session tree into the caller's workspace.",
+        "operationId": "restore_session_archive_v1_session_archive_restore_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreSessionArchiveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Restore Session Archive V1 Session Archive Restore Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Restore Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/run": {
+      "post": {
+        "description": "Trigger one retention sweep now for the caller's workspace.",
+        "operationId": "run_session_archive_v1_session_archive_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunSessionArchiveRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Run Session Archive V1 Session Archive Run Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Run Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
     "/v1/sessions": {
       "get": {
         "description": "List sessions with cursor-based pagination.\n\nSessions are conversations with a non-`None` `agent_id`\n\u2014 i.e. those created via `POST /v1/sessions`.\nConversations without an agent binding are excluded.\n\n**Returns:** A `PaginatedList` of `SessionListItem`.",
@@ -44394,6 +44933,64 @@
         ]
       }
     },
+    "/v1/sessions/by-harness-session/{harness_session_id}": {
+      "get": {
+        "description": "Resolve a harness's own conversation id to the Omnigent session.\n\nAn agent CLI records the id ITS vendor conversation carries (Claude's\nsession uuid, a codex thread, an ACP `sessionId`, agy's cascade) so a\nlater resume can find it again. A caller holding only such an id \u2014 an\nold one, recorded before a `/clear` \u2014 needs the Omnigent session it\nbelonged to; this is that read-only join. The caller's own access level\non the matched session decides whether it is named at all.\n\n**Returns:** `{\"data\": [...], \"has_more\": false}` \u2014 the same envelope as the list routes; empty when nothing records the id.",
+        "operationId": "find_session_by_harness_session_v1_sessions_by_harness_session__harness_session_id__get",
+        "parameters": [
+          {
+            "description": "A harness-native session/conversation id.",
+            "in": "path",
+            "name": "harness_session_id",
+            "required": true,
+            "schema": {
+              "title": "Harness Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Find Session By Harness Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/projects": {
       "get": {
         "description": "Return the caller's project summaries in their preferred display order.\n\nDual-reads both project representations and unions them by name:\n- **First-class projects** (`project_store`) \u2014 carry an `id` and\n  appear even when empty (the whole point of the first-class entity).\n- **Legacy label-projects** (implicit `omni_project` label) \u2014 exist\n  while at least one owned session carries the label; `id` is\n  `None` until such a project is promoted to first-class.\n\nA name present in both sources collapses to one entry that keeps the\nfirst-class `id`. Filing is owner-only, so both halves are scoped to\nthe caller (label-projects to their owned sessions, first-class to\ntheir owned rows) \u2014 a project shared to them but owned by another user\ndoes not surface as one of their own folders.\n\n**Returns:** Project summaries in custom order, or alphabetical order by default.",
@@ -44602,6 +45199,26 @@
               "default": false,
               "title": "Include Preview",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Limit the pending prompt snapshot to these IDs and return its actionable prompt revision.",
+            "in": "query",
+            "name": "pending_prompt_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pending Prompt Id"
             }
           }
         ],

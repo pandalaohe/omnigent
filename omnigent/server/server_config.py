@@ -936,9 +936,75 @@ def attachment_upload_request_limit() -> int | None:
 ATTACHMENT_ARCHIVE_CLEANUP_MIN_BYTES_DEFAULT = 10 * 1024**2
 
 
-def session_retention_days() -> int:
-    """Idle/archive age before whole session trees expire; zero disables it."""
-    return _config_limit("session_retention_days", 0) or 0
+# Hard upper bound for admin-configured session retention months (10 years).
+MAX_SESSION_RETENTION_MONTHS = 120
+
+
+def session_retention_months_config_default() -> int:
+    """Whole UTC months kept in the live DB from ``config.yaml``; zero disables it.
+
+    Logs a warning when the retired ``session_retention_days`` key is present
+    and treats that key as off.
+    """
+    config = load_server_config()
+    if "session_retention_days" in config:
+        logger.warning(
+            "server config key session_retention_days has been removed and is treated as off; "
+            "use session_retention_months with session_archive_dir instead"
+        )
+    if "session_retention_months" not in config:
+        return 0
+    raw = config["session_retention_months"]
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        logger.warning(
+            "server config session_retention_months=%r is not an integer — treating as off (0)",
+            raw,
+        )
+        return 0
+    if raw < 0:
+        logger.warning(
+            "server config session_retention_months=%d is negative — treating as off (0)",
+            raw,
+        )
+        return 0
+    return raw
+
+
+def session_retention_months() -> int:
+    """Effective whole UTC months kept in the live DB besides the current month.
+
+    Checks the persistent admin override (``<data_dir>/session_retention_months``)
+    first, falling back to ``session_retention_months`` in ``config.yaml``.
+    Zero disables the sweep.
+    """
+    from omnigent.server.sharing_settings import read_session_retention_months_override
+
+    override = read_session_retention_months_override()
+    if override is not None:
+        return override
+    return session_retention_months_config_default()
+
+
+def session_archive_dir() -> Path | None:
+    """Configured cold-archive directory from ``config.yaml`` (never web-editable)."""
+    config = load_server_config()
+    if "session_archive_dir" not in config:
+        return None
+    raw = config["session_archive_dir"]
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        logger.warning(
+            "server config session_archive_dir=%r is not a string — ignoring",
+            raw,
+        )
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    return Path(stripped).expanduser()
 
 
 def session_retention_dry_run() -> bool:

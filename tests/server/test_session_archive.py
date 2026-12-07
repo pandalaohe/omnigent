@@ -1,0 +1,832 @@
+"""Comprehensive tests for monthly cold-archive retention, registry, restore, and routes."""
+
+from __future__ import annotations
+
+import errno
+import json
+import shutil
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import insert, select, update
+
+from omnigent.db.db_models import (
+    SqlComment,
+    SqlConversation,
+    SqlInboxItem,
+    SqlPolicy,
+    SqlSessionJournalEntry,
+    SqlSessionJournalHead,
+    SqlSessionPeerMessage,
+    SqlSessionSuccession,
+    SqlUsageTurnAdmission,
+    SqlWorkflow,
+    current_workspace_id,
+)
+from omnigent.db.utils import get_or_create_engine
+from omnigent.entities import NewConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.session_archive import (
+    MANIFEST_FILENAME,
+    MARKER_FILENAME,
+    ColdArchive,
+    ColdArchiveVerificationError,
+    month_cutoff_epoch,
+    normalize_root_id,
+)
+from omnigent.server.session_archive_tables import (
+    NOT_SESSION_SCOPED,
+    SESSION_TABLES,
+    all_base_tables,
+    table_for_name,
+)
+from omnigent.server.session_retention import SessionRetention
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+_FIXTURE_DIR = Path(__file__).resolve().parent.parent / "fixtures" / "session_archive"
+
+
+def _utc(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, second, tzinfo=UTC).timestamp())
+
+
+@pytest.fixture
+def env(
+    app: FastAPI, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> SimpleNamespace:
+    archive_dir = tmp_path / "cold-archive"
+    archive_dir.mkdir()
+    config: dict[str, object] = {
+        "session_retention_months": 2,
+        "session_archive_dir": str(archive_dir),
+    }
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials"))
+    monkeypatch.setattr("omnigent.server.server_config.load_server_config", lambda: config)
+    monkeypatch.setattr("omnigent.server.session_retention.DELETE_DELAY_S", 0)
+    store = SqlAlchemyConversationStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    archive = ColdArchive(archive_dir, store, artifact_store=artifacts, min_free_bytes=0)
+    job = SessionRetention(
+        store,
+        app.state.delete_session_authorized,
+        session_tree_idle=app.state.session_tree_idle,
+        data_dir=tmp_path,
+        artifact_store=artifacts,
+        archive_factory=lambda root: ColdArchive(
+            root, store, artifact_store=artifacts, min_free_bytes=0
+        ),
+    )
+    app.state.session_retention._artifact_store = artifacts
+    app.state.session_retention._archive_factory = lambda root: ColdArchive(
+        root, store, artifact_store=artifacts, min_free_bytes=0
+    )
+    return SimpleNamespace(
+        app=app,
+        store=store,
+        files=SqlAlchemyFileStore(db_uri),
+        artifacts=artifacts,
+        archive_dir=archive_dir,
+        archive=archive,
+        job=job,
+        config=config,
+        engine=get_or_create_engine(db_uri),
+        tmp_path=tmp_path,
+    )
+
+
+def _age(env: SimpleNamespace, session_id: str, **values: object) -> None:
+    with env.engine.begin() as connection:
+        connection.execute(
+            update(SqlConversation)
+            .where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id == session_id,
+            )
+            .values(**values)
+        )
+
+
+def _make_tree(
+    env: SimpleNamespace,
+    *,
+    title: str = "Archived tree",
+    activity_ts: int,
+    archived_ts: int,
+) -> tuple[str, str]:
+    root = env.store.create_conversation(title=title)
+    child = env.store.create_conversation(parent_conversation_id=root.id, title=f"{title} child")
+    env.store.append(
+        root.id,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"hello {title}"}],
+                },
+            )
+        ],
+    )
+    for sid in (root.id, child.id):
+        _age(env, sid, archived=True, archived_at=archived_ts, updated_at=activity_ts)
+    return root.id, child.id
+
+
+# ── Scenario 17: Ownership registry all-tables guard ──────────────────────────
+
+
+def test_registry_covers_every_table_on_both_bases() -> None:
+    all_tables = all_base_tables()
+    declared = set(SESSION_TABLES) | set(NOT_SESSION_SCOPED)
+    assert not (set(SESSION_TABLES) & set(NOT_SESSION_SCOPED))
+    assert set(all_tables) == declared
+    for name, rule in SESSION_TABLES.items():
+        table = table_for_name(name)
+        for col in rule.selectors:
+            assert col in table.c, f"Missing selector column {name}.{col}"
+        if rule.disposition in ("owned", "shared"):
+            assert "workspace_id" in table.c
+            assert rule.selectors
+
+
+def test_registry_guard_catches_unregistered_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_tables = {**all_base_tables(), "brand_new_unregistered_table": object()}
+    monkeypatch.setattr(
+        "omnigent.server.session_archive_tables.all_base_tables", lambda: fake_tables
+    )
+    missing = set(fake_tables) - (set(SESSION_TABLES) | set(NOT_SESSION_SCOPED))
+    assert missing == {"brand_new_unregistered_table"}
+
+
+# ── Scenarios 1, 2, 3: Cutoff arithmetic, boundary, late archive, pacing ───
+
+
+def test_month_cutoff_arithmetic() -> None:
+    assert month_cutoff_epoch(2, now=_utc(2026, 12, 7, 15, 30)) == _utc(2026, 10, 1)
+    assert month_cutoff_epoch(2, now=_utc(2026, 12, 1, 0, 0)) == _utc(2026, 10, 1)
+    assert month_cutoff_epoch(2, now=_utc(2027, 1, 15, 8, 0)) == _utc(2026, 11, 1)
+    assert month_cutoff_epoch(2, now=_utc(2027, 2, 1, 0, 0)) == _utc(2026, 12, 1)
+
+
+async def test_happy_path_order_and_single_pause_per_tree(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="September work",
+        activity_ts=_utc(2026, 9, 20, 10, 0),
+        archived_ts=_utc(2026, 9, 21, 10, 0),
+    )
+    events_order: list[str] = []
+    manifest_path = env.archive_dir / "w0" / "2026-09" / MANIFEST_FILENAME
+    orig_delete = env.app.state.delete_session_authorized
+
+    async def tracked_delete(session_id: str) -> object:
+        # Must already have a durable packed manifest line before ANY delete starts.
+        assert manifest_path.is_file()
+        lines = [json.loads(ln) for ln in manifest_path.read_text(encoding="utf-8").splitlines()]
+        assert any(ln["event"] == "packed" for ln in lines)
+        events_order.append(f"delete:{normalize_root_id(session_id)}")
+        return await orig_delete(session_id)
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("omnigent.server.session_retention.DELETE_DELAY_S", 0.2)
+    monkeypatch.setattr("omnigent.server.session_retention._sleep", fake_sleep)
+    env.job._delete_session = tracked_delete
+
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7, 12, 0))
+
+    assert summary.mode == "on"
+    assert summary.trees_packed == 1
+    assert summary.trees_deleted == 1
+    assert summary.sessions_deleted == 2
+    assert sleeps == [0.2]  # One pause per tree, not per session.
+    assert events_order == [
+        f"delete:{normalize_root_id(child)}",
+        f"delete:{normalize_root_id(root)}",
+    ]
+    manifest_lines = [
+        json.loads(ln) for ln in manifest_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [ln["event"] for ln in manifest_lines] == ["packed", "deleted"]
+
+
+async def test_boundary_and_late_archive(env: SimpleNamespace) -> None:
+    env.archive.initialize()
+    leaves, _ = _make_tree(
+        env,
+        title="Boundary leaves",
+        activity_ts=_utc(2026, 9, 30, 23, 59, 59),
+        archived_ts=_utc(2026, 9, 30, 23, 59, 59),
+    )
+    stays, _ = _make_tree(
+        env,
+        title="Boundary stays",
+        activity_ts=_utc(2026, 10, 1, 0, 0, 0),
+        archived_ts=_utc(2026, 9, 30, 23, 59, 59),
+    )
+    late, _ = _make_tree(
+        env,
+        title="Late archive",
+        activity_ts=_utc(2026, 9, 15, 0, 0, 0),
+        archived_ts=_utc(2026, 11, 20, 0, 0, 0),
+    )
+
+    first = await env.job.sweep_once(now=_utc(2026, 12, 1, 0, 0, 0))
+    assert first.trees_deleted == 1
+    assert env.store.get_conversation(leaves) is None
+    assert env.store.get_conversation(stays) is not None
+    assert env.store.get_conversation(late) is not None
+
+    # On 2027-01-01, cutoff is 2026-11-01: late (archived Nov 20) still stays.
+    jan = await env.job.sweep_once(now=_utc(2027, 1, 1, 0, 0, 0))
+    assert env.store.get_conversation(stays) is None
+    assert env.store.get_conversation(late) is not None
+    assert jan.trees_deleted == 1
+
+    # On 2027-02-01, cutoff is 2026-12-01: late finally leaves.
+    feb = await env.job.sweep_once(now=_utc(2027, 2, 1, 0, 0, 0))
+    assert feb.trees_deleted == 1
+    assert env.store.get_conversation(late) is None
+
+
+# ── Scenarios 4, 5, 6: Blocked states delete nothing ────────────────────────
+
+
+async def test_blocked_states_delete_nothing(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _ = _make_tree(
+        env,
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    now = _utc(2026, 12, 7)
+
+    # 4: Unset folder
+    env.config.pop("session_archive_dir", None)
+    s_unset = await env.job.sweep_once(now=now)
+    assert s_unset.mode == "blocked" and s_unset.blocked_reason == "archive_dir_unset"
+    assert s_unset.sessions_deleted == 0 and env.store.get_conversation(root) is not None
+
+    # 5a: Not initialized
+    env.config["session_archive_dir"] = str(env.archive_dir)
+    s_uninit = await env.job.sweep_once(now=now)
+    assert s_uninit.mode == "blocked" and s_uninit.blocked_reason == "not_initialized"
+    assert s_uninit.sessions_deleted == 0
+
+    # Initialize, then simulate wrong disk (marker missing and id mismatch)
+    pinned_id = env.archive.initialize()
+    marker = env.archive_dir / MARKER_FILENAME
+    marker.unlink()
+    s_missing = await env.job.sweep_once(now=now)
+    assert s_missing.mode == "blocked" and s_missing.blocked_reason == "marker_missing"
+    assert s_missing.sessions_deleted == 0
+    with pytest.raises(OmnigentError) as exc_info:
+        env.archive.initialize()
+    assert exc_info.value.code == ErrorCode.CONFLICT
+
+    marker.write_text(json.dumps({"archive_id": "wrong-disk-id"}), encoding="utf-8")
+    s_mismatch = await env.job.sweep_once(now=now)
+    assert s_mismatch.mode == "blocked" and s_mismatch.blocked_reason == "archive_id_mismatch"
+    assert s_mismatch.sessions_deleted == 0
+
+    # Restore valid marker, test split DB (Scenario 6)
+    marker.write_text(json.dumps({"archive_id": pinned_id}), encoding="utf-8")
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "is_split_conversation_db", property(lambda self: True)
+    )
+    s_split = await env.job.sweep_once(now=now)
+    assert s_split.mode == "blocked" and s_split.blocked_reason == "split_database"
+    assert s_split.sessions_deleted == 0
+    assert env.store.get_conversation(root) is not None
+
+
+# ── Scenarios 7 & 8: Disk full (ENOSPC) and counter mismatch ──────────────
+
+
+async def test_enospc_removes_tmp_and_deletes_nothing(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.archive.initialize()
+    root, _ = _make_tree(
+        env,
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+
+    def fail_write(_self: object, _b: object) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("omnigent.server.session_archive._HashingWriter.write", fail_write)
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.errors == 1 and summary.sessions_deleted == 0
+    assert env.store.get_conversation(root) is not None
+    month_dir = env.archive_dir / "w0" / "2026-09"
+    assert list(month_dir.glob("*.tmp")) == []
+    assert not (month_dir / MANIFEST_FILENAME).exists()
+
+
+async def test_counter_mismatch_raises_and_deletes_nothing(env: SimpleNamespace) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    tree_rows = env.archive.extract_tree_rows(0, root, [child, root])
+    # Drop one conversation row to simulate a silent serializer/extractor mismatch.
+    tree_rows.table_rows["conversations"].pop()
+    with pytest.raises(ColdArchiveVerificationError):
+        env.archive.write_pack(0, tree_rows, packed_at=_utc(2026, 12, 7))
+    assert env.store.get_conversation(root) is not None
+    assert not (env.archive_dir / "w0" / "2026-09" / MANIFEST_FILENAME).exists()
+
+
+# ── Scenarios 10 & 11: Fence mismatch (next_position) and crash resume ────
+
+
+async def test_fence_stops_delete_when_next_position_moves_without_updated_at(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    orig_delete = env.app.state.delete_session_authorized
+
+    async def mutate_root_position_after_child(session_id: str) -> object:
+        res = await orig_delete(session_id)
+        if session_id == child:
+            # Bump next_position on root WITHOUT touching updated_at!
+            _age(env, root, next_position=999)
+        return res
+
+    env.job._delete_session = mutate_root_position_after_child
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+
+    assert summary.sessions_deleted == 1 and summary.skipped == 1
+    assert env.store.get_conversation(child) is None
+    assert env.store.get_conversation(root) is not None
+    gens = env.archive.generations(0, root)
+    assert len(gens) == 1 and gens[0].status == "interrupted"
+
+
+async def test_crash_after_packed_resumes_without_second_generation(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    # Simulate a crash right after durable pack + manifest `packed` line.
+    tree_rows = env.archive.extract_tree_rows(0, root, [child, root])
+    first_rec = env.archive.write_pack(0, tree_rows, packed_at=_utc(2026, 12, 7))
+    assert first_rec.status == "packed"
+
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.trees_packed == 0
+    assert summary.trees_deleted == 1
+    assert summary.sessions_deleted == 2
+    assert env.store.get_conversations([root, child]) == {}
+    gens = env.archive.generations(0, root)
+    assert len(gens) == 1 and gens[0].generation == first_rec.generation
+    assert gens[0].status == "deleted"
+
+
+# ── Scenarios 12, 13, 14, 15, 16, 18: Restore, FTS, older fixture, shared ─
+
+
+async def test_restore_same_revision_roundtrip_fts_and_duplicate_409(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Full roundtrip",
+        activity_ts=_utc(2026, 9, 20),
+        archived_ts=_utc(2026, 9, 21),
+    )
+    env.store.append(
+        root,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_search",
+                data={
+                    "role": "assistant",
+                    "agent": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "unique xylophone telemetry marker"}
+                    ],
+                },
+            )
+        ],
+    )
+    # Add blob attachment + purged blob attachment + binary/JSON/compressed rows.
+    f_present = env.files.create(
+        session_id=root,
+        filename="present.bin",
+        bytes=5,
+        content_type="application/octet-stream",
+    )
+    present_key = f_present.blob_key or f_present.id
+    env.artifacts.put(present_key, b"\x00\x01\x02\x03\x04")
+    f_purged = env.files.create(
+        session_id=child,
+        filename="purged.bin",
+        bytes=99,
+        content_type="application/octet-stream",
+    )
+    purged_key = f_purged.blob_key or f_purged.id
+
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlComment).values(
+                workspace_id=0,
+                conversation_id=root,
+                id="a1" * 16,
+                path="/opt/work/omnigent/fork/wt/main.py",
+                start_index=1,
+                end_index=5,
+                body="compressed comment body " * 5,
+                status=1,
+                created_at=_utc(2026, 9, 20),
+                updated_at=_utc(2026, 9, 20),
+            )
+        )
+        conn.execute(
+            insert(SqlPolicy).values(
+                workspace_id=0,
+                id="b2" * 16,
+                name="session-policy",
+                name_cksum=b"\xde\xad\xbe\xef",
+                session_id=root,
+                created_at=_utc(2026, 9, 20),
+                type=1,
+                handler="allow",
+                enabled=True,
+                scope=1,
+            )
+        )
+        conn.execute(
+            insert(SqlSessionJournalHead).values(
+                workspace_id=0, conversation_id=root, next_position=1
+            )
+        )
+        conn.execute(
+            insert(SqlSessionJournalEntry).values(
+                workspace_id=0,
+                conversation_id=root,
+                position=0,
+                created_at=_utc(2026, 9, 20),
+                id="c3" * 16,
+                kind=1,
+                idempotency_key="k1",
+                content=b"\x10\x20\x30",
+            )
+        )
+        conn.execute(
+            insert(SqlInboxItem).values(
+                workspace_id=0,
+                id="d4" * 16,
+                user_id="alice@example.com",
+                source_session_id=root,
+                agent_id="e5" * 16,
+                dedupe_key="dk-1",
+                status=1,
+                content={"title": "Inbox envelope", "nested": [1, 2, 3]},
+                created_at=_utc(2026, 9, 20),
+            )
+        )
+        conn.execute(
+            insert(SqlUsageTurnAdmission).values(
+                workspace_id=0,
+                owner_digest=b"ownerdigest12345",
+                admission_id="adm-1",
+                session_id=root,
+                admitted_at=float(_utc(2026, 9, 20)),
+                source="web",
+            )
+        )
+        # Reference row pointing at root: must NOT be deleted.
+        conn.execute(
+            insert(SqlWorkflow).values(
+                workspace_id=0,
+                id="f6" * 16,
+                user_id="alice@example.com",
+                name="wf-1",
+                description=b"desc",
+                plan=b"plan",
+                created_at=_utc(2026, 9, 20),
+                updated_at=_utc(2026, 9, 20),
+                planning_session_id=root,
+            )
+        )
+
+    for sid in (root, child):
+        _age(env, sid, archived=True, archived_at=_utc(2026, 9, 21), updated_at=_utc(2026, 9, 20))
+
+    sweep = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert sweep.trees_deleted == 1 and sweep.sessions_deleted == 2
+    assert not env.artifacts.exists(present_key)
+    assert env.store.get_conversation(root) is None
+    # Reference workflow row survived.
+    with env.engine.connect() as conn:
+        assert conn.execute(select(SqlWorkflow)).all() != []
+        assert conn.execute(select(SqlInboxItem)).all() == []
+        assert conn.execute(select(SqlUsageTurnAdmission)).all() == []
+
+    # Restore!
+    result = env.archive.restore_tree(0, root)
+    assert set(result.inserted) == {normalize_root_id(root), normalize_root_id(child)}
+    assert result.skipped_live == []
+    assert purged_key in result.missing_blobs
+    assert env.artifacts.get(present_key) == b"\x00\x01\x02\x03\x04"
+
+    restored_root = env.store.get_conversation(root)
+    assert restored_root is not None
+    assert restored_root.archived is False
+    assert restored_root.archived_at is None
+    assert restored_root.title == "Full roundtrip"
+    # SQLite FTS search finds the restored message!
+    hits = env.store.list_conversations(search_query="xylophone", search_scope="content")
+    assert any(normalize_root_id(c.id) == normalize_root_id(root) for c in hits.data)
+
+    # Verify binary/compressed/enveloped rows came back intact.
+    with env.engine.connect() as conn:
+        pol = conn.execute(select(SqlPolicy)).first()
+        assert pol is not None and pol.name_cksum == b"\xde\xad\xbe\xef"
+        inbox = conn.execute(select(SqlInboxItem)).first()
+        assert inbox is not None and inbox.content == {
+            "title": "Inbox envelope",
+            "nested": [1, 2, 3],
+        }
+        jentry = conn.execute(select(SqlSessionJournalEntry)).first()
+        assert jentry is not None and jentry.content == b"\x10\x20\x30"
+
+    # Scenario 15: Duplicate restore -> 409 Conflict
+    with pytest.raises(OmnigentError) as dup_exc:
+        env.archive.restore_tree(0, root)
+    assert dup_exc.value.code == ErrorCode.CONFLICT
+
+
+async def test_restore_older_revision_committed_fixture_and_refuse_newer(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+    meta = json.loads((_FIXTURE_DIR / "a78c20261127_manifest.json").read_text(encoding="utf-8"))
+    fixture_pack = _FIXTURE_DIR / "a78c20261127_tree.jsonl.zst"
+    month_dir = env.archive_dir / "w0" / meta["month"]
+    month_dir.mkdir(parents=True, exist_ok=True)
+    gen_name = f"{meta['root_id']}-20250920T020000Z.jsonl.zst"
+    shutil.copyfile(fixture_pack, month_dir / gen_name)
+
+    manifest_entry = {
+        "event": "packed",
+        "ts": 1758333600,
+        "workspace_id": 0,
+        "root_id": meta["root_id"],
+        "month": meta["month"],
+        "generation": gen_name,
+        "sha256": meta["sha256"],
+        "size_bytes": meta["size_bytes"],
+        "title": "Legacy cold fixture root",
+        "member_ids": [meta["child_id"], meta["root_id"]],
+        "member_fences": {},
+        "last_activity": 1758326400,
+        "archived_at": 1758330000,
+        "packed_at": 1758333600,
+        "alembic_revision": meta["alembic_revision"],
+        "table_counts": meta["table_counts"],
+        "blob_count": 1,
+        "missing_blob_count": 0,
+    }
+    deleted_entry = {
+        "event": "deleted",
+        "ts": 1758333601,
+        "workspace_id": 0,
+        "root_id": meta["root_id"],
+        "month": meta["month"],
+        "generation": gen_name,
+        "deleted_member_ids": [meta["child_id"], meta["root_id"]],
+    }
+    (month_dir / MANIFEST_FILENAME).write_text(
+        json.dumps(manifest_entry) + "\n" + json.dumps(deleted_entry) + "\n",
+        encoding="utf-8",
+    )
+
+    result = env.archive.restore_tree(0, meta["root_id"])
+    assert result.upgraded_from_revision == "a78c20261127"
+    assert set(result.inserted) == {meta["root_id"], meta["child_id"]}
+    restored = env.store.get_conversation(meta["root_id"])
+    assert restored is not None and restored.title == "Legacy cold fixture root"
+    assert restored.archived is False
+    assert restored.cancel_generation == 0  # Upgraded default from a79c20261130
+    assert env.artifacts.get(meta["blob_key"]) == b"fixture attachment bytes from a78c20261127\n"
+    # FTS finds the upgraded item!
+    hits = env.store.list_conversations(
+        search_query="legacy searchable phrase", search_scope="content"
+    )
+    assert any(normalize_root_id(c.id) == meta["root_id"] for c in hits.data)
+
+    # Refuse a pack from a future/unknown Alembic revision.
+    future_root = "99999999999999999999999999999999"
+    future_tree = env.archive.extract_tree_rows(0, meta["root_id"], [meta["root_id"]])
+    future_tree.root_id = future_root
+    future_tree.alembic_revision = "zzzz_future_rev_9999"
+    future_tree.members = []
+    future_tree.table_rows["conversations"][0]["id"] = future_root
+    future_tree.table_rows["conversations"][0]["root_conversation_id"] = future_root
+    from omnigent.server.session_archive import MemberFence
+
+    future_tree.members = [MemberFence(id=future_root, next_position=1, archive_revision=1)]
+    future_rec = env.archive.write_pack(0, future_tree, packed_at=_utc(2026, 12, 7))
+    env.archive.append_event(future_rec, "deleted", {"deleted_member_ids": [future_root]})
+    with pytest.raises(OmnigentError) as fut_exc:
+        env.archive.restore_tree(0, future_root)
+    assert fut_exc.value.code == ErrorCode.CONFLICT
+
+
+async def test_partial_restore_skips_live_members(env: SimpleNamespace) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Partial tree",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    orig_delete = env.app.state.delete_session_authorized
+
+    async def wake_root_after_child(session_id: str) -> object:
+        res = await orig_delete(session_id)
+        if session_id == child:
+            _age(env, root, updated_at=_utc(2026, 12, 7))
+        return res
+
+    env.job._delete_session = wake_root_after_child
+    await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert env.store.get_conversation(child) is None
+    assert env.store.get_conversation(root) is not None
+
+    restored = env.archive.restore_tree(0, root)
+    assert restored.inserted == [normalize_root_id(child)]
+    assert restored.skipped_live == [normalize_root_id(root)]
+    assert env.store.get_conversation(child) is not None
+
+
+async def test_shared_rows_copied_not_deleted_while_peer_live(env: SimpleNamespace) -> None:
+    env.archive.initialize()
+    old_root, _ = _make_tree(
+        env,
+        title="Old peer",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    live = env.store.create_conversation(title="Live peer")
+    peer_id = "aa" * 16
+    succ_id = "succ-shared-1"
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlSessionPeerMessage).values(
+                workspace_id=0,
+                id=peer_id,
+                sender_session_id=old_root,
+                receiver_session_id=live.id,
+                ref="ref-1",
+                text="hello live peer",
+                state="delivered",
+                created_at=_utc(2026, 9, 10),
+                expires_at=_utc(2026, 12, 31),
+                relay_depth=0,
+            )
+        )
+        conn.execute(
+            insert(SqlSessionSuccession).values(
+                workspace_id=0,
+                id=succ_id,
+                old_id=old_root,
+                new_id=live.id,
+                phase="done",
+                direct_ids="[]",
+                moved_ids="[]",
+                created_at=_utc(2026, 9, 10),
+                updated_at=_utc(2026, 9, 10),
+            )
+        )
+
+    await env.job.sweep_once(now=_utc(2026, 12, 7))
+    # Shared rows MUST survive while `live` is still live.
+    with env.engine.connect() as conn:
+        assert conn.execute(select(SqlSessionPeerMessage)).all() != []
+        assert conn.execute(select(SqlSessionSuccession)).all() != []
+    # And the pack copied them!
+    gen = env.archive.generations(0, old_root)[0]
+    assert gen.table_counts.get("session_peer_messages") == 1
+    assert gen.table_counts.get("session_successions") == 1
+
+    # Once `live` is also deleted, the shared rows are cleaned up!
+    assert await env.store.delete_conversation(live.id)
+    with env.engine.connect() as conn:
+        assert conn.execute(select(SqlSessionPeerMessage)).all() == []
+        assert conn.execute(select(SqlSessionSuccession)).all() == []
+
+
+# ── Scenarios 16 & 19: Workspace isolation, dry-run drill, mounted routes ──
+
+
+async def test_workspace_isolation_and_mounted_routes_drill(
+    env: SimpleNamespace, client: httpx.AsyncClient
+) -> None:
+    # /v1/info advertises session_archive_available independently of other features.
+    info_resp = await client.get("/v1/info")
+    assert info_resp.status_code == 200
+    assert info_resp.json()["session_archive_available"] is True
+
+    # Start in dry-run, uninitialized.
+    env.config["session_retention_dry_run"] = True
+    t1_root, _ = _make_tree(
+        env,
+        title="Drill tree 1",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    t2_root, _ = _make_tree(
+        env,
+        title="Drill tree 2",
+        activity_ts=_utc(2026, 9, 12),
+        archived_ts=_utc(2026, 9, 13),
+    )
+
+    state_before = (await client.get("/v1/session-archive")).json()
+    assert state_before["state"] == "blocked"
+    assert state_before["can_initialize"] is True
+
+    # Initialize via API
+    init_resp = await client.post("/v1/session-archive/init")
+    assert init_resp.status_code == 200
+    init_data = init_resp.json()
+    assert init_data["initialized"] is True
+    assert init_data["state"] == "dry-run"
+    assert init_data["folder_ready"] is True
+
+    # Preview via API (always dry)
+    prev_resp = await client.post("/v1/session-archive/preview", json={})
+    assert prev_resp.status_code == 200
+    assert prev_resp.json()["tree_count"] == 2
+    assert prev_resp.json()["session_count"] == 4
+
+    # Scheduled sweep in dry-run deletes nothing
+    sched = await env.app.state.session_retention.sweep_once(now=_utc(2026, 12, 7))
+    assert sched.mode == "dry-run" and sched.sessions_deleted == 0
+
+    # Manual run {max_trees: 1} executes the real path for ONE tree even in dry-run!
+    run_resp = await client.post("/v1/session-archive/run", json={"max_trees": 1})
+    assert run_resp.status_code == 200
+    run_data = run_resp.json()
+    assert run_data["trees_packed"] == 1
+    assert run_data["trees_deleted"] == 1
+    assert run_data["sessions_deleted"] == 2
+    assert env.store.get_conversation(t1_root) is None
+    assert env.store.get_conversation(t2_root) is not None
+
+    # List month & trees via API
+    month_resp = await client.get("/v1/session-archive/months/2026-09")
+    assert month_resp.status_code == 200
+    trees = month_resp.json()["trees"]
+    assert len(trees) == 1 and trees[0]["root_id"] == normalize_root_id(t1_root)
+
+    # Scenario 16: Workspace isolation — workspace 7 gets 404 restoring workspace 0's root
+    with pytest.raises(OmnigentError) as ws_exc:
+        env.archive.restore_tree(7, t1_root)
+    assert ws_exc.value.code == ErrorCode.NOT_FOUND
+
+    # Restore via API in workspace 0
+    restore_resp = await client.post("/v1/session-archive/restore", json={"root_id": t1_root})
+    assert restore_resp.status_code == 200
+    assert normalize_root_id(t1_root) in restore_resp.json()["inserted"]
+    assert env.store.get_conversation(t1_root) is not None
+
+    # Update retention months via PUT /v1/session-archive (override 0 disables)
+    put_resp = await client.put("/v1/session-archive", json={"retention_months": 0})
+    assert put_resp.status_code == 200
+    assert put_resp.json()["retention_months"] == 0
+    assert put_resp.json()["state"] == "off"
