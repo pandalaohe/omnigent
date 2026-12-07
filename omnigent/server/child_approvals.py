@@ -2848,6 +2848,7 @@ async def answer(
         _harness_parked_elicitations,
         _harness_pre_resolved_elicitations,
     )
+    from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
     from omnigent.server.routes._sessions.helpers import _get_runner_client
     from omnigent.server.routes._sessions.orchestration import _resolve_elicitation_locked
 
@@ -2973,9 +2974,17 @@ async def answer(
                 # Bind the single-use verdict to the exact offer rechecked under the card lock.
                 data["content"] = {"request_fingerprint": fingerprint}
             parked = _harness_parked_elicitations.get(elicitation_id)
+            pending_policy = _pending_policy_ask_writes.get(elicitation_id)
             server_owned = (
                 _harness_elicitation_owners.get(elicitation_id) == target_id and future is not None
             ) or (parked is not None and parked.session_id == target_id)
+            if (
+                pending_policy is not None
+                and pending_policy.mcp_approval is not None
+                and pending_policy.mcp_call_identity is not None
+                and pending_policy.mcp_call_identity[0] == target_id
+            ):
+                server_owned = True  # Record before delivery, as for a direct answer.
             if not server_owned:
                 try:
                     records = await asyncio.wait_for(

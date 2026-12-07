@@ -600,12 +600,36 @@ class ProxyMcpManager:
                     if self._publish_event is not None
                     else (lambda _s, _e: None)
                 )
+                meta = _json_object(result.get("_meta")) or {}
+                ask_timeout = meta.get("omnigent/policyApprovalTimeout")
+
+                async def recover_verdict(elicitation_id: str = elicitation_id) -> None:
+                    # Register the Future first. The status read then covers an
+                    # answer delivered before the runner had a waiter.
+                    try:
+                        response = await self._omnigent_client.get(
+                            f"/v1/sessions/{self._session_id}/elicitations/{elicitation_id}",
+                            timeout=5.0,
+                        )
+                        response.raise_for_status()
+                        action = _response_json_object(response).get("approval_action")
+                    except (httpx.HTTPError, ValueError):
+                        return  # The registered waiter still accepts a forwarded verdict.
+                    if action in ("accept", "decline", "cancel"):
+                        pending_approvals.resolve(elicitation_id, approved=action == "accept")
+
                 try:
                     verdict = await pending_approvals.wait_for_user_verdict(
                         elicitation_id=elicitation_id,
                         conversation_id=self._session_id,
                         publish_event=publisher,
                         retry_on_server_reconnect=True,
+                        timeout_seconds=float(ask_timeout)
+                        if isinstance(ask_timeout, (int, float))
+                        else None,
+                        on_registered=recover_verdict
+                        if isinstance(ask_timeout, (int, float))
+                        else None,
                     )
                 except pending_approvals.ServerReconnected:
                     # requestState and its elicitation id belong to the server

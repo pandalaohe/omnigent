@@ -610,13 +610,17 @@ async def test_failed_clear_candidate_stays_archived_and_new_attempt_is_stable(a
 
 async def test_mcp_accept_replay_cannot_restore_revoked_grant(app, client, db_uri):
     from omnigent.errors import OmnigentError
+    from omnigent.runtime import session_stream
+    from omnigent.runtime.policies.approval import (
+        ElicitationRequest,
+        build_elicitation_request_event,
+    )
     from omnigent.server.routes._sessions.common import (
+        _McpPolicyApproval,
         _pending_policy_ask_writes,
         _PendingPolicyAskWrites,
     )
-    from omnigent.server.routes._sessions.helpers import _apply_pending_policy_ask_writes
     from omnigent.server.standing_approval import consume_grant_approval
-    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 
     agent = await create_test_agent(client)
     service = app.state.standing_approval_service
@@ -626,19 +630,29 @@ async def test_mcp_accept_replay_cannot_restore_revoked_grant(app, client, db_ur
     _pending_policy_ask_writes[eid] = _PendingPolicyAskWrites(
         state_updates=None,
         set_labels=None,
-        from_mcp=True,
+        mcp_approval=_McpPolicyApproval(operation_id=None),
         reviewed_arguments=args,
         mcp_call_identity=(root.id, "sys_standing_approval", None, None),
     )
+    session_stream.publish(
+        root.id,
+        build_elicitation_request_event(
+            eid,
+            ElicitationRequest(
+                message="Approve grant?",
+                phase="tool_call",
+                policy_names=["standing-approval"],
+                content_preview="",
+            ),
+            session_id=root.id,
+        ),
+    )
 
     async def accept():
-        await _apply_pending_policy_ask_writes(
-            root.id,
-            root,
-            service.store,
-            SqlAlchemyAgentStore(db_uri),
-            {"elicitation_id": eid, "action": "accept"},
+        response = await client.post(
+            f"/v1/sessions/{root.id}/elicitations/{eid}/resolve", json={"action": "accept"}
         )
+        assert response.status_code == 202, response.text
 
     try:
         await accept()

@@ -290,6 +290,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_ask_gate_locks,
     _pending_policy_ask_writes,
+    _PendingPolicyAskWrites,
     _pushed_model_options_cache,
     _read_explicit_unread,
     _read_last_seen,
@@ -12432,49 +12433,13 @@ async def _apply_pending_policy_ask_writes(
     """
     elicitation_id = data.get("elicitation_id", "")
     pending = _pending_policy_ask_writes.get(elicitation_id)
-    if pending is None:
+    if pending is None or pending.mcp_approval is not None:
         return
-    identity = pending.mcp_call_identity
-    if (
-        data.get("action") == "accept"
-        and not pending.standing_approval_approval_recorded
-        and identity is not None
-        and identity[0] == session_id
-        and identity[1].removeprefix("mcp__omnigent__")
-        in {"sys_standing_approval", "sys_standing_pass"}
-        and pending.reviewed_arguments is not None
-        and pending.transformed_arguments in (None, pending.reviewed_arguments)
-    ):
-        from omnigent.server.standing_approval import remember_grant_approval
-
-        remember_grant_approval(session_id, pending.reviewed_arguments, elicitation_id)
-        from dataclasses import replace
-
-        _pending_policy_ask_writes[elicitation_id] = replace(
-            pending, standing_approval_approval_recorded=True
-        )
-    if pending.from_mcp:
-        # MCP entries: the retry path (POST /mcp with requestState)
-        # pops and applies the writes itself. Applying here too would
-        # double-apply non-idempotent ops (e.g. INCREMENT state
-        # updates for cost-budget counters). Leave the entry for the
-        # retry path (it owns cleanup), dropping it only on decline.
-        if data.get("action") != "accept":
-            # Declined — remove the stashed writes (POLICIES.md §7.2:
-            # a denied ASK leaves no trace).
-            _pending_policy_ask_writes.pop(elicitation_id, None)
-        return
-    # Non-MCP relay path: claim the entry atomically (no await between
-    # the get above and this pop, so duplicate verdicts — a client
-    # transport retry racing its original POST, or a second client —
-    # can never both apply the same non-idempotent writes).
-    pending = _pending_policy_ask_writes.pop(elicitation_id, None)
-    if pending is None:
-        # A concurrent duplicate verdict already claimed the writes.
-        return
+    if data.get("action") == "accept":
+        _remember_policy_ask_grant(session_id, elicitation_id, pending)
+    # Non-MCP relay path: claim the entry atomically before applying writes.
+    pending = _pending_policy_ask_writes.pop(elicitation_id)
     if data.get("action") != "accept":
-        # Declined — the claim already removed the stashed writes
-        # (POLICIES.md §7.2: a denied ASK leaves no trace).
         return
     # Resolve the agent spec + build the engine off the event loop: the
     # lookup, cold-cache bundle fetch, and engine construction are all
@@ -12500,6 +12465,23 @@ async def _apply_pending_policy_ask_writes(
             await asyncio.to_thread(
                 engine.apply_state_updates, pending.state_updates, approved=True
             )
+
+
+def _remember_policy_ask_grant(
+    session_id: str, elicitation_id: str, pending: _PendingPolicyAskWrites
+) -> None:
+    identity = pending.mcp_call_identity
+    if (
+        identity is not None
+        and identity[0] == session_id
+        and identity[1].removeprefix("mcp__omnigent__")
+        in {"sys_standing_approval", "sys_standing_pass"}
+        and pending.reviewed_arguments is not None
+        and pending.transformed_arguments in (None, pending.reviewed_arguments)
+    ):
+        from omnigent.server.standing_approval import remember_grant_approval
+
+        remember_grant_approval(session_id, pending.reviewed_arguments, elicitation_id)
 
 
 def _build_actor(user_id: str | None) -> dict[str, str] | None:
@@ -16531,6 +16513,8 @@ def _mcp_input_required_response(
     message: str,
     request_state: str,
     session_id: str | None = None,
+    *,
+    ask_timeout_s: float | None = None,
 ) -> Response:
     """
     Return an MCP ``InputRequiredResult`` asking the runner to collect
@@ -16550,11 +16534,11 @@ def _mcp_input_required_response(
     :param message: Human-readable prompt shown to the user,
         e.g. ``"Allow tool sys_os_shell?"``.
     :param request_state: Opaque state blob the client echoes on retry.
-        Contains the ``elicitation_id`` and ``session_id`` so the server
-        can verify authenticity on retry without server-side storage.
+        Contains the elicitation and session ids for the server's lookup.
     :param session_id: Session/conversation id for constructing the
         approval page URL, e.g. ``"conv_abc123"``. ``None`` omits the
         URL (form mode).
+    :param ask_timeout_s: Advertises verdict recovery for server-owned policy cards.
     :returns: A :class:`Response` carrying the JSON-RPC 2.0
         ``InputRequiredResult`` envelope.
     """
@@ -16586,6 +16570,11 @@ def _mcp_input_required_response(
                     }
                 },
                 "requestState": request_state,
+                **(
+                    {"_meta": {"omnigent/policyApprovalTimeout": ask_timeout_s}}
+                    if ask_timeout_s is not None
+                    else {}
+                ),
             },
         }
     )

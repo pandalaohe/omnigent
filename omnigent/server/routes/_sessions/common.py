@@ -52,6 +52,7 @@ from omnigent.server.auth import AuthProvider
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
+    ElicitationResult,
     McpServerStartup,
     SandboxStatus,
     ServerStreamEvent,
@@ -944,6 +945,19 @@ _recent_mirrored_tool_calls: WorkspaceScopedCache[str, _MirroredToolCall] = Work
 )
 
 
+@dataclass
+class _McpPolicyApproval:
+    """Server verdict and in-flight execution of one reviewed MCP call."""
+
+    operation_id: str | None
+    permission_call_id: str | None = None
+    verdict: ElicitationResult | None = None
+    execution: asyncio.Task[dict[str, Any]] | None = None
+    claimed: bool = False
+    runner_call: tuple[str | None, dict[str, Any]] | None = None
+    external_input_responses: dict[str, Any] | None = None
+
+
 @dataclass(frozen=True)
 class _PendingPolicyAskWrites:
     """Policy writes deferred until a relay-path tool-call ASK is approved.
@@ -962,11 +976,8 @@ class _PendingPolicyAskWrites:
     :param state_updates: Deferred :class:`StateUpdate` ops to apply on
         approve, or ``None``.
     :param set_labels: Deferred label writes to apply on approve, or ``None``.
-    :param from_mcp: ``True`` when created by the ``/mcp`` endpoint's
-        first-call ASK path. The MCP retry path applies writes
-        itself, so the events handler skips write application for
-        these entries to avoid double-applying non-idempotent ops
-        (e.g. ``INCREMENT`` state updates for cost-budget counters).
+    :param mcp_approval: For MCP calls, the retry applies deferred writes
+        after the resolver records the verdict.
     :param reviewed_arguments: Original MCP arguments shown for approval.
     :param transformed_arguments: Policy transform stored with that approval.
     :param mcp_call_identity: Session, tool, policy actor and credential user.
@@ -974,11 +985,10 @@ class _PendingPolicyAskWrites:
 
     state_updates: list[StateUpdate] | None
     set_labels: dict[str, str] | None
-    from_mcp: bool = False
+    mcp_approval: _McpPolicyApproval | None = None
     reviewed_arguments: dict[str, Any] | None = None
     transformed_arguments: dict[str, Any] | None = None
     mcp_call_identity: tuple[str, str, str | None, str | None] | None = None
-    standing_approval_approval_recorded: bool = False
 
 
 # Workspace-scoped: keyed by a harness elicitation id, which can be

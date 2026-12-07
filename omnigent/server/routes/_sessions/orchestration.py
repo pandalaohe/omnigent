@@ -279,6 +279,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _llm_response_denied_turns,
     _logger,
     _managed_launch_tasks,
+    _McpPolicyApproval,
     _MirroredToolCall,
     _model_catalog_scope,
     _model_options_cache,
@@ -434,6 +435,7 @@ from omnigent.server.routes._sessions.helpers import (
     _reject_server_reserved_label_seed,
     _relay_persist,
     _relay_persist_error_once,
+    _remember_policy_ask_grant,
     _remove_session_worktree_best_effort,
     _repl_terminal_ui_labels,
     _require_declared_subagent,
@@ -5520,6 +5522,26 @@ async def _resolve_elicitation_locked(
         session_id, elicitation_id, data, conversation_store
     ):
         return "won"
+    pending_policy = _pending_policy_ask_writes.get(elicitation_id)
+    if pending_policy is not None and pending_policy.mcp_approval is not None:
+        approval = pending_policy.mcp_approval
+        identity = pending_policy.mcp_call_identity
+        if (
+            identity is None
+            or identity[0] != session_id
+            or pending_entry is None
+            or approval.verdict is not None
+        ):
+            return "already_resolved"
+        try:
+            verdict = ElicitationResult.model_validate(data)
+        except ValidationError as exc:
+            raise OmnigentError(
+                "Invalid MCP approval verdict", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        if verdict.action == "accept":
+            _remember_policy_ask_grant(session_id, elicitation_id, pending_policy)
+        approval.verdict = verdict
     if conversation_store is not None and pending_entry is not None:
         params = pending_entry.get("params")
         try:
@@ -16472,6 +16494,7 @@ async def _register_policy_elicitation(
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
     ask_timeout_s: float = 86400,
+    pending_writes: _PendingPolicyAskWrites | None = None,
 ) -> str:
     """
     Publish an elicitation request event on the session stream.
@@ -16501,12 +16524,6 @@ async def _register_policy_elicitation(
         policy_names=result.deciding_policies or ["unknown"],
         content_preview=arguments_preview[:1024],
     )
-    # Approval state lives on the runner (in-memory
-    # _pending_approvals dict of elicitation_id → Future).
-    # The server just publishes the elicitation SSE event and
-    # returns the elicitation_id. The runner parks on the
-    # Future; the client's approval event is forwarded to the
-    # runner which resolves it. No server-side state needed.
     _elicit_event = build_elicitation_request_event(
         elicitation_id, elicitation, session_id=session_id
     )
@@ -16526,6 +16543,8 @@ async def _register_policy_elicitation(
     )
     from omnigent.server.child_approvals import _schedule_mirror_to_ancestors
 
+    if pending_writes is not None:
+        _pending_policy_ask_writes[elicitation_id] = pending_writes
     session_stream.publish(session_id, _elicit_event)
     _schedule_mirror_to_ancestors(conversation_store, session_id, _elicit_event)
     return elicitation_id
@@ -20997,6 +21016,120 @@ async def _handle_mcp_tools_call(
     execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     credential_user: str | None = None,
 ) -> Response:
+    """Bind an approval retry to the server's verdict and one execution."""
+    state_text = params.get("requestState")
+    pending = None
+    if state_text is not None:
+        input_responses = params.get("inputResponses", {})
+        if not isinstance(input_responses, dict):
+            return _mcp_error_response(
+                rpc_id, -32000, "Invalid inputResponses: expected an object"
+            )
+        try:
+            state = json.loads(state_text)
+        except (TypeError, ValueError):
+            return _mcp_error_response(rpc_id, -32000, "Invalid requestState: not valid JSON")
+        if not isinstance(state, dict):
+            return _mcp_error_response(rpc_id, -32000, "Invalid requestState")
+        if state.get("session_id") != session_id:
+            return _mcp_error_response(rpc_id, -32000, "requestState session mismatch")
+        elicitation_id = state.get("elicitation_id")
+        if not isinstance(elicitation_id, str):
+            return _mcp_error_response(rpc_id, -32000, "Invalid elicitation id")
+        pending = _pending_policy_ask_writes.get(elicitation_id)
+        if pending is None:
+            return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+        approval = pending.mcp_approval
+        identity = (session_id, params.get("name"), (actor or {}).get("run_as"), credential_user)
+        if (
+            approval is None
+            or pending.mcp_call_identity != identity
+            or approval.operation_id != params.get(MCP_OPERATION_ID_PARAM)
+            or approval.permission_call_id != params.get("_omnigent_permission_call_id")
+        ):
+            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
+        if (
+            pending.reviewed_arguments is None
+            or (params.get("arguments") or {}) != pending.reviewed_arguments
+        ):
+            return _mcp_error_response(
+                rpc_id, -32000, "Retry arguments do not match the approved request"
+            )
+        if approval.verdict is None:
+            return _mcp_error_response(rpc_id, -32000, "Approval is still pending")
+        response = input_responses.get(elicitation_id)
+        if (
+            approval.verdict.action != "accept"
+            or not isinstance(response, dict)
+            or response.get("action") != "accept"
+        ):
+            return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
+    else:
+        elicitation_id = None
+        approval = None
+
+    async def run() -> Response:
+        return await _run_mcp_tools_call(
+            rpc_id,
+            session_id,
+            params,
+            conversation_store,
+            agent_store,
+            runner_router,
+            actor=actor,
+            request=request,
+            execute_tool=execute_tool,
+            credential_user=credential_user,
+            pending=pending,
+            elicitation_id=elicitation_id,
+        )
+
+    if approval is None or pending is None or elicitation_id is None:
+        return await run()
+    if approval.execution is not None and approval.operation_id is None:
+        return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+
+    async def execute_approved() -> dict[str, Any]:
+        detached = False
+        try:
+            result = json.loads(bytes((await run()).body))
+            detached = (
+                approval.runner_call is not None
+                and result.get("error", {}).get("code") == RUNNER_MCP_EXECUTION_DETACHED_CODE
+            )
+            return result
+        finally:
+            approval.execution = None
+            if (
+                approval.claimed
+                and not detached
+                and _pending_policy_ask_writes.get(elicitation_id) is pending
+            ):
+                _pending_policy_ask_writes.pop(elicitation_id, None)
+
+    # The logical operation outlives one HTTP request. A concurrent resend
+    # joins the current attempt and a detached attempt keeps its approval.
+    if approval.execution is None:
+        approval.execution = asyncio.create_task(execute_approved())
+    body = await asyncio.shield(approval.execution)
+    return Response(content=json.dumps({**body, "id": rpc_id}), media_type="application/json")
+
+
+async def _run_mcp_tools_call(
+    rpc_id: int | str | None,
+    session_id: str,
+    params: dict[str, Any],
+    conversation_store: ConversationStore,
+    agent_store: AgentStore,
+    runner_router: RunnerRouter | None,
+    *,
+    actor: dict[str, str] | None = None,
+    request: Request | None = None,
+    execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    credential_user: str | None = None,
+    pending: _PendingPolicyAskWrites | None = None,
+    elicitation_id: str | None = None,
+) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
 
@@ -21044,8 +21177,6 @@ async def _handle_mcp_tools_call(
 
     namespaced_name = params.get("name", "")
     arguments: dict[str, Any] = params.get("arguments") or {}
-    request_state_str: str | None = params.get("requestState")
-    input_responses: dict[str, Any] = params.get("inputResponses") or {}
     operation_id_value = params.get(MCP_OPERATION_ID_PARAM)
     if operation_id_value is not None and not (
         isinstance(operation_id_value, str) and 1 <= len(operation_id_value) <= 128
@@ -21055,7 +21186,8 @@ async def _handle_mcp_tools_call(
     pi_continuation = params.get("_omnigent_pi_origin_receipt") is not None
     if pi_continuation and operation_id is None:
         return _mcp_error_response(rpc_id, -32000, "Pi MCP execution operation is missing")
-    is_retry = request_state_str is not None
+    approval = pending.mcp_approval if pending is not None else None
+    reattaching = approval is not None and approval.runner_call is not None
     permission_execution_binding: dict[str, object] | None = None
 
     def _runner_execute_body(
@@ -21070,6 +21202,7 @@ async def _handle_mcp_tools_call(
             body["_omnigent_operation"] = {
                 "id": operation_id,
                 "step": "pi-mcp:" + step if pi_continuation else step,
+                **({"reattach": True} if reattaching else {}),
             }
         return body
 
@@ -21077,7 +21210,7 @@ async def _handle_mcp_tools_call(
         "MCP tools/call: session=%r tool=%r is_retry=%r",
         session_id,
         namespaced_name,
-        is_retry,
+        approval is not None,
         extra={"session_id": session_id},
     )
 
@@ -21197,40 +21330,7 @@ async def _handle_mcp_tools_call(
             rpc_id, -32000, "Registry MCP tool is not uniquely approved for this session"
         )
 
-    if is_retry:
-        # ── Retry path: user has responded to the elicitation ────────
-        # Verify the opaque requestState.
-        try:
-            state = json.loads(request_state_str)  # type: ignore[arg-type]
-        except Exception:  # noqa: BLE001
-            return _mcp_error_response(rpc_id, -32000, "Invalid requestState: not valid JSON")
-        if not isinstance(state, dict):
-            return _mcp_error_response(rpc_id, -32000, "Invalid requestState")
-        if state.get("session_id") != session_id:
-            # Reject cross-session replay.
-            return _mcp_error_response(rpc_id, -32000, "requestState session mismatch")
-
-        elicitation_id_from_state = state.get("elicitation_id")
-        if not isinstance(elicitation_id_from_state, str):
-            return _mcp_error_response(rpc_id, -32000, "Invalid elicitation id")
-        approval = input_responses.get(elicitation_id_from_state)
-        action = approval.get("action") if isinstance(approval, dict) else None
-        pending = _pending_policy_ask_writes.get(elicitation_id_from_state)
-        if pending is None:
-            # The resolve route may already have dropped the deferred writes on refusal.
-            if action in ("decline", "cancel"):
-                return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
-            return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
-        identity = (session_id, namespaced_name, (actor or {}).get("run_as"), credential_user)
-        if not pending.from_mcp or pending.mcp_call_identity != identity:
-            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
-        if pending.reviewed_arguments is None or arguments != pending.reviewed_arguments:
-            return _mcp_error_response(
-                rpc_id, -32000, "Retry arguments do not match the approved request"
-            )
-        if action != "accept":
-            return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
-
+    if pending is not None and elicitation_id is not None:
         # Re-evaluate policy on every retry; approval cannot override a denial.
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
@@ -21258,27 +21358,27 @@ async def _handle_mcp_tools_call(
                 f"Denied by policy: {retry_result.reason or 'no reason given'}",
             )
 
-        # These application cards record a separate owner verdict.
-        try:
-            if namespaced_name == "sys_host_restart":
-                from omnigent.server.host_restart_approval import require_restart_card_approval
+        if not reattaching:
+            try:
+                if namespaced_name == "sys_host_restart":
+                    from omnigent.server.host_restart_approval import require_restart_card_approval
 
-                require_restart_card_approval(session_id, elicitation_id_from_state)
-            elif namespaced_name == "sys_terminal_request_access":
-                from omnigent.server.terminal_agent_access import require_terminal_card_approval
+                    require_restart_card_approval(session_id, elicitation_id)
+                elif namespaced_name == "sys_terminal_request_access":
+                    from omnigent.server.terminal_agent_access import (
+                        require_terminal_card_approval,
+                    )
 
-                require_terminal_card_approval(session_id, elicitation_id_from_state)
-        except OmnigentError as exc:
-            return _mcp_error_response(rpc_id, -32000, exc.message)
+                    require_terminal_card_approval(session_id, elicitation_id)
+            except OmnigentError as exc:
+                return _mcp_error_response(rpc_id, -32000, exc.message)
+            if approval is not None:
+                approval.claimed = True
 
-        # Recheck after policy evaluation yields: another retry may have consumed it.
-        if _pending_policy_ask_writes.get(elicitation_id_from_state) is not pending:
-            return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
-        _pending_policy_ask_writes.pop(elicitation_id_from_state)
         # Approval never overrides transforms required by the current policy.
         if retry_result.data is not None:
             arguments = cast("dict[str, object]", retry_result.data)
-        if retry_result.action == PolicyAction.ASK:
+        if not reattaching and retry_result.action == PolicyAction.ASK:
             # Apply the deciding policy's deferred writes now that the user
             # approved (POLICIES.md §7.2: only on accept).
             if pending.set_labels:
@@ -21323,6 +21423,7 @@ async def _handle_mcp_tools_call(
             # Emit elicitation SSE event (for REPL approval UI) and return
             # InputRequiredResult per the MCP MRTR spec so the runner can
             # park on the approval Future and retry when the user decides.
+            ask_timeout_s = float(resolve_ask_timeout(engine, call_result))
             try:
                 elicitation_id = await _register_policy_elicitation(
                     session_id,
@@ -21331,24 +21432,26 @@ async def _handle_mcp_tools_call(
                     conversation_store,
                     tool_name=namespaced_name,
                     tool_input=arguments,
-                    ask_timeout_s=float(resolve_ask_timeout(engine, call_result)),
+                    ask_timeout_s=ask_timeout_s,
+                    pending_writes=_PendingPolicyAskWrites(
+                        state_updates=call_result.state_updates,
+                        set_labels=call_result.set_labels,
+                        mcp_approval=_McpPolicyApproval(
+                            operation_id=operation_id,
+                            permission_call_id=params.get("_omnigent_permission_call_id"),
+                        ),
+                        reviewed_arguments=arguments,
+                        transformed_arguments=cast("dict[str, object] | None", call_result.data),
+                        mcp_call_identity=(
+                            session_id,
+                            namespaced_name,
+                            (actor or {}).get("run_as"),
+                            credential_user,
+                        ),
+                    ),
                 )
             except OmnigentError as exc:
                 return _mcp_error_response(rpc_id, -32000, exc.message)
-            # Keep the reviewed call and deferred writes together until approval.
-            _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(
-                state_updates=call_result.state_updates,
-                set_labels=call_result.set_labels,
-                from_mcp=True,
-                reviewed_arguments=arguments,
-                transformed_arguments=cast("dict[str, object] | None", call_result.data),
-                mcp_call_identity=(
-                    session_id,
-                    namespaced_name,
-                    (actor or {}).get("run_as"),
-                    credential_user,
-                ),
-            )
             # The client carries identifiers; reviewed arguments stay on the server.
             request_state_payload: dict[str, Any] = {
                 "elicitation_id": elicitation_id,
@@ -21361,6 +21464,7 @@ async def _handle_mcp_tools_call(
                 message=call_result.reason or "Approval required to run this tool",
                 request_state=request_state,
                 session_id=session_id,
+                ask_timeout_s=ask_timeout_s,
             )
         # ALLOW — apply labels now that we know the action is not ASK.
         if call_result.set_labels:
@@ -21400,6 +21504,18 @@ async def _handle_mcp_tools_call(
         "sys_advise_models",
         "mcp__omnigent__sys_advise_models",
     )
+    if (
+        reattaching
+        and approval is not None
+        and (
+            approval.runner_call != (conv.runner_id, arguments)
+            or server_advisor
+            or server_search
+            or execute_tool is not None
+            or registry_config is not None
+        )
+    ):
+        return _mcp_error_response(rpc_id, -32000, "Approved runner execution changed")
     if pi_continuation and (
         server_advisor or server_search or execute_tool is not None or registry_config is not None
     ):
@@ -21511,9 +21627,17 @@ async def _handle_mcp_tools_call(
             runner_client = cast("httpx.AsyncClient | None", get_runner_client())
         if runner_client is None:
             await finish_server_execution()
+            if reattaching:
+                return _mcp_error_response(
+                    rpc_id,
+                    RUNNER_MCP_EXECUTION_DETACHED_CODE,
+                    RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
+                )
             return _mcp_error_response(
                 rpc_id, -32000, f"No runner bound for session {session_id!r}"
             )
+        if approval is not None and operation_id is not None and not reattaching:
+            approval.runner_call = (conv.runner_id, arguments)
         try:
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
@@ -21560,8 +21684,11 @@ async def _handle_mcp_tools_call(
         mcp_request_state: str = mcp_input_required.get("requestState", "")
 
         # Gather user responses for each inputRequest.
-        elicitation_responses: dict[str, Any] = {}
-        for eid, req_entry in input_requests.items():
+        saved_responses = approval.external_input_responses if approval is not None else None
+        elicitation_responses: dict[str, Any] = (
+            saved_responses if saved_responses is not None else {}
+        )
+        for eid, req_entry in input_requests.items() if saved_responses is None else ():
             req_params = req_entry.get("params", {}) if isinstance(req_entry, dict) else {}
             elicit_params = ElicitationRequestParams(
                 mode=cast(Literal["form", "url"], req_params.get("mode", "form")),
@@ -21585,6 +21712,8 @@ async def _handle_mcp_tools_call(
                 if elicit_result.content is not None:
                     resp_entry["content"] = elicit_result.content
                 elicitation_responses[eid] = resp_entry
+        if approval is not None:
+            approval.external_input_responses = elicitation_responses
 
         if runner_client is None:
             return _mcp_error_response(rpc_id, -32000, "Registry MCP elicitation is not supported")
