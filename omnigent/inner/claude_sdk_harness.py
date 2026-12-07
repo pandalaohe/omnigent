@@ -65,6 +65,9 @@ Env vars read at startup:
   executor's default ``RetryPolicy()`` applies — matches AP's
   ``_serialize_retry_policy`` "omit on default" optimization.
   Phase 1f of ``designs/RETRY_ACROSS_HARNESSES.md``.
+- ``HARNESS_CLAUDE_SDK_AUTO_MODE``: JSON object of the owner's Claude
+  ``autoMode`` lists, stamped by the runner at spawn and merged into the
+  launch settings.
 - ``HARNESS_CLAUDE_SDK_SKILLS_FILTER``: JSON-encoded
   ``str | list[str]`` carrying ``spec.skills_filter``. When
   unset, falls back to ``"all"`` (the SDK's default). Plumbed
@@ -106,6 +109,7 @@ from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
+from omnigent.official_permission_rules import CLAUDE_SDK_AUTO_MODE_ENV
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
@@ -138,6 +142,8 @@ _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_REFRESH
 # executor strips ANTHROPIC_API_KEY before connecting to avoid subscription
 # auth being bypassed).
 _ENV_API_KEY_HELPER = "HARNESS_CLAUDE_SDK_API_KEY_HELPER"
+# JSON object of the owner's Claude ``autoMode`` lists, set by the runner at spawn.
+_ENV_AUTO_MODE = CLAUDE_SDK_AUTO_MODE_ENV
 
 # Default permission mode for the Claude SDK. ``"auto"`` auto-approves
 # tool calls with background safety checks that verify actions align
@@ -238,6 +244,32 @@ def _resolve_context_window() -> int | None:
     return window if window > 0 else None
 
 
+def _resolve_auto_mode() -> dict[str, list[str]] | None:
+    """
+    Read the runner-stamped Claude ``autoMode`` lists.
+
+    :returns: The lists, or ``None`` when unset or malformed.
+    """
+    raw = os.environ.get(_ENV_AUTO_MODE, "").strip()
+    if not raw:
+        return None
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError:
+        _logger.warning(
+            "%s is not valid JSON; Claude auto mode keeps its own rules", _ENV_AUTO_MODE
+        )
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    lists = {
+        name: [entry for entry in entries if isinstance(entry, str)]
+        for name, entries in decoded.items()
+        if isinstance(name, str) and isinstance(entries, list)
+    }
+    return lists or None
+
+
 def _build_claude_sdk_executor() -> Executor:
     """
     Construct a :class:`ClaudeSDKExecutor` from env-var config.
@@ -287,6 +319,7 @@ def _build_claude_sdk_executor() -> Executor:
         agent_name=agent_name,
         skills_filter=_resolve_skills_filter(),
         api_key_helper=os.environ.get(_ENV_API_KEY_HELPER) or None,
+        auto_mode=_resolve_auto_mode(),
     )
 
 

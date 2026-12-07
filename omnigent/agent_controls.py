@@ -498,11 +498,21 @@ def validate_agent_controls(
                 raise ValueError(f"agent_controls.agents has invalid agent key {harness!r}")
             if not isinstance(agent_cfg, dict):
                 raise ValueError(f"agent_controls.agents[{harness!r}] must be an object")
-            unknown_agent = set(agent_cfg) - {"permission", "allow_terminals", "model"}
+            unknown_agent = set(agent_cfg) - {"permission", "allow_terminals", "model", "official"}
             if unknown_agent:
                 bad_key = sorted(unknown_agent)[0]
                 raise ValueError(f"agent_controls.agents[{harness!r}] has unknown key {bad_key!r}")
             clean_agent: dict[str, Any] = {}
+            if agent_cfg.get("official") is not None:
+                from omnigent.official_permission_rules import validate_official_rules
+
+                clean_official = validate_official_rules(
+                    harness,
+                    agent_cfg["official"],
+                    f"agent_controls.agents[{harness!r}].official",
+                )
+                if clean_official:
+                    clean_agent["official"] = clean_official
             raw_model = agent_cfg.get("model")
             if raw_model is not None:
                 clean_model = _validate_agent_model_section(
@@ -805,6 +815,14 @@ def parse_agent_controls_lenient(
                             parsed_perm["hidden"] = list(dict.fromkeys(hidden_list))
                     if parsed_perm:
                         parsed_agent["permission"] = parsed_perm
+                if "official" in cfg:
+                    from omnigent.official_permission_rules import parse_official_rules_lenient
+
+                    parsed_official = parse_official_rules_lenient(harness, cfg.get("official"))
+                    if parsed_official is not None:
+                        parsed_agent["official"] = parsed_official
+                    elif cfg.get("official"):
+                        warnings.append(f"Ignored malformed official rules on {harness!r}.")
                 if "model" in cfg:
                     parsed_model_map = _extract_valid_model_map(
                         cfg.get("model"),
@@ -1926,6 +1944,20 @@ def terminal_tools_disabled_message(harness: str | None = None) -> str:
     )
 
 
+def _official_rules_kind(harness: str) -> str | None:
+    """Name the vendor rule text an agent passes through, or ``None``."""
+    from omnigent.official_permission_rules import (
+        CLAUDE_AUTO_MODE_HARNESSES,
+        CODEX_AUTO_REVIEW_HARNESSES,
+    )
+
+    if harness in CLAUDE_AUTO_MODE_HARNESSES:
+        return "claude_auto_mode"
+    if harness in CODEX_AUTO_REVIEW_HARNESSES:
+        return "codex_auto_review"
+    return None
+
+
 def agent_controls_snapshot(
     document: Mapping[str, Any] | None,
     *,
@@ -1985,6 +2017,7 @@ def agent_controls_snapshot(
             "model_map": dict(eff.model_map),
             "model_customized": bool(eff.model_map),
             "model_failures": model_failures,
+            "official_rules": _official_rules_kind(harness),
         }
 
     tiers_payload = {

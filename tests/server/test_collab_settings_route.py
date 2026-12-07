@@ -115,3 +115,60 @@ async def test_auth_mode_reads_the_top_level_owner_and_checks_access(
     assert alice.json()["flow_timer_enabled"] is False
     assert mallory.status_code in (403, 404)
     assert missing.status_code == 404
+
+
+async def test_official_rules_route_returns_only_the_owner_texts(
+    db_uri: str, runtime_init: None, tmp_path: Path
+) -> None:
+    """The runner reads the top-level owner's official texts; others cannot."""
+    app, conversations, perms = _app(db_uri, tmp_path, auth=True)
+    parent = conversations.create_conversation()
+    child = conversations.create_conversation(parent_conversation_id=parent.id)
+    perms.grant("alice@example.com", parent.id, LEVEL_OWNER)
+    perms.grant("alice@example.com", child.id, LEVEL_OWNER)
+    SqlAlchemyUserPreferencesStore(db_uri).patch_namespace(
+        "alice@example.com",
+        "agent_controls",
+        {
+            "version": 1,
+            "agents": {
+                "claude-native": {
+                    "official": {"auto_mode": {"environment": ["Trusted: git.example.com"]}},
+                    "allow_terminals": False,
+                },
+                "codex-native": {"official": {"auto_review_policy": "Allow pushes."}},
+            },
+        },
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        alice = await client.get(
+            f"/v1/sessions/{child.id}/official-permission-rules",
+            headers={"x-test-user": "alice@example.com"},
+        )
+        mallory = await client.get(
+            f"/v1/sessions/{child.id}/official-permission-rules",
+            headers={"x-test-user": "mallory@example.com"},
+        )
+    assert alice.status_code == 200
+    assert alice.json() == {
+        "agents": {
+            "claude-native": {"auto_mode": {"environment": ["Trusted: git.example.com"]}},
+            "codex-native": {"auto_review_policy": "Allow pushes."},
+        }
+    }
+    assert mallory.status_code in (403, 404)
+
+
+async def test_official_rules_route_is_empty_without_saved_texts(
+    db_uri: str, runtime_init: None, tmp_path: Path
+) -> None:
+    app, conversations, _perms = _app(db_uri, tmp_path, auth=False)
+    session_id = conversations.create_conversation().id
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/v1/sessions/{session_id}/official-permission-rules")
+    assert response.status_code == 200
+    assert response.json() == {"agents": {}}

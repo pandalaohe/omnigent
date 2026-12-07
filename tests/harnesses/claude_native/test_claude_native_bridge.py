@@ -5400,6 +5400,17 @@ def test_augment_claude_args_threads_model_overrides_into_settings(tmp_path: Pat
     assert settings["modelOverrides"] == overrides
 
 
+def test_augment_claude_args_merges_the_owner_auto_mode_lists(tmp_path: Path) -> None:
+    """Saved ``autoMode`` lists ride the invocation settings Claude reads via ``--settings``."""
+    block = {"environment": ["$defaults", "Source control: git.example.com/team"]}
+    settings = _load_invocation_settings(
+        augment_claude_args((), bridge_dir=tmp_path, auto_mode=block)
+    )
+    assert settings["autoMode"] == block
+    unset = _load_invocation_settings(augment_claude_args((), bridge_dir=tmp_path / "unset"))
+    assert "autoMode" not in unset
+
+
 def test_augment_claude_args_omits_model_overrides_when_unsupplied(tmp_path: Path) -> None:
     """Existing call sites that omit ``model_overrides`` write no such key."""
     settings = _load_invocation_settings(augment_claude_args((), bridge_dir=tmp_path))
