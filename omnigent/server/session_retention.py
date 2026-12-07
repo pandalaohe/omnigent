@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import tempfile
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,12 +23,12 @@ from omnigent.server.server_config import (
     session_retention_months,
 )
 from omnigent.server.session_archive import (
-    ArchiveState,
     ColdArchive,
     PackRecord,
     month_cutoff_epoch,
     normalize_root_id,
 )
+from omnigent.server.session_archive_tables import RetentionDeleteGuard, RetentionGuardError
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -107,10 +108,6 @@ class SessionRetention:
         if self._archive_factory is not None:
             return self._archive_factory(root)
         return ColdArchive(root, self._store, artifact_store=self._artifact_store)
-
-    def archive_state(self) -> ArchiveState:
-        """Inspect readiness of the configured cold-archive folder and database."""
-        return self.build_archive().state()
 
     def read_last_status(self) -> dict[str, Any] | None:
         """Return the last recorded sweep status JSON, or ``None`` if absent."""
@@ -380,6 +377,9 @@ class SessionRetention:
                     if wrote_new_pack:
                         summary.trees_packed += 1
 
+                    # Charge max_trees before the first destructive attempt so a mid-tree
+                    # failure under max_trees=1 never spills over onto another tree.
+                    trees_handled += 1
                     deleted_ids, interrupted_reason = await self._delete_packed_tree(
                         root_id,
                         archived_at,
@@ -406,7 +406,6 @@ class SessionRetention:
                             },
                         )
                         summary.skipped += 1
-                        trees_handled += 1
                         continue
                     if summary.capped and len(deleted_ids) < len(record.member_ids):
                         # Cap hit mid-tree: leave open as ``packed`` so next sweep resumes.
@@ -418,7 +417,6 @@ class SessionRetention:
                         {"deleted_member_ids": deleted_ids},
                     )
                     summary.trees_deleted += 1
-                    trees_handled += 1
                     if summary.sessions_deleted >= SESSION_CAP:
                         summary.capped = True
                         return trees_handled
@@ -493,7 +491,13 @@ class SessionRetention:
                 )
                 return None, [], [], False
             already_deleted = [m for m in open_gen.member_ids if m not in live_norm_set]
-            return open_gen, live_member_ids, already_deleted, False
+            digests, row_hashes = await asyncio.to_thread(archive.load_pack_digests, open_gen)
+            hydrated = replace(
+                open_gen,
+                member_owned_digests=digests,
+                packed_row_hashes=row_hashes,
+            )
+            return hydrated, live_member_ids, already_deleted, False
 
         # Normal path: extract in one read transaction and write a new durable pack.
         tree_rows = await asyncio.to_thread(
@@ -533,8 +537,30 @@ class SessionRetention:
             ):
                 return deleted_ids, "fence_mismatch"
             # Deletion leases follow task completion, even on failure.
-            await asyncio.ensure_future(self._delete_session(session_id))
-            deleted_ids.append(normalize_root_id(session_id))
+            norm_sid = normalize_root_id(session_id)
+            guard = RetentionDeleteGuard(
+                root_id=root_id,
+                expected_subtree_ids=frozenset({norm_sid}),
+                remaining_member_ids=tuple(remaining),
+                expected_fences=dict(record.member_fences),
+                expected_archived_at=archived_at,
+                cutoff=cutoff,
+                expected_owned_digest=record.member_owned_digests.get(norm_sid, ""),
+                packed_row_hashes=record.packed_row_hashes,
+            )
+            try:
+                delete_fn: Any = self._delete_session
+                params = inspect.signature(delete_fn).parameters
+                accepts_guard = "retention_guard" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                if accepts_guard:
+                    await asyncio.ensure_future(delete_fn(session_id, retention_guard=guard))
+                else:
+                    await asyncio.ensure_future(delete_fn(session_id))
+            except RetentionGuardError as exc:
+                return deleted_ids, exc.reason
+            deleted_ids.append(norm_sid)
             summary.sessions_deleted += 1
             if summary.sessions_deleted >= SESSION_CAP:
                 summary.capped = True

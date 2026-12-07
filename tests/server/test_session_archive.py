@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import delete as sa_delete
 from sqlalchemy import insert, select, update
 
 from omnigent.db.db_models import (
@@ -23,10 +24,14 @@ from omnigent.db.db_models import (
     SqlSessionJournalHead,
     SqlSessionPeerMessage,
     SqlSessionSuccession,
+    SqlSubtreeCancelOp,
+    SqlSubtreeCancelTarget,
     SqlUsageTurnAdmission,
     SqlWorkflow,
     current_workspace_id,
+    workspace_scope,
 )
+from omnigent.db.session_startup import SqlSessionStartup
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
@@ -478,7 +483,7 @@ async def test_restore_same_revision_roundtrip_fts_and_duplicate_409(
                 workspace_id=0,
                 id="b2" * 16,
                 name="session-policy",
-                name_cksum=b"\xde\xad\xbe\xef",
+                name_cksum=b"\xde\xad\xbe\xef" * 8,
                 session_id=root,
                 created_at=_utc(2026, 9, 20),
                 type=1,
@@ -574,7 +579,7 @@ async def test_restore_same_revision_roundtrip_fts_and_duplicate_409(
     # Verify binary/compressed/enveloped rows came back intact.
     with env.engine.connect() as conn:
         pol = conn.execute(select(SqlPolicy)).first()
-        assert pol is not None and pol.name_cksum == b"\xde\xad\xbe\xef"
+        assert pol is not None and pol.name_cksum == b"\xde\xad\xbe\xef" * 8
         inbox = conn.execute(select(SqlInboxItem)).first()
         assert inbox is not None and inbox.content == {
             "title": "Inbox envelope",
@@ -642,6 +647,14 @@ async def test_restore_older_revision_committed_fixture_and_refuse_newer(
     assert restored.archived is False
     assert restored.cancel_generation == 0  # Upgraded default from a79c20261130
     assert env.artifacts.get(meta["blob_key"]) == b"fixture attachment bytes from a78c20261127\n"
+    # Reflected SQLite JSON columns must remain native dicts (never double-encoded strings).
+    with env.engine.connect() as conn:
+        startup = conn.execute(select(SqlSessionStartup)).first()
+        assert startup is not None
+        assert isinstance(startup.preparation, dict)
+        assert startup.preparation == {"phase": "ready", "steps": ["clone", "sync"], "count": 2}
+        assert startup.cold_claims == {"slots": 1}
+        assert startup.release_receipt == {"released": True}
     # FTS finds the upgraded item!
     hits = env.store.list_conversations(
         search_query="legacy searchable phrase", search_scope="content"
@@ -830,3 +843,513 @@ async def test_workspace_isolation_and_mounted_routes_drill(
     assert put_resp.status_code == 200
     assert put_resp.json()["retention_months"] == 0
     assert put_resp.json()["state"] == "off"
+
+
+# ── Review hardening: durability, atomic boundary, identity, partial restore, HTTP ──
+
+
+async def test_directory_fsync_failure_blocks_deletion(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Dir fsync fail",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+
+    def _fail_fsync_dir(_path: Path) -> None:
+        raise OSError(errno.EIO, "Simulated directory fsync failure")
+
+    monkeypatch.setattr("omnigent.server.session_archive._fsync_dir", _fail_fsync_dir)
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.errors >= 1
+    assert summary.trees_deleted == 0
+    assert env.store.get_conversation(root) is not None
+    assert env.store.get_conversation(child) is not None
+
+
+async def test_torn_manifest_tail_repaired_before_packed_append(env: SimpleNamespace) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Torn tail tree",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    month_dir = env.archive_dir / "w0" / "2026-09"
+    month_dir.mkdir(parents=True, exist_ok=True)
+    manifest = month_dir / MANIFEST_FILENAME
+    # Write a torn unterminated fragment as if a prior worker crashed mid-write.
+    manifest.write_bytes(b'{"event":"packed","root_id":"deadbeef","truncated":')
+
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.trees_packed == 1
+    assert summary.trees_deleted == 1
+    assert env.store.get_conversation(root) is None
+
+    # Every line in the repaired manifest must now decode cleanly and allow restore.
+    lines = manifest.read_text(encoding="utf-8").splitlines()
+    assert len(lines) >= 2
+    for line in lines:
+        assert isinstance(json.loads(line), dict)
+    restored = env.archive.restore_tree(0, root)
+    assert set(restored.inserted) == {normalize_root_id(root), normalize_root_id(child)}
+
+
+async def test_omitted_non_conversation_row_trips_verification(env: SimpleNamespace) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Dropped comment row",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlComment).values(
+                workspace_id=0,
+                conversation_id=root,
+                id="c1" * 16,
+                path="/opt/work/omnigent/fork/wt/a.py",
+                start_index=1,
+                end_index=2,
+                body="must not vanish silently",
+                status=1,
+                created_at=_utc(2026, 9, 10),
+                updated_at=_utc(2026, 9, 10),
+            )
+        )
+
+    from omnigent.server.session_archive import _encode_row
+
+    def _drop_comments(table: object, row: object) -> dict[str, object] | None:
+        if getattr(table, "name", "") == "comments":
+            return None
+        return _encode_row(table, row)  # type: ignore[arg-type]
+
+    faulty = ColdArchive(
+        env.archive_dir,
+        env.store,
+        artifact_store=env.artifacts,
+        min_free_bytes=0,
+        row_serializer=_drop_comments,
+    )
+    extracted = faulty.extract_tree_rows(0, root, [child, root])
+    assert extracted.expected_table_counts.get("comments") == 1
+    with pytest.raises(ColdArchiveVerificationError):
+        faulty.write_pack(0, extracted, packed_at=_utc(2026, 12, 7))
+    assert env.store.get_conversation(root) is not None
+
+
+async def test_comment_edit_and_post_check_writes_abort_deletion_at_boundary(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+
+    # Case A: Owned comment edited AFTER packing without changing conversation fences.
+    r1, c1 = _make_tree(
+        env,
+        title="Edited comment tree",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlComment).values(
+                workspace_id=0,
+                conversation_id=c1,
+                id="c2" * 16,
+                path="/opt/work/omnigent/fork/wt/b.py",
+                start_index=1,
+                end_index=2,
+                body="before pack",
+                status=1,
+                created_at=_utc(2026, 9, 10),
+                updated_at=_utc(2026, 9, 10),
+            )
+        )
+
+    orig_delete = env.app.state.delete_session_authorized
+    edited_once = False
+
+    async def edit_comment_at_boundary(session_id: str, **kwargs: object) -> object:
+        nonlocal edited_once
+        if session_id == c1 and not edited_once:
+            edited_once = True
+            with env.engine.begin() as conn:
+                conn.execute(
+                    update(SqlComment)
+                    .where(SqlComment.id == "c2" * 16)
+                    .values(body="edited after pack!")
+                )
+        return await orig_delete(session_id, **kwargs)
+
+    env.job._delete_session = edit_comment_at_boundary
+    s1 = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert s1.trees_deleted == 0
+    assert s1.sessions_deleted == 0
+    assert env.store.get_conversation(c1) is not None
+    assert env.store.get_conversation(r1) is not None
+    with env.engine.connect() as conn:
+        comment_row = conn.execute(select(SqlComment).where(SqlComment.id == "c2" * 16)).first()
+        assert comment_row is not None and comment_row.body == "edited after pack!"
+    assert env.archive.generations(0, r1)[0].status == "interrupted"
+
+    # Case B: Append commits between retention pre-check and claim_conversation_deletion.
+    r2, c2 = _make_tree(
+        env,
+        title="Post-check append tree",
+        activity_ts=_utc(2026, 9, 8),
+        archived_ts=_utc(2026, 9, 9),
+    )
+    appended_once = False
+
+    async def append_before_claim(session_id: str, **kwargs: object) -> object:
+        nonlocal appended_once
+        if session_id == c2 and not appended_once:
+            appended_once = True
+            env.store.append(
+                c2,
+                [
+                    NewConversationItem(
+                        type="message",
+                        status="completed",
+                        response_id="resp_race",
+                        data={
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "racing turn"}],
+                        },
+                    )
+                ],
+            )
+            _age(env, c2, archived=True, archived_at=_utc(2026, 9, 9), updated_at=_utc(2026, 9, 8))
+        return await orig_delete(session_id, **kwargs)
+
+    env.job._delete_session = append_before_claim
+    await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert env.store.get_conversation(c2) is not None
+    assert env.store.get_conversation(r2) is not None
+    assert env.archive.generations(0, r2)[0].status == "interrupted"
+
+
+async def test_max_trees_one_failure_after_first_delete_does_not_touch_second_tree(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+    env.config["session_retention_dry_run"] = True
+    r1, c1 = _make_tree(
+        env,
+        title="Drill failing tree 1",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    r2, c2 = _make_tree(
+        env,
+        title="Drill untouched tree 2",
+        activity_ts=_utc(2026, 9, 12),
+        archived_ts=_utc(2026, 9, 13),
+    )
+    orig_delete = env.app.state.delete_session_authorized
+
+    async def fail_on_root(session_id: str, **kwargs: object) -> object:
+        if session_id == r1:
+            raise RuntimeError("Simulated mid-tree failure after child deletion")
+        return await orig_delete(session_id, **kwargs)
+
+    env.job._delete_session = fail_on_root
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7), max_trees=1, ignore_dry_run=True)
+    assert summary.errors == 1
+    assert env.store.get_conversation(c1) is None
+    assert env.store.get_conversation(r1) is not None
+    # Tree 2 must NOT have been packed or deleted!
+    assert env.store.get_conversation(r2) is not None
+    assert env.store.get_conversation(c2) is not None
+    assert env.archive.generations(0, r2) == []
+
+
+async def test_partial_restore_preserves_live_member_and_does_not_resurrect_comment(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Partial no-resurrect",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlComment).values(
+                workspace_id=0,
+                conversation_id=root,
+                id="d1" * 16,
+                path="/opt/work/omnigent/fork/wt/root.py",
+                start_index=1,
+                end_index=2,
+                body="root comment later deleted by user",
+                status=1,
+                created_at=_utc(2026, 9, 10),
+                updated_at=_utc(2026, 9, 10),
+            )
+        )
+        conn.execute(
+            insert(SqlComment).values(
+                workspace_id=0,
+                conversation_id=child,
+                id="d2" * 16,
+                path="/opt/work/omnigent/fork/wt/child.py",
+                start_index=1,
+                end_index=2,
+                body="child comment to restore",
+                status=1,
+                created_at=_utc(2026, 9, 10),
+                updated_at=_utc(2026, 9, 10),
+            )
+        )
+
+    orig_delete = env.app.state.delete_session_authorized
+
+    async def wake_root_after_child(session_id: str, **kwargs: object) -> object:
+        res = await orig_delete(session_id, **kwargs)
+        if session_id == child:
+            _age(env, root, updated_at=_utc(2026, 12, 7))
+        return res
+
+    env.job._delete_session = wake_root_after_child
+    await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert env.store.get_conversation(child) is None
+    assert env.store.get_conversation(root) is not None
+
+    # Live root deliberately deletes its own comment before partial restore runs.
+    with env.engine.begin() as conn:
+        conn.execute(sa_delete(SqlComment).where(SqlComment.id == "d1" * 16))
+
+    restored = env.archive.restore_tree(0, root)
+    assert restored.inserted == [normalize_root_id(child)]
+    assert restored.skipped_live == [normalize_root_id(root)]
+    with env.engine.connect() as conn:
+        root_comment = conn.execute(select(SqlComment).where(SqlComment.id == "d1" * 16)).first()
+        child_comment = conn.execute(select(SqlComment).where(SqlComment.id == "d2" * 16)).first()
+        assert root_comment is None
+        assert child_comment is not None and child_comment.body == "child comment to restore"
+
+
+async def test_settled_cancel_target_survives_when_referenced_session_is_live(
+    env: SimpleNamespace,
+) -> None:
+    root = env.store.create_conversation(title="Settled cancel root")
+    live_parent = env.store.create_conversation(title="Surviving referenced parent")
+    target = env.store.create_conversation(title="Target session")
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlSubtreeCancelOp).values(
+                workspace_id=0,
+                root_id=root.id,
+                root_generation=1,
+                state="completed",
+                created_at=_utc(2026, 9, 10),
+                settled_at=_utc(2026, 9, 10),
+            )
+        )
+        conn.execute(
+            insert(SqlSubtreeCancelTarget).values(
+                workspace_id=0,
+                root_id=root.id,
+                root_generation=1,
+                target_id=target.id,
+                parent_id=live_parent.id,
+                depth=1,
+                target_generation=1,
+                state="completed",
+                attempts=1,
+                next_attempt_at=0,
+                updated_at=_utc(2026, 9, 10),
+            )
+        )
+
+    assert await env.store.delete_conversation(root.id)
+    assert await env.store.delete_conversation(target.id)
+    # live_parent is still referenced via parent_id -> settled target must survive!
+    with env.engine.connect() as conn:
+        assert conn.execute(select(SqlSubtreeCancelTarget)).all() != []
+        assert conn.execute(select(SqlSubtreeCancelOp)).all() != []
+
+    # Deleting live_parent removes the last live reference -> target & op cleaned up!
+    assert await env.store.delete_conversation(live_parent.id)
+    with env.engine.connect() as conn:
+        assert conn.execute(select(SqlSubtreeCancelTarget)).all() == []
+        assert conn.execute(select(SqlSubtreeCancelOp)).all() == []
+
+
+async def test_browse_and_restore_enforce_pinned_identity_and_symlink_containment(
+    env: SimpleNamespace, client: httpx.AsyncClient
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Identity guarded tree",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert env.store.get_conversation(root) is None
+
+    # Inject a foreign-workspace record into w0's manifest; reader must ignore it.
+    manifest = env.archive_dir / "w0" / "2026-09" / MANIFEST_FILENAME
+    foreign_ev = {
+        "event": "packed",
+        "ts": 1758333600,
+        "workspace_id": 99,
+        "root_id": "ee" * 16,
+        "month": "2026-09",
+        "generation": "ee" * 16 + "-20260910T000000Z.jsonl.zst",
+        "sha256": "0" * 64,
+        "size_bytes": 10,
+        "title": "Foreign tenant",
+        "member_ids": ["ee" * 16],
+        "last_activity": _utc(2026, 9, 10),
+        "archived_at": _utc(2026, 9, 11),
+        "packed_at": _utc(2026, 12, 7),
+        "alembic_revision": "",
+        "table_counts": {},
+        "blob_count": 0,
+        "missing_blob_count": 0,
+    }
+    with manifest.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(foreign_ev) + "\n")
+    listed = env.archive.month_trees(0, "2026-09")
+    assert all(t.root_id != "ee" * 16 for t in listed)
+
+    # Create a symlinked workspace w7 pointing at w0; w7 must see nothing.
+    symlink_ws = env.archive_dir / "w7"
+    symlink_ws.symlink_to(env.archive_dir / "w0")
+    assert env.archive.months(7) == []
+    with pytest.raises(OmnigentError) as sym_exc:
+        env.archive.restore_tree(7, root)
+    assert sym_exc.value.code == ErrorCode.NOT_FOUND
+
+    # Swap the marker to simulate mounting another installation's archive disk.
+    marker = env.archive_dir / MARKER_FILENAME
+    saved_marker = marker.read_text(encoding="utf-8")
+    marker.write_text(json.dumps({"archive_id": "foreign-archive-id"}), encoding="utf-8")
+
+    state_resp = await client.get("/v1/session-archive")
+    assert state_resp.status_code == 200
+    assert state_resp.json()["blocked_reason"] == "archive_id_mismatch"
+    assert state_resp.json()["months"] == []
+    with pytest.raises(OmnigentError) as id_exc:
+        env.archive.months(0)
+    assert id_exc.value.code == ErrorCode.CONFLICT
+    with pytest.raises(OmnigentError) as res_exc:
+        env.archive.restore_tree(0, root)
+    assert res_exc.value.code == ErrorCode.CONFLICT
+
+    # Restore valid marker, then verify browse & restore succeed even if archive dir is full/ro!
+    marker.write_text(saved_marker, encoding="utf-8")
+    high_floor_archive = ColdArchive(
+        env.archive_dir,
+        env.store,
+        artifact_store=env.artifacts,
+        min_free_bytes=10**18,  # Simulates full disk
+    )
+    assert high_floor_archive.state().reason == "insufficient_free_space"
+    assert len(high_floor_archive.months(0)) == 1
+    restored = high_floor_archive.restore_tree(0, root)
+    assert set(restored.inserted) == {normalize_root_id(root), normalize_root_id(child)}
+
+
+async def test_mounted_http_auth_workspace_isolation_and_malformed_inputs(
+    env: SimpleNamespace,
+) -> None:
+    from omnigent.server.routes.session_archive import create_session_archive_router
+
+    env.archive.initialize()
+    root, _child = _make_tree(
+        env,
+        title="Auth & workspace test",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    await env.job.sweep_once(now=_utc(2026, 12, 7))
+
+    class _FakeAuth:
+        def __init__(self, user_id: str | None) -> None:
+            self.user_id = user_id
+
+        def get_user_id(self, _request: object) -> str | None:
+            return self.user_id
+
+    class _FakePerms:
+        def __init__(self, admins: set[str]) -> None:
+            self.admins = admins
+
+        def is_admin(self, user_id: str) -> bool:
+            return user_id in self.admins
+
+    def _build_app(auth_user: str | None, admins: set[str]) -> FastAPI:
+        sub = FastAPI()
+
+        @sub.exception_handler(OmnigentError)
+        async def _handle(_req: object, exc: OmnigentError) -> object:
+            from fastapi.responses import JSONResponse
+
+            status_map = {
+                ErrorCode.UNAUTHORIZED: 401,
+                ErrorCode.FORBIDDEN: 403,
+                ErrorCode.NOT_FOUND: 404,
+                ErrorCode.INVALID_INPUT: 400,
+                ErrorCode.CONFLICT: 409,
+            }
+            return JSONResponse(
+                status_code=status_map.get(exc.code, 400),
+                content={"error": {"message": exc.message, "code": str(exc.code)}},
+            )
+
+        sub.include_router(
+            create_session_archive_router(
+                env.job,
+                auth_provider=_FakeAuth(auth_user),  # type: ignore[arg-type]
+                permission_store=_FakePerms(admins),  # type: ignore[arg-type]
+            ),
+            prefix="/v1",
+        )
+        return sub
+
+    # Unauthenticated -> 401
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_build_app(None, {"admin@example.com"})),
+        base_url="http://test",
+    ) as unauth:
+        assert (await unauth.get("/v1/session-archive")).status_code == 401
+        assert (
+            await unauth.post("/v1/session-archive/restore", json={"root_id": root})
+        ).status_code == 401
+
+    # Authenticated non-admin -> 403
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_build_app("user@example.com", {"admin@example.com"})),
+        base_url="http://test",
+    ) as non_admin:
+        assert (await non_admin.get("/v1/session-archive")).status_code == 403
+        assert (await non_admin.get("/v1/session-archive/months/2026-09")).status_code == 403
+        assert (
+            await non_admin.post("/v1/session-archive/restore", json={"root_id": root})
+        ).status_code == 403
+
+    # Authenticated admin -> malformed inputs 400 + cross-workspace isolation 404
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_build_app("admin@example.com", {"admin@example.com"})),
+        base_url="http://test",
+    ) as admin:
+        assert (await admin.get("/v1/session-archive/months/2026-13")).status_code == 400
+        assert (
+            await admin.post("/v1/session-archive/restore", json={"root_id": "../etc/passwd"})
+        ).status_code == 400
+        with workspace_scope(7):
+            ws7_months = await admin.get("/v1/session-archive/months/2026-09")
+            assert ws7_months.status_code == 200
+            assert ws7_months.json()["trees"] == []
+            ws7_restore = await admin.post("/v1/session-archive/restore", json={"root_id": root})
+            assert ws7_restore.status_code == 404

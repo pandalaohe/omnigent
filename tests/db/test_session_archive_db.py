@@ -138,7 +138,7 @@ async def test_db_archive_identity_pack_delete_shared_and_restore(
                 workspace_id=0,
                 id="2b" * 16,
                 name="db-policy",
-                name_cksum=b"\x01\x02\x03\x04",
+                name_cksum=b"\x01\x02\x03\x04" * 8,
                 session_id=root.id,
                 created_at=ts,
                 type=1,
@@ -264,7 +264,7 @@ async def test_db_archive_identity_pack_delete_shared_and_restore(
     assert live_root is not None and live_root.archived is False
     with engine.connect() as conn:
         pol = conn.execute(select(SqlPolicy)).first()
-        assert pol is not None and pol.name_cksum == b"\x01\x02\x03\x04"
+        assert pol is not None and pol.name_cksum == b"\x01\x02\x03\x04" * 8
         jrow = conn.execute(select(SqlSessionJournalEntry)).first()
         assert jrow is not None and jrow.content == b"\xfe\xed\xfa\xce"
         irow = conn.execute(select(SqlInboxItem)).first()

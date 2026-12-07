@@ -20,11 +20,16 @@ import re
 import secrets
 import tempfile
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Literal, cast
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
 
 import zstandard
 from sqlalchemy import LargeBinary, MetaData, Table, and_, insert, select, text
@@ -35,6 +40,7 @@ from sqlalchemy.types import JSON as SQLAlchemyJSON
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
 from omnigent.db.db_models import (
+    SqlConversation,
     SqlPreference,
     Uuid16,
     uuid_to_bytes,
@@ -52,6 +58,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.session_archive_tables import (
     PACKED_TABLE_ORDER,
     SESSION_TABLES,
+    compute_digests_from_table_rows,
     table_for_name,
     table_match_predicate,
 )
@@ -117,6 +124,9 @@ class TreeRows:
     alembic_revision: str
     table_rows: dict[str, list[dict[str, Any]]]
     blobs: list[tuple[str, bytes | None]]  # (blob_key, raw_bytes_or_None_if_missing)
+    expected_table_counts: dict[str, int] = field(default_factory=dict)
+    member_owned_digests: dict[str, str] = field(default_factory=dict)
+    packed_row_hashes: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -143,6 +153,8 @@ class PackRecord:
     status: ManifestEventKind = "packed"
     deleted_member_ids: tuple[str, ...] = ()
     surviving_member_ids: tuple[str, ...] = ()
+    member_owned_digests: dict[str, str] = field(default_factory=dict)
+    packed_row_hashes: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -225,17 +237,39 @@ def validate_month_key(month: str) -> str:
 
 
 def _fsync_dir(path: Path) -> None:
-    """Flush directory metadata to disk (best-effort on platforms without dir fsync)."""
-    try:
-        fd = os.open(str(path), os.O_RDONLY)
-    except OSError:
+    """Flush directory metadata to disk, propagating I/O failures on POSIX."""
+    if os.name == "nt":
         return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(path), flags)
     try:
         os.fsync(fd)
-    except OSError:
-        pass
     finally:
         os.close(fd)
+
+
+def _ensure_durable_dir(root: Path, target: Path) -> None:
+    """Create every missing directory from *root* down to *target* and fsync each parent."""
+    rel = target.relative_to(root)
+    current = root
+    for part in rel.parts:
+        parent = current
+        current = current / part
+        if current.is_symlink():
+            raise ColdArchiveError(f"Refusing to traverse symlink inside cold archive: {current}")
+        if not current.exists():
+            try:
+                current.mkdir()
+            except FileExistsError as exc:
+                if current.is_symlink() or not current.is_dir():
+                    raise ColdArchiveError(
+                        f"Archive path is not a regular directory: {current}"
+                    ) from exc
+            else:
+                _fsync_dir(current)
+                _fsync_dir(parent)
+        elif not current.is_dir():
+            raise ColdArchiveError(f"Archive path is not a directory: {current}")
 
 
 def _encode_value(value: Any) -> Any:
@@ -417,6 +451,9 @@ def _upgrade_rows_via_scratch_sqlite(
                                     insert_values[col.name] = live_col.type.process_bind_param(
                                         py_val, dialect
                                     )
+                                elif isinstance(col.type, SQLAlchemyJSON):
+                                    # Reflected SQLite JSON columns apply json.dumps on bind.
+                                    insert_values[col.name] = py_val
                                 elif isinstance(live_col.type, SQLAlchemyJSON):
                                     insert_values[col.name] = json.dumps(py_val)
                                 else:
@@ -430,6 +467,8 @@ def _upgrade_rows_via_scratch_sqlite(
                                     and isinstance(val["$b"], str)
                                 ):
                                     insert_values[col.name] = bytes.fromhex(val["$b"])
+                                elif isinstance(col.type, SQLAlchemyJSON):
+                                    insert_values[col.name] = val
                                 elif isinstance(val, (dict, list)):
                                     insert_values[col.name] = json.dumps(val)
                                 else:
@@ -542,7 +581,7 @@ class ColdArchive:
         artifact_store: ArtifactStore | None = None,
         min_free_bytes: int = MIN_FREE_BYTES,
         scratch_parent: Path | None = None,
-        row_serializer: Callable[[Table, Any], dict[str, Any]] | None = None,
+        row_serializer: Callable[[Table, Any], dict[str, Any] | None] | None = None,
     ) -> None:
         self._root = root
         self._store = store
@@ -578,7 +617,7 @@ class ColdArchive:
         if self._root is None:
             return None
         marker = self._root / MARKER_FILENAME
-        if not marker.is_file():
+        if marker.is_symlink() or not marker.is_file():
             return None
         try:
             payload = json.loads(marker.read_text(encoding="utf-8"))
@@ -588,6 +627,70 @@ class ColdArchive:
             return None
         aid = payload.get("archive_id")
         return aid.strip() if isinstance(aid, str) and aid.strip() else None
+
+    def verify_identity_for_read(self) -> str:
+        """Verify archive folder identity matches the DB-pinned id for browse/restore.
+
+        Deliberately independent of free space and writability so a read-only
+        or full disk with matching identity can still be browsed and restored.
+        """
+        if self._store.is_split_conversation_db:
+            raise OmnigentError(
+                "Cold archive is not supported with a separate conversation database.",
+                code=ErrorCode.CONFLICT,
+            )
+        if self._root is None:
+            raise OmnigentError("Cold archive is not configured.", code=ErrorCode.NOT_FOUND)
+        if not self._root.exists() or not self._root.is_dir():
+            raise OmnigentError(
+                "Configured archive directory does not exist.", code=ErrorCode.CONFLICT
+            )
+        stored_id = self._read_stored_archive_id()
+        if stored_id is None:
+            raise OmnigentError(
+                "Archive folder has not been initialized yet.", code=ErrorCode.CONFLICT
+            )
+        marker_id = self._read_marker_id()
+        if marker_id is None:
+            raise OmnigentError(
+                "Archive folder marker is missing; check that the expected disk is mounted.",
+                code=ErrorCode.CONFLICT,
+            )
+        if marker_id != stored_id:
+            raise OmnigentError(
+                "Archive folder identity does not match the database; check the mounted disk.",
+                code=ErrorCode.CONFLICT,
+            )
+        return stored_id
+
+    def identity_matches_for_read(self) -> bool:
+        """Return ``True`` when the configured archive folder matches the DB-pinned id."""
+        try:
+            self.verify_identity_for_read()
+        except OmnigentError:
+            return False
+        return True
+
+    @contextlib.contextmanager
+    def _publish_lock(self) -> Iterator[None]:
+        """Serialize generation publication and manifest appends across workers."""
+        if self._root is None:
+            raise ColdArchiveError("session_archive_dir is unset")
+        lock_path = self._root / ".publish.lock"
+        if lock_path.is_symlink():
+            raise ColdArchiveError(f"Refusing symlink lock file: {lock_path}")
+        if _fcntl is None:
+            yield
+            return
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def _free_bytes_and_writable(self, path: Path) -> tuple[int | None, bool]:
         try:
@@ -748,29 +851,48 @@ class ColdArchive:
         root_id: str,
         member_ids: Sequence[str],
     ) -> TreeRows:
-        """Read every packed table row for *member_ids* in one transaction plus blobs."""
+        """Read every packed table row for *member_ids* in one consistent snapshot plus blobs."""
         if not member_ids:
             raise ColdArchiveError("Cannot extract an empty session tree")
         norm_root = normalize_root_id(root_id)
         ordered_members = [normalize_root_id(sid) for sid in member_ids]
         table_rows: dict[str, list[dict[str, Any]]] = {}
+        expected_table_counts: dict[str, int] = {}
+        raw_rows_by_table: dict[str, list[dict[str, Any]]] = {}
         members: list[MemberFence] = []
         title = ""
         last_activity = 0
         archived_at = 0
 
         alembic_rev = _current_alembic_revision(self._store.engine)
+        dialect_name = self._store.engine.dialect.name
+        iso_level: str | None = None
+        if dialect_name == "cockroachdb":
+            iso_level = "SERIALIZABLE"
+        elif dialect_name in ("postgresql", "mysql", "mariadb"):
+            iso_level = "REPEATABLE READ"
+
         with self._session_maker("cold_archive_extract_tree") as session:
+            if iso_level is not None:
+                session.connection(execution_options={"isolation_level": iso_level})
             for table_name in PACKED_TABLE_ORDER:
                 rule = SESSION_TABLES[table_name]
                 table = table_for_name(table_name)
                 predicate = table_match_predicate(table, rule, workspace_id, ordered_members)
                 rows = session.execute(select(table).where(predicate)).mappings().all()
-                table_rows[table_name] = [self._row_serializer(table, row) for row in rows]
+                if rows:
+                    expected_table_counts[table_name] = len(rows)
+                    raw_rows_by_table[table_name] = [dict(r) for r in rows]
+                serialized: list[dict[str, Any]] = []
+                for row in rows:
+                    encoded = self._row_serializer(table, row)
+                    if encoded is not None:
+                        serialized.append(encoded)
+                table_rows[table_name] = serialized
 
             conv_by_id = {
                 normalize_root_id(str(row["id"])): row
-                for row in table_rows.get("conversations", ())
+                for row in raw_rows_by_table.get("conversations", ())
             }
             if set(conv_by_id.keys()) != set(ordered_members):
                 raise ColdArchiveVerificationError(
@@ -790,11 +912,15 @@ class ColdArchive:
             last_activity = max(int(row.get("updated_at") or 0) for row in conv_by_id.values())
             archived_at = int(root_row.get("archived_at") or last_activity)
 
+        member_owned_digests, packed_row_hashes = compute_digests_from_table_rows(
+            raw_rows_by_table, ordered_members
+        )
+
         # Read referenced blobs outside the DB transaction.
         blob_keys = sorted(
             {
                 str(row.get("blob_key") or row.get("id"))
-                for row in table_rows.get("files", ())
+                for row in raw_rows_by_table.get("files", ())
                 if row.get("blob_key") or row.get("id")
             }
         )
@@ -821,7 +947,22 @@ class ColdArchive:
             alembic_revision=alembic_rev,
             table_rows=table_rows,
             blobs=blobs,
+            expected_table_counts=expected_table_counts,
+            member_owned_digests=member_owned_digests,
+            packed_row_hashes=packed_row_hashes,
         )
+
+    def _safe_ws_dir(self, workspace_id: int) -> Path | None:
+        if self._root is None:
+            return None
+        root_resolved = self._root.resolve()
+        ws_dir = self._root / f"w{workspace_id}"
+        if ws_dir.is_symlink() or not ws_dir.is_dir():
+            return None
+        ws_resolved = ws_dir.resolve()
+        if not ws_resolved.is_relative_to(root_resolved):
+            return None
+        return ws_dir
 
     def _month_dir(self, workspace_id: int, month: str) -> Path:
         if self._root is None:
@@ -829,16 +970,33 @@ class ColdArchive:
         validate_month_key(month)
         return self._root / f"w{workspace_id}" / month
 
-    def _unique_generation_path(self, month_dir: Path, root_hex: str, packed_at: int) -> Path:
+    def _publish_generation_no_replace(
+        self, month_dir: Path, tmp_path: Path, root_hex: str, packed_at: int
+    ) -> Path:
+        """Atomically publish *tmp_path* to an unused generation name without overwriting."""
         stamp = datetime.fromtimestamp(packed_at, tz=UTC).strftime("%Y%m%dT%H%M%SZ")
-        candidate = month_dir / f"{root_hex}-{stamp}.jsonl.zst"
-        if not candidate.exists():
-            return candidate
-        for suffix in range(1, 1000):
-            alt = month_dir / f"{root_hex}-{stamp}-{suffix}.jsonl.zst"
-            if not alt.exists():
-                return alt
-        return month_dir / f"{root_hex}-{stamp}-{secrets.token_hex(4)}.jsonl.zst"
+        candidates: list[Path] = [month_dir / f"{root_hex}-{stamp}.jsonl.zst"]
+        candidates.extend(
+            month_dir / f"{root_hex}-{stamp}-{suffix}.jsonl.zst" for suffix in range(1, 1000)
+        )
+        for candidate in candidates:
+            try:
+                os.link(tmp_path, candidate)
+            except FileExistsError:
+                continue
+            else:
+                os.unlink(tmp_path)
+                return candidate
+        for _ in range(16):
+            fallback = month_dir / f"{root_hex}-{stamp}-{secrets.token_hex(6)}.jsonl.zst"
+            try:
+                os.link(tmp_path, fallback)
+            except FileExistsError:
+                continue
+            else:
+                os.unlink(tmp_path)
+                return fallback
+        raise ColdArchiveError(f"Could not allocate unique generation name for {root_hex}")
 
     def write_pack(
         self,
@@ -849,24 +1007,27 @@ class ColdArchive:
     ) -> PackRecord:
         """Stream one tree into an immutable ``.jsonl.zst`` pack and record ``packed``.
 
-        Verifies in-process row, blob, and member counters before renaming into
-        place and fsyncing the manifest ``packed`` line. Raises on any I/O or
-        verification mismatch without leaving a partial file or manifest line.
+        Verifies in-process row, blob, and member counters before publishing
+        without replace and fsyncing the manifest ``packed`` line. Raises on
+        any I/O or verification mismatch without leaving a partial file or
+        manifest line.
         """
         if self._root is None:
             raise ColdArchiveError("session_archive_dir is unset")
         now_ts = now_epoch() if packed_at is None else packed_at
         month = month_key_for_epoch(rows.last_activity)
         month_dir = self._month_dir(workspace_id, month)
-        month_dir.mkdir(parents=True, exist_ok=True)
-        final_path = self._unique_generation_path(month_dir, rows.root_id, now_ts)
+        _ensure_durable_dir(self._root, month_dir)
 
-        expected_table_counts = {
-            tname: len(trows) for tname, trows in rows.table_rows.items() if trows
-        }
+        expected_table_counts = (
+            dict(rows.expected_table_counts)
+            if rows.expected_table_counts
+            else {tname: len(trows) for tname, trows in rows.table_rows.items() if trows}
+        )
         expected_member_ids = [m.id for m in rows.members]
         expected_blob_count = sum(1 for _k, data in rows.blobs if data is not None)
         expected_missing_blobs = sum(1 for _k, data in rows.blobs if data is None)
+        archive_id = self._read_stored_archive_id()
 
         emitted_table_counts: dict[str, int] = {}
         emitted_member_ids: list[str] = []
@@ -874,7 +1035,7 @@ class ColdArchive:
         emitted_missing_blobs = 0
 
         fd, tmp_name = tempfile.mkstemp(
-            dir=str(month_dir), prefix=f".{final_path.name}.", suffix=".tmp"
+            dir=str(month_dir), prefix=f".{rows.root_id}.", suffix=".tmp"
         )
         tmp_path = Path(tmp_name)
         try:
@@ -887,20 +1048,21 @@ class ColdArchive:
                         line = json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n"
                         zstream.write(line.encode("utf-8"))
 
-                    _emit(
-                        {
-                            "format": PACK_FORMAT,
-                            "workspace_id": workspace_id,
-                            "root_id": rows.root_id,
-                            "title": rows.title,
-                            "members": [asdict(m) for m in rows.members],
-                            "last_activity": rows.last_activity,
-                            "archived_at": rows.archived_at,
-                            "packed_at": now_ts,
-                            "server_version": VERSION,
-                            "alembic_revision": rows.alembic_revision,
-                        }
-                    )
+                    header_obj: dict[str, Any] = {
+                        "format": PACK_FORMAT,
+                        "workspace_id": workspace_id,
+                        "root_id": rows.root_id,
+                        "title": rows.title,
+                        "members": [asdict(m) for m in rows.members],
+                        "last_activity": rows.last_activity,
+                        "archived_at": rows.archived_at,
+                        "packed_at": now_ts,
+                        "server_version": VERSION,
+                        "alembic_revision": rows.alembic_revision,
+                    }
+                    if archive_id is not None:
+                        header_obj["archive_id"] = archive_id
+                    _emit(header_obj)
                     for table_name in PACKED_TABLE_ORDER:
                         trows = rows.table_rows.get(table_name, ())
                         if not trows:
@@ -940,7 +1102,7 @@ class ColdArchive:
                 raw_file.flush()
                 os.fsync(raw_file.fileno())
 
-            # In-process verification before rename/manifest.
+            # In-process verification before publishing / manifest append.
             if emitted_table_counts != expected_table_counts:
                 raise ColdArchiveVerificationError(
                     f"Emitted table counts {emitted_table_counts} != "
@@ -960,47 +1122,92 @@ class ColdArchive:
                     "Emitted member ids did not match selected tree"
                 )
 
-            os.replace(tmp_path, final_path)
-            _fsync_dir(month_dir)
+            member_fences = {m.id: (m.next_position, m.archive_revision) for m in rows.members}
+            with self._publish_lock():
+                final_path = self._publish_generation_no_replace(
+                    month_dir, tmp_path, rows.root_id, now_ts
+                )
+                _fsync_dir(month_dir)
+                record = PackRecord(
+                    workspace_id=workspace_id,
+                    root_id=rows.root_id,
+                    month=month,
+                    generation=final_path.name,
+                    path=final_path,
+                    sha256=hashing.sha256,
+                    size_bytes=hashing.bytes_written,
+                    title=rows.title,
+                    member_ids=tuple(expected_member_ids),
+                    member_fences=member_fences,
+                    last_activity=rows.last_activity,
+                    archived_at=rows.archived_at,
+                    packed_at=now_ts,
+                    alembic_revision=rows.alembic_revision,
+                    table_counts=emitted_table_counts,
+                    blob_count=emitted_blob_count,
+                    missing_blob_count=emitted_missing_blobs,
+                    status="packed",
+                    member_owned_digests=dict(rows.member_owned_digests),
+                    packed_row_hashes=rows.packed_row_hashes,
+                )
+                self._append_event_locked(record, "packed", {})
+                return record
         except Exception:
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
             raise
 
-        member_fences = {m.id: (m.next_position, m.archive_revision) for m in rows.members}
-        record = PackRecord(
-            workspace_id=workspace_id,
-            root_id=rows.root_id,
-            month=month,
-            generation=final_path.name,
-            path=final_path,
-            sha256=hashing.sha256,
-            size_bytes=hashing.bytes_written,
-            title=rows.title,
-            member_ids=tuple(expected_member_ids),
-            member_fences=member_fences,
-            last_activity=rows.last_activity,
-            archived_at=rows.archived_at,
-            packed_at=now_ts,
-            alembic_revision=rows.alembic_revision,
-            table_counts=emitted_table_counts,
-            blob_count=emitted_blob_count,
-            missing_blob_count=emitted_missing_blobs,
-            status="packed",
-        )
-        self.append_event(record, "packed", {})
-        return record
+    @staticmethod
+    def _sanitize_manifest_tail(manifest_path: Path) -> None:
+        """Ensure an existing manifest ends cleanly on a newline before appending.
 
-    def append_event(
+        If a prior crash left an unterminated trailing fragment, truncate back
+        to the last newline when the fragment is not valid JSON (torn write),
+        or append a newline if the fragment is a complete JSON object.
+        """
+        if not manifest_path.exists():
+            return
+        if manifest_path.is_symlink():
+            raise ColdArchiveError(f"Refusing symlink manifest: {manifest_path}")
+        with manifest_path.open("r+b") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size == 0:
+                return
+            handle.seek(size - 1)
+            if handle.read(1) == b"\n":
+                return
+            handle.seek(0)
+            raw = handle.read()
+            last_nl = raw.rfind(b"\n")
+            tail_start = last_nl + 1
+            tail = raw[tail_start:]
+            tail_valid = False
+            try:
+                parsed = json.loads(tail.decode("utf-8"))
+                tail_valid = isinstance(parsed, dict)
+            except (UnicodeDecodeError, ValueError):
+                tail_valid = False
+            if tail_valid:
+                handle.seek(0, os.SEEK_END)
+                handle.write(b"\n")
+            else:
+                handle.truncate(tail_start)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def _append_event_locked(
         self,
         record: PackRecord,
         kind: ManifestEventKind,
         detail: dict[str, Any] | None = None,
     ) -> None:
-        """Append and fsync one authoritative event line to the month manifest."""
+        if self._root is None:
+            raise ColdArchiveError("session_archive_dir is unset")
         month_dir = self._month_dir(record.workspace_id, record.month)
-        month_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_durable_dir(self._root, month_dir)
         manifest_path = month_dir / MANIFEST_FILENAME
+        self._sanitize_manifest_tail(manifest_path)
         event: dict[str, Any] = {
             "event": kind,
             "ts": now_epoch(),
@@ -1020,6 +1227,7 @@ class ColdArchive:
                         sid: {"next_position": pos, "archive_revision": rev}
                         for sid, (pos, rev) in record.member_fences.items()
                     },
+                    "member_owned_digests": dict(record.member_owned_digests),
                     "last_activity": record.last_activity,
                     "archived_at": record.archived_at,
                     "packed_at": record.packed_at,
@@ -1040,24 +1248,56 @@ class ColdArchive:
             os.fsync(handle.fileno())
         _fsync_dir(month_dir)
 
+    def append_event(
+        self,
+        record: PackRecord,
+        kind: ManifestEventKind,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Append and fsync one authoritative event line to the month manifest."""
+        with self._publish_lock():
+            self._append_event_locked(record, kind, detail)
+
+    def load_pack_digests(self, record: PackRecord) -> tuple[dict[str, str], frozenset[str]]:
+        """Compute owned-row digests and packed row hashes from a verified pack file."""
+        _header, raw_rows, _blobs, _trailer = _parse_pack_file(
+            record.path, expected_sha256=record.sha256
+        )
+        return compute_digests_from_table_rows(raw_rows, record.member_ids)
+
     def _iter_month_dirs(self, workspace_id: int) -> list[tuple[str, Path]]:
-        if self._root is None:
+        ws_dir = self._safe_ws_dir(workspace_id)
+        if ws_dir is None:
             return []
-        ws_dir = self._root / f"w{workspace_id}"
-        if not ws_dir.is_dir():
-            return []
+        ws_resolved = ws_dir.resolve()
         found: list[tuple[str, Path]] = []
         for entry in ws_dir.iterdir():
-            if entry.is_dir() and _MONTH_RE.fullmatch(entry.name):
-                found.append((entry.name, entry))
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if not _MONTH_RE.fullmatch(entry.name):
+                continue
+            if not entry.resolve().is_relative_to(ws_resolved):
+                continue
+            found.append((entry.name, entry))
         found.sort(key=lambda pair: pair[0], reverse=True)
         return found
 
     def _read_manifest_records(
         self, workspace_id: int, month: str, month_dir: Path
     ) -> list[PackRecord]:
+        ws_dir = self._safe_ws_dir(workspace_id)
+        if ws_dir is None:
+            return []
+        ws_resolved = ws_dir.resolve()
+        if month_dir.is_symlink() or not month_dir.is_dir():
+            return []
+        month_resolved = month_dir.resolve()
+        if not month_resolved.is_relative_to(ws_resolved):
+            return []
         manifest_path = month_dir / MANIFEST_FILENAME
-        if not manifest_path.is_file():
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return []
+        if not manifest_path.resolve().is_relative_to(month_resolved):
             return []
         by_gen: dict[str, dict[str, Any]] = {}
         order: list[str] = []
@@ -1072,9 +1312,30 @@ class ColdArchive:
                 continue
             if not isinstance(ev, dict):
                 continue
+            # Reject records whose embedded scope does not match the directory scope.
+            ev_ws = ev.get("workspace_id")
+            if isinstance(ev_ws, bool) or not isinstance(ev_ws, int) or ev_ws != workspace_id:
+                continue
+            ev_month = ev.get("month")
+            if ev_month is not None and ev_month != month:
+                continue
             kind = ev.get("event")
             gen = ev.get("generation")
+            if isinstance(gen, str):
+                if (
+                    not gen
+                    or "/" in gen
+                    or "\\" in gen
+                    or gen in (".", "..")
+                    or Path(gen).name != gen
+                ):
+                    continue
             if kind == "packed" and isinstance(gen, str):
+                gen_path = month_dir / gen
+                if gen_path.is_symlink():
+                    continue
+                if gen_path.exists() and not gen_path.resolve().is_relative_to(month_resolved):
+                    continue
                 fences_raw = ev.get("member_fences") or {}
                 fences: dict[str, tuple[int | None, int]] = {}
                 if isinstance(fences_raw, dict):
@@ -1084,12 +1345,18 @@ class ColdArchive:
                                 fval.get("next_position"),
                                 int(fval.get("archive_revision") or 0),
                             )
+                digests_raw = ev.get("member_owned_digests") or {}
+                digests: dict[str, str] = (
+                    {str(k): str(v) for k, v in digests_raw.items() if isinstance(v, str)}
+                    if isinstance(digests_raw, dict)
+                    else {}
+                )
                 by_gen[gen] = {
-                    "workspace_id": int(ev.get("workspace_id", workspace_id)),
+                    "workspace_id": workspace_id,
                     "root_id": str(ev.get("root_id", "")),
                     "month": month,
                     "generation": gen,
-                    "path": month_dir / gen,
+                    "path": gen_path,
                     "sha256": str(ev.get("sha256", "")),
                     "size_bytes": int(ev.get("size_bytes", 0)),
                     "title": str(ev.get("title", "")),
@@ -1105,6 +1372,8 @@ class ColdArchive:
                     "status": "packed",
                     "deleted_member_ids": (),
                     "surviving_member_ids": (),
+                    "member_owned_digests": digests,
+                    "packed_row_hashes": frozenset(),
                 }
                 if gen not in order:
                     order.append(gen)
@@ -1153,6 +1422,7 @@ class ColdArchive:
 
     def months(self, workspace_id: int) -> list[MonthSummary]:
         """List every cold-archive month present for *workspace_id*, newest first."""
+        self.verify_identity_for_read()
         summaries: list[MonthSummary] = []
         for month, month_dir in self._iter_month_dirs(workspace_id):
             records = self._read_manifest_records(workspace_id, month, month_dir)
@@ -1192,6 +1462,7 @@ class ColdArchive:
 
     def month_trees(self, workspace_id: int, month: str) -> list[ColdTreeSummary]:
         """List cold trees stored in *month* for *workspace_id*."""
+        self.verify_identity_for_read()
         validate_month_key(month)
         month_dir = self._month_dir(workspace_id, month)
         records = self._read_manifest_records(workspace_id, month, month_dir)
@@ -1231,15 +1502,31 @@ class ColdArchive:
         trees.sort(key=lambda t: (t.last_activity, t.root_id), reverse=True)
         return trees
 
+    @staticmethod
+    def _row_belongs_to_restore_plan(
+        table_name: str,
+        row: Mapping[str, Any],
+        supplied_members: set[str],
+    ) -> bool:
+        """Return whether *row* belongs to an absent member supplied by this generation."""
+        rule = SESSION_TABLES[table_name]
+        if len(rule.selectors) == 1:
+            raw_sid = row.get(rule.selectors[0])
+            if not isinstance(raw_sid, str) or not raw_sid:
+                return False
+            return normalize_root_id(raw_sid) in supplied_members
+        # Multi-selector owned (cli_release_intents) and shared tables: restore only
+        # rows referencing at least one member actually restored from this generation.
+        for col_name in rule.selectors:
+            raw_sid = row.get(col_name)
+            if isinstance(raw_sid, str) and raw_sid:
+                if normalize_root_id(raw_sid) in supplied_members:
+                    return True
+        return False
+
     def restore_tree(self, workspace_id: int, root_id: str) -> RestoreResult:
         """Restore absent members of *root_id* in *workspace_id* from its cold packs."""
-        if self._store.is_split_conversation_db:
-            raise OmnigentError(
-                "Cold archive restore is not supported with a separate conversation database.",
-                code=ErrorCode.CONFLICT,
-            )
-        if self._root is None:
-            raise OmnigentError("Cold archive is not configured.", code=ErrorCode.NOT_FOUND)
+        pinned_archive_id = self.verify_identity_for_read()
         norm_root = normalize_root_id(root_id)
         all_gens = self.generations(workspace_id, norm_root)
         if not all_gens:
@@ -1273,14 +1560,42 @@ class ColdArchive:
                 code=ErrorCode.CONFLICT,
             )
 
+        # Choose one supplying generation per absent member: prefer the newest generation
+        # that actually deleted the member, falling back to the newest generation containing it.
+        member_supplier: dict[str, PackRecord] = {}
+        for mid in absent_members:
+            for rec in relevant_gens:
+                if (rec.status in ("deleted", "restored") and mid in rec.member_ids) or (
+                    rec.status == "interrupted" and mid in rec.deleted_member_ids
+                ):
+                    member_supplier[mid] = rec
+                    break
+            if mid not in member_supplier:
+                for rec in relevant_gens:
+                    if mid in rec.member_ids:
+                        member_supplier[mid] = rec
+                        break
+
+        needed_gen_names = {rec.generation for rec in member_supplier.values()}
+        selected_gens = [rec for rec in relevant_gens if rec.generation in needed_gen_names]
+        if not selected_gens:
+            raise OmnigentError(
+                f"No restorable pack generations found for absent members of {norm_root}.",
+                code=ErrorCode.NOT_FOUND,
+            )
+
         current_rev = _current_alembic_revision(self._store.engine)
         parsed_generations: list[
             tuple[PackRecord, dict[str, list[dict[str, Any]]], dict[str, bytes | None]]
         ] = []
         upgraded_from: str | None = None
 
-        # Verify every generation's checksum and Alembic compatibility BEFORE any write.
-        for rec in relevant_gens:
+        # Verify every selected generation's checksum, scope, and Alembic compatibility first.
+        for rec in selected_gens:
+            if rec.path.is_symlink():
+                raise OmnigentError(
+                    f"Refusing symlink pack file: {rec.generation}", code=ErrorCode.CONFLICT
+                )
             try:
                 header, raw_rows, blobs, _trailer = _parse_pack_file(
                     rec.path, expected_sha256=rec.sha256
@@ -1290,6 +1605,18 @@ class ColdArchive:
             if int(header.get("workspace_id", -1)) != workspace_id:
                 raise OmnigentError(
                     "Pack workspace mismatch.",
+                    code=ErrorCode.CONFLICT,
+                )
+            header_root = header.get("root_id")
+            if not isinstance(header_root, str) or normalize_root_id(header_root) != norm_root:
+                raise OmnigentError(
+                    "Pack root session mismatch.",
+                    code=ErrorCode.CONFLICT,
+                )
+            header_archive_id = header.get("archive_id")
+            if isinstance(header_archive_id, str) and header_archive_id != pinned_archive_id:
+                raise OmnigentError(
+                    "Pack archive identity does not match this database.",
                     code=ErrorCode.CONFLICT,
                 )
             pack_rev = str(header.get("alembic_revision") or "")
@@ -1319,11 +1646,23 @@ class ColdArchive:
                     ]
             parsed_generations.append((rec, typed_rows, blobs))
 
-        # Write blobs first (harmless if DB commit later fails).
+        # Write blobs referenced only by absent members supplied by each generation.
         missing_blobs: set[str] = set()
         written_blobs: set[str] = set()
-        for _rec, _typed_rows, blobs in parsed_generations:
-            for key, blob_bytes in blobs.items():
+        for rec, typed_rows, blobs in parsed_generations:
+            supplied_for_rec = {
+                mid
+                for mid, supplier in member_supplier.items()
+                if supplier.generation == rec.generation
+            }
+            needed_blob_keys = {
+                str(row.get("blob_key") or row.get("id"))
+                for row in typed_rows.get("files", ())
+                if (row.get("blob_key") or row.get("id"))
+                and self._row_belongs_to_restore_plan("files", row, supplied_for_rec)
+            }
+            for key in sorted(needed_blob_keys):
+                blob_bytes = blobs.get(key)
                 if blob_bytes is None:
                     missing_blobs.add(key)
                     continue
@@ -1333,16 +1672,40 @@ class ColdArchive:
                     self._artifact_store.put(key, blob_bytes)
                 written_blobs.add(key)
 
-        # Insert absent rows across all generations in ONE database transaction.
+        # Insert planned absent rows across selected generations in ONE database transaction,
+        # rechecking live membership at write time so concurrent restores cannot collide.
         inserted_members: list[str] = []
-        skipped_live_members = sorted(live_members)
         fts_rows: list[tuple[str, str, str]] = []
+        skipped_live_members: list[str] = []
 
         with (
             workspace_scope(workspace_id),
             self._session_maker("cold_archive_restore_tree") as session,
         ):
-            for _rec, typed_rows, _blobs in parsed_generations:
+            live_now_rows = session.scalars(
+                select(SqlConversation.id).where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.id.in_(all_packed_members),
+                )
+            ).all()
+            live_now = {normalize_root_id(sid) for sid in live_now_rows}
+            to_restore_now = {m for m in absent_members if m not in live_now}
+            if not to_restore_now:
+                raise OmnigentError(
+                    "Session tree is already restored.",
+                    code=ErrorCode.CONFLICT,
+                )
+            skipped_live_members = sorted(live_now)
+
+            for rec, typed_rows, _blobs in parsed_generations:
+                supplied_now = {
+                    mid
+                    for mid in to_restore_now
+                    if member_supplier.get(mid) is not None
+                    and member_supplier[mid].generation == rec.generation
+                }
+                if not supplied_now:
+                    continue
                 for table_name in PACKED_TABLE_ORDER:
                     rows_list = typed_rows.get(table_name)
                     if not rows_list:
@@ -1350,6 +1713,10 @@ class ColdArchive:
                     table = table_for_name(table_name)
                     pk_cols = list(table.primary_key.columns)
                     for row_dict in rows_list:
+                        if not self._row_belongs_to_restore_plan(
+                            table_name, row_dict, supplied_now
+                        ):
+                            continue
                         row_to_insert = dict(row_dict)
                         # Enforce caller workspace scope on every restored row.
                         if "workspace_id" in table.c:
@@ -1388,16 +1755,23 @@ class ColdArchive:
                 insert_fts_bulk(session, fts_rows)
 
         used_gens = [rec.generation for rec, _, _ in parsed_generations]
-        latest_record = relevant_gens[0]
-        self.append_event(
-            latest_record,
-            "restored",
-            {
-                "generations": used_gens,
-                "inserted_member_ids": inserted_members,
-                "skipped_live_member_ids": skipped_live_members,
-            },
-        )
+        latest_record = selected_gens[0]
+        try:
+            self.append_event(
+                latest_record,
+                "restored",
+                {
+                    "generations": used_gens,
+                    "inserted_member_ids": inserted_members,
+                    "skipped_live_member_ids": skipped_live_members,
+                },
+            )
+        except OSError:
+            _logger.warning(
+                "Restored tree %s from read-only or unwritable archive; skipping manifest event",
+                norm_root,
+                exc_info=True,
+            )
         return RestoreResult(
             workspace_id=workspace_id,
             root_id=norm_root,
@@ -1407,31 +1781,3 @@ class ColdArchive:
             generations_used=used_gens,
             upgraded_from_revision=upgraded_from,
         )
-
-
-def serialize_pack_record(record: PackRecord) -> dict[str, Any]:
-    """Serialize *record* for JSON APIs."""
-    return {
-        "workspace_id": record.workspace_id,
-        "root_id": record.root_id,
-        "month": record.month,
-        "generation": record.generation,
-        "sha256": record.sha256,
-        "size_bytes": record.size_bytes,
-        "title": record.title,
-        "member_ids": list(record.member_ids),
-        "last_activity": record.last_activity,
-        "archived_at": record.archived_at,
-        "packed_at": record.packed_at,
-        "alembic_revision": record.alembic_revision,
-        "table_counts": record.table_counts,
-        "blob_count": record.blob_count,
-        "missing_blob_count": record.missing_blob_count,
-        "status": record.status,
-    }
-
-
-def iterate_pack_records(archive: ColdArchive, workspace_id: int) -> Iterable[PackRecord]:
-    """Yield every manifest record in *workspace_id* across all months."""
-    for month, month_dir in archive._iter_month_dirs(workspace_id):
-        yield from archive._read_manifest_records(workspace_id, month, month_dir)

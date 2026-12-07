@@ -98,7 +98,9 @@ def _state_payload(retention: SessionRetention, workspace_id: int) -> dict[str, 
         effective_state = "running"
 
     month_summaries = (
-        [asdict(m) for m in archive.months(workspace_id)] if archive_dir is not None else []
+        [asdict(m) for m in archive.months(workspace_id)]
+        if archive_dir is not None and archive.identity_matches_for_read()
+        else []
     )
     return {
         "object": "session_archive",

@@ -14,6 +14,7 @@ import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -24,6 +25,7 @@ from omnigent.harness_plugins import harness_capabilities
 from omnigent.harnesses.antigravity_native import bridge as agy_bridge
 from omnigent.harnesses.codex_native import bridge as codex_bridge
 from omnigent.harnesses.codex_native.main import _ensure_local_codex_resume_rollout
+from omnigent.harnesses.hermes_native import bridge as hermes_bridge
 from omnigent.harnesses.opencode_native import bridge as opencode_bridge
 from omnigent.harnesses.pi_native import bridge as pi_bridge
 from omnigent.harnesses.pi_native.resume import ensure_local_pi_resume_session
@@ -161,12 +163,13 @@ async def test_opencode_native_prunes_at_30d_and_rehydrates_from_server_transcri
     assert opencode_bridge.prune_orphaned_bridge_dirs() == 1
     assert not bridge_dir.exists()
 
-    # When the local OpenCode DB is gone, get_session returns None -> fresh session + rehydrate.
-    rehydrated = AsyncMock()
-    monkeypatch.setattr(orchestration, "_rehydrate_opencode_session_from_transcript", rehydrated)
+    # When the local OpenCode DB is gone, get_session returns None -> fresh session + real
+    # _rehydrate_opencode_session_from_transcript fetches server items and calls seed_context.
+    seed_context = AsyncMock()
     fake_client = SimpleNamespace(
         get_session=AsyncMock(return_value=None),
         create_session=AsyncMock(return_value=SimpleNamespace(id="ses_rehydrated_1")),
+        seed_context=seed_context,
     )
     launch_cfg = SimpleNamespace(
         external_session_id="ses_expired_old",
@@ -174,8 +177,8 @@ async def test_opencode_native_prunes_at_30d_and_rehydrates_from_server_transcri
     )
     async with _mock_history_client(_sample_items()) as server_client:
         resolved = await orchestration._resolve_opencode_session(
-            client=fake_client,
-            launch_config=launch_cfg,
+            client=cast(Any, fake_client),
+            launch_config=cast(Any, launch_cfg),
             omnigent_session_id=session_id,
             workspace="/opt/work/omnigent/fork/wt",
             server_client=server_client,
@@ -183,7 +186,12 @@ async def test_opencode_native_prunes_at_30d_and_rehydrates_from_server_transcri
             fresh=False,
         )
     assert resolved == "ses_rehydrated_1"
-    rehydrated.assert_awaited_once()
+    seed_context.assert_awaited_once()
+    assert seed_context.await_args is not None
+    seeded_session_id, seeded_text = seed_context.await_args.args
+    assert seeded_session_id == "ses_rehydrated_1"
+    assert "hello before expiry" in seeded_text
+    assert "reply preserved on server" in seeded_text
 
 
 def test_antigravity_native_lacks_server_replay_and_keeps_70d_window(
@@ -212,5 +220,33 @@ def test_antigravity_native_lacks_server_replay_and_keeps_70d_window(
     os.utime(m71, (age_71d, age_71d))
 
     assert agy_bridge.prune_orphaned_bridge_dirs() == 1
+    assert bridge_40d.exists()
+    assert not bridge_71d.exists()
+
+
+def test_hermes_native_keeps_70d_window_without_server_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert hermes_bridge._ORPHAN_RETENTION_SECONDS == 70 * 24 * 60 * 60
+
+    root = tmp_path / "hermes-native"
+    monkeypatch.setattr(hermes_bridge, "_BRIDGE_ROOT", root)
+    monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: False)
+
+    bridge_40d = root / "bridge_40d"
+    bridge_40d.mkdir(parents=True)
+    m40 = bridge_40d / native_bridge_common.OWNER_PID_FILENAME
+    m40.write_text("999999", encoding="utf-8")
+    age_40d = time.time() - 40 * 24 * 60 * 60
+    os.utime(m40, (age_40d, age_40d))
+
+    bridge_71d = root / "bridge_71d"
+    bridge_71d.mkdir(parents=True)
+    m71 = bridge_71d / native_bridge_common.OWNER_PID_FILENAME
+    m71.write_text("999999", encoding="utf-8")
+    age_71d = time.time() - 71 * 24 * 60 * 60
+    os.utime(m71, (age_71d, age_71d))
+
+    assert hermes_bridge.prune_orphaned_bridge_dirs() == 1
     assert bridge_40d.exists()
     assert not bridge_71d.exists()

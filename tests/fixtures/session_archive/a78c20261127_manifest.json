@@ -6,13 +6,15 @@
   "blob_key": "55555555555555555555555555555555",
   "alembic_revision": "a78c20261127",
   "month": "2025-09",
-  "sha256": "00eb529776067c23158bcbc53ff2a02a60bdb9a8b6192d32af94cefa0abddc24",
-  "size_bytes": 1161,
+  "sha256": "d9aa6efb1156cd2684a3737c27e58ed4e39c5823b92fc4a643d4b1038cf9c9ba",
+  "size_bytes": 1481,
   "table_counts": {
     "conversations": 2,
     "conversation_items": 1,
     "conversation_labels": 1,
     "omnigent_conversation_metadata": 1,
-    "files": 1
-  }
+    "files": 1,
+    "session_startups": 1
+  },
+  "startup_id": "66666666666666666666666666666666"
 }

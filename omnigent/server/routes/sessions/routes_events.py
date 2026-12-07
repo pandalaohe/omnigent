@@ -7877,6 +7877,7 @@ def register_events_routes(
         delete_branch: bool = False,
         capture_logs: bool = False,
         user_id: str | None = None,
+        retention_guard: Any | None = None,
     ) -> ConversationDeleted:
         """Delete after caller authorization; also used by the retention job."""
         claim_token = secrets.token_hex(16)
@@ -7885,12 +7886,17 @@ def register_events_routes(
         if current_task is not None:
             current_task.add_done_callback(lambda _task: delete_lease.schedule_release())
         claim_now = int(time.time())
+        claim_kwargs: dict[str, Any] = {
+            "claimed_at": claim_now,
+            "stale_before": claim_now - DELETION_CLAIM_STALE_AFTER_S,
+        }
+        if retention_guard is not None:
+            claim_kwargs["retention_guard"] = retention_guard
         claim_result = await delete_lease.to_thread(
             conversation_store.claim_conversation_deletion,
             session_id,
             claim_token,
-            claimed_at=claim_now,
-            stale_before=claim_now - DELETION_CLAIM_STALE_AFTER_S,
+            **claim_kwargs,
         )
         if claim_result == "not_found":
             await delete_lease.release()
@@ -8001,7 +8007,12 @@ def register_events_routes(
                 conversation_store, session_id
             )
             try:
-                deleted = await conversation_store.delete_conversation(session_id)
+                if retention_guard is not None:
+                    deleted = await conversation_store.delete_conversation(
+                        session_id, retention_guard=retention_guard
+                    )
+                else:
+                    deleted = await conversation_store.delete_conversation(session_id)
             except Exception:  # The store commits the conversation before cleaning metadata.
                 if await asyncio.to_thread(conversation_store.get_conversation, session_id):
                     raise

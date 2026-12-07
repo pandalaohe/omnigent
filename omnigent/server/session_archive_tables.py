@@ -8,7 +8,9 @@ dispositions from this module.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import hashlib
+import json
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -26,9 +28,44 @@ from omnigent.db.db_models import (
     SqlSubtreeCancelTarget,
     uuid_to_bytes,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 
 TableDisposition = Literal["owned", "shared", "reference", "stays"]
 TableBase = Literal["conversation", "omnigent"]
+
+CONVERSATION_TRANSIENT_CLAIM_COLUMNS: frozenset[str] = frozenset(
+    {
+        "deletion_claim_token",
+        "deletion_claimed_at",
+        "archive_close_claim_token",
+        "archive_close_claimed_at",
+    }
+)
+
+
+class RetentionGuardError(OmnigentError):
+    """Raised when a retention deletion guard detects concurrent state drift."""
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(
+            message or f"Session retention guard failed: {reason}",
+            code=ErrorCode.CONFLICT,
+        )
+
+
+@dataclass(frozen=True)
+class RetentionDeleteGuard:
+    """Fences, membership, and owned-row digests enforced inside deletion."""
+
+    root_id: str
+    expected_subtree_ids: frozenset[str]
+    remaining_member_ids: tuple[str, ...]
+    expected_fences: dict[str, tuple[int | None, int]]
+    expected_archived_at: int
+    cutoff: int
+    expected_owned_digest: str
+    packed_row_hashes: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -83,7 +120,7 @@ SESSION_TABLES: dict[str, TableRule] = {
         skip_active_cancel=True,
     ),
     "subtree_cancel_targets": TableRule(
-        selectors=("root_id", "target_id", "owner_id"),
+        selectors=("root_id", "target_id", "parent_id", "owner_id"),
         disposition="shared",
         base="conversation",
         skip_active_cancel=True,
@@ -393,6 +430,105 @@ def _delete_shared_table_rows(
     return deleted
 
 
+def _canonical_encode_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if isinstance(value, (bytes, bytearray)):
+        return {"$b": bytes(value).hex()}
+    if isinstance(value, dict):
+        return {str(k): _canonical_encode_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_encode_value(item) for item in value]
+    return value
+
+
+def canonical_row_hash(table_name: str, row: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest for one packed table row.
+
+    Transient deletion/archive-close claim columns on ``conversations`` are
+    excluded so acquiring a deletion claim does not perturb the packed digest.
+    """
+    cleaned: dict[str, Any] = {}
+    for key, value in row.items():
+        if table_name == "conversations" and key in CONVERSATION_TRANSIENT_CLAIM_COLUMNS:
+            continue
+        cleaned[key] = _canonical_encode_value(value)
+    payload = f"{table_name}\0" + json.dumps(
+        cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def combine_row_hashes(hashes: Sequence[str]) -> str:
+    """Combine a multiset of canonical row hashes into one order-independent digest."""
+    joined = "\n".join(sorted(hashes))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def compute_digests_from_table_rows(
+    table_rows: Mapping[str, Sequence[Mapping[str, Any]]],
+    member_ids: Sequence[str],
+) -> tuple[dict[str, str], frozenset[str]]:
+    """Compute per-member single-selector digests and all packed row hashes."""
+    norm_members = [_normalize_id(sid) for sid in member_ids]
+    per_member: dict[str, list[str]] = {sid: [] for sid in norm_members}
+    all_hashes: set[str] = set()
+    for table_name in PACKED_TABLE_ORDER:
+        rule = SESSION_TABLES[table_name]
+        rows = table_rows.get(table_name)
+        if not rows:
+            continue
+        single_selector = rule.selectors[0] if len(rule.selectors) == 1 else None
+        for row in rows:
+            row_hash = canonical_row_hash(table_name, dict(row))
+            all_hashes.add(row_hash)
+            if single_selector is not None:
+                raw_sid = row.get(single_selector)
+                if isinstance(raw_sid, str) and raw_sid:
+                    norm_sid = _normalize_id(raw_sid)
+                    if norm_sid in per_member:
+                        per_member[norm_sid].append(row_hash)
+    digests = {sid: combine_row_hashes(hashes) for sid, hashes in per_member.items()}
+    return digests, frozenset(all_hashes)
+
+
+def verify_session_rows_against_guard(
+    session: Session,
+    workspace_id: int,
+    session_id: str,
+    guard: RetentionDeleteGuard,
+    *,
+    lock_rows: bool,
+) -> None:
+    """Verify every packed table row for *session_id* matches *guard* inside a transaction."""
+    live_single_hashes: list[str] = []
+    for table_name in PACKED_TABLE_ORDER:
+        rule = SESSION_TABLES[table_name]
+        table = table_for_name(table_name)
+        stmt = select(table).where(table_match_predicate(table, rule, workspace_id, [session_id]))
+        if lock_rows:
+            stmt = stmt.with_for_update()
+        rows = session.execute(stmt).mappings().all()
+        is_single = len(rule.selectors) == 1
+        for row in rows:
+            row_hash = canonical_row_hash(table_name, dict(row))
+            if is_single:
+                live_single_hashes.append(row_hash)
+            elif row_hash not in guard.packed_row_hashes:
+                raise RetentionGuardError(
+                    "content_changed",
+                    f"Shared or multi-selector row in {table_name} changed after packing",
+                )
+    actual_digest = combine_row_hashes(live_single_hashes)
+    if actual_digest != guard.expected_owned_digest:
+        raise RetentionGuardError(
+            "content_changed",
+            f"Owned rows for session {session_id} changed after packing",
+        )
+
+
 def delete_conversation_base_rows(
     ap_sess: Session,
     workspace_id: int,
@@ -402,13 +538,23 @@ def delete_conversation_base_rows(
 ) -> None:
     """Delete every ``ConversationBase`` row owned by *subtree_ids* per :data:`SESSION_TABLES`.
 
-    Deletes ``conversations`` first (or after dependent tables, keeping the
-    root row removal explicit when requested) so ``shared`` tables see only
-    surviving sessions as live.
+    Deletes ``conversations`` before ``shared`` tables (including settled
+    ``subtree_cancel_targets``) so shared-row liveness checks see only
+    surviving sessions as live while active cancel operations stay untouched.
     """
     if not subtree_ids:
         return
-    # Settled subtree cancel ops + their targets are deleted before active ops are spared.
+    target_table = table_for_name("subtree_cancel_targets")
+    target_rule = SESSION_TABLES["subtree_cancel_targets"]
+    candidate_targets = (
+        ap_sess.execute(
+            select(target_table).where(
+                table_match_predicate(target_table, target_rule, workspace_id, subtree_ids)
+            )
+        )
+        .mappings()
+        .all()
+    )
     settled_ops = ap_sess.execute(
         select(SqlSubtreeCancelOp.root_id, SqlSubtreeCancelOp.root_generation).where(
             SqlSubtreeCancelOp.workspace_id == workspace_id,
@@ -416,23 +562,21 @@ def delete_conversation_base_rows(
             SqlSubtreeCancelOp.state != "active",
         )
     ).all()
-    for settled_root_id, settled_root_gen in settled_ops:
-        ap_sess.execute(
-            delete(SqlSubtreeCancelTarget).where(
-                SqlSubtreeCancelTarget.workspace_id == workspace_id,
-                SqlSubtreeCancelTarget.root_id == settled_root_id,
-                SqlSubtreeCancelTarget.root_generation == settled_root_gen,
-            )
-        )
-        ap_sess.execute(
-            delete(SqlSubtreeCancelOp).where(
+    target_op_roots = {
+        str(row["root_id"]) for row in candidate_targets if isinstance(row.get("root_id"), str)
+    }
+    active_ops: set[tuple[str, int]] = set()
+    if target_op_roots:
+        for active_root_id, active_root_gen in ap_sess.execute(
+            select(SqlSubtreeCancelOp.root_id, SqlSubtreeCancelOp.root_generation).where(
                 SqlSubtreeCancelOp.workspace_id == workspace_id,
-                SqlSubtreeCancelOp.root_id == settled_root_id,
-                SqlSubtreeCancelOp.root_generation == settled_root_gen,
+                SqlSubtreeCancelOp.root_id.in_(list(target_op_roots)),
+                SqlSubtreeCancelOp.state == "active",
             )
-        )
+        ).all():
+            active_ops.add((_normalize_id(active_root_id), int(active_root_gen)))
 
-    # Owned conversation-base tables (except conversations and cancel tables handled above).
+    # Owned conversation-base tables (except conversations and cancel tables).
     for name, rule in SESSION_TABLES.items():
         if rule.base != "conversation" or rule.disposition != "owned":
             continue
@@ -476,6 +620,61 @@ def delete_conversation_base_rows(
             )
         ).all()
         return {_normalize_id(sid) for sid in rows}
+
+    # Settled subtree_cancel_targets obey the shared-row liveness predicate across all refs.
+    ops_to_check: set[tuple[str, int]] = {
+        (str(settled_root_id), int(settled_root_gen))
+        for settled_root_id, settled_root_gen in settled_ops
+    }
+    if candidate_targets:
+        settled_targets = [
+            row
+            for row in candidate_targets
+            if (_normalize_id(str(row["root_id"])), int(row["root_generation"])) not in active_ops
+        ]
+        if settled_targets:
+            ref_candidates: set[str] = set()
+            for row in settled_targets:
+                for col in target_rule.selectors:
+                    val = row.get(col)
+                    if isinstance(val, str) and val:
+                        ref_candidates.add(val)
+            live_target_refs = _live_in_ap(ref_candidates)
+            pk_cols = list(target_table.primary_key.columns)
+            for row in settled_targets:
+                still_live = any(
+                    isinstance(row.get(col), str)
+                    and bool(row.get(col))
+                    and _normalize_id(str(row[col])) in live_target_refs
+                    for col in target_rule.selectors
+                )
+                if not still_live:
+                    pk_clause = and_(*(col == row[col.name] for col in pk_cols))
+                    ap_sess.execute(delete(target_table).where(pk_clause))
+                    op_root = str(row["root_id"])
+                    if _normalize_id(op_root) not in live_target_refs:
+                        ops_to_check.add((op_root, int(row["root_generation"])))
+
+    # Delete settled subtree_cancel_ops once their root is gone and no targets remain.
+    for settled_root_id, settled_root_gen in ops_to_check:
+        remaining_target = ap_sess.execute(
+            select(SqlSubtreeCancelTarget.target_id)
+            .where(
+                SqlSubtreeCancelTarget.workspace_id == workspace_id,
+                SqlSubtreeCancelTarget.root_id == settled_root_id,
+                SqlSubtreeCancelTarget.root_generation == settled_root_gen,
+            )
+            .limit(1)
+        ).first()
+        if remaining_target is None:
+            ap_sess.execute(
+                delete(SqlSubtreeCancelOp).where(
+                    SqlSubtreeCancelOp.workspace_id == workspace_id,
+                    SqlSubtreeCancelOp.root_id == settled_root_id,
+                    SqlSubtreeCancelOp.root_generation == settled_root_gen,
+                    SqlSubtreeCancelOp.state != "active",
+                )
+            )
 
     # Shared conversation-base tables (e.g. session_successions).
     for name, rule in SESSION_TABLES.items():

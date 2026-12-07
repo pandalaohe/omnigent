@@ -3246,12 +3246,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         claimed_at: int,
         stale_before: int,
+        retention_guard: Any | None = None,
     ) -> DeletionClaimResult:
         """Claim one unlocked conversation on its database row.
 
         The conditional ``UPDATE`` is the linearization point shared by every
         Server worker.  The correlated label check runs inside that statement,
         so a committed archive lock and an active delete claim cannot both win.
+        When *retention_guard* is supplied, eligibility and expected fences are
+        enforced in the same conditional ``UPDATE``.
         """
         workspace_id = current_workspace_id()
         claim_available = or_(
@@ -3259,17 +3262,53 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversation.deletion_claimed_at.is_(None),
             SqlConversation.deletion_claimed_at < stale_before,
         )
+        conditions: list[Any] = [
+            SqlConversation.workspace_id == workspace_id,
+            SqlConversation.id == conversation_id,
+            claim_available,
+            SqlConversation.archive_locked.is_(False),
+        ]
+        if retention_guard is not None:
+            norm_sid = uuid_to_bytes(conversation_id).hex()
+            norm_root = uuid_to_bytes(retention_guard.root_id).hex()
+            if norm_sid not in retention_guard.expected_fences:
+                from omnigent.server.session_archive_tables import RetentionGuardError
+
+                raise RetentionGuardError("membership_changed")
+            expected_pos, expected_rev = retention_guard.expected_fences[norm_sid]
+            if norm_sid == norm_root:
+                conditions.extend(
+                    [
+                        SqlConversation.archived.is_(True),
+                        SqlConversation.archived_at.is_not(None),
+                        SqlConversation.archived_at == retention_guard.expected_archived_at,
+                        SqlConversation.archived_at < retention_guard.cutoff,
+                    ]
+                )
+            else:
+                conditions.append(
+                    or_(
+                        SqlConversation.archived_at.is_(None),
+                        SqlConversation.archived_at < retention_guard.cutoff,
+                    )
+                )
+            conditions.extend(
+                [
+                    SqlConversation.updated_at < retention_guard.cutoff,
+                    SqlConversation.archive_revision == expected_rev,
+                    (
+                        SqlConversation.next_position.is_(None)
+                        if expected_pos is None
+                        else SqlConversation.next_position == expected_pos
+                    ),
+                ]
+            )
         with self._conv_session("claim_conversation_deletion") as session:
             result = cast(
                 _RowCountResult,
                 session.execute(
                     update(SqlConversation)
-                    .where(
-                        SqlConversation.workspace_id == workspace_id,
-                        SqlConversation.id == conversation_id,
-                        claim_available,
-                        SqlConversation.archive_locked.is_(False),
-                    )
+                    .where(*conditions)
                     .values(
                         deletion_claim_token=token,
                         deletion_claimed_at=claimed_at,
@@ -3281,7 +3320,34 @@ class SqlAlchemyConversationStore(ConversationStore):
             row = session.get(SqlConversation, (workspace_id, conversation_id))
             if row is None:
                 return "not_found"
-            return "locked" if row.archive_locked else "busy"
+            if row.archive_locked:
+                return "locked"
+            if (
+                row.deletion_claim_token is not None
+                and row.deletion_claimed_at is not None
+                and row.deletion_claimed_at >= stale_before
+            ):
+                return "busy"
+            if retention_guard is not None:
+                from omnigent.server.session_archive_tables import RetentionGuardError
+
+                norm_sid = uuid_to_bytes(conversation_id).hex()
+                norm_root = uuid_to_bytes(retention_guard.root_id).hex()
+                if norm_sid == norm_root:
+                    still_expired = (
+                        bool(row.archived)
+                        and row.archived_at == retention_guard.expected_archived_at
+                        and row.archived_at < retention_guard.cutoff
+                        and row.updated_at < retention_guard.cutoff
+                    )
+                else:
+                    still_expired = row.updated_at < retention_guard.cutoff and (
+                        row.archived_at is None or row.archived_at < retention_guard.cutoff
+                    )
+                raise RetentionGuardError(
+                    "fence_mismatch" if still_expired else "tree_no_longer_expired"
+                )
+            return "busy"
 
     def list_pending_archive_closes(self, *, limit: int = 200) -> list[Conversation]:
         """Return bounded durable archive teardown work in stable order."""
@@ -13450,7 +13516,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
     async def delete_conversation(
-        self, conversation_id: str, *, preserve_host_binding: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        preserve_host_binding: str | None = None,
+        retention_guard: Any | None = None,
     ) -> bool:
         """
         Delete a conversation and all of its descendants, cleaning up
@@ -13516,16 +13586,92 @@ class SqlAlchemyConversationStore(ConversationStore):
                 }
             )
 
-        def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str]] | None:
-            row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
-            if not row:
-                return None
-            subtree_ids = subtree_ids_in(ap_sess)
-            if set(subtree_ids) != set(expected_ids):
-                raise OmnigentError(
-                    "Session tree changed during deletion; retry",
-                    code=ErrorCode.CONFLICT,
+        if retention_guard is not None and self._conv_engine is not self._engine:
+            from omnigent.server.session_archive_tables import RetentionGuardError
+
+            raise RetentionGuardError(
+                "split_database",
+                "Guarded retention deletion requires a single shared database.",
+            )
+
+        def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str], bool] | None:
+            workspace_id = current_workspace_id()
+            if retention_guard is not None:
+                from omnigent.server.session_archive_tables import (
+                    RetentionGuardError,
+                    delete_conversation_base_rows,
+                    delete_omnigent_base_rows,
+                    verify_session_rows_against_guard,
                 )
+
+                lock_ids = sorted(set(retention_guard.remaining_member_ids))
+                locked_stmt = (
+                    select(SqlConversation)
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.id.in_(lock_ids),
+                    )
+                    .order_by(SqlConversation.id)
+                )
+                if self._engine.dialect.name != "sqlite":
+                    locked_stmt = locked_stmt.with_for_update()
+                locked_rows = {
+                    uuid_to_bytes(c.id).hex(): c for c in ap_sess.scalars(locked_stmt).all()
+                }
+                norm_target = uuid_to_bytes(conversation_id).hex()
+                if norm_target not in locked_rows:
+                    return None
+                if set(locked_rows.keys()) != {uuid_to_bytes(sid).hex() for sid in lock_ids}:
+                    raise RetentionGuardError("membership_changed")
+
+                norm_root = uuid_to_bytes(retention_guard.root_id).hex()
+                root_conv = locked_rows.get(norm_root)
+                if (
+                    root_conv is None
+                    or not root_conv.archived
+                    or root_conv.archived_at != retention_guard.expected_archived_at
+                    or root_conv.archived_at >= retention_guard.cutoff
+                ):
+                    raise RetentionGuardError("tree_no_longer_expired")
+                for sid_hex, conv_row in locked_rows.items():
+                    if (
+                        conv_row.archive_locked
+                        or conv_row.updated_at >= retention_guard.cutoff
+                        or (
+                            conv_row.archived_at is not None
+                            and conv_row.archived_at >= retention_guard.cutoff
+                        )
+                    ):
+                        raise RetentionGuardError("tree_no_longer_expired")
+                    expected_fence = retention_guard.expected_fences.get(sid_hex)
+                    actual_fence = (conv_row.next_position, int(conv_row.archive_revision or 0))
+                    if expected_fence != actual_fence:
+                        raise RetentionGuardError("fence_mismatch")
+
+                subtree_ids = subtree_ids_in(ap_sess)
+                if {uuid_to_bytes(s).hex() for s in subtree_ids} != (
+                    retention_guard.expected_subtree_ids
+                ):
+                    raise RetentionGuardError("membership_changed")
+
+                # Verify owned & shared rows matching conversation_id under row locks.
+                verify_session_rows_against_guard(
+                    ap_sess,
+                    workspace_id,
+                    conversation_id,
+                    retention_guard,
+                    lock_rows=(self._engine.dialect.name != "sqlite"),
+                )
+            else:
+                row = ap_sess.get(SqlConversation, (workspace_id, conversation_id))
+                if not row:
+                    return None
+                subtree_ids = subtree_ids_in(ap_sess)
+                if set(subtree_ids) != set(expected_ids):
+                    raise OmnigentError(
+                        "Session tree changed during deletion; retry",
+                        code=ErrorCode.CONFLICT,
+                    )
             labels_by_id: dict[str, dict[str, str]] = {}
             for session_id, key, value in ap_sess.execute(
                 select(
@@ -13533,7 +13679,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationLabel.key,
                     SqlConversationLabel.value,
                 ).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.workspace_id == workspace_id,
                     SqlConversationLabel.conversation_id.in_(subtree_ids),
                     SqlConversationLabel.key.in_(
                         (
@@ -13555,25 +13701,54 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             origins = ap_sess.scalars(
                 select(SqlConversationLabel.value).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.workspace_id == workspace_id,
                     SqlConversationLabel.conversation_id.in_(subtree_ids),
                     SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
                 )
             ).all()
             retained_tasks = {
-                continued_sandbox_host_id(task_id, current_workspace_id()): task_id
-                for task_id in origins
+                continued_sandbox_host_id(task_id, workspace_id): task_id for task_id in origins
             }
             delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))
-            from omnigent.server.session_archive_tables import delete_conversation_base_rows
+            from omnigent.server.session_archive_tables import (
+                delete_conversation_base_rows,
+                delete_omnigent_base_rows,
+            )
 
             delete_conversation_base_rows(
                 ap_sess,
-                current_workspace_id(),
+                workspace_id,
                 subtree_ids,
                 root_conversation_id=conversation_id,
             )
-            return subtree_ids, retained_tasks
+            cleaned_omnigent_atomically = False
+            if retention_guard is not None:
+                # Single-DB guarded delete removes owned/shared Omnigent rows and journals
+                # in the same transaction as the guard checks and conversation removal.
+                def _live_in_same_tx(candidates: set[str]) -> set[str]:
+                    if not candidates:
+                        return set()
+                    live_rows = ap_sess.scalars(
+                        select(SqlConversation.id).where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id.in_(list(candidates)),
+                        )
+                    ).all()
+                    return {uuid_to_bytes(sid).hex() for sid in live_rows}
+
+                delete_omnigent_base_rows(
+                    ap_sess,
+                    workspace_id,
+                    subtree_ids,
+                    _live_in_same_tx,
+                    root_conversation_id=conversation_id,
+                    preserve_host_binding=preserve_host_binding,
+                )
+                delete_journal_heads(ap_sess, subtree_ids)
+                while delete_journal_entries_batch(ap_sess, subtree_ids) == JOURNAL_DELETE_BATCH:
+                    pass
+                cleaned_omnigent_atomically = True
+            return subtree_ids, retained_tasks, cleaned_omnigent_atomically
 
         with ExitStack() as host_leases:
             for host_id in host_ids:
@@ -13585,7 +13760,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         if ap_result is None:
             return False
-        subtree_ids, retained_tasks = ap_result
+        subtree_ids, retained_tasks, cleaned_omnigent_atomically = ap_result
 
         def delete_metadata(session: Session, batch_ids: tuple[str, ...]) -> None:
             host_ids = session.scalars(
@@ -13628,14 +13803,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         ).all()
                 return {uuid_to_bytes(sid).hex() for sid in live_rows}
 
-            delete_omnigent_base_rows(
-                session,
-                current_workspace_id(),
-                batch_ids,
-                _live_sessions,
-                root_conversation_id=conversation_id,
-                preserve_host_binding=preserve_host_binding,
-            )
+            if not cleaned_omnigent_atomically:
+                delete_omnigent_base_rows(
+                    session,
+                    current_workspace_id(),
+                    batch_ids,
+                    _live_sessions,
+                    root_conversation_id=conversation_id,
+                    preserve_host_binding=preserve_host_binding,
+                )
 
             for host in hosts:
                 task_id = retained_tasks.get(host.host_id)
@@ -13667,7 +13843,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "delete_conversation_metadata",
                 lambda session, batch=batch_ids: delete_metadata(session, batch),
             )
-        self._delete_session_journals(subtree_ids)
+        if not cleaned_omnigent_atomically:
+            self._delete_session_journals(subtree_ids)
 
         return True
 
