@@ -64,40 +64,6 @@ class TierDecision:
     rule_id: str | None = None
 
 
-class NativeSupportStatus(StrEnum):
-    ATTESTED = "attested_native"
-    FAILED = "failed_native"
-    OUTSIDE = "outside_native_support"
-
-
-@dataclass(frozen=True)
-class NativeCallBinding:
-    scope_id: str
-    installation_id: str
-    registry_generation: str
-    name: str
-    arguments_digest: str
-    tier_revision: int
-
-
-@dataclass(frozen=True)
-class NativeInputSnapshot:
-    path: str
-    resolved_path: str | None
-    sha256: str | None
-
-
-@dataclass(frozen=True)
-class NativeSupport:
-    binding: NativeCallBinding
-    status: NativeSupportStatus
-    action: Literal["ordinary", "read", "control", "delegate"] = "ordinary"
-    reason: str = ""
-    outside_kind: str | None = None
-    inputs: tuple[NativeInputSnapshot, ...] = ()
-    semantics_digest: str = ""
-
-
 @dataclass(frozen=True)
 class ResolvedPath:
     """Final path and type returned by the actual executing host.
@@ -122,17 +88,10 @@ class TrustedHostContext:
     resolver: Callable[[str], ResolvedPath]
     drive_cwds: Mapping[str, str] = field(default_factory=dict)
     environment: Mapping[str, str] = field(default_factory=dict)
-    extension_tools: Mapping[str, str] = field(default_factory=dict)
-    native_tools: Mapping[str, str] = field(default_factory=dict)
-    native_binding: NativeCallBinding | None = None
-    native_support: NativeSupport | None = None
-    local_execution: bool = True
-    registry_tool_name: str | None = None
     acp_bridge_tool_name: str | None = None
     acp_meta_exposure: bool = False
     readable_control_file: tuple[str, str] | None = None  # (owning control, resolved file)
     readable_control_subtrees: tuple[str, ...] = ()
-    allow_builtin_tool_search: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,7 +125,6 @@ class ToolIntent:
     ads_write: str = ""
     gate_fault: str = ""
     unbound_write: bool = False
-    native_status: NativeSupportStatus | None = None
     unseen_tool: bool = False
 
 
@@ -177,6 +135,8 @@ class RelaxedRules:
 
 
 _LEGACY_AG = frozenset(("auto-strict", "auto-standard", "auto-relaxed"))
+PI_PERMISSION_MODES: tuple[PermissionTier, ...] = ("plan", "auto", "full")
+_PI_LEGACY_AUTO = frozenset(("ask", "accept-edits", "omni-auto", *_LEGACY_AG))
 _RELAXED_IDS = (
     "disk-destroy",
     "raw-device-write",
@@ -542,31 +502,6 @@ def _validate_agy_argument_keys(name: str, arguments: Mapping[str, object]) -> N
         seen.add(folded)
 
 
-def plan_visible_tool_names(
-    names: Iterable[str], *, allow_builtin_tool_search: bool = False
-) -> tuple[str, ...]:
-    """Keep only registered, framework-known read/question/control tools.
-
-    This filters the model's tool list; the execution gate still checks every
-    actual call, including direct extension ``executeTool`` calls.
-    """
-    allowed = {
-        *_READ_PATH,
-        *_PI_OPTIONAL_READ_PATH,
-        *_READ_NO_PATH,
-        *({"tool_search"} if allow_builtin_tool_search else ()),
-        *_QUESTION_TOOLS,
-        *_CONTROL_TOOLS,
-        "sys_child_cap",
-        "sys_child_checkin",
-        "sys_schedule",
-        "sys_task",
-        "sys_attention",
-        "sys_digest",
-    }
-    return tuple(dict.fromkeys(name for name in names if name in allowed))
-
-
 _DEVICE = re.compile(r"^(?:\\\\[?.]\\|\\[?.]\\)")
 _WINDOWS_ENV = re.compile(r"%([A-Za-z][A-Za-z0-9_]*)%")
 _ENCODED = re.compile(
@@ -587,11 +522,25 @@ _WRITE_REDIRECTIONS = (">", ">>", ">|", "&>", "&>>", "<>")
 _UNBOUND_DELETE = "A delete needs a bindable target: an unresolved name could delete a tree"
 
 
+def normalize_pi_mode(raw: object, *, legacy: bool = True) -> PermissionTier:
+    """Pi offers plan / auto / full; stored older values read as auto."""
+    if raw is None and legacy:
+        return "auto"
+    if isinstance(raw, str):
+        if raw in PI_PERMISSION_MODES:
+            return raw
+        if raw in _PI_LEGACY_AUTO:
+            return "auto"
+    raise ValueError("Missing permission tier")
+
+
 def normalize_permission_tier(raw: object, *, harness: str, legacy: bool) -> PermissionTier:
     from omnigent.acp_cli_harnesses import is_acp_harness
 
+    if harness in ("pi", "pi-native"):
+        return normalize_pi_mode(raw, legacy=legacy)
     acp = is_acp_harness(harness)
-    if harness not in ("pi", "pi-native", "antigravity-native") and not acp:
+    if harness != "antigravity-native" and not acp:
         raise ValueError("Unknown harness")
     if legacy and raw is None:
         return "ask"
@@ -611,49 +560,6 @@ def load_rules() -> RelaxedRules:
     except (OSError, ValueError):
         signatures = None
     return RelaxedRules(rules, signatures)
-
-
-def _canonical_json(value: object) -> str:
-    """Code-point keys, scalar UTF-8 strings and exact finite binary64 decimals.
-
-    Keep this native proof format paired with native_support.cjs. Authorization
-    leases retain BoundToolCall's separate serialization.
-    """
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        value.encode("utf-8", errors="strict")
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, (int, float)):
-        try:
-            number = float(value)
-        except OverflowError as exc:
-            raise ValueError("Native number is not finite binary64") from exc
-        if not math.isfinite(number) or (isinstance(value, int) and int(number) != value):
-            raise ValueError("Native number is not exact binary64")
-        numerator, denominator = number.as_integer_ratio()
-        if denominator == 1:
-            return str(numerator)
-        places = denominator.bit_length() - 1
-        digits = str(abs(numerator) * 5**places).zfill(places + 1)
-        return ("-" if numerator < 0 else "") + digits[:-places] + "." + digits[-places:]
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_canonical_json(item) for item in value) + "]"
-    if isinstance(value, Mapping) and all(isinstance(key, str) for key in value):
-        return (
-            "{"
-            + ",".join(
-                _canonical_json(key) + ":" + _canonical_json(value[key]) for key in sorted(value)
-            )
-            + "}"
-        )
-    raise ValueError("Native proof requires JSON values")
-
-
-def _native_digest(arguments: Mapping[str, object]) -> str:
-    return hashlib.sha256(_canonical_json(arguments).encode("utf-8")).hexdigest()
 
 
 def _digest(arguments: Mapping[str, object]) -> str:
@@ -989,50 +895,6 @@ def _adapt_unbound_call(
             name, unwrapped = unwrap_meta_call(name, arguments)
             arguments = dict(unwrapped)
         digest = _digest(arguments)
-        native = None
-        try:
-            if (
-                context.native_binding is not None
-                or context.native_support is not None
-                or name in context.native_tools
-            ):
-                from omnigent.permission_tiers.native_support import adapt_native_call
-
-                native = adapt_native_call(name, arguments, digest, context)
-        except (OSError, RuntimeError, TypeError, ValueError):
-            native = ToolIntent(
-                ToolKind.UNKNOWN,
-                name,
-                digest,
-                context,
-                detail="Native support proof could not be checked",
-                native_status=NativeSupportStatus.FAILED,
-            )
-        if native is not None and (
-            context.local_execution or native.native_status == NativeSupportStatus.FAILED
-        ):
-            return native
-        if not context.local_execution:
-            if name == context.registry_tool_name:
-                return ToolIntent(ToolKind.OTHER, name, digest, context, detail="registry-tool")
-            return ToolIntent(
-                ToolKind.UNKNOWN,
-                name,
-                digest,
-                context,
-                status="unknown",
-                native_status=native.native_status if native is not None else None,
-            )
-        if name in context.extension_tools:
-            reason = context.extension_tools[name]
-            return ToolIntent(
-                ToolKind.UNKNOWN if reason else ToolKind.OTHER,
-                name,
-                digest,
-                context,
-                status="unknown" if reason else "ok",
-                detail=reason or "user-extension",
-            )
         if name == "update_steps":
             # AG's native progress tool updates only the current turn's checklist.
             return ToolIntent(ToolKind.OTHER, name, digest, context, detail="framework-control")
@@ -1141,11 +1003,6 @@ def _adapt_unbound_call(
                 source=alternate,
                 target_text=bound_text,
             )
-        if name == "tool_search" and context.allow_builtin_tool_search:
-            if not re.sub(r"[\s\ufeff]+", "", _required_text(arguments, "query")):
-                raise ValueError("Empty tool_search query")
-            _validate_optional_number(arguments, "limit", integer_only=True)
-            return ToolIntent(ToolKind.READ, name, digest, context, detail="tool-search")
         if name in _EDIT_PATH:
             if name in ("write", "sys_os_write") and not isinstance(arguments.get("content"), str):
                 raise ValueError("Missing content")
@@ -5113,12 +4970,9 @@ __all__ = [
     "PERMISSION_TIERS",
     "PERMISSION_TIERS_CAPABILITY",
     "PI_BUILTIN_TOOLS",
+    "PI_PERMISSION_MODES",
     "PI_PERMISSION_TIER_LABEL_KEY",
     "DenialSource",
-    "NativeCallBinding",
-    "NativeInputSnapshot",
-    "NativeSupport",
-    "NativeSupportStatus",
     "PermissionTier",
     "RelaxedRules",
     "ResolvedPath",
@@ -5133,6 +4987,6 @@ __all__ = [
     "format_tier_denial",
     "load_rules",
     "normalize_permission_tier",
-    "plan_visible_tool_names",
+    "normalize_pi_mode",
     "resolve_local_path",
 ]

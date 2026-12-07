@@ -215,6 +215,7 @@ def resolve_reference(
 def _voice_slots(value: dict):
     if value.get("speech_source") == "third":
         yield (
+            "Voice input",
             "Speech to text",
             value.get("speech_connection", ""),
             value.get("speech_row", ""),
@@ -223,6 +224,7 @@ def _voice_slots(value: dict):
     one_step = value.get("speech_source") == "third" and value.get("speech_method") == "chat_audio"
     if not one_step and value.get("mode", "automatic") != "off" and value.get("model"):
         yield (
+            "Voice input",
             "Cleanup",
             value.get("cleanup_connection", "server-llm"),
             value.get("cleanup_row", ""),
@@ -230,10 +232,38 @@ def _voice_slots(value: dict):
         )
 
 
+def _reviewer_slots(value: dict):
+    if value.get("enabled") is not True:
+        return
+    provider = value.get("connection", "")
+    if not isinstance(provider, str) or not provider or provider == "server-llm":
+        return
+    row = value.get("row", "")
+    model = value.get("model", "")
+    if row or model:
+        yield (
+            "Permission reviewer",
+            "Model",
+            provider,
+            row if isinstance(row, str) else "",
+            model if isinstance(model, str) else "",
+        )
+    fallback_row = value.get("fallback_row", "")
+    fallback_model = value.get("fallback_model", "")
+    if fallback_row or fallback_model:
+        yield (
+            "Permission reviewer",
+            "Fallback",
+            provider,
+            fallback_row if isinstance(fallback_row, str) else "",
+            fallback_model if isinstance(fallback_model, str) else "",
+        )
+
+
 def references(store, *, entries: dict | None = None) -> dict:
     entries = _load() if entries is None else entries
     providers: dict[str, set[str]] = {}
-    slots: dict[tuple[str, str], dict[str, set[str]]] = {}
+    slots: dict[tuple[str, str], dict[tuple[str, str], set[str]]] = {}
     legacy: dict[str, set[str]] = {}
     for user, value in store.namespace_values("voice_input") if store is not None else []:
         if not isinstance(value, dict):
@@ -252,19 +282,35 @@ def references(store, *, entries: dict | None = None) -> dict:
         ):
             if not row and model:
                 legacy.setdefault(provider, set()).add(model)
-        for slot, provider, row, model in _voice_slots(value):
+        for feature, slot, provider, row, model in _voice_slots(value):
             providers.setdefault(provider, set()).add(user)
             key, _, _ = resolve_reference(provider, row, model, entries=entries)
             if key:
-                slots.setdefault((provider, key), {}).setdefault(slot, set()).add(user)
+                slots.setdefault((provider, key), {}).setdefault((feature, slot), set()).add(user)
+    for user, value in store.namespace_values("permission_reviewer") if store is not None else []:
+        if not isinstance(value, dict):
+            continue
+        provider = value.get("connection", "")
+        if isinstance(provider, str) and provider and provider != "server-llm":
+            for row, model in (
+                (value.get("row", ""), value.get("model", "")),
+                (value.get("fallback_row", ""), value.get("fallback_model", "")),
+            ):
+                if not row and isinstance(model, str) and model:
+                    legacy.setdefault(provider, set()).add(model)
+        for feature, slot, provider, row, model in _reviewer_slots(value):
+            providers.setdefault(provider, set()).add(user)
+            key, _, _ = resolve_reference(provider, row, model, entries=entries)
+            if key:
+                slots.setdefault((provider, key), {}).setdefault((feature, slot), set()).add(user)
     return {
         "providers": {provider: len(users) for provider, users in providers.items()},
         "rows": {
             key: {
                 "users": len(set().union(*values.values())),
                 "slots": [
-                    {"feature": "Voice input", "slot": slot, "users": len(users)}
-                    for slot, users in values.items()
+                    {"feature": feature, "slot": slot, "users": len(users)}
+                    for (feature, slot), users in values.items()
                 ],
             }
             for key, values in slots.items()

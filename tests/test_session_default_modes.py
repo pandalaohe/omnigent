@@ -15,8 +15,8 @@ from omnigent.session_default_modes import apply_mode, mode_for_concept, mode_va
         ("claude-sdk", ("default", "acceptEdits", "auto", "plan")),
         ("codex-native", ("ask-for-approval", None, "approve-for-me", "read-only")),
         ("codex", ("ask-for-approval", None, "approve-for-me", "read-only")),
-        ("pi", ("ask", "accept-edits", "auto", "plan")),
-        ("pi-native", ("ask", "accept-edits", "auto", "plan")),
+        ("pi", (None, None, "auto", "plan")),
+        ("pi-native", (None, None, "auto", "plan")),
         ("antigravity-native", ("ask", "accept-edits", "auto", "plan")),
     ],
 )
@@ -44,22 +44,14 @@ def test_acp_concepts_only_use_declared_meanings_and_option_order() -> None:
 
 def test_builtin_permission_contexts_and_application() -> None:
     for harness in ("pi", "pi-native"):
-        assert mode_values(harness, "permission", "default") == {
-            "ask",
-            "plan",
-            "accept-edits",
-            "auto",
-            "full",
-        }
-        assert mode_values(harness, "permission", "create") == {
-            "ask",
-            "plan",
-            "accept-edits",
-            "auto",
-            "full",
-        }
+        assert mode_values(harness, "permission", "default") == {"plan", "auto", "full"}
+        assert mode_values(harness, "permission", "create") == {"plan", "auto", "full"}
         assert valid_mode("full", harness, "permission", "default")
         assert apply_mode(harness, "permission", "full", context="default").tier == "full"
+        # Older stored Pi values still validate and apply as auto.
+        for old in ("ask", "accept-edits", "omni-auto"):
+            assert valid_mode(old, harness, "permission", "default")
+            assert apply_mode(harness, "permission", old, context="create").tier == "auto"
     assert mode_values("antigravity-native", "permission", "default") == {
         "ask",
         "plan",

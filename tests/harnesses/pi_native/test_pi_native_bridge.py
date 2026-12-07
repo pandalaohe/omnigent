@@ -420,6 +420,8 @@ def test_write_extension_files_embeds_tools(tmp_path: Path) -> None:
         "grep",
         "find",
         "ls",
+        "bash",
+        "powershell",
         "manage_todo_list",
         "sys_os_read",
     ]
@@ -438,7 +440,15 @@ def test_write_extension_files_defaults_tools_to_empty(tmp_path: Path) -> None:
 
     payload = json.loads(cfg.read_text(encoding="utf-8"))
     assert payload["tools"] == []
-    assert payload["planVisibleTools"] == ["read", "grep", "find", "ls", "manage_todo_list"]
+    assert payload["planVisibleTools"] == [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash",
+        "powershell",
+        "manage_todo_list",
+    ]
 
 
 def test_write_extension_files_replaces_startup_instructions_on_relaunch(tmp_path: Path) -> None:
@@ -853,6 +863,8 @@ def test_write_extension_files_deferred_exposure_and_plan_verification(tmp_path:
         "grep",
         "find",
         "ls",
+        "bash",
+        "powershell",
         "manage_todo_list",
         "tool_search",
         "ask_user_async",

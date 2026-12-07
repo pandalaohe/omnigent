@@ -106,7 +106,9 @@ async def test_canonical_server_client_advertises_protocol_on_native_bootstrap_g
         ("bash", {"command": "echo $HOME"}, True, Verdict.ALLOW),
         ("bash", {"command": "cd src && ls"}, True, Verdict.ALLOW),
         ("bash", {"command": "git reset --hard"}, True, Verdict.ASK),
-        ("bash", {"command": "echo x > ~/.bashrc"}, True, Verdict.ASK),
+        ("bash", {"command": "echo x > ~/.bashrc"}, True, Verdict.ALLOW),
+        ("bash", {"command": "echo x > /etc/hosts"}, True, Verdict.ASK),
+        ("bash", {"command": "gh auth token"}, True, Verdict.ASK),
         ("powershell", {"command": "Get-Date"}, True, Verdict.ALLOW),
         ("powershell", {"command": "git reset --hard"}, True, Verdict.ASK),
         ("powershell", {"command": "Format-Volume -DriveLetter C"}, True, Verdict.ASK),
@@ -130,8 +132,7 @@ async def test_canonical_server_client_advertises_protocol_on_native_bootstrap_g
         ),
         ("sys_os_write", {"path": "/boot/grub.cfg", "content": "fixture"}, False, Verdict.ASK),
         ("sys_os_write", {"path": "../note.txt", "content": "fixture"}, False, Verdict.ALLOW),
-        # Bridged non-local tools reusing Pi built-in names relax under auto (unknown-tool)
-        # while plan/ask still distinguish them from genuine built-ins.
+        # Bridged tools are checked on their final arguments like built-ins.
         ("tool_search", {"query": "session"}, False, Verdict.ALLOW),
         ("grep", {"pattern": "TODO"}, False, Verdict.ALLOW),
     ],
@@ -156,20 +157,17 @@ def test_pi_auto_classifies_native_and_bridged_calls(
     ("tier", "action"),
     [
         ("full", "ALLOW"),
-        ("ask", "ASK"),
-        ("accept-edits", "ASK"),
         ("auto", "ALLOW"),
         ("plan", "DENY"),
+        # Stored older Pi values read as auto.
+        ("ask", "ALLOW"),
+        ("accept-edits", "ALLOW"),
     ],
 )
-def test_pi_remote_registry_tool_uses_shared_tier_classifier(tmp_path, tier, action):
+def test_pi_registry_tool_follows_pi_mode(tmp_path, tier, action):
     runtime = _runtime(tmp_path, tier)
     runtime._harnesses["session-a"] = "pi-native"
-    for local_execution, registry_tool, expected in (
-        (False, True, action),
-        (False, False, "ALLOW" if tier == "auto" else action),
-        (True, True, "ALLOW" if tier == "auto" else action),
-    ):
+    for local_execution, registry_tool in ((False, True), (False, False), (True, True)):
         _, decision = runtime.inspect(
             "session-a",
             call_id=f"{local_execution}:{registry_tool}",
@@ -179,9 +177,7 @@ def test_pi_remote_registry_tool_uses_shared_tier_classifier(tmp_path, tier, act
             local_execution=local_execution,
             registry_tool=registry_tool,
         )
-        assert decision.action.value == expected
-        if tier == "auto" and not (not local_execution and registry_tool):
-            assert decision.reason == "relaxed-auto:unknown-tool"
+        assert decision.action.value == action
 
 
 def test_ag_and_acp_are_not_regated_by_permission_runtime(tmp_path: Path) -> None:

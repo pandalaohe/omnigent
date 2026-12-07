@@ -1113,11 +1113,12 @@ def _builtin_description(harness: str, entry_id: str) -> str:
             "full": "Skip tier approvals and rules",
         },
         "pi-native": {
-            "ask": "Ask before each tool call",
-            "plan": "Planning and read-only tools only",
-            "accept-edits": "Approve workspace edits automatically; ask for other actions",
-            "auto": "Allow tools by default and ask on severe-risk actions; no OS sandbox",
-            "full": "Skip tier approvals and rules",
+            "plan": "Read-only tools only; other calls are refused",
+            "auto": (
+                "Allow tools by default; the auto reviewer, then you, decide severe-risk calls;"
+                " no OS sandbox"
+            ),
+            "full": "No permission checks; policies still apply",
         },
         "cursor-native": {
             "default": "Normal agent mode; prompts before running commands",
@@ -2010,3 +2011,15 @@ def agent_controls_snapshot(
             name: sorted(group) for name, group in sorted(provider_groups.items())
         }
     return payload
+
+
+def effective_permission_concept(
+    harness: str | None,
+    tier: str,
+    document: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the effective permission concept (e.g. ``omni-automatic``) for *harness* + *tier*."""
+    if not harness or not tier:
+        return None
+    entry = effective_controls(harness, document).entry_for(tier)
+    return entry.concept if entry is not None else None

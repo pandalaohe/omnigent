@@ -3580,7 +3580,7 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             "tiered": {
                 "agent": pi_agent["id"],
                 "model": "test-model",
-                "permissionTier": "accept-edits",
+                "permissionTier": "plan",
             },
             "default": {"agent": pi_agent["id"], "model": "test-model"},
             "invalid": {
@@ -3604,9 +3604,9 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
     )
     assert from_link.status_code == 201, from_link.text
     body_link = from_link.json()
-    assert body_link["permission_tier"] == "accept-edits"
+    assert body_link["permission_tier"] == "plan"
     assert body_link["permission_tier_source"] == "link"
-    assert body_link["session_choice"]["permissionTier"] == "accept-edits"
+    assert body_link["session_choice"]["permissionTier"] == "plan"
     assert body_link["session_choice"]["permissionTierSource"] == "link"
 
     # 2. Explicit permission_tier wins over link permissionTier.
@@ -3616,14 +3616,14 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
         json={
             "parent_session_id": env.parent.id,
             "work_type": "tiered",
-            "permission_tier": "plan",
+            "permission_tier": "auto",
         },
     )
     assert from_explicit.status_code == 201, from_explicit.text
     body_explicit = from_explicit.json()
-    assert body_explicit["permission_tier"] == "plan"
+    assert body_explicit["permission_tier"] == "auto"
     assert body_explicit["permission_tier_source"] == "explicit"
-    assert body_explicit["session_choice"]["permissionTier"] == "plan"
+    assert body_explicit["session_choice"]["permissionTier"] == "auto"
     assert body_explicit["session_choice"]["permissionTierSource"] == "explicit"
 
     # 3. Absent link tier uses host default.
@@ -3682,7 +3682,7 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             inherited_host_id=HOST,
         )
     )
-    assert handle["permission_tier"] == "accept-edits"
+    assert handle["permission_tier"] == "plan"
     assert handle["permission_tier_source"] == "link"
     assert handle["session_choice"]["permissionTierSource"] == "link"
 

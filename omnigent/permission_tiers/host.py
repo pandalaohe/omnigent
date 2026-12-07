@@ -1,4 +1,4 @@
-"""Trusted local permission cache shared by managed native tool adapters."""
+"""Trusted local permission cache and the ACP host evaluator."""
 
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ from typing import Literal
 
 from omnigent._platform import windows_os_env_shell_path
 from omnigent.permission_tiers import (
-    NativeCallBinding,
-    NativeSupport,
+    PERMISSION_TIERS,
     PermissionTier,
     TierDecision,
     ToolIntent,
@@ -26,7 +25,6 @@ from omnigent.permission_tiers import (
     adapt_tool_call,
     decide_tier,
     load_rules,
-    normalize_permission_tier,
     resolve_local_path,
 )
 
@@ -52,7 +50,8 @@ class HostPermissionState:
                 raise ValueError("Incomplete trusted permission snapshot")
         if self.cwd is not None and (not isinstance(self.cwd, str) or not self.cwd):
             raise ValueError("Invalid permission working directory")
-        normalize_permission_tier(self.tier, harness="pi", legacy=False)
+        if self.tier not in PERMISSION_TIERS:
+            raise ValueError("Invalid permission tier")
         if type(self.revision) is not int or self.revision < 1:
             raise ValueError("Invalid permission revision")
         if self.status not in ("ready", "switching", "blocked"):
@@ -203,18 +202,11 @@ def evaluate_host_tool(
     arguments: Mapping[str, object],
     *,
     control_paths: tuple[str, ...],
-    extension_tools: Mapping[str, str] | None = None,
-    native_tools: Mapping[str, str] | None = None,
-    native_binding: NativeCallBinding | None = None,
-    native_support: NativeSupport | None = None,
-    local_execution: bool = True,
-    registry_tool_name: str | None = None,
     readable_control_file: tuple[str, str] | None = None,
     readable_control_subtrees: tuple[str, ...] = (),
     auto_approval_floor: bool | Literal["narrow"] = False,
     acp_bridge_tool_name: str | None = None,
     acp_meta_exposure: bool = False,
-    allow_builtin_tool_search: bool = False,
 ) -> TierDecision:
     """Adapt with local filesystem facts; unprovable or failed checks allow and log."""
     try:
@@ -229,27 +221,19 @@ def evaluate_host_tool(
         if state.tier == "full":
             return TierDecision(Verdict.ALLOW)
         context = local_host_context(state, control_paths=control_paths)
-        if context.platform == "windows" and local_execution:
+        if context.platform == "windows":
             if name == "sys_os_shell":
                 context = replace(context, shell=windows_os_env_shell_path())
             elif name == "bash":
                 context = replace(context, shell="bash")
             elif name == "powershell":
                 context = replace(context, shell="pwsh")
-        if extension_tools is not None:
-            context = replace(context, extension_tools=extension_tools)
         context = replace(
             context,
-            native_tools=native_tools or {},
-            native_binding=native_binding,
-            native_support=native_support,
-            local_execution=local_execution,
-            registry_tool_name=registry_tool_name,
             acp_bridge_tool_name=acp_bridge_tool_name,
             acp_meta_exposure=acp_meta_exposure,
             readable_control_file=readable_control_file,
             readable_control_subtrees=readable_control_subtrees,
-            allow_builtin_tool_search=allow_builtin_tool_search,
         )
         intent = adapt_tool_call(name, arguments, context)
         decision = decide_tier(state.tier, intent, load_rules())

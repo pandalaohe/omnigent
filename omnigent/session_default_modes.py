@@ -22,7 +22,13 @@ from omnigent.agent_controls import (
 )
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_PRESETS
 from omnigent.harness_capabilities import ModeContext, ModeOption, ModeSet, SessionModes
-from omnigent.permission_tiers import NON_FULL_TIERS, PERMISSION_TIERS, PermissionTier
+from omnigent.permission_tiers import (
+    NON_FULL_TIERS,
+    PERMISSION_TIERS,
+    PI_PERMISSION_MODES,
+    PermissionTier,
+    normalize_pi_mode,
+)
 from omnigent.sdk_permission_modes import (
     ACP_SESSION_MODE_LABEL_KEY,
     ACP_SESSION_MODE_SELECTION_LABEL_KEY,
@@ -174,7 +180,7 @@ PI_TIER_OPTIONS = _options(
             "Omni auto" if tier == "auto" else _TIER_LABELS[tier],
             "omni-automatic" if tier == "auto" else _TIER_CONCEPTS[tier],
         )
-        for tier in (*NON_FULL_TIERS, "full")
+        for tier in PI_PERMISSION_MODES
     ),
 )
 SPEED_OPTIONS = _options((("standard", "Standard", "default"), ("fast", "Fast", "automatic")))
@@ -302,11 +308,7 @@ def valid_mode(
     if field == "permission" and harness is not None:
         allowed = mode_values(harness, field, context, acp_options, controls_doc=controls_doc)
         if allowed:
-            if value in allowed:
-                return True
-            if harness in {"pi", "pi-native"} and value == "omni-auto":
-                return "auto" in allowed
-            return False
+            return value in allowed
     declared = mode_set(harness, field)
     if declared is None:
         return False
@@ -316,6 +318,11 @@ def valid_mode(
 
 
 def _normalized_mode(value: str, harness: str | None, field: str) -> str:
+    if field == "permission" and harness in {"pi", "pi-native"}:
+        try:
+            return normalize_pi_mode(value)
+        except ValueError:
+            return value
     # Older Codex SDK tasks stored the restrictive approval preset as "default".
     return (
         "ask-for-approval"

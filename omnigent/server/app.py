@@ -163,6 +163,7 @@ from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
 from omnigent.server.routes.memory import create_memory_router
 from omnigent.server.routes.model_connections import create_model_connections_router
+from omnigent.server.routes.permission_reviewer import create_permission_reviewer_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
 from omnigent.server.routes.proactive_agent_admin import create_proactive_agent_admin_router
@@ -3467,6 +3468,9 @@ def create_app(
             # endpoint. Best-effort — individual close failures are logged
             # inside shutdown_all().
             await _mcp_pool.shutdown_all()
+            from omnigent.server.permission_reviewer import close_reviewer_client
+
+            await close_reviewer_client()
 
     from omnigent.server.auth import AccountAuthorityMiddleware, UnifiedAuthProvider
 
@@ -6493,6 +6497,11 @@ def create_app(
         create_voice_input_router(user_preferences_store, auth_provider),
         prefix="/v1",
         tags=["dictation"],
+    )
+    app.include_router(
+        create_permission_reviewer_router(user_preferences_store, auth_provider),
+        prefix="/v1",
+        tags=["permission reviewer"],
     )
     if user_settings_store is not None:
         app.include_router(

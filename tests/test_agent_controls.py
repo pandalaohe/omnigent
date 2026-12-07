@@ -184,7 +184,8 @@ def test_separate_tiers_and_pi_relabel_empty_document() -> None:
     assert pi_auto.concept == "omni-automatic"
     assert pi_auto.answerer == "rules"
     assert pi_auto.description == (
-        "Allow tools by default and ask on severe-risk actions; no OS sandbox"
+        "Allow tools by default; the auto reviewer, then you, decide severe-risk calls;"
+        " no OS sandbox"
     )
     assert pi.entry_for("omni-auto") == pi_auto
     pi_sdk_auto = effective_controls("pi", None).entry_for("auto")
