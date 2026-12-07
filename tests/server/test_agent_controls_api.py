@@ -72,7 +72,8 @@ def test_agent_controls_endpoint_patch_and_reset(tmp_path: Path, db_uri: str) ->
         pi_entries = {e["id"]: e for e in body["agents"]["pi-native"]["entries"]}
         assert pi_entries["auto"]["label"] == "Omni auto"
         assert pi_entries["auto"]["description"] == (
-            "Allow tools by default and ask on severe-risk actions; no OS sandbox"
+            "Allow tools by default; the auto reviewer, then you, decide severe-risk calls;"
+            " no OS sandbox"
         )
         assert "omni-auto" not in pi_entries
         pi_sdk_entries = {e["id"]: e for e in body["agents"]["pi"]["entries"]}

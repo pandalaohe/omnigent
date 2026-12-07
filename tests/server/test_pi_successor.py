@@ -92,7 +92,7 @@ def app(runtime_init: None, db_uri: str, tmp_path: Any) -> FastAPI:
 
 
 @pytest.mark.parametrize("harness", ["pi", "pi-native"])
-@pytest.mark.parametrize("tier", ["ask", "plan", "full"])
+@pytest.mark.parametrize("tier", ["auto", "plan", "full"])
 async def test_successor_is_stable_and_copies_only_configuration(
     app: FastAPI, store: SqlAlchemyConversationStore, harness: str, tier: PermissionTier
 ) -> None:
@@ -266,9 +266,9 @@ async def test_nonready_source_creates_ready_successor(
     source_id = _source(store, status="ready")
     store.set_labels(
         source_id,
-        ConfirmedPermissionState("ask", 3, status, "tx" if status == "switching" else None).labels(
-            "pi"
-        ),
+        ConfirmedPermissionState(
+            "plan", 3, status, "tx" if status == "switching" else None
+        ).labels("pi"),
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -278,7 +278,7 @@ async def test_nonready_source_creates_ready_successor(
     target = store.get_conversation(response.json()["id"])
     assert target is not None
     assert (
-        ConfirmedPermissionState("ask", 1, "ready").labels("pi").items() <= target.labels.items()
+        ConfirmedPermissionState("plan", 1, "ready").labels("pi").items() <= target.labels.items()
     )
 
 

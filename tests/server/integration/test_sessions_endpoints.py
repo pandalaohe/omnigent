@@ -14697,7 +14697,8 @@ async def test_stop_recovers_hostless_permission_switch(client, status):
         assert stopped.status_code == 202, stopped.text
     assert calls == [("POST", path + "/events"), ("DELETE", path)]
     snapshot = (await client.get(path)).json()
-    assert snapshot["permission_tier"] == "ask"
+    # A Pi session created or stored with the older ask value reads as auto.
+    assert snapshot["permission_tier"] == "auto"
     assert snapshot["permission_tier_revision"] == 5
     assert snapshot["permission_tier_state"] == "ready"
 
@@ -16952,7 +16953,8 @@ _APPROVE_FOR_ME = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         ),
         pytest.param("pi", None, [], None, "auto", id="pi-default"),
         pytest.param("pi", None, [], "plan", "plan", id="pi-explicit-tier"),
-        pytest.param("pi-native", None, [], "accept-edits", "accept-edits", id="pi-native-tier"),
+        # An older Pi value reads as auto.
+        pytest.param("pi-native", None, [], "accept-edits", "auto", id="pi-native-tier"),
         pytest.param("codex", None, [], None, None, id="codex-sdk-unset"),
         pytest.param("claude-sdk", None, [], None, None, id="claude-sdk-unset"),
         pytest.param(None, "read-only", _APPROVE_FOR_ME, None, None, id="harness-without-modes"),
@@ -21500,6 +21502,10 @@ async def test_antigravity_permission_patch_without_wrapper_label(client):
 @pytest.mark.parametrize("previous,requested", [("auto", "ask"), ("ask", "full"), ("full", "ask")])
 async def test_managed_permission_patch_commits_live_tier(client, harness, previous, requested):
     from omnigent.runtime import get_conversation_store
+
+    if harness != "ag-acp":
+        # Pi offers plan / auto / full; plan stands in for the narrower mode.
+        previous, requested = ("plan" if tier == "ask" else tier for tier in (previous, requested))
     from omnigent.server.permission_tiers import (
         PERMISSION_CAPABILITY_LABEL_KEY,
         PERMISSION_CAPABILITY_VALUE,

@@ -9951,7 +9951,6 @@ async def test_acp_tiered_permission_matches_pi_matrix_across_tiers(
             pi_tool,
             pi_args,
             control_paths=(),
-            local_execution=True,
             auto_approval_floor="narrow",
         )
         ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(workspace))
