@@ -13,7 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, inspect, select, update
 
 from omnigent.db.db_models import (
     SqlComment,
@@ -31,7 +31,6 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
-from omnigent.db.session_startup import SqlSessionStartup
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
@@ -647,14 +646,9 @@ async def test_restore_older_revision_committed_fixture_and_refuse_newer(
     assert restored.archived is False
     assert restored.cancel_generation == 0  # Upgraded default from a79c20261130
     assert env.artifacts.get(meta["blob_key"]) == b"fixture attachment bytes from a78c20261127\n"
-    # Reflected SQLite JSON columns must remain native dicts (never double-encoded strings).
+    # The fixture's session_startups row is dropped by the retirement upgrade.
     with env.engine.connect() as conn:
-        startup = conn.execute(select(SqlSessionStartup)).first()
-        assert startup is not None
-        assert isinstance(startup.preparation, dict)
-        assert startup.preparation == {"phase": "ready", "steps": ["clone", "sync"], "count": 2}
-        assert startup.cold_claims == {"slots": 1}
-        assert startup.release_receipt == {"released": True}
+        assert "session_startups" not in inspect(conn).get_table_names()
     # FTS finds the upgraded item!
     hits = env.store.list_conversations(
         search_query="legacy searchable phrase", search_scope="content"

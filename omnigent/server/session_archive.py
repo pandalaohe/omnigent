@@ -485,6 +485,11 @@ def _upgrade_rows_via_scratch_sqlite(
                                     and isinstance(val["$b"], str)
                                 ):
                                     insert_values[col.name] = bytes.fromhex(val["$b"])
+                                elif isinstance(val, str) and isinstance(col.type, LargeBinary):
+                                    # A retired table's uuid column packs as hex text.
+                                    insert_values[col.name] = Uuid16().process_bind_param(
+                                        val, dialect
+                                    )
                                 elif isinstance(col.type, SQLAlchemyJSON):
                                     insert_values[col.name] = val
                                 elif isinstance(val, (dict, list)):
