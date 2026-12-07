@@ -75,6 +75,8 @@ from omnigent.server.task_board.settings import (
     DigestSettings,
     PersonalAttentionSettings,
     StoredPersonalAttentionSettings,
+    _validate_partial_cutoffs,
+    canonicalize_digest_target,
     digest_config_snapshot,
     normalize_stored_attention,
     parse_runnable_attention,
@@ -3025,6 +3027,9 @@ class SqlAlchemyUserPreferencesStore:
         *,
         expected_last_run_at: Any = ...,
         expected_next_run_at: Any = ...,
+        expected_schedule_anchor_at: Any = ...,
+        expected_schedule_cursor_at: Any = ...,
+        expected_schedule_count_consumed: Any = ...,
         expected_target: Any = ...,
         expected_paused: Any = ...,
         expected_digest_config: dict[str, Any] | None = None,
@@ -3032,6 +3037,8 @@ class SqlAlchemyUserPreferencesStore:
         last_run_at: Any = ...,
         next_run_at: Any = ...,
         schedule_anchor_at: Any = ...,
+        schedule_cursor_at: Any = ...,
+        schedule_count_consumed: Any = ...,
         partial_cutoffs: Any = ...,
         target: Any = ...,
         paused: Any = ...,
@@ -3066,7 +3073,25 @@ class SqlAlchemyUserPreferencesStore:
                 return False
             if expected_next_run_at is not ... and matched.next_run_at != expected_next_run_at:
                 return False
-            if expected_target is not ... and matched.target != expected_target:
+            if (
+                expected_schedule_anchor_at is not ...
+                and matched.schedule_anchor_at != expected_schedule_anchor_at
+            ):
+                return False
+            if (
+                expected_schedule_cursor_at is not ...
+                and matched.schedule_cursor_at != expected_schedule_cursor_at
+            ):
+                return False
+            if (
+                expected_schedule_count_consumed is not ...
+                and matched.schedule_count_consumed != expected_schedule_count_consumed
+            ):
+                return False
+            if expected_target is not ... and (
+                canonicalize_digest_target(matched.target)
+                != canonicalize_digest_target(expected_target)
+            ):
                 return False
             if expected_paused is not ... and matched.paused != expected_paused:
                 return False
@@ -3086,8 +3111,15 @@ class SqlAlchemyUserPreferencesStore:
                 matched.next_run_at = next_run_at
             if schedule_anchor_at is not ...:
                 matched.schedule_anchor_at = schedule_anchor_at
+            if schedule_cursor_at is not ...:
+                matched.schedule_cursor_at = schedule_cursor_at
+            if schedule_count_consumed is not ...:
+                matched.schedule_count_consumed = schedule_count_consumed
             if partial_cutoffs is not ...:
-                matched.partial_cutoffs = dict(partial_cutoffs)
+                try:
+                    matched.partial_cutoffs = _validate_partial_cutoffs(dict(partial_cutoffs))
+                except (TypeError, ValueError):
+                    return False
             if target is not ...:
                 matched.target = target
             if paused is not ...:
@@ -3096,6 +3128,11 @@ class SqlAlchemyUserPreferencesStore:
                 **raw_attention,
                 "digests": [digest.model_dump() for digest in parsed.digests],
             }
+            # Validate before side-effect callback/write so runtime updates never corrupt storage.
+            try:
+                StoredPersonalAttentionSettings.model_validate(updated_attention)
+            except ValidationError:
+                return False
             if on_change is not None:
                 on_change(session)
             self._upsert_row(

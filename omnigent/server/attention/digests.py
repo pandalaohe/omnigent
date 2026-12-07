@@ -9,12 +9,13 @@ from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
     SqlTaskBoardAttention,
     SqlTaskBoardAttentionEvent,
+    SqlTaskBoardItem,
     SqlTaskBoardSource,
     workspace_scope,
 )
@@ -47,6 +48,8 @@ from omnigent.server.task_board.settings import (
     compute_next_digest_run,
     digest_config_snapshot,
     personal_delivery_snapshot,
+    rrule_has_count,
+    scan_counted_digest_occurrences,
 )
 from omnigent.stores import ConversationStore
 from omnigent.stores.inbox_item_store import InboxItemStore
@@ -54,6 +57,7 @@ from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxIte
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
+from omnigent.stores.task_board_snapshots import is_shadow, source_pin
 from omnigent.stores.task_board_store import TaskBoardStore
 from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -121,6 +125,7 @@ class RenderedDigest:
     body_md: str
     session_text: str
     next_run_at: float | None
+    published_sources: frozenset[str] = frozenset()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -307,8 +312,21 @@ def _effective_anchor(digest: DigestSettings) -> float | None:
     if digest.schedule_anchor_at is not None:
         return digest.schedule_anchor_at
     if digest.next_run_at is not None:
+        # Legacy COUNT rules with a queued slot but no anchor must count that slot.
+        if rrule_has_count(digest.schedule.rrule):
+            return max(0.0, digest.next_run_at - 1.0)
         return digest.next_run_at
     return digest.last_run_at
+
+
+def _needs_arming(digest: DigestSettings) -> bool:
+    if digest.paused or digest.next_run_at is not None:
+        return False
+    if digest.last_run_at is None:
+        return True
+    return (
+        digest.schedule_anchor_at is not None and digest.schedule_anchor_at >= digest.last_run_at
+    )
 
 
 def due_occurrence(
@@ -326,9 +344,14 @@ def due_occurrence(
         if occ > now:
             return None
     elif digest.last_run_at is not None:
+        search_after = (
+            max(digest.last_run_at, digest.schedule_anchor_at)
+            if digest.schedule_anchor_at is not None
+            else digest.last_run_at
+        )
         nxt = compute_next_digest_run(
             digest.schedule,
-            after=digest.last_run_at,
+            after=search_after,
             anchor=anchor,
             raise_on_search_error=raise_on_search_error,
         )
@@ -337,6 +360,20 @@ def due_occurrence(
         occ = nxt
     else:
         return None
+
+    if rrule_has_count(digest.schedule.rrule) and anchor is not None:
+        scan = scan_counted_digest_occurrences(
+            digest.schedule,
+            now=now,
+            anchor=anchor,
+            cursor_at=digest.schedule_cursor_at,
+            count_consumed=digest.schedule_count_consumed,
+        )
+        if not scan.completed:
+            if raise_on_search_error:
+                raise RRuleSearchError("Counted RRULE scan requires chunked checkpointing")
+            return None
+        return scan.latest_due if scan.latest_due is not None else occ
 
     # Fast path when no extra occurrences were missed during downtime.
     nxt = compute_next_digest_run(
@@ -461,7 +498,7 @@ def _render_body_md(
     """Render Markdown digest strictly within ``max_bytes`` UTF-8 bytes with ``+N more``."""
     header_lines = [f"# {name}"]
     if partial:
-        header_lines.append(f"> Partial: skipped staging sources: {', '.join(partial)}")
+        header_lines.append(f"> Partial: skipped sources: {', '.join(partial)}")
     header = "\n".join(header_lines)
     if not entries:
         body = f"{header}\n\nNo matching items."
@@ -564,13 +601,15 @@ def render_digest(
     scope_sources = set(digest.scope.sources) if digest.scope.sources else None
     scope_projects = set(digest.scope.projects) if digest.scope.projects else None
 
-    def read_attention(
+    def read_snapshot(
         session: Session,
     ) -> tuple[
         dict[str, dict[str, Any]],
         dict[str, float],
         dict[tuple[str, str], float],
-        set[str],
+        list[dict[str, Any]],
+        list[str],
+        frozenset[str],
     ]:
         att_rows = session.scalars(
             select(SqlTaskBoardAttention).where(
@@ -613,44 +652,85 @@ def render_digest(
             prev = latest_any.get(ref_key)
             if prev is None or ftime > prev:
                 latest_any[ref_key] = ftime
-        existing_sources = set(
-            session.scalars(
-                select(SqlTaskBoardSource.source_id).where(
-                    *task_board_store._scope(SqlTaskBoardSource, owner),
-                    SqlTaskBoardSource.source_id != "",
-                )
+
+        # Read sources and committed items in the exact same transaction snapshot so
+        # source presence and publication state cannot drift between queries.
+        visible: list[str] = []
+        partial_ids: set[str] = set()
+        seen_sources: set[str] = set()
+        for source in session.scalars(
+            select(SqlTaskBoardSource).where(
+                *task_board_store._scope(SqlTaskBoardSource, owner),
+                SqlTaskBoardSource.source_id != "",
             )
-        )
-        return annotations, latest_any, latest_by_kind, existing_sources
-
-    annotations, latest_any_event, latest_event_by_kind, existing_sources = task_board_store._read(
-        "read_digest_attention", read_attention
-    )
-
-    annotation_only = bool(include_set) and include_set <= {"starred", "watched"}
-    if annotation_only:
-        item_refs: set[tuple[str, str]] = set()
-        for ref_key, att in annotations.items():
-            if not (att["star"] > 0 or att["watch"]):
+        ):
+            if scope_sources is not None and source.source_id not in scope_sources:
                 continue
-            parsed = parse_ref(ref_key)
-            if isinstance(parsed, ItemRef):
-                if scope_sources is None or parsed.source_id in scope_sources:
-                    item_refs.add((parsed.source_id, parsed.uid))
-        committed_items, partial = task_board_store.read_committed(
-            owner, scope_sources, refs=item_refs
-        )
-    elif "closed" not in include_set and not (include_set & {"starred", "watched"}):
-        committed_items, partial = task_board_store.read_committed(
-            owner, scope_sources, progress=set(OPEN_PROGRESS)
-        )
-    else:
-        committed_items, partial = task_board_store.read_committed(owner, scope_sources)
+            if is_shadow(source) and scope_sources is None:
+                continue
+            seen_sources.add(source.source_id)
+            if source_pin(source)["phase"] == "staging":
+                partial_ids.add(source.source_id)
+            else:
+                visible.append(source.source_id)
+        if scope_sources is not None:
+            partial_ids.update(scope_sources - seen_sources)
 
-    if scope_sources is not None:
-        missing_sources = scope_sources - existing_sources
-        if missing_sources:
-            partial = sorted(set(partial) | missing_sources)
+        annotation_only = bool(include_set) and include_set <= {"starred", "watched"}
+        statement = select(SqlTaskBoardItem).where(
+            *task_board_store._scope(SqlTaskBoardItem, owner),
+            SqlTaskBoardItem.source_id.in_(visible),
+        )
+        if annotation_only:
+            item_refs: set[tuple[str, str]] = set()
+            for ref_key, att in annotations.items():
+                if not (att["star"] > 0 or att["watch"]):
+                    continue
+                parsed = parse_ref(ref_key)
+                if isinstance(parsed, ItemRef):
+                    if scope_sources is None or parsed.source_id in scope_sources:
+                        item_refs.add((parsed.source_id, parsed.uid))
+            rows = []
+            identities = sorted(item_refs)
+            for offset in range(0, len(identities), 250):
+                rows.extend(
+                    session.scalars(
+                        statement.where(
+                            or_(
+                                *(
+                                    and_(
+                                        SqlTaskBoardItem.source_id == source_id,
+                                        SqlTaskBoardItem.uid == item_uid,
+                                    )
+                                    for source_id, item_uid in identities[offset : offset + 250]
+                                )
+                            )
+                        )
+                    )
+                )
+        else:
+            if "closed" not in include_set and not (include_set & {"starred", "watched"}):
+                statement = statement.where(SqlTaskBoardItem.progress.in_(set(OPEN_PROGRESS)))
+            rows = list(session.scalars(statement))
+
+        entries = task_board_store._entries(session, owner, rows, history=False)
+        return (
+            annotations,
+            latest_any,
+            latest_by_kind,
+            entries,
+            sorted(partial_ids),
+            frozenset(visible),
+        )
+
+    (
+        annotations,
+        latest_any_event,
+        latest_event_by_kind,
+        committed_items,
+        partial,
+        published_sources,
+    ) = task_board_store._read("read_digest_snapshot", read_snapshot)
 
     partial_set = set(partial)
     by_ref = {f"{item['omnigent.ai:source']}/{item['uid']}": item for item in committed_items}
@@ -946,6 +1026,7 @@ def render_digest(
             after=ts,
             anchor=digest.schedule_anchor_at if digest.schedule_anchor_at is not None else ts,
         ),
+        published_sources=published_sources,
     )
 
 
@@ -979,6 +1060,7 @@ def _digest_host_key(
 def _pause_dead_digest(
     *,
     owner: str,
+    personal: PersonalAttentionSettings,
     digest: DigestSettings,
     occurrence: float,
     user_preferences_store: Any,
@@ -998,36 +1080,35 @@ def _pause_dead_digest(
         and inbox_item_store._engine is pref_engine
         else None
     )
-    if inbox_item_store is not None and same_engine_inbox is None:
+    if same_engine_inbox is None:
         _logger.warning(
-            "Transactional Inbox store mismatch; deferring dead-target pause for digest %s",
+            "Transactional Inbox store unavailable; deferring dead-target pause for digest %s",
             digest.id,
         )
         return False
 
-    on_change: Callable[[Session], None] | None = None
-    if same_engine_inbox is not None:
-
-        def _write_notice(session: Session) -> None:
-            same_engine_inbox.create_system_in_transaction(
-                session,
-                user_id=owner,
-                title=title,
-                body_md=body_md,
-                dedupe_key=dedupe_key,
-            )
-
-        on_change = _write_notice
+    def _write_notice(session: Session) -> None:
+        same_engine_inbox.create_system_in_transaction(
+            session,
+            user_id=owner,
+            title=title,
+            body_md=body_md,
+            dedupe_key=dedupe_key,
+        )
 
     return bool(
         user_preferences_store.update_digest_runtime(
             owner,
             digest.id,
+            expected_last_run_at=digest.last_run_at,
+            expected_next_run_at=digest.next_run_at,
+            expected_schedule_anchor_at=digest.schedule_anchor_at,
             expected_target=digest.target,
             expected_paused=False,
             expected_digest_config=digest_config_snapshot(digest),
+            expected_personal_delivery=personal_delivery_snapshot(personal),
             paused=True,
-            on_change=on_change,
+            on_change=_write_notice,
         )
     )
 
@@ -1049,39 +1130,150 @@ def _run_one_digest(
     expected_config = digest_config_snapshot(digest)
     expected_delivery = personal_delivery_snapshot(personal)
 
-    # Arm legacy digests seeded without last_run_at/next_run_at so they fire at their next slot.
-    if not digest.paused and digest.last_run_at is None and digest.next_run_at is None:
+    # Arm legacy or search-deferred digests without next_run_at so they fire at their next slot.
+    if _needs_arming(digest):
         anchor = digest.schedule_anchor_at if digest.schedule_anchor_at is not None else now
+        search_after = max(now, anchor)
+        arm_cursor = digest.schedule_cursor_at
+        arm_consumed = digest.schedule_count_consumed
         try:
-            armed_next = compute_next_digest_run(
-                digest.schedule, after=now, anchor=anchor, raise_on_search_error=True
-            )
+            if rrule_has_count(digest.schedule.rrule):
+                scan = scan_counted_digest_occurrences(
+                    digest.schedule,
+                    now=search_after,
+                    anchor=anchor,
+                    cursor_at=arm_cursor,
+                    count_consumed=arm_consumed,
+                )
+                arm_cursor = scan.cursor_at
+                arm_consumed = scan.count_consumed
+                if not scan.completed:
+                    user_preferences_store.update_digest_runtime(
+                        owner,
+                        digest.id,
+                        expected_last_run_at=digest.last_run_at,
+                        expected_next_run_at=None,
+                        expected_schedule_anchor_at=digest.schedule_anchor_at,
+                        expected_schedule_cursor_at=digest.schedule_cursor_at,
+                        expected_schedule_count_consumed=digest.schedule_count_consumed,
+                        expected_paused=False,
+                        expected_digest_config=expected_config,
+                        expected_personal_delivery=expected_delivery,
+                        schedule_anchor_at=anchor,
+                        schedule_cursor_at=arm_cursor,
+                        schedule_count_consumed=arm_consumed,
+                    )
+                    return False
+                armed_next = scan.next_after
+            else:
+                armed_next = compute_next_digest_run(
+                    digest.schedule, after=search_after, anchor=anchor, raise_on_search_error=True
+                )
         except RRuleSearchError:
             _logger.warning("RRULE search limit while arming digest %s; retrying later", digest.id)
             return False
         arm_kwargs: dict[str, Any] = {
-            "expected_last_run_at": None,
+            "expected_last_run_at": digest.last_run_at,
             "expected_next_run_at": None,
+            "expected_schedule_anchor_at": digest.schedule_anchor_at,
+            "expected_schedule_cursor_at": digest.schedule_cursor_at,
+            "expected_schedule_count_consumed": digest.schedule_count_consumed,
             "expected_paused": False,
             "expected_digest_config": expected_config,
+            "expected_personal_delivery": expected_delivery,
             "next_run_at": armed_next,
             "schedule_anchor_at": anchor,
+            "schedule_cursor_at": arm_cursor,
+            "schedule_count_consumed": arm_consumed,
         }
         if armed_next is None:
             arm_kwargs["paused"] = True
         user_preferences_store.update_digest_runtime(owner, digest.id, **arm_kwargs)
         return False
 
-    try:
-        occ = due_occurrence(digest, now, raise_on_search_error=True)
-    except RRuleSearchError:
-        _logger.warning(
-            "RRULE search limit while finding due occurrence for digest %s; deferring",
-            digest.id,
-        )
-        return False
-    if occ is None:
-        return False
+    anchor = _effective_anchor(digest)
+    if anchor is None:
+        anchor = now
+
+    new_cursor = digest.schedule_cursor_at
+    new_consumed = digest.schedule_count_consumed
+    if rrule_has_count(digest.schedule.rrule):
+        if digest.next_run_at is not None and digest.next_run_at > now:
+            return False
+        try:
+            scan = scan_counted_digest_occurrences(
+                digest.schedule,
+                now=now,
+                anchor=anchor,
+                cursor_at=digest.schedule_cursor_at,
+                count_consumed=digest.schedule_count_consumed,
+            )
+        except RRuleSearchError:
+            _logger.warning("RRULE search limit scanning counted digest %s; deferring", digest.id)
+            return False
+        if not scan.completed:
+            user_preferences_store.update_digest_runtime(
+                owner,
+                digest.id,
+                expected_last_run_at=digest.last_run_at,
+                expected_next_run_at=digest.next_run_at,
+                expected_schedule_anchor_at=digest.schedule_anchor_at,
+                expected_schedule_cursor_at=digest.schedule_cursor_at,
+                expected_schedule_count_consumed=digest.schedule_count_consumed,
+                expected_paused=False,
+                expected_digest_config=expected_config,
+                expected_personal_delivery=expected_delivery,
+                schedule_anchor_at=anchor,
+                schedule_cursor_at=scan.cursor_at,
+                schedule_count_consumed=scan.count_consumed,
+            )
+            return False
+        occ = scan.latest_due
+        if occ is None:
+            if digest.next_run_at is not None and digest.next_run_at <= now:
+                # Rule is already exhausted; pause without firing an extra run.
+                user_preferences_store.update_digest_runtime(
+                    owner,
+                    digest.id,
+                    expected_last_run_at=digest.last_run_at,
+                    expected_next_run_at=digest.next_run_at,
+                    expected_schedule_anchor_at=digest.schedule_anchor_at,
+                    expected_schedule_cursor_at=digest.schedule_cursor_at,
+                    expected_schedule_count_consumed=digest.schedule_count_consumed,
+                    expected_paused=False,
+                    expected_digest_config=expected_config,
+                    expected_personal_delivery=expected_delivery,
+                    next_run_at=scan.next_after,
+                    schedule_anchor_at=anchor,
+                    schedule_cursor_at=scan.cursor_at,
+                    schedule_count_consumed=scan.count_consumed,
+                    paused=scan.next_after is None,
+                )
+            return False
+        new_next = scan.next_after
+        new_cursor = scan.cursor_at
+        new_consumed = scan.count_consumed
+    else:
+        try:
+            occ = due_occurrence(digest, now, raise_on_search_error=True)
+        except RRuleSearchError:
+            _logger.warning(
+                "RRULE search limit while finding due occurrence for digest %s; deferring",
+                digest.id,
+            )
+            return False
+        if occ is None:
+            return False
+        try:
+            new_next = compute_next_digest_run(
+                digest.schedule, after=now, anchor=anchor, raise_on_search_error=True
+            )
+        except RRuleSearchError:
+            _logger.warning(
+                "RRULE search limit computing next occurrence for digest %s; deferring",
+                digest.id,
+            )
+            return False
 
     # User digests respect quiet hours: hold without advancing until quiet hours end.
     if digest.target == "user" and in_quiet_hours(now, personal):
@@ -1098,6 +1290,7 @@ def _run_one_digest(
         try:
             _pause_dead_digest(
                 owner=owner,
+                personal=personal,
                 digest=digest,
                 occurrence=occ,
                 user_preferences_store=user_preferences_store,
@@ -1110,20 +1303,6 @@ def _run_one_digest(
                 owner,
                 exc_info=True,
             )
-        return False
-
-    anchor = _effective_anchor(digest)
-    if anchor is None:
-        anchor = now
-    try:
-        new_next = compute_next_digest_run(
-            digest.schedule, after=now, anchor=anchor, raise_on_search_error=True
-        )
-    except RRuleSearchError:
-        _logger.warning(
-            "RRULE search limit computing next occurrence for digest %s; deferring",
-            digest.id,
-        )
         return False
 
     rendered = render_digest(
@@ -1139,19 +1318,42 @@ def _run_one_digest(
     pref_engine = getattr(user_preferences_store, "_engine", None)
     new_partial_cutoffs: dict[str, float | None] = {}
     if digest.unseen_only:
+        # Retain previously tracked cutoffs until this snapshot confirms publication.
+        for source_id, prev_cutoff in digest.partial_cutoffs.items():
+            if (
+                source_id not in rendered.published_sources
+                and isinstance(source_id, str)
+                and 1 <= len(source_id) <= 64
+            ):
+                new_partial_cutoffs[source_id] = prev_cutoff
         for source_id in rendered.partial:
-            new_partial_cutoffs[source_id] = digest.partial_cutoffs.get(
-                source_id, digest.last_run_at
+            if not isinstance(source_id, str) or not 1 <= len(source_id) <= 64:
+                continue
+            if source_id not in new_partial_cutoffs:
+                new_partial_cutoffs[source_id] = digest.partial_cutoffs.get(
+                    source_id, digest.last_run_at
+                )
+        if len(new_partial_cutoffs) > 64:
+            _logger.warning(
+                "Partial source cutoffs exceed cap (%d) for digest %s; deferring advancement",
+                len(new_partial_cutoffs),
+                digest.id,
             )
+            return False
     update_kwargs: dict[str, Any] = {
         "expected_last_run_at": digest.last_run_at,
         "expected_next_run_at": digest.next_run_at,
+        "expected_schedule_anchor_at": digest.schedule_anchor_at,
+        "expected_schedule_cursor_at": digest.schedule_cursor_at,
+        "expected_schedule_count_consumed": digest.schedule_count_consumed,
         "expected_paused": False,
         "expected_digest_config": expected_config,
         "expected_personal_delivery": expected_delivery,
         "last_run_at": now,
         "next_run_at": new_next,
         "schedule_anchor_at": anchor,
+        "schedule_cursor_at": new_cursor,
+        "schedule_count_consumed": new_consumed,
         "partial_cutoffs": new_partial_cutoffs,
     }
     if moved_target is not None:
@@ -1258,9 +1460,14 @@ async def process_due_digests(
         for digest in personal.digests:
             if digest.paused:
                 continue
-            needs_arm = digest.last_run_at is None and digest.next_run_at is None
+            needs_arm = _needs_arming(digest)
             try:
-                is_due = needs_arm or due_occurrence(digest, now) is not None
+                if needs_arm:
+                    is_due = True
+                elif digest.next_run_at is not None:
+                    is_due = digest.next_run_at <= now
+                else:
+                    is_due = due_occurrence(digest, now) is not None
             except Exception:
                 _logger.warning(
                     "Digest schedule check failed for owner=%s digest=%s",

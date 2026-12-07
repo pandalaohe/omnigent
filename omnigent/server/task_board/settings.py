@@ -3,6 +3,7 @@
 import logging
 import math
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -16,9 +17,14 @@ from pydantic import (
     model_validator,
 )
 
+from omnigent.server.scheduled._bounded_rrule import RRuleSearchLimitError, iter_bounded
 from omnigent.server.scheduled.rrule import (
+    _MAX_SEARCH_SECONDS,
+    _MAX_SEARCH_STEPS,
     RRuleSearchError,
     RRuleValidationError,
+    _anchor_dtstart,
+    _parse,
     get_next_fire_time,
     validate_rrule,
 )
@@ -31,10 +37,19 @@ DigestReason = Literal[
 ]
 
 DIGEST_RUNTIME_FIELDS = frozenset(
-    {"last_run_at", "next_run_at", "schedule_anchor_at", "partial_cutoffs", "updated_actor"}
+    {
+        "last_run_at",
+        "next_run_at",
+        "schedule_anchor_at",
+        "schedule_cursor_at",
+        "schedule_count_consumed",
+        "partial_cutoffs",
+        "updated_actor",
+    }
 )
 
 _MAX_DST_MONOTONIC_STEPS = 64
+_COUNT_SCAN_CHUNK_LIMIT = 20_000
 
 
 class _Settings(BaseModel):
@@ -105,9 +120,41 @@ class DigestSchedule(StoredDigestSchedule):
         return self
 
 
-class DigestScope(_Settings):
+class StoredDigestScope(_Settings):
     projects: list[str] = Field(default_factory=list, max_length=100)
     sources: list[str] = Field(default_factory=list, max_length=64)
+
+
+class DigestScope(StoredDigestScope):
+    @field_validator("projects")
+    @classmethod
+    def valid_projects(cls, values: list[str]) -> list[str]:
+        for project_id in values:
+            if not project_id.strip() or len(project_id) > 128:
+                raise ValueError("Digest scope project IDs must be 1..128 non-blank characters")
+        return values
+
+    @field_validator("sources")
+    @classmethod
+    def valid_sources(cls, values: list[str]) -> list[str]:
+        for source_id in values:
+            if not source_id.strip() or len(source_id) > 64:
+                raise ValueError("Digest scope source IDs must be 1..64 non-blank characters")
+        return values
+
+
+def canonicalize_digest_target(target: str) -> str:
+    """Canonicalize valid session/coordinator UUID targets; keep invalid legacy values intact."""
+    if target == "user":
+        return target
+    if target.startswith(("session:", "coordinator:")):
+        prefix, _, raw_id = target.partition(":")
+        try:
+            normalized = uuid_to_bytes(raw_id).hex()
+        except InvalidUuidError:
+            return target
+        return f"{prefix}:{normalized}"
+    return target
 
 
 class StoredDigestSettings(_Settings):
@@ -117,7 +164,7 @@ class StoredDigestSettings(_Settings):
     name: str = Field(min_length=1, max_length=200)
     schedule: StoredDigestSchedule
     include: list[DigestReason] = Field(default_factory=list, max_length=7)
-    scope: DigestScope = Field(default_factory=DigestScope)
+    scope: StoredDigestScope = Field(default_factory=StoredDigestScope)
     target: str = Field(pattern=r"^(?:user|coordinator:[^/]+|session:[^/]+)$", max_length=160)
     session_kind: Literal["all", "root", "child"] = "all"
     unseen_only: bool = True
@@ -127,6 +174,8 @@ class StoredDigestSettings(_Settings):
     last_run_at: float | None = Field(default=None, ge=0)
     next_run_at: float | None = Field(default=None, ge=0)
     schedule_anchor_at: float | None = Field(default=None, ge=0)
+    schedule_cursor_at: float | None = Field(default=None, ge=0)
+    schedule_count_consumed: int = Field(default=0, ge=0)
     partial_cutoffs: dict[str, float | None] = Field(default_factory=dict)
     updated_actor: str | None = Field(default=None, max_length=256)
 
@@ -156,6 +205,8 @@ class DigestSettings(_Settings):
     last_run_at: float | None = Field(default=None, ge=0)
     next_run_at: float | None = Field(default=None, ge=0)
     schedule_anchor_at: float | None = Field(default=None, ge=0)
+    schedule_cursor_at: float | None = Field(default=None, ge=0)
+    schedule_count_consumed: int = Field(default=0, ge=0)
     partial_cutoffs: dict[str, float | None] = Field(default_factory=dict)
     updated_actor: str | None = Field(default=None, max_length=256)
 
@@ -229,8 +280,11 @@ class PersonalAttentionSettings(_Settings):
 
 
 def digest_config_snapshot(digest: DigestSettings | StoredDigestSettings) -> dict[str, Any]:
-    """Return user-controlled digest fields for optimistic concurrency checks."""
-    return digest.model_dump(exclude=set(DIGEST_RUNTIME_FIELDS))
+    """Return user-controlled digest fields with canonical target for optimistic concurrency."""
+    dumped = digest.model_dump(exclude=set(DIGEST_RUNTIME_FIELDS))
+    if isinstance(dumped.get("target"), str):
+        dumped["target"] = canonicalize_digest_target(dumped["target"])
+    return dumped
 
 
 def personal_delivery_snapshot(
@@ -343,6 +397,138 @@ def compute_next_digest_run(
     return None
 
 
+@dataclass(frozen=True)
+class CountedScanResult:
+    """Result of a bounded, resumable scan of a ``COUNT``-limited RRULE."""
+
+    completed: bool
+    latest_due: float | None
+    next_after: float | None
+    cursor_at: float | None
+    count_consumed: int
+
+
+def rrule_has_count(rrule_text: str) -> bool:
+    return "COUNT=" in rrule_text.upper()
+
+
+def scan_counted_digest_occurrences(
+    schedule: DigestSchedule,
+    *,
+    now: float,
+    anchor: float,
+    cursor_at: float | None = None,
+    count_consumed: int = 0,
+    chunk_limit: int = _COUNT_SCAN_CHUNK_LIMIT,
+) -> CountedScanResult:
+    """Advance through a ``COUNT``-limited RRULE in bounded, resumable chunks.
+
+    Uses ``_starting_period`` (via ``iter_bounded(..., start_at=...)``) to jump straight to
+    ``cursor_at`` without losing ``DTSTART`` phase, so long-history counted schedules converge
+    across ticks instead of repeatedly hitting the fixed step limit.
+    """
+    tz = ZoneInfo(schedule.timezone)
+    effective_anchor = anchor if anchor <= now else now
+    anchor_dt = datetime.fromtimestamp(effective_anchor, UTC)
+    now_local = datetime.fromtimestamp(now, UTC).astimezone(tz)
+    dtstart = _anchor_dtstart(anchor_dt, tz)
+    parsed_wrapper = _parse(
+        schedule.rrule,
+        dtstart,
+        horizon_from=now_local,
+        count_after=anchor_dt.astimezone(tz),
+    )
+    total_count = getattr(parsed_wrapper, "count", None)
+    raw_rule = getattr(parsed_wrapper, "rule", None)
+    if total_count is None or raw_rule is None:
+        nxt = compute_next_digest_run(
+            schedule, after=now, anchor=effective_anchor, raise_on_search_error=True
+        )
+        return CountedScanResult(
+            completed=True,
+            latest_due=None,
+            next_after=nxt,
+            cursor_at=cursor_at,
+            count_consumed=count_consumed,
+        )
+
+    consumed = max(0, int(count_consumed))
+    remaining = int(total_count) - consumed
+    if remaining <= 0:
+        return CountedScanResult(
+            completed=True,
+            latest_due=None,
+            next_after=None,
+            cursor_at=cursor_at,
+            count_consumed=consumed,
+        )
+
+    start_at = (
+        datetime.fromtimestamp(cursor_at, UTC).astimezone(tz) if cursor_at is not None else None
+    )
+    cutoff_ts = cursor_at if cursor_at is not None else effective_anchor
+    latest_due: float | None = None
+    last_seen = cursor_at
+    yielded = 0
+    try:
+        for occ in iter_bounded(
+            raw_rule,
+            max_steps=_MAX_SEARCH_STEPS,
+            max_seconds=_MAX_SEARCH_SECONDS,
+            start_at=start_at,
+        ):
+            occ_ts = occ.timestamp()
+            if occ_ts <= cutoff_ts:
+                continue
+            if occ_ts <= now:
+                consumed += 1
+                remaining -= 1
+                latest_due = occ_ts
+                last_seen = occ_ts
+                yielded += 1
+                if remaining <= 0:
+                    return CountedScanResult(
+                        completed=True,
+                        latest_due=latest_due,
+                        next_after=None,
+                        cursor_at=last_seen,
+                        count_consumed=consumed,
+                    )
+                if yielded >= chunk_limit:
+                    return CountedScanResult(
+                        completed=False,
+                        latest_due=None,
+                        next_after=None,
+                        cursor_at=last_seen,
+                        count_consumed=consumed,
+                    )
+            else:
+                return CountedScanResult(
+                    completed=True,
+                    latest_due=latest_due,
+                    next_after=occ_ts,
+                    cursor_at=last_seen,
+                    count_consumed=consumed,
+                )
+    except RRuleSearchLimitError as exc:
+        if last_seen is not None and (cursor_at is None or last_seen > cursor_at):
+            return CountedScanResult(
+                completed=False,
+                latest_due=None,
+                next_after=None,
+                cursor_at=last_seen,
+                count_consumed=consumed,
+            )
+        raise RRuleSearchError(str(exc)) from exc
+    return CountedScanResult(
+        completed=True,
+        latest_due=latest_due,
+        next_after=None,
+        cursor_at=last_seen,
+        count_consumed=consumed,
+    )
+
+
 def preserve_one_digest_run_state(
     digest: DigestSettings,
     prior: DigestSettings | StoredDigestSettings | None,
@@ -371,7 +557,7 @@ def preserve_one_digest_run_state(
     if (
         prior is not None
         and digest.unseen_only
-        and prior.scope == digest.scope
+        and prior.scope.model_dump() == digest.scope.model_dump()
         and list(prior.include) == list(digest.include)
         and prior.session_kind == digest.session_kind
     ):
@@ -385,6 +571,13 @@ def preserve_one_digest_run_state(
         and prior.schedule.model_dump() == digest.schedule.model_dump()
     )
     resumed = prior is not None and prior.paused and not digest.paused
+
+    if same_schedule and prior is not None:
+        digest.schedule_cursor_at = prior.schedule_cursor_at
+        digest.schedule_count_consumed = prior.schedule_count_consumed
+    else:
+        digest.schedule_cursor_at = None
+        digest.schedule_count_consumed = 0
 
     if same_schedule and prior is not None and prior.next_run_at is not None and not resumed:
         digest.next_run_at = prior.next_run_at
@@ -401,28 +594,41 @@ def preserve_one_digest_run_state(
             digest.next_run_at = None
             digest.schedule_anchor_at = now
     else:
+        # Preserve the original schedule anchor when resuming or repairing an unchanged rule
+        # so exhausted COUNT/UNTIL rules do not reset and gain extra runs.
         anchor = (
             prior.schedule_anchor_at
-            if (
-                same_schedule
-                and prior is not None
-                and not resumed
-                and prior.schedule_anchor_at is not None
-            )
+            if (same_schedule and prior is not None and prior.schedule_anchor_at is not None)
             else now
         )
         digest.schedule_anchor_at = anchor
         try:
-            next_ts = compute_next_digest_run(
-                digest.schedule, after=now, anchor=anchor, raise_on_search_error=True
-            )
+            if rrule_has_count(digest.schedule.rrule):
+                scan = scan_counted_digest_occurrences(
+                    digest.schedule,
+                    now=now,
+                    anchor=anchor,
+                    cursor_at=digest.schedule_cursor_at,
+                    count_consumed=digest.schedule_count_consumed,
+                )
+                digest.schedule_cursor_at = scan.cursor_at
+                digest.schedule_count_consumed = scan.count_consumed
+                if not scan.completed:
+                    digest.next_run_at = None
+                else:
+                    digest.next_run_at = scan.next_after
+                    if scan.next_after is None:
+                        digest.paused = True
+            else:
+                next_ts = compute_next_digest_run(
+                    digest.schedule, after=now, anchor=anchor, raise_on_search_error=True
+                )
+                digest.next_run_at = next_ts
+                if next_ts is None:
+                    digest.paused = True
         except RRuleSearchError:
             # Search limit does not prove exhaustion; leave active for dispatcher retry.
             digest.next_run_at = None
-        else:
-            digest.next_run_at = next_ts
-            if next_ts is None:
-                digest.paused = True
     digest.updated_actor = prior.updated_actor if unchanged and prior is not None else actor
 
 

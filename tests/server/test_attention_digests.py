@@ -1719,6 +1719,8 @@ def test_r1_b4_b5_deleted_account_and_stale_config_cas(tmp_path: Path) -> None:
         },
         create_if_missing=False,
     )
+    from omnigent.server.task_board.settings import digest_config_snapshot
+
     assert (
         prefs.update_digest_runtime(
             user2,
@@ -1726,15 +1728,7 @@ def test_r1_b4_b5_deleted_account_and_stale_config_cas(tmp_path: Path) -> None:
             expected_last_run_at=d_before.last_run_at,
             expected_next_run_at=d_before.next_run_at,
             expected_paused=False,
-            expected_digest_config=d_before.model_dump(
-                exclude={
-                    "last_run_at",
-                    "next_run_at",
-                    "schedule_anchor_at",
-                    "partial_cutoffs",
-                    "updated_actor",
-                }
-            ),
+            expected_digest_config=digest_config_snapshot(d_before),
             last_run_at=now,
         )
         is False
@@ -2196,3 +2190,474 @@ async def test_r1_b11_legacy_invalid_stored_digests_remain_readable_and_repairab
         )
         assert deleted["deleted"] == "legacy-bad"
         assert [d["id"] for d in deleted["digests"]] == ["legacy-dup"]
+
+
+# --- Round 2 Review Regression Tests (R2 #1-#8) ---
+
+
+@pytest.mark.asyncio
+async def test_r2_1_empty_scope_source_rejected_and_runtime_cannot_corrupt_prefs(
+    tmp_path: Path,
+) -> None:
+    """R2 #1: empty scope.sources rejected on new defs; legacy empty scope never corrupts prefs."""
+    from omnigent.db.db_models import SqlPreference
+    from omnigent.server.attention.digests import process_due_digests
+    from omnigent.server.user_preferences_store import _encode_namespace, _settings_key
+
+    with pytest.raises(ValueError):
+        DigestScope(sources=[""])
+
+    uri = _db_uri(tmp_path)
+    board = TaskBoardStore(uri)
+    hub = AttentionHub(uri)
+    convs = SqlAlchemyConversationStore(uri)
+    inbox = SqlAlchemyInboxItemStore(uri)
+    prefs = SqlAlchemyUserPreferencesStore(uri)
+
+    now = _utc(9, 0)
+    raw_attention = {
+        "timezone": "UTC",
+        "digests": [
+            {
+                "id": "legacy-empty-src",
+                "name": "Legacy Empty Source",
+                "schedule": {"rrule": "FREQ=HOURLY", "timezone": "UTC"},
+                "include": ["starred"],
+                "scope": {"sources": [""]},
+                "target": "user",
+                "unseen_only": True,
+                "skip_empty": False,
+                "next_run_at": now,
+            }
+        ],
+    }
+    with prefs._write_session("seed_empty_scope_source") as db:
+        db.add(
+            SqlPreference(
+                user_id=RESERVED_USER_LOCAL,
+                key=_settings_key("attention"),
+                value=_encode_namespace("attention", raw_attention),
+            )
+        )
+
+    async def _all_owned(keys: list[str]) -> set[str]:
+        return set(keys)
+
+    await process_due_digests(
+        now,
+        hub=hub,
+        task_board_store=board,
+        conversation_store=convs,
+        permission_store=None,
+        project_store=None,
+        inbox_item_store=inbox,
+        user_preferences_store=prefs,
+        owned_hosts=_all_owned,
+    )
+    # Owner preferences MUST remain readable after the tick.
+    env = prefs.get(RESERVED_USER_LOCAL)
+    assert env is not None
+    # Runtime write with invalid cutoff key must be rejected rather than corrupting storage.
+    assert (
+        prefs.update_digest_runtime(
+            RESERVED_USER_LOCAL, "legacy-empty-src", partial_cutoffs={"": None}
+        )
+        is False
+    )
+
+
+def test_r2_2_uuid_whitespace_short_bytes_rejected() -> None:
+    """R2 #2: 32-char strings with whitespace decoding to <16 bytes are rejected everywhere."""
+    from omnigent.server.attention.digests import _safe_uuid
+    from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+
+    tricky = ("a" * 30) + "  "
+    assert len(tricky) == 32
+    with pytest.raises(InvalidUuidError):
+        uuid_to_bytes(tricky)
+    assert _safe_uuid(tricky) is None
+    with pytest.raises(ValueError):
+        DigestSettings(
+            id="bad-ws",
+            name="Bad WS",
+            schedule=DigestSchedule(rrule="FREQ=DAILY", timezone="UTC"),
+            include=["starred"],
+            target=f"session:{tricky}",
+        )
+
+
+@pytest.mark.asyncio
+async def test_r2_3_legacy_dashed_uuid_target_still_runs_and_advances(tmp_path: Path) -> None:
+    """R2 #3: valid legacy dashed UUID target passes runtime CAS and delivers."""
+    from omnigent.db.db_models import SqlPreference
+    from omnigent.server.attention.digests import process_due_digests
+    from omnigent.server.user_preferences_store import _encode_namespace, _settings_key
+
+    uri = _db_uri(tmp_path)
+    board = TaskBoardStore(uri)
+    att = AttentionStore(uri, board=board)
+    hub = AttentionHub(uri)
+    convs = SqlAlchemyConversationStore(uri)
+    inbox = SqlAlchemyInboxItemStore(uri)
+    prefs = SqlAlchemyUserPreferencesStore(uri)
+
+    u = uuid.uuid4()
+    _make_conv(convs, u.hex, updated_at=_utc(8, 0))
+    _seed_external_task(board, RESERVED_USER_LOCAL, "src-a", "d-1", title="T", updated_ts=_utc(8))
+    att.set(RESERVED_USER_LOCAL, "user:local", "src-a/d-1", star=1, reason="Top")
+
+    now = _utc(9, 0)
+    raw_attention = {
+        "timezone": "UTC",
+        "digests": [
+            {
+                "id": "dashed-target",
+                "name": "Dashed Target",
+                "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "UTC"},
+                "include": ["starred"],
+                "target": f"session:{u}",  # dashed legacy spelling
+                "next_run_at": now,
+            }
+        ],
+    }
+    with prefs._write_session("seed_dashed_target") as db:
+        db.add(
+            SqlPreference(
+                user_id=RESERVED_USER_LOCAL,
+                key=_settings_key("attention"),
+                value=_encode_namespace("attention", raw_attention),
+            )
+        )
+
+    async def _all_owned(keys: list[str]) -> set[str]:
+        return set(keys)
+
+    ran = await process_due_digests(
+        now,
+        hub=hub,
+        task_board_store=board,
+        conversation_store=convs,
+        permission_store=None,
+        project_store=None,
+        inbox_item_store=inbox,
+        user_preferences_store=prefs,
+        owned_hosts=_all_owned,
+    )
+    assert ran == 1
+
+
+@pytest.mark.asyncio
+async def test_r2_4_5_counted_legacy_resume_rearm_and_15y_downtime(tmp_path: Path) -> None:
+    """R2 #4/#5: legacy COUNT=1, exhausted resume, failed rearm anchor, and 15y COUNT catch-up."""
+    from omnigent.server.attention.digests import process_due_digests
+    from omnigent.server.task_board.settings import preserve_digest_run_state
+
+    # 4a. Legacy COUNT=1 with queued slot (no anchor) fires once and pauses (no 2nd slot).
+    uri = _db_uri(tmp_path)
+    board = TaskBoardStore(uri)
+    hub = AttentionHub(uri)
+    convs = SqlAlchemyConversationStore(uri)
+    inbox = SqlAlchemyInboxItemStore(uri)
+    prefs = SqlAlchemyUserPreferencesStore(uri)
+
+    t1 = datetime(2026, 6, 10, 9, 0, tzinfo=UTC).timestamp()
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "attention",
+        {
+            "timezone": "UTC",
+            "digests": [
+                {
+                    "id": "legacy-once",
+                    "name": "Legacy Once",
+                    "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9;COUNT=1", "timezone": "UTC"},
+                    "include": ["starred"],
+                    "target": "user",
+                    "skip_empty": False,
+                }
+            ],
+        },
+    )
+    # Simulate legacy row: next_run_at=t1, schedule_anchor_at=None.
+    prefs.update_digest_runtime(
+        RESERVED_USER_LOCAL, "legacy-once", next_run_at=t1, schedule_anchor_at=None
+    )
+
+    async def _all_owned(keys: list[str]) -> set[str]:
+        return set(keys)
+
+    ran = await process_due_digests(
+        t1,
+        hub=hub,
+        task_board_store=board,
+        conversation_store=convs,
+        permission_store=None,
+        project_store=None,
+        inbox_item_store=inbox,
+        user_preferences_store=prefs,
+        owned_hosts=_all_owned,
+    )
+    assert ran == 1
+    env = prefs.get(RESERVED_USER_LOCAL)
+    assert env is not None
+    d_after = env["settings"]["attention"]["digests"][0]
+    assert d_after["paused"] is True
+    assert d_after["next_run_at"] is None
+
+    # 4b. Resuming an exhausted unchanged COUNT=1 rule stays paused (does not reset count).
+    prev_personal = PersonalAttentionSettings.model_validate(env["settings"]["attention"])
+    resumed_personal = PersonalAttentionSettings.model_validate(
+        {
+            **env["settings"]["attention"],
+            "digests": [{**d_after, "paused": False}],
+        }
+    )
+    preserve_digest_run_state(resumed_personal, prev_personal, "user:local", now=t1 + 60)
+    assert resumed_personal.digests[0].paused is True
+    assert resumed_personal.digests[0].next_run_at is None
+
+    # 4c. Unarmed schedule change after search error must not select slot before new anchor.
+    t_old = datetime(2026, 6, 10, 8, 0, tzinfo=UTC).timestamp()
+    t_anchor = datetime(2026, 6, 10, 10, 0, tzinfo=UTC).timestamp()
+    unarmed = DigestSettings(
+        id="unarmed",
+        name="Unarmed",
+        schedule=DigestSchedule(rrule="FREQ=HOURLY", timezone="UTC"),
+        include=["starred"],
+        target="user",
+        last_run_at=t_old,
+        next_run_at=None,
+        schedule_anchor_at=t_anchor,
+    )
+    assert due_occurrence(unarmed, t_anchor + 300) is None
+
+    # 5. 15-year downtime on hourly COUNT=200000 converges across bounded ticks instead of stuck.
+    t_start = datetime(2011, 1, 1, 0, 0, tzinfo=UTC).timestamp()
+    t_15y = datetime(2026, 1, 1, 0, 0, tzinfo=UTC).timestamp()
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "attention",
+        {
+            "timezone": "UTC",
+            "digests": [
+                {
+                    "id": "long-count",
+                    "name": "Long Count",
+                    "schedule": {"rrule": "FREQ=HOURLY;COUNT=200000", "timezone": "UTC"},
+                    "include": ["starred"],
+                    "target": "user",
+                    "skip_empty": False,
+                }
+            ],
+        },
+    )
+    prefs.update_digest_runtime(
+        RESERVED_USER_LOCAL,
+        "long-count",
+        next_run_at=t_start + 3600,
+        schedule_anchor_at=t_start,
+        last_run_at=None,
+    )
+    delivered = 0
+    for _ in range(12):
+        delivered += await process_due_digests(
+            t_15y,
+            hub=hub,
+            task_board_store=board,
+            conversation_store=convs,
+            permission_store=None,
+            project_store=None,
+            inbox_item_store=inbox,
+            user_preferences_store=prefs,
+            owned_hosts=_all_owned,
+        )
+        if delivered:
+            break
+    assert delivered == 1
+    env2 = prefs.get(RESERVED_USER_LOCAL)
+    assert env2 is not None
+    long_d = env2["settings"]["attention"]["digests"][0]
+    assert long_d["last_run_at"] == t_15y
+    assert long_d["next_run_at"] == t_15y + 3600
+
+
+@pytest.mark.asyncio
+async def test_r2_6_8_dead_target_cas_and_missing_inbox_deferral(tmp_path: Path) -> None:
+    """R2 #6/#8: dead-target pause checks delivery/timestamps and defers when Inbox is missing."""
+    from omnigent.server.attention.digests import _pause_dead_digest, process_due_digests
+
+    uri = _db_uri(tmp_path)
+    board = TaskBoardStore(uri)
+    hub = AttentionHub(uri)
+    convs = SqlAlchemyConversationStore(uri)
+    inbox = SqlAlchemyInboxItemStore(uri)
+    prefs = SqlAlchemyUserPreferencesStore(uri)
+
+    dead_sid = uuid.uuid4().hex
+    _make_conv(convs, dead_sid, archived=True)
+    now = _utc(9, 0)
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "attention",
+        {
+            "timezone": "UTC",
+            "digests": [
+                {
+                    "id": "dead-d",
+                    "name": "Dead",
+                    "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "UTC"},
+                    "include": ["starred"],
+                    "target": f"session:{dead_sid}",
+                }
+            ],
+        },
+    )
+    prefs.update_digest_runtime(RESERVED_USER_LOCAL, "dead-d", next_run_at=now)
+
+    async def _all_owned(keys: list[str]) -> set[str]:
+        return set(keys)
+
+    # Missing Inbox store (None) must defer without silently pausing the digest.
+    await process_due_digests(
+        now,
+        hub=hub,
+        task_board_store=board,
+        conversation_store=convs,
+        permission_store=None,
+        project_store=None,
+        inbox_item_store=None,
+        user_preferences_store=prefs,
+        owned_hosts=_all_owned,
+    )
+    env = prefs.get(RESERVED_USER_LOCAL)
+    assert env is not None
+    assert env["settings"]["attention"]["digests"][0]["paused"] is False
+
+    # Stale next_run_at must abort dead-target pause CAS even when user-controlled fields match.
+    personal = PersonalAttentionSettings.model_validate(env["settings"]["attention"])
+    stale_digest = personal.digests[0].model_copy(update={"next_run_at": now - 3600})
+    assert (
+        _pause_dead_digest(
+            owner=RESERVED_USER_LOCAL,
+            personal=personal,
+            digest=stale_digest,
+            occurrence=now,
+            user_preferences_store=prefs,
+            inbox_item_store=inbox,
+        )
+        is False
+    )
+    env_after = prefs.get(RESERVED_USER_LOCAL)
+    assert env_after is not None
+    assert env_after["settings"]["attention"]["digests"][0]["paused"] is False
+
+
+@pytest.mark.asyncio
+async def test_r2_7_deleted_source_retains_tracked_cutoff_until_republished(
+    tmp_path: Path,
+) -> None:
+    """R2 #7: a tracked partial cutoff is retained if the source disappears before republishing."""
+    from sqlalchemy import delete
+
+    from omnigent.server.attention.digests import process_due_digests
+
+    uri = _db_uri(tmp_path)
+    board = TaskBoardStore(uri)
+    att = AttentionStore(uri, board=board)
+    hub = AttentionHub(uri)
+    convs = SqlAlchemyConversationStore(uri)
+    inbox = SqlAlchemyInboxItemStore(uri)
+    prefs = SqlAlchemyUserPreferencesStore(uri)
+
+    t_star = _utc(8, 0)
+    _seed_external_task(board, RESERVED_USER_LOCAL, "src-b", "b-1", title="B1", updated_ts=t_star)
+    att.set(RESERVED_USER_LOCAL, "user:local", "src-b/b-1", star=1, reason="Top")
+    _set_attention_timestamps(
+        uri,
+        RESERVED_USER_LOCAL,
+        "src-b/b-1",
+        star_at=t_star,
+        updated_at=t_star,
+        event_time=t_star,
+    )
+    _set_source_staging(uri, RESERVED_USER_LOCAL, "src-b")
+
+    t1, t2, t3 = _utc(9, 0), _utc(10, 0), _utc(11, 0)
+    prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "attention",
+        {
+            "timezone": "UTC",
+            "digests": [
+                {
+                    "id": "track-cut",
+                    "name": "Track Cut",
+                    "schedule": {"rrule": "FREQ=HOURLY", "timezone": "UTC"},
+                    "include": ["starred"],
+                    "target": "user",
+                    "unseen_only": True,
+                }
+            ],
+        },
+    )
+    prefs.update_digest_runtime(
+        RESERVED_USER_LOCAL, "track-cut", next_run_at=t1, schedule_anchor_at=t1
+    )
+
+    async def _all_owned(keys: list[str]) -> set[str]:
+        return set(keys)
+
+    # Tick 1: src-b is staging -> partial_cutoffs records src-b: None.
+    await process_due_digests(
+        t1,
+        hub=hub,
+        task_board_store=board,
+        conversation_store=convs,
+        permission_store=None,
+        project_store=None,
+        inbox_item_store=inbox,
+        user_preferences_store=prefs,
+        owned_hosts=_all_owned,
+    )
+    # Delete src-b source row before Tick 2 (simulating transient removal before republish).
+    engine = get_or_create_engine(uri)
+    maker = make_named_managed_session_maker(engine, query_name_prefix="test_r2_7")
+    with maker("delete_src_b") as session:
+        session.execute(
+            delete(SqlTaskBoardSource).where(
+                SqlTaskBoardSource.owner_id == RESERVED_USER_LOCAL,
+                SqlTaskBoardSource.source_id == "src-b",
+            )
+        )
+    # Tick 2: src-b not confirmed published -> its tracked cutoff MUST be retained.
+    await process_due_digests(
+        t2,
+        hub=hub,
+        task_board_store=board,
+        conversation_store=convs,
+        permission_store=None,
+        project_store=None,
+        inbox_item_store=inbox,
+        user_preferences_store=prefs,
+        owned_hosts=_all_owned,
+    )
+    env_mid = prefs.get(RESERVED_USER_LOCAL)
+    assert env_mid is not None
+    assert "src-b" in env_mid["settings"]["attention"]["digests"][0]["partial_cutoffs"]
+
+    # Republish src-b and run Tick 3 -> src-b/b-1 is delivered and cutoff cleared.
+    _seed_external_task(board, RESERVED_USER_LOCAL, "src-b", "b-1", title="B1", updated_ts=t_star)
+    ran3 = await process_due_digests(
+        t3,
+        hub=hub,
+        task_board_store=board,
+        conversation_store=convs,
+        permission_store=None,
+        project_store=None,
+        inbox_item_store=inbox,
+        user_preferences_store=prefs,
+        owned_hosts=_all_owned,
+    )
+    assert ran3 == 1
+    items, _ = inbox.list_for_user(RESERVED_USER_LOCAL, limit=10)
+    assert any("src-b/b-1" in item.body_md for item in items)
