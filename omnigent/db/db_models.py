@@ -943,9 +943,6 @@ class SqlConversationMetadata(OmnigentBase):
     session_state: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
     session_usage: Mapped[str | None] = mapped_column(_MYSQL_BLOB_TEXT, nullable=True)
     provider_usage_limits: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
-    # Latest native-harness plan forwarded for Web snapshot recovery. The
-    # process cache is only a live fast path; deployments must not erase it.
-    session_todos: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
     # JSON-encoded provider binding and model catalog captured at session creation.
     inference_snapshot: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
     # JSON-encoded list of strings. NULL for non-native sessions.

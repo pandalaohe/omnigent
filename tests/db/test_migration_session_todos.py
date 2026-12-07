@@ -55,3 +55,41 @@ def test_session_todos_column_upgrade_and_downgrade(tmp_path: Path) -> None:
         }
     assert "session_todos" not in downgraded
     engine.dispose()
+
+
+def test_drop_legacy_session_todos_column_upgrade_and_downgrade(tmp_path: Path) -> None:
+    """Migration ``a82c20261207`` drops ``session_todos`` and restores it on downgrade."""
+    previous = "a81c20261204"
+    target = "a82c20261207"
+    uri = f"sqlite:///{tmp_path / 'drop_session_todos.db'}"
+    engine = _create_engine(uri)
+    config = _build_alembic_config(uri)
+
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, previous)
+    with engine.connect() as connection:
+        before = {
+            c["name"] for c in sa.inspect(connection).get_columns("omnigent_conversation_metadata")
+        }
+    assert "session_todos" in before
+
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, target)
+    assert _get_current_db_revision(engine) == target
+    with engine.connect() as connection:
+        after = {
+            c["name"] for c in sa.inspect(connection).get_columns("omnigent_conversation_metadata")
+        }
+    assert "session_todos" not in after
+
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, previous)
+    with engine.connect() as connection:
+        restored = {
+            c["name"] for c in sa.inspect(connection).get_columns("omnigent_conversation_metadata")
+        }
+    assert "session_todos" in restored
+    engine.dispose()
